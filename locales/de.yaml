@@ -1375,6 +1375,7 @@ platform:
         arg_name: "Welcher Skill ausgeführt werden soll"
         arg_args: "Optionale Argumente für den Skill"
         unknown: "Unbekannter Skill: `{name}`. Tippen Sie los, um Vorschläge zur Vervollständigung zu erhalten."
+        loading: "Die Skill-Liste wird noch geladen. Versuchen Sie `{name}` gleich noch einmal."
       auto_args_description: "Argumente: {args_hint}"
       auto_description_fallback: "/{name} ausführen"
     forum:

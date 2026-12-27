@@ -28,7 +28,9 @@ and in its wake (:func:`no_door`).
 A host loop passes the agent start line (``studio_load``), which protects this host from full loops. With the switch on,
 that exemption ends at ``kanban.worker_loop_max_stubs`` running stubs of the board: past it a start asks the line like
 any other. The stub is still what starts, never a full loop in its place. An operator's ``kanban admit`` is not counted
-against that number, and while the line holds it starts host loops only (:func:`held_reason`, t_80e24f69).
+against that number, and while the line holds it starts host loops only (:func:`held_reason`, t_80e24f69). The line
+holds only a start whose loop would run on this host: while it holds, the tick asks the allocator for a host loop on the
+hosts that run it and on no other (:func:`candidate_hosts`), and with none open the card waits :data:`NO_LOOP_HOST`.
 
 A native lane with ``foreign_lane.pool_host: true`` (cc-worker, t_2bdd2c0b) has no agent loop here either: its lane
 runs on whatever pool host its card is placed on, from that host's skills mirror. So it is a host loop on every pool
@@ -52,6 +54,7 @@ ADMIT_FULL_LOOP = "admit_full_loop"  # placement_waits prefix: `kanban admit` of
 BOOKED = "loop_host_booked"         # on the run, written right before its stub starts
 FALLBACK = "loop_host_fallback"     # on the run instead: a loop on this host after a refusal, with the reason
 STAYED = "loop_stayed"              # on every run :func:`asked` for a pool host whose loop is here: reason, detail, hosts
+NO_LOOP_HOST = "no_loop_host"       # placement_waits code: the line holds, and no host that runs this card's loop is open
 MAX_STUBS_DEFAULT = 40
 FALLBACK_MINUTES_DEFAULT = 10
 _LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t\r]*$", re.MULTILINE)
@@ -423,11 +426,107 @@ def start_hold(manual: bool, studio_loop: bool, cache: dict, *, book: bool = Fal
     return None if studio_loop and studio_agent_pause.is_load_wait(held) else held
 
 
+def pool_host(plan: Any, name: Optional[str]) -> Any:
+    """The registered pool host ``name`` names, matched without case as a resume pin is admitted; None for no such host."""
+    low = str(name or "").lower()
+    return next((h for h in plan.config.pool_hosts if h.name.lower() == low), None) if plan is not None and low else None
+
+
+def _other_routes(conn: sqlite3.Connection, row: Any) -> Optional[list[tuple[Any, str]]]:
+    """Every ``(model, provider)`` besides its own that the launch may start this card on, when its own route is capped:
+    the rungs of its profile's fallback chain and a pinned sub's family pool. None when they cannot be read."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.config import load_config
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.fallback_config import get_fallback_chain
+    from hermes_cli.kanban_db_dispatch import _worker_profile_scope
+    from hermes_cli.kanban_provider_health import effective_provider
+    from hermes_cli.model_policy import sub_pin_family_pool
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    task = kb.get_task(conn, row["id"])
+    try:
+        with _worker_profile_scope(resolve_profile_env(normalize_profile_name(row["assignee"]))):
+            chain = get_fallback_chain(load_config())
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- a chain source can raise anything, the latter is a SystemExit: neither may end the tick
+        return None
+    if task is None:
+        return None
+    routes = [(r.get("model"), r["provider"]) for r in chain if isinstance(r.get("provider"), str) and r["provider"]]
+    family = sub_pin_family_pool(effective_provider(task)) if task.pin_sub_reason else None
+    return routes + ([(task.model_override, family)] if family else [])
+
+
+def review_start_wait(conn: sqlite3.Connection, row: Any, pin: Optional[str], plan: Any,
+                      host_loop: Callable[..., bool], cache: dict) -> Optional[str]:
+    """Why a review holds no start of this tick though its destination is open, or None: its loop would run on this
+    host and the agent start line holds. It runs here when the review is bound to no pool host, or the host it is
+    bound to (its resume ``pin``, else its origin where origins are enforced; :func:`pool_host`, as the launch
+    resolves a pin) does not run it. ``host_loop`` is the dispatcher's own :func:`passes_start_line`.
+
+    The rule is unsure = keep: only a review the launch is PROVEN to hold is dropped. The launch judges it on the
+    route it starts on, which is a fallback when its own route is capped, and no provider is probed before the
+    reservations. So a bound review is dropped only when its loop runs on its host on none of the routes the launch
+    could pick: its own, and every one of :func:`_other_routes`. Unreadable routes keep it; the launch decides."""
+    from hermes_cli import kanban_continuation, kanban_db_dispatch
+    held = start_hold(False, False, cache)
+    if held is None:
+        return None
+    enforced = kanban_continuation.mode(kanban_db_dispatch._root_kanban_cfg()) == "enforce"
+    host = pool_host(plan, pin or (row["origin_host"] if enforced else None))
+    if host is None:
+        return held
+    if host_loop(row, host, row["assignee"]):
+        return None
+    others = _other_routes(conn, row)
+    return None if others is None or any(host_loop(row, host, row["assignee"], (r, None)) for r in others) else held
+
+
+class NoLoopHost(list):
+    """No host to ask the allocator for: this host's start line holds, and none that can run the card's loop is open.
+    ``why`` is the card's wait, with what each of its loop hosts said."""
+
+    def __init__(self, why: str) -> None:
+        super().__init__()
+        self.why = why
+
+
+def closed_wait(only: Any, held: dict, pin: Any) -> Optional[str]:
+    """Why a card waits before the allocator is asked: it is :class:`NoLoopHost`, or the one host it is bound to
+    (``pin``) is in ``held``, the hosts a live fwa hold closes to new work."""
+    low = str(pin).lower() if pin else None
+    return getattr(only, "why", None) or next((why for host, why in held.items() if host.lower() == low), None)
+
+
+def _closed(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, silent: set, runs: Callable[[str], bool],
+            assignee: Optional[str], board: Optional[str], cache: dict) -> str:
+    """Why each host fit for this card's loop is not asked for it now: the first of :func:`loop_hosts`' reasons."""
+    from hermes_cli import kanban_db as kb, kanban_pause_hold
+    names = {str(h).lower() for h in (plan.hosts if only is None else only)}
+    board = kb._normalize_board_slug(board) or kb.get_current_board()
+    refused = refused_by(conn, row["id"])
+    checks: tuple[Callable[[str], Any], ...] = (
+        lambda n: n in refused and "refused its loop",
+        lambda n: n.lower() not in names and "not a host this card can use",
+        lambda n: assignee not in plan.hosts[n].profiles and f"does not serve {assignee}",
+        lambda n: plan.board_refusal(n, board),
+        lambda n: plan.pin_host_refusal(n, skip_admission=True),
+        lambda n: kanban_pause_hold.destination_wait(n, cache),
+        lambda n: n in silent and "no answer to this tick's probe",
+        lambda n: not runs(n) and "its provider's door does not answer there",
+    )
+    said = [f"{n}: {next((why for why in (check(n) for check in checks) if why), 'open')}"
+            for n in sorted(fit_hosts(row["body"])) if n in plan.hosts]
+    return "; ".join(said) or "none of them is a pool host of this board"
+
+
 def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: Any, *how: Any, route: str,
                     force_host: Optional[str], studio_loop: bool, cache: dict, conn: sqlite3.Connection,
                     board: Optional[str]) -> Any:
     """The hosts the allocator is asked for: the card's routed hosts ``only`` (None = every pool host), and once one has
-    refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. While one of those
+    refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. The agent start line holds only a
+    start whose agent loop would run on this host: while it holds, a card whose loop can go to a pool host is asked of
+    the open hosts that run it and of no other, so that a pick is a start and never comes back to the line; with none
+    it waits as :class:`NoLoopHost`, and nothing is booked. With the line open: while one of those
     :func:`loop_hosts` has the relay door this card's loop calls, every host that cannot run it is left out; one that
     did not answer this tick's probe does not count (a full one does). For ``kanban admit --host any``, while :func:`start_hold` holds:
     those that ``host_loop`` passes, so that a pick is a start. With none, ``only`` as it was: a loop on this host, which
@@ -435,12 +534,17 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
     if route != "portable" or force_host not in (None, ADMIT_ANY):
         return only
     fit = fit_hosts(row["body"])
+    # No load sample: an answer with a stale pressure reading is also ``reachable: False``, and allocd may still pick it.
+    silent = {n for n, d in plan.detail.items() if d.get("reachable") is False and d.get("load1") is None}
+    if fit and force_host is None and host_loop(row, route, *how) and start_hold(False, studio_loop, cache) is not None:
+        def runs(name: str) -> bool:
+            return host_loop(row, plan.hosts[name], *how)
+        return [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent and runs(n)] \
+            or NoLoopHost(f"{NO_LOOP_HOST} ({_closed(conn, row, only, plan, silent, runs, how[0], board, cache)})")
     if fit and refused_by(conn, row["id"]) and overdue(conn, row["id"]) is None:
         only = loop_hosts(conn, row, only, plan, how[0], board, cache) or only
     every_door = fit.intersection(*_also_answers().values())
     if fit and not every_door.issuperset(plan.hosts) and host_loop(row, route, *how):
-        # No load sample: an answer with a stale pressure reading is also ``reachable: False``, and allocd may still pick it.
-        silent = {n for n, d in plan.detail.items() if d.get("reachable") is False and d.get("load1") is None}
         only = [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent
                 if n in every_door or host_loop(row, plan.hosts[n], *how)] or only
     if force_host is None or start_hold(True, studio_loop, cache) is None:
@@ -451,10 +555,15 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
 
 
 def held_reason(held: str, host_loop: Callable[..., bool], plan: Any, row: Any, *how: Any,
-                force_host: Optional[str], cache: dict) -> str:
+                force_host: Optional[str], cache: dict, pool: tuple = ("local", None, None)) -> str:
     """Why this card did not start: this host holds (``held``) and its loop would run on this host. ``kanban admit``
-    (``force_host``) also hears what would start it. ``host_loop`` is the dispatcher's own :func:`passes_start_line`."""
+    (``force_host``) also hears what would start it. ``host_loop`` is the dispatcher's own :func:`passes_start_line`.
+    ``pool``: the card's route, the host the allocator gave it and the allocator's refusal. A card whose loop can go to
+    a pool host waits for the pool and not for this host's line, so it says the pool's answer."""
     if force_host is None:
+        route, placed, refusal = pool
+        if (placed is not None or refusal) and host_loop(row, route, *how):
+            return refusal or f"{NO_LOOP_HOST} ({placed.name}: booked and given back, it does not run this card's loop)"
         return held
     from hermes_cli.studio_agent_pause import is_load_wait
     if force_host == ADMIT_ANY:

@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from agent.only_model_endpoint import require_model_endpoint
 from agent.video_gen_provider import VideoGenProvider, error_response, success_response
 from hermes_cli.config import load_config
 from tools.registry import tool_error
@@ -269,6 +270,7 @@ async def _mutate_xai_video_async(*, api_key: str, base_url: str, prompt: str, v
 async def _submit_xai_video_payload(api_key: str, base_url: str, endpoint: str, payload: dict[str, Any], *, modality: str, operation: str,
                                     aspect_ratio: str, duration: int, resolution: Optional[str] = None) -> dict[str, Any]:
     """POST ``payload`` to ``/videos/{endpoint}``, poll ``/videos/{request_id}`` to a terminal status, shape the response."""
+    require_model_endpoint(base_url, "video call")
     prompt, resolved_model = payload["prompt"], payload["model"]
     try:
         from plugins.image_gen.xai.storage import build_xai_storage_options, maybe_mark_xai_storage_notice_seen, read_xai_imagine_storage_config

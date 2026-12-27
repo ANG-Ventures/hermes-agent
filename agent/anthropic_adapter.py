@@ -37,6 +37,7 @@ from agent.preserved_thinking import BINDING_CONTROLS_BETA, PREFIX_MISMATCH_BEHA
 from agent.tool_history_as_text import tool_history_for_request
 
 from hermes_cli.version_info import get_version_info
+from agent.only_model_endpoint import admit_model_client
 from agent.served_model import install_llm_response_hook
 
 
@@ -977,11 +978,11 @@ def build_anthropic_bedrock_client(region: str, timeout: float | None = None):
     # The SDK has no opt-out for its process-env bearer fallback. Construct without IAM arguments
     # and with an explicit key, then install the selected auth before publishing the client.
     # Its IAM attributes are read at signing time; changing os.environ would race other profiles.
-    client = _refuse_cross_origin_redirects(sdk.AnthropicBedrock(
+    client = _refuse_cross_origin_redirects(admit_model_client(sdk.AnthropicBedrock(
         api_key=bearer or "", aws_region=region, timeout=_client_timeout(timeout),
         max_retries=0,  # retry belongs to hermes's outer loop (honors Retry-After)
         default_headers={**_beta_header([*_common_betas(), _CONTEXT_1M_BETA]), **bedrock_guardrail_headers()},
-    ))
+    )))
     return _pin_bedrock_auth(client, {"api_key": bearer or None, **aws_kwargs}, sdk.AnthropicBedrock.copy)
 
 

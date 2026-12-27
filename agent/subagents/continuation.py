@@ -20,6 +20,7 @@ from typing import Any, Iterator, Optional
 
 from agent.subagents import config as delegate_tool_config
 from agent.subagents.config import _get_max_concurrent_children, _get_max_spawn_depth
+from tools.delegation_unit_store import transcript_hold
 from tools.registry import tool_error
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -187,6 +188,9 @@ def _start(
         if _resolve_async_wake_sid(origin[0], origin[4]) is None:
             return None, "Not continued: this session cannot receive a detached result."
     with _transcript_store(parent_agent) as db:
+        if db is not None and db.scope.store_dir is None and (
+                hold := transcript_hold(db.scope.profile_dir, sid, spec["session_id"])):
+            return None, f"Subagent '{sid}': {hold}"
         session_id = _segment_tip(db, sid, spec["session_id"])
         history = _conversation(db, session_id) if db is not None else []
         if not history:

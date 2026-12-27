@@ -1610,7 +1610,7 @@ def headroom(spec: HostSpec, sample: Optional[Sample], fp: Footprint, *, consume
              reserved: Optional[Footprint] = None, require_axes: Iterable[str] = REQUIRED_AXES,
              admitted: float = 0.0, now: Optional[float] = None, stale_after_s: Optional[float] = None,
              mode: str = "legacy", need: Optional["admission.Estimate"] = None,
-             leases: Iterable["admission.Lease"] = ()) -> Headroom:
+             leases: Iterable["admission.Lease"] = (), root=None) -> Headroom:
     """``reserved`` = the sum of LIVE reservations on this host (promised, not yet in the sample).
     Its memory is subtracted in full; its threads should be only the reservations younger than LOAD1_WINDOW_S
     (``live_reservations(..., cpu_seen_after_s=LOAD1_WINDOW_S)``), because an older one is in load1 already.
@@ -1632,7 +1632,7 @@ def headroom(spec: HostSpec, sample: Optional[Sample], fp: Footprint, *, consume
         h.reason = refused
         return h
     if sample is None:
-        h.reason = "closed:no sample"
+        h.reason = no_reading(spec.name, now, stale_after_s, root=root)
         return h
     h.load, h.mem_available_gb = sample.load, sample.mem_available_gb
     if sample.status != "fresh":
@@ -2020,6 +2020,8 @@ def _headroom_utilization(h: Headroom, spec: HostSpec, sample: Sample, fp: Footp
 
 
 PRESSURE_REL = Path("var") / "fleet-pressure.json"
+PUSHED_REL = Path("var") / "placement" / "pushed"       # placement-pressure-receive.py: <host>.json {recv_at, doc}
+ROLES_REL = Path("fleet") / "fleet-roles.json"
 
 
 def may_start(host: str, consumer: str, footprint: Optional[Mapping] = None, *, job: Optional["Job"] = None,
@@ -2083,7 +2085,7 @@ def may_start(host: str, consumer: str, footprint: Optional[Mapping] = None, *, 
         except (OSError, ValueError, PlacementError):
             samples = {}
     sample = sample_for(table, samples, hid)
-    refused = _sample_refusal(sample, now, stale_after_s)
+    refused = _sample_refusal(sample, now, stale_after_s, hid, base)
     if refused:
         return False, refused
     spec = table.hosts[hid]
@@ -2112,10 +2114,42 @@ def may_start(host: str, consumer: str, footprint: Optional[Mapping] = None, *, 
     return v.ok, (v.reason or f"ok (binding {v.binding})")
 
 
-def _sample_refusal(sample: Optional[Sample], now: float, stale_after_s: float) -> Optional[str]:
+def _ago(s: float) -> str:
+    s = max(0.0, s)
+    return f"{s:.0f} s" if s < 120 else f"{s / 60:.0f} min" if s < 7200 else f"{s / 3600:.0f} h"
+
+
+def no_reading(host: str, now: Optional[float], stale_after_s: Optional[float], *, root=None) -> str:
+    """The refusal for a host the caller holds NO sample of (t_115ef1bc; it was "closed:no sample", 397 times for a
+    drained laptop that pushed every 15 s). It names the reading wanted, the host's last push and why that push did
+    not count. Diagnosis only: the push is never admitted on here, and an unreadable file is said, never raised."""
+    base = Path(root) if root is not None else fleet_root()
+    now = _now(now)
+    wanted = _stale_after(stale_after_s)
+    wanted = DEFAULT_STALE_AFTER_S if wanted is None else wanted
+    head = f"closed:no load reading from {host} newer than {wanted:g} s: the caller read none; "
+    try:
+        age = now - float(json.loads((base / PUSHED_REL / f"{host}.json").read_text(encoding="utf-8"))["recv_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return head + f"no readable {PUSHED_REL}/{host}.json either"
+    if age > wanted:
+        return head + f"the last pushed file is {_ago(age)} old too"
+    why = "it is not among the readings this caller was given"
+    try:
+        row = json.loads((base / ROLES_REL).read_text(encoding="utf-8"))["hosts"][host]
+        if row.get("state", "active") != "active":
+            lc = row.get("last_change") or {}
+            why = (f"the host is {row['state']} in {ROLES_REL} since {lc.get('at') or '?'} (card "
+                   f"{lc.get('card') or 'none'}) and the kanban dispatcher does not probe such a host")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return head + f"pushed file {_ago(age)} old not accepted because {why}"
+
+
+def _sample_refusal(sample: Optional[Sample], now: float, stale_after_s: float, host: str, root=None) -> Optional[str]:
     """may_start()'s missing / not-fresh / stale refusal for one host sample; None = the sample may be read."""
     if sample is None:
-        return "closed:no sample"
+        return no_reading(host, now, stale_after_s, root=root)
     if sample.status != "fresh":
         return f"closed:{sample.status}" + (f" ({sample.note})" if sample.note else "")
     if not _num(sample.at) or now - float(sample.at) > stale_after_s:
@@ -2129,7 +2163,7 @@ def serving_gate(host: str, *, stale_after_s: float, now: Optional[float] = None
     """The serving rule for a caller that admits WITHOUT may_start()/headroom(): the local Kanban load gate calls
     admission.admit()/admit_class() on its own psutil sample, which carries no ``serving`` (Prism 35c7e9960b5e,
     t_b8d5a12b). -> None (no serving policy on ``host``, or the sample says no model is loaded) or the refusal
-    may_start() gives the same host: closed:no sample | closed:<status> | closed:stale | closed:serving ...
+    may_start() gives the same host: closed:no load reading ... | closed:<status> | closed:stale | closed:serving ...
     A host with no ``serving_policy`` (or not in the table) is not read at all, so every other host is unchanged.
     Admission only, like serving_refusal(): it never stops work already running."""
     if _stale_after(stale_after_s) is None:
@@ -2148,7 +2182,7 @@ def serving_gate(host: str, *, stale_after_s: float, now: Optional[float] = None
         except (OSError, ValueError, PlacementError):
             samples = {}
     sample = sample_for(table, samples, hid)
-    return _sample_refusal(sample, now, stale_after_s) or serving_refusal(table.hosts[hid], sample)
+    return _sample_refusal(sample, now, stale_after_s, hid, base) or serving_refusal(table.hosts[hid], sample)
 
 
 # ── bands: a NAME for the admission vector, never a second scorer (allocation §2.2, t_260e8379) ──────
@@ -2584,13 +2618,13 @@ def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sampl
                                  require_axes=require_axes, admitted=used.get(hid, 0.0), now=now,
                                  stale_after_s=stale_after_s, mode="utilization",
                                  need=need,
-                                 leases=hc.leases))
+                                 leases=hc.leases, root=root))
         else:
             rows.append(headroom(table.hosts[hid], folded.get(hid), fp, consumer=consumer,
                                  closed_when=table.closed_when, excluded=shut,
                                  reserved=_with_edit_hold(hc.reserved_on(hid), hc.leases, hid, folded.get(hid)),
                                  require_axes=require_axes, admitted=used.get(hid, 0.0),
-                                 now=now, stale_after_s=stale_after_s))
+                                 now=now, stale_after_s=stale_after_s, root=root))
     eligible = [r for r in rows if r.eligible]
     # speed enters the CHOICE on both paths (R2c, D2; FWA F1 t_d456e9cd): under utilization the fraction is
     # admission.score()'s binding fraction, under legacy the v2 headroom fraction
@@ -3080,7 +3114,7 @@ def commit_claim(host: str, consumer: str, job_id: str, commit_gb: float, *, ttl
             except (OSError, ValueError, PlacementError):
                 samples = {}
         sample = sample_for(table, samples, hid)
-        refused = _sample_refusal(sample, now, stale_after_s)
+        refused = _sample_refusal(sample, now, stale_after_s, hid, base)
         if refused:
             return None, refused
         spec = table.hosts[hid]

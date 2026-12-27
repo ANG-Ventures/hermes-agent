@@ -1392,6 +1392,7 @@ platform:
         arg_name: "Melyik skill fusson"
         arg_args: "Opcionális argumentumok a skillnek"
         unknown: "Ismeretlen skill: `{name}`. Kezdj el gépelni az automatikus kiegészítéshez."
+        loading: "A skillek listája még töltődik. Próbáld újra kicsit később: `{name}`."
       auto_args_description: "Argumentumok: {args_hint}"
       auto_description_fallback: "/{name} futtatása"
     forum:

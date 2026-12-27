@@ -912,6 +912,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._gbrain_cfg = gbrain_recall.load_gbrain_config(None)
         self._gbrain_block = "mem0_gbrain"
         self._gbrain_enabled = False
+        self._gbrain_hidden: tuple = ()  # private slug prefixes this chat may not see
         self._gbrain_prefetch_enabled = False
         self._gbrain_search_enabled = False
         # lcm_grep hint for identifier queries (default off; t_1d8d5081).
@@ -1615,13 +1616,10 @@ class Mem0MemoryProvider(MemoryProvider):
         # reply is byte-identical to a mem0-only reply.
         self._gbrain_block, gb_raw = gbrain_recall.gbrain_block(self._config)
         self._gbrain_cfg = gbrain_recall.load_gbrain_config(gb_raw)
-        self._gbrain_enabled = self._truthy(self._gbrain_cfg.get("enabled", False))
-        self._gbrain_prefetch_enabled = self._gbrain_enabled and self._truthy(
-            self._gbrain_cfg.get("prefetch_enabled", True)
-        )
-        self._gbrain_search_enabled = self._gbrain_enabled and self._truthy(
-            self._gbrain_cfg.get("search_enabled", True)
-        )
+        (self._gbrain_enabled, self._gbrain_prefetch_enabled, self._gbrain_search_enabled,
+         self._gbrain_hidden) = gbrain_recall.leg_state(
+            self._gbrain_block, gb_raw, self._gbrain_cfg, self._truthy,
+            kwargs.get("chat_id"), kwargs.get("thread_id"))
         # `mem0_history_hint` block (default OFF): an identifier-shaped mem0_search query gets an
         # additive `history_hint` key pointing the model at lcm_grep. Off -> byte-identical reply.
         self._history_hint_cfg = history_hint.load_history_hint_config(
@@ -2148,7 +2146,8 @@ class Mem0MemoryProvider(MemoryProvider):
         """Run the read-only gbrain document leg (Phase 2b). Returns
         [{file,title,score,line,docid}] pointers, and is
         degraded-safe — ANY failure (serve down, auth broken, deadline hit) -> []
-        so a down gbrain never breaks a turn and never falls back to blocking."""
+        so a down gbrain never breaks a turn and never falls back to blocking.
+        Pages under a `private_slug_prefixes` prefix this chat is not listed for are dropped here."""
         if not self._gbrain_enabled:
             return []
         cfg = self._gbrain_cfg
@@ -2161,14 +2160,15 @@ class Mem0MemoryProvider(MemoryProvider):
                 logger.error("gbrain document leg off: %s", e)
             return []
         try:
-            return gbrain_recall.gbrain_search(
+            rows = gbrain_recall.gbrain_search(
                 query,
-                limit=int(limit),
+                limit=int(limit) + (gbrain_recall.HIDDEN_EXTRA_ROWS if self._gbrain_hidden else 0),
                 min_score=float(cfg.get("min_score", 0.5)),
                 deadline_s=float(deadline_s),
                 url=url,
                 creds_path=creds_path,
             )
+            return gbrain_recall.visible(rows, self._gbrain_hidden, int(limit)) if self._gbrain_hidden else rows
         except Exception as e:  # belt-and-suspenders; gbrain_search already swallows
             logger.debug("gbrain prefetch leg failed: %s", e)
             return []

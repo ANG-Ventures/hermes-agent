@@ -62,7 +62,7 @@ def _execute(sql, params=()):
 def _row(oid):
     with _holder()._read_ctx() as conn:
         r = conn.execute(
-            """SELECT state, attempts, owner_pid, content, last_error
+            """SELECT state, attempts, owner_pid, content, last_error, created_at
                FROM delivery_obligations WHERE obligation_id=?""",
             (oid,),
         ).fetchone()
@@ -72,6 +72,7 @@ def _row(oid):
         "owner_pid": r[2],
         "content": r[3],
         "last_error": r[4],
+        "created_at": r[5],
     }
 
 
@@ -694,7 +695,7 @@ class TestGatewayRedeliverySweep:
         assert sent["metadata"] == {"thread_id": "171.001"}
         assert _row("ob-1")["state"] == "delivered"
         runner._async_session_store.clear_resume_pending.assert_awaited_once_with(
-            "agent:main:slack:channel:C1"
+            "agent:main:slack:channel:C1", reply_created_at=_row("ob-1")["created_at"]
         )
 
     @pytest.mark.asyncio
@@ -938,7 +939,7 @@ class TestGatewayRedeliverySweep:
 
         assert n == 1
         runner._async_session_store.clear_resume_pending.assert_awaited_once_with(
-            "agent:main:slack:channel:C1"
+            "agent:main:slack:channel:C1", reply_created_at=_row("ob-1")["created_at"]
         )
         assert adapter.send.await_count == 1
         assert adapter.send.call_args.kwargs["content"].startswith(
@@ -1059,7 +1060,7 @@ class TestGatewayRedeliverySweep:
             await asyncio.sleep(0)
 
         runner._async_session_store.clear_resume_pending.assert_awaited_once_with(
-            "agent:main:slack:channel:C1"
+            "agent:main:slack:channel:C1", reply_created_at=_row("ob-1")["created_at"]
         )
         assert not task.done()
 

@@ -56,7 +56,7 @@ _SPAWN_NAMES = (
     "KANBAN_PLACEMENT_CAPS", "KANBAN_DEADLINE_EPOCH", "KANBAN_MAX_RUNTIME_S", "TERMINAL_TIMEOUT",
     "TERMINAL_MAX_FOREGROUND_TIMEOUT", "HERMES_PROFILE", "HERMES_SESSION_SOURCE", "HERMES_TENANT", "GH_CALLER",
     "HERMES_GATEWAY_INSTALL_DISABLED", "BROWSER_LEASE_URL", "BROWSER_LEASE_TOKEN", "BROWSER_LEASE_CLASS",
-    "BROWSER_LEASE_EXPIRES_AT", "BROWSER_RUN_TOKEN")
+    "BROWSER_LEASE_EXPIRES_AT", "BROWSER_RUN_TOKEN", "HERMES_ONLY_MODEL_ENDPOINT", "HERMES_MODEL_TEST_RIG")
 # Never taken from the profile's .env, like every HERMES_KANBAN_* name: board authority, and what is the host's own.
 _NEVER_SENT = frozenset({
     "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HOME", "PATH", "PYTHONPATH", "TMPDIR",
@@ -103,14 +103,16 @@ def _deployed_before(moves: str, head: Optional[str]) -> Optional[str]:
 
 def opted_in(task: Any) -> bool:
     """Whether a card that is to loop on a host can. No for a goal-loop card (its judge loop reads the board in
-    process) and for a native-lane profile (it runs no agent loop): each runs the old way."""
+    process) and for a native-lane profile (it runs no agent loop): each runs the old way. No as well for an assignee
+    that is no profile at all (``human:<name>``, the review-hold lane): its name is refused with ValueError, and a
+    dispatch tick that asks about such a card must get an answer, not the exception."""
     from hermes_cli.kanban_native_worker import worker_command
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     if not (task.assignee and runtime_commit()) or task.goal_mode:
         return False
     try:
         return worker_command(resolve_profile_env(normalize_profile_name(task.assignee))) is None
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         return False
 
 
@@ -556,6 +558,13 @@ def main() -> int:
     env, secret_names = loop_env(home)  # before this process loads the profile's .env for its own handlers
     load_hermes_dotenv(hermes_home=home)
     apply_process_env_files(load_config_readonly())
+    from agent.only_model_endpoint import real_start_refusal
+    if refusal := real_start_refusal("kanban worker"):
+        from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+        from hermes_cli.kanban_worker_exit import write_exit_status
+        _log(refusal)
+        write_exit_status(KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
+        return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
     stub = Stub(commit)
     if not stub.kt.register_current_worker_from_env():
         return 0                        # the run was already reclaimed

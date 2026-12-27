@@ -34,7 +34,7 @@ from .externalize import (
     load_externalized_payload,
     maybe_externalize_payload,
 )
-from .message_content import normalize_content_value
+from .message_content import normalize_content_value, scrub_surrogates
 
 # sidecar-exempt-module: copies for LCM's store; the engine drops the sidecar where one replaces an active row
 
@@ -1373,7 +1373,7 @@ def protect_message_for_ingest(
     When the opt-in generic large-output externalization setting is enabled,
     whole-message content still follows the existing threshold-based behavior.
     """
-    msg = dict(message or {})
+    msg = dict(scrub_surrogates(message or {}))
     role = str(msg.get("role") or "unknown")
     raw_content = msg.get("content")
     raw_normalized_content = normalize_content_value(raw_content)

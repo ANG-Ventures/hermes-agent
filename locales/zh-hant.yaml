@@ -1375,6 +1375,7 @@ platform:
         arg_name: "要執行的技能"
         arg_args: "選填：技能的引數"
         unknown: "未知技能：`{name}`。開始輸入即可取得自動完成建議。"
+        loading: "技能清單仍在載入中。請稍後再試一次 `{name}`。"
       auto_args_description: "引數：{args_hint}"
       auto_description_fallback: "執行 /{name}"
     forum:

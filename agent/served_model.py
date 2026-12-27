@@ -15,6 +15,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Optional
 
+from agent.only_model_endpoint import admit_model_client
+
 if TYPE_CHECKING:
     import httpx
 
@@ -52,7 +54,9 @@ async def _anotify_response(response: httpx.Response) -> None:
 
 
 def install_llm_response_hook(client: Any) -> Any:
-    """Observe headers before SDK parsing, without taking ownership of its HTTP client."""
+    """Observe headers before SDK parsing, without taking ownership of its HTTP client. Every client passes
+    here as it is built, so this is also where a test rig's fence refuses one for a real lane."""
+    admit_model_client(client)
     # Imported at call time: startup paths import this module, and an SDK client has already loaded httpx.
     import httpx
 

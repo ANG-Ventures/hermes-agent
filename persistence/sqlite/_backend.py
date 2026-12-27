@@ -40,6 +40,7 @@ from storage_user_copy import reserve_release_notice
 
 from . import _registry
 from ._holder import StoreHolder
+from ._schema_ddl import add_session_file_home, has_session_file_home
 
 logger = logging.getLogger("hermes_state")
 
@@ -201,16 +202,19 @@ class SQLiteBackend:
 
     def __init__(self, stores: Mapping[str, Path], *, read_only: bool = False,
                  read_patience_s: Optional[float] = None, check_drift: bool = False,
-                 record_init_error: bool = True) -> None:
+                 record_init_error: bool = True, session_files: bool = False) -> None:
         """``stores`` maps each served ``hermes_home_key`` to its ``state.db`` path. ``read_patience_s`` is the lock
         wait each read-only holder opens its connection with; None keeps the holder's default. With ``check_drift`` a
         read-only holder's open raises ``DeclarativeDrift`` for a store that lacks a declared table or column. With
-        ``record_init_error`` False a read-only holder's failed open is not recorded as the process's last init error."""
+        ``record_init_error`` False a read-only holder's failed open is not recorded as the process's last init error.
+        With ``session_files`` (the ``sqlite-sessions`` provider) a writable open adds the home-file pieces of session
+        files to a store that lacks them; without it no open runs a statement for them."""
         self._stores = {key: Path(path) for key, path in stores.items()}
         self.read_only = read_only
         self._read_patience_s = read_patience_s
         self._check_drift = check_drift
         self._record_init_error = record_init_error
+        self._session_files = session_files
         self.executor = _store_executor()
         self._lock = threading.Lock()
         self._holders: dict[str, StoreHolder] = {}
@@ -271,6 +275,12 @@ class SQLiteBackend:
                                  check_drift=self._check_drift, record_init_error=self._record_init_error)
                      if self.read_only
                      else _registry.acquire(path))
+            if self._session_files and not self.read_only and not fresh._read_retrying_ioerr(has_session_file_home):
+                try:
+                    fresh._execute_write(add_session_file_home)
+                except BaseException:
+                    _registry.release_or_close(fresh)
+                    raise
         with self._lock:
             current = self._holders.get(key)
             closed = self._closed
@@ -355,6 +365,8 @@ class SQLiteStore:
         """The open holder for this profile's store, acquired on first touch. ``reacquire=False`` keeps the holder a
         registry sweep closed, so a read through it with ``reopen=False`` refuses instead of opening the store again."""
         self._held = self._backend._holder(self.scope.hermes_home_key, reacquire=reacquire, held=self._held)
+        if self.scope.store_dir is not None:
+            self._held.moved_when_imported = True
         return self._held
 
     def ready(self) -> None:

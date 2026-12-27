@@ -15,6 +15,7 @@ for k in list(os.environ):
         os.environ.pop(k, None)
 home = tempfile.mkdtemp(prefix='cap-review-')
 os.environ['HERMES_HOME'] = home
+os.environ["HERMES_ONLY_MODEL_ENDPOINT"] = "127.0.0.1:1"  # nothing listens there: any real model is refused
 os.environ['HERMES_DISABLE_REDACTION'] = 'true'
 import hermes_yaml as yaml
 cfg = {'model': {'default': 'anthropic/claude-fable-5.1', 'provider':'openai-compat', 'base_url':'http://127.0.0.1:1/v1', 'context_length':1000000}, 'compression':{'threshold':0.85}, 'delegation': {}}
