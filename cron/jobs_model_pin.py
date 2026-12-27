@@ -73,14 +73,33 @@ def _apply_pin_update(job: dict[str, Any], updates: dict[str, Any]) -> None:
         updates["provider"], updates["model"] = None, None
 
 
+def resolve_model_update(job: dict[str, Any], updates: dict[str, Any]) -> bool:
+    """Rewrite *updates* to the ``(model, provider)`` pair the store saves for them; True when "auto" was pinned.
+
+    ``update_job`` writes with this and ``job_as_stored`` checks with it, so both see one pair. The provider is
+    written whenever a model is: only one THIS update asserts counts, never the stored one (the PREVIOUS model's
+    provider), so a new model never inherits the old model's backend. No "only if the model string changed"
+    narrowing: a self-named alias resolves the PROVIDER while leaving the model byte-identical. An empty model
+    clears the pin and is untouched here. The "auto" sentinel is resolved (LLM job) or dropped (script job)
+    against the EFFECTIVE no_agent of this update, never stored."""
+    from cron.jobs import _is_auto_model_sentinel, _resolve_auto_model_sentinel, _resolve_stored_model_pair
+    auto_pinned = False
+    if _is_auto_model_sentinel(updates.get("model")):
+        no_agent = updates["no_agent"] if "no_agent" in updates else job.get("no_agent")
+        updates["model"], updates["provider"], auto_pinned = _resolve_auto_model_sentinel(
+            updates["model"], updates.get("provider"), no_agent)
+    model = updates.get("model")
+    if isinstance(model, str) and model.strip():
+        updates["model"], updates["provider"] = _resolve_stored_model_pair(
+            model.strip(), _normalize_job_optional_text(updates.get("provider")))
+    return auto_pinned
+
+
 def job_as_stored(job: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
     """*job* as the store will save it with *updates*, for a check made before the write."""
-    from cron.jobs import _resolve_stored_model_pair  # cron.jobs imports this module
     updates = dict(updates)
     _apply_pin_update(job, updates)
-    if "model" in updates or not job.get("id"):  # an alias is resolved when a model is written, not on other edits
-        written = updates if "model" in updates else job
-        model, provider = _resolve_stored_model_pair(written.get("model"), written.get("provider"))
-        if model != written.get("model"):  # a plain model id is still checked against the job's own provider
-            updates["model"], updates["provider"] = model, provider
+    if not job.get("id") and "model" not in updates:  # a new job: its own model is the one being written
+        updates.update(model=job.get("model"), provider=job.get("provider"))
+    resolve_model_update(job, updates)
     return {**job, **updates}
