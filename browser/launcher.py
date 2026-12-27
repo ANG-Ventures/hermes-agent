@@ -33,6 +33,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from terminal_backends.loop_oom_order import command_prefix
+
 logger = logging.getLogger(__name__)
 
 # THE Chromium startup flags for a host where its sandbox cannot work. The Bot Desktop dock's Browser
@@ -489,7 +491,7 @@ def _prepare_dir(user_data_dir: str, ephemeral: bool) -> None:
 def _spawn(argv: list[str], env: dict, user_data_dir: str) -> subprocess.Popen:
     log_path = os.path.join(user_data_dir, _LAUNCH_LOG)
     with open(log_path, "wb") as log:
-        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env,
+        return subprocess.Popen([*command_prefix(), *argv], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env,
                                 **_spawn_kwargs())
 
 

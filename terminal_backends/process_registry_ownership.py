@@ -7,6 +7,8 @@ from typing import Any
 
 from gateway.systemd_scope import _is_supervised_gateway_process, _stop_systemd_unit
 from hermes_cli.process_identity import own_process_groups, release_process_groups, spawn_owned
+from terminal_backends.delegated_child_qos import background_prefix
+from terminal_backends.loop_oom_order import command_prefix
 
 
 class ProcessOwnershipMixin:
@@ -36,6 +38,12 @@ class ProcessOwnershipMixin:
 
         return not (_IS_WINDOWS or persist_on_release or self._jobs_outlive_host
                     or is_worker_process() or _is_supervised_gateway_process())
+
+    @staticmethod
+    def _shell_prefix() -> list[str]:
+        """What a job's shell starts under. Neither part meets the systemd scope of ``_scope_argv``, which only a
+        supervised gateway uses: one is Darwin's (t_ba9c58b0), the other a kanban loop's (t_541afab7)."""
+        return [*background_prefix(), *command_prefix()]
 
     def _spawn_job(self, session: Any, argv: list[str], persist_on_release: bool, **popen_kwargs) -> subprocess.Popen:
         """Start a pipe job in its own session, owned unless ``_owns_job`` says it must outlive us."""
