@@ -68,11 +68,10 @@ def _executions_mode() -> str:
     variables and context flags. ``shadow``: the same, and log where ``agent.execution`` differs. ``on``:
     ``agent.execution``. The values are entered in every mode, so the switch can change while a process runs."""
     try:
-        from hermes_cli.record_switch import profile_mode
-        from hermes_constants import get_hermes_home
+        from hermes_cli.record_switch import active_mode
     except ImportError:  # a trimmed install
         return "off"
-    return profile_mode("executions", get_hermes_home())
+    return active_mode("executions")
 
 
 def _answer(old: Callable[[], _T], new: Callable[[], _T]) -> _T:

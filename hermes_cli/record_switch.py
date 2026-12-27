@@ -17,8 +17,10 @@ An absent, unreadable or unknown value is ``off``. A YAML boolean is not a mode:
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping
 
@@ -96,6 +98,24 @@ def profile_mode(name: str, home: Path) -> Mode:
     if name not in PROFILE_NAMES:
         raise KeyError(f"unknown profile record switch {name!r}")
     return _read(home / "config.yaml", _profile_config)[name]
+
+
+def active_mode(name: str) -> Mode:
+    """:func:`profile_mode` of the active profile, as this process may read its config: a managed worker keeps the
+    config it was started with, and ``--ignore-user-config`` reads none."""
+    from agent import safe_worker_policy
+    from hermes_cli.config_backend import user_config_ignored
+    from hermes_constants import get_hermes_home
+
+    policy = safe_worker_policy._policy   # not worker_config_snapshot(): it raises in a forked child
+    if policy is not None:
+        return _frozen(policy.config_json)[name]
+    return "off" if user_config_ignored() else profile_mode(name, get_hermes_home())
+
+
+@lru_cache(maxsize=1)
+def _frozen(config_json: str) -> Mapping[str, Mode]:
+    return _parse(json.loads(config_json).get("records"))
 
 
 def _profile_config(path: Path) -> Any:

@@ -2289,11 +2289,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # <kanban.workspaces_root>/.templates; refresh keeps a template in every root.
         "templates_roots": [],
     },
-    # Typed card records (hermes_cli/record_switch.py), one switch per record: off | shadow | on, read from the board
-    # owner's (root) config.yaml. off writes nothing. shadow writes rows and a failed row never fails the board write.
-    # on: a failed row fails the board write. Quote 'on': YAML reads a bare on as true, which is off here.
-    # executions writes no row and is read from each profile's own config.yaml: whether agent/delegation_context.py
-    # answers "is this the card's worker?" from the environment (off), compares agent/execution.py (shadow), or uses it.
+    # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
+    # prs: the board owner's (root) config.yaml; shadow writes rows; on: a failed row also fails the board write.
+    # executions: each profile's own; which of its two answers agent/delegation_context.py gives (shadow: logs both).
     "records": {"prs": "off", "executions": "off"},
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per

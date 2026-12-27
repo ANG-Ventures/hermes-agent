@@ -29,9 +29,9 @@ def clean(monkeypatch, tmp_path):
     for key in (*dc.KANBAN_ENV_KEYS, dc.DELEGATED_CHILD_ENV_MARKER, "HERMES_SESSION_ID"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr(ex, "_PROCESS", ex._UNKNOWN)
-    monkeypatch.setattr(ex, "_OWNER_PID", None)
-    monkeypatch.setattr(dc, "_LOGGED_MISMATCHES", set())
+    monkeypatch.setattr(ex, "_PROCESS", ex._UNKNOWN, raising=False)
+    monkeypatch.setattr(ex, "_OWNER_PID", None, raising=False)
+    monkeypatch.setattr(dc, "_LOGGED_MISMATCHES", set(), raising=False)
     return monkeypatch
 
 
@@ -271,3 +271,16 @@ def test_the_switch_is_the_active_profiles_and_no_board_record(clean, tmp_path):
         assert dc.owned_kanban_task() == "t_1"
     finally:
         reset_hermes_home_override(token)
+
+
+def test_a_process_that_may_not_read_the_profiles_config_does_not(clean):
+    from agent import safe_worker_policy as policy
+
+    clean.setenv("HERMES_KANBAN_TASK", "t_1")
+    _switch("on")
+    clean.setenv("HERMES_IGNORE_USER_CONFIG", "1")
+    assert dc.owned_kanban_task() == "t_1"
+    clean.delenv("HERMES_IGNORE_USER_CONFIG")
+    for frozen, answer in (("{}", "t_1"), ('{"records": {"executions": "on"}}', "")):  # a managed worker's own copy
+        clean.setattr(policy, "_policy", policy._SafeWorkerPolicy(os.getpid(), False, False, frozen))
+        assert dc.owned_kanban_task() == answer

@@ -29,6 +29,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from agent.execution import enter_process, from_process_env
 from tools.delegation_store import spill
 
 logger = logging.getLogger("tools.delegation_unit_worker")
@@ -372,7 +373,6 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     """The runner body. ``runner_factory`` / ``parent_factory`` are test seams. ``code_moved``: the refusal
     ``delegation_code_pin.pin_code`` returned; the unit fails once with it and no parent or child is built."""
     from agent.delegation_context import claim_kanban_worker_authority
-    from agent.execution import enter_process, from_process_env
     from tools import async_delegation_store as store
 
     claim_kanban_worker_authority()

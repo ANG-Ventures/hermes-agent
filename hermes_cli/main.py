@@ -510,9 +510,7 @@ os.environ.pop("HERMES_GH_LANE", None)
 # is ever authorized. Ordinary nested `hermes` processes started later from
 # that worker inherit a pid that is not theirs and are refused.
 #
-# Best-effort by design: a trimmed install without the agent package must still
-# start a normal CLI. Absent the marker the predicate fails open, so this is a
-# no-op for every non-worker invocation.
+# Best-effort: a trimmed install without the agent package must still start a CLI.
 # ---------------------------------------------------------------------------
 try:
     from agent.delegation_context import claim_kanban_worker_authority
