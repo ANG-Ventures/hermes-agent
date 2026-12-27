@@ -348,6 +348,10 @@ class Placed:
         self.asked.append(turn)
         return {"host": "host-a", "epoch": 1, **self.result}
 
+    @staticmethod
+    def gateway_only(_home, _session_id, has_history):
+        return has_history
+
 
 def off_host(tmp_path, monkeypatch, placed, history=(), model_choice=None, channel=None, config=None, pin="host-a",
              **turn):
@@ -383,7 +387,7 @@ def test_a_turn_refused_before_it_ran_is_recorded_as_failed_and_the_chat_still_g
     from fabric.session.stub import HostUnavailable
     from gateway.session_results import execution_result
 
-    class Refuses:
+    class Refuses(Placed):
         async def run(self, *_a, **_k):
             raise HostUnavailable("host-a has not confirmed that it stopped this chat. Nothing ran.")
 
@@ -397,7 +401,7 @@ def test_a_turn_refused_before_it_ran_is_recorded_as_failed_and_the_chat_still_g
         assert captured["result"]["failed"] is True and captured["result"]["completed"] is False
         assert captured["result"]["error"] == result["final_response"]
         return result["final_response"]
-    assert "Nothing ran" in recorded(placed=Refuses())
+    assert "Nothing ran" in recorded(placed=Refuses({}))
     assert "`/model`" in recorded(placed=Placed({}), model_choice={"model": "b", "provider": "x"})
     assert "terminal backend" in recorded(placed=Placed({}), config={"terminal": {"backend": "docker"}})
 
@@ -1581,14 +1585,14 @@ class Rig:
                 continue
         pytest.fail(f"{host} was never granted; the last ask: {self.coord.asked[-1]}, the row: {self.coord.row}")
 
-    def command(self, args, session_id=SID):
+    def command(self, args, session_id=SID, has_history=False):
         from gateway import slash_host
         return slash_host.run(
             args, store=self.store, session_key=self.key, config=self.config,
             host_id=lambda name: (True, name if name.startswith("host-") else None),
             running_on=lambda _key: self.hosts.where(session_id, self.tmp) or "the-gateway",
             force=lambda key: self.hosts.force_local(key, session_id, self.tmp), unforce=self.hosts.unforce,
-            ran_here=lambda _key: self.hosts.ran_here(session_id, self.tmp))
+            outlook=lambda _key: slash_host.outlook_of(self.hosts, session_id, self.tmp, has_history))
 
 
 REFUSED = {"failed": True, "error": "UnpushedRows"}     # the process's own word that the turn did not start
@@ -1755,7 +1759,7 @@ def test_a_turn_that_was_sent_is_not_said_to_have_run_nothing(tmp_path, monkeypa
                 raise BrokenPipeError()
             sent(message)
         there.send = send
-        result = await rig.message("host-b", cancelled=lambda: True)
+        result = await rig.message("host-b", cancelled=lambda: bool(there.sent))    # stopped once it was sent
         assert result["failed"] is True and "the connection to host-b ended" in result["error"]
     asyncio.run(run())
 

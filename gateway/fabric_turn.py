@@ -108,6 +108,8 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     still_current = runner._run_still_current_fn(session_key, run_generation)
     try:
         pinned = on and await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host)
+        if pinned:      # before any refusal: a message that is refused before it ran is not history
+            has_history = await asyncio.to_thread(session_hosts(runner).gateway_only, home, session_id, has_history)
         if pinned and _refusal(config):
             return _refused(runner, _refusal(config))
         if pinned and _has_model_choice(runner, session_key, source):
@@ -157,11 +159,15 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             **{name: result[name] for name in ("failed", "completed", "error", "failure_reason") if result.get(name) is not None}}
 
 
+def spoken(history: Any) -> bool:
+    """Whether the gateway's transcript of a chat holds a message of the user or the model."""
+    return any(row.get("role") in ("user", "assistant") for row in history or ())
+
+
 async def run_off_host(runner: Any, *, history: list, event_message_id: Optional[str], scheduled_heartbeat: bool,
                        channel_prompt: Optional[str] = None, **turn: Any) -> Optional[dict[str, Any]]:
     """The turn's result when it ran on the pinned pool host or through the proxy; None when it runs here."""
-    spoken = any(row.get("role") in ("user", "assistant") for row in history or ())
-    placed = await _on_pinned_host(runner, has_history=spoken, channel_prompt=channel_prompt, **turn)
+    placed = await _on_pinned_host(runner, has_history=spoken(history), channel_prompt=channel_prompt, **turn)
     if placed is not None or not runner._get_proxy_url():
         return placed
     return await runner._run_agent_via_proxy(history=history, event_message_id=event_message_id,

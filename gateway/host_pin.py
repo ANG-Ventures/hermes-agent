@@ -41,6 +41,8 @@ _RETRY_FIRST_S, _RETRY_MAX_S = 2.0, 15.0
 PLACED_FILE = "fabric-placed.json"
 #: In ``PLACED_FILE``, and what ``SessionHosts.where`` answers: placed once, left its computer, on none since.
 LEFT = "(left)"
+#: In ``PLACED_FILE``: pinned before its first message, and no turn of it ran anywhere since.
+FRESH = "(new)"
 
 
 #: ``PLACED_FILE`` as it was found when it could not be read: moved aside, and the placed file starts empty.

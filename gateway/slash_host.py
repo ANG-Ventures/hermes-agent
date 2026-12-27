@@ -32,6 +32,9 @@ _NEXT = "It applies from the next message; a running turn is not moved."
 _RAN_HERE = ("The next message will be refused: this conversation ran in the gateway since it last ran on a pool "
              "computer, and those messages are not in the central copy. `/host clear` runs it here; `/new` starts "
              "a conversation that can be pinned.")
+_BEFORE = ("The next message will be refused: this conversation has messages that ran in the gateway before it was "
+           "pinned, and they are not in the central copy. `/host clear` runs it here; `/new` starts a conversation "
+           "that can be pinned.")
 _NOWHERE = ("On no computer: its pool computer confirmed that it stopped this conversation, and no turn of it ran "
             "since.")
 UNREADABLE = "The stored host pin for this conversation cannot be read. `/host clear` removes it."
@@ -56,6 +59,25 @@ def this_host(_session_key: str = "") -> str:
     return fleet_host_id(name)[1] or fleet_host_id(short)[1] or short
 
 
+class Outlook(NamedTuple):
+    """What the hand-over will do with the conversation's next message, as far as it is decided already."""
+    refused: str = ""           # why a pinned message will be refused: "since", "before" (``refused_next``), or ""
+    wait_s: float = 0.0         # an unpinned message is refused for this long yet: the placed file was lost
+    sent_only: bool = False     # a turn was sent to the computer it is on, which has not confirmed it yet
+    far: Optional[str] = None   # the pool computer it is on: asked to stop before the conversation runs elsewhere
+
+
+def outlook_of(hosts: Any, session_id: str, home: Any, has_history: bool) -> Outlook:
+    """The outlook of a conversation, read where the hand-over itself reads: *hosts* (the gateway's
+    ``SessionHosts``, None while the profile never placed a chat) and whether the gateway's transcript of it
+    holds messages (*has_history*)."""
+    if hosts is None:       # nothing was ever placed: only its own messages can keep a chat from a pin
+        return Outlook(refused="before" if has_history else "")
+    far = hosts.where(session_id, home)
+    return Outlook(hosts.refused_next(session_id, home, has_history), hosts.damaged_wait_s(session_id, home),
+                   hosts.sent_only(session_id), far if far != host_pin.LEFT else None)
+
+
 class _Call(NamedTuple):
     store: Any
     session_key: str
@@ -63,12 +85,17 @@ class _Call(NamedTuple):
     host_id: Callable[[str], tuple[bool, Optional[str]]]
     running_on: Callable[[str], str]
     force: Callable[[str], Optional[str]]
-    ran_here: Callable[[str], bool]
+    outlook: Callable[[str], Outlook]
+
+    def refusal(self) -> str:
+        """The line that says a pinned next message will be refused, or "" when it will not be."""
+        if host_pin.sessions_mode(self.config) != host_pin.FABRIC:
+            return ""
+        return {"since": _RAN_HERE, "before": _BEFORE}.get(self.outlook(self.session_key).refused, "")
 
     def next(self) -> str:
-        """What a new pin does at the next message: the move, or the refusal the placed file already decides."""
-        placed = host_pin.sessions_mode(self.config) == host_pin.FABRIC
-        return _RAN_HERE if placed and self.ran_here(self.session_key) else _NEXT
+        """What a new pin does at the next message: the move, or the refusal that is decided already."""
+        return self.refusal() or _NEXT
 
     def note(self) -> str:
         if host_pin.sessions_mode(self.config) == host_pin.FABRIC:
@@ -78,10 +105,20 @@ class _Call(NamedTuple):
 
 def _show(call: _Call) -> str:
     pin = host_pin.resolve(call.store, call.session_key, call.config)
-    where = call.running_on(call.session_key)
-    on = _NOWHERE if where == host_pin.LEFT else f"Running on {where}."
+    where, look = call.running_on(call.session_key), call.outlook(call.session_key)
+    if where == host_pin.LEFT:
+        on = _NOWHERE
+    elif look.sent_only:
+        on = (f"A turn was sent to {where}, which has not confirmed yet that it holds this conversation: until it "
+              f"answers, {where} is asked to stop before the conversation runs anywhere else.")
+    elif look.wait_s > 0 and not pin.host:
+        on = (f"The record of where this profile's chats ran could not be read, so the next message is refused for "
+              f"another {look.wait_s:.0f} s; after that it runs on {where}.")
+    else:
+        on = f"Running on {where}."
     if pin.host and pin.level:
-        return f"Pinned to {pin.host} (set for {_WHERE[pin.level]}). {on}{call.note()}"
+        refused = call.refusal()
+        return f"Pinned to {pin.host} (set for {_WHERE[pin.level]}). {on}{' ' + refused if refused else ''}{call.note()}"
     if pin.cleared:
         return f"No host pin: cleared for this chat. {on}{call.note()}"
     return f"No host pin. {on}{call.note()}"
@@ -91,7 +128,15 @@ def _clear(call: _Call, words: list[str], flags: set[str]) -> str:
     if words or flags - {"--chat", "--force"}:
         return USAGE
     host_pin.clear(call.store, call.session_key)
-    cleared = "Host pin cleared. This chat runs on any host. " + _NEXT
+    look = call.outlook(call.session_key)
+    if look.far:
+        cleared = (f"Host pin cleared. The next message asks {look.far} to stop this conversation and runs here once "
+                   f"{look.far} confirmed that; until then it is refused.")
+    elif look.wait_s > 0:
+        cleared = (f"Host pin cleared. The record of where this profile's chats ran could not be read, so the next "
+                   f"message is refused for another {look.wait_s:.0f} s; after that it runs here.")
+    else:
+        cleared = "Host pin cleared. This chat runs on any host. " + _NEXT
     if "--force" not in flags:
         return cleared
     far = call.force(call.session_key)
@@ -130,12 +175,12 @@ def run(args: str, *, store, session_key: str, config: Optional[Mapping[str, Any
         running_on: Optional[Callable[[str], str]] = None,
         force: Callable[[str], Optional[str]] = lambda _session_key: None,
         unforce: Callable[[str], Optional[str]] = lambda _session_key: None,
-        ran_here: Callable[[str], bool] = lambda _session_key: False) -> str:
+        outlook: Callable[[str], Outlook] = lambda _session_key: Outlook()) -> str:
     """Run ``/host <args>`` for *session_key* and return the reply. Blocking (two small store writes at most).
     ``host_id`` and ``running_on`` default to :func:`fleet_host_id` and :func:`this_host`; ``running_on`` answers
     ``host_pin.LEFT`` for a conversation on no computer. ``force`` lets the conversation run here without its pool
     computer's word, and answers that computer's name (None: it is on none); ``unforce`` withdraws that and answers
-    the computer it was for (None: there was none). ``ran_here``: the next pinned message will be refused."""
+    the computer it was for (None: there was none). ``outlook``: what the next message will do, so the reply says it."""
     tokens = str(args or "").split()
     flags = {t.lower() for t in tokens if t.startswith("--")}
     words = [t for t in tokens if not t.startswith("--")]
@@ -148,7 +193,7 @@ def run(args: str, *, store, session_key: str, config: Optional[Mapping[str, Any
         return given[-1]
 
     reply = _reply(_Call(store, session_key, config, host_id or fleet_host_id, running_on or this_host, forcing,
-                         ran_here), tokens, words, flags)
+                         outlook), tokens, words, flags)
     if withdrawn and not any(given):
         reply += f" The force for {withdrawn} is withdrawn; `/host clear --force` gives it again."
     return reply
@@ -213,9 +258,12 @@ class GatewayHostCommandMixin:
         def unforce(session_key: str) -> Optional[str]:     # the chat's force, whichever of its sessions it names
             return hosts.unforce(session_key) if hosts is not None else None
 
-        def ran_here(session_key: str) -> bool:
+        def outlook(session_key: str) -> Outlook:
+            from gateway.fabric_turn import spoken
             entry = store.entry_for(session_key)
-            return hosts is not None and entry is not None and hosts.ran_here(entry.session_id, home)
+            if entry is None:
+                return Outlook()
+            return outlook_of(hosts, entry.session_id, home, spoken(store.load_transcript(entry.session_id)))
         return await asyncio.to_thread(
             run, args, store=store, session_key=self._session_key_for_source(source), config=_load_gateway_config(),
-            running_on=running_on, force=force, unforce=unforce, ran_here=ran_here)
+            running_on=running_on, force=force, unforce=unforce, outlook=outlook)
