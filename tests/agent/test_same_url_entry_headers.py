@@ -54,6 +54,13 @@ def _lane(client):
     return dict(client.default_headers).get("X-Lane")
 
 
+def _auto_lane(runtime):
+    """The lane an ``auto`` auxiliary call given *runtime* sends on, with no turn runtime to fall back on."""
+    from agent import auxiliary_client as aux
+    aux.clear_runtime_main()
+    return _lane(aux.resolve_provider_client("auto", "m", main_runtime=runtime)[0])
+
+
 @pytest.mark.parametrize("lane", LANES)
 def test_main_and_auxiliary_clients_send_their_own_lanes_header(lanes, lane):
     from agent import auxiliary_client as aux
@@ -108,3 +115,45 @@ def test_a_name_without_an_entry_at_the_url_gets_no_siblings_headers(lanes, firs
     assert headers(URL, provider_name="far") == {}
     assert headers(URL, provider_name="custom:removed") == {}
     assert headers(URL)["X-Lane"] == headers(URL, provider_name="custom")["X-Lane"] == first
+
+
+@pytest.mark.parametrize("lane", LANES)
+def test_the_runtime_snapshots_of_a_session_name_its_lane(lanes, lane, monkeypatch):
+    """Compression, micro-compaction, auto-title and one-shots pass their own snapshot, which replaces the turn's."""
+    from agent import auxiliary_client as aux, title_generator, turn_context
+    from tui_gateway.session_registry import _main_runtime_from_agent
+
+    agent = _agent(lane)
+    sent = {}
+    monkeypatch.setattr(aux, "call_llm", lambda **kw: sent.update(kw) or (_ for _ in ()).throw(RuntimeError("stop")))
+    agent.context_compressor._micro_summarize_one("user: hi")
+    titled = {}
+    monkeypatch.setattr(title_generator, "maybe_auto_title", lambda *a, **kw: titled.update(kw))
+    agent._session_db, agent._session_db_created, agent.session_id = object(), True, "s1"
+    turn_context._maybe_title_session_at_turn_start(agent, [{"role": "user", "content": "hello"}])
+    snapshots = {"compression": agent.context_compressor._summary_main_runtime(), "micro": sent["main_runtime"],
+                 "title": titled["main_runtime"], "agent": agent._current_main_runtime(),
+                 "oneshot": _main_runtime_from_agent(agent)}
+    assert {name: _auto_lane(runtime) for name, runtime in snapshots.items()} == dict.fromkeys(snapshots, lane)
+
+
+@pytest.mark.parametrize("lane", LANES)
+def test_a_detached_compressor_summarises_on_the_lane_it_was_given(lanes, lane):
+    """``/compress`` on a cold session and ``/merge`` build a compressor with no agent."""
+    from agent.context_compressor import ContextCompressor
+
+    rt = _runtime(lane)
+    route = {k: rt[k] for k in ("provider", "requested_provider", "base_url", "api_key", "api_mode")}
+    assert _auto_lane(ContextCompressor("m", quiet_mode=True, **route)._summary_main_runtime()) == lane
+
+
+@pytest.mark.parametrize("lane", LANES)
+def test_a_named_entry_whose_url_implies_the_messages_wire_keeps_its_headers(lanes, lane, monkeypatch):
+    pytest.importorskip("anthropic")
+    from agent import auxiliary_client as aux
+
+    monkeypatch.setitem(globals(), "URL", "http://127.0.0.1:9/anthropic")
+    lanes(mode=None)
+    client = aux.resolve_provider_client(lane, "m")[0]
+    assert isinstance(client, aux.AnthropicAuxiliaryClient)
+    assert client._real_client._custom_headers["X-Lane"] == lane

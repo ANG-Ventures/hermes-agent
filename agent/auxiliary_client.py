@@ -5630,7 +5630,7 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
         logger.warning("resolve_provider_client: named custom provider %r has no base_url", provider)
         return None, None
     from hermes_cli.config import normalize_extra_headers
-    entry_headers = normalize_extra_headers(custom_entry.get("extra_headers"))
+    entry_headers, entry_name = normalize_extra_headers(custom_entry.get("extra_headers")), str(custom_entry.get("name") or provider)
     final_model = _normalize_resolved_model(
         req.model
         or custom_entry.get("model")
@@ -5671,7 +5671,7 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
     if entry_api_mode == "codex_responses":
         client = CodexAuxiliaryClient(client, final_model)
     else:
-        client = _wrap_transport(req, client, final_model, custom_base, custom_key)
+        client = _wrap_transport(req, client, final_model, custom_base, custom_key, entry_name)
     return _route_client(req, client, final_model)
 
 

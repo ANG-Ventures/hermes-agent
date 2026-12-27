@@ -2829,7 +2829,7 @@ class ContextCompressor(
         model_thresholds: dict[str, float] | None = None, threshold_tokens_cap: Any = None,
         proactive_prune_tokens: int = 0, proactive_prune_min_result_chars: int = 8000,
         proactive_prune_min_reclaim_tokens: int = 4096, min_tail_user_messages: int = 1, tail_mode: str = "lean",
-        custom_providers: list | None = None,
+        custom_providers: list | None = None, requested_provider: str = "",
     ):
         # Compression-threshold config for re-resolving the destination model's threshold on a model
         # switch / fallback (update_model → _config_percent_for). When None (older/direct callers)
@@ -2838,6 +2838,7 @@ class ContextCompressor(
         self._global_threshold_percent = global_threshold_percent
         self._per_model_builtins = per_model_builtins
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
+        self.requested_provider = requested_provider  # a detached compressor's entry; an agent's own wins
         # "lean" = small clamped tail + verbatim-user summary section; "legacy" = 0.20*window tail.
         self.tail_mode = tail_mode if tail_mode in ("legacy", "lean") else "lean"
         # Per-model context_length overrides live in custom_providers; without them deferred
@@ -3671,18 +3672,15 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         self._clear_compression_failure_cooldown()  # no cooldown — retry immediately
 
     def _summary_main_runtime(self) -> dict[str, Any]:
-        """The session's main route as ``call_llm(main_runtime=...)``.
-
-        One dict for every summary-path consumer, so a ``{provider: auto}``
-        fallback rung inherits the session's endpoint and key, not only its
-        provider/model.
-        """
+        """The session's main route as ``call_llm(main_runtime=...)``: one dict for every summary-path consumer,
+        so a ``{provider: auto}`` rung inherits the session's endpoint, key and entry name (its headers) too."""
+        owner = getattr(self, "_route_owner", None)
+        agent = owner() if callable(owner) else None
+        on_owner_route = agent is not None and (agent.provider, agent.base_url) == (self.provider, self.base_url)
         return {
-            "model": self.model,
-            "provider": self.provider,
-            "base_url": self.base_url,
-            "api_key": self.api_key,
-            "api_mode": self.api_mode,
+            "model": self.model, "provider": self.provider, "base_url": self.base_url,
+            "api_key": self.api_key, "api_mode": self.api_mode,
+            "requested_provider": getattr(agent if on_owner_route else self, "requested_provider", ""),
         }
 
     def _summary_refusal_call_route(self, route: dict[str, Any]) -> dict[str, Any]:
