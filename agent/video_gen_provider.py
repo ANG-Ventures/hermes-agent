@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from agent import provider_media
+from agent.only_model_endpoint import admit_model_client
 from agent.provider_base import CatalogProviderBase
 from agent.secret_scope import get_secret_str
 from utils.booleans import parse_bool_token
@@ -437,7 +438,7 @@ class OpenAICompatibleVideoGenProvider(VideoGenProvider):
         http_client = build_keepalive_http_client(client_kwargs["base_url"])
         if http_client is not None:
             client_kwargs["http_client"] = http_client
-        client = openai.OpenAI(**client_kwargs)
+        client = admit_model_client(openai.OpenAI(**client_kwargs))
         try:
             try:
                 video = self._create_and_poll(client, call_kwargs)
