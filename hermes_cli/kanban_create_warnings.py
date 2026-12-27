@@ -4,7 +4,7 @@
 ``skill_warning``: the assignee runs without the skills index (``agent.prompt_trim``, agent/prompt_trim.py), so the card
 is where its worker learns which skill it needs, and this one names none.
 ``operator_read_warning``: the body says ``operator-read: required`` with no reason, which holds only a PR that changes a
-kept path. With a reason it holds every PR of the card, so there is nothing to warn about.
+kept path; with a reason, the line says that every PR of the card is held (t_768e456e).
 ``output_warning``: a scratch card asks for files and names no place to keep them (t_0aab7067).
 """
 from __future__ import annotations
@@ -31,6 +31,9 @@ _ALWAYS_LOADED = "kanban-worker"
 OPERATOR_READ_WARNING = ("`operator-read: required` without a reason holds only a PR that changes a kept-class path "
                          "(hermes-home config/kept-classes.json); any other PR lands without your read. To hold it "
                          "whatever it changes, give the reason: `operator-read: required -- <why>`")
+# hermes-home#20858 (t_dba874db): the derived-approve tick holds the PR the first time it sees it open and not draft.
+OPERATOR_READ_HELD = ("`operator-read: required` with a reason: every PR of this card is held at first sight, whatever it "
+                      "changes, until an operator approves it")
 
 
 def _names_a_skill(body: str, skills: Iterable[str], home) -> bool:
@@ -79,8 +82,8 @@ def brief_warnings(workspace_kind: Optional[str], title: Optional[str], body: Op
 def create_warnings(task: Any) -> dict[str, str]:
     """``{key: warning}`` for ``task``, only the ones that apply."""
     body = task.body or ""
-    bare = REQUIRED_RE.search(body) and not NAMED_RE.search(body)
+    operator_read = OPERATOR_READ_HELD if NAMED_RE.search(body) else OPERATOR_READ_WARNING
     found = {"scope_warning": kb.inferred_scope_warning(task.body),
-             "operator_read_warning": OPERATOR_READ_WARNING if bare else None}
+             "operator_read_warning": operator_read if REQUIRED_RE.search(body) else None}
     return {**{key: text for key, text in found.items() if text},
             **brief_warnings(task.workspace_kind, task.title, task.body, task.assignee, task.skills)}

@@ -13,6 +13,7 @@ route, so it applies to the compression tip the next turn writes.
 """
 import asyncio
 
+from gateway.channel_pin import pick_refusal, pin_drops
 from persistence.core.errors import AuthorityRefusal
 
 CHAT_PICKS = frozenset({'model', 'reasoning'})
@@ -59,6 +60,8 @@ async def _pick_model(authority, owner, live, payload, row):
     # still belongs to that provider, as the record step below reads it.
     ctx.apply_override(runner._session_model_override(live.route)
                        or runner.session_store.get_model_override(live.route) or {})
+    if refusal := pick_refusal(runner, live.source):
+        raise AuthorityRefusal('model_resolution_failed', detail=refusal)
     # The slash-command wrapper formats failures as text and drops the resolved provider.
     if error := _model_switch_skew_guard():
         raise AuthorityRefusal('model_resolution_failed', detail=error)
@@ -145,6 +148,8 @@ def _messaging_route(runner, live):
     if channel is not None:
         model, provider = channel.model or model, channel.provider or provider
     override = runner._session_model_override(live.route) or runner.session_store.get_model_override(live.route) or {}
+    if pin_drops(channel, override):
+        override = {}
     model = override.get('model') or model
     provider = override.get('provider') or provider
     # A channel or session provider without an explicit endpoint uses its own default.

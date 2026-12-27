@@ -94,6 +94,18 @@ def test_create_warns_once_that_a_line_without_a_reason_holds_only_kept_paths(op
     assert all("`operator-read: required -- <why>`" in ln for ln in lines)
 
 
+@pytest.mark.parametrize("body,said", [
+    (REQUIRED, 0),
+    ("operator-read: required -- live credentials\n", 1),
+    ("operator-read: required \u2014 live credentials\n", 1),
+    (NOT_NEEDED, 0),
+])
+def test_create_says_once_that_a_line_with_a_reason_holds_every_pr(operator, capsys, body, said):
+    """t_768e456e: hermes-home#20858 holds every PR of such a card the first time it is seen."""
+    assert _create(body, "daedalus") == 0
+    assert capsys.readouterr().err.count("held at first sight") == said
+
+
 @pytest.mark.parametrize("body", [
     NEITHER,
     BOTH,

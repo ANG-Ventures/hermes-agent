@@ -54,12 +54,18 @@ def _active_turn_holders(agent, home):
 
 
 def _claim_turn_id(agent, turn_id: str) -> None:
-    """Supplied ids are single-use per profile, even without telemetry or a session lease."""
+    """Supplied ids are single-use per profile, even without telemetry or a session lease.
+
+    A claim is kept for ``RETRY_HORIZON_S`` (7 days), the longest an exact retry is honoured. An unrefreshed
+    lease ends far sooner (``LEASE_TTL_SECONDS``), and a turn still running past the horizon keeps its id
+    refused through the lease check below, whatever the claim table forgot."""
     import sqlite3
+    import time
     from contextlib import closing
 
     from hermes_constants import get_hermes_home
     from agent.fallback_sticky_store import default_db_path
+    from persistence.authority.vocabulary import RETRY_HORIZON_S
 
     if not isinstance(turn_id, str) or not turn_id.strip():
         raise ValueError("turn_id must be a nonblank string")
@@ -68,9 +74,18 @@ def _claim_turn_id(agent, turn_id: str) -> None:
     # A check of the lease alone races admission in a second process and
     # misses other sessions. Reserve before publishing the id to any hook.
     with closing(sqlite3.connect(home / "supplied-turn-ids.db")) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS claimed (id TEXT PRIMARY KEY)")
-        if not db.execute("INSERT OR IGNORE INTO claimed VALUES (?)", (turn_id,)).rowcount:
-            raise DuplicateTurnIdError("turn_id already used")
+        now = time.time()
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS claimed (id TEXT PRIMARY KEY, claimed_at REAL)")
+        if "claimed_at" not in {row[1] for row in db.execute("PRAGMA table_info(claimed)")}:
+            # Claims from before the column have no age: they start their horizon now.
+            db.execute("ALTER TABLE claimed ADD COLUMN claimed_at REAL")
+            db.execute("UPDATE claimed SET claimed_at = ?", (now,))
+        db.execute("DELETE FROM claimed WHERE claimed_at < ?", (now - RETRY_HORIZON_S,))
+        claimed = db.execute("INSERT OR IGNORE INTO claimed VALUES (?, ?)", (turn_id, now)).rowcount
+    # Outside the transaction: a refusal must not roll back the migration or the expiry above.
+    if not claimed:
+        raise DuplicateTurnIdError("turn_id already used")
     # Commit first: even a legacy lease or ledger refusal consumes the id.
     holders = _active_turn_holders(agent, home)
     if any(f":turn={turn_id}:platform=" in holder for holder in holders or ()):
