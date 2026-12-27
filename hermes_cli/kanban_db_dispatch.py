@@ -3715,6 +3715,8 @@ def _set_worker_pid(
             )
         _kb._append_event(conn, task_id, "spawned", spawn_payload, run_id=run_id)
         _write_placement(conn, task_id, run_id, placement)
+    from hermes_cli.kanban_headroom import report_started
+    report_started(conn, task_id, run_id, json.loads(authorization[0]) if authorization is not None else None)
     return True
 
 
@@ -4470,14 +4472,8 @@ def _book_local_start(conn: sqlite3.Connection, claimed: Task) -> Optional[str]:
         raise door.DoorHeld("run already authorized; reconcile original start")
     from hermes_cli import kanban_headroom as _kh
     from hermes_cli.fleet_placement import placement as _placement
-    # Prism b9b45a76cc17: a kanban kind pause on this host (or scope all) refuses a local start like a pool take,
-    # whatever the LoadGate or KANBAN_LOCAL_LEDGER said; an unreadable kinds.json refuses too (fail closed)
-    try:
-        paused = _kh.local_kind_pause()
-    except _placement.PlacementError as exc:
-        raise LocalLedgerUnavailable(f"local start refused: kind pause unreadable: {exc}") from exc
     from hermes_cli import studio_agent_pause as _sap
-    paused = paused or _sap.wait_reason()       # it began between the tick's fence and this start
+    paused = _sap.wait_reason()       # it began between the tick's fence and this start
     if paused:
         raise LocalLedgerUnavailable(f"local start refused: {paused}")
     if not local_ledger_enabled():
