@@ -1,0 +1,109 @@
+"""Which old quick snapshots ``hermes update`` may delete.
+
+The property, whole. During ``hermes update`` a snapshot is deleted only if its manifest was read whole, parses, and
+says exactly once that this snapshot is an automatic pre-update snapshot with no user label. Anything else (unreadable,
+malformed, a duplicated or conflicting flag, a person's label, a field missing or of the wrong type) is kept and named in
+the output. Nothing in pruning or its logging can stop the new snapshot from being taken or lose its id.
+
+Known limits, accepted rather than handled:
+
+- The manifest is trusted once it is well formed. An edit that leaves it valid and automatic is believed, and so is
+  one made between the read and the delete.
+- A snapshot an update took before manifests recorded ``rotated`` (2026-12-26) cannot be told from one a person labelled
+  ``pre-update``, so it is kept and named by every update until ``/backup snapshot prune`` or a person removes it.
+- A delete that fails part way leaves a partial snapshot. It is named, and the next update decides on what is left of it.
+- A line the screen refuses goes to the log; if the log refuses it too, it is lost. Nothing extra is deleted.
+- This covers pruning only: a screen or log that fails while the snapshot is still being copied can still fail it.
+- Only an ``Exception`` is contained: Ctrl-C or a kill during the prune still ends the update.
+- The prunes a person asks for (``/backup snapshot prune``, and the newest-20 rule after a manual snapshot) go by age
+  alone and do not read manifests.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+# Every field ``create_quick_snapshot`` writes, with the exact type an automatic snapshot has there.
+_FIELDS = {"id": str, "timestamp": str, "label": str, "rotated": bool, "file_count": int, "total_size": int,
+           "files": dict, "failed_dbs": list, "oversized_skipped": list}
+
+
+@contextmanager
+def contained(root: Path) -> Iterator[None]:
+    """Run a prune step whose failure, or whose failure to log that failure, must not reach the snapshot."""
+    try:
+        yield
+    except Exception:
+        with suppress(Exception):  # a logging handler can raise too, e.g. on a closed stderr
+            logger.warning("Snapshot prune stopped in %s", root, exc_info=True)
+
+
+def _say(line: str) -> None:
+    try:
+        print(line)
+    except Exception:
+        with suppress(Exception):
+            logger.warning("Could not print: %s", line.strip())
+
+
+def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found = dict(pairs)
+    if len(found) != len(pairs):  # json keeps the last of a repeated key and drops the contradiction
+        raise ValueError("a key appears twice")
+    return found
+
+
+def why_kept(snap_dir: Path, label: str | None) -> str | None:
+    """Why an update must keep ``snap_dir``; None only when its manifest proves an update took it under ``label``."""
+    manifest = snap_dir / "manifest.json"
+    try:
+        if not manifest.is_file():  # also keeps a pipe from blocking the read
+            return "manifest.json is missing"
+        meta = json.loads(manifest.read_text(encoding="utf-8-sig"), object_pairs_hook=_once)
+    except OSError:
+        return "manifest.json cannot be read"
+    except (ValueError, RecursionError):  # RecursionError: nested too deep to parse
+        return "manifest.json is damaged"
+    if not isinstance(meta, dict):
+        return "manifest.json is damaged"
+    if meta.get("rotated") is False:
+        return "taken by hand"
+    if "rotated" not in meta:
+        return "manifest.json does not say an update took it"
+    if any(type(meta.get(field)) is not kind for field, kind in _FIELDS.items()):
+        return "manifest.json is damaged"
+    if meta["label"] != label:
+        return "it has another label"
+    if meta["id"] != snap_dir.name:
+        return "renamed or copied"
+    return None
+
+
+def prune_automatic_snapshots(root: Path, new_id: str, label: str | None, keep: int) -> None:
+    """Delete the oldest automatic ``label`` snapshots so ``keep`` remain, counting ``new_id``, which is never deleted."""
+    automatic, kept, pruned = [], [], []
+    for snap in sorted(root.iterdir(), key=lambda p: p.name, reverse=True):
+        if snap.name == new_id or snap.name.startswith(".") or snap.name.endswith(".partial") or not snap.is_dir():
+            continue
+        if reason := why_kept(snap, label):
+            kept.append(f"{snap.name} ({reason})")
+        else:
+            automatic.append(snap)
+    for snap in automatic[max(keep - 1, 0):]:
+        try:
+            shutil.rmtree(snap)
+            pruned.append(snap.name)
+        except Exception as exc:
+            kept.append(f"{snap.name} (could not delete it: {exc})")
+    if kept:
+        _say(f"  Kept snapshot(s) in {root}: {', '.join(kept)}")
+    if pruned:
+        _say(f"  Pruned older {label} snapshot(s): {', '.join(pruned)} in {root}")

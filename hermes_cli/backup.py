@@ -32,6 +32,7 @@ from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import (
     _SAFE_COPY_BASE_BUDGET_S, _SAFE_COPY_BUDGET_PER_GB_S, _SAFE_COPY_STALL_DEADLINE_S, _safe_copy_budget_s, _safe_copy_db)
+from hermes_cli.backup_snapshot_prune import contained, prune_automatic_snapshots
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
 from hermes_cli.profiles_initialization import is_profile_staging
@@ -1961,7 +1962,7 @@ def _create_quick_snapshot_locked(
     """Create a quick state snapshot of critical files.
 
     Copies STATE_FILES to a timestamped directory under state-snapshots/, then
-    prunes (:func:`_rotate_quick_snapshots`).
+    prunes older ones (:mod:`hermes_cli.backup_snapshot_prune` states the rule for updates).
 
     Args:
         max_file_size: When set, individual files larger than this many bytes
@@ -2015,7 +2016,8 @@ def _create_quick_snapshot_locked(
     if os.name != "nt":
         os.chmod(root, 0o700)
     staging_dir.mkdir(mode=0o700, exist_ok=False)
-    _sweep_stale_partials(root)  # runs even when this snapshot ends incomplete and skips the prune
+    with contained(root):  # runs even when this snapshot ends incomplete and skips the prune
+        _sweep_stale_partials(root)
     logger.info("quick snapshot phase=copy status=started id=%s", snap_id)
 
     manifest: dict[str, int] = {}  # rel_path -> file size
@@ -2171,33 +2173,20 @@ def _create_quick_snapshot_locked(
     # a published snapshot, so its files must not read back as zeros after a crash).
     publish_private_tree(staging_dir, snap_dir)
 
-    # #68805 review: skip pruning when a present DB failed to capture OR was skipped for size — either way
-    # the snapshot is incomplete and the older snapshot may contain the only recoverable database.
-    if not (failed_dbs or oversized_skipped):
-        _rotate_quick_snapshots(root, label, keep)
-    else:
-        if oversized_skipped:
-            print(
-                "  ⚠ Skipping snapshot prune: DB file(s) skipped for size: "
-                + ", ".join(oversized_skipped)
-            )
-            logger.warning(
-                "Quick snapshot skipped oversized DB file(s): %s",
-                ", ".join(oversized_skipped),
-            )
-        logger.warning(
-            "Skipping snapshot prune because %d DB(s) failed to capture "
-            "and/or %d were oversized — preserving older snapshots as "
-            "recovery source",
-            len(failed_dbs), len(oversized_skipped),
-        )
-
-    logger.info(
-        "quick snapshot phase=copy status=complete id=%s files=%d bytes=%d",
-        snap_id,
-        len(manifest),
-        sum(manifest.values()),
-    )
+    with contained(root):  # the snapshot is saved: nothing from here on may lose its id
+        # #68805 review: skip pruning when a present DB failed to capture OR was skipped for size — either way
+        # the snapshot is incomplete and the older snapshot may contain the only recoverable database.
+        if failed_dbs or oversized_skipped:
+            if oversized_skipped:
+                print("  ⚠ Skipping snapshot prune: DB file(s) skipped for size: " + ", ".join(oversized_skipped))
+            logger.warning("Skipping snapshot prune: DB(s) failed to capture: %s; oversized: %s — preserving older "
+                           "snapshots as recovery source", failed_dbs, oversized_skipped)
+        elif keep is None:
+            _prune_quick_snapshots(root)
+        else:  # an explicit ``keep`` is an automatic rotation: it must never delete a person's snapshot
+            prune_automatic_snapshots(root, snap_id, label, keep)
+        logger.info("quick snapshot phase=copy status=complete id=%s files=%d bytes=%d",
+                    snap_id, len(manifest), sum(manifest.values()))
     return snap_id
 
 
@@ -2792,22 +2781,10 @@ def _sweep_stale_partials(root: Path, max_age_s: float = _QUICK_PARTIAL_MAX_AGE_
     return deleted
 
 
-def _in_rotation(snap_dir: Path, label: str) -> bool:
-    """Whether an automatic rotation took ``snap_dir`` under ``label``. Manifests from before ``rotated``
-    existed are judged by label alone; a missing or damaged one is not ours to delete, so it is kept and named."""
-    with suppress(OSError, ValueError, AttributeError, RecursionError):  # RecursionError: nested too deep to parse
-        meta = json.loads((snap_dir / "manifest.json").read_text(encoding="utf-8-sig"))
-        if isinstance(rotated := meta.get("rotated", True), bool):  # the text "false" is damage, not a yes
-            return rotated and meta.get("label") == label
-    print(f"  Kept snapshot {snap_dir.name} in {snap_dir.parent}: its manifest.json is missing or damaged")
-    return False
-
-
-def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP, own_label: Optional[str] = None) -> list[str]:
-    """Remove the oldest quick snapshots beyond ``keep`` (only ``own_label``'s rotation when given); return their ids."""
+def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> list[str]:
+    """Remove the oldest quick snapshots beyond ``keep``, whoever took them; return their ids."""
     _sweep_stale_partials(root)  # staging dirs from killed runs, not in the returned ids
-    dirs = _newest_first(root, lambda d: d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".partial")
-                         and (own_label is None or _in_rotation(d, own_label)))
+    dirs = _newest_first(root, lambda d: d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".partial"))
     deleted = []
     for d in dirs[keep:]:
         try:
@@ -2816,18 +2793,6 @@ def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP, own_labe
         except OSError as exc:
             logger.warning("Failed to prune snapshot %s: %s", d.name, exc)
     return deleted
-
-
-def _rotate_quick_snapshots(root: Path, label: Optional[str], keep: Optional[int]) -> None:
-    """Prune after a snapshot; never raises, so the caller always gets the new one's id. An explicit ``keep`` covers only
-    the caller's own and says which (``hermes update`` must never delete a person's); the default, the directory."""
-    try:
-        if keep is None:
-            _prune_quick_snapshots(root)
-        elif pruned := _prune_quick_snapshots(root, keep=keep, own_label=label):
-            print(f"  Pruned older {label} snapshot(s): {', '.join(pruned)} in {root}")
-    except Exception:
-        logger.warning("Snapshot prune stopped in %s", root, exc_info=True)
 
 
 def prune_quick_snapshots(keep: int = _QUICK_DEFAULT_KEEP, hermes_home: Optional[Path] = None) -> int:

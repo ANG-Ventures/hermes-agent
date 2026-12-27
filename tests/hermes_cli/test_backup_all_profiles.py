@@ -2,6 +2,7 @@
 
 import io
 import json
+import logging
 import re
 from argparse import Namespace
 from pathlib import Path
@@ -101,106 +102,187 @@ class TestAllProfileSnapshots:
         assert "sparks" in result and "work" not in result
 
 
-def test_update_prunes_only_its_own_snapshots(profiles, monkeypatch, capsys):
-    """An update once deleted three snapshots a person had named (t_2096f58d)."""
+def _update(home, monkeypatch):
     from hermes_cli.update_cmd import _run_pre_update_backup
 
-    monkeypatch.setenv("HERMES_HOME", str(profiles["default"]))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    return _run_pre_update_backup(Namespace(no_backup=False, backup=False))
+
+
+def _automatic(home: Path) -> str:
+    return backup.create_quick_snapshot(label="pre-update", hermes_home=home, keep=9)
+
+
+def test_update_prunes_only_its_own_snapshots(profiles, monkeypatch, capsys):
+    """An update once deleted three snapshots a person had named (t_2096f58d)."""
     kept, pruned = {}, {}
     for home in profiles.values():
         # "pre-update" here is the update's own label typed by a person; None is an unnamed manual snapshot.
         kept[home] = {backup.create_quick_snapshot(label=label, hermes_home=home)
-                      for label in ("before-port", "before-port-b", "before-update", "pre-update", None)}
-        # Taken by an update from before manifests recorded ``rotated``.
-        old = backup.create_quick_snapshot(label="pre-update", hermes_home=home, keep=9)
-        manifest = home / "state-snapshots" / old / "manifest.json"
-        meta = json.loads(manifest.read_text(encoding="utf-8"))
-        meta.pop("rotated", None)
-        manifest.write_text(json.dumps(meta), encoding="utf-8")
-        pruned[home] = {old, backup.create_quick_snapshot(label="pre-update", hermes_home=home, keep=9)}
+                      for label in ("before-port", "before-update", "pre-update", None)}
+        pruned[home] = {_automatic(home), _automatic(home)}
     capsys.readouterr()
 
-    new = _run_pre_update_backup(Namespace(no_backup=False, backup=False))
+    new = _update(profiles["default"], monkeypatch)
 
-    out = capsys.readouterr().out
+    lines = capsys.readouterr().out.splitlines()
     for home in profiles.values():
         root = home / "state-snapshots"
         left = {p.name for p in root.iterdir()}
         assert kept[home] < left and len(left - kept[home]) == 1
         assert not left & pruned[home]
-        line = next(ln for ln in out.splitlines() if ln.endswith(f" in {root}"))
-        assert all(snap_id in line for snap_id in pruned[home])
+        gone = next(ln for ln in lines if ln.startswith("  Pruned older") and ln.endswith(f" in {root}"))
+        assert all(snap_id in gone for snap_id in pruned[home])
+        named = next(ln for ln in lines if ln.startswith(f"  Kept snapshot(s) in {root}:"))
+        assert all(f"{snap_id} (" in named for snap_id in kept[home])
     assert (profiles["default"] / "state-snapshots" / new).is_dir()
 
 
-@pytest.mark.parametrize("damage", [b'{"label": "pre-upd', b"\xff\xfe\x80", b"[]", b"[" * 200_000, None],
-                         ids=["truncated", "not-utf8", "not-an-object", "nested-too-deep", "missing"])
-def test_damaged_old_manifest_is_named_and_does_not_stop_the_update_snapshot(profiles, monkeypatch, capsys, damage):
-    from hermes_cli.update_cmd import _run_pre_update_backup
-
-    monkeypatch.setenv("HERMES_HOME", str(profiles["default"]))
-    damaged, good = {}, {}
-    for home in profiles.values():
-        root = home / "state-snapshots"
-        old = [backup.create_quick_snapshot(label="pre-update", hermes_home=home, keep=9) for _ in range(3)]
-        damaged[root], good[root] = old[1], {old[0], old[2]}
-        manifest = root / old[1] / "manifest.json"
-        manifest.unlink()
-        if damage is not None:
-            manifest.write_bytes(damage)
-    capsys.readouterr()
-
-    new = _run_pre_update_backup(Namespace(no_backup=False, backup=False))
-
-    lines = capsys.readouterr().out.splitlines()
-    assert new and not any("FAILED" in ln for ln in lines)
-    for root, snap_id in damaged.items():
-        left = {p.name for p in root.iterdir()}
-        assert snap_id in left and not left & good[root] and len(left) == 2
-        assert [ln for ln in lines if ln.startswith(f"  Kept snapshot {snap_id} in {root}:")]
+def _field(**changes):
+    return lambda meta: json.dumps({**meta, **changes}).encode()
 
 
-@pytest.mark.parametrize("rotated", ["false", "no", 1, [False]])
-def test_unclear_rotation_flag_keeps_the_snapshot(profiles, monkeypatch, capsys, rotated):
-    """Only a real ``true`` marks a snapshot as the update's own; a person may have named this one."""
-    from hermes_cli.update_cmd import _run_pre_update_backup
+def _without(field):
+    return lambda meta: json.dumps({k: v for k, v in meta.items() if k != field}).encode()
 
+
+def _also(member):
+    """The manifest with ``member`` written before its own fields, so json's last-one-wins reading hides it."""
+    return lambda meta: b"{" + member + b", " + json.dumps(meta).encode()[1:]
+
+
+# What the manifest of an automatic pre-update snapshot is turned into, and whether the next update deletes it.
+# None: the file is missing. "folder": its path cannot be read as a file.
+MANIFESTS = {
+    "automatic": (_field(), "delete"),
+    "automatic-with-bom": (lambda meta: b"\xef\xbb\xbf" + json.dumps(meta).encode(), "delete"),
+    "other-label": (_field(label="before-port"), "keep"),
+    "no-label": (_field(label=None), "keep"),
+    "by-hand": (_field(rotated=False), "keep"),
+    "another-snapshots-id": (_field(id="20260101-000000-pre-update"), "keep"),
+    "flag-missing": (_without("rotated"), "keep"),
+    "flag-twice-same": (_also(b'"rotated": true'), "keep"),
+    "flag-twice-conflicting": (_also(b'"rotated": false'), "keep"),
+    "flag-twice-escaped": (_also(b'"rot\\u0061ted": false'), "keep"),
+    "label-twice": (_also(b'"label": "before-port"'), "keep"),
+    "flag-text": (_field(rotated="true"), "keep"),
+    "flag-number": (_field(rotated=1), "keep"),
+    "flag-null": (_field(rotated=None), "keep"),
+    "label-list": (_field(label=["pre-update"]), "keep"),
+    "files-list": (_field(files=[]), "keep"),
+    "field-missing": (_without("files"), "keep"),
+    "truncated": (lambda meta: json.dumps(meta).encode()[:-1], "keep"),
+    "empty": (lambda meta: b"", "keep"),
+    "trailing-data": (lambda meta: json.dumps(meta).encode() * 2, "keep"),
+    "not-an-object": (lambda meta: b"[]", "keep"),
+    "nested-too-deep": (lambda meta: b"[" * 200_000, "keep"),
+    "not-utf8": (lambda meta: b"\xff\xfe\x80", "keep"),
+    "missing": (None, "keep"),
+    "unreadable": ("folder", "keep"),
+}
+
+
+@pytest.mark.parametrize(("shape", "expected"), MANIFESTS.values(), ids=MANIFESTS)
+def test_an_update_deletes_only_a_snapshot_whose_manifest_proves_it_automatic(
+        profiles, monkeypatch, capsys, shape, expected):
     home = profiles["default"]
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    named = backup.create_quick_snapshot(label="pre-update", hermes_home=home)
-    manifest = home / "state-snapshots" / named / "manifest.json"
+    root = home / "state-snapshots"
+    older, subject, newer = (_automatic(home) for _ in range(3))
+    manifest = root / subject / "manifest.json"
     meta = json.loads(manifest.read_text(encoding="utf-8"))
-    manifest.write_text(json.dumps({**meta, "rotated": rotated}), encoding="utf-8")
+    manifest.unlink()
+    if shape == "folder":
+        manifest.mkdir()
+    elif shape is not None:
+        manifest.write_bytes(shape(meta))
     capsys.readouterr()
 
-    assert _run_pre_update_backup(Namespace(no_backup=False, backup=False))
+    new = _update(home, monkeypatch)
 
+    out = capsys.readouterr().out
+    assert new and "FAILED" not in out
+    # One odd manifest neither stops the snapshot nor shields the automatic ones around it.
+    assert {p.name for p in root.iterdir()} == {new} | ({subject} if expected == "keep" else set())
+    kept_line = "".join(ln for ln in out.splitlines() if ln.startswith(f"  Kept snapshot(s) in {root}:"))
+    assert (f"{subject} (" in kept_line) is (expected == "keep")
+
+
+def test_an_update_keeps_a_snapshot_whose_manifest_read_fails(profiles, monkeypatch, capsys):
+    home = profiles["default"]
+    manifest = home / "state-snapshots" / _automatic(home) / "manifest.json"
+    real = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if self == manifest:
+            raise PermissionError(13, "Permission denied")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    assert _update(home, monkeypatch)
     assert manifest.is_file()
-    assert f"Kept snapshot {named} in " in capsys.readouterr().out
+    assert f"{manifest.parent.name} (manifest.json cannot be read)" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("lost_line", ["  Kept snapshot", "  Pruned older"])
-def test_a_prune_message_that_cannot_print_does_not_stop_the_update_snapshot(profiles, monkeypatch, lost_line):
-    from hermes_cli.update_cmd import _run_pre_update_backup
+def test_an_update_never_prunes_the_snapshot_it_just_took(profiles, monkeypatch):
+    """The clock went back: an older automatic snapshot carries the newer name."""
+    home = profiles["default"]
+    root = home / "state-snapshots"
+    old = _automatic(home)
+    future = root / "29990101-000000-pre-update"
+    (root / old).rename(future)
+    manifest = future / "manifest.json"
+    meta = json.loads(manifest.read_text(encoding="utf-8"))
+    manifest.write_text(json.dumps({**meta, "id": future.name}), encoding="utf-8")
+
+    new = _update(home, monkeypatch)
+
+    assert [p.name for p in root.iterdir()] == [new]
+
+
+@pytest.mark.parametrize("log", ["works", "raises"])
+@pytest.mark.parametrize("fault", ["kept-line", "pruned-line", "delete", "partial-sweep", "listing"])
+def test_no_prune_or_logging_failure_costs_the_update_its_snapshot(profiles, monkeypatch, fault, log):
+    from hermes_cli import backup_snapshot_prune as prune
 
     home = profiles["default"]
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    old = [backup.create_quick_snapshot(label="pre-update", hermes_home=home, keep=9) for _ in range(2)]
-    if lost_line == "  Kept snapshot":
-        (home / "state-snapshots" / old[0] / "manifest.json").unlink()
+    root = home / "state-snapshots"
+    damaged, _good = _automatic(home), _automatic(home)
+    (root / damaged / "manifest.json").unlink()
+    lost_line = {"kept-line": "  Kept snapshot", "pruned-line": "  Pruned older"}.get(fault)
 
     class Screen(io.StringIO):
         def write(self, text):
-            if text.startswith(lost_line):
+            if lost_line and text.startswith(lost_line):
                 raise BrokenPipeError
             return super().write(text)
 
+    def broken(*args, **kwargs):
+        raise RuntimeError(fault)
+
     screen = Screen()
     monkeypatch.setattr("sys.stdout", screen)
+    if fault == "delete":
+        monkeypatch.setattr(prune.shutil, "rmtree", lambda path, ignore_errors=False: ignore_errors or broken())
+    elif fault == "partial-sweep":
+        monkeypatch.setattr(backup, "_sweep_stale_partials", broken)
+    elif fault == "listing":
+        monkeypatch.setattr(prune, "why_kept", broken)
+    if log == "raises":
+        # A handler whose stream is closed, with logging's own error report going to a closed stderr.
+        closed = io.StringIO()
+        closed.close()
+        handler = logging.StreamHandler(closed)
+        handler.addFilter(lambda record: "status=started" not in record.getMessage())  # the copy's line, not the prune's
+        monkeypatch.setattr("sys.stderr", closed)
+        for module in (backup, prune):
+            monkeypatch.setattr(module.logger, "handlers", [handler])
+            monkeypatch.setattr(module.logger, "level", logging.INFO)
+            monkeypatch.setattr(module.logger, "propagate", False)
 
-    new = _run_pre_update_backup(Namespace(no_backup=False, backup=False))
+    new = _update(home, monkeypatch)
 
-    assert new and (home / "state-snapshots" / new / "manifest.json").is_file()
+    assert new and (root / new / "manifest.json").is_file()
+    assert (root / damaged).is_dir()
     assert "FAILED" not in screen.getvalue()
 
 
