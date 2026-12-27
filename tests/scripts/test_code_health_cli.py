@@ -431,6 +431,23 @@ def test_ci_only_guards_run_in_scripts_check(tmp_path, job, files):
     assert proc.returncode == 1 and f"FAILED: {job}" in proc.stdout, proc.stdout + proc.stderr
 
 
+def test_the_kanban_board_access_ratchet_runs_in_scripts_check(tmp_path):
+    # lint.yml runs it as a step of its own; a green scripts/check used to meet it red in CI (t_15b94012).
+    repo = _engine_repo(tmp_path)
+    ratchet = ("scripts/check_kanban_board_access.py", "scripts/kanban_board_access_exceptions.json")
+    for rel in ratchet:
+        shutil.copy2(REPO / rel, repo / rel)
+    _git(repo, "add", "--", *ratchet)
+    _git(repo, "commit", "-q", "-m", "the ratchet")
+    clean = _check(repo, "--staged", "--only", "kanban-board-access")
+    assert clean.returncode == 0 and "1 checks, ok" in clean.stdout, clean.stdout + clean.stderr
+    _write(repo, {"gateway/reader.py": "def titles(conn):\n    return conn.execute('SELECT title FROM tasks').fetchall()\n"})
+    _git(repo, "add", "--", "gateway/reader.py")
+    proc = _check(repo, "--staged", "--only", "kanban-board-access")
+    assert proc.returncode == 1 and "FAILED: kanban-board-access" in proc.stdout, proc.stdout + proc.stderr
+    assert "gateway/reader.py::titles" in proc.stdout
+
+
 # --- the changed scope: changed files are judged, a guard's own edit re-judges the tree -------
 
 
