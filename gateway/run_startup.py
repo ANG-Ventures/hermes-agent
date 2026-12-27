@@ -859,33 +859,32 @@ class GatewayStartupMixin:
         return cause
 
     def _boot_resume_disposition(self, entry, requested_mode: str) -> tuple:
-        """Schedule-time disposition of one synthetic resume: ``(mode, fallback_reason,
-        pending_attempt, tail_override_reason)``. SELF is a fresh synthesized handoff and auto-resumes
-        without consuming the SIBLING checkpoint credit; a SIBLING turn auto-continues only when its
-        persisted tail was classified eligible (``always`` overrides a tail veto by operator policy) and
-        its stable assistant rowid has credit left (``turn_resume_limit``). The credit is
-        consumed by the caller only AFTER scheduling succeeds."""
+        """Schedule-time disposition of one synthetic resume: ``(mode, fallback_reason, pending_attempt,
+        tail_override_reason, always_credit_spent)``. SELF auto-resumes without the SIBLING checkpoint credit; a SIBLING
+        turn auto-continues only when its persisted tail was classified eligible (``always`` overrides a tail veto) and
+        its assistant rowid has credit left (``turn_resume_limit``), consumed by the caller AFTER scheduling succeeds."""
         from gateway.auto_resume import turn_credit_spent_reason, turn_resume_limit
         from gateway.run import _RESUME_UNATTENDED_MODES
         mode, fallback, pending, tail_override = "prompt", None, None, None
         if requested_mode not in _RESUME_UNATTENDED_MODES:
-            return mode, fallback, pending, tail_override
+            return mode, fallback, pending, tail_override, False
         if getattr(entry, "resume_kind", None) == "self":
-            return "auto", None, None, None
+            return "auto", None, None, None, False
         assessment = getattr(self, "_auto_resume_decisions", {}).get(entry.session_key)
         if assessment is None:
-            return mode, "the persisted tail was not classified at schedule time", None, None
+            return mode, "the persisted tail was not classified at schedule time", None, None, False
         if not assessment.auto_eligible and not (requested_mode == "always" and assessment.turn_rowid is not None):
-            return mode, assessment.reason or "the persisted tail was ambiguous", None, None
+            return mode, assessment.reason or "the persisted tail was ambiguous", None, None, False
         if not assessment.auto_eligible:
             tail_override = assessment.reason or "the persisted tail was ambiguous"
         elif assessment.turn_rowid is None:
-            return mode, "the interrupted turn had no stable assistant rowid", None, None
+            return mode, "the interrupted turn had no stable assistant rowid", None, None, False
         attempts = self._get_auto_resume_attempt_store()
         credit = (entry.session_key, assessment.turn_rowid, turn_resume_limit(requested_mode))
         if attempts.has_attempt(*credit):
-            return mode, turn_credit_spent_reason(credit[-1]), None, None
-        return "auto", None, (attempts, credit), tail_override
+            spent = requested_mode == "always" and attempts.credit_spent(*credit)
+            return mode, turn_credit_spent_reason(credit[-1]), None, None, spent
+        return "auto", None, (attempts, credit), tail_override, False
 
     def _get_startup_resume_pool(self):
         """Lazily built pool pacing boot resumes. Default UNBOUNDED (Ace ruling 2026-09-23): every
@@ -941,9 +940,10 @@ class GatewayStartupMixin:
             if self._boot_resume_skip_cause(entry, source) is not None:
                 skipped += 1
                 continue
-            resume_mode, fallback_reason, pending_attempt, tail_override = (
+            resume_mode, fallback_reason, pending_attempt, tail_override, credit_spent = (
                 self._boot_resume_disposition(entry, requested_mode))
-            startup_modes[entry.session_key] = {"mode": resume_mode, "reason": fallback_reason}
+            startup_modes[entry.session_key] = {
+                "mode": resume_mode, "reason": fallback_reason, "always_credit_spent": credit_spent}
             # Claim the slot *before* spawning so an inbound message arriving before the task's first
             # await queues instead of building a duplicate AIAgent.
             token = resume_interruption_token(entry)
