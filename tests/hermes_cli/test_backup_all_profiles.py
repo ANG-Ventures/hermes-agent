@@ -173,6 +173,8 @@ MANIFESTS = {
     "field-missing": (_without("files"), "keep"),
     "truncated": (lambda meta: json.dumps(meta).encode()[:-1], "keep"),
     "empty": (lambda meta: b"", "keep"),
+    "not-json-nan": (_field(extra=float("nan")), "keep"),
+    "not-json-infinity": (_field(extra=float("-inf")), "keep"),
     "trailing-data": (lambda meta: json.dumps(meta).encode() * 2, "keep"),
     "not-an-object": (lambda meta: b"[]", "keep"),
     "nested-too-deep": (lambda meta: b"[" * 200_000, "keep"),

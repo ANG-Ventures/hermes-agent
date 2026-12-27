@@ -61,13 +61,17 @@ def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return found
 
 
+def _not_json(constant: str) -> None:
+    raise ValueError(f"{constant} is not JSON")  # Python's parser takes NaN and Infinity unless told not to
+
+
 def why_kept(snap_dir: Path, label: str | None) -> str | None:
     """Why an update must keep ``snap_dir``; None only when its manifest proves an update took it under ``label``."""
     manifest = snap_dir / "manifest.json"
     try:
         if not manifest.is_file():  # also keeps a pipe from blocking the read
             return "manifest.json is missing"
-        meta = json.loads(manifest.read_text(encoding="utf-8-sig"), object_pairs_hook=_once)
+        meta = json.loads(manifest.read_text(encoding="utf-8-sig"), object_pairs_hook=_once, parse_constant=_not_json)
     except OSError:
         return "manifest.json cannot be read"
     except (ValueError, RecursionError):  # RecursionError: nested too deep to parse
