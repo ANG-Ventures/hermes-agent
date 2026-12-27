@@ -13,7 +13,7 @@ import pytest
 
 from gateway import owner_reach
 from gateway.config import GatewayConfig, Platform, PlatformConfig
-from gateway.owner_reach import CALL_AFTER_TEXT_S, TEXT_AFTER_S, TICK_S, OwnerReach
+from gateway.owner_reach import CALL_AFTER_TEXT_S, HOLD_S, TEXT_AFTER_S, TICK_S, OwnerReach
 from gateway.platforms.base import SendResult, merge_pending_message_event
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
@@ -172,6 +172,9 @@ async def test_a_gateway_counts_only_with_a_platform_that_has_an_owner_id(fleet,
         del fleet.gateways["momus"]
         _peer_state(fleet, "momus", alive=False, updated_at="2100-01-01T00:00:00+00:00")
     await fleet.run(TEXT_AFTER_S, skip={"momus"} if life == "frozen" else ())
+    if serves and life == "frozen":
+        assert fleet.sent == [] and fleet.why() == []  # it may report again
+        await fleet.run(HOLD_S, skip={"momus"})
     assert [kind for kind, *_ in fleet.sent] == ([] if serves and life != "up" else ["text"])
     assert [why.split(":")[0] for why in fleet.why()] == (["unknown"] if serves and life != "up" else [])
 
@@ -320,8 +323,75 @@ async def test_a_gateway_that_restarted_or_went_quiet_means_no_text(fleet):
     await fleet.run(60)
     assert "aegis was not listening the whole time" in fleet.why()[0]
     await fleet.ask(key="quiet")
-    await fleet.run(300, skip={"aegis"})
+    await fleet.run(TEXT_AFTER_S + HOLD_S, skip={"aegis"})
     assert "aegis does not report" in fleet.why()[1]
+    await fleet.run(3600)
+    assert fleet.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["text", "call"])
+async def test_a_peer_that_is_quiet_for_a_moment_before_the_due_time_costs_nothing(fleet, stage):
+    await _two_gateways(fleet)
+    await fleet.ask()
+    if stage == "call":
+        await fleet.run(TEXT_AFTER_S + 60)
+    before = [kind for kind, *_ in fleet.sent]
+    await fleet.run(270, skip={"aegis"})  # its last beat is over ``BEAT_STALE_S`` old for 150 s
+    assert fleet.gateways["default"].questions and fleet.why() == []
+    await fleet.run(TEXT_AFTER_S - 270 - TICK_S)
+    assert [kind for kind, *_ in fleet.sent] == before
+    await fleet.run(4 * TICK_S)
+    assert [kind for kind, *_ in fleet.sent] == [*before, stage]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["text", "call"])
+@pytest.mark.parametrize("silence", ["quiet", "starting"])
+async def test_a_peer_still_silent_after_the_hold_drops_the_question(fleet, stage, silence):
+    await _two_gateways(fleet)
+    await fleet.ask()
+    if stage == "call":
+        await fleet.run(TEXT_AFTER_S + 60)
+    before = list(fleet.sent)
+    [q] = fleet.gateways["default"].questions.values()
+    if silence == "starting":
+        _peer_state(fleet, "aegis", pid=-1, gateway_state="starting")
+    await fleet.run(q.due + HOLD_S - TICK_S - fleet.clock(), skip={"aegis"})
+    assert fleet.gateways["default"].questions and fleet.sent == before
+    await fleet.run(2 * TICK_S, skip={"aegis"})
+    assert fleet.why() == [f"unknown: aegis {'does not report' if silence == 'quiet' else 'is still starting'}"]
+    await fleet.run(3600)
+    assert fleet.sent == before
+
+
+@pytest.mark.asyncio
+async def test_a_peer_that_reports_again_during_the_hold_lets_the_text_go(fleet):
+    await _two_gateways(fleet)
+    await fleet.ask()
+    await fleet.run(TEXT_AFTER_S + 300, skip={"aegis"})
+    assert fleet.sent == [] and fleet.why() == []
+    await fleet.run(60)
+    assert [kind for kind, *_ in fleet.sent] == ["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before it went quiet", "while it was quiet"])
+async def test_an_owner_event_on_a_quiet_peer_cancels(fleet, when):
+    peer = await _two_gateways(fleet)
+    await fleet.ask()
+    await fleet.run(60)
+    if when == "before it went quiet":
+        peer.saw("telegram", "message")
+        await fleet.settle()  # the beat with his event is written, and nobody has read it yet
+        fleet.clock.now += 300
+    else:
+        await fleet.run(300, skip={"aegis"})
+        assert fleet.why() == []
+        peer.saw("telegram", "message")
+        await fleet.settle()
+    await fleet.run(TICK_S, skip={"aegis"})
+    assert fleet.why() == ["owner event: telegram message on aegis"]
     await fleet.run(3600)
     assert fleet.sent == []
 
