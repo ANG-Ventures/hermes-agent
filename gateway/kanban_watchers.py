@@ -2219,7 +2219,7 @@ class GatewayKanbanWatchersMixin:
         _GC_INTERVAL_SECONDS = 3600.0
         _gc_next_at = 0.0  # 0 → sweep on the first tick after startup
 
-        _waiting: list = []  # claimed, not begun when an earlier delivery of the tick raised
+        _waiting: list = []  # what is left of a tick after one of its deliveries raised
         while self._running or _waiting:
             try:
                 deliveries, _waiting = _waiting, []
@@ -2442,13 +2442,12 @@ class GatewayKanbanWatchersMixin:
                     _review_detail_by_ev: dict = {}
                     # Events whose passive line was confirmed delivered; only
                     # these may have their wake skipped as a self-echo.
-                    _sent_event_ids: set[int] = set()
-                    d["posted"] = _sent_event_ids  # what a put-back must not post again
-                    _posted_before = int(sub.get("last_ping_event_id") or 0)
-                    _given_up = _settle.given_up(self)
+                    # Those an earlier try of this batch posted are in it.
+                    _batch = _settle.unfinished(self, d)
+                    _sent_event_ids = _batch.posted
                     for ev in d["events"]:
                         d["at"] = ev.id
-                        if (board_slug, ev.id) in _given_up:
+                        if ev.id in _batch.given_up:
                             continue
                         kind = ev.kind
                         lane_key = None
@@ -2729,9 +2728,8 @@ class GatewayKanbanWatchersMixin:
                             )
                         elif ev.id in _alerts_ids:
                             continue  # t_5763e008: the wake into the #alerts home is the delivery
-                        if ev.id <= _posted_before:
-                            _sent_event_ids.add(ev.id)  # posted by an earlier try that was put back
-                            continue
+                        if ev.id in _sent_event_ids:
+                            continue  # posted by an earlier try that was put back
                         # Handoff artifacts upload only beside a line posted
                         # NOW to a conversation (subscriber chat or an
                         # immediate home line). A log-channel line or a held

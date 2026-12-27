@@ -767,7 +767,8 @@ class _Collector:
              "task": self.kb.Task(**got["task"]) if got["task"] else None} for got in claimed]
         # Boomerang-wake keeps its retry counters in a file on THIS computer and its child works the card: off
         # while the board is away, so every wake surfaces (what its stop file does).
-        local = [self._local_inputs(row["board"], row["sub"], row["events"], row["task"], auto=False) for row in rows]
+        ready = [(got, row, inputs) for got, row in zip(claimed, rows) if (inputs := self._inputs_or_put_back(row))]
+        claimed, rows, local = [r[0] for r in ready], [r[1] for r in ready], [r[2] for r in ready]
         try:
             answers = at_home("notify-facts", pointer, items=[
                 {"board": row["board"], "sub": row["sub"], "events": got["events"],
@@ -883,6 +884,24 @@ class _Collector:
         extra = {"home": _kw.format_home_line(home_sid, home_row), "home_res": home_res, "self_event_ids": self_ids}
         return extra, ask
 
+    def _put_back(self, slug: str, sub: dict, cursor: int, old_cursor: int, events: list) -> None:
+        """Rewind a claim nothing was delivered of."""
+        try:
+            sub_op(slug, "rewind_notify_cursor", sub, claimed_cursor=cursor, old_cursor=old_cursor)
+        except Exception as exc:  # health: allow BLE001 -- the caller reports the error that led here
+            logger.error("kanban notifier: claim for %s on board %s not put back, events %s may be lost: %s",
+                         sub["task_id"], slug, [ev.id for ev in events], exc)
+
+    def _inputs_or_put_back(self, row: dict) -> Optional[tuple[dict, dict]]:
+        """``_local_inputs`` of a claimed row; None when they cannot be read, its claim put back."""
+        try:
+            return self._local_inputs(row["board"], row["sub"], row["events"], row["task"], auto=False)
+        except Exception as exc:  # health: allow BLE001 -- the other claims of the tick are still delivered
+            logger.warning("kanban notifier: subscription for %s on board %s failed: %s",
+                           row["sub"]["task_id"], row["board"], exc)
+            self._put_back(row["board"], row["sub"], row["cursor"], row["old_cursor"], row["events"])
+            return None
+
     @staticmethod
     def _delivery(row: dict, extra: dict, facts: dict) -> dict:
         auto = facts["auto"]
@@ -907,11 +926,7 @@ class _Collector:
             task = self.kb.get_task(conn, sub["task_id"])
             extra, ask = self._local_inputs(slug, sub, events, task, auto=self.auto_on)
         except Exception:
-            try:
-                sub_op(slug, "rewind_notify_cursor", sub, claimed_cursor=cursor, old_cursor=old_cursor)
-            except Exception as put_exc:  # health: allow BLE001 -- the read's own error is raised below
-                logger.error("kanban notifier: claim for %s on board %s not put back, events %s may be lost: %s",
-                             sub["task_id"], slug, [ev.id for ev in events], put_exc)
+            self._put_back(slug, sub, cursor, old_cursor, events)
             raise
         try:
             facts = board_facts(self.kb, conn, slug, sub, events, task, ask, self.tick)

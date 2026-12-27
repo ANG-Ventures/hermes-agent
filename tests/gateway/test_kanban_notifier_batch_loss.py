@@ -6,17 +6,25 @@ chat got.
 """
 
 import asyncio
+import importlib
+import json
 import logging
 import sqlite3
+import time
+from types import SimpleNamespace
 
 import pytest
+import yaml
 
-from gateway import kanban_notify_suppress
+from gateway import kanban_alerts_home, kanban_lifecycle_inbox, kanban_notify_suppress
 from gateway.config import Platform
+from gateway.kanban_watchers_notifier import _Collector
 from gateway.run import GatewayRunner
+from hermes_cli import kanban_coordinator as kco
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
+from hermes_constants import get_hermes_home
 
 
 class Chat:
@@ -38,11 +46,17 @@ class Chat:
         return sum(needle in line for line in self.lines)
 
 
-def _run_ticks(monkeypatch, chat, ticks):
+def _gateway(chat):
     runner = GatewayRunner.__new__(GatewayRunner)
-    runner._running = True
     runner.adapters = {Platform.TELEGRAM: chat}
     runner._kanban_dispatcher_lock_handle = object()
+    return runner
+
+
+def _run_ticks(monkeypatch, chat, ticks, runner=None):
+    """``ticks`` ticks of one gateway process: a new one, or ``runner`` going on."""
+    runner = runner or _gateway(chat)
+    runner._running = True
     real_sleep, slept = asyncio.sleep, []
 
     async def fake_sleep(delay):
@@ -51,8 +65,9 @@ def _run_ticks(monkeypatch, chat, ticks):
             runner._running = len(slept) < ticks
         await real_sleep(0)
 
-    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
-    asyncio.run(runner._kanban_notifier_watcher(interval=1))
+    with monkeypatch.context() as patched:
+        patched.setattr(asyncio, "sleep", fake_sleep)
+        asyncio.run(runner._kanban_notifier_watcher(interval=1))
 
 
 def _card(*events, board=None, mode="notify"):
@@ -128,10 +143,11 @@ def test_an_event_that_cannot_be_rendered_costs_only_itself(one_board, monkeypat
                 ("status", {"status": "last"}))
     good = _card(("status", {"status": "ready"}))
     chat = Chat()
-    _run_ticks(monkeypatch, chat, 1)
+    runner = _gateway(chat)
+    _run_ticks(monkeypatch, chat, 1, runner)
     assert (chat.count("first"), chat.count(good)) == (1, 1)
     with caplog.at_level(logging.ERROR, logger="gateway.run"):
-        _run_ticks(monkeypatch, chat, 13)
+        _run_ticks(monkeypatch, chat, 13, runner)
     assert (chat.count("first"), chat.count("last"), chat.count(good)) == (1, 1, 1)
     assert any(f"event {_event_id(bad, 'stalled')} " in r.getMessage() for r in caplog.records)
 
@@ -172,3 +188,115 @@ def test_a_failed_send_repeats_no_posted_line_and_keeps_the_wake(one_board, monk
     assert not outage, "the send never failed"
     assert [chat.count(needle) for needle in ("exceeded max_runtime", "second", "third")] == [1, 1, 1]
     assert len(chat.wakes) == 1
+
+
+def test_an_event_passed_over_on_a_failed_try_is_not_taken_for_posted(one_board, monkeypatch):
+    """First try: the card's #alerts home is to be woken for the block, so no line is posted for it; the later
+    status line posts; the wake fails. Second try: that home is gone and the block needs its line."""
+    tid = _card(("blocked", {"reason": "which region?", "kind": "needs_input"}), ("status", {"status": "later"}),
+                mode="notify+wake")
+    with kbc.connect() as conn:
+        conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))  # else the wake is stale and dropped
+    homes = [SimpleNamespace(session_id="alerts-home")]
+    monkeypatch.setattr(kanban_alerts_home, "live_alerts_home", lambda *a: homes.pop() if homes else None)
+
+    async def not_taken(*args, **kwargs):
+        raise RuntimeError("the home did not take the wake")
+
+    monkeypatch.setattr(kanban_alerts_home, "wake_home", not_taken)
+    chat = Chat()
+    runner = _gateway(chat)
+    _run_ticks(monkeypatch, chat, 1, runner)
+    assert (chat.count("which region?"), chat.count("later")) == (0, 1)
+    _run_ticks(monkeypatch, chat, 1, runner)
+    assert (chat.count("which region?"), chat.count("later")) == (1, 1)
+
+
+def test_an_event_given_up_for_one_chat_still_posts_in_another(one_board, monkeypatch):
+    """Chat 1's line can never be made; chat 2 is down until the tick on which chat 1's event is given up."""
+    tid = _card()
+    with kbc.connect() as conn:
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-2", chat_type="dm", also=True)
+        kb._append_event(conn, tid, "status", {"status": "ready"})
+    real = kanban_lifecycle_inbox.foreign_card
+
+    def broken_for_chat_1(kind, home_res, sub):
+        if sub["chat_id"] == "chat-1":
+            raise RuntimeError("no route")
+        return real(kind, home_res, sub)
+
+    monkeypatch.setattr(kanban_lifecycle_inbox, "foreign_card", broken_for_chat_1)
+    down = [1] * 11
+    chat = Chat(fail=lambda text: bool(down) and bool(down.pop()))
+    _run_ticks(monkeypatch, chat, 13)
+    assert not down
+    assert chat.count(tid) == 1
+
+
+def test_a_fault_outside_the_lines_never_gives_the_batch_up(one_board, monkeypatch):
+    _card(("timed_out", {"limit_seconds": 60}), ("status", {"status": "ready"}), mode="notify+wake")
+    faults = [1] * 12
+
+    def lookup(*args):
+        if faults:
+            faults.pop()
+            raise OSError("session store unreadable")
+
+    monkeypatch.setattr(kanban_alerts_home, "live_alerts_home", lookup)
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 13)
+    assert not faults
+    assert (len(chat.lines), len(chat.wakes)) == (2, 1)
+
+
+def test_a_lane_notice_planned_again_still_names_the_card_that_broke(one_board, monkeypatch):
+    """Two cards fail for one cause. The first, which carries the notice, breaks at an earlier event; the second's
+    notice then opens the lane's quiet window, so it has to name both."""
+    first = _card(("stalled", {"progress_age_seconds": "soon"}), ("crashed", {"error": "worker unavailable"}))
+    second = _card(("crashed", {"error": "worker unavailable"}))
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 14)
+    notices = [line for line in chat.lines if "worker unavailable" in line]
+    assert len(notices) == 1 and first in notices[0] and second in notices[0]
+
+
+def test_a_line_held_for_the_digest_survives_a_restart_before_the_retry(one_board, monkeypatch, tmp_path):
+    """The review line is held in memory for the lifecycle digest, the status send after it fails, and the gateway
+    restarts: the new process holds nothing and must make the review line again."""
+    out = tmp_path / "digest.jsonl"
+    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump(
+        {"kanban": {"lifecycle_channel": f"file:{out}", "lifecycle_digest_seconds": 900}}), encoding="utf-8")
+    tid = _card(("review_requested", {"summary": "PR ready"}), ("status", {"status": "ready"}))
+    outage = [1]
+    chat = Chat(fail=lambda text: bool(outage) and bool(outage.pop()))
+    _run_ticks(monkeypatch, chat, 1)
+    assert not outage and not chat.lines
+    restarted = _gateway(chat)
+    _run_ticks(monkeypatch, chat, 1, restarted)
+    asyncio.run(restarted._kanban_lifecycle_digest.flush(time.time(), force=True))
+    assert len(chat.lines) == 1
+    assert sum(tid in json.loads(line)["text"] for line in out.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_with_the_board_away_an_unread_input_costs_no_claim(one_board, monkeypatch):
+    """The board's home is played by this process: every call to it runs its reader here, through JSON."""
+    cards = [_card(("status", {"status": "ready"})) for _ in range(2)]
+    away = [SimpleNamespace(home="b")]
+    monkeypatch.setattr(kco, "away", lambda: away[0])
+
+    def at_home(reader, pointer, **kwargs):
+        module, name = kco.READERS[reader].split(":")
+        away[0] = None
+        try:
+            answer = getattr(importlib.import_module(module), name)(**json.loads(json.dumps(kwargs)))
+            return json.loads(json.dumps(answer))
+        finally:
+            away[0] = pointer
+
+    monkeypatch.setattr(kco, "at_home", at_home)
+    _fail_once(monkeypatch, _Collector, "_local_inputs", sqlite3.OperationalError("disk I/O error"))
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 1)
+    assert sorted(chat.count(tid) for tid in cards) == [0, 1]
+    _run_ticks(monkeypatch, chat, 1)
+    assert [chat.count(tid) for tid in cards] == [1, 1]
