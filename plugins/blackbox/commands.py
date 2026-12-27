@@ -8,7 +8,6 @@ from agent.duet_receipt import has_derived
 
 try:
     from plugins.blackbox import card, store
-    from plugins.blackbox.store import recorded_platforms
 except Exception:  # pragma: no cover - other blackbox modules may load later.
     card = None  # type: ignore[assignment]
     store = None  # type: ignore[assignment]
@@ -16,6 +15,10 @@ except Exception:  # pragma: no cover - other blackbox modules may load later.
 
 _NO_TURNS = "No turns recorded yet for this channel."
 _NOT_FOUND = "Turn not found in this channel."
+
+# Agent surfaces that run on the gateway's ``local`` route
+# (``gateway.session_policy.SURFACES`` values).
+_LOCAL_ROUTE_SURFACES = ("local", "cli", "tui", "desktop", "acp")
 
 
 def _session_value(name: str) -> str:
@@ -38,6 +41,35 @@ def _current_channel() -> tuple[str, str]:
         _session_value("HERMES_SESSION_PLATFORM"),
         _session_value("HERMES_SESSION_CHAT_ID"),
     )
+
+
+def _recorded_platforms(platform: str) -> tuple[str, ...]:
+    """Every platform a chat on route *platform* records its turns under.
+
+    A CLI, TUI, desktop or editor chat runs on the ``local`` route, but its turns
+    carry the agent's own surface, and one chat can change surface while keeping
+    its chat id (the Bot Chat moves from a terminal to the desktop). Every other
+    route records under its own name (t_cde7ad8a).
+    """
+    return _LOCAL_ROUTE_SURFACES if platform == "local" else (platform,)
+
+
+def _session_rollup(platform: str, chat_id: str) -> dict:
+    """The chat's rollup over every surface it ran on (newest 50 turns of each)."""
+    parts = [store.session_rollup(p, chat_id, limit=50) or {} for p in _recorded_platforms(platform)]
+    if len(parts) == 1:
+        return parts[0]
+    merged: dict[str, Any] = {
+        key: sum(part.get(key) or 0 for part in parts)
+        for key in ("count", "total_usd", "subagent_count", "subagent_usd", "derived_count")
+    }
+    merged["avg_usd"] = merged["total_usd"] / merged["count"] if merged["count"] else 0.0
+    merged["max_turn"] = max(
+        (part["max_turn"] for part in parts if part.get("max_turn")),
+        key=lambda turn: float(turn.get("cost_usd") or 0.0),
+        default=None,
+    )
+    return merged
 
 
 def _fmt_usd(value: Any) -> str:
@@ -73,17 +105,17 @@ def _handle_latest() -> str:
     if not platform or not chat_id:
         return _NO_TURNS
 
-    record = store.get_last_turn(platform, chat_id)
-    if not record:
+    records = [r for p in _recorded_platforms(platform) if (r := store.get_last_turn(p, chat_id))]
+    if not records:
         return _NO_TURNS
-    return _render_card(record)
+    return _render_card(max(records, key=lambda r: r.get("ts_end") or 0))
 
 
 def _same_channel(record: dict, platform: str, chat_id: str) -> bool:
     return (
         bool(platform)
         and bool(chat_id)
-        and str(record.get("platform") or "") in recorded_platforms(platform)
+        and str(record.get("platform") or "") in _recorded_platforms(platform)
         and str(record.get("chat_id") or "") == chat_id
     )
 
@@ -131,7 +163,7 @@ def _handle_session() -> str:
     if not platform or not chat_id:
         return _NO_TURNS
 
-    rollup = store.session_rollup(platform, chat_id, limit=50) or {}
+    rollup = _session_rollup(platform, chat_id)
     count = int(rollup.get("count") or 0)
     total = _fmt_usd(rollup.get("total_usd"))
     avg = _fmt_usd(rollup.get("avg_usd"))
@@ -152,11 +184,11 @@ def _handle_session() -> str:
     # "+N unpriced" note when some subagent turns lack a cost).
     sub_count = int(rollup.get("subagent_count") or 0)
     if sub_count:
-        sub = store.subagent_rollup(platform, chat_id, limit=200) or {}
+        subs = [store.subagent_rollup(p, chat_id, limit=200) or {} for p in _recorded_platforms(platform)]
         sub_usd = _fmt_usd(rollup.get("subagent_usd"))
-        unpriced = int(sub.get("unpriced") or 0)
+        unpriced = sum(int(sub.get("unpriced") or 0) for sub in subs)
         unpriced_note = f", +{unpriced} unpriced" if unpriced else ""
-        models = sub.get("models") or []
+        models = list(dict.fromkeys(m for sub in subs for m in sub.get("models") or []))
         models_note = f" [{', '.join(models)}]" if models else ""
         line += f"\n↳ Subagents: {sub_usd} across {sub_count} turn(s){unpriced_note}{models_note}"
     return line
