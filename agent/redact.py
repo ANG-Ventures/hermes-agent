@@ -30,7 +30,7 @@ from agent.redact_discord import _redact_discord_tokens
 from agent.redaction.field_dumps import _YAML_CFG_NAMES, redact_labelled_fields
 from agent.redact_credential_stores import (
     _LINE_NUMBER_GUTTER, _SECRET_CFG_NAMES, aws_credential_process_keys, outside_spans,
-    may_have_assignment_key, redact_credential_store_lines,
+    outside_url_lines, may_have_assignment_key, redact_credential_store_lines,
 )
 from agent.redact_headers import (
     _COOKIE_HEADER_JSON_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE, _SECRET_HEADER_JSON_RE,
@@ -411,6 +411,7 @@ _YAML_ASSIGN_RE = re.compile(
 )
 
 _YAML_CFG_WORD_RE = re.compile(_YAML_CFG_NAMES, re.IGNORECASE)
+_URL_VALUE_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://")
 
 # Word-boundary validation for the key patterns above: their classes allow
 # arbitrary affixes (``client_secret``, ``s3.secret-key``), which also matched
@@ -1766,10 +1767,11 @@ def _redact_json_affixed_key_escaped(m: "re.Match[str]", mask) -> str:
     return f'{m.group(1)}: {m.group(2)}"{mask(m.group(4))}{m.group(2)}"'
 
 
-def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
+def _redact_assignments(text: str, *, mask_nonreusable: bool = False, secret_file: bool = False) -> str:
     """ENV / config / JSON / YAML assignment passes (skipped for code files). Passes
     that would match ``token=``/``key=`` URL params skip ``://`` text (web-URL query
-    params are intentionally passed through, see redact_sensitive_text).
+    params are intentionally passed through, see redact_sensitive_text); of a ``secret_file``
+    they skip only the lines with a URL.
 
     ``mask_nonreusable`` masks the assignments with the ``«redacted:…»`` sentinel that
     ``file_read=True`` already uses for prefix-matched credentials. Without it an agent
@@ -1781,16 +1783,12 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
                                    lambda key, quote, item: _redact_list_item(key, quote, item, mask))
     if "=" in text and may_have_assignment_key(text):
         text = redact_cookie_assignments(text, mask)
-        if "://" not in text and _CFG_SECRET_WORD_RE.search(text):  # before the ENV passes: their ``\S+``
-            text = redact_spaced_cfg_assignments(text, mask)        # value stops at a quoted value's space
+        if _CFG_SECRET_WORD_RE.search(text):  # before the ENV passes: their ``\S+`` value stops at a quoted value's space
+            text = outside_url_lines(text, secret_file, lambda t: redact_spaced_cfg_assignments(t, mask))
         _redact_env = _env_assignment_sub(mask)
         text = _ENV_ASSIGN_RE.sub(_redact_env, text)
-        if "://" not in text:  # lowercase names would match URL params
-            # Skip URLs — the query string may contain ``token=``/``key=`` params that are intentionally
-            # passed through (see note near the bottom of this function; _redact_strict_url_credentials
-            # handles the opt-in case). The uppercase regex above is all-caps-only, so it never matches URL
-            # params; the lowercase one would (issue #77484).
-            text = _ENV_ASSIGN_LOWER_RE.sub(_redact_env, text)
+        # The uppercase regex above never matches URL params; the lowercase one would (issue #77484).
+        text = outside_url_lines(text, secret_file, lambda t: _ENV_ASSIGN_LOWER_RE.sub(_redact_env, t))
         # The keyword pre-gate is exact and matters: _CFG_DOTTED_RE backtracks
         # quadratically on long unbroken [A-Za-z0-9_.\-] runs.
         # Lowercase/dotted config keys (issue #16413). Skip URLs entirely — web-URL query params are
@@ -1800,10 +1798,9 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
         # because _CFG_DOTTED_RE backtracks quadratically on long unbroken [A-Za-z0-9_.\-] runs (e.g.
         # base64/hex blobs in compaction payloads); the linear keyword scan prevents that pathological path
         # on secret-free text.
-        if "://" not in text and _CFG_SECRET_WORD_RE.search(text):
-            text = _CFG_DOTTED_RE.sub(_redact_env, text)
-            text = _CFG_ANCHORED_RE.sub(_redact_env, text)
-            text = redact_spaced_cfg_assignments(text, mask)
+        if _CFG_SECRET_WORD_RE.search(text):
+            text = outside_url_lines(text, secret_file, lambda t: redact_spaced_cfg_assignments(
+                _CFG_ANCHORED_RE.sub(_redact_env, _CFG_DOTTED_RE.sub(_redact_env, t)), mask))
 
     if ":" in text and '"' in text:
         for pattern in (_SECRET_HEADER_JSON_RE, _COOKIE_HEADER_JSON_RE):
@@ -1831,11 +1828,13 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
 
     # YAML after JSON; unwrap scalars before the shared assignment gate so
     # quoted programmatic env lookups retain the same exemption as bare ones.
-    if ":" in text and "://" not in text:
+    if ":" in text and (secret_file or "://" not in text):
         def _redact_yaml(m):
             key, sep, value = m.groups()
             quote = value[0] if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0] else ""
             inner = value[1:-1] if quote else value
+            if _URL_VALUE_RE.match(inner):  # ``token_url: https://...``; its credentials are the URL passes' work
+                return m.group(0)
             # An empty or docs-placeholder scalar (``""``, ``"<your key>"``, ``"${API_KEY}"``) is not
             # a credential; masking it hides what the config expects, as _redact_db already rules.
             # A bare ``<token>`` / ``{{ secrets.KEY }}`` is read to the line end (the scalar stops at a
@@ -2439,7 +2438,8 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
         text = _redact_credential_store_lines(text, mask_nonreusable=file_read)
         aws_command_lines = aws_credential_process_keys(text)
     if not code_file:
-        text = outside_spans(text, aws_command_lines, lambda t: _redact_assignments(t, mask_nonreusable=file_read))
+        text = outside_spans(text, aws_command_lines, lambda t: _redact_assignments(
+            t, mask_nonreusable=file_read, secret_file=secret_file))
 
     # Flags and connection-string keys carry a credential in command text, so they are not
     # gated on code_file: the shape (``--password=`` / ``;AccountKey=``) is unambiguous, and

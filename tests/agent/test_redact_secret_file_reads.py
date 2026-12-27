@@ -90,3 +90,28 @@ def test_pgpass_line_starting_with_a_bracket_is_masked():
     line = "[::1]:5432:app:bob:hunter2weak\n"
     for command in ("cat ~/.pgpass", "ssh studio 'cat ~/.pgpass'"):
         assert "hunter2weak" not in redact_terminal_output(line, command, force=True)
+
+
+@pytest.mark.parametrize("wrap", ["{}", "ssh -n studio '{}'"])
+@pytest.mark.parametrize(("command", "text"), [
+    ("cat ~/.hermes/config.yaml", f"model:\n  base_url: https://api.example.com/v1\n{YAML}  other_token: '{SERVICE}'  # see https://example.com/docs\n"),
+    ("grep -n . ~/.hermes/config.yaml", f"1:base_url: https://api.example.com/v1\n2:  admin_api_key: {ADMIN}\n"),
+    ("cat ~/.hermes/.env", f"# https://example.com/docs\nservice_token={SERVICE}\nadmin_api_key={ADMIN}\n"),
+    ("cat ~/.hermes/.env", f"app.url=https://api.example.com/v1\napp.admin_api_key={ADMIN}\nadmin_api_key = {SERVICE}\n"),
+])
+def test_a_web_address_in_a_secret_file_does_not_unmask_its_other_lines(wrap, command, text):
+    _assert_masked(wrap.format(command), text)
+    out = redact_terminal_output(text, wrap.format(command), force=True)
+    assert [line for line in out.splitlines() if "url" in line] == [line for line in text.splitlines() if "url" in line]
+
+
+def test_an_address_keeps_its_query_and_an_address_under_a_secret_name_stays():
+    text = ("token_url: https://auth.example.com/oauth2/token\n"
+            "callback: https://app.example.com/cb?access_token=Abc123Def456Ghi789&state=x1\n"
+            "open_token=https://app.example.com/start?session_key=Abc123Def456Ghi789\n")
+    assert redact_terminal_output(text, "cat ~/.hermes/config.yaml", force=True) == text
+
+
+def test_ordinary_output_with_a_web_address_is_unchanged():
+    text = f"base_url: https://api.example.com/v1\napi_key: {SERVICE}\n"
+    assert redact_terminal_output(text, "cat docs/example.yaml", force=True) == text
