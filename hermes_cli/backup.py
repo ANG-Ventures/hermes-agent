@@ -2796,11 +2796,12 @@ def _sweep_stale_partials(root: Path, max_age_s: float = _QUICK_PARTIAL_MAX_AGE_
 
 def _in_rotation(snap_dir: Path, label: str) -> bool:
     """Whether an automatic rotation took ``snap_dir`` under ``label``. Manifests from before ``rotated``
-    existed are judged by label alone; an unreadable one is not ours to delete."""
+    existed are judged by label alone; a missing or damaged one is not ours to delete, so it is kept and named."""
     try:
         meta = json.loads((snap_dir / "manifest.json").read_text(encoding="utf-8-sig"))
         return meta.get("label") == label and meta.get("rotated", True)
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, RecursionError):  # RecursionError: nested too deep to parse
+        print(f"  Kept snapshot {snap_dir.name} in {snap_dir.parent}: its manifest.json is missing or damaged")
         return False
 
 
@@ -2817,7 +2818,6 @@ def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP, own_labe
             deleted.append(d.name)
         except OSError as exc:
             logger.warning("Failed to prune snapshot %s: %s", d.name, exc)
-
     return deleted
 
 
