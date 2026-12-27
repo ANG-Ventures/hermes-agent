@@ -401,7 +401,7 @@ def test_the_held_line_promises_only_the_run_that_the_release_scan_gives(home, v
     cases = {  # name: (fields, the line while the slot is just late, the line 25 min late, runs on release)
         "catches-up": ({}, "It fires once when the hold ends;", "It fires once when the hold ends;", True),
         "catch-up-off": ({"catch_up": False}, until, skipped, False),
-        "grace-60m": ({"grace_minutes": 60}, until, until, True),
+        "grace-60m": ({"schedule": "*/5 * * * *", "grace_minutes": 60}, until, until, True),
     }
     ids = {name: _agent_job(name)["id"] for name in cases}
     for name, (fields, *_) in cases.items():
