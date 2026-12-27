@@ -1442,7 +1442,7 @@ def append_terminal(
     budget_seconds: float | None = None,
     from_spill: bool = False,
     hand_to_drain: bool = False,
-    record: dict[str, Any] | None = None,
+    lost_unit: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Write the attempt's terminal result + outbox event; None when the attempt is not current.
 
@@ -1457,7 +1457,7 @@ def append_terminal(
     ``from_spill``: the unit finished before the shutdown that marked it ``recoverable``, so that state takes it.
     ``hand_to_drain`` (a unit runner, often deprioritised): a live gateway writes the result from the file; None
     then. This process writes only if none takes it, or if the result has no archive (its file lacks accounting).
-    ``record``: the unit's record from the rows, for a registry that has lost the unit."""
+    ``lost_unit`` (``units.lost_unit``): the unit as the rows have it, for a registry that has lost it."""
     result = unwrap_parent_copies(result)
     # Everything that depends only on the result happens before the lock (see _redacted_output).
     output = _redacted_output(result)
@@ -1472,7 +1472,7 @@ def append_terminal(
         return _append_terminal_once(
             delegation_id, attempt_id, result, status, output, archived_result, redacted_archive,
             path=path, queued_boot_id=queued_boot_id, timeout=timeout,
-            open_states=("running", SET_ASIDE, "recoverable") if from_spill else ("running", SET_ASIDE), known=record)
+            open_states=("running", SET_ASIDE, "recoverable") if from_spill else ("running", SET_ASIDE), lost_unit=lost_unit)
 
     kept = {"delegation_id": delegation_id, "attempt_id": attempt_id, "status": _envelope_safe(status),
             "result": redacted_archive if redacted_archive is not None else output}
@@ -1489,12 +1489,12 @@ def append_terminal(
 def _append_terminal_once(
     delegation_id: str, attempt_id: str, result: Any, status: Any, output: dict[str, Any], archived_result: Any,
     redacted_archive: dict[str, Any] | None, *, path: Path, queued_boot_id: Any, timeout: float,
-    open_states: tuple[str, ...], known: dict[str, Any] | None = None,
+    open_states: tuple[str, ...], lost_unit: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     with locked_registry(path=path, timeout=timeout) as registry:
         if delegation_id in set(registry.get("_invalid_record_ids", [])):
             return None
-        record = registry["records"].get(delegation_id, copy.deepcopy(known))
+        record = registry["records"].get(delegation_id, copy.deepcopy(units.still_lost(registry, lost_unit)))
         if not isinstance(record, dict):
             return None
         if record.get("state") not in open_states or record.get("attempt", {}).get("attempt_id") != attempt_id:

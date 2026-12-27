@@ -1,7 +1,7 @@
 """Finished results that the registry cannot take until a person repairs it: kept, counted, and said aloud.
 
-With ``records.delegation_units: on`` a registry that cannot be read refuses every write, and with any switch a result
-whose unit only a damaged database can know has nowhere to go. Such a result stays in its spill file (``spill.py``).
+With ``records.delegation_units: on`` a registry that cannot be read refuses every write, and with ``shadow`` or ``on``
+a result whose unit only a damaged database can know has nowhere to go. Such a result stays in its spill file (``spill.py``).
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any, Sequence
 from tools import async_delegation_store as store
 from tools.delegation_store import units
 from tools.delegation_store.records import RegistryError
-from tools.delegation_store.spill import keep, spill_path
+from tools.delegation_store.spill import _keep, spill_path
 
 logger = logging.getLogger("agent.subagents.background")
 
@@ -23,15 +23,18 @@ _reported: dict[str, float] = {}
 
 
 def remember_record(registry: Path, spill: Path, spilled: dict[str, Any]) -> bool:
-    """Put the rows' record of the unit into its spill file, so the result can be delivered whichever store is kept.
-    True when it was added now. Raises ``UnitsUnavailable`` or ``TimeoutError`` while the database cannot tell."""
-    if "record" in spilled:
+    """Put the rows' record of a unit the JSON file lost into its spill file, so the result can be delivered whichever
+    store is kept. True when it was put there now. With the switch ``off`` the rows are not asked: nobody writes them,
+    so they may still call a unit running that was cancelled or delivered since.
+    Raises ``UnitsUnavailable`` or ``TimeoutError`` while the database cannot tell."""
+    if units.mode(registry) == "off":
         return False
-    record = units.lost_record(registry, spilled["delegation_id"], store._ROW_RULES)
-    if record is None:
+    lost = units.lost_unit(registry, spilled["delegation_id"], store._load_json(registry, verify_content=True)[0],
+                           store._ROW_RULES)
+    if lost is None:
         return False
-    spilled["record"] = record
-    keep(spill, spilled)
+    spilled["lost_unit"] = lost
+    _keep(spill, spilled)
     return True
 
 
@@ -39,7 +42,8 @@ def report(registry: Path, kept: Sequence[tuple[Path, dict[str, Any], RegistryEr
     """These results (spill file, its content, why) stay where they are until somebody repairs the registry."""
     for spill, spilled, _ in kept:
         try:
-            remember_record(registry, spill, spilled)
+            if "lost_unit" not in spilled:
+                remember_record(registry, spill, spilled)
         except (OSError, RegistryError):
             logger.debug("no record for %s", spill, exc_info=True)
     last = _reported.get(str(registry))

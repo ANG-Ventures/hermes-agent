@@ -1010,17 +1010,19 @@ def _deliver_spilled(profile_home: Path, boot_id: str, out: dict[str, int]) -> N
 
 def _write_spilled(path: Path, spill: Path, spilled: dict[str, Any], boot_id: str | None) -> dict[str, Any] | None:
     """The payload to queue; None when the registry holds the result already, or refused it for good (set aside)."""
-    home = path.parent.parent
-    payload = _store.append_terminal(
-        spilled["delegation_id"], spilled["attempt_id"], spilled["result"], spilled["status"], profile_home=home,
-        queued_boot_id=boot_id, budget_seconds=0, from_spill=True, record=spilled.get("record"))
-    if payload is not None:
-        return payload
-    # Locked: what it reads (a sidecar, too) decides whether the only other copy is deleted.
-    with _store.locked_registry(home, write=False) as registry:
-        why = refusal(registry, path, spilled)
-    if why == "unknown_record" and remember_record(path, spill, spilled):
-        return _write_spilled(path, spill, spilled, boot_id)  # the JSON file lost the unit, the rows have it
+    home, looked = path.parent.parent, False
+    while True:
+        payload = _store.append_terminal(
+            spilled["delegation_id"], spilled["attempt_id"], spilled["result"], spilled["status"], profile_home=home,
+            queued_boot_id=boot_id, budget_seconds=0, from_spill=True, lost_unit=spilled.get("lost_unit"))
+        if payload is not None:
+            return payload
+        # Locked: what it reads (a sidecar, too) decides whether the only other copy is deleted.
+        with _store.locked_registry(home, write=False) as registry:
+            why = refusal(registry, path, spilled)
+        if looked or why != "unknown_record" or not remember_record(path, spill, spilled):
+            break
+        looked = True  # the JSON file lost the unit, the rows have it: once more
     if why is None:
         remove(spill)
     else:

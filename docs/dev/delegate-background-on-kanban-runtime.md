@@ -278,7 +278,7 @@ ontology D3, slices D3-19 to D3-21):
 
 | Value | Rows | Readers use |
 |---|---|---|
-| `off` (shipped) | not written; the database is opened only for a waiting result whose unit the file lacks | the file |
+| `off` (shipped) | not written, not read: the database is never opened | the file |
 | `shadow` | written | the file; a locked read compares the two and logs `record_mismatch name=delegation_units key=<id>` |
 | `on` | written | the rows |
 
@@ -326,14 +326,19 @@ ontology D3, slices D3-19 to D3-21):
   `async-delegations.json.undelivered/` (step 8 above). The gateway tries again every 5 s and logs
   `async_delegation_results_held count=N` as an ERROR, repeated every 10 minutes; a `delegate_task` call that is refused
   with `registry_error` gets the reason and the count in its result.
-- With any switch, a waiting result whose unit the file lacks takes its record from the rows. If the unit's row is damaged,
-  the result waits for the repair and is not set aside.
+- With `shadow` or `on`, a waiting result whose unit the file **lost** takes its record from the rows (`units.lost_unit`),
+  and the record is kept in the waiting file (`lost_unit`). If the unit's row is damaged, the result waits for the repair
+  and is not set aside. A unit that a file made from the rows no longer has was cancelled or delivered, then dropped: its
+  late result goes to `unclaimed/`, also when its row still says `running` or its record is in the waiting file.
+- With `off`, the rows are never asked: nobody writes them, so they may be out of date. Only a record that is already in
+  the waiting file counts. Any other result of a unit the file lacks goes to `unclaimed/`, as without a database.
 
-**Ways out of a refusal.** Each delivers the results that wait. They differ in which units go on:
+**Ways out of a refusal.** Each delivers the results that the ERROR line has counted: by then their records are in the
+waiting files. They differ in which units go on:
 
-- Unstamped file beside rows. Set the switch to `off`: the file's units go on. Or move the JSON file away: the rows' units
-  go on, and those only the file had are lost. Moving the database away works like `off`, but only for results that
-  the ERROR line has counted: by then their records are in the waiting files.
+- Unstamped file beside rows. Move the JSON file away: the rows' units go on, and those only the file had are lost. Or set
+  the switch to `off`, or move the database away: the file's units go on, and a unit only the rows have that finishes
+  after that has its result in `unclaimed/`.
 - Damaged database. Set the switch to `off`, repair the row, or move the database away (the file is imported again).
 - With `off`, a result that was already in the rows but not yet delivered stays there. Keep the database until it has been
   `on` again.

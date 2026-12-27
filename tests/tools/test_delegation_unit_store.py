@@ -331,6 +331,7 @@ def _every_kind_of_record(home):
 
 
 def test_the_import_keeps_every_record_field_by_field(home, caplog):
+    _switch(home, "off")  # not the default: the file must be one the rows have never seen, whatever ships
     path = _every_kind_of_record(home)
     def without_stamp(registry):
         return {key: value for key, value in registry.items() if key not in (units.STAMP, "updated_at")}
@@ -943,15 +944,14 @@ def _drain(home):
 
 
 @pytest.mark.parametrize("row", ["intact", "damaged"])
-@pytest.mark.parametrize("mode", ["off", "shadow"])
-def test_the_rows_never_cost_the_result_of_a_unit_the_file_lost(home, completions, monkeypatch, mode, row):
+def test_the_rows_never_cost_the_result_of_a_unit_the_file_lost(home, completions, monkeypatch, row):
     _switch(home, "on")
     for did in ("a", "other"):
         _dispatch(home, did)
     before = _bodies(home)["other"]
     intact = _sql(home, "SELECT body FROM delegation_units WHERE delegation_id = 'a'")[0]
     store.registry_path(home).unlink()
-    _switch(home, mode)
+    _switch(home, "shadow")
     _held_result(home, monkeypatch)
     if row == "damaged":
         with closing(sqlite3.connect(home / "state" / "delegation_units.db")) as conn, conn:
@@ -971,6 +971,88 @@ def test_the_rows_never_cost_the_result_of_a_unit_the_file_lost(home, completion
     store.acknowledge("a:terminal:g0", outcome="delivered")
     _switch(home, "on")
     assert _claimed() == [] and _file(home)["a"]["state"] == "done" and _file(home)["other"]["state"] == "running"
+
+
+def _count_opens(patch):
+    """The databases opened from here on, as a list that grows. Not an error: the drain would swallow it."""
+    opened, real = [], units._open
+    patch.setattr(units, "_open", lambda path, wait_ms: opened.append(path) or real(path, wait_ms))
+    return opened
+
+
+def _finished_with(home, ending, attempt):
+    """The unit ``a`` was cancelled, or its result was delivered; then the registry dropped it."""
+    if ending == "cancelled":
+        assert store.cancel_matching(all_active=True, include_kanban=True) == 1
+    else:
+        assert _finish("a", attempt)
+        store.acknowledge("a:terminal:g0", outcome="delivered")
+    assert store.admission_refusal(max_records=1) is None and _file(home) == {}
+
+
+@pytest.mark.parametrize("then", ["off", "shadow", "on"])
+@pytest.mark.parametrize("ending", ["cancelled", "acknowledged"])
+def test_a_late_result_of_a_unit_that_off_finished_with_is_not_delivered(home, completions, monkeypatch, ending, then):
+    _switch(home, "on")
+    attempt = _dispatch(home, "a")
+    _switch(home, "off")
+    with monkeypatch.context() as patch:
+        opened = _count_opens(patch)
+        _finished_with(home, ending, attempt)
+        assert _bodies(home)["a"]["state"] == "running", "the row is out of date"
+        _held_result(home, monkeypatch)
+        if then == "off":
+            assert _drain(home) == 0 and _file(home) == {}
+        assert opened == []
+    _switch(home, then)
+    assert _drain(home) == 0 == _drain(home) and completions.empty() and _claimed() == []
+    assert _file(home) == {} and never_lost._undelivered() == [] and len(never_lost._unclaimed()) == 1
+
+
+def test_shadow_does_not_trust_an_out_of_date_row_it_cannot_repair(home, completions, monkeypatch):
+    _switch(home, "on")
+    attempt = _dispatch(home, "a")
+    _switch(home, "off")
+    _finished_with(home, "cancelled", attempt)
+    _held_result(home, monkeypatch)
+    _switch(home, "shadow")
+    with _locked_database(home, "write"):
+        assert _drain(home) == 0
+    assert completions.empty() and _file(home) == {} and len(never_lost._unclaimed()) == 1
+
+
+@pytest.mark.parametrize("then", ["off", "on"])
+@pytest.mark.parametrize("ending", ["cancelled", "acknowledged"])
+def test_a_held_result_is_not_delivered_once_its_unit_was_finished_with(home, completions, monkeypatch, ending, then):
+    """The waiting file has the unit's record from the time of the refusal; the repaired registry then had the unit."""
+    _refused_by_an_unstamped_file(home, monkeypatch)
+    assert _drain(home) == 0
+    waiting = {path: path.read_text(encoding="utf-8") for path in never_lost._undelivered()}
+    assert len(waiting) == 2 and all('"running"' in text for text in waiting.values()), "with the unit's record"
+    store.registry_path(home).unlink()
+    if ending == "cancelled":
+        assert store.cancel_matching(all_active=True, include_kanban=True) == 2
+    else:
+        for did in ("a", "b"):
+            assert _finish(did, _bodies(home)[did]["attempt"]["attempt_id"])
+            store.acknowledge(f"{did}:terminal:g0", outcome="delivered")
+        for path, text in waiting.items():  # as when the process was killed before it removed them
+            path.write_text(text, encoding="utf-8")
+    assert store.admission_refusal(max_records=1) is None and _file(home) == {}
+    _switch(home, then)
+    assert _drain(home) == 0 and completions.empty() and _claimed() == [] and _file(home) == {}
+    assert never_lost._undelivered() == [] and len(never_lost._unclaimed()) == 2
+
+
+def test_off_leaves_a_unit_only_the_rows_have_alone(home, completions, monkeypatch):
+    _switch(home, "on")
+    _dispatch(home, "a")
+    store.registry_path(home).unlink()
+    _switch(home, "off")
+    opened = _count_opens(monkeypatch)
+    _held_result(home, monkeypatch)
+    assert _drain(home) == 0 and completions.empty() and opened == []
+    assert never_lost._undelivered() == [] and len(never_lost._unclaimed()) == 1, "kept 14 days, as without a database"
 
 
 def _refused_by_an_unstamped_file(home, monkeypatch):

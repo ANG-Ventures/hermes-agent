@@ -1,8 +1,8 @@
 """``delegation_units``: one row per background unit in ``<home>/state/delegation_units.db`` (ontology D3, slice D3-19).
 
-``records.delegation_units`` of the profile that owns the registry: ``off`` opens the database only for a finished
-result whose unit the JSON file has lost (``lost_record``); ``shadow`` writes the rows and compares them with the JSON
-file at every locked read; ``on`` reads the rows. The JSON file is written in every mode and stays complete until D3-20.
+``records.delegation_units`` of the profile that owns the registry: ``off`` never opens the database; ``shadow`` writes
+the rows and compares them with the JSON file at every locked read; ``on`` reads the rows. The JSON file is written in
+every mode and stays complete until D3-20.
 
 The caller holds the registry lock and writes the JSON file FIRST, then the rows commit in one transaction. Both carry
 one revision (``Stamp``), which grows with every write that reaches the rows. A process with the switch ``off``, also one
@@ -567,17 +567,38 @@ def compare(path: Path, file: JsonFile, rules: Rules, turn: Turn) -> None:
         logger.warning("delegation_units_skipped: %s; the next write repairs the rows", exc)
 
 
-def lost_record(path: Path, delegation_id: str, rules: Rules) -> dict[str, Any] | None:
-    """The rows' record of a unit that the registry in use does not know, whatever the switch says; None without one.
+def lost_unit(path: Path, delegation_id: str, registry: dict[str, Any], rules: Rules) -> dict[str, Any] | None:
+    """The rows' record of a unit that ``registry``, the JSON file's, has lost, and which file still counts as one that
+    lost it (:func:`still_lost`); None without one: a file made from the row dropped the unit, finished with.
     Raises while the database cannot tell."""
-    if not db_path(path).exists():
+    if delegation_id in registry["records"] or not db_path(path).exists():
         return None
     with _open(path, SHORT_WAIT_MS) as conn:
-        row = conn.execute("SELECT body, sha256 FROM delegation_units WHERE delegation_id = ?", (delegation_id,)).fetchone()
-        record = _record(delegation_id, *row) if row else None
-        if row and (record is _UNREADABLE or rules.validate({delegation_id: record})[0]):
+        conn.execute("BEGIN")
+        meta = _meta(conn)
+        row = conn.execute("SELECT body, sha256, in_file FROM delegation_units WHERE delegation_id = ?",
+                           (delegation_id,)).fetchone()
+        conn.execute("ROLLBACK")
+        if meta is None or row is None:
+            return None
+        stamp, rev = _stamp(registry), meta.rev
+        if row[2] == 0:  # the file of this very revision is known to lack it: only a later one can have had it
+            rev = max(rev, stamp.rev if stamp.id == meta.store_id else 0) + 1
+        lost = {"record": _record(delegation_id, *row[:2]), "id": meta.store_id, "rev": rev}
+        if still_lost(registry, lost) is None:
+            return None
+        if lost["record"] is _UNREADABLE or rules.validate({delegation_id: lost["record"]})[0]:
             raise ValueError(f"the row of {delegation_id} is damaged")
-    return record
+    return lost
+
+
+def still_lost(registry: dict[str, Any], lost: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The record of ``lost`` (:func:`lost_unit`) for a ``registry`` without the unit; None when that registry comes
+    from a file that had the unit: it was cancelled or delivered there, and dropped."""
+    if lost is None:
+        return None
+    stamp = _stamp(registry)
+    return None if stamp.id == lost["id"] and stamp.rev >= lost["rev"] else lost["record"]
 
 
 def full_record(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
