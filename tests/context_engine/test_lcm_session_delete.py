@@ -85,6 +85,15 @@ def test_a_living_chat_keeps_the_summary_it_took_over(chats, carried):
     assert "error" not in json.loads(answer) and "heron one" not in answer
 
 
+def test_a_hook_that_edits_its_ids_does_not_change_what_is_forgotten(chats, monkeypatch):
+    for session_id in ("a", "b", "kept"):
+        chats.say(session_id, "the bittern note")
+    monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook",
+                        lambda _name, **payload: payload["deleted_ids"].append("kept"))
+    session_retention.emit_session_deleted(chats.store.scope.profile_dir, ["a", "b"], reason="delete")
+    assert chats.found("bittern") == ["kept"]
+
+
 def test_an_agent_still_open_on_the_deleted_chat_does_not_write_it_back(chats):
     live = [{"role": "user", "content": "the osprey note"}, {"role": "assistant", "content": "osprey noted"}]
     chats.store.sessions.create(NewSession(session_id="open", source="cli"))

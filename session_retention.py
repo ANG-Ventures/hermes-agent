@@ -43,7 +43,7 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
         profile = profile_name_for_home(home)
         payload: dict = {"session_id": primary if primary in ids else ids[0], "reason": reason, "profile": profile}
         if len(ids) > 1:
-            payload["deleted_ids"] = ids
+            payload["deleted_ids"] = list(ids)  # a callback may edit its list; the engine cleanup below reads ours
         if sessions_dir is not None:
             payload["sessions_dir"] = str(sessions_dir)
         rebind = profile is not None and os.path.realpath(home) != os.path.realpath(get_hermes_home())
