@@ -179,7 +179,11 @@ def fit_hosts(body: Optional[str]) -> frozenset[str]:
     lines = _LOOP_LINE.findall(body or "")
     if "studio" in lines or not (lines or _default_is_host()):
         return frozenset()
-    return green_hosts().union(_HOLDS.findall(_readiness()) if lines else ())
+    hosts = green_hosts().union(_HOLDS.findall(_readiness()) if lines else ())
+    # A home the board moved to runs no agent loop, also not as a host of its own pool.
+    from hermes_cli import kanban_coordinator as kco
+    own = kco.own_pool_host() if hosts and kco.guest_home() else ""
+    return frozenset(h for h in hosts if h.lower() != own)
 
 
 def asked(body: Optional[str]) -> bool:
@@ -256,9 +260,14 @@ def _pool_name(host: Any) -> Optional[str]:
 
 
 def _lane_there(assignee: Optional[str], host: Any) -> bool:
-    """Whether ``assignee`` is a native lane that runs on ``host``, a pool host or a route to one."""
+    """Whether ``assignee`` is a native lane that runs on ``host``, a pool host or a route to one. Not on this
+    computer's own pool entry when the board is here by a move: that lane would run on the board's home."""
+    from hermes_cli import kanban_coordinator as kco
     from hermes_cli.kanban_native_worker import lane_on_pool
-    return _pool_name(host) is not None and lane_on_pool(assignee)
+    name = _pool_name(host)
+    if name is None or not lane_on_pool(assignee):
+        return False
+    return not (kco.guest_home() and str(name).lower() == kco.own_pool_host())
 
 
 def wanted(body: Optional[str], host: Any) -> bool:
@@ -451,11 +460,12 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
     is judged as it will spawn: for ``assignee``, on its lane's route or the tick's ``fallback`` from a capped pool.
     Before the tick has looked for one, ``ask`` does (``(deferred, fallback)``; it probes, so only for a card that gets
     this far). A deferred card is judged on its own route: its turn says why it waits. ``capped=False`` (admit) leaves
-    the stub's room out: only where the loop runs."""
+    the stub's room out: only where the loop runs. So does a home the board moved to: the room is for stubs beside
+    loops that run here, and none runs there."""
     from hermes_cli import kanban_db as kb
     if not assignee or not (wanted(row["body"], host) or _lane_there(assignee, host)):
         return False
-    if capped and _default_is_host() and not _stub_fits(conn):
+    if capped and guest_wait("") is None and _default_is_host() and not _stub_fits(conn):
         return False
     task = kb.get_task(conn, row["id"])
     if task is None:
@@ -498,12 +508,34 @@ def other_hold(cache: dict) -> Optional[str]:
     return kanban_pause_hold.local_destination_wait(cache)
 
 
+def guest_wait(what: str) -> Optional[str]:
+    """Why ``what`` does not start on this host whatever its load, or None: the board is here by a move
+    (``kanban_coordinator.guest_home``), and a home the board moved to runs no agent loop of its own."""
+    from hermes_cli.kanban_coordinator import guest_home
+    guest = guest_home()
+    return f"board_home_not_studio ({what}; {guest})" if guest else None
+
+
+def local_wait(cache: dict) -> Optional[str]:
+    """Why a review run with no pool host of its own does not start this tick: :func:`guest_wait`, else
+    :func:`other_hold`. Asked before the review lane leaves budget to such a row, so one that cannot start holds none."""
+    return guest_wait("a review run starts on the board's home") or other_hold(cache)
+
+
+def local_full(budget: Optional[int], spawned: int) -> bool:
+    """Whether the review loop ends at a row that would start here: this host's allowance for the tick is used. Not
+    on a home the board moved to, where the allowance is always 0: there each such row waits with :func:`local_wait`
+    and the reviews behind it that go to a pool host still start."""
+    from hermes_cli.kanban_coordinator import guest_home
+    return budget is not None and spawned >= budget and not guest_home()
+
+
 def start_hold(manual: bool, studio_loop: bool, cache: dict, *, book: bool = False) -> Optional[str]:
-    """Why a start whose loop would run on this host waits, or None. Every :func:`other_hold` refuses a ``manual`` start
-    (``kanban admit``), by name; its ``--studio-loop`` overrides the start line's load hold and nothing else. ``book``
-    counts this start on the line, so that a burst stops inside one tick."""
+    """Why a start whose loop would run on this host waits, or None. :func:`guest_wait` refuses every one. Every
+    :func:`other_hold` refuses a ``manual`` start (``kanban admit``), by name; its ``--studio-loop`` overrides the start
+    line's load hold and nothing else. ``book`` counts this start on the line, so that a burst stops inside one tick."""
     from hermes_cli import studio_agent_pause
-    other = other_hold(cache) if manual else None
+    other = guest_wait("its agent loop would run here") or (other_hold(cache) if manual else None)
     if other is not None:
         return other
     held = studio_agent_pause.load_hold(book=book)
@@ -638,7 +670,9 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
     if fit and not every_door.issuperset(plan.hosts) and host_loop(row, route, *how):
         only = [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent
                 if n in every_door or host_loop(row, plan.hosts[n], *how)] or only
-    if force_host is None or start_hold(True, studio_loop, cache) is None:
+    # Also every tick on a home the board moved to: a pick that cannot run the loop starts nothing there, so the
+    # allocator is asked only for hosts that can (it would pick the same unready host again each tick).
+    if (guest_wait("") if force_host is None else start_hold(True, studio_loop, cache)) is None:
         return only
     names = {str(h).lower() for h in (plan.hosts if only is None else only)}
     return [n for n, host in plan.hosts.items()
