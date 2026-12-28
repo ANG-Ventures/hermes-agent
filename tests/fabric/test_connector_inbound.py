@@ -510,7 +510,8 @@ async def test_a_dead_letter_file_begun_after_the_last_was_moved_away_is_paged_f
 async def test_a_dead_letter_line_with_no_end_is_not_a_line_and_the_next_is_not_joined_to_it(
         adapter, tmp_path, pages, later, monkeypatch):
     """A write cut short (a full disk) left every byte of the line but its newline. It is not written: the next
-    holder keeps the message and offers it, and the line it then writes is one of its own that reads as JSON."""
+    holder keeps the message and offers it, and the gateway takes it. The line written after it, for another
+    message, is one of its own, and the one cut short is never a line: no page says nobody read what was read."""
     from fabric.connector.holder import dead_letter_path
 
     buffer = Buffer(path=tmp_path / "holder-999.db")
@@ -525,13 +526,21 @@ async def test_a_dead_letter_line_with_no_end_is_not_a_line_and_the_next_is_not_
     dead.write_bytes(dead.read_bytes().removesuffix(b"\n"))
     Path(f"{dead}.paged").unlink(missing_ok=True)
 
+    def keys():
+        written = pages.read_text().splitlines() if pages.exists() else []
+        return [page[page.index("--key") + 1] for page in map(json.loads, written)]
+    before = len(keys())                                         # the first holder may have paged for its line
+
     buffer = Buffer(path=buffer.path)
     async with holder_running(adapter(), buffer, "a new one") as url:
         await async_wait_until(lambda: len(buffer.unacked(buffer.chats())) == 2, what="the new message")
-        await gateway_link(url, 2, ack=["a new one"], fail=["synthetic text"])
-        await gateway_link(url, 1, fail=["synthetic text"])      # the gateway took another since: set down
-        await async_wait_until(lambda: not buffer.chats(), what="the message is set down")
-    assert [json.loads(one)["buffer_id"] for one in dead.read_text().splitlines()] == [offered, offered]
+        new = await fails_for_ten_minutes(url, later, "a new one", taken=["synthetic text"])
+        await async_wait_until(lambda: f"dead-999-{new}" in keys()[before:], timeout=30, what="the page")
+    cut, whole = dead.read_text().splitlines()
+    with pytest.raises(ValueError):
+        json.loads(cut)
+    assert (json.loads(whole)["buffer_id"], keys()[before:], buffer.chats()) == (new, [f"dead-999-{new}"], set())
+    assert offered != new
 
 
 @pytest.mark.asyncio

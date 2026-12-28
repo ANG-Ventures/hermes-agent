@@ -58,6 +58,8 @@ STATUS_PATH = "/fabric/holder"
 DEAD_LETTER_MAX_BYTES = 32 * 1024 * 1024
 #: How long the pages wait after one the pager did not take.
 PAGE_AGAIN_S = 60.0
+#: Ends a line that a write cut short left with no end. With it the line is not JSON, whatever was written of it.
+_CUT_SHORT = b" (cut short)\n"
 _DISCORD_EPOCH_MS = 1_420_070_400_000
 
 
@@ -195,7 +197,9 @@ class DiscordHolder:
             os.fchmod(out.fileno(), 0o600)  # one that was there already has the mode it came with
             size = os.fstat(out.fileno()).st_size
             if size and os.pread(out.fileno(), 1, size - 1) != b"\n":
-                line = b"\n" + line  # a write cut short left a line with no end: this one must not be joined to it
+                # A write cut short left a line with no end, and its message in the buffer, where the gateway may
+                # take it yet: ended bare, a line that lacked only its newline would say nobody read that message.
+                line = _CUT_SHORT + line
             if size + len(line) > DEAD_LETTER_MAX_BYTES:
                 text = (f"Discord holder, bot {self._holder.bot_id}: the dead-letter file {path} is full "
                         f"({DEAD_LETTER_MAX_BYTES} bytes). A message in chat {entry.chat[2]} that gateway "
@@ -279,7 +283,7 @@ async def _page(key: str, text: str) -> bool:
 
 def _written(path: Path) -> list[bytes]:
     """The lines of the dead-letter file *path* that were written whole. What follows the last newline is a write
-    cut short: its message is still in the buffer, and the next line written ends it."""
+    cut short: its message is still in the buffer, and the next line written ends it as one that is not JSON."""
     return path.read_bytes().split(b"\n")[:-1] if path.exists() else []
 
 
