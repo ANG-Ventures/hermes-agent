@@ -11,9 +11,10 @@ Flagged in ``PACKAGES``:
   ``build_keepalive_http_client``, under any import alias, and one of those functions passed on without a call;
 * a construction of ``OpenAI`` / ``AsyncOpenAI`` / ``Anthropic`` / ``AsyncAnthropic``.
 
-Not flagged: a one-shot request whose URL is fixed in the source (a constant, or an ALL_CAPS name), since a lane's never
-is. ``ELSEWHERE`` names the modules whose requests go to something that is no model route, with why and how many such
-calls each has: one more is a finding. A single call that is safe is marked on its line, with the reason::
+Not flagged: a one-shot request whose URL is fixed in the source (a constant, or an ALL_CAPS name that is imported or
+only ever bound to a constant), since a lane's never is. ``ELSEWHERE`` names the modules whose requests go to something
+that is no model route, with why and how many such calls each has: one more is a finding. A single call that is safe is
+marked on its line, with the reason::
 
     urlopen(req)  # lane-door: ok -- <why no relay lane can reach this call>
 
@@ -42,12 +43,12 @@ _ONE_SHOT = {f"{lib}.{verb}" for lib in ("httpx", "requests")
 _FUNCTIONS = _ONE_SHOT | {
     "urllib.request.urlopen", "urllib.request.build_opener", "hermes_cli.urllib_security.open_credentialed_url",
     "agent.process_bootstrap.build_keepalive_http_client"}
-_CLASSES = {"httpx.Client", "httpx.AsyncClient", "requests.Session", "http.client.HTTPConnection",
+_CLASSES = {"httpx.Client", "httpx.AsyncClient", "requests.Session", "requests.session", "http.client.HTTPConnection",
             "http.client.HTTPSConnection"}
 _SDK = {"OpenAI", "AsyncOpenAI", "Anthropic", "AsyncAnthropic"}
 _LAST_PARTS = {name.rsplit(".", 1)[-1] for name in _FUNCTIONS | _CLASSES}
-_ANY = re.compile(r"httpx|requests|urllib\.request|urlopen|build_opener|http\.client|build_keepalive_http_client"
-                  r"|open_credentialed_url|OpenAI|Anthropic")
+_ANY = re.compile(r"httpx|requests|urllib\.request|urlopen|build_opener|http\.client|from http import"
+                  r"|build_keepalive_http_client|open_credentialed_url|OpenAI|Anthropic")
 
 # why no relay lane reaches these modules' requests: {module: number of calls}
 ELSEWHERE: dict[str, dict[str, int]] = {
@@ -189,13 +190,32 @@ def _sink(dotted: str, names: set[str]) -> str:
     return next((name for name in names if dotted == name or dotted.endswith("." + name)), "")
 
 
-def _fixed_url(call: ast.Call, dotted: str) -> bool:
+def _fixed_text(node: ast.AST | None) -> bool:
+    """A string constant, or an f-string whose scheme and host are constant."""
+    if isinstance(node, ast.JoinedStr):
+        first = node.values[0] if node.values else None
+        return isinstance(first, ast.Constant) and bool(re.match(r"https?://[^/]+/", str(first.value)))
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _fixed_names(tree: ast.AST, origin: dict[str, str]) -> set[str]:
+    """The ALL_CAPS names that are imported, or bound in this module and only to fixed text."""
+    bound: dict[str, list[bool]] = {}
+    fixed: set[int] = set()
+    for node in ast.walk(tree):   # breadth first: an assignment is seen before its targets
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and _fixed_text(node.value):
+            fixed.update(id(t) for t in (node.targets if isinstance(node, ast.Assign) else [node.target]))
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bound.setdefault(node.id, []).append(id(node) in fixed)
+        elif isinstance(node, ast.arg):
+            bound.setdefault(node.arg, []).append(False)
+    return {name for name in {*origin, *bound} if name.isupper() and all(bound.get(name, []))}
+
+
+def _fixed_url(call: ast.Call, dotted: str, fixed_names: set[str]) -> bool:
     position = 1 if dotted.rsplit(".", 1)[-1] in ("request", "stream") else 0
     url = call.args[position] if len(call.args) > position else next((k.value for k in call.keywords if k.arg == "url"), None)
-    if isinstance(url, ast.JoinedStr):
-        url = url.values[0] if url.values else None
-        return isinstance(url, ast.Constant) and bool(re.match(r"https?://[^/]+/", str(url.value)))
-    return (isinstance(url, ast.Constant) and isinstance(url.value, str)) or (isinstance(url, ast.Name) and url.id.isupper())
+    return _fixed_text(url) or (isinstance(url, ast.Name) and url.id in fixed_names)
 
 
 def sites(source: str) -> Iterator[tuple[int, str]]:
@@ -203,6 +223,7 @@ def sites(source: str) -> Iterator[tuple[int, str]]:
     tree, lines = ast.parse(source), source.splitlines()
     names = _Names()
     names.visit(tree)
+    fixed_names = _fixed_names(tree, names.origin)
     called: set[int] = set()
     for node in ast.walk(tree):   # breadth first: a call is seen before the name it calls
         if not isinstance(node, (ast.Call, ast.Attribute, ast.Name)):
@@ -212,7 +233,7 @@ def sites(source: str) -> Iterator[tuple[int, str]]:
             called.add(id(node.func))
             dotted = _dotted(node.func, names.origin)
             what = _sink(dotted, _FUNCTIONS | _CLASSES) or (dotted if dotted.rsplit(".", 1)[-1] in _SDK else "")
-            if what in _ONE_SHOT and _fixed_url(node, dotted):
+            if what in _ONE_SHOT and _fixed_url(node, dotted, fixed_names):
                 what = ""
         elif isinstance(node.ctx, ast.Load) and id(node) not in called:
             what = _sink(_dotted(node, names.origin), _FUNCTIONS)

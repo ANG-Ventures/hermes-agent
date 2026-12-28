@@ -40,6 +40,10 @@ def test_the_tree_is_clean_and_every_exemption_is_real():
     "import httpx\nhttpx.Client()  # lane-door: ok --",   # a mark without a reason
     "import httpx\nhttpx.get(f'{base}/models')",
     "import httpx\nhttpx.get(f'https://{host}/models')",
+    "import requests\nrequests.session()",
+    "import httpx\nBASE_URL = os.environ['X']\nhttpx.get(BASE_URL)",
+    "import httpx\nBASE_URL = 'https://a.example'\nBASE_URL = load()\nhttpx.get(BASE_URL)",
+    "import httpx\ndef f(BASE_URL):\n    httpx.get(BASE_URL)",
 ])
 def test_a_transport_built_outside_the_door_is_found(source):
     assert len(list(lint.sites(source))) == 1
@@ -50,7 +54,8 @@ def test_a_transport_built_outside_the_door_is_found(source):
     "from agent.fork_ext import lane_door\nlane_door.sdk_client(openai.OpenAI, api_key=k)",
     "import httpx\nhttpx.get('https://api.example/v1')",
     "import httpx\nhttpx.get(f'https://api.example/{name}')",
-    "import httpx\nhttpx.post(TOKEN_URL, data={})",
+    "import httpx\nTOKEN_URL = 'https://api.example/token'\nhttpx.post(TOKEN_URL, data={})",
+    "import httpx\nfrom vendor import TOKEN_URL\nhttpx.post(TOKEN_URL, data={})",
     "import httpx\nhttpx.Client()  # lane-door: ok -- a vendor's sign-in page",
     "import httpx\nhttpx.Timeout(3)\nisinstance(x, httpx.Client)",
     "client.get(url)",
@@ -66,6 +71,9 @@ def test_findings_name_the_file_and_an_exempt_module_may_not_grow(tmp_path, monk
     module.write_text("import httpx\nhttpx.Client()\n")
     assert lint.findings(tmp_path) == ["agent/probe.py:2: httpx.Client"]
     assert lint.findings(tmp_path, ["agent/other.py"]) == []
+    module.write_text("from http import client\nclient.HTTPSConnection(host)\n")   # no other word names the library
+    assert lint.findings(tmp_path) == ["agent/probe.py:2: http.client.HTTPSConnection"]
+    module.write_text("import httpx\nhttpx.Client()\n")
     monkeypatch.setattr(lint, "ELSEWHERE", {"a page of the vendor": {"agent/probe.py": 1}})
     assert lint.findings(tmp_path) == []
     module.write_text("import httpx\nhttpx.Client()\nhttpx.get(url)\n")

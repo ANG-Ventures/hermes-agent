@@ -200,6 +200,21 @@ def test_an_sdk_client_of_a_lane_without_the_doors_transport_is_refused(net):
     assert lane_door.sdk_client(openai.OpenAI, "lan-relay", api_key=OWN_KEY, base_url=net.url)
 
 
+@pytest.mark.parametrize("identity", [(LANE,), (None, LANE)])
+def test_an_sdk_client_of_a_lane_without_a_url_is_refused(monkeypatch, identity):
+    """The SDK would send the key to its variable's address or the vendor's own (Prism c23f85bf919e)."""
+    import anthropic
+    import openai
+
+    for variable in ("OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"):
+        monkeypatch.setenv(variable, OFF_HOST)
+    for sdk_class in (openai.OpenAI, openai.AsyncOpenAI, anthropic.Anthropic):
+        for url in ({}, {"base_url": None}, {"base_url": ""}):
+            with pytest.raises(lane_door.LoopbackLaneRefused):
+                lane_door.sdk_client(sdk_class, *identity, api_key=KEY, **url)
+    assert lane_door.sdk_client(openai.OpenAI, "openai", api_key=OWN_KEY)
+
+
 # ── The side paths, through the code a user runs ────────────────────────────────────────────────
 
 def _probe_models(url):

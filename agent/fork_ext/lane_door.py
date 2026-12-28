@@ -82,11 +82,10 @@ def openai_http_client(url: Any, provider: Any = None, **kwargs: Any) -> Any:
 
 def sdk_client(sdk_class: Any, /, provider: Any = None, requested_provider: Any = None, **kwargs: Any) -> Any:
     """``sdk_class(**kwargs)``: the one place an OpenAI or Anthropic SDK client is constructed. The last check: a lane's
-    client must have been given an HTTP client of this door, whoever built its arguments."""
+    client must have been given an HTTP client of this door, whoever built its arguments. A lane without a ``base_url``
+    is refused: the SDK would fill in its variable or the vendor's public address."""
     key = kwargs.get("api_key") or kwargs.get("auth_token")
-    lane = rh.require_loopback_lane(kwargs.get("base_url"), provider, requested_provider, api_key=key) \
-        if kwargs.get("base_url") else ""
-    if lane:
+    if lane := rh.require_loopback_lane(kwargs.get("base_url"), provider, requested_provider, api_key=key):
         from agent.fork_ext.loopback_transport import is_pinned
 
         if not is_pinned(kwargs.get("http_client")):
