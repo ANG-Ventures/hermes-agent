@@ -1081,31 +1081,38 @@ def test_one_unanswered_cursor_write_costs_the_tick_no_other_delivery(hosts, mon
             assert kbn.unseen_events_for_sub(conn, task_id=task, platform="discord", chat_id="c1")[1] == []
 
 
-def _one_board_will_not_open(monkeypatch) -> None:
+_WILL_NOT_OPEN = pytest.mark.parametrize("fault", [
+    sqlite3.OperationalError("unable to open database file"),
+    kbc.KanbanDbCorruptError(Path("broken/kanban.db"), None, "integrity check failed")], ids=["unopenable", "corrupt"])
+
+
+def _one_board_will_not_open(monkeypatch, fault: Exception) -> None:
     connect = kbc.connect
 
     def broken_board(*args, board=None, **kw):
         if board == "broken":
-            raise sqlite3.OperationalError("unable to open database file")
+            raise fault
         return connect(*args, board=board, **kw)
     monkeypatch.setattr(kbc, "connect", broken_board)
 
 
-def test_one_board_that_will_not_open_does_not_cost_the_other_claims_their_answer(hosts, monkeypatch):
+@_WILL_NOT_OPEN
+def test_one_board_that_will_not_open_does_not_cost_the_other_claims_their_answer(hosts, monkeypatch, fault):
     from gateway import kanban_watchers_notifier as kwn
     _board_on_b_stale_copy_on_a(hosts)
     task = _review_handoff_on_b(hosts)
     key = {"task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": None}
-    _one_board_will_not_open(monkeypatch)
+    _one_board_will_not_open(monkeypatch, fault)
     got = kwn.home_claim([{"board": "broken", **key}, {"board": "default", **key}])
     assert [(row["i"], [ev["kind"] for ev in row["events"]]) for row in got] == [(1, ["review_requested"])]
 
 
-def test_one_board_that_will_not_open_does_not_stop_the_list_of_the_other_boards(hosts, monkeypatch):
+@_WILL_NOT_OPEN
+def test_one_board_that_will_not_open_does_not_stop_the_list_of_the_other_boards(hosts, monkeypatch, fault):
     from gateway import kanban_watchers_notifier as kwn
     _board_on_b_stale_copy_on_a(hosts)
     task = _review_handoff_on_b(hosts)
-    _one_board_will_not_open(monkeypatch)
+    _one_board_will_not_open(monkeypatch, fault)
     monkeypatch.setattr(kwn, "_board_slugs_once", lambda _kb: iter(["broken", "default"]))
     assert [(item["board"], item["sub"]["task_id"]) for item in kwn.home_pending(["default"], True)] == [("default", task)]
 
@@ -1195,9 +1202,6 @@ def test_an_unsubscribe_the_home_runs_late_leaves_a_subscription_made_since(host
         sub = {"task_id": task, "platform": "discord", "chat_id": "c1", "chat_type": "dm",
                "notifier_profile": "default", "delivery_mode": "notify"}
         kbn.add_notify_sub(conn, **sub)
-        # made a minute ago: a subscription's making is stamped in whole seconds
-        conn.execute("UPDATE kanban_notify_subs SET created_at = created_at - 60 WHERE task_id = ?", (task,))
-        conn.commit()
         assert kb.archive_task(conn, task)
     hosts("a")
     late: list = []
@@ -1208,8 +1212,11 @@ def test_an_unsubscribe_the_home_runs_late_leaves_a_subscription_made_since(host
     assert len(late) == 1                               # asked, and not begun on the home when the asker gave up
     hosts("b")
     with kbc.connect_closing() as conn:
+        made = kbn.list_notify_subs(conn, task)[0]["created_at"]
         assert kbn.remove_notify_sub(conn, task_id=task, platform="discord", chat_id="c1")     # the chat left,
-        kbn.add_notify_sub(conn, **sub)                                                        # and came back
+        kbn.add_notify_sub(conn, **sub)                                                        # and came back,
+        conn.execute("UPDATE kanban_notify_subs SET created_at = ? WHERE task_id = ?", (made, task))    # that second
+        conn.commit()
     hosts("a")
     late.pop()()
     hosts("b")
@@ -1235,7 +1242,10 @@ def _closed_by_its_own_home_session(hosts, monkeypatch, task: str) -> None:
 
 
 @_TICKS
-def test_a_close_by_the_cards_own_chat_on_the_boards_home_still_wakes_it_for_the_children_made_ready(hosts, monkeypatch):
+@pytest.mark.parametrize("facts", ["answered", "unanswered"])
+def test_a_close_by_the_cards_own_chat_on_the_boards_home_still_wakes_it_for_the_children_made_ready(
+        hosts, monkeypatch, facts):
+    """And, when the board's home did not say what the close made ready, in any case (Prism 3e5bdaaec2b0)."""
     from gateway import kanban_watchers as kw
     task = _review_handoff_on_b(_board_on_b_stale_copy_on_a(hosts) and hosts)
     with kbc.connect_closing() as conn:
@@ -1246,8 +1256,11 @@ def test_a_close_by_the_cards_own_chat_on_the_boards_home_still_wakes_it_for_the
         ev.id for ev in events if ev.actor_session_id == "sess-home"})
     _one_gateway_tick(monkeypatch)                                      # the handoff: told and settled
     _closed_by_its_own_home_session(hosts, monkeypatch, task)
-    chat = _one_gateway_tick(monkeypatch)
-    assert len(chat.woken) == 1 and child in chat.woken[0], (chat.sent, chat.woken)
+    with monkeypatch.context() as line:
+        if facts == "unanswered":
+            _home_goes_quiet(line, _reader("notify-facts"), hangs=True)
+        chat = _one_gateway_tick(line)
+    assert len(chat.woken) == 1 and (child if facts == "answered" else task) in chat.woken[0], (chat.sent, chat.woken)
 
 
 def _a_live_alerts_home(monkeypatch) -> list:

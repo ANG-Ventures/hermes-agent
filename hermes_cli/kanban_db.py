@@ -2780,7 +2780,7 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     delivery_metadata TEXT,
     created_at    INTEGER NOT NULL,
     last_event_id INTEGER NOT NULL DEFAULT 0,
-    last_ping_event_id INTEGER NOT NULL DEFAULT 0,
+    last_ping_event_id INTEGER NOT NULL DEFAULT 0, made TEXT,  -- made: random per insert, which row of its key this is
     conversation_id TEXT, open_claim TEXT,  -- the conversation a waking row wakes; a claimed batch not settled (OpenClaim)
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
@@ -7391,10 +7391,10 @@ def _inherit_notify_subs(
             INSERT OR IGNORE INTO kanban_notify_subs
                 (task_id, platform, chat_id, thread_id, user_id, user_id_alt,
                  scope_id, chat_type, notifier_profile, delivery_mode,
-                 delivery_metadata, created_at, last_event_id)
+                 delivery_metadata, created_at, last_event_id, made)
             SELECT ?, platform, chat_id, thread_id, user_id, user_id_alt,
                    scope_id, COALESCE(chat_type, 'dm'), notifier_profile,
-                   ?, delivery_metadata, ?, ?
+                   ?, delivery_metadata, ?, ?, lower(hex(randomblob(8)))
               FROM kanban_notify_subs
              WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
             """,

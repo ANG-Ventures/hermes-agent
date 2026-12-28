@@ -402,8 +402,8 @@ def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> Any:
         raise ValueError(f"{op} is not a subscription operation")
     if op in ("advance_notify_cursor", "rewind_notify_cursor") and sub.get("open_claim"):
         extra.setdefault("claim", sub["open_claim"])
-    if op == "remove_notify_sub" and sub.get("created_at") is not None:
-        extra.setdefault("made_at", sub["created_at"])    # the row the caller read, not one made since under its key
+    if op == "remove_notify_sub" and "made" in sub:
+        extra.setdefault("made", sub["made"] or "")       # the row the caller read, not one made since under its key
     pointer = kco.away()
     if pointer is not None:
         return kco.at_home("notify-sub-op", pointer, board=board, op=op, sub=_sub_key(sub), **extra)
@@ -443,7 +443,7 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> lis
                         news = _has_news(conn, sub)
                         if news or sub.get("open_claim"):
                             out.append({"board": slug, "sub": sub, "news": news})
-            except _BOARD_FAULTS as exc:    # one board that will not open or read: the other boards still answer
+            except (*_BOARD_FAULTS, _kbc().KanbanDbCorruptError) as exc:    # one board that will not open or read: the other boards still answer
                 logger.warning("kanban notifier: board %s skipped, its subscriptions are not listed: %s", slug, exc)
     return out
 
@@ -472,7 +472,7 @@ def home_claim(items: list) -> list[dict]:
                 old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
                     conns[board], **key, kinds=TERMINAL_KINDS, **how)
                 task = kb.get_task(conns[board], item["task_id"]) if events else None
-            except _BOARD_FAULTS as exc:    # the claims already made must still reach the asker
+            except (*_BOARD_FAULTS, _kbc().KanbanDbCorruptError) as exc:    # the claims already made must still reach the asker
                 logger.warning("kanban notifier: claim skipped for %s on board %s: %s", item["task_id"], board, exc)
                 continue
             if events:
@@ -870,6 +870,7 @@ class _Collector:
                 # board's facts nothing is withheld: the chat gets a line or a wake too many, never one too few.
                 logger.warning("kanban notifier: no board facts for %s from the board's home (%s); delivering "
                                "without the redundant-notification filters", row["sub"]["task_id"], answer["error"])
+                extra["self_event_ids"] = set()     # which closes made children ready is unknown: none is an own echo
             facts = _no_facts() if "error" in answer else _facts_from_wire(answer)
             # The owner-wake scan, which at home gives a chat its turn for the children its own close made ready,
             # reads the copy here and never sees this close: that turn rides this wake, with the line.
