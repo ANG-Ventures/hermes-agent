@@ -117,6 +117,33 @@ def test_partly_delivered_list_is_not_repeated_at_home(install):
     write_config(cron={"fallback_alert_deliver": "telegram:888,telegram:777"})
     _alert()
     assert "888" in sends and HOME_CHAT not in sends
+    sends.clear()
+    _alert()  # 888 has it: a refusing neighbour must not repeat it there on every run
+    assert sends == []
+
+
+def test_single_target_that_may_have_landed_is_sent_again_next_run(install, monkeypatch):
+    """A lost answer from the only target is not proof the alert arrived."""
+    _, write_config, _ = install
+    write_config(cron={"fallback_alert_deliver": "telegram:777"})
+    attempts = []
+
+    def uncertain(job, *_a, **_kw):
+        attempts.append(job["deliver"])
+        return "timed out"  # no last_delivery_reached_none: it may be on screen
+
+    monkeypatch.setattr(sched, "_deliver_result", uncertain)
+    _alert()
+    _alert()
+    assert attempts == ["telegram:777", "telegram:777"]
+
+
+def test_target_without_the_word_origin_resolves_like_the_jobs_deliver(install):
+    """A bare platform with no home channel is the job's own chat there, as for ``deliver``."""
+    sends, write_config, _ = install
+    write_config(cron={"fallback_alert_deliver": "telegram"}, home_channel=False)
+    _alert(origin={"platform": "telegram", "chat_id": "999"})
+    assert sends == ["999"]
 
 
 def _edit(job_id, value):

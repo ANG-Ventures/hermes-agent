@@ -2569,7 +2569,7 @@ def _emit_cron_fallback_alert(job: dict, agent, *, adapters=None, loop=None) -> 
         # not wear the "⚠️ Cronjob Failed / stop reminder" envelope — the job it
         # reports on usually SUCCEEDED (on its fallback). success=True keeps any
         # residual framing neutral; wrap_override=False strips the envelope.
-        err, alert_deliver = fallback_alert_target.deliver(
+        err, sent_to = fallback_alert_target.deliver(
             job, alert_deliver,
             lambda alert_job: _deliver_result(
                 alert_job, msg, success=True, adapters=adapters, loop=loop, wrap_override=False),
@@ -2579,11 +2579,11 @@ def _emit_cron_fallback_alert(job: dict, agent, *, adapters=None, loop=None) -> 
                 "Job '%s': fallback fired but the loud alert failed to deliver: %s",
                 job.get("id", "?"), err,
             )
-        else:
+        if sent_to:
             fallback_notice_gate.mark_noticed(notice_home, job.get("id", "?"), notice_pair)
             logger.warning(
                 "Job '%s': FALLBACK FIRED %s -> %s — loud alert sent to %s",
-                job.get("id", "?"), old_label, new_label, alert_deliver,
+                job.get("id", "?"), old_label, new_label, sent_to,
             )
     except Exception as exc:  # never let alerting break a job
         logger.debug(

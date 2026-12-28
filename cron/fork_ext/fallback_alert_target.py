@@ -30,28 +30,34 @@ def resolve(job: dict, load_config: Callable[[], Any], built_in: str) -> str:
 def deliver(job: dict, target: str, send: Callable[[dict], Optional[str]]) -> tuple[Optional[str], str]:
     """Send the alert to *target*; when that reached nobody, to the first home channel that takes it.
 
-    Returns ``(error, target the alert went to)``. A target list that reached one chat is not
-    repeated at home."""
+    Returns ``(error, where the alert went)``, the second "" when the alert must be sent again next
+    run. A list that reached one chat counts as sent, error or not: neither home nor the next run
+    repeats it there. A lone target with an error may have shown the alert, so it is only retried."""
+    from cron.scheduler_delivery import _resolve_delivery_targets
+
     alert_job = {
         "id": f"{job.get('id', 'cron')}-fallback-alert",
         "name": f"{job.get('name', job.get('id', '?'))} · fallback alert",
         "deliver": target,
+        # Not only for a literal ``origin``: a bare platform or a chat without a thread also reads it.
+        "origin": job.get("origin"),
+        # An alert about the run is not part of the chat it lands in.
+        "attach_to_session": False,
     }
-    if job.get("origin") and "origin" in (part.strip().lower() for part in target.split(",")):
-        alert_job["origin"] = job["origin"]
     # _deliver_result writes its bookkeeping onto the dict it is given: send copies.
     attempt = dict(alert_job)
     error = send(attempt)
-    if not error or not attempt.get("last_delivery_reached_none"):
-        return error, target
+    if not error:
+        return None, target
+    if not attempt.get("last_delivery_reached_none"):
+        return error, target if len(_resolve_delivery_targets(alert_job)) > 1 else ""
     for home in _other_homes(alert_job):
-        # Never mirrored into the home chat's history: the user did not address this target.
-        if not (home_error := send(dict(alert_job, deliver=home, attach_to_session=False))):
+        if not (home_error := send(dict(alert_job, deliver=home))):
             logger.warning("Job '%s': fallback alert not delivered to %s (%s); sent to the %s home channel",
                            job.get("id", "?"), target, error, home)
             return None, home
         error = f"{error}; {home} home channel: {home_error}"
-    return error, target
+    return error, ""
 
 
 def _other_homes(alert_job: dict) -> list[str]:
