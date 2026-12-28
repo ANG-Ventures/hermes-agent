@@ -1234,10 +1234,10 @@ def test_one_connection_names_the_commit(monkeypatch, tmp_path):
 # -- group 3: the switch --------------------------------------------------------------------------------------------
 
 # sha256 of _default_spawn at main fdfcb1146ce8, before this feature (re-pinned t_ec935137: the stub is not lowered;
-# t_2bdd2c0b: a native lane books the pool host it runs on; t_4b155d60: the ``host_loop`` argument):
+# t_2bdd2c0b: a native lane books its pool host; t_4b155d60: ``host_loop``; t_d246b8cf: kanban_worker_loadout):
 #   git show <main>:hermes_cli/kanban_db_dispatch.py, ast.get_source_segment of _default_spawn, sha256.
 # It makes "main's function" below provably main's and not a copy. A deliberate change of the spawn path re-pins it.
-MAIN_SPAWN_SHA256 = "335fa67e7e9c778a3f3634ee61c61844b54b898172c7d683bae54c468c0ba637"
+MAIN_SPAWN_SHA256 = "80ebfc5af4daf7ff511455344ead6356caa10e0ae5b67a0da677c685a6d13b77"
 
 
 def _mains_default_spawn():
