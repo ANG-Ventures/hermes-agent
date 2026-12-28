@@ -238,6 +238,54 @@ def test_a_named_subscriber_gets_their_own_conversation_not_the_shared_one(conn)
     assert subs(conn, tid) == {"A": own}
 
 
+def signal(session: str, member: str = "", phone: str = "") -> str:
+    source = SessionSource(platform=Platform.SIGNAL, chat_id="g1", chat_type="group", user_id=phone or None,
+                           user_id_alt=member or None)
+    return conversations.upsert(source, profile="default", session_id=session,
+                                session_key="agent:main:signal:group:g1" + (f":{member}" if member else ""))
+
+
+def test_a_subscriber_named_by_their_other_id_gets_their_own_conversation(conn):
+    signal("s-shared")
+    own = signal("s1", "uuid-1", "+12025550101")
+    tid = card(conn, "operator:apollo")
+    kbn.add_notify_sub(conn, task_id=tid, platform="signal", chat_id="g1", chat_type="group", user_id="+12025550101",
+                       notifier_profile="default", delivery_mode="notify+wake")
+    assert subs(conn, tid) == {"g1": own}
+
+
+@pytest.mark.parametrize("move", ["restamp", "takeover"])
+def test_a_new_home_in_the_same_channel_moves_the_subscription_too(conn, move):
+    shared, own = chat("A", "s-shared"), chat("A", "s1", participant="U1")
+    tid = card(conn, "s-shared")
+    subscribe(conn, tid, "A", user_id="U1")
+    assert subs(conn, tid) == {"A": shared}
+    if move == "restamp":
+        assert kb.set_task_session(conn, tid, "s1")
+    else:
+        with kb.mutation_actor(session_ids=["s1"], profile="default", foreign_ok="mine now", home="transfer"):
+            assert kb.assign_task(conn, tid, "other")
+    assert home_of(conn, tid) == ("conversation", own, None) and subs(conn, tid) == {"A": own}
+
+
+def test_an_inherited_subscription_goes_by_the_childs_home(conn):
+    shared, own = chat("A", "s-shared"), chat("A", "s1", participant="U1")
+    parent, child = card(conn, "s-shared"), card(conn, "s1", title="b")
+    subscribe(conn, parent, "A", user_id="U1")
+    kb.link_tasks(conn, parent, child)
+    assert subs(conn, parent) == {"A": shared} and subs(conn, child) == {"A": own}
+
+
+def test_a_subscription_that_learns_its_user_moves_to_their_conversation(conn):
+    shared, own = chat("A", "s-shared"), chat("A", "s1", participant="U1")
+    tid = card(conn, "operator:apollo")
+    kbn.add_notify_sub(conn, task_id=tid, platform="discord", chat_id="A", scope_id="G", notifier_profile="default")
+    with kb.write_txn(conn):   # recorded while the shared conversation was the only one
+        conn.execute("UPDATE kanban_notify_subs SET conversation_id = ?", (shared,))
+    subscribe(conn, tid, "A", user_id="U1")
+    assert subs(conn, tid) == {"A": own}
+
+
 def test_a_retargeted_subscription_drops_the_old_chats_conversation(home, conn):
     chat("A", "s1")
     b = chat("B", "s2")
@@ -352,7 +400,7 @@ def test_backfill_fills_the_open_cards_and_a_dry_run_writes_nothing(home, conn, 
 
     code, said = _backfill(monkeypatch, capsys)
     assert code == 0 and f"no conversation: {lost} session=s-gone" in said
-    assert ("dry run: cards=5 homes=5 conversation=3 operator=1 none=1 replaced=0 no_conversation=1 creators=5 "
+    assert ("dry run: cards=5 homes=5 conversation=3 operator=1 none=1 no_conversation=1 unreadable=0 creators=5 "
             "subs=1 subs_without=0 wakes_without=0") in said
     assert list(conn.iterdump()) == before and conversations.of_session("cli-1") is None
     assert _backfill(monkeypatch, capsys, "--apply")[0] == 2   # off: a later re-home would not be recorded
@@ -365,20 +413,53 @@ def test_backfill_fills_the_open_cards_and_a_dry_run_writes_nothing(home, conn, 
     assert home_of(conn, operator) == ("operator", None, "apollo") and home_of(conn, none) == ("none", None, None)
     assert home_of(conn, terminal) == ("conversation", conversations.of_session("cli-1"), None)
     assert home_of(conn, closed) == (None, None, None)
-    assert "homes=0" in _backfill(monkeypatch, capsys, "--apply")[1]
+    again = _backfill(monkeypatch, capsys, "--apply")[1]
+    assert "homes=0" in again and "no_conversation=1" in again and lost in again   # still not resolved
 
 
-def test_backfill_repairs_what_an_older_process_left_and_follows_a_merge(conn):
-    a, b = chat("A", "s1"), chat("B", "s2")
-    stale, merged = card(conn, "s1"), card(conn, "s1", title="b")
-    with kb.write_txn(conn):   # a script that knows only the old column
-        conn.execute("UPDATE tasks SET session_id = 's2' WHERE id = ?", (stale,))
-    counts, lines = kbn.backfill_homes(conn, apply=True)
-    assert counts["replaced"] == 1 and stale in lines[0]
-    assert home_of(conn, stale) == ("conversation", b, None)
+def test_backfill_leaves_a_recorded_home_alone(conn):
+    """/resume of its session in another chat, or a merge of its chat, re-homes no card."""
+    a = chat("A", "s1")
+    tid = card(conn, "s1")
+    subscribe(conn, tid, "A")
+    chat("A", "s-new")
+    b = chat("B", "s1")
+    assert conversations.of_session("s1") == b
+    assert kbn.backfill_homes(conn, apply=True)[0]["homes"] == 0
+    assert home_of(conn, tid) == ("conversation", a, None) and subs(conn, tid) == {"A": a}
     assert conversations.merge(a, b)
-    assert kbn.backfill_homes(conn, apply=True)[0]["replaced"] == 0   # the losing id still leads to the chat
-    assert home_of(conn, merged) == ("conversation", a, None)
+    kbn.backfill_homes(conn, apply=True)
+    assert home_of(conn, tid) == ("conversation", a, None) and conversations.get(a).conversation_id == b
+
+
+def test_backfill_uses_the_profile_that_has_the_session(home, conn):
+    """A profile with a gateway of its own writes ``agent:main:`` keys too."""
+    work = home / "profiles" / "worker"
+    work.mkdir(parents=True)
+    (work / "config.yaml").write_text("{}\n", encoding="utf-8")
+    with open_persistence(profile_scope(work)) as store:
+        store.sessions.create(NewSession(session_id="work-old", source="discord", session_key=key("A")))
+    default = chat("A", "s-default")
+    tid = card(conn, "work-old")
+    assert home_of(conn, tid) == ("conversation", None, None)   # not the default profile's chat
+    own = conversations.upsert(SessionSource(platform=Platform.DISCORD, chat_id="A", chat_type="group"),
+                               profile="worker", session_key=key("A"), session_id="s-work")
+    kbn.backfill_homes(conn, apply=True)
+    assert home_of(conn, tid) == ("conversation", own, None) and own != default
+
+
+def test_an_unreadable_profile_store_is_not_a_session_without_a_chat(home, conn, monkeypatch, capsys, caplog):
+    chat("A", "s1")
+    stored("s-known", session_key=key("A"))
+    work = home / "profiles" / "worker"
+    work.mkdir(parents=True)
+    (work / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (work / "state.db").write_bytes(b"not a database" * 500)
+    tid, known = card(conn, "s-lost"), card(conn, "s-known", title="b")
+    assert home_of(conn, tid) == (None, None, None) and any(tid in w for w in warnings(caplog))
+    assert home_of(conn, known)[0] == "conversation"
+    code, said = _backfill(monkeypatch, capsys, "--apply")
+    assert code == 1 and f"not recorded: {tid}" in said and "cards=2" in said and "unreadable=1" in said
 
 
 def test_backfill_without_a_conversation_store_says_so(home, conn, monkeypatch, capsys):

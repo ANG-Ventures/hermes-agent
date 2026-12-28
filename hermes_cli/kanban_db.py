@@ -4110,7 +4110,7 @@ def backfill_unhomed(
             )
             if cur.rowcount != 1:
                 continue
-            _kbn.record_home(conn, tid)
+            _kbn.home_changed(conn, tid)
             _append_event(
                 conn, tid, "session_restamped",
                 {"session_id": UNHOMED_SESSION, "backfill": True},
@@ -5315,7 +5315,7 @@ def record_foreign_action(
     with write_txn(conn, allow_nested=True):
         if new_home:
             conn.execute(f"UPDATE tasks SET session_id = ?, {_kbn.HOME_NOT_RECORDED} WHERE id = ?", (new_home, task_id))
-            _kbn.record_home(conn, task_id)
+            _kbn.home_changed(conn, task_id)
         _append_event(conn, task_id, "takeover", payload)
     session_ref = None
     if actor.session_ids:
@@ -5444,7 +5444,7 @@ def set_task_session(
         if cur.rowcount != 1:
             return False
         _append_event(conn, task_id, "session_restamped", {"session_id": sid})
-        _kbn.record_home(conn, task_id)
+        _kbn.home_changed(conn, task_id)
     return True
 
 
@@ -7344,7 +7344,7 @@ def _inherit_notify_subs(
     child's current event so a late ``link_tasks`` never replays history.
 
     Copies EVERY routing/delivery column (chat_type, user_id_alt, scope_id,
-    delivery_mode, delivery_metadata, conversation_id included) — this helper is the single
+    delivery_mode, delivery_metadata included) — this helper is the single
     owner of subscription inheritance for create_task, link_tasks, and triage
     decomposition. Omitting columns here silently degrades routing: a
     DM-originated child completion falls back to chat_type='group' and wakes
@@ -7391,23 +7391,23 @@ def _inherit_notify_subs(
             INSERT OR IGNORE INTO kanban_notify_subs
                 (task_id, platform, chat_id, thread_id, user_id, user_id_alt,
                  scope_id, chat_type, notifier_profile, delivery_mode,
-                 delivery_metadata, conversation_id, created_at, last_event_id)
+                 delivery_metadata, created_at, last_event_id)
             SELECT ?, platform, chat_id, thread_id, user_id, user_id_alt,
                    scope_id, COALESCE(chat_type, 'dm'), notifier_profile,
-                   ?, delivery_metadata, CASE WHEN ? THEN conversation_id END, ?, ?
+                   ?, delivery_metadata, ?, ?
               FROM kanban_notify_subs
              WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
             """,
             (
                 child_id,
-                inherited_mode, _kbn.homes_mode() != "off",
+                inherited_mode,
                 int(created_at if created_at is not None else time.time()),
                 cursor,
                 prow["task_id"], prow["platform"], prow["chat_id"],
                 prow["thread_id"] or "",
             ),
         )
-    _kbn.record_home(conn, child_id)
+    _kbn.record_home(conn, child_id)   # the parent's conversation may not be the child's
 
 
 def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
