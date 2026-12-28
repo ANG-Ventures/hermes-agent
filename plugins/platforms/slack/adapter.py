@@ -46,7 +46,7 @@ from gateway.approval_actor import approval_refusal, clarify_refusal, refusal_te
 from gateway.platforms._shared import (
     apply_yaml_bridge as _apply_yaml_bridge, env_is_connected as _env_is_connected,
     extra_or_secret as _extra_or_secret, get_scoped_secret as _get_scoped_secret,
-    platform_gate_env as _scoped_gate_env, request_never_left, send_error
+    merge_undelivered, platform_gate_env as _scoped_gate_env, request_never_left, send_error
 )
 from gateway.platforms.base_log_safety import safe_url_for_log
 from gateway.platforms.helpers import (
@@ -3002,6 +3002,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         thread_ts = self._resolve_thread_ts(None, metadata)
         CHUNK = 10
         chunks = [images[i : i + CHUNK] for i in range(0, len(images), CHUNK)]
+        undelivered: dict[str, str] = {}  # as the base method reports it
         delivered = linked = False  # linked: a refused image's URL went out as text (no second notice)
         for chunk_idx, chunk in enumerate(chunks):
             if human_delay > 0 and chunk_idx > 0:
@@ -3032,8 +3033,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     chunk_idx + 1, len(chunks), e, exc_info=True)
                 fallback = await super().send_multiple_images(chat_id, retry, metadata, human_delay=human_delay)
                 delivered, linked = delivered or fallback.success, linked or fallback.link_fallback
+                merge_undelivered(undelivered, retry, fallback)
         return SendResult(success=delivered, error=None if delivered else "all images failed to send",
-                          link_fallback=linked and not delivered)
+                          link_fallback=linked and not delivered,
+                          raw_response={"undelivered_images": undelivered} if undelivered else None)
 
     def _record_uploaded_file_thread(
         self, chat_id: str, thread_ts: Optional[str], metadata: Optional[dict[str, Any]] = None
