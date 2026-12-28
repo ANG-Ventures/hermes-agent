@@ -687,8 +687,9 @@ def invalidate(conn):
 def before_send(conn, tr):
     """Before a flush sends: mark a clean witness pending unless its names are still exactly what is refused. A release
     moves no generation, and a send that then fails changes no guarded row. A witness without names needs no look: it is
-    clean only while nothing is unsent. One :data:`AS_OF` a time ends here: :func:`recertify` or the sync's own
-    :func:`publish` writes the next. Caller holds the board sync lock."""
+    clean only while nothing is unsent. One :data:`AS_OF` a time ends here and only linear-sync's :func:`publish`
+    writes the next: that reads every receipt of the board under the sync lock, and a claim's flush, one of many threads
+    in the gateway, must cost what its card costs (t_a7f3c5ae). Caller holds the board sync lock."""
     from hermes_cli import kanban_db as kb
 
     if not _present(conn) or not hasattr(tr, "refused_texts"):   # a transport that could not be built sends nothing
@@ -697,7 +698,6 @@ def before_send(conn, tr):
     with kb.write_txn(conn), _lock(_path(db)):
         obj = read(_path(db))
         if obj is not None and AS_OF in obj:
-            tr.ended_checkpoint = obj[AS_OF]["at"]
             return _mark_pending(_path(db), obj)
         if obj is None or TEXTS not in obj:
             return
@@ -1228,23 +1228,6 @@ def _publish_as_of(conn, board, settings, enrollment, tr, at):
         conn.execute("ROLLBACK")
     with _lock(path):   # local writes may have marked it pending or renumbered its device since; nothing else can
         return _changed(path, {**new, "file": read(path)["file"]}, "clean")
-
-
-def recertify(conn, tr):
-    """:data:`AS_OF`: after a flush outside linear-sync (the claim door) ended the witness by sending, the witness of now,
-    still at the time of the ended one: the flush polled nothing. Refused, it stays pending until the next sync; so does one that was pending before, which that flush cannot settle
-    (a sync whose poll failed, or that is still running)."""
-    from hermes_cli import kanban_linear_out as lo
-
-    at, tr.ended_checkpoint = getattr(tr, "ended_checkpoint", None), None
-    if at is None:
-        return
-    try:
-        bound = lo.linear_settings(conn)
-        if bound and read(_path(_bound(conn)[0]))["state"] == "pending":
-            publish(conn, *bound, tr, at)
-    except (CheckpointError, lo.LinearOutRefused, OSError, sqlite3.Error):
-        pass   # no part of what was sent
 
 
 def _certify(path, conn, tr, obj, excluded, refused):

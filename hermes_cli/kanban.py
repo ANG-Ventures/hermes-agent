@@ -6224,7 +6224,7 @@ def _cmd_linear_release(args: argparse.Namespace) -> int:
             print(f"released {card}: the agent's text stands; the next flush sends it over Linear's")
             return 0
         print(f"released {card}: the person's text in Linear stands and is now the card's")
-        out = lo.flush_cards(conn, [card], tr, enrollment_id=capture.enrollment_id, recertify=True)[card]
+        out = lo.flush_cards(conn, [card], tr, enrollment_id=capture.enrollment_id, yields=True)[card]
         print(f"flush: {out.status} sent={out.sent} confirmed={out.confirmed}"
               + (f" ({out.reason})" if out.reason else ""))
     return 0 if out.status == lo.CONFIRMED else 3

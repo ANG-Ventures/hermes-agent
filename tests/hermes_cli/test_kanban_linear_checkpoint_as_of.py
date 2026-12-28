@@ -133,8 +133,9 @@ def test_a_local_write_leaves_the_witness_a_send_does_not(fake, tmp_path, monkey
     seen = []
     _during_send(fake, monkeypatch, lambda: seen.append(_witness()["state"]))
     assert cli("claim", A)["exit"] == 0                                       # the claim door sends A's changes first
-    assert seen == ["pending"]
-    after = _witness()                                                        # and certifies again at its end
+    assert seen == ["pending"] and _witness()["state"] == "pending"           # the next sync certifies, no claim does
+    assert cli("linear-sync")["exit"] == 0
+    after = _witness()
     assert after["state"] == "clean" and after["generation"] > clean["generation"] and after[cp.AS_OF]["cards"] == {}
     rebuilt, (shown,), _ = _cold(tmp_path, monkeypatch, A)
     assert rebuilt["exit"] == 0 and shown["task"]["title"] == "alpha card, edited" and len(shown["comments"]) == 2
@@ -234,8 +235,8 @@ def test_a_failed_poll_moves_no_checkpoint(fake, monkeypatch):
     assert cli("linear-sync")["exit"] == 0 and _witness()["state"] == "clean"
 
 
-def test_a_claim_after_a_failed_poll_keeps_the_time_of_the_last_good_one(fake, monkeypatch):
-    """Prism 571d91620e69: nobody read what the person changed, so B's receipts are new and the time is not."""
+def test_a_claim_after_a_failed_poll_certifies_nothing(fake, monkeypatch):
+    """Prism 571d91620e69: nobody read what the person changed, so B's receipts are new and no time is theirs."""
     clean = _witness()
     _later(monkeypatch)
     fake.person_edit(next(i for i in fake.issues if fake.issues[i]["description"] == "alpha"), title="a person's")
@@ -243,10 +244,7 @@ def test_a_claim_after_a_failed_poll_keeps_the_time_of_the_last_good_one(fake, m
         _down(m, fake)
         assert "poll: failed" in cli("linear-sync")["stdout"] and _witness() == clean
     _do(kb.edit_task, B, title="alpha card, edited")
-    assert cli("claim", B)["exit"] == 0
-    after = _witness()
-    assert after["state"] == "clean" and after["generation"] > clean["generation"]
-    assert after[cp.AS_OF]["at"] == clean[cp.AS_OF]["at"]
+    assert cli("claim", B)["exit"] == 0 and _witness()["state"] == "pending"
     began = int(time.time())
     assert cli("linear-sync")["exit"] == 0                                    # this one reads it
     assert _witness()["state"] == "clean" and _witness()[cp.AS_OF]["at"] >= began
