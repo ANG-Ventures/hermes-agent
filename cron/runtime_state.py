@@ -1344,9 +1344,8 @@ class RetiredJobsNotPortable(ValueError):
 def _portable_records(conn: sqlite3.Connection) -> Records:
     """The records of a copy that will be jobs.json alone. Raises when one cannot be read, and
     ``RetiredJobsNotPortable`` when a removed job still has a definition or override here."""
-    records = Records()
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_retired'").fetchone():
-        records = read_records(conn)
+    records = read_records(conn)
+    if records.removed:
         kept = {r[0] for r in conn.execute("SELECT job_id FROM job_local UNION SELECT job_id FROM job_override")}
         if lost := sorted(kept & records.removed):
             raise RetiredJobsNotPortable(f"the definition or overrides kept for {len(lost)} removed job(s) would be "

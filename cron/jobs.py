@@ -1848,10 +1848,8 @@ def load_jobs() -> list[dict[str, Any]]:
                 return load_jobs()
         if not _destructive_ok():
             _warn_degraded_fold_once()
-        # Else only the records define a job here, or a retired.json entry has no record yet and the folded store
-        # would run its job: shown or recorded below first, as in sqlite mode.
-        elif not missing and (_record_mode() == "0" or not _new_retirements(_stored_records(_record_mode()))):
-            with contextlib.suppress(RuntimeRecordsUnshown):  # likewise
+        elif not missing:  # else only the records define a job here: shown below first, as in sqlite mode
+            with contextlib.suppress(RuntimeRecordsUnshown):  # likewise, or recorded
                 export_runtime_to_json(keep_orphans=True)
                 # A database still there has only rows with no definition and retirements left (never
                 # dropped silently): remember its identity so later loads do not re-fold it, say so once.
@@ -1950,8 +1948,9 @@ def _db_identity(path: Path) -> Optional[tuple[int, int, int]]:
 def _kill_switch_pair_identity(path: Path) -> tuple[Optional[tuple[int, int, int]], ...]:
     # Prism ec644af502fe: a WAL commit changes the -wal file, not the main db's inode/size/mtime,
     # so the WAL identity is part of the key or a sibling's adopted rows would stay invisible.
+    # retired.json too: only a load that does not trust the remembered fold records a new entry.
     return (_db_identity(path), _db_identity(Path(str(path) + "-wal")),
-            _db_identity(_current_cron_store().jobs_file))
+            _db_identity(_current_cron_store().jobs_file), _db_identity(path.with_name(_rs.RETIRED_NAME)))
 
 
 def _kill_switch_orphans_only() -> bool:
@@ -3212,9 +3211,15 @@ class RuntimeOrphansRefused(RuntimeRetireRefused):
 
 
 class RuntimeRecordsUnshown(RuntimeRetireRefused):
-    """``runtime-export`` refused: jobs.json does not show every record of the database."""
+    """``runtime-export`` refused: jobs.json does not show every record of the database, or the database does
+    not have every entry of ``retired.json``."""
 
-    def __init__(self, unreadable: Collection[str]):
+    def __init__(self, unreadable: Collection[str], unrecorded: Collection[str] = ()):
+        if unrecorded:
+            super().__init__(
+                f"{_rs.RETIRED_NAME} retires job(s) {', '.join(sorted(unrecorded))}, and no load has recorded that; "
+                f"refusing to retire {_rs.DB_NAME} (nothing written). Load the store once (`hermes cron list`) first")
+            return
         super().__init__(
             f"{_rs.DB_NAME} holds changes made through the cron API that jobs.json does not show; refusing to "
             "export (nothing written). " + (
@@ -3243,6 +3248,8 @@ def _refuse_export_over_records(jobs: list[Any], records: _rs.Records, stored: d
     unreadable = records.unreadable | {jid for jid, _ in records.torn}
     if unreadable or _rs.effective_jobs(listed, records)[1] or (retire and _local_text_differs(listed, records)):
         raise RuntimeRecordsUnshown(unreadable)
+    if retire and _rs.overrides_mode() != "0" and (new := _new_retirements(records)):  # mode 0 runs those jobs
+        raise RuntimeRecordsUnshown((), {e["id"] for e in new})
     if retire and not keep_orphans and (held := _held_back(records)):  # --drop-orphans too: nobody asked to lose these
         raise RuntimeRetireRefused(
             f"{_rs.RETIRED_NAME} still lists job(s) {', '.join(sorted(held))}, and only the clear recorded in "

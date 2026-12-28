@@ -1742,6 +1742,49 @@ def test_json_kill_switch_records_a_new_retirement_before_the_fold(live, monkeyp
     assert set(_file(live)) == {J} and _table(live, "job_retired")
 
 
+@pytest.mark.parametrize("switch", ["json", "sqlite"])
+@pytest.mark.parametrize("mode", ["both", "only", "0"])
+@pytest.mark.parametrize("drop_orphans", [False, True])
+def test_retire_refuses_an_entry_no_load_has_recorded(live, monkeypatch, switch, mode, drop_orphans):
+    """8eca8db58de5: the job ran again, as nothing reads retired.json once the database is gone. Mode ``0`` runs it."""
+    cj.mark_job_run(J, True)
+    _retire(live, (J, "2036-12-25T10:00:00Z"))
+    _mode(monkeypatch, mode)
+    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", switch)
+    before = _snapshot(live)
+    with contextlib.nullcontext() if mode == "0" else pytest.raises(cj.RuntimeRetireRefused, match=f"{J}.*load"):
+        cj.export_runtime_to_json(retire=True, drop_orphans=drop_orphans)
+    assert mode == "0" or _snapshot(live) == before
+
+
+@pytest.mark.parametrize("mode", ["both", "only"])
+def test_json_kill_switch_sees_an_entry_added_after_the_fold(live, monkeypatch, mode):
+    """83a5073824e3: the remembered fold covered jobs.json and the database, not retired.json."""
+    _mode(monkeypatch, mode)
+    _write(live, _definition(J), _definition(K))
+    _retire(live, (K, "2036-12-25T10:00:00Z"))
+    cj.load_jobs()
+    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
+    for _ in range(3):
+        assert [j["id"] for j in cj.load_jobs()] == [J]
+    assert cj._kill_switch_orphans_only()
+    _retire(live, (K, "2036-12-25T10:00:00Z"), (J, "2036-12-25T10:00:00Z"))
+    for _ in range(3):
+        assert cj.load_jobs() == []
+
+
+@pytest.mark.parametrize("table", rs._RECORD_TABLES)
+def test_staged_fold_refuses_a_database_with_a_record_table_missing(live, monkeypatch, table):
+    """912db70cca46: without job_retired the fold dropped the other records unread."""
+    _mode(monkeypatch, "only")
+    cj.pause_job(J)
+    with rs.connect(live.parent) as conn:
+        conn.execute(f"DROP TABLE {table}")
+    file = live.read_bytes()
+    assert not rs.fold_staged_copy(live.parent)
+    assert live.read_bytes() == file and rs.db_path(live.parent).exists()
+
+
 @pytest.mark.parametrize("mode", ["both", "only"])
 def test_json_kill_switch_folds_in_a_record_mode(live, monkeypatch, mode):
     """7b4ff7475cee: the switch left ``only`` set, and every load raised."""
