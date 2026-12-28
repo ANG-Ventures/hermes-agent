@@ -144,6 +144,10 @@ class StopDurableTarget:
 class SessionLifecycleMixin(SessionStoreHost):
     """SessionStore explicit boundaries and crash-recovery markers."""
 
+    if TYPE_CHECKING:  # SessionPersistenceMixin's
+        @property
+        def _routing_file_is_only_copy(self) -> bool: ...
+
     def _is_session_ended_in_db(self, session_id: str, session_key: Optional[str] = None) -> bool:
         """True iff state.db says the session is gone: ended (non-null end_reason), hard-deleted
         (no row in a readable owning DB), or a delegate subagent's row (never a chat's route). No DB or a DB error -> False (same failure mode as
@@ -656,6 +660,8 @@ class SessionLifecycleMixin(SessionStoreHost):
 
         self._ensure_loaded()
         with self._lock:
+            if self._state.awaits_db_reconcile and not self._routing_file_is_only_copy:
+                return 0  # these ages are the file's: state.db may have used the route today
             held = self._unparsed_routes
             removed_keys = [key for key, entry in list(self._entries.items()) if _idle(entry.session_key, entry)]
             # A held route (platform not registered yet) expires on the same clock, or it outlives every peer.

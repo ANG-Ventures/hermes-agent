@@ -45,6 +45,7 @@ async def _served(tmp_path, monkeypatch):
     try:
         runner = _runner(root, homes)
         await initialize_gateway_runtime(runner)
+        runner.session_store._write_sessions_json = True  # both copies are under test here
         launch, home = runner.session_authority, homes[1][1]
         alpha = runner.session_authorities.for_home(home)
         launch_db, alpha_db = launch.persistence, alpha.persistence

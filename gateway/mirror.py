@@ -95,20 +95,24 @@ def _find_session_id(platform: str, chat_id: str, thread_id: Optional[str] = Non
     General room (thread "1"), the flat session, then a thread keyed on its own id (Discord
     thread channels store ``chat_id == thread_id``); none → None. An unfiltered scan returned
     the newest-started room of a threaded chat instead. Every probe runs against state.db
-    before the sessions.json fallback, so a stale JSON entry never beats a live row.
+    before the sessions.json fallback, so a stale JSON entry never beats a live row. A file the gateway has
+    replaced with state.db is not read: state.db's "no match" can be a refusal to pick a participant.
     """
     probes = (str(thread_id),) if thread_id is not None else ("1", "", str(chat_id))
+    sessions_index = _resolve_sessions_index()
     try:
+        from gateway.session_persistence import routing_file_finished
         from persistence_assembly import open_persistence, profile_scope
         with open_persistence(profile_scope()) as store:
             for probe in probes:
                 session_id = store.routing.session_for_origin(platform=platform, chat_id=chat_id, thread_id=probe, user_id=user_id)
                 if session_id:
                     return str(session_id)
+            if routing_file_finished(store, sessions_index):
+                return None
     except Exception as e:
         logger.debug("Mirror state.db session lookup failed: %s", e)
 
-    sessions_index = _resolve_sessions_index()
     if not sessions_index.exists():
         return None
     try:
