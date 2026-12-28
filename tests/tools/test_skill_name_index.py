@@ -127,6 +127,47 @@ def test_a_lock_the_table_does_not_show_yet_still_stops_the_write(skills, monkey
     assert result.get("_locked") and "Body b." in new.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_a_lock_on_the_old_holder_does_not_stop_a_write_to_the_new_one(skills, batch):
+    """The table still names the old, locked holder of the display name; the walk finds the new one."""
+    from tools import skill_usage
+    old = _declaring(skills, "cat0", "dir-a", "shown", body="Body a.")
+    smt._table_guess("shown")
+    skill_usage.set_locked("dir-a", True)
+    skills_refresh.refresh()
+    assert smt._table_guess("shown") == old.parent
+    assert _patch("shown").get("_locked")  # it does hold the name: refused
+    new = _write_skill(skills, "cat1", "shown", "Use when testing.", body="Body b.") / "SKILL.md"
+    assert smt._table_guess("shown") == old.parent
+    op = {"action": "patch", "name": "shown", "old_string": "Body", "new_string": "Text"}
+    result = _patch("shown") if batch else json.loads(smt.skill_manage(**op))
+    assert result["success"], result
+    assert "Text b." in new.read_text(encoding="utf-8") and "Body a." in old.read_text(encoding="utf-8")
+
+
+def test_a_target_that_moved_during_the_wait_for_its_lock_is_locked_too(skills, monkeypatch):
+    """Another profile holds the target's lock and moves the skill meanwhile: the write locks the new place."""
+    old = skills / "cat1" / "skill-1"
+    first, real, taken = smt._skill_target_lock_path("skill-1"), smt.skill_file_lock, []
+
+    def lock(path):
+        if path == first and old.exists():  # the wait ends, and the skill has moved
+            old.rename(skills / "cat2" / "skill-1")
+        taken.append(path)
+        return real(path)
+    monkeypatch.setattr(smt, "skill_file_lock", lock)
+    held = []
+    handler = smt._ACTION_HANDLERS["patch"]
+    monkeypatch.setitem(smt._ACTION_HANDLERS, "patch",
+                        lambda args: held.append(set(smt._held_locks.paths)) or handler(args))
+    result = json.loads(smt.skill_manage(action="patch", name="skill-1", old_string="Body", new_string="Text"))
+    assert result["success"], result
+    second = smt._skill_target_lock_path("skill-1")
+    assert first in taken and second != first
+    assert second in held[0] and first not in held[0]
+    assert not smt._held_locks.paths
+
+
 def test_changes_by_another_process(skills, folder_reads):
     _warm()
     _write_skill(skills, "cat0", "added", "Use when testing.")
@@ -214,10 +255,16 @@ def test_the_table_and_the_walk_name_the_same_candidates(skills, loop):
     if loop:  # the refresh pass sees each skill again through it; the walk prunes it
         (skills / "cat2" / "loop").symlink_to(skills, target_is_directory=True)
     (skills / "cat2" / "dangling.md").symlink_to(skills / "nowhere")
+    outside = skills.parent / "outside"  # reached only through a link that the qualified name spells out
+    outside.mkdir()
+    for flat in (outside / "note.md", skills / "cat1" / "via" / "note.md"):
+        flat.parent.mkdir(exist_ok=True)
+        flat.write_text("---\nname: x\n---\nBody\n", encoding="utf-8")
+    (skills / "cat0" / "via").symlink_to(outside, target_is_directory=True)
     dirs = [skills]
     table = skill_name_index.NameTable(dirs)
     names = ["flat", "twin", "low", "sub/low", "cat0/sub/low", "owned", "nested", "shown", "linked", "dangling",
-             "cat1/twin", "cat1/deep/er/nested", "x", "README", "absent", *(f"skill-{i}" for i in range(30))]
+             "cat1/twin", "cat1/deep/er/nested", "note", "via/note", "cat0/via/note", "x", "README", "absent", *(f"skill-{i}" for i in range(30))]
     answered = []
     for name in names:
         candidates = st._collect_skill_candidates(name, None, dirs, table.matches)
@@ -225,5 +272,5 @@ def test_the_table_and_the_walk_name_the_same_candidates(skills, loop):
             answered.append(name)
             if name != "skill-3":  # a flat file in an excluded folder does not compete with a real skill
                 assert candidates == st._collect_skill_candidates(name, None, dirs), name
-    assert loop or {"flat", "low", "sub/low", "shown", "nested", "cat1/twin", "skill-0", "skill-29"} <= set(answered)
+    assert loop or {"flat", "low", "sub/low", "shown", "nested", "cat1/twin", "via/note", "skill-0", "skill-29"} <= set(answered)
     assert not {"absent", "owned", "README"} & set(answered)

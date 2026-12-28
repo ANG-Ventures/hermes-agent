@@ -96,7 +96,8 @@ class NameTable:
             if base < 0 or list(map(_fold, parts[base:])) != list(map(_fold, above)):
                 continue
             candidate = Path(folder, *parts[:base], *above, last)
-            if exists(candidate) and not _through_link(candidate, folder):  # that walk enters no linked directory
+            # That walk enters no linked directory, but follows one that *name* itself spells out.
+            if exists(candidate) and not _through_link(Path(folder, *parts[:base], last), folder):
                 found.append(candidate)
         return found
 

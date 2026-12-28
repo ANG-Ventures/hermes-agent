@@ -129,8 +129,9 @@ def _skill_mutation_locks(names):
     batch) already holds this skill's target lock, so it is not looked up again.
 
     The full walk that finds the targets runs here, under the name locks; the call's memo keeps it for
-    the ledger and the handler. Nothing looked up before the lock is reused under it, and a target whose
-    SKILL.md changed while this call waited for its lock is looked up again."""
+    the ledger and the handler. Nothing looked up before the lock is reused under it. When a target's
+    SKILL.md changed while this call waited for its lock, the names are looked up again; if that gives
+    a skill whose lock is not held, the target locks are released and taken anew."""
     held = getattr(_held_locks, "paths", set())
     name_locks = {n: _skill_lock_path(n) for n in names}
     fresh = [n for n, p in name_locks.items() if p not in held]
@@ -140,15 +141,25 @@ def _skill_mutation_locks(names):
             stack.enter_context(skill_file_lock(lock_path))
         if fresh and memo is not None:
             memo.clear()
-            memo.locked = True
-            stack.callback(setattr, memo, "locked", False)
-        targets = {t for n in fresh if (t := _skill_target_lock_path(n))}
-        before = _memo_signatures(memo)
-        for lock_path in sorted(targets):
-            stack.enter_context(skill_file_lock(lock_path))
-        if memo is not None and _memo_signatures(memo) != before:
-            memo.clear()
-        return stack.pop_all()
+            memo.walk_only = True
+            stack.callback(setattr, memo, "walk_only", False)
+
+        def find_targets():
+            return {t for n in fresh if (t := _skill_target_lock_path(n))}
+
+        targets = find_targets()
+        while True:
+            before = _memo_signatures(memo)
+            with ExitStack() as target_locks:
+                for lock_path in sorted(targets):
+                    target_locks.enter_context(skill_file_lock(lock_path))
+                if memo is not None and _memo_signatures(memo) != before:
+                    memo.clear()
+                    if not (found := find_targets()) <= targets:
+                        targets = found
+                        continue
+                stack.push(target_locks.pop_all())
+                return stack.pop_all()
 
 
 def _remove_file_carry_fence():
@@ -590,12 +601,12 @@ def _discover_skill(name: str, walked: Optional[dict[Path, list[Path]]] = None) 
 class _OperationMemo(dict):
     """name -> discovery answer for ONE public skill_manage call, owned by the calling thread, and the
     folder walk behind those answers (``walked``), so a second name costs no second walk."""
-    __slots__ = ("closed", "guessed", "locked", "thread", "walked")
+    __slots__ = ("closed", "guessed", "thread", "walk_only", "walked")
 
     def __init__(self):
         super().__init__()
         self.thread, self.closed = threading.get_ident(), False
-        self.locked = False  # the call holds its skill locks: only a full walk may answer now
+        self.walk_only = False  # the skill locks are held, or a guess was refused: no more table answers
         self.guessed = False  # the name table answered something before the lock
         self.walked: dict[Path, list[Path]] = {}
 
@@ -640,7 +651,7 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
     if pinned is not None and (pinned / "SKILL.md").is_file():
         return {"path": pinned}
     if name not in memo:
-        if not memo.locked and (guess := _table_guess(name)) is not None:
+        if not memo.walk_only and (guess := _table_guess(name)) is not None:
             memo.guessed = True
             return {"path": guess}
         memo[name] = _discover_skill(name, memo.walked)
@@ -651,6 +662,15 @@ def _table_guess(name: str) -> Optional[Path]:
     """The dir the name table gives for a bare *name*; None when it cannot tell."""
     table = None if "/" in name else table_for(name, skill_utils.get_all_skills_dirs())
     return table.directory(name) if table is not None else None
+
+
+def _drop_table_guess() -> bool:
+    """True when the name table answered something in this call; from now on only the full walk does."""
+    memo = _open_memo()
+    if memo is None or not memo.guessed:
+        return False
+    memo.guessed, memo.walk_only = False, True
+    return True
 
 
 def _clear_skill_memo() -> None:
