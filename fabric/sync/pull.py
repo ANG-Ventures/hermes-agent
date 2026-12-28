@@ -16,7 +16,8 @@ store through which the receiver has acknowledged its rows and their summary tre
 holds rows past that version raises ``UnpushedRows`` and changes nothing: the loop sends them first, under the grant
 this computer held last, and the receiver files them beside the conversation. ``arrive`` waits ``UNPUSHED_WAIT_S`` for
 that, and reads the copy again when the loop acknowledged anything between its read and the pull's lock. A store that
-stamps no versions is copied by no loop, and is not checked.
+stamps no versions is copied by no loop, and is not checked: only that answer of the store (``SessionCopyUnprepared``)
+reads as "nothing unsent". A store that is damaged, or fails any other way, raises, and the pull replaces nothing.
 
 **A pull that dies** leaves one of three states. Before its rows are committed: the rows and the tree an earlier stay
 left. After them and before the tree's commit: the copy's rows with the old tree. After both and before the note: the
@@ -46,8 +47,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fabric.contracts import wire
-from persistence import PermanentStoreError
-from persistence.core.admin import AdminUnsupported
+from persistence.core.admin import AdminUnsupported, SessionCopyUnprepared
 from persistence_assembly import open_profile_repair, profile_scope
 
 logger = logging.getLogger(__name__)
@@ -79,16 +79,19 @@ class UnpushedRows(RuntimeError):
 
 
 @contextmanager
-def home_lock(home: Path) -> Iterator[None]:
+def home_lock(home: Path, *, pulls: bool = False) -> Iterator[None]:
     """Held by one process at a time for *home*: a pull, or the sync loop's read and push of one session. A loop that
     may only read *home* takes the lock on the file a session host made there (``prepare``); where there is none, no
-    session host runs on this home and nothing pulls into it."""
+    session host runs on this home and nothing pulls into it. A pull (*pulls*) replaces rows, and never goes on
+    without the lock: a lock file it cannot open raises ``OSError``."""
     if fcntl is None:
         yield
         return
     try:
         held = open(home / LOCK_FILE, "a+b")
     except OSError:
+        if pulls:
+            raise
         try:
             held = open(home / LOCK_FILE, "rb")
         except OSError:
@@ -162,7 +165,7 @@ def _unpushed(home: Path, admin: Any, session_id: str) -> bool:
     try:
         with admin.session_copy_reader(()) as reader:
             delta = reader.session_delta(session_id, after=sent, max_bytes=1)
-    except PermanentStoreError:     # the store stamps no versions: no loop copies it, there is nothing to wait for
+    except SessionCopyUnprepared:   # the store stamps no versions: no loop copies it, there is nothing to wait for
         return False
     return delta is not None and delta.version > sent
 
@@ -178,7 +181,7 @@ def _beside(home: Path, admin: Any, copy: Mapping[str, Any]) -> int:
     try:
         with admin.session_copy_reader(()) as reader:
             delta = reader.session_delta(session_id, after=0)
-    except PermanentStoreError:     # the store stamps no versions: no loop copied it, and nothing of it was filed
+    except SessionCopyUnprepared:   # the store stamps no versions: no loop copied it, and nothing of it was filed
         return 0
     held = {row.get("message_uid") for row in copy["messages"]}
     return max(filed, sum(row.get("message_uid") not in held for _, _, row in delta.rows) if delta is not None else 0)
@@ -197,7 +200,7 @@ def arrive(home: Path, session_id: str, epoch: int, read_copy: Callable[[str], O
     if _read(home, ARRIVED_FILE).get(session_id) == epoch:
         if not pulling(home, session_id):
             return False
-        with home_lock(home):   # the pull recorded the epoch and died before its last step: the mark goes
+        with home_lock(home, pulls=True):   # the pull recorded the epoch and died before its last step: the mark goes
             _note(home, session_id, None, PULLING_FILE)
         return True
     deadline = time.monotonic() + wait_s
@@ -236,7 +239,7 @@ def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str, epoc
     admin = open_profile_repair(profile_scope(home=home), read_only=False)
     if isinstance(admin, AdminUnsupported):
         raise ValueError(f"{home}: the {admin.backend_kind} store takes no moved session")
-    with home_lock(home):
+    with home_lock(home, pulls=True):
         if session_id not in _read(home, PULLING_FILE) and (
                 _unpushed(home, admin, session_id) or acked_at_read not in (None, _acked(home, session_id))):
             raise UnpushedRows(f"{home} holds rows of {session_id} that its sync loop had not sent when the copy was read")

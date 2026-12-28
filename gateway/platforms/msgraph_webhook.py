@@ -171,6 +171,8 @@ class MSGraphWebhookAdapter(BasePlatformAdapter):
             self._runner = None
         self._mark_disconnected()
 
+    send_shows_text = False     # ``send`` only logs
+
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None) -> SendResult:
         logger.info("[msgraph_webhook] Response for %s (%d chars)", chat_id, len(content))

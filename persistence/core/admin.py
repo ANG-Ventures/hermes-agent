@@ -34,6 +34,15 @@ BROWSE_RECONCILE_PURPOSE = "browse_schema_reconcile"
 SESSION_ID_BLOCK = 16_777_216
 
 
+class SessionCopyUnprepared(PermanentStoreError):
+    """The store holds nothing of the session copy: it never stamped a version, and no loop copies it."""
+
+
+class SessionCopyIncomplete(PermanentStoreError):
+    """The store was prepared for the session copy and a trigger of it is missing or changed: writes may have gone
+    unstamped, so what it holds beyond the copy cannot be told."""
+
+
 class MoveSourceUnreadable(PermanentStoreError):
     """The store a session is moved out of cannot be read; the one it goes to is not at fault."""
 

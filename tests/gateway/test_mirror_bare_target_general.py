@@ -23,7 +23,7 @@ from unittest.mock import patch
 import pytest
 
 import gateway.mirror as mirror_mod
-from gateway.mirror import _find_session_id, mirror_to_session
+from gateway.mirror import Mirror, _find_session_id, mirror_to_session
 from tests.fixtures.storage_read import transcript_rows
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
@@ -58,7 +58,7 @@ def test_bare_target_mirror_lands_in_general(wired):
     _thread_session(wired, "sess-general", "1")
     _thread_session(wired, "sess-newer", "95")
 
-    assert mirror_to_session("telegram", CHAT, "🟡 the ask", source_label="cli", user_id="u1") is True
+    assert mirror_to_session("telegram", CHAT, "🟡 the ask", source_label="cli", user_id="u1") is Mirror.MIRRORED
     general = transcript_rows(wired, "sess-general")
     assert [m["role"] for m in general] == ["assistant"]
     assert "the ask" in general[0]["content"]
@@ -71,7 +71,7 @@ def test_threaded_chat_without_general_refuses_instead_of_guessing(wired):
     _thread_session(wired, "sess-other", "59")
 
     assert _find_session_id("telegram", CHAT) is None
-    assert mirror_to_session("telegram", CHAT, "🟡 the ask", source_label="cli", user_id="u1") is False
+    assert mirror_to_session("telegram", CHAT, "🟡 the ask", source_label="cli", user_id="u1") is Mirror.NOT_WRITTEN
     assert transcript_rows(wired, "sess-newer") == []
     assert transcript_rows(wired, "sess-other") == []
 

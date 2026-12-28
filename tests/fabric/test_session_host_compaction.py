@@ -23,7 +23,7 @@ class PoolComputer:
         self.here, self.monkeypatch = here, monkeypatch
 
     @staticmethod
-    def gateway_only(_home, _session_id, has_history):
+    def gateway_only(_home, _session_id, has_history, _grew=None):
         return has_history
 
     async def run(self, config, _store, _key, *, session_id, message, context_prompt, chat, **_turn):
