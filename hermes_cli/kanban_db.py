@@ -22906,14 +22906,14 @@ def count_running_by_placement(boards) -> dict[str, tuple[int, dict[str, int]]]:
     """ONE pass per board: ``slug -> (running_total, running_remote_by_host)``.
 
     Both numbers come from the same connection, so they cannot disagree on
-    which boards were read (KWLB PRD 5.2.4, RC-7). A board that fails to open
-    or query is ABSENT (0 to both counts). Each DB file is counted once.
+    which boards were read (KWLB PRD 5.2.4, RC-7). A board that fails to open or query is ABSENT (0 to both
+    counts). Each DB file is counted once, one the sweep left out (:func:`refused_boards`) too: it loads this host.
     """
     from hermes_cli import kanban_worker_pool as _kwp
 
     out: dict[str, tuple[int, dict[str, int]]] = {}
     seen: set[str] = set()
-    for meta in enumerating_each(boards):
+    for meta in enumerating_each([*boards, *(m for m in refused_boards() if Path(m["db_path"]).exists())]):
         slug = (meta.get("slug") if isinstance(meta, dict) else None) or DEFAULT_BOARD
         if _kdb.is_delegations_board(slug):
             continue  # K4: background units never hold kanban capacity
@@ -23031,14 +23031,14 @@ def _count_running_strict(conn: sqlite3.Connection) -> int:
 
 
 def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
-    """``(running_total, boards_read)`` over every non-archived board.
+    """``(running_total, boards_read)`` over every non-archived board, a refused ``archived`` flag included.
 
     Per-board failure isolation: a board that cannot be opened or queried
     contributes nothing and is not counted as read. Boards whose resolved DB
     path is in ``skip_paths``, or was already counted, are skipped.
     """
     try:
-        boards = list_boards(include_archived=False)
+        boards = [*list_boards(include_archived=False, skip_refused=True), *refused_boards()]
     except Exception:
         return 0, 0
     seen = set(skip_paths)
@@ -24586,7 +24586,7 @@ from hermes_cli.kanban_db_boards import (
     create_board,
     list_boards,
     read_board_metadata,
-    remove_board,
+    remove_board, sweep_boards,
     write_board_metadata,
 )
 from hermes_cli.kanban_db_context import (
@@ -24657,12 +24657,12 @@ from hermes_cli.kanban_db_board_registry import (
     KanbanBoardUnreadable,
     KanbanCardAmbiguous,
     KanbanCardNotFound,
-    board_for_conn,
+    board_archived, board_for_conn,
     board_named_by_pin,
     board_of_task,
     pinned_board,
     pinned_board_error,
-    raw_db_pin,
+    raw_db_pin, refused_boards,
 )
 from hermes_cli.kanban_db_notify import (
     NOTIFY_SUB_OWNER_LIVE_SECONDS,

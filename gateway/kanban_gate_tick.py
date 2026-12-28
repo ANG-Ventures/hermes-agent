@@ -616,10 +616,7 @@ def standalone_builder(load_gate, kanban_cfg: Callable) -> GateTickBuilder:
 def live_boards() -> list:
     from hermes_cli import kanban_db as _kb
 
-    try:
-        return _kb.list_boards(include_archived=False)
-    except Exception:
-        return [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+    return _kb.sweep_boards()
 
 
 def format_tick_line(gate, tick: GateTick, local: int, placed: list) -> str:
