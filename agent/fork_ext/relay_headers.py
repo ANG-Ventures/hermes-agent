@@ -818,10 +818,17 @@ def _own_name(name) -> str:
 def _guarded_lane(name) -> str:
     """``name`` as the loopback-only lane it is, through an old alias (claude-bpp) too, else ``""``."""
     lanes = _loopback_only_lanes()
-    if name and name not in lanes:
-        from providers import get_provider_profile
-        name = getattr(get_provider_profile(name), "name", "")
-    return name if name in lanes else ""
+    if not name or name in lanes:
+        return name
+    from providers import get_provider_profile
+    own = getattr(get_provider_profile(name), "name", "")
+    if own in lanes:
+        return own
+    # A spelling only the lane table knows (claude-aprs), and a pool of a table that is gone or refused by now: the
+    # record still answers from what was published or last read. A name with the shape of a pool but no row
+    # (claude-cpr) lists nothing and stays the user's own.
+    facts = lane_of(name)
+    return facts.name if facts and facts.face == "pool" and (facts.name in lanes or facts.capabilities) else ""
 
 
 def _named_route(name) -> tuple[str, str]:
@@ -985,12 +992,13 @@ def receipt_relay_class(provider, base_url=None) -> str:
     p = str(provider or "").strip().lower()
     if p in _ELR_SEAT_RES:
         return RECEIPT_CREDIT if credit_receipt_trusted(p, base_url) else ""
-    # A pool: its own row. A pin: its name says the seat, or it dials the relay of such a pool.
+    # A pool: its own row. A pin: a seat number in its name, or it dials the relay of such a pool. A pin only the
+    # record can read (claude-alx-s) needs the relay: its name attributes the call, but proves no reply.
     listed = _row_gives_seat_receipt(p)
     if listed is not None:
         return RECEIPT_SEAT if listed else ""
     named = frozenset(pool for pool in pools() if _row_gives_seat_receipt(pool))
-    if names_its_seat(p) or _dials(p, None, named):
+    if SEAT_PIN_RE.fullmatch(p) or _dials(p, None, named):
         return RECEIPT_SEAT
     # t_71ff9a79: the Duet shim (claude-pool #938) sends the same wire contract; trusted by the
     # rule that already scopes its session headers: the name AND a loopback dial (duet_shim_dial).
@@ -1004,6 +1012,16 @@ def receipt_relay_class(provider, base_url=None) -> str:
     if origin and proxy_lane(p) and origin == _profile_origin(p.split(":", 1)[-1].strip()):
         return RECEIPT_OPAQUE
     return ""
+
+
+def messages_call_keeps_receipt(provider, base_url) -> bool:
+    """Whether a non-streaming Messages call keeps the reply's receipt headers for its ledger row: a credit lane (the
+    key, and elr's fork seat: t_ffb9bf3e), and every route whose receipt is trusted, but a pin's. A pin's row has
+    always gone by its name there."""
+    if names_a_credit_key(provider):
+        return True
+    shape = _shape_of(provider)
+    return not (shape and shape.face == "pin") and bool(receipt_relay_class(provider, base_url))
 
 
 def route_id_of(api_kwargs):

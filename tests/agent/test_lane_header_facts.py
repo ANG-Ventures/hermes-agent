@@ -196,7 +196,6 @@ def test_a_fork_pins_its_first_request_on_claude_btprf(registry, home):
 _BY_NAME_ONLY = {
     "relay_headers.first_request_pin": {"claude-btprf": [[], False]},
     "relay_headers.pooled_capability_face": {"claude-btprf": False},
-    "relay_headers.receipt_relay_class": {"claude-alx-s": ""},
     "chat_completion_helpers.served_by_seat": {"claude-alx-s": [None, "wire"]},
     "chat_completion_helpers.served_by_credit_key": {"claude-alx-s": [None, "wire"]},
 }
@@ -260,9 +259,44 @@ def test_a_table_only_pool_may_dial_only_this_machine(registry, home, monkeypatc
     assert rh.require_loopback_lane(url, "claude-dplx-7") == ""      # a pin may dial its own box
 
 
-@pytest.mark.parametrize("name,seat", [("claude-epr", "credit:sub-vps-7"), ("claude-elr", "credit:sub-vps-7"),
-                                       ("claude-apr", "sub-vps-7"), ("openrouter", None)])
-def test_a_non_streaming_messages_call_keeps_the_receipt(registry, name, seat):
+def test_a_table_only_pool_stays_on_this_machine_after_its_table_is_gone(registry, lf, home, monkeypatch):
+    """The gateway still has the lane registered, with its address and its key."""
+    _add_pool(home, monkeypatch, ["session_affinity", "seat_receipt"])
+    lf.register(lf.lane_of(_NEW))
+    for change in (lambda: home.write_table(), lambda: home.write(home.table, "{"), home.table.unlink):
+        change()
+        with pytest.raises(rh.LoopbackLaneRefused, match=_NEW):
+            rh.require_loopback_lane("https://relay.example.com/v1", _NEW)
+        assert rh.receipt_relay_class(_NEW, "https://relay.example.com/v1") == ""
+
+
+def test_the_loopback_guard_knows_every_spelling_that_gets_a_pools_headers(registry, home):
+    """claude-aprs is claude-apr with its default harness written out; no provider plugin has that alias."""
+    assert _headers_sent("claude-aprs", _RELAY["claude-apr"]) == _headers_sent("claude-apr")
+    with pytest.raises(rh.LoopbackLaneRefused, match="claude-apr"):
+        rh.require_loopback_lane("https://relay.example.com/v1", "claude-aprs")
+    for name in ("claude-cpr", "claude-apx-7", "claude-alx-s", "openrouter"):   # no pool row
+        assert rh.require_loopback_lane("https://relay.example.com/v1", name) == ""
+
+
+def test_a_pin_known_only_to_the_record_needs_its_relay_for_a_receipt(registry):
+    """claude-alx-s is seat 26 by its name; a reply from anywhere else must not say otherwise."""
+    from agent import chat_completion_helpers as cch
+
+    def recorded(url):
+        return cch._route_identity("claude-alx-s", {"x-pool-served-by": "sub-vps-7"}, base_url=url)
+
+    assert recorded("https://example.com") == recorded(None) == ("claude-alx-s", "pinned")
+    assert recorded(_RELAY["claude-alr"]) == ("sub-vps-7", "wire")
+
+
+@pytest.mark.parametrize("name,dials,seat", [
+    ("claude-epr", "claude-epr", "credit:sub-vps-7"), ("claude-elr", "claude-elr", "credit:sub-vps-7"),
+    ("claude-apr", "claude-apr", "sub-vps-7"),
+    ("claude-dalrf", "claude-apr", "sub-vps-7"),        # no row: trusted by the relay it dials
+    ("claude-dalrf", "openrouter", None), ("openrouter", "openrouter", None),
+    ("claude-alx-7", "claude-alr", None)])              # a pin's row goes by its name, as before
+def test_a_non_streaming_messages_call_keeps_the_receipt(registry, name, dials, seat):
     from agent import chat_completion_helpers as cch
 
     def create(api_kwargs, *, client, on_response=None):
@@ -271,6 +305,7 @@ def test_a_non_streaming_messages_call_keeps_the_receipt(registry, name, seat):
         return SimpleNamespace()
 
     agent = SimpleNamespace(provider=name, api_mode="anthropic_messages", _anthropic_messages_create=create,
+                            base_url=_RELAY.get(dials, "https://example.com"),
                             _capture_anthropic_response_headers=lambda response: None)
     reply = cch._dispatch_nonstreaming_api_request(agent, {}, make_client=lambda *a, **k: object())
     assert (getattr(reply, "pool_headers", None) or {}).get("x-pool-served-by") == seat

@@ -81,7 +81,7 @@ from agent.fork_ext.relay_headers import (
     consume_first_request_headers,
     fork_lane_seat_ok,
     merge_pool_capability_headers,
-    names_a_credit_key,
+    messages_call_keeps_receipt,
     names_its_seat,
     note_fork_first_response,
     note_main_turn_cache_split,
@@ -1664,8 +1664,8 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
         # The callback is call-scoped: swapping one onto the shared agent races
         # interrupt-abandoned workers and can transpose two calls' headers.
         _prov = str(getattr(agent, "provider", "") or "").strip().lower()
-        if (pool_capabilities(_prov) & {"seat_attribution", "seat_receipt"}
-                or names_a_credit_key(_prov)):   # the key on the ledger row, and elr's fork seat (t_ffb9bf3e)
+        if ("seat_attribution" in pool_capabilities(_prov)
+                or messages_call_keeps_receipt(_prov, _serving_route(agent).get("base_url"))):
             message = agent._anthropic_messages_create(
                 api_kwargs, client=request_client, on_response=_capture_with_pool_headers,
             )
