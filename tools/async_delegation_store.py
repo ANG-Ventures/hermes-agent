@@ -1053,6 +1053,8 @@ def _append_terminal_once(
     redacted_archive: dict[str, Any] | None, *, path: Path, queued_boot_id: Any, timeout: float,
     open_states: tuple[str, ...], lost_unit: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    with contextlib.suppress(OSError, RegistryError):  # the locked load says it
+        _load(path, shared=True)  # a unit's process starts cold: it parses every row here, not under the lock
     with locked_registry(path=path, timeout=timeout) as registry:
         if delegation_id in set(registry.get("_invalid_record_ids", [])):
             return None
