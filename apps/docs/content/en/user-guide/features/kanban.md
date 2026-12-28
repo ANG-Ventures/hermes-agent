@@ -999,7 +999,7 @@ hermes kanban set-model <card> --model M --provider P --effort L \
 | `--model M` (or last positional) | Model the worker spawns with (`-m M`). `none` clears the model + provider override. |
 | `--provider P` | Provider the model belongs to (`--provider P`). Requires a model; cleared with it. |
 | `--effort L` / `--clear-effort` | Reasoning effort (`--reasoning L`): `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Independent of the model (see [per-task reasoning effort](#per-task-reasoning-effort)). |
-| `--pin-sub "<reason>"` | Required when `P` is a single sub (`claude-bpx-N` / `claude-apx-N`). Records a `sub pin:` comment and a `[PIN P: reason]` badge. Without it a single-sub route is refused. |
+| `--pin-sub "<reason>"` | Required when `P` is a single sub: every lane the lane record (`lane-names.json`) gives one seat, i.e. a name with an `x` face and a seat, such as `claude-bpx-N`, `claude-apx-N`, `claude-alx-N`, `claude-btpx-N`, `claude-dtlx-N`, `claude-clx-N` or `claude-elx-N`. Pools (`claude-alr`, `claude-bpr`, ...) do not take it. Records a `sub pin:` comment and a `[PIN P: reason]` badge. Without it a single-sub route is refused. |
 | `--pin-sub-fallback` | With `--pin-sub`: when the pinned sub is capped/cooling, ride its family pool (`bpx-N` → `claude-bpr`, `apx-N` → `claude-apr`) instead of waiting. |
 | `--allow-flagship "<reason>"` | Required for flagship models (Fable/Astra, `kanban.banned_worker_model_substrings`). Recorded as a `flagship override:` comment. Alias `--firepower`. |
 | `--reclaim` | Also abort a RUNNING worker so the next dispatch respawns it on the new route. Without it, a running worker keeps its old route until it finishes; the pin applies to the next run. |
@@ -1292,6 +1292,52 @@ surfaces, failures, blocked/review/human rows, `operator:` homes, and any row
 that has already failed once. Turns for different sessions are never combined.
 Off switch: create `<HERMES_HOME>/state/boomerang-coalesce.disabled` and every
 completion gets its own immediate turn again.
+
+#### Board-wake children
+
+At most `delegation.boomerang.wake_child.max_concurrent` (default `10`) of these
+children run at once in one gateway. Further wakes wait and start in arrival
+order. A waiting wake is a persisted claim: a gateway restart puts it back in its
+place without spending the wake's one restart retry, before any new wake gets a
+slot, and its 45-minute limit starts when its child starts.
+
+When a waiting wake's turn comes, the emergency stop
+(`<HERMES_HOME>/state/boomerang-wake.disabled`), the card and its home session are
+read again. With the stop present, or when a child may no longer handle the card
+(for example it gained a `spend` tag), no child runs and the original wake goes to
+the session that is the card's home now. A wake whose card was closed or deleted
+meanwhile, or whose review was answered, ends with outcome `dropped` and leaves one
+comment on the card that says why. A job's report (`mechanical_wake`) is not dropped
+then: it goes to the home session. A comment, an edit or a new home does not void the
+child's verdict; a new run, send-back or status change does.
+
+Every child asks the emergency stop once more right before it starts, also a wake
+that did not wait, a second child after an interrupt or a model fallback, and a
+rerun after a restart. A child stopped there does not run, and the wake goes to the
+card's home.
+
+A delivery to a chat that does not answer within 300 seconds gives up the wake's
+slot, stays owed and is retried.
+
+The waiting wakes are in `<HERMES_HOME>/gateway/kanban_boomerang_wake.json`. When that
+file is damaged, the gateway keeps it beside the original as
+`kanban_boomerang_wake.damaged-<date>.json`, logs an error, pages once and goes on
+with an empty queue. The wakes in the kept file are not run.
+
+A waiting wake is merged into a newer wake for the same card and the same live
+home session when both ask for the same kind of read, or when the card has changed status
+since the older one arrived. The newer wake takes the older one's place in line
+and carries its text; the older claim closes with outcome `merged` and names the
+newer one in `merged_into`. Wakes a job reports (`mechanical_wake`) are never
+merged, and a wake whose child has started is never merged.
+
+`hermes gateway status` shows how many children run, how many wakes wait and how
+long the oldest has waited. The gateway log has one `queued` line per wake that
+waits and one `starts after N s in the queue` line when it starts.
+
+Off switch: `max_concurrent: 0` starts every wake at once. The setting is read at
+every wake, with no restart. Questions between sessions
+(`delegation.boomerang.ask_session`) do not count towards the cap.
 
 | Key | Default | Description |
 | --- | --- | --- |

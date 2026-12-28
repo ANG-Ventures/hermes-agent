@@ -66,7 +66,7 @@ def _make_agent(statuses: list[tuple[str, str]]) -> AIAgent:
     ):
         agent = AIAgent(
             api_key="primary-key",
-            base_url="https://provider.example/anthropic",
+            base_url="http://127.0.0.1:9/anthropic",
             provider="claude-apr",
             model="claude-test",
             quiet_mode=True,

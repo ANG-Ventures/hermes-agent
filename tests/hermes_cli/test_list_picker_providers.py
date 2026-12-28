@@ -5,6 +5,8 @@ from hermes_cli import model_switch
 import hermes_cli.models as models_mod
 from hermes_cli import model_switch_providers
 
+pytestmark = pytest.mark.usefixtures("lane_names")
+
 
 @pytest.fixture(autouse=True)
 def _disable_live_custom_provider_model_probe(monkeypatch):
