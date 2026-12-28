@@ -223,6 +223,28 @@ def test_duplicate_threshold_comes_from_mem0_json(mem0_home, tmp_path, monkeypat
     assert _dispatch("Ace uses Raycast now.", supersedes="Ace uses Alfred, not Raycast.")["verdict"] == "stored_supersedes"
 
 
+KEEP = {"review_keep_new_specifics": True}
+STORED = "The relay on ci-box listens on port 8443 since 2026-12-01."
+
+
+@pytest.mark.parametrize("cfg, fact, verdict", [
+    (KEEP, "The relay on ci-box listens on ports 8443 and 9443 since 2026-12-01.", "stored"),
+    (KEEP, "The relay on ci-box listens on port 8443 since 2026-12-01, by relay-v2.service.", "stored"),
+    (KEEP, "Since 2026-12-01 the ci-box relay listens on port 8443.", "deduped_similar"),
+    (KEEP, "The ci-box relay is a well-known listener on port 8443.", "deduped_similar"),  # a hyphen is no identifier
+    ({}, "The relay on ci-box listens on ports 8443 and 9443 since 2026-12-01.", "deduped_similar"),
+])
+def test_a_near_duplicate_with_a_new_number_or_identifier(mem0_home, tmp_path, monkeypatch, cfg, fact, verdict):
+    fake = mem0_home(knob=True)
+    (tmp_path / "mem0.json").write_text(json.dumps(cfg))
+    from plugins.memory.mem0 import Mem0MemoryProvider
+    monkeypatch.setattr(Mem0MemoryProvider, "_dedup_embed", lambda self, texts, timeout=15: [[1.0, 0.0]] * len(texts))
+    fake.rows.append({"id": "old", "memory": STORED, "metadata": {}})
+    out = _dispatch(fact)
+    assert out["verdict"] == verdict and out["matched"] == STORED
+    assert len(fake.rows) == (2 if verdict == "stored" else 1)
+
+
 DATED_STATUS = [
     "Echo-Live call box svc-vps-1 state 2026-12-18 15:00 PT: REVISION edeab9a92 is deployed.",
     "Plutus booking-gate state as of 2026-12-24: rules 1 and 5 are merged, the rest are held.",
