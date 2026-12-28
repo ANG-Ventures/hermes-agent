@@ -692,14 +692,18 @@ PLATFORM_MSG_ID_INDEX_SQL = ("CREATE INDEX IF NOT EXISTS idx_messages_platform_m
 #   session_file_pass: the session ``fold`` is writing home, for the length of one write transaction (see the guards).
 SESSION_FILE_HOME_SQL = (
     "CREATE TABLE IF NOT EXISTS session_file_positions (session_id TEXT PRIMARY KEY, device INTEGER NOT NULL, "
-    "inode INTEGER NOT NULL, version INTEGER NOT NULL, mark INTEGER, generation INTEGER)",
+    "inode INTEGER NOT NULL, version INTEGER NOT NULL, mark INTEGER, generation INTEGER, applied_version INTEGER, "
+    "applied_mark INTEGER)",
     "CREATE TABLE IF NOT EXISTS session_id_blocks (first_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS session_file_pass (session_id TEXT PRIMARY KEY)",
 )
 SESSION_FILE_HOME_TABLES = ("session_file_positions", "session_id_blocks", "session_file_pass")
 #   session_file_positions.generation: which file is the session's, by the file's own record (the first id of the
 #     block it was given when it was made), so a faithful copy of the home still names its files.
-SESSION_FILE_HOME_COLUMNS = {"sessions": {"file_state": "TEXT"}, "session_file_positions": {"generation": "INTEGER"}}
+#   session_file_positions.applied_version, applied_mark: the version of the file a fold has begun to bring home, set
+#     with its first rows; ``version`` is the one it finished. An older copy of the file is refused against both.
+SESSION_FILE_HOME_COLUMNS = {"sessions": {"file_state": "TEXT"}, "session_file_positions": {
+    "generation": "INTEGER", "applied_version": "INTEGER", "applied_mark": "INTEGER"}}
 
 #: The columns of ``sessions`` a turn writes: while ``file_state`` is set their truth is the session's file.
 TURN_OWNED_COLUMNS = frozenset({

@@ -44,6 +44,7 @@ FOLD_BATCH_ROWS, FOLD_HOLD_S = 500, 0.1
 _FOLD_FEWEST_ROWS = 100
 _ATTEMPTS = "SELECT t.* FROM tool_attempts t JOIN messages m ON m.id = t.request_row WHERE m.session_id = ?"
 _USAGE = "SELECT * FROM session_model_usage WHERE session_id = ?"
+# The whole row: ``applied_version`` goes back to NULL, the fold that began has finished.
 _PUT_POSITION = ("INSERT OR REPLACE INTO session_file_positions (session_id, device, inode, version, mark, generation) "
                  "VALUES (?, ?, ?, ?, ?, ?)")
 _WAY_OUT = ("`hermes sessions release {0} --discard-file` prints what each side holds; with `--accept-loss` it gives "
@@ -172,26 +173,39 @@ class _Fold:
         self.holder, self.file, self.session_id, self.path = holder, file, session_id, path
         self.generation = session_file.block_of(file)
         self.version = file.execute("SELECT version FROM session_copy_clock").fetchone()[0]
+        self.mark = self._mark(self.version)
         self.longest_hold_s, self.writes, self.rows = 0.0, 0, min(_FOLD_FEWEST_ROWS, FOLD_BATCH_ROWS)
+
+    def _mark(self, version: int) -> Optional[int]:
+        """The random mark the file gave a version; None when it no longer keeps it."""
+        row = self.file.execute("SELECT mark FROM session_copy_marks WHERE version = ?", (version,)).fetchone()
+        return row[0] if row else None
 
     def named(self, conn: sqlite3.Connection) -> None:
         if _registered(conn, self.session_id) != self.generation:
             raise SessionFileRefused("state", f"the registry does not name {self.path} as the file of session "
                                               f"{self.session_id!r}; " + _WAY_OUT.format(self.session_id))
         # A generation names a heat, not a version of its file: an older copy of the file (a restore) has it too,
-        # and applied it would take away the rows a later version already brought home.
-        copied = conn.execute("SELECT version FROM session_file_positions WHERE session_id = ?",
-                              (self.session_id,)).fetchone()[0]
-        if copied > self.version:
+        # and applied it would take away the rows a later version already brought home. The version counts from
+        # the fold's FIRST rows (a fold that died after them brought rows home too), and a copy that was written
+        # again after the restore reaches the same number with another mark.
+        version, mark, begun, begun_mark = conn.execute(
+            "SELECT version, mark, applied_version, applied_mark FROM session_file_positions WHERE session_id = ?",
+            (self.session_id,)).fetchone()
+        if begun is not None and begun >= version:
+            version, mark = begun, begun_mark
+        if version > self.version or None not in (mark, self._mark(version)) and mark != self._mark(version):
             raise SessionFileRefused("stale", (
-                f"{self.path} is at version {self.version} and state.db was already brought up to version {copied} "
-                f"of that file: it is an older copy; " + _WAY_OUT.format(self.session_id)))
+                f"{self.path} is at version {self.version} and state.db was already brought up to version {version} "
+                f"of that file: it is an older copy, or one written again since; " + _WAY_OUT.format(self.session_id)))
 
     def write(self, step: Callable[[sqlite3.Connection], T], *, passed: bool = True) -> T:
         def run(conn: sqlite3.Connection) -> T:
             self.named(conn)
             if passed:
                 conn.execute("INSERT OR IGNORE INTO session_file_pass (session_id) VALUES (?)", (self.session_id,))
+                conn.execute("UPDATE session_file_positions SET applied_version = ?, applied_mark = ? WHERE session_id "
+                             "= ? AND applied_version IS NOT ?", (self.version, self.mark, self.session_id, self.version))
             done = step(conn)
             conn.execute("DELETE FROM session_file_pass WHERE session_id = ?", (self.session_id,))
             return done

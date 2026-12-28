@@ -185,15 +185,70 @@ def test_an_older_copy_of_the_file_is_not_folded_over_what_a_later_version_broug
 
     with pytest.raises(KeyboardInterrupt):
         admin.fold_session("one", on_step=dies_once_home)
-    for side in ("-wal", "-shm"):
-        path.with_name(path.name + side).unlink(missing_ok=True)
-    path.write_bytes(older)  # a restore of the file as it was before the turn
+    _restored(path, older)  # the file as it was before the turn
     held = _digests(scope_a)
     with pytest.raises(SessionFileRefused, match="release one --discard-file") as refused:
         admin.fold_session("one")
     assert refused.value.reason == "stale" and _registry(scope_a, "one")[0] == "file" and _digests(scope_a) == held
     with closing(sqlite3.connect(store_for(scope_a))) as conn:
         assert conn.execute("SELECT COUNT(*) FROM messages WHERE content = 'late'").fetchone()[0] == 1
+
+
+def _restored(path, older: bytes) -> None:
+    for side in ("-wal", "-shm"):
+        path.with_name(path.name + side).unlink(missing_ok=True)
+    path.write_bytes(older)
+
+
+def test_an_older_copy_is_refused_after_a_fold_that_died_with_its_first_rows_home(backend, scope_a, monkeypatch):
+    """Prism e7ae5d80bbe3, ac4c1ea5e86f: the version the stale check reads was written by the fold's LAST
+    transaction, so after a fold that died before it an older copy passed, and its fold deleted the rows the dead
+    fold had brought home and answered ``folded``."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    path = session_file.path_for(_home(scope_a), "one")
+    older = path.read_bytes()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(INSERT, ("late", "u1"))
+        conn.commit()
+    with monkeypatch.context() as dying, pytest.raises(KeyboardInterrupt):
+        dying.setattr(session_move._Fold, "_rest", lambda self, conn: (_ for _ in ()).throw(KeyboardInterrupt))
+        admin.fold_session("one")
+    _restored(path, older)
+    held = _digests(scope_a)
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.fold_session("one")
+    assert refused.value.reason == "stale" and _registry(scope_a, "one")[0] == "file" and _digests(scope_a) == held
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE content = 'late'").fetchone()[0] == 1
+
+
+def test_an_older_copy_written_again_up_to_the_same_version_is_refused(backend, scope_a):
+    """Prism 1b2406bd22f5: a restored copy that is written again reaches the version ``state.db`` was brought up to
+    on another history. Its fold put ``replacement`` over ``original`` at home and answered ``folded``."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    path = session_file.path_for(_home(scope_a), "one")
+    older = path.read_bytes()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(INSERT, ("original", "u1"))
+        conn.commit()
+
+    def dies_once_home(step: str) -> None:
+        if step == "fold:2":
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        admin.fold_session("one", on_step=dies_once_home)
+    _restored(path, older)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(INSERT, ("replacement", "u1"))
+        conn.commit()
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.fold_session("one")
+    assert refused.value.reason == "stale"
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        assert [row[0] for row in conn.execute("SELECT content FROM messages WHERE message_uid = 'u1'")] == ["original"]
 
 
 # ── D: the one way out of a fold that refuses ──
@@ -518,6 +573,7 @@ def test_a_recovery_reads_the_registry_whatever_else_the_store_lost_and_keeps_th
     backend.close()
     with closing(sqlite3.connect(store_for(scope_a))) as conn:
         positions = conn.execute("SELECT * FROM session_file_positions").fetchall()
+        generation = conn.execute("SELECT generation FROM session_file_positions").fetchone()[0]
         conn.execute("DROP TABLE session_id_blocks")
         # Prism 88119500cab5: a damaged timestamp cell of the session's stale home rows, which the recovery rewrites.
         conn.execute("INSERT INTO session_file_pass VALUES ('one')")
@@ -538,7 +594,7 @@ def test_a_recovery_reads_the_registry_whatever_else_the_store_lost_and_keeps_th
     # Prism e166fad66551: the block of the file the registry still names is not handed to the next heat.
     admin.heat_session("two")
     with closing(sqlite3.connect(session_file.path_for(_home(scope_a), "two"))) as conn:
-        assert session_file.block_of(conn) > positions[0][-1]
+        assert session_file.block_of(conn) > generation
     assert admin.fold_session("one").status == "folded" and admin.fold_session("two").status == "folded"
     with closing(sqlite3.connect(store_for(scope_a))) as conn:
         assert conn.execute("SELECT COUNT(*) FROM messages WHERE content = 'only in the file'").fetchone()[0] == 1
