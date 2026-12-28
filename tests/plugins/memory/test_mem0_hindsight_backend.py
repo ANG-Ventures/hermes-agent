@@ -598,10 +598,13 @@ def test_atomic_document_delete_never_restores(stores, make, curate, scrub):
     if scrub:
         next(iter(hs.facts.values()))["metadata"]["capture_scrubbed"] = "true"
         out = _call(p, "memory_forget", memory_id="d")
-        assert out["forgotten"] == 0 and "forget cannot be undone here; use memory_delete" in out["error"]
+        assert out["forgotten"] == 0 and "scrubbed" in out["error"]
         assert hs.live("d") == ["two"] and len(hs.facts) == 2 and not hs.receipts
         assert [body["action"] for _, _, body, *_ in hs.calls] == ["inspect"]
         hs.calls.clear()
+        out = _call(p, "memory_delete", memory_id="d")
+        assert "scrubbed" in out["error"] and not hs.receipts and hs.live("d") == ["two"]
+        return
     assert _call(p, "memory_delete", memory_id="d")["deleted"] == 1
     assert not hs.docs and not hs.facts
     assert [body["action"] for _, _, body, *_ in hs.calls] == ["inspect", "erase"]
@@ -620,7 +623,7 @@ def test_atomic_document_delete_refuses_without_route_or_with_reserved_id(stores
     # The document-only client must not let the server interpret a document id as someone else's fact.
     hs.calls.clear()
     assert _call(p, "memory_delete", memory_id="fact:" + next(iter(hs.facts)))["deleted"] == 0
-    assert "require hindsight_curate" in _call(p, "memory_delete", filter="one")["error"]
+    assert "one memory per call" in _call(p, "memory_delete", filter="one")["error"]
     assert not hs.calls
 
 

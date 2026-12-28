@@ -117,18 +117,16 @@ def held_by_delete(ledger: Any, agent_id: str) -> str:
 
 
 def append_ledger(path: Any, record: Dict[str, Any]) -> None:
-    """Append one JSONL record to a destructive ledger (0o600) and fsync. After a line that was cut off it starts a new one:
-    joined to that fragment, the record could not be read."""
+    """Append one JSONL record to a destructive ledger (0o600) and fsync."""
     newfile = not os.path.exists(path)
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         if newfile:
             try:
                 os.fchmod(fd, 0o600)
             except OSError:
                 pass
-        cut = os.fstat(fd).st_size and os.lseek(fd, -1, os.SEEK_END) >= 0 and os.read(fd, 1) != b"\n"
-        os.write(fd, (("\n" if cut else "") + json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+        os.write(fd, (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
         os.fsync(fd)
     finally:
         os.close(fd)

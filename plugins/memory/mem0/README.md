@@ -236,28 +236,13 @@ On `backend: hindsight` (`hindsight_backend.py`):
   memory that `delete_linked` added or that was confirmed in one version. "not_found" means that it is in none of these places.
   A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves
   in its archive.
-- **`hindsight_atomic_delete: true`** (off by default) replaces the paths above for forget and delete. The store makes the change
-  and keeps the record of it; the plugin keeps nothing. Set the store's `HINDSIGHT_API_FLEET_CURATE` first. Document ids work
-  without `hindsight_curate`; fact ids and filters need it.
-  - One call inspects the memory, sends one `hide` or `erase` with a key to `/ext/fleet/memory-delete`, and reports the answer.
-    The store compares what was inspected under lock and writes the change and its receipt in one transaction. A store that is
-    still writing the memory says so and changes nothing; it is asked again, with the same key and generation, for up to 30 s per call.
-  - When the answer is lost, the receipt is looked up by that key for what is left of the 30 s. If there is none by then the
-    outcome is `unconfirmed`: nothing more is sent, now or later. Run it again; what is gone already is then "not_found".
-  - A save of the memory that waits in this machine's queue is removed first, for all ids of the call in one transaction. If that
-    cannot be done the whole call is refused and nothing is sent. **Limit:** when the store then refuses or is down, that save is
-    gone and the stored copy is not; the reply says both. Only the delete of a whole document removes a captured turn; a forget,
-    or the delete of one fact, waits for the turn to be sent. If a confirmed version or link has a queued save, the whole call
-    is refused before any save is removed.
-  - The hourly cap counts what was changed (a save dropped here too), once the answer is there, with one ledger line per id. **Limit:** calls that run at
-    the same time can go over it by their number, and an `unconfirmed` one is not counted: it is a rail, not an invariant.
-  - A cancelled call is looked at once, right before the request. After that the store decides, and the reply says what it did.
-  - **Limit:** no forget, delete or restore is held during a maintenance window or replayed after it: it is refused, run it again.
-    mem0 had no offline forget either. Saves are held as before. One that was held before this switch was turned on is set aside
-    in `hindsight-window-rejected.jsonl`.
-  - Forget refuses a memory marked as holding a scrubbed secret. Only an explicit `memory_delete` can erase it through the tools.
-    Restore, correction retirement and the capture worker's secret scrub keep their original requests and retries, without keys.
-  - It does not guard against a new command, another machine's queue, or the store's maintenance after the transaction.
+- **`hindsight_atomic_delete: true`** (off by default, requires the store's `HINDSIGHT_API_FLEET_CURATE`): forget and delete
+  accept one explicit id only. Fact ids require `hindsight_curate`. No filters, versions, links, restore, hold or replay.
+  A local pending or inflight save, an open maintenance window or a scrubbed-secret mark refuses the change. No local save is removed.
+  The store checks the inspected generation and commits the change and receipt together. Busy retries keep that generation and key.
+  On a lost answer only the receipt is requested. For `unconfirmed`, ask the operator to check the key; do not send a new change.
+  The hourly cap counts confirmed changes after the answer; concurrent or unconfirmed calls can exceed it. New saves and other
+  machines' queues are not fenced. Capture scrub and correction retirement keep their existing paths.
 - **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's
   text, which this plugin does not scan: the store's own credential scan (mem0-selfhost-deploy) must cover it first.
 - **An outage**: automatic recall injects nothing and logs one line, `memory_search` answers "store is DOWN", saves and

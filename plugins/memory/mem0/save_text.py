@@ -132,6 +132,13 @@ _DELETE_SCHEMA: dict[str, Any] = {
 }
 
 
-def destructive_schemas(by_fact: bool) -> list[dict[str, Any]]:
+def destructive_schemas(by_fact: bool, *, atomic: bool = False) -> list[dict[str, Any]]:
     note = _FACT_IDS_NOTE if by_fact else ""
+    if atomic:
+        return [{"name": name, "description": description + note, "parameters": {
+            "type": "object", "required": ["memory_id"], "properties": {"memory_id": {"type": "string"}, **extra}}}
+            for name, description, extra in (
+                ("memory_forget", "Hide one obsolete memory from recall. Text remains stored; only an operator can restore it.",
+                 {"reason": _FORGET_SCHEMA["parameters"]["properties"]["reason"]}),
+                ("memory_delete", "Irreversibly erase one memory. Prefer memory_forget for obsolete information.", {}))]
     return [{**s, "description": s["description"] + note} for s in (_FORGET_SCHEMA, _DELETE_SCHEMA)]

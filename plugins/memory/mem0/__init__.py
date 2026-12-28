@@ -2005,8 +2005,6 @@ class Mem0MemoryProvider(MemoryProvider):
         """The reply when an open Hindsight window took this write, None when it must go to the store."""
         if not self._window_open():
             return None
-        if tool in ("memory_forget", "memory_delete") and (why := self._not_now(window_open=True)):   # it opened during the call
-            return {"error": why}
         from . import hindsight_hold
         return hindsight_hold.hold({
             "tool": tool, "args": args, "home": str(self._hermes_home()), "target": self._host,
@@ -2871,7 +2869,7 @@ class Mem0MemoryProvider(MemoryProvider):
             return [PROFILE_SCHEMA, SEARCH_SCHEMA]
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, save_text.conclude_schema(self._captures_turns())]
         if self._destructive_enabled:
-            schemas += save_text.destructive_schemas(self._curates())
+            schemas += save_text.destructive_schemas(self._curates(), atomic=self._deletes_atomically())
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
@@ -2879,6 +2877,13 @@ class Mem0MemoryProvider(MemoryProvider):
         # Not offered, but still routable (the manager indexes the tools before initialize() too).
         if self._read_only and tool_name not in ("memory_profile", "memory_search"):
             return tool_error(f"{tool_name}: memory is read-only for this profile. Nothing was changed.")
+        if tool_name in ("memory_forget", "memory_delete") and self._destructive_enabled and self._deletes_atomically():
+            if self._replay_at is not None:
+                return tool_error("refused (HTTP 409): held changes are not replayed. NOT applied.")
+            if args.get("restore"):
+                return tool_error("NOT applied: restore is an operator action for now")
+            if self._window_open():
+                return tool_error("Maintenance window open. The change was NOT applied and is not held.")
         if tool_name == "memory_conclude" and (reply := conclude_gate.reply(self, args.get("conclusion"))):
             return reply
 
@@ -3047,13 +3052,13 @@ class Mem0MemoryProvider(MemoryProvider):
             # so reaching here means "unknown tool" (never a silent enabled-looking no-op).
             if not self._destructive_enabled:
                 return tool_error(f"Unknown tool: {tool_name}")
-            if why := self._not_now():
-                return tool_error(f"{tool_name}: {why}")
             if self._recall_client and (
                     only := [i for i in self._collect_ids(args) if self._recall_client.not_in_mem0(i)]):
                 return tool_error(f"{tool_name}: {', '.join(only)} came from Hindsight and has no mem0 id, so it "
                                   "cannot be changed here. Nothing was changed. Tell the user.")
             try:
+                if self._deletes_atomically():
+                    return self._change_one(client, tool_name.removeprefix("memory_"), args)
                 if tool_name == "memory_forget":
                     return self._handle_forget(client, args)
                 return self._handle_delete(client, args)
@@ -3066,21 +3071,24 @@ class Mem0MemoryProvider(MemoryProvider):
     def _deletes_atomically(self) -> bool:
         return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_atomic_delete", False))
 
-    def _not_now(self, *, window_open=False) -> str:
-        """Why a forget, delete or restore is refused before it starts: with ``hindsight_atomic_delete`` none is held or replayed."""
-        if not self._deletes_atomically():
-            return ""
-        if self._replay_at is not None:   # held before the switch was on; a 4xx: the replay sets it aside
-            return "refused (HTTP 409): a held forget, delete or restore is not replayed. It was NOT applied: run it again."
-        return ("the Hindsight maintenance window is open. The change was NOT applied and is not held: run it again when the "
-                "window has closed.") if window_open or self._window_open() else ""
+    def _change_one(self, client, op, args):
+        ids = args.get("memory_ids", [args.get("memory_id")])
+        allowed = {"memory_id", "memory_ids", "reason"} if op == "forget" else {"memory_id", "memory_ids"}
+        if (set(args) - allowed or "memory_id" in args and "memory_ids" in args or not isinstance(ids, list)
+                or len(ids) != 1 or not isinstance(ids[0], str) or not ids[0].strip()):
+            return tool_error("NOT applied: one memory per call, by id only")
+        if self._velocity_count(op) >= self._destructive_cfg[f"max_{op}_per_hour"]:
+            return tool_error(f"NOT applied: {op} velocity exceeded; cooldown")
+        if op == "delete" and (why := self._cap_check(op, 1, force=False, can_force=False)):
+            return tool_error(why)
+        return client.change_one(self, op, ids[0], args.get("reason"))
 
     def _curates(self) -> bool:
         return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_curate", False))
 
     def _save_waits(self, args: dict) -> bool:
         """A forget or delete by id has something to do here though the store is down: a save of that memory waits."""
-        if self._backend != "hindsight" or not self._destructive_enabled or args.get("restore"):
+        if self._backend != "hindsight" or not self._destructive_enabled or args.get("restore") or self._deletes_atomically():
             return False
         try:
             client = self._get_client()
@@ -3161,7 +3169,7 @@ class Mem0MemoryProvider(MemoryProvider):
             return n
         cutoff = time.time() - 3600.0
         try:
-            with open(path, "rb") as fh:   # bytes: a line that was cut inside a character hides only itself
+            with open(path, "r", encoding="utf-8-sig") as fh:
                 for line in fh:
                     line = line.strip()
                     if not line:
@@ -3170,7 +3178,7 @@ class Mem0MemoryProvider(MemoryProvider):
                         rec = json.loads(line)
                     except ValueError:
                         continue
-                    if (isinstance(rec, dict) and rec.get("op") == op and rec.get("outcome") in ("ok", "partial")
+                    if (rec.get("op") == op and rec.get("outcome") in ("ok", "partial")
                             and rec.get("agent_id") == self._agent_id
                             and float(rec.get("ts", 0)) >= cutoff):
                         n += int(rec.get("rows", 1))
@@ -3412,8 +3420,6 @@ class Mem0MemoryProvider(MemoryProvider):
         keep = {"memory_ids": ids, "reason": reason, **({"versions": versions} if versions else {}), **forced}
         if (held := self._hold("memory_forget", keep)) is not None:
             return json.dumps(held)
-        if self._deletes_atomically():
-            return client.change_all(self, "forget", ids, versions or {}, {}, forced, reason=reason)
         results, failure = [], None
         for mid in ids:
             waited, m = {}, None
@@ -3621,8 +3627,6 @@ class Mem0MemoryProvider(MemoryProvider):
             keep = {"memory_ids": ids, **({"versions": versions} if versions else {}), **({"linked_to": linked_to} if linked_to else {})}
             if (answer := self._hold("memory_delete", {**keep, **forced})) is not None:
                 return json.dumps({**note, **answer})
-        if self._deletes_atomically():
-            return client.change_all(self, "delete", ids, confirmed, linked_to, forced, note=note)
         results, failure, stored = [], None, None
         limits = self._delete_limits(client)
         for mid in ids:
@@ -3864,8 +3868,6 @@ class Mem0MemoryProvider(MemoryProvider):
         ``versions``: as the store named them, {} when it did not; ``forced``: for the ledger."""
         if (held := self._hold("memory_delete", {"memory_ids": ids, **({"versions": versions} if versions else {}), **forced})) is not None:
             return json.dumps(held)
-        if self._deletes_atomically():
-            return client.change_all(self, "delete", ids, versions, {}, forced, mode="filter")
         results, failure = [], None
         limits = self._delete_limits(client)
         for mid in ids:
