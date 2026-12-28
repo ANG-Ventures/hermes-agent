@@ -23,8 +23,10 @@ from gateway.outbound.send import _resolve_platform_config
 from gateway.profile_routing import parse_profile_routes
 from gateway.relay import holder_switch
 from gateway.relay.holder_switch import Holder, connects_elsewhere, discord_holder, send_only
-from gateway.relay.ws_transport import _ws_dial_url
+from gateway.relay.ws_transport import WebSocketRelayTransport, _ws_dial_url
+from gateway.session_ingress_context import claim_when_linked
 from hermes_cli import config_backend
+from persistence.core.errors import AuthorityRefusal
 
 URL = "http://127.0.0.1:18840"
 HOLDER = {"url": URL, "bot_id": "999", "gateway_id": "aegis"}
@@ -52,6 +54,27 @@ def test_holder_turns_the_native_connection_off_and_the_relay_on(load):
     assert relay.relay_url() == URL
     assert relay.relay_platform_identities() == [("discord", "999")]
     assert relay.relay_connection_auth()[0] == "aegis"
+
+
+@pytest.mark.asyncio
+async def test_with_connection_local_a_refused_claim_makes_no_call_of_the_holders(load, monkeypatch):
+    """No relay, so no relay link to wait for: a claim that is refused is refused at once, with no second claim, no
+    wait and no read of the store, and no pager is started."""
+    config = load({"connection": "local", "holder": HOLDER})
+    assert discord_holder() is None and Platform.RELAY not in config.get_connected_platforms()
+    claims = []
+
+    async def refused(*args):
+        claims.append(args)
+        raise AuthorityRefusal("permission_denied")
+
+    async def called(*args, **_kwargs):
+        raise AssertionError(f"called: {args}")
+    monkeypatch.setattr(WebSocketRelayTransport, "wait_platform_ready", called)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", called)
+    with pytest.raises(AuthorityRefusal, match="permission_denied"):   # its only attribute: any other read raises
+        await claim_when_linked(SimpleNamespace(_claim_next=refused), "ref", "live")
+    assert claims == [("ref", "live")]
 
 
 @pytest.mark.parametrize("discord, secret", [

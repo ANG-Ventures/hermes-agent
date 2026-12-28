@@ -19,6 +19,7 @@ import pytest
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.run import GatewayRunner
 from gateway.session_results import execution_result, record_unexecuted_failure
+from persistence.core.errors import AuthorityRefusal
 from tests.waiting import async_wait_until
 
 websockets = pytest.importorskip('websockets')
@@ -540,13 +541,14 @@ async def test_behind_a_holder_a_frame_that_cannot_be_decoded_stops_ending_the_l
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('link_goes', ['before its claim', 'after its claim'])
+@pytest.mark.parametrize('link_goes', ['before its claim', 'after its claim', 'before its claim, back at the refusal'])
 async def test_a_turn_that_starts_while_the_link_is_down_waits_for_the_next_link(tmp_path, monkeypatch, link_goes):
     """The fifth reader's H3: a message stored and acknowledged behind a running turn. When its own turn started
     between two links the start was refused (``permission_denied``: no link to ask who the connector is), the
-    row ended failed, and the connector, which has its ACK, never gave it again."""
+    row ended failed, and the connector, which has its ACK, never gave it again. Prism 5055ba05c646: also when the
+    next link is ready by the time the refusal is looked at."""
     from gateway import session_finite
-    async with _gateway(tmp_path, 'relay-start-linkless', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+    async with _gateway(tmp_path, 'relay-start-linkless', reconnect=True) as (runner, authority, send, outgoing, adapter):
         running, finish, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         async def slow(_event):
@@ -575,19 +577,33 @@ async def test_a_turn_that_starts_while_the_link_is_down_waits_for_the_next_link
                 await link_goes_down()
             return await execute(*args)
         monkeypatch.setattr(session_finite, 'execute_finite_admission', execute_claimed)
+        claim, refused = authority._claim_next, []
+
+        async def claim_next(*args):
+            try:
+                return await claim(*args)
+            except AuthorityRefusal as exc:
+                refused.append(exc.reason)
+                if link_goes == 'before its claim, back at the refusal':
+                    send.described.set()
+                    await async_wait_until(lambda: transport.is_platform_ready('slack'), timeout=10, what='the next link')
+                raise
+        monkeypatch.setattr(authority, '_claim_next', claim_next)
         await send('1700000000.010000', 'D-q', 'first')
         await asyncio.wait_for(running.wait(), timeout=20)
         # In the first message's thread, so in its session: a new top-level message would run beside it.
         await send('1700000000.010100', 'D-q', 'second', thread_id='1700000000.010000')
         await async_wait_until(lambda: 'buf-1700000000.010100' in _acked(outgoing), timeout=20, what='its ACK')
-        if link_goes == 'before its claim':
+        if link_goes != 'after its claim':
             await link_goes_down()
         assert not waiting.is_set()
         finish.set()
-        await asyncio.wait_for(waiting.wait(), timeout=20)  # its turn is due, and waits
-        assert executed == ['first']
-        send.described.set()
+        if link_goes != 'before its claim, back at the refusal':
+            await asyncio.wait_for(waiting.wait(), timeout=20)  # its turn is due, and waits
+            assert executed == ['first']
+            send.described.set()
         await async_wait_until(lambda: executed == ['first', 'second'], timeout=20, what='the second turn')
+        assert refused == ([] if link_goes == 'after its claim' else ['permission_denied'])
 
 
 @pytest.mark.asyncio
