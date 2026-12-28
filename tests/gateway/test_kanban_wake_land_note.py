@@ -18,20 +18,29 @@ env = dispatch.env   # the fixture
 _LAND_LINE = "land-9 ended rc=1 and reported no merge: o/r#9 at 0123456789ab (run 17-1)"
 
 
-@pytest.mark.parametrize("row,verdict,recorded", [
-    ("mechanical_wake", {"summary": _LAND_LINE, "evidence": []}, True),
-    ("mechanical_wake", {"summary": _LAND_LINE + "\nP1: the lift runs before the head check", "evidence": []}, False),
-    ("mechanical_wake", {"summary": _LAND_LINE + ". " + "the guard is gone " * 20, "evidence": []}, False),
-    ("mechanical_wake", {"summary": _LAND_LINE, "evidence": ["ci-shard-4 is red"]}, False),
-    ("mechanical_wake", {"summary": _LAND_LINE, "evidence": [], "findings": ["the guard is gone"]}, False),
-    ("own_repo_review_red", {"summary": _LAND_LINE, "evidence": []}, False),
+_WHOLE = {"summary": _LAND_LINE, "evidence": []}
+
+
+@pytest.mark.parametrize("row,verdict,above,recorded", [
+    ("mechanical_wake", _WHOLE, "", True),
+    ("mechanical_wake", _WHOLE, "Delegation ID: `{id}`", True),
+    ("mechanical_wake", _WHOLE, "Delegation ID: {id}\nP1: the required check failed", False),
+    ("mechanical_wake", _WHOLE, "Outcome: ok", False),
+    ("mechanical_wake", {"summary": _LAND_LINE + "\nP1: the lift runs before the head check", "evidence": []}, "", False),
+    ("mechanical_wake", {"summary": _LAND_LINE + ". " + "the guard is gone " * 20, "evidence": []}, "", False),
+    ("mechanical_wake", {"summary": _LAND_LINE, "evidence": ["ci-shard-4 is red"]}, "", False),
+    ("mechanical_wake", dict(_WHOLE, findings=["the guard is gone"]), "", False),
+    ("mechanical_wake", dict(_WHOLE, note="the guard is gone"), "", False),
+    ("mechanical_wake", _WHOLE, "<<< P1: the guard is gone", False),
+    ("own_repo_review_red", _WHOLE, "", False),
 ])
-def test_only_a_whole_mechanical_note_gets_its_comment_id_recorded(env, row, verdict, recorded):
+def test_only_a_whole_mechanical_note_gets_its_comment_id_recorded(env, row, verdict, above, recorded):
     """t_b213fc7f: hermes-home's approve gate lets a landing job's status note through by this id alone, so a note
     that is not all the child said must not get one."""
     tid = _mechanical_card(env)
     entry = _claimed_entry(env, tid, row=row, kind="mechanical_wake")
-    _run(env, entry, "completed", _verdict(entry, "surface", **verdict))
+    block = _verdict(entry, "surface", **verdict).partition("\n")[2]
+    _run(env, entry, "completed", above.format(id=entry["delegation_id"]) + "\n" + block)
     with kb.connect_closing() as conn:
         [note] = [c for c in kb.list_comments(conn, tid) if c.body.startswith("[boomerang-wake] surfaced:")]
     from hermes_constants import get_hermes_home

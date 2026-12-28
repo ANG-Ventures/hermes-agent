@@ -8,6 +8,7 @@ so a finding that was cut off or left in ``evidence`` never passes as a status n
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 MECHANICAL_WAKE_STEPS = (
@@ -21,8 +22,8 @@ MECHANICAL_WAKE_STEPS = (
     # t_b213fc7f: hermes-home scripts/lib/landing_receipt.py writes that line; operator_approve.land_note reads it back.
     "4. When the card's newest `[detached-run]` comment ends with a line `<job> ended rc=<n> and reported no merge: "
     "...` and you have NOTHING to report beyond that line (no finding, no red check, no order, no open question), "
-    "return `surface` with that line, copied exactly, as the whole summary and `\"evidence\": []` (the delegation "
-    "ID goes in your text above the block, not in the summary). With anything else to say, write your own summary and do not start from that line.",
+    "return `surface` with that line, copied exactly, as the whole summary and `\"evidence\": []` and nothing above the "
+    "block but `Delegation ID: <id>`. With anything else to say, write your own summary and do not start from that line.",
 )
 
 
@@ -31,9 +32,14 @@ def mechanical_wake_brief(entry: dict) -> str:
     return "Do this read:\n" + "\n".join(s.format(**fields) for s in MECHANICAL_WAKE_STEPS) + "\n"
 
 
-def is_whole(verdict: dict, comment: str) -> bool:
-    """True when ``comment`` holds every word of the verdict: nothing cut, no evidence or findings beside it."""
-    return verdict.get("summary") == comment and not verdict.get("evidence") and not verdict.get("findings")
+def is_whole(verdict: dict, comment: str, message: str, delegation_id: str) -> bool:
+    """True when ``comment`` holds every word the child said: nothing cut from the summary, no evidence or findings beside
+    it, no other key in the block, and no text outside it but the delegation ID (Prism 4ef29766edd8: a finding written
+    there reaches neither the card nor the owner)."""
+    outside = message.partition("<<<BOOMERANG-VERDICT")[0] + message.rpartition("<<<END-VERDICT>>>")[2]
+    said = re.sub(r"(?i)delegation id|[\s:`*.]", "", outside.replace(delegation_id, ""))
+    return (verdict.get("summary") == comment and not said and verdict.keys() <= {"action", "summary", "evidence", "findings"}
+            and not verdict.get("evidence") and not verdict.get("findings"))
 
 
 def id_row(entry: dict, comment_id: int, now: str) -> dict[str, Any]:

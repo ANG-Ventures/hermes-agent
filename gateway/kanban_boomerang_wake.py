@@ -2077,7 +2077,7 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
     raw_evidence = raw_evidence if isinstance(raw_evidence, list) else []
     finding = {"detail": _first_line(verdict.get("summary"), 600),
                "evidence": [_first_line(e, 160) for e in raw_evidence if str(e).strip()][:3],
-               "whole": _land_note.is_whole(verdict, summary)}
+               "whole": _land_note.is_whole(verdict, summary, str(child_final_message), str(live["delegation_id"]))}
     if action not in ALLOWED.get(live.get("row") or "", frozenset()):
         return {"ok": False, "action": action, "reason": f"action not allowed for {live.get('row')}",
                 "summary": summary, "refused": True, **finding}
