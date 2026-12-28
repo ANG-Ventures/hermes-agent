@@ -29,6 +29,7 @@ from agent.memory_manager_tools import (inject_memory_provider_tools, memory_pro
                                         memory_provider_tools_exposed, normalize_tool_schema, resolve_memory_tool_alias)
 from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, SessionMemory, ctx_bound, spawn_context_thread
 from agent.redact import redact_for_egress
+from agent.secret_served import one_reading
 from session_rules.turns import extract_user_instruction_from_skill_message
 from hermes_constants import hermes_home_key
 from agent.hook_output_spill import get_spill_config, spill_if_oversized
@@ -118,6 +119,7 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")
 _SENT_SEARCH_MAX = 32_000
 
 
+@one_reading()
 def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) -> Any:
     """Copies of ``values`` with every string scrubbed before it reaches a memory provider.
 
@@ -127,7 +129,8 @@ def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) ->
     parts are covered; ``data:`` URLs (inline media) pass through. A value the scrub masked anywhere in the
     hand-off is then masked everywhere in it, so a key detected in a tool result is also caught where the
     model repeats it bare in prose. Never mutates the caller's objects: unchanged values come back as-is,
-    changed containers as shallow copies. One value in → one value out; several → a tuple.
+    changed containers as shallow copies. One value in → one value out; several → a tuple. The files that name
+    the exact values to mask are asked once per hand-off (``one_reading``), not once per string.
 
     ``unsent`` is part of the same turn but goes to no provider (the transcript, when none takes it). It is
     not returned; it only teaches: a key detected there is still masked in ``values``. Only a token that

@@ -33,7 +33,7 @@ from typing import Any
 
 from agent import redact_digests
 from agent.safe_worker_policy import _current_policy
-from agent.secret_served import _AFTER, _BEFORE, _BOUNDED_UNDER
+from agent.secret_served import _AFTER, _BEFORE, _BOUNDED_UNDER, reading
 
 logger = logging.getLogger(__name__)
 
@@ -75,18 +75,28 @@ _ROOTS: dict[str, Path] = {}                  # home key -> its fleet root
 _GIVEN: dict[str, dict[str, str]] = {}        # home key -> credentials its process was started with, not yet judged
 _NAMED: dict[str, str] = {}                   # a home or fleet root as this process names it -> its real path
 _FAILED: set[str] = set()                     # names already reported as not read
+_PARTIAL: set[str] = set()                    # home keys whose last look met something it could not read
 _LOAD = threading.Lock()
 _LOCAL = threading.local()                    # busy: this thread is loading, a line it logs uses what is held
 
 
 def home_file_values(home: str) -> HomeValues:
-    """The values to mask for the home key *home*; looks at the files at most once a second. Never raises."""
+    """The values to mask for the home key *home*; looks at the files at most once a second, and once in an
+    ``agent.secret_served.one_reading`` block. Never raises."""
+    held, asked = reading(), ("home", home)
+    if asked in held:
+        return held[asked]
     root = _ROOTS.get(home) or _ROOTS.setdefault(home, _fleet_root(home))
     if os.path.exists(root / "state" / "secret-guard-off"):  # not Path.exists: it can raise before Python 3.14
+        held[asked] = _NONE
         return _NONE
     if time.monotonic() >= _DUE.get(home, 0.0) and not getattr(_LOCAL, "busy", False):
         _refresh(home, str(root))
-    return _VIEWS.get(home, _NONE)
+    view = _VIEWS.get(home)
+    # Not while a load runs, here or on another thread, nor after one that failed: the next string asks again.
+    if view is not None and home not in _PARTIAL and not _LOAD.locked():
+        held[asked] = view
+    return view or _NONE
 
 
 def masks_for_loop(home: str) -> dict | None:
@@ -131,6 +141,7 @@ def _refresh(home: str, root: str) -> None:
     try:
         if time.monotonic() < _DUE.get(home, 0.0):  # loaded while this thread waited
             return
+        _PARTIAL.add(home)
         _note_names()
         traps = _trap_paths(Path(root))
         for directory in dict.fromkeys((home, root)):
@@ -144,6 +155,8 @@ def _refresh(home: str, root: str) -> None:
             weak = "|".join(map(re.escape, sorted(own.weak, key=len, reverse=True)))
             _VIEWS[home] = HomeValues(tuple(sorted(own.strong | shared.strong, key=len, reverse=True)),
                                       re.compile(f"{_BEFORE}(?:{weak}){_AFTER}") if weak else None, sizes)
+        if not failed:
+            _PARTIAL.discard(home)
     except ImportError:  # a line logged while hermes_cli is still being imported: ask again soon
         wait = _RECHECK_S / 20
     except Exception as exc:  # health: allow BLE001 -- a masking call must not fail; what is held stays masked

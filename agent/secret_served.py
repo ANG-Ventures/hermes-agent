@@ -197,6 +197,28 @@ WARNINGS: dict = {}
 _LOGGED: set = set()
 
 
+@contextlib.contextmanager
+def one_reading():
+    """Inside the block this thread asks the files behind the exact-value masks once: the served lists, the
+    credential files of the home (``agent.redact_home_files``) and the off switch. For one walk over many strings
+    that all existed before it: a value stored meanwhile counts from the next walk on. Only a complete answer is
+    kept, one that met an unreadable file is asked for again. Values registered in memory are always read live."""
+    if getattr(_LOCAL, "reading", None) is not None:
+        yield
+        return
+    _LOCAL.reading = {}
+    try:
+        yield
+    finally:
+        _LOCAL.reading = None
+
+
+def reading() -> dict:
+    """What this thread's :func:`one_reading` block holds; outside of one a dict nobody keeps."""
+    held = getattr(_LOCAL, "reading", None)
+    return {} if held is None else held
+
+
 def _count(kind: str, n: int = 1) -> None:
     WARNINGS[kind] = WARNINGS.get(kind, 0) + n
     if kind in _LOGGED:
@@ -448,13 +470,18 @@ def _collect(kind: str, raw_ids=None, root=None) -> tuple:
             root = Path(root) if root is not None else _fleet_root()
         except Exception:
             return ()
-        if (root / "state" / "secret-guard-off").exists():
-            return ()
         sids = _sanitise(raw_ids) if raw_ids else _session_ids()
         if not sids:
             return ()
         cache_dirs = _cache_dirs(root)
+        held, asked = reading(), ("served", kind, str(root), tuple(sids), cache_dirs)
+        if asked in held:
+            return held[asked]
+        if (root / "state" / "secret-guard-off").exists():
+            held[asked] = ()
+            return ()
         out: list = []
+        complete = True
         for sid in sids:
             path = root / "state" / "secret-served" / f"{sid}.jsonl"
             try:
@@ -464,7 +491,7 @@ def _collect(kind: str, raw_ids=None, root=None) -> tuple:
                 sig = None
             except OSError:
                 _count("list_unreadable")
-                sig = None
+                sig, complete = None, False
             key = str(path)
             with _LOCK:
                 entry = _SESSIONS.get(key)
@@ -478,6 +505,7 @@ def _collect(kind: str, raw_ids=None, root=None) -> tuple:
                         # Fail-keep (Prism 607fa50290f6 / 1b710f846949): keep every form already
                         # loaded and leave the old signature so the next call retries the read.
                         got, sig = (known, known_reply), (entry["sig"] if entry is not None else None)
+                        complete = False
                     values, reply = got
                     _SESSIONS.pop(key, None)
                     entry = {"sig": sig, "values": values, "reply": reply}
@@ -495,7 +523,10 @@ def _collect(kind: str, raw_ids=None, root=None) -> tuple:
                         loaded.append(len(values))
                 out.extend(entry[kind])
         _index(str(root), sids)
-        return tuple(sorted(set(out), key=len, reverse=True)) if len(sids) > 1 else tuple(out)
+        values = tuple(sorted(set(out), key=len, reverse=True)) if len(sids) > 1 else tuple(out)
+        if complete:
+            held[asked] = values
+        return values
     finally:
         _LOCAL.busy = False
         for n in loaded:
@@ -863,9 +894,13 @@ def _vault_entry():
         root = _fleet_root()
     except Exception:
         return None
-    if (root / "state" / "secret-guard-off").exists():
-        return None
     key = _vault_key(root)
+    held, asked = reading(), ("vault", str(root), key)
+    if asked in held:
+        return held[asked]
+    if (root / "state" / "secret-guard-off").exists():
+        held[asked] = None
+        return None
     first = stale = False
     with _LOCK:
         entry = _VAULT.get(key)
@@ -882,7 +917,10 @@ def _vault_entry():
     elif not entry["ready"].is_set() and not getattr(_LOCAL, "vault_busy", False):
         entry["ready"].wait(_VAULT_FIRST_LOAD_WAIT_S)
     with _LOCK:
-        return _VAULT.get(key)
+        entry = _VAULT.get(key)
+    if entry is not None and entry["ready"].is_set():  # else the first load still runs on another thread
+        held[asked] = entry
+    return entry
 
 
 def start_vault_refresh() -> None:
