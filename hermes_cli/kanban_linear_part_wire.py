@@ -53,31 +53,36 @@ class PartWire:
     ``<card>/part-<n>``."""
 
     comment_parts = False
-    _closes_parents: Any = None   # see _team_closes_parents; None = not asked yet
+    _team_says: Optional[str] = None   # see _team_refusal; None = not asked yet
 
-    def _team_closes_parents(self: Any) -> Any:
-        """The team's autoCloseParentIssues, asked once per run; '' when it could not be read."""
+    def _team_refusal(self: Any) -> str:
+        """Why the team's settings allow no part, '' when they do; asked once per run. The setting is ``Boolean`` in
+        Linear's schema: null, with no error, is a team in which nobody ever set it, and off (t_bc772a9a)."""
         from hermes_cli.kanban_linear_transport import LinearError, TransportRefused
-        if self._closes_parents is None:
+        if self._team_says is None:
             try:
                 data, err, _ = self._request("TeamSettings", _TEAM, {"id": self.team_id})
-            except (LinearError, TransportRefused, lc.TokenRefused, lc.TokenPaced, OSError):
-                data, err = {}, "no reply"
+            except (LinearError, TransportRefused, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
+                data, err = {}, str(exc) or type(exc).__name__
             team = data.get("team")
-            value = team.get("autoCloseParentIssues") if not err and isinstance(team, dict) else None
-            self._closes_parents = value if type(value) is bool else ""
-        return self._closes_parents
+            closes = team.get("autoCloseParentIssues", "") if isinstance(team, dict) else ""
+            if not err and closes not in (True, False, None):
+                err = "the reply does not have it" if isinstance(team, dict) else "the reply has no team"
+            self._team_says = f"{UNREADABLE}: {' '.join(err.split())[:200]}" if err else AUTO_CLOSE if closes else ""
+        return self._team_says
 
     def part_refusal(self: Any) -> str:
         """Why this board may not get a new part, '' when it may."""
         if not self.comment_parts:
             return pt.OFF
-        return {True: AUTO_CLOSE, False: ""}.get(self._team_closes_parents(), UNREADABLE)
+        return self._team_refusal()
 
     def parts_warning(self: Any) -> str:
         """The line ``linear-sync`` prints when a board that has parts is in a team that closes their cards."""
         cards = pt.cards_with_parts(self.conn)
-        return f"warning: {cards} card(s) have comment parts, and {AUTO_CLOSE}\n" if cards and self._team_closes_parents() else ""
+        if not cards or self._team_refusal() != AUTO_CLOSE:
+            return ""
+        return f"warning: {cards} card(s) have comment parts, and {AUTO_CLOSE}\n"
 
     def _comment_home(self: Any, card: str, key: str) -> tuple[str, Optional[str]]:
         """``(home, issue id)`` of comment ``key``."""
