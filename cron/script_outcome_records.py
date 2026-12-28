@@ -33,10 +33,12 @@ import logging
 import os
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from cron import run_outcome
 from hermes_time import now as _hermes_now
 
 logger = logging.getLogger("cron.scheduler")
@@ -234,7 +236,7 @@ def _script_alive(meta: Dict[str, Any], base: Path) -> Optional[bool]:
     return int(started) + START_TIME_DRIFT_TOLERANCE >= int(owner_started)
 
 
-def _tail(path: Path) -> str:
+def _captured(path: Path) -> str:
     # Redact the whole capture BEFORE cutting the tail: a cut can drop the context the redactor
     # keys on (``SERVICE_TOKEN=``) and keep the value (Prism 63cb77dd5537). The normal run path
     # redacts its whole in-memory output too, so this costs no more than that path.
@@ -248,7 +250,12 @@ def _tail(path: Path) -> str:
 
         text = redact_sensitive_text(text)
     except Exception:
+        logger.warning("could not redact captured script output", exc_info=True)
         return "[REDACTED - redaction failed]" if text else ""
+    return text
+
+
+def _tail(text: str) -> str:
     tail = text.encode("utf-8")[-_OUTPUT_TAIL_BYTES:]
     return tail.decode("utf-8", errors="ignore").strip()
 
@@ -312,7 +319,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     released. A second settler that read the same record earlier then finds it gone and applies
     nothing (Prism e9387d975af3), and an attempt that finishes meanwhile cannot be overwritten.
     """
-    from cron.executions import latest_execution
+    from cron.executions import latest_execution, record_settled_outcome
     from cron.jobs import (
         _fire_job_lock, correct_counted_run_outcome, get_job, mark_job_run, save_job_output,
     )
@@ -339,11 +346,6 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         # The profile's configured zone, like every other cron stamp (hermes_time.now()), so the
         # reconcile/claimed_at comparisons see one zone (Prism 2146c280fe76 / a73e1cb4acd6).
         finished_iso = datetime.fromtimestamp(finished, tz=_hermes_now().tzinfo).isoformat()
-        success = rc == 0
-        error = None
-        if not success:
-            error = (f"Script exited with code {rc} (read from the script's own exit status "
-                     "after the scheduler restarted mid-run)")
         latest = latest_execution(job_id)
         if _newer_attempt(latest, execution_id, meta):
             # A newer attempt exists (an interval job fired again, or someone ran it by hand):
@@ -370,8 +372,17 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
             discard(base)
             return SKIPPED
         name = job.get("name") or job_id
-        stdout = _tail(Path(str(base) + ".out"))
-        stderr = _tail(Path(str(base) + ".err"))
+        stdout, stderr = _captured(Path(str(base) + ".out")), _captured(Path(str(base) + ".err"))
+        # ``rc`` is the shim's shell convention: 128+N may be a signal or the script's own exit, so it is
+        # kept as read. The output goes to the doc below, never into the error text.
+        outcome = replace(
+            run_outcome.from_exit(
+                rc, stdout, stderr, findings_rc=job.get("findings_rc") if job.get("no_agent") else None),
+            stdout="", stderr="",
+            detail="(read from the script's own exit status after the scheduler restarted mid-run)")
+        stdout, stderr = _tail(stdout), _tail(stderr)
+        success = outcome.kind == "ok"
+        error = None if success else run_outcome.sentence(outcome)
         doc = (
             f"# Cron Job: {name}\n\n**Job ID:** {job_id}\n"
             f"**Run Time:** {finished_iso}\n**Mode:** no_agent (script, settled after restart)\n\n"
@@ -392,13 +403,17 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
                            "a later pass", job_id, execution_id, exc_info=True)
             return RETRY
         # The fence is held (re-entrant), so a False below means the job vanished: SKIPPED.
-        if already_counted:
-            # Replace the unknown/interrupted stamp; never count the run a second time
-            # (repeat, next_run_at and streaks were advanced by that first write).
-            applied = correct_counted_run_outcome(job_id, success, error,
-                                                  last_run_at=finished_iso)
-        else:
-            applied = mark_job_run(job_id, success, error)
+        with run_outcome.scope(job_id, execution_id):
+            run_outcome.note(outcome)
+            if already_counted:
+                # Replace the unknown/interrupted stamp; never count the run a second time
+                # (repeat, next_run_at and streaks were advanced by that first write).
+                applied = correct_counted_run_outcome(job_id, success, error,
+                                                      last_run_at=finished_iso)
+            else:
+                applied = mark_job_run(job_id, success, error)
+            if applied:
+                record_settled_outcome(execution_id)
         if not applied:
             discard(base)
             return SKIPPED

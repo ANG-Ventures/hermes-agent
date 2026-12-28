@@ -1,0 +1,367 @@
+"""A cron script run returns and stores a typed outcome (cron/run_outcome.py, ontology A1 fault 8).
+
+The runner knew the exit code and why a process died, returned ``(bool, str)``, and later code read the code
+back out of the text. The text must stay byte for byte (pages and incident signatures are built from it), so
+the expected strings below are written out, not built from ``sentence``.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from pathlib import Path
+
+import pytest
+
+from cron import run_outcome
+from cron.run_outcome import RunOutcome, from_exit, from_row, sentence, to_row
+from tests.waiting import wait_until
+
+pytestmark = pytest.mark.platforms("posix")
+
+SKEW_REFIRE = ("It will re-run once as soon as the cron runner is back on the new code and the killed run's "
+               "processes are gone (normally within minutes), not at its next scheduled time.")
+
+
+@pytest.fixture
+def env(hermes_env):
+    import cron.scheduler as sched
+
+    def reset():
+        sched.clear_shutdown()
+        with sched._script_procs_lock:
+            for flags in (sched._restart_killed_job_ids, sched._refire_withheld_job_ids,
+                          sched._refire_spent_withheld_job_ids, sched._skew_interrupted_job_ids):
+                flags.clear()
+
+    reset()
+    yield hermes_env
+    reset()
+
+
+def _script(home: Path, body: str) -> Path:
+    path = home / "scripts" / "probe.sh"
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def _job(home: Path, body: str, **fields) -> dict:
+    from cron.jobs import create_job, get_job, update_job
+
+    _script(home, body)
+    job = create_job(prompt=None, schedule="every 30m", name="probe", script="probe.sh", no_agent=True,
+                     deliver="local")
+    if fields:
+        update_job(job["id"], fields)
+    return get_job(job["id"])
+
+
+def _run(home: Path, body: str, **kwargs) -> tuple[bool, str, RunOutcome]:
+    from cron import scheduler_script
+
+    _script(home, body)
+    seen: list[RunOutcome] = []
+    ok, text = scheduler_script._run_job_script("probe.sh", on_outcome=seen.append, **kwargs)
+    return ok, text, *seen
+
+
+def _stored(job_id: str) -> tuple[dict, dict]:
+    from cron.executions import latest_execution
+    from cron.jobs import get_job
+
+    return get_job(job_id), latest_execution(job_id)
+
+
+def _columns(row: dict) -> tuple:
+    return row["outcome_kind"], row["exit_code"], row["cut_by"]
+
+
+# --- stored -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fire", ["run_one_job", "run_job_now"])
+def test_a_script_that_prints_the_deferred_sentence_and_exits_1_is_stored_as_failed(env, fire):
+    import cron.scheduler as sched
+
+    job = _job(env, "echo 'Script exited with code 76'\nexit 1\n")
+    if fire == "run_one_job":
+        sched.run_one_job(job)
+        row = _stored(job["id"])[1]
+        assert row["status"] == "failed"
+        assert _columns(row) == ("failed", 1, None)
+    else:
+        sched.run_job_now(job["id"])
+    got = _stored(job["id"])[0]
+    assert got["last_status"] == "error"
+    assert got["last_error"] == "Script exited with code 1\nstdout:\nScript exited with code 76"
+    assert got["last_outcome"] == {"v": 1, "kind": "failed", "rc": 1, "cut_by": None, "refire": False}
+
+
+@pytest.mark.parametrize("body, fields, columns, row_status, last_status", [
+    ("echo fine", {}, ("ok", 0, None), "completed", "ok"),
+    ("exit 76", {}, ("deferred", 76, None), "failed", "deferred"),
+    ("echo 1 finding; exit 4", {"findings_rc": 4}, ("findings", 4, None), "completed", "error"),
+    ("echo 1 finding; exit 4", {}, ("failed", 4, None), "failed", "error"),
+])
+def test_both_stores_carry_the_outcome_beside_todays_status(env, body, fields, columns, row_status, last_status):
+    import cron.scheduler as sched
+
+    job = _job(env, body, **fields)
+    sched.run_one_job(job)
+    got, row = _stored(job["id"])
+    assert (row["status"], got["last_status"]) == (row_status, last_status)
+    assert _columns(row) == columns
+    assert (got["last_outcome"]["kind"], got["last_outcome"]["rc"]) == columns[:2]
+    assert "finding\n" not in json.dumps(got["last_outcome"]) and "fine" not in json.dumps(got["last_outcome"])
+
+
+def test_a_run_without_a_script_outcome_clears_the_previous_one(env):
+    import cron.scheduler as sched
+    from cron.executions import create_execution, finish_execution
+    from cron.jobs import mark_job_run
+
+    job = _job(env, "exit 3")
+    sched.run_one_job(job)
+    assert _stored(job["id"])[0]["last_outcome"]["rc"] == 3
+    other = create_execution(job["id"], source="direct")
+    mark_job_run(job["id"], False, "provider said no")
+    finish_execution(other["id"], success=False, error="provider said no")
+    got, row = _stored(job["id"])
+    assert "last_outcome" not in got
+    assert row["id"] == other["id"] and _columns(row) == (None, None, None)
+
+
+def test_an_outcome_is_stored_only_by_its_own_run():
+    with run_outcome.scope("job-a", "exec-a"):
+        run_outcome.note(RunOutcome("failed", 3))
+        other = {"id": "job-b", "last_outcome": {"v": 1}}
+        run_outcome.stamp_job(other)
+        assert "last_outcome" not in other
+        assert run_outcome.execution_columns("exec-b") == (None, None, None)
+        assert run_outcome.execution_columns("exec-a") == ("failed", 3, None)
+    assert run_outcome.execution_columns("exec-a") == (None, None, None)
+
+
+def test_an_older_ledger_gets_the_columns_and_keeps_its_rows(env):
+    from cron import executions
+
+    done = executions.create_execution("j1", source="direct")
+    executions.finish_execution(done["id"], success=False, error="Script exited with code 3")
+    executions.close_shared_connections()
+    path = executions.ledger_path()
+    with sqlite3.connect(path) as conn:
+        for column in ("outcome_kind", "exit_code", "cut_by"):
+            conn.execute(f"ALTER TABLE executions DROP COLUMN {column}")
+    conn.close()
+    row = executions.get_execution(done["id"])
+    assert row["status"] == "failed" and row["error"] == "Script exited with code 3"
+    assert _columns(row) == (None, None, None)
+
+
+@pytest.mark.parametrize("counted", [True, False], ids=["recovery-counted-it", "not-counted"])
+def test_a_script_that_outlived_the_gateway_gets_the_same_outcome(env, counted):
+    from cron import script_outcome_records as records
+    from cron.executions import create_execution, give_up_execution
+    from cron.jobs import mark_job_run
+
+    job = _job(env, "exit 0", findings_rc=[4, 5])
+    row = create_execution(job["id"], source="scheduled")
+    base = records.begin(job["id"], row["id"])
+    meta = json.loads(Path(f"{base}.json").read_text(encoding="utf-8"))
+    meta.update(owner_pid=2 ** 22 - 7, owner_started_at=1)  # a pid that is not running
+    Path(f"{base}.json").write_text(json.dumps(meta), encoding="utf-8")
+    Path(f"{base}.out").write_text("Script exited with code 76\n", encoding="utf-8")
+    Path(f"{base}.rc").write_text("4\n", encoding="utf-8")
+    give_up_execution(row["id"], reason="owner gone")
+    if counted:
+        mark_job_run(job["id"], False, "Interrupted: the scheduler process exited", status="unknown")
+
+    assert records.settle() == 1
+    got, stored = _stored(job["id"])
+    assert got["last_status"] == "error"
+    assert got["last_error"] == ("Script exited with code 4 (read from the script's own exit status after the "
+                                 "scheduler restarted mid-run)")
+    assert got["last_outcome"] == {"v": 1, "kind": "findings", "rc": 4, "cut_by": None, "refire": False}
+    assert stored["status"] == "unknown"  # terminal rows keep the status recovery wrote
+    assert _columns(stored) == ("findings", 4, None)
+
+
+def test_a_run_stopped_by_this_process_going_away_is_not_a_lost_claim(env):
+    """The dashboard's drain cancels without a reason, which the runner reads as a lost claim."""
+    import cron.scheduler as sched
+    from cron.jobs import claim_job_for_fire, get_job
+
+    started = env / "started"
+    job = _job(env, f"touch '{started}'\nsleep 60\n")
+    assert claim_job_for_fire(job["id"])
+    drain = threading.Event()
+    run = threading.Thread(target=sched.run_one_job, args=(get_job(job["id"]),), kwargs={"cancel_event": drain})
+    run.start()
+    wait_until(started.exists, timeout=30)
+    drain.set()
+    run.join(60)
+    got, row = _stored(job["id"])
+    assert row["error"] == "Interrupted by shutdown before terminal completion."
+    assert _columns(row) == ("cut_off", None, "shutdown")
+    assert got["last_outcome"]["cut_by"] == "shutdown"
+
+
+# --- the text, and what the runner says it was --------------------------------------------------
+
+
+@pytest.mark.parametrize("body, kwargs, kind, code, text", [
+    ("echo hi; echo noise >&2", {}, "ok", 0, "hi"),
+    ("echo out; echo err >&2; exit 3", {}, "failed", 3, "Script exited with code 3\nstderr:\nerr\nstdout:\nout"),
+    ("exit 3", {}, "failed", 3, "Script exited with code 3"),
+    ("echo later; exit 76", {}, "deferred", 76, "Script exited with code 76\nstdout:\nlater"),
+    ("echo 2 new; exit 4", {"findings_rc": [4]}, "findings", 4, "Script exited with code 4\nstdout:\n2 new"),
+    ("kill -9 $$", {}, "failed", -9, "Script exited with code -9"),
+])
+def test_exit_text_and_kind(env, body, kwargs, kind, code, text):
+    ok, got, outcome = _run(env, body, **kwargs)
+    assert (ok, got) == (kind == "ok", text)
+    assert (outcome.kind, outcome.exit_code, outcome.cut_by, outcome.refire) == (kind, code, None, False)
+
+
+def test_timeout_text(env):
+    ok, text, outcome = _run(env, "sleep 60", timeout_seconds=1)
+    assert (ok, text) == (False, f"Script timed out after 1s: {env / 'scripts' / 'probe.sh'}")
+    assert (outcome.kind, outcome.exit_code) == ("timed_out", None)
+
+
+def test_not_started_texts(env, monkeypatch):
+    import cron.scheduler as sched
+    from cron import scheduler_script
+
+    seen: list[RunOutcome] = []
+    ok, text = scheduler_script._run_job_script("a\x00b", on_outcome=seen.append)
+    assert (ok, text) == (False, "Blocked: script path contains a NUL byte: 'a\\x00b'")
+
+    def no_fork(*_a, **_kw):
+        raise OSError("no more processes")
+
+    with monkeypatch.context() as m:
+        m.setattr(scheduler_script.subprocess, "Popen", no_fork)
+        ok, text, outcome = _run(env, "exit 0")
+    assert (ok, text) == (False, "Script execution failed: no more processes")
+    seen.append(outcome)
+    sched.signal_shutdown("test")
+    ok, text, outcome = _run(env, "exit 0")
+    assert (ok, text) == (False, "Skipped: cron scheduler is shutting down (not starting probe.sh)")
+    assert {(o.kind, o.exit_code) for o in [*seen, outcome]} == {("not_started", None)}
+
+
+def test_cancel_text_tells_an_operator_from_a_lost_claim(env):
+    from cron.cancellation import CancelRequest, request_cancel
+
+    lost = threading.Event()
+    lost.set()
+    _ok, text, outcome = _run(env, "sleep 60", cancel_event=lost)
+    assert text == "Script cancelled: cron fire ownership was lost"
+    assert (outcome.kind, outcome.cut_by) == ("cut_off", "owner_lost")
+    request_cancel("e1", reason="wrong job")
+    _ok, text, outcome = _run(env, "sleep 60", cancel_event=CancelRequest("e1"))
+    assert text == "Script cancelled: wrong job"
+    assert (outcome.kind, outcome.cut_by) == ("cancelled", None)
+    # Removing a job drops its claim too, and that event can be the one the runner sees.
+    _ok, text, outcome = _run(env, "sleep 60", cancel_event=lost, job_id="j1", execution_id="e1")
+    assert text == "Script cancelled: cron fire ownership was lost"
+    assert (outcome.kind, outcome.cut_by) == ("cancelled", None)
+
+
+@pytest.mark.parametrize("withheld", [False, True])
+def test_shutdown_cut_text(env, withheld):
+    import cron.scheduler as sched
+
+    started, release = env / "started", env / "release"
+
+    def stop():
+        wait_until(started.exists, timeout=30)
+        sched.signal_shutdown("test")
+        release.touch()
+
+    if withheld:
+        sched._refire_withheld_job_ids.add(sched._inflight_key("j1"))
+    stopper = threading.Thread(target=stop)
+    stopper.start()
+    _ok, text, outcome = _run(
+        env, f"echo half; touch '{started}'\nwhile [ ! -f '{release}' ]; do sleep 0.05; done\nkill -TERM $$",
+        job_id="j1")
+    stopper.join(60)
+    assert text == ("Script exited with code -15\nKilled by gateway shutdown mid-run; eligible for one re-fire "
+                    "after restart.\nstdout:\nhalf")
+    assert (outcome.kind, outcome.exit_code, outcome.cut_by) == ("cut_off", -15, "shutdown")
+    assert outcome.refire is (not withheld)
+
+
+@pytest.mark.parametrize("spent, followup", [
+    (False, SKEW_REFIRE),
+    (True, "It will NOT be re-fired (its one re-fire is already spent on a failing streak); next scheduled "
+           "run: unknown."),
+])
+def test_code_skew_cut_text(env, spent, followup):
+    import cron.scheduler as sched
+
+    key = sched._inflight_key("j1")
+    sched._skew_interrupted_job_ids.add(key)
+    if spent:
+        sched._refire_withheld_job_ids.add(key)
+        sched._refire_spent_withheld_job_ids.add(key)
+    ok, text, outcome = _run(env, "echo out; echo err >&2; exit 0", job_id="j1")
+    assert (ok, text) == (False, "Script interrupted by the cron script runner's code-skew drain (exit 0). "
+                                 f"{followup}\nstderr:\nerr")
+    assert (outcome.kind, outcome.exit_code, outcome.cut_by, outcome.refire) == (
+        "cut_off", 0, "code_skew", not spent)
+
+
+# --- rules and stored form ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("code, declared, stderr", [
+    (4, 4, ""), (4, [4, 5], ""), (4, None, ""), (4, "4", ""), (4, [True], ""), (3, 4, ""), (-4, [-4], ""),
+    (1, [1], ""), (2, [2], ""), (76, [76], ""), (4, 4, "Traceback (most recent call last):\n  boom"),
+])
+def test_findings_follows_the_rule_the_streak_uses(code, declared, stderr):
+    from cron.jobs import is_declared_findings_exit
+
+    outcome = from_exit(code, "", stderr, findings_rc=declared)
+    assert (outcome.kind == "findings") is is_declared_findings_exit(
+        {"no_agent": True, "findings_rc": declared}, sentence(outcome))
+
+
+OUTCOMES = [
+    RunOutcome("failed", 3, stdout="out\nmore", stderr="err"),
+    RunOutcome("deferred", 76, stdout="Script exited with code 3"),
+    RunOutcome("failed", 4, detail="(read from elsewhere)"),
+    RunOutcome("cut_off", -15, "shutdown", True, stdout="half"),
+    RunOutcome("cut_off", 0, "code_skew", True, stderr="err", detail=SKEW_REFIRE),
+    RunOutcome("cut_off", cut_by="owner_lost", detail="Script cancelled: cron fire ownership was lost"),
+    RunOutcome("cancelled", detail="Script cancelled: wrong job"),
+    RunOutcome("timed_out", detail="Script timed out after 5s: /x/probe.sh"),
+]
+
+
+@pytest.mark.parametrize("outcome", OUTCOMES, ids=lambda o: f"{o.kind}-{o.exit_code}-{o.cut_by}")
+def test_a_run_is_read_back_from_its_row_and_from_text_alone(outcome):
+    text = sentence(outcome)
+    row = json.loads(json.dumps(to_row(outcome)))
+    assert set(row) == {"v", "kind", "rc", "cut_by", "refire"}
+    assert from_row(row, text) == outcome
+    assert from_row(None, text) == outcome  # recorded before the row existed
+
+
+def test_the_row_wins_over_the_text():
+    text = "Script exited with code 4\nstdout:\n1 finding"
+    row = to_row(from_exit(4, "1 finding", "", findings_rc=4))
+    assert from_row(row, text).kind == "findings"
+    assert from_row(None, text).kind == "failed"  # the text alone cannot know what the job declared
+    assert from_row(None, f"findings: {text}").kind == "findings"  # the ledger says it
+
+
+@pytest.mark.parametrize("row", [None, {}, {"v": 2, "kind": "ok"}, {"v": 1, "kind": "new"}, "ok",
+                                 {"v": 1, "kind": "ok", "cut_by": "shutdown"}])
+def test_an_unreadable_row_falls_back_and_other_text_is_no_script_outcome(row):
+    assert from_row(row, None) is None
+    assert from_row(row, "RuntimeError: provider said: Script exited with code 76") is None
+    assert from_row(row, "Script exited with code 76").kind == "deferred"
