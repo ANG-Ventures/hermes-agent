@@ -22,6 +22,7 @@ class Store:
     def __init__(self):
         self.snapshot = dict(document_id="turn", generation="present:v1", hard=False, queued=0, stored=True, live=1, facts=2)
         self.receipts = {}
+        self.archive = {"eligible": {}, "scrubbed": {"capture_scrubbed": True}}
         self.actions = []
         self.replies = {}
 
@@ -30,7 +31,14 @@ class Store:
         if method != "POST" or path not in (ROUTE, RETIRE):
             return 405, {}
         if path == RETIRE:
-            return self.replies.get("restore", (200, {"document_id": "turn", "restored": ["eligible"]}))
+            if body != {"bank_id": "ace", "document_id": "turn", "restore": True}:
+                return 400, {}
+            if "restore" in self.replies:
+                return self.replies["restore"]
+            restored = [i for i, meta in self.archive.items() if not meta.get("capture_scrubbed")]
+            for i in restored:
+                del self.archive[i]
+            return 200, {"document_id": "turn", "restored": restored}
         action = body.get("action")
         key = body.get("operation_key")
         if action == "inspect":
@@ -89,8 +97,10 @@ def test_gate_and_surface(make, store):
 def test_receipt_and_write_ahead_cap(stores, store, make, tool, verb, count):
     def new():
         return make("hindsight", hindsight_atomic_delete=True, max_forget_per_hour=1, max_delete_per_hour=1)
+
     p = new()
     snapshots = []
+
     def handle(*args):
         if (args[2] or {}).get("action") == verb:
             snapshots.append(_ledger(stores[2]))
@@ -108,6 +118,7 @@ def test_receipt_and_write_ahead_cap(stores, store, make, tool, verb, count):
     assert new()._velocity_count(first["op"]) == 1
     assert "hour" in _call(new(), tool, memory_id="turn")["error"]
     assert len(store.receipts) == 1
+
 
 @pytest.mark.parametrize("tool,options", [(DELETE, {}), (FORGET, {}), (FORGET, {"restore": True})])
 def test_write_before_act_is_mandatory(agent, store, monkeypatch, tool, options):
@@ -285,6 +296,53 @@ def test_restore_uses_only_typed_route_even_when_mixed_or_reply_lost(agent, stor
     assert store.actions[-1] == {"bank_id": agent._get_client().bank, "document_id": "turn", "restore": True}
     if status == 200:
         assert out["result"] == "restored" and out["facts"] == 1
+        assert set(store.archive) == {"scrubbed"}
     else:
         assert ("not applied" if status == 404 else "unconfirmed") in out["error"]
     assert agent._velocity_count("forget") == 1
+
+@pytest.mark.parametrize("action", ["receipt", "hide", "erase"])
+def test_store_requires_key(store, action):
+    assert store.handle("POST", ROUTE, {"action": action, "generation": "present:v1"}, {})[0] == 400
+
+
+def test_crash_leaves_just_one_counted_attempt_and_no_replay(stores, store, make, monkeypatch):
+    p = make("hindsight", hindsight_atomic_delete=True, max_delete_per_hour=1)
+    client = p._get_client()
+    request = client._request
+    before = set(stores[2].rglob("*"))
+
+    def die(*args, **kw):
+        answer = request(*args, **kw)
+        if kw["body"]["action"] == "erase":
+            assert [r["outcome"] for r in _ledger(stores[2])] == ["sent"]
+            assert not hindsight_hold.held()
+            assert all(f.name in (window.LOCK_NAME, p._ledger_path().name) for f in
+                       set(stores[2].rglob("*")) - before if f.is_file())
+            raise SystemExit
+        return answer
+    monkeypatch.setattr(client, "_request", die)
+    with pytest.raises(SystemExit):
+        _call(p, DELETE, memory_id="turn")
+    again = make("hindsight", hindsight_atomic_delete=True, max_delete_per_hour=1)
+    assert "hour" in _call(again, DELETE, memory_id="turn")["error"]
+    assert store.verbs().count("erase") == 1 and len(store.receipts) == 1
+
+
+def test_partial_ledger_write_stops_the_send(agent, store, monkeypatch):
+    from plugins.memory.mem0 import capture_queue
+    write = capture_queue.os.write
+
+    def short(fd, data):
+        return write(fd, data[:10]) if b'"sent"' in data else write(fd, data)
+    with monkeypatch.context() as m:
+        m.setattr(capture_queue.os, "write", short)
+        assert "ledger" in _call(agent, DELETE, memory_id="turn")["error"]
+    assert "ledger" in _call(agent, DELETE, memory_id="turn")["error"]
+    assert store.verbs() == ["inspect", "inspect"]
+
+
+def test_stop_after_inspection_cannot_send_change(agent, store, monkeypatch):
+    monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: bool(store.actions))
+    assert "stopped" in _call(agent, DELETE, memory_id="turn")["error"]
+    assert store.verbs() == ["inspect"]

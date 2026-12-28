@@ -18,16 +18,16 @@ def _no(why):
 
 
 def _guard(provider, client, doc, until):
-    if provider._replay_at is not None or provider._window_open():
-        return "maintenance window; no hold or replay"
-    if provider._is_breaker_open():
-        return "store unavailable"
     if doc:
         try:
             if client._on_queue(doc, "SELECT 1 " + client._QUEUED + "status IN ('pending','inflight')"):
                 return "a save of this document is queued on this machine"
         except Exception:
             return "cannot check the local save queue"
+    if provider._replay_at is not None or provider._window_open():
+        return "maintenance window; no hold or replay"
+    if provider._is_breaker_open():
+        return "store unavailable"
     if hs.is_interrupted() or time.monotonic() >= until:
         return "call stopped or out of time"
     return ""
@@ -47,7 +47,8 @@ def _inspect(client, mid, until):
 def _receipt(answer, request):
     return (isinstance(answer, dict) and all(answer.get(k) == request[k] for k in ("operation_key", "generation", "action"))
             and answer.get("stored") is True and answer.get("erased") is (request["action"] == "erase")
-            and type(answer.get("facts")) is int and answer["facts"] >= 0 and answer.get("queued_dropped") == 0)
+            and type(answer.get("facts")) is int and answer["facts"] >= 0
+            and type(answer.get("queued_dropped")) is int and answer["queued_dropped"] == 0)
 
 
 def _poll(client, request, until):
@@ -65,6 +66,10 @@ def _poll(client, request, until):
 
 def _refusal(client, error):
     # Never forward a server body: validation errors can quote the input.
+    if error.code == 400 and client._detail(error) == "invalid reason":
+        return "store refused the reason"
+    if error.code == 404 and client._object_missing(error):
+        return "memory not found"
     if error.code == 409:
         reason = client._answer(error).get("reason")
         if reason == "hard":
@@ -106,7 +111,8 @@ def _keyed(provider, client, doc, body, until):
     count = "deleted" if erase else "forgotten"
     changed = erase or answer["facts"] > 0
     row = {"id": body["id"], "outcome": count if changed else "nothing_changed", "facts": answer["facts"]}
-    return {"results": [row], count: int(changed), "receipt": answer, **({"irreversible": True} if erase else {})}
+    receipt = {k: answer[k] for k in ("operation_key", "generation", "action", "facts", "stored", "erased", "queued_dropped")}
+    return {"results": [row], count: int(changed), "receipt": receipt, **({"irreversible": True} if erase else {})}
 
 
 def _restore(client, doc, until):
@@ -157,7 +163,7 @@ def change_one(provider, client, tool, args):
     try:
         snap = _inspect(client, mid, until)
     except urllib.error.HTTPError as e:
-        return _no(f"inspection refused (HTTP {e.code})")
+        return _no(_refusal(client, e) or f"inspection failed (HTTP {e.code})")
     except Exception:
         provider._record_failure()
         return _no("store inspection failed")
@@ -170,6 +176,8 @@ def change_one(provider, client, tool, args):
         return _no("scrubbed memory cannot be forgotten")
     budget = "delete" if delete else "forget"
     entry = {"op": "restore" if restore else budget, "budget": budget, "mode": "id", "id": mid}
+    if mid.startswith("fact:"):
+        entry["document_id"] = doc
     if not restore:
         entry["operation_key"] = str(uuid.uuid4())
         body = {"action": "erase" if delete else "hide", "id": mid, "bank_id": client.bank,

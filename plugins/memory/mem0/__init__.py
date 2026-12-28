@@ -3153,6 +3153,8 @@ class Mem0MemoryProvider(MemoryProvider):
         try:
             with open(path, "r", encoding="utf-8-sig") as fh:
                 for line in fh:
+                    if strict and not line.endswith("\n"):
+                        raise ValueError("incomplete ledger line")
                     line = line.strip()
                     if not line:
                         continue
