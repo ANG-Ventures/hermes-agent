@@ -70,6 +70,7 @@ SSH = ("ssh", "-o", "BatchMode=yes")
 STEP_S = 3600              # one step on one end: a backup of every database, or the checks before the board is taken
 COPY_S = 6 * 3600          # one rsync pass; the first one carries every attachment
 CALL_S = 600               # one forwarded `hermes kanban` or tool call
+NOTIFY_S = 120             # one question of a gateway's notifier tick: a home that hangs is a home that is silent
 # Beside a kanban.db and part of its board: history moved out of it (sqlite), and the files its writers keep.
 SIBLING_DBS = ("kanban-archive.db", "kanban-events-archive.db")
 SIDECARS = ("kanban.db.linear-checkpoint.json", "kanban.db.mint-cap.jsonl")
@@ -891,8 +892,9 @@ def _piped_stdin(args: argparse.Namespace) -> str:
     return base64.b64encode(sys.stdin.buffer.read()).decode()
 
 
-def _send(pointer: Pointer, verb: str, payload: dict, *, capture: bool) -> subprocess.CompletedProcess:
-    return _run([*SSH, pointer.ssh, f"{pointer.remote_cmd} kanban coordinator {verb}"], timeout=CALL_S,
+def _send(pointer: Pointer, verb: str, payload: dict, *, capture: bool,
+          timeout: float = CALL_S) -> subprocess.CompletedProcess:
+    return _run([*SSH, pointer.ssh, f"{pointer.remote_cmd} kanban coordinator {verb}"], timeout=timeout,
                 capture=capture, stdin=json.dumps(payload) + "\n")
 
 
@@ -1043,11 +1045,20 @@ def at_home(reader: str, pointer: Optional[Pointer] = None, /, **kwargs: Any) ->
         raise ValueError(f"at_home({reader}): the board is on this computer")
     if pointer.state == MOVING or not pointer.ssh:
         raise KanbanBoardAway(pointer.line())
-    done = _send(pointer, "serve-reader", {"reader": reader, "kwargs": kwargs, "env": _forwarded_env()}, capture=True)
+    try:
+        done = _send(pointer, "serve-reader", {"reader": reader, "kwargs": kwargs, "env": _forwarded_env()},
+                     capture=True, timeout=NOTIFY_S if reader.startswith("notify-") else CALL_S)
+    except subprocess.TimeoutExpired as exc:    # the home may have run it: for the caller, an answer that was lost
+        raise KanbanBoardAway(f"{pointer.line()}; it did not answer {reader} within {exc.timeout:.0f} s") from None
+    except OSError as exc:                      # ssh did not start (no file handle, no process slot): not asked
+        raise KanbanBoardAway(f"{pointer.line()}; {reader} could not be sent: {exc}") from None
     if done.returncode or not done.stdout.strip():
         raise KanbanBoardAway(f"{pointer.line()}; it did not answer {reader} (rc {done.returncode}): "
                               f"{done.stderr.strip()[-300:]}")
-    return json.loads(done.stdout.strip().splitlines()[-1])
+    try:
+        return json.loads(done.stdout.strip().splitlines()[-1])
+    except ValueError:
+        raise KanbanBoardAway(f"{pointer.line()}; its answer to {reader} cannot be read") from None
 
 
 def slash_created_here(rest: str, **kw: Any) -> list:

@@ -1952,6 +1952,8 @@ hermes kanban notify-unsubscribe t_abcd \
 
 A subscription removes itself automatically once the task reaches `done` or `archived`; no cleanup needed.
 
+When the board lives on another computer (see the board move above), the gateway asks that computer over ssh, with a time limit of two minutes a question. A question that gets no answer loses nothing: what the board's home claimed for the gateway stays marked on the board as a batch nobody settled, and the next tick that gets an answer delivers it, also after a gateway restart, so a line can arrive twice and never not at all. After three ticks without an answer the gateway logs one error, and after five minutes of silence it sends one page (through `scripts/notify.py`, where the computer has it); notifications and wakes for cards on that board resume when the home answers. Files a handoff names are files of the board's home: a gateway on another computer posts the line and uploads none of them. A wake parked for a busy owner waits for the owner's lane or its time limit; it is not dropped on the word of the board copy left on the gateway's computer.
+
 When an agent runs `notify-subscribe` from inside a gateway chat (through its terminal tool) and the
 target is that same chat (and topic), a missing `--user-id` is filled with the sender of the turn. In groups with
 `group_sessions_per_user` (the default), that keeps the wake in the participant's own session instead
