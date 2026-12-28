@@ -80,7 +80,7 @@ _USER_ROW_WRAPPER_PREFIXES = (
 )
 
 
-class ReconcileMixin:
+class ReconcileMixin(host_uid.HostUidMixin):
     @staticmethod
     def _canonicalize_tool_call_identity_value(value: Any) -> Any:
         if isinstance(value, dict):
@@ -1155,77 +1155,20 @@ class ReconcileMixin:
                            self._session_id, type(exc).__name__, exc)
             return None
 
-    def _may_hold_unbound_rows(self: LCMEngine, places: List[Optional[int]]) -> bool:
-        """In a session that has stored rows without an id: whether an unknown id may be one of theirs. ``places`` has
-        the stored row of each live row, or None. Both are in the same order, so a stored copy of an unknown row that
-        follows every known one is newer than the last known one's. An unknown row before a known one, or no known
-        row, proves nothing."""
-        while places and places[-1] is None:
-            places.pop()
-        return not places or None in places or host_uid.has_unbound_rows(
-            self._store, self._session_id, after=places[-1] or 0)
-
-    def _ids_decide(
-        self: LCMEngine, messages: List[Dict[str, Any]], known: Optional[dict[str, host_uid.Known]]
-    ) -> bool:
-        """Whether no row of the list needs its text compared to know if it is stored."""
-        return known is not None and all(
-            host_uid.uids_of(msg) or self._is_left_out_of_the_store(msg, known) for msg in messages
-        )
-
-    def _first_unknown_row(
-        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]],
-        known: dict[str, host_uid.Known],
-    ) -> int:
-        """The ingest cursor of a resume the ids decide: the first row to store."""
-        cursor = min(self._rows_missed_by_text(messages, range(len(messages)), known), default=len(messages))
-        self._count_changed_texts(replay_messages, list(range(cursor)), known)
-        self._record_ingest_reconciliation(
-            action="advanced cursor", reason="matched by host id", cursor=cursor, incoming=len(messages),
-            session_count=self._store.get_session_count(self._session_id), stored_tail_count=0,
-        )
-        return cursor
-
-    def _bind_stored_rows(
-        self: LCMEngine, messages: List[Dict[str, Any]], compared: List[Dict[str, Any]], text_start: int
-    ) -> None:
-        """A resume, in every mode: stored rows from before the ids get theirs. Text says that ``messages`` up to
-        ``text_start`` are stored; ``proven_pairs`` says which row each one is. ``compared`` are the same rows as the
-        text matcher read them. A row that is not proven keeps no id. Each unknown id is tried once per process."""
-        with self._comparison_guard("binding"):
-            if not text_start or not host_uid.has_unbound_rows(self._store, self._session_id):
-                return
-            uids = {idx: own for idx, msg in enumerate(messages) if (own := host_uid.uids_of(msg))}
-            known = host_uid.known(self._store, self._session_id, [uid for own in uids.values() for uid in own])
-            rows = [idx for idx, msg in enumerate(messages) if not self._is_left_out_of_the_store(msg, known)]
-            # A merged row has several ids and its stored copy could take only one.
-            wanted = {idx: uids[idx][0] for idx in rows
-                      if idx < text_start and len(uids.get(idx, ())) == 1 and uids[idx][0] not in known}
-            if not [uid for uid in wanted.values()
-                    if host_uid.first_time(self._store, "unproven", self._session_id, uid)]:
-                return
-            stored = self._store.get_session_tail(self._session_id, limit=max(len(messages) * 4, 64))
-            place = {row["store_id"]: at for at, row in enumerate(stored)}
-            strip = self._strip_inline_persisted_output_metadata
-            with self._replay_identity_memo_scope():
-                host_texts = [strip(self._message_replay_identity(compared[idx])) for idx in rows]
-                stored_texts = [strip(self._message_replay_identity(row, stored_row=True)) for row in stored]
-
-            def alike(at: int, pos: int) -> bool:
-                host, kept = host_texts[at], stored_texts[pos]
-                return host == kept or (
-                    host[0] == kept[0] == "user" and self._user_row_rerenders_stored(host[1], kept[1])
-                    and not self._user_row_stamps_differ(host[1], kept[1])
-                )
-
-            fixed = {at: place[hit.store_id] for at, idx in enumerate(rows)
-                     if (own := uids.get(idx)) and (hit := known.get(own[0])) and hit.store_id in place}
-            pairs = host_uid.proven_pairs(host_texts, stored_texts, fixed, alike)
-            bound = host_uid.bind(self._store, self._session_id, [
-                (stored[pos]["store_id"], wanted[rows[at]]) for at, pos in sorted(pairs.items()) if rows[at] in wanted
-            ])
-            logger.info("LCM bound stored rows to host ids: session=%s bound=%d unproven=%d",
-                        self._session_id, bound, len(wanted) - bound)
+    def _rows_the_text_matcher_reads(
+        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]], ignored: List[bool],
+    ) -> List[Dict[str, Any]]:
+        """The replay rows; the host's own row where that one names a saved tool output or an ignore pattern drops it."""
+        return [
+            original
+            if (
+                str(original.get("role") or "") == "tool"
+                and _is_hermes_persisted_output_marker(normalize_content_value(original.get("content")) or "")
+                and self._has_any_durable_persisted_output_payload_for_marker(original)
+            ) or (self._compiled_ignore_message_patterns and ignored[idx])
+            else replay
+            for idx, (original, replay) in enumerate(zip(messages, replay_messages))
+        ]
 
     def _emit_row(self: LCMEngine, row: Dict[str, Any], kind: str, node_ids: Sequence[int] = ()) -> Dict[str, Any]:
         """``row``, which the engine itself puts into the live context; in mode ``uid`` it gets its id now and is
@@ -1772,7 +1715,7 @@ class ReconcileMixin:
         next_cache[store_id] = (key, identity, cleanup_identity)
         return identity, cleanup_identity
 
-    def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
+    def _get_store_id_map_for_messages(self: LCMEngine, messages: List[Dict[str, Any]]) -> dict[int, int]:
         """Map live rows (by ``id()``) to their stored rows after the compaction frontier. ``uid`` takes the row with
         the message's id, and compares text only for rows the ids cannot decide; ``shadow`` logs the differences."""
         mode = self._config.replay_identity
@@ -1792,32 +1735,7 @@ class ReconcileMixin:
         taken = set(by_id.values())
         return {**{at: store_id for at, store_id in by_text.items() if store_id not in taken}, **by_id}
 
-    def _store_id_map_by_host_uid(self: LCMEngine, messages: List[Dict[str, Any]]) -> tuple[dict[int, int], bool]:
-        """The rows found by id, and whether another row of the list may be stored without one. An id on two rows of
-        the list names neither."""
-        stored = host_uid.stored_ids(self._store, self._session_id, self._last_compacted_store_id)
-        uids = {id(msg): host_uid.uids_of(msg) for msg in messages}
-        uses = Counter(own[0] for own in uids.values() if own)
-        by_id = {at: stored[own[0]] for at, own in uids.items() if own and own[0] in stored and uses[own[0]] == 1}
-        rest = [msg for msg in messages if id(msg) not in by_id and not self._is_emitted_row(msg)]
-        undecided = any(not (own := uids[id(msg)]) or uses[own[0]] > 1 for msg in rest) or (
-            bool(rest) and host_uid.has_unbound_rows(self._store, self._session_id)
-            and self._may_hold_unbound_rows([by_id.get(id(msg)) for msg in messages]))
-        return by_id, undecided
-
-    def _log_row_map_differences(self: LCMEngine, messages: List[Dict[str, Any]], by_text: dict[int, int]) -> None:
-        """``shadow``: log once each message the ids map to another stored row than its text does."""
-        by_id, undecided = self._store_id_map_by_host_uid(messages)
-        for msg in messages:
-            today, found = by_text.get(id(msg)), by_id.get(id(msg))
-            uids = host_uid.uids_of(msg)
-            if today == found or not uids or (found is None and undecided):
-                continue
-            if host_uid.first_time(self._store, "map", self._session_id, uids[0]):
-                logger.info("record_mismatch name=lcm_store_id_map key=%s session=%s today=%s by_id=%s role=%s",
-                            uids[0], self._session_id, today, found, msg.get("role"))
-
-    def _count_placeholder_identities(self, messages: List[Dict[str, Any]]) -> dict[tuple[str, str, str, str], int]:
+    def _count_placeholder_identities(self: LCMEngine, messages: List[Dict[str, Any]]) -> dict[tuple[str, str, str, str], int]:
         counts: dict[tuple[str, str, str, str], int] = {}
         for msg in messages:
             msg_content = normalize_content_value(msg.get("content")) or ""
@@ -1827,7 +1745,7 @@ class ReconcileMixin:
         self._current_compress_placeholder_identity_counts = counts
         return counts
 
-    def _compute_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
+    def _compute_store_id_map_for_messages(self: LCMEngine, messages: List[Dict[str, Any]]) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
 
         Matching starts strictly after ``_last_compacted_store_id`` so repeated

@@ -6268,7 +6268,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         n = len(messages)
         cursor = min(max(self._ingest_cursor, 0), n)
         known_uids = self._known_host_uids(messages)
-        by_id = self._ids_decide(messages, known_uids)
+        by_id = self._decided_by_ids(messages, known_uids)
         scan_start = 0 if self._ingest_cursor_needs_reconcile else self._host_uid_scan_start(messages, cursor, known_uids)
         ignored_original_messages = [False] * n
         if self._compiled_ignore_message_patterns:
@@ -6313,29 +6313,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         with self._replay_identity_memo_scope():
             reconcile_consumed_durable_tail = False
             reconciled_this_call = False
+            reconcile_messages = None
             if self._ingest_cursor_needs_reconcile:
-                reconcile_messages = [
-                    original_msg
-                    if (
-                        (
-                            str(original_msg.get("role") or "") == "tool"
-                            and _is_hermes_persisted_output_marker(
-                                normalize_content_value(original_msg.get("content")) or ""
-                            )
-                            and self._has_any_durable_persisted_output_payload_for_marker(original_msg)
-                        )
-                        or (
-                            self._compiled_ignore_message_patterns
-                            and ignored_original_messages[idx]
-                        )
-                    )
-                    else replay_msg
-                    for idx, (original_msg, replay_msg) in enumerate(zip(messages, replay_messages))
-                ]
-                self._ingest_cursor = (
-                    self._first_unknown_row(messages, replay_messages, known_uids) if by_id
-                    else self._reconcile_ingest_cursor_from_store(reconcile_messages)
-                )
+                reconcile_messages = self._rows_the_text_matcher_reads(
+                    messages, replay_messages, ignored_original_messages)
+                self._ingest_cursor = self._resume_cursor(messages, replay_messages, reconcile_messages, by_id)
                 self._ingest_cursor_needs_reconcile = False
                 reconciled_this_call = True
                 # Did the reconcile advance the cursor PAST durable (non-scaffold)
@@ -6379,11 +6361,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             replay_messages,
             cursor,
             reconciled_this_call=reconciled_this_call,
-            reconcile_consumed_durable_tail=reconcile_consumed_durable_tail or by_id,
+            reconcile_consumed_durable_tail=reconcile_consumed_durable_tail or by_id is not None,
         )
-        if reconciled_this_call and not by_id:
-            self._bind_stored_rows(messages, reconcile_messages, text_start)
-            known_uids = self._known_host_uids(messages)
+        known_uids = self._known_after_binding(messages, reconcile_messages, text_start, known_uids, by_id)
         new_indexes = self._rows_to_store(
             messages, replay_messages, text_start, known_uids, ignored=ignored_original_messages,
             reconciled_this_call=reconciled_this_call,
