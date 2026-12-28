@@ -112,7 +112,8 @@ def _has_messaging_origin() -> bool:
     Fixed resolution order (fail-closed-to-home throughout):
       1. HERMES_CRON_SESSION set -> False (cron always home; a cron-spawned
          subagent must never be treated as a messaging turn).
-      2. live session platform bound -> True (real gateway main turn).
+      2. live session platform bound -> True (real gateway main turn). ``local``
+         (one-shot, CLI and desktop chats) is no messaging channel -> not an origin.
       3. routing-only send-origin bound -> True (subagent with a parent origin).
       4. else -> False.
     """
@@ -121,7 +122,7 @@ def _has_messaging_origin() -> bool:
         if is_cron_session():
             return False
         from approval.context import _get_session_platform
-        if _get_session_platform():
+        if _get_session_platform() not in ("", "local"):
             return True
         # Subagent send-origin (routing-only contextvars). Wrapped so an
         # import/lookup failure fails toward home, never an in-turn error.
