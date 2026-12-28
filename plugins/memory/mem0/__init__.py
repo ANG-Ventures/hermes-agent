@@ -43,7 +43,7 @@ from .temporal_parse import created_at_in_window, parse_temporal_window
 from . import conclude_gate, config_schema
 from . import gbrain_recall
 from .turn_search import _TurnSearch
-from . import history_hint, learned_date, owner_rule, save_text, tool_names
+from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, tool_names
 from .rerank_guard import (
     RERANK_BUILTIN,
     RERANK_OFF,
@@ -1794,11 +1794,10 @@ class Mem0MemoryProvider(MemoryProvider):
     # paraphrase from a value flip (2026-06-27 calibration: both land 0.6-0.99), which is why a
     # near-match is returned to the reviewer to decide rather than guessed at here.
 
-    def _bgr_threshold(self) -> float:
-        try:
-            return float((self._config or {}).get("dedup_cosine_threshold", 0.95))
-        except (TypeError, ValueError):
-            return 0.95
+    def _bgr_repeats(self, fact: str, stored: str, score: float) -> bool:
+        cfg = self._config or {}
+        keep = self._truthy(cfg.get("review_keep_new_specifics", False))
+        return near_duplicate.is_repeat(fact, stored, score, cfg, keep_new_specifics=keep)
 
     def _bgr_dated_status(self, fact: str) -> bool:
         from .dated_status import is_dated_status
@@ -1898,7 +1897,7 @@ class Mem0MemoryProvider(MemoryProvider):
             else:
                 matched, score = self._bgr_nearest(client, fact)
                 # A replayed fact has no reviewer to ask "is yours a correction?": it is stored.
-                if not supersedes and matched and score >= self._bgr_threshold() and self._replay_at is None:
+                if not supersedes and matched and self._replay_at is None and self._bgr_repeats(fact, matched, score):
                     out = {"result": "A near-identical fact is already stored; nothing written. If yours changes "
                                      "or corrects it, call again with supersedes=<the stored text>. If yours adds "
                                      "something it lacks, call again with only that part.",
