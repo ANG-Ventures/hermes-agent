@@ -54,6 +54,10 @@ _DELETE_POLL_S = 0.5
 _DELETE_CALL_S = 300.0  # one tool call starts no delete after this; the tools are given 420 s
 _QUEUED_HERE = "queued on this machine"   # the state of a save that no worker has sent to the store yet
 _HOLD_S = 300.0         # the queue drops the write that a delete held when no answer came in this time; longer than any one request to the store
+_RETIRE_MAX = 500       # POST /ext/fleet/retire takes at most this many facts
+_RETIRE_TIMEOUT_S = 120.0   # it moves them one after the other
+# Words that it refuses as a ``note``: read again without its typed row, they would mean something else.
+_NOT_A_NOTE = re.compile(r"superseded_by:|.*\[(?:SCRUBBED|secret-scrubbed)\]", re.S)
 _FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fleet_curate.py's own form)
 
 
@@ -239,8 +243,11 @@ class HindsightClient(_DirectRestMem0Client):
                 # A wrong key, bank or route is ours to fix, not a verdict on the payload. Worded
                 # without "HTTP <code>" and "refused": the drain gives up on a row for either.
                 error = RuntimeError(f"Hindsight {method} not accepted: auth or route problem ({e.code})")
+                error.no_route = e.code == 404   # ty: ignore[unresolved-attribute]
             else:   # No response body: a 422 echoes the text it rejected.
                 error = RuntimeError(f"Hindsight {method} failed: HTTP {e.code} {e.reason}")
+                if e.code == 503 and all(isinstance(self._answer(e).get(k), list) for k in ("changed", "unknown")):   # /ext/fleet/retire
+                    error.moved = {k: self._answer(e)[k] for k in ("changed", "unknown")}   # ty: ignore[unresolved-attribute]
             error.rejected = 300 <= e.code < 500 and e.code != 408   # answered, and nothing was done
             raise error from None
 
@@ -496,19 +503,25 @@ class HindsightClient(_DirectRestMem0Client):
             if one is not None:
                 return [one] if one.get("state", "valid") == state else []
             return self._facts(document_id=memory_id, **({} if state == "valid" else {"state": state}))[0]
-        dropped, facts, changed = False, [], []
+        dropped, facts, changed, moved = False, [], [], None
         try:
             if meta.get("forgotten") is True:
                 # Also when nothing is live: a save that still waits would land later.
                 dropped = self._drop_queued(one["document_id"] if one else memory_id, erase=False)
                 facts = facts_in("valid")
                 change = {"state": "invalidated", "reason": text or _FORGOTTEN_PREFIX}
+                moved = self._hide(facts, note=change["reason"].removeprefix(_FORGOTTEN_PREFIX).strip())
             elif meta.get("forgotten") is False:
-                # Only what a forget hid: a fact Hindsight superseded stays superseded.
-                facts = [f for f in facts_in("invalidated") if self._forgotten_fact(f)]
+                # Only what a forget hid: a fact Hindsight superseded stays superseded. The route takes a whole document.
                 change = {"state": "valid"}
+                if one is None:
+                    moved = self._retire_route(str(memory_id), [], "restored", restore=True)
+                if moved is None:
+                    facts = [f for f in facts_in("invalidated") if self._forgotten_fact(f)]
             else:
                 raise ValueError("Hindsight update supports forget and restore only")
+            if moved is not None:
+                facts, changed = [], [{"id": i} for i in moved]
             for at, f in enumerate(facts):
                 try:
                     changed += [f] if self._set_state(f, change) else []
@@ -527,11 +540,39 @@ class HindsightClient(_DirectRestMem0Client):
         return {"id": memory_id, "facts": len(changed), **({"queued_save_dropped": True} if dropped else {}),
                 **({"facts_restored": [f"{_FACT}{f['id']}" for f in changed]} if named else {})}
 
+    def _hide(self, facts: List[dict], **why: str) -> Optional[List[str]]:
+        """Forget these facts of one document in one request, with a ``note`` or the ``successor`` that replaced them; see
+        ``_retire_route`` for the answer. Not asked for what the route refuses and one PATCH a fact can do."""
+        if not facts or len(facts) > _RETIRE_MAX or _NOT_A_NOTE.match(why.get("note", "")):
+            return None
+        return self._retire_route(facts[0]["document_id"], facts, "retired", fact_ids=[f["id"] for f in facts],
+                                  kind="forgotten", **{k: v for k, v in why.items() if v})
+
+    def _retire_route(self, doc: str, facts: List[dict], answer: str, **body) -> Optional[List[str]]:
+        """``POST /ext/fleet/retire`` (hindsight/ext/fleet_ops.py): the ids it moved. None when it moved nothing and the facts are
+        to be changed one by one: the store has no such route now (its switch can turn at any time, so every call asks), or
+        the document or one of the facts is gone. An error has ``facts``, as ``_split`` gives them."""
+        try:
+            done = self._request("POST", "/ext/fleet/retire", body={"bank_id": self.bank, "document_id": doc, **body},
+                                 missing_ok=True, timeout=_RETIRE_TIMEOUT_S)
+        except Exception as e:
+            if getattr(e, "no_route", False):
+                return None
+            moved = getattr(e, "moved", None)
+            if moved is None:
+                e.facts = self._split(facts, [], 0, e, restore=True, asked=len(facts))   # ty: ignore[unresolved-attribute]
+            else:
+                rest = [f["id"] for f in facts if f["id"] not in moved["changed"] + moved["unknown"]]
+                e.facts = {k: [f"{_FACT}{i}" for i in ids] for k, ids in {**moved, "unchanged": rest}.items()}   # ty: ignore[unresolved-attribute]
+            raise
+        return None if done is None else done[answer]
+
     @staticmethod
-    def _split(facts: List[dict], changed: List[dict], at: int, e: Exception, *, restore: bool) -> Dict[str, List[str]]:
+    def _split(facts: List[dict], changed: List[dict], at: int, e: Exception, *, restore: bool, asked: int = 1) -> Dict[str, List[str]]:
         """The ids of ``facts`` when the change of number ``at`` failed: those ``changed``, the ``unchanged``, and the one whose
-        state is ``unknown`` because the store may have done it before the answer was lost. For a ``restore`` only a refusal
-        by the store or a connection that was never made proves that it did not: a live fact called not restored stays live."""
+        state is ``unknown`` because the store may have done it before the answer was lost (the ``asked`` ones, when one request
+        named several). For a ``restore`` only a refusal by the store or a connection that was never made proves that it did
+        not: a live fact called not restored stays live."""
         from .capture_drain import _classify_add_error, _status_from_msg
         refused = getattr(e, "rejected", False)
         if restore:
@@ -541,8 +582,8 @@ class HindsightClient(_DirectRestMem0Client):
 
         def ids(fs):
             return [f"{_FACT}{f['id']}" for f in fs]
-        return {"changed": ids(changed), "unchanged": ids(facts[at if refused else at + 1:]),
-                "unknown": [] if refused else ids(facts[at:at + 1])}
+        return {"changed": ids(changed), "unchanged": ids(facts[at if refused else at + asked:]),
+                "unknown": [] if refused else ids(facts[at:at + asked])}
 
     @staticmethod
     def delete_limits() -> Dict[str, float]:
@@ -760,6 +801,19 @@ class HindsightClient(_DirectRestMem0Client):
         """Forget ``facts``, all of one document, and record the document that replaced them.
         ``memory_forget`` restores them. All or none: raises when one could not be hidden."""
         self._drop_queued(facts[0]["document_id"], erase=False)
+        try:
+            hidden = self._hide(facts, successor=by)
+        except Exception as e:
+            # Not the route's own restore: that brings back whatever a forget ever hid in this document.
+            split = e.facts   # ty: ignore[unresolved-attribute]
+            for i in split["changed"] + split["unknown"]:
+                try:
+                    self._set_state({"id": i.removeprefix(_FACT)}, {"state": "valid"})
+                except Exception:
+                    logger.exception("hindsight: a fact may stay hidden after a failed correction")
+            raise
+        if hidden is not None:
+            return len(hidden)
         done: List[dict] = []
         try:
             for f in facts:
