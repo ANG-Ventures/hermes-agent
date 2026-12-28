@@ -310,7 +310,8 @@ def _resolve_channel_runtime(runner, source, model, runtime_kwargs, keep_model=F
 
 def _turn_model_override(runner, skey: str, persisted_identity: Optional[dict]) -> Optional[dict]:
     """The /model route this turn runs, with its credentials: what memory holds (a one-turn model, or a
-    pick its pin cannot rebuild), else the pin *persisted_identity* resolved now and kept nowhere."""
+    pick its pin cannot rebuild), else the pin *persisted_identity* resolved now and kept nowhere. While a
+    one-turn model is pending, *persisted_identity* is that model (``_persisted_session_route_identity``)."""
     def _identity(o):
         return runner._configured_route_identity({"model": {
             "default": o.get("model"), "provider": o.get("provider"), "api_mode": o.get("api_mode"),

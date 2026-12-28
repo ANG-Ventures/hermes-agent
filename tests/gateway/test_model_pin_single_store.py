@@ -207,7 +207,11 @@ def test_a_renamed_profile_keeps_its_chats_choices(tmp_path):
     assert store.lookup_persisted_route_identity(new_key).identity["model"] == "chosen"
 
 
-def test_a_profile_renamed_with_no_gateway_running_keeps_its_choices():
+@pytest.mark.parametrize("old, new, old_ns, new_ns", [
+    ("old", "new", "old", "new"), ("main", "new", "main~", "new"), ("old", "main", "old", "main~"),
+])
+def test_a_profile_renamed_with_no_gateway_running_keeps_its_choices(old, new, old_ns, new_ns):
+    """``main`` is the default profile's namespace; a profile named main has ``main~``."""
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_seed import seed_session
     from hermes_cli.profile_identity import _migrate_profile_identity
@@ -216,9 +220,11 @@ def test_a_profile_renamed_with_no_gateway_running_keeps_its_choices():
     seed_session(db, "s1", "telegram")
     db.close()
     pins = ChatModelPins(get_hermes_home() / "sessions")
-    pins.set("old", "telegram", "7", CHOSEN)
-    assert _migrate_profile_identity("old", "new", False)
-    assert pins.get("new", "telegram", "7") == (True, CHOSEN)
+    pins.set("main", "telegram", "7", OLDER)
+    pins.set(old_ns, "telegram", "7", CHOSEN)
+    assert _migrate_profile_identity(old, new, False)
+    assert pins.get(new_ns, "telegram", "7") == (True, CHOSEN)
+    assert pins.get("main", "telegram", "7") == (True, OLDER)
 
 
 def test_a_rename_leaves_no_pin_under_the_old_name(tmp_path):
