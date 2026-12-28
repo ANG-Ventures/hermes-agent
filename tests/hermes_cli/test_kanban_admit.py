@@ -170,6 +170,7 @@ def test_admit_spawns_on_a_hot_pool_host_and_places_it_there(board, monkeypatch)
     assert res["host"] == "ace-ai" and SPAWNS == [(tid, "ace-ai")]
     [ev] = _events(tid)
     assert ev["band"] == "red" and ev["hot"] is True
+    assert (ev["mem_room_gb"], ev["need_ram_gb"]) == (92.0, 3.0)      # 100 GB available - 8 GB reserve, before this card
     [placed] = _events(tid, kb._kwh.PLACED_EVENT)
     assert placed["host"] == "ace-ai" and placed["reason"] == "admission_override"
 
@@ -191,7 +192,8 @@ def test_admit_refuses_on_the_canonical_fwa_verdict_naming_axis_and_number(board
     """FWA is the floor: 3 GB available - 8 GB reserve - 3 GB card refuses on mem_gb with the number; an
     unmeasured axis refuses. load1 49 on 32 threads (the removed private bar) admits."""
     tid = _card()
-    with pytest.raises(ka.AdmitRefused, match=r"ace-ai: FWA refused: saturated:mem_gb -8\.00 \(binding mem_gb\)"):
+    with pytest.raises(ka.AdmitRefused, match=r"ace-ai: FWA refused: saturated:mem_gb -8\.00 \(binding mem_gb\)"
+                                               r"; -5 GB room, this card books 3 GB"):
         ka.admit(tid, "ace-ai", "ruling", spawn_fn=_spawn, measure_remote_fn=_remote(mem=3.0))
     with pytest.raises(ka.AdmitRefused, match="FWA refused: unmeasured:mem_available_gb"):
         ka.admit(tid, "ace-ai", "ruling", spawn_fn=_spawn, measure_remote_fn=_remote(mem=None))
