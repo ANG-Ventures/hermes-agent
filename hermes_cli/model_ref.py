@@ -23,6 +23,8 @@ _CLAUDE_LANE = re.compile(r"(?:hermes-)?claude-[a-z0-9-]+")
 _OTHER_LANES = frozenset(("cpa", "gemini-bridge", "openai-codex", "openai-elr", "openrouter", "redpill", "refuseless",
                           "spark-glm53", "xai-oauth", "yunwu"))
 _WINDOW = "900k"
+# Ids served today whose name carries no digit; any other name without one stays "unknown". gemini-bridge serves this one.
+_DIGITLESS_IDS = frozenset(("orchestrator-argon",))
 
 
 def _split_lane(text: str, provider: str | None) -> tuple[str | None, str]:
@@ -52,7 +54,7 @@ def parse_ref(text, provider=None) -> ModelRef:
     bare = _ID_SUFFIX.sub("", name).rpartition("/")[2]
     if name in slots:
         kind = "slot"
-    elif re.search(r"\d", bare) and bare not in slots:
+    elif name in _DIGITLESS_IDS or (re.search(r"\d", bare) and bare not in slots):
         kind = "id"
     else:
         kind = "unknown"
@@ -71,8 +73,15 @@ def served_id(ref: ModelRef) -> str:
         raise UnknownSlot(f"unknown slot {ref.name!r}") from None
 
 
+def _id_on_lane(ref: ModelRef) -> str:
+    """served_id without ``ref``'s own lane, which a slot's target may carry (``sol: cpa/gpt-6.2-sol``);
+    parse_ref has already taken it off a literal. A vendor or another lane in front stays."""
+    mid = served_id(ref)
+    return mid.removeprefix(f"{ref.lane}/") if ref.kind == "slot" else mid
+
+
 def same_served(a: ModelRef, b: ModelRef) -> bool:
     """Compare lane and current id, ignoring the window."""
     if a.lane != b.lane or "unknown" in (a.kind, b.kind):
         return False
-    return served_id(a) == served_id(b)
+    return _id_on_lane(a) == _id_on_lane(b)

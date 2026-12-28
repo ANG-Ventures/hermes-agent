@@ -7,7 +7,8 @@ import pytest
 from hermes_cli import model_registry
 from hermes_cli.model_ref import ModelRef, UnknownSlot, parse_ref, same_served, served_id
 
-CASES = json.loads((Path(__file__).parents[1] / "fixtures/model_ref_vectors.json").read_text())["cases"]
+VECTORS = json.loads((Path(__file__).parents[1] / "fixtures/model_ref_vectors.json").read_text())
+CASES = VECTORS["cases"]
 
 
 @pytest.fixture
@@ -25,6 +26,14 @@ def test_vector(case, slots):
             parse_ref(text, provider)
     else:
         assert parse_ref(text, provider)._asdict() == case["expect"]
+
+
+@pytest.mark.parametrize("case", VECTORS["same_served"], ids=lambda c: f"{c['slots']}|{c['a']}|{c['b']}")
+def test_same_served_vector(case, monkeypatch):
+    monkeypatch.setattr(model_registry, "slot_view", lambda: case["slots"])
+    a, b = (parse_ref(*case[side]) for side in "ab")
+    assert same_served(a, b) is case["expect"]
+    assert same_served(b, a) is case["expect"]
 
 
 @pytest.mark.parametrize("case", CASES)
