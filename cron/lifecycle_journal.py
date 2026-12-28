@@ -41,7 +41,6 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from agent import execution
 from hermes_time import now as _hermes_now
 
 logger = logging.getLogger(__name__)
@@ -271,11 +270,10 @@ def caller_attribution() -> str:
     A bare ``hermes:<pid>`` names a process that is gone by the time anyone reads the journal
     (t_9da8a02b: ten unowned pauses of one row). Best effort: any part that cannot be read is left out.
     """
-    asker = execution.current()
-    if asker.kind == "unknown":  # a script that imports cron.jobs: no entry point of ours described it
-        asker = execution.from_process_env()
+    from hermes_cli.kanban_identity import inherited_card  # a script that imports cron.jobs is named too
+
     parts = [f"{label} {value}" for label, value in (
-        ("card", asker.task_id or ""),
+        ("card", inherited_card() or ""),
         ("session", (os.environ.get("HERMES_SESSION_ID") or "").strip()),
     ) if value]
     ppid = os.getppid()

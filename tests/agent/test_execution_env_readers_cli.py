@@ -34,7 +34,7 @@ _LISTED = {str(_REPO / name) for name in (
     "hermes_cli/goals/manager.py", "hermes_cli/kanban_identity.py", "hermes_cli/kanban_priority.py",
     "hermes_cli/kanban_work_obligations.py", "hermes_cli/kanban_worker_exit.py", "hermes_cli/kanban_worker_route.py",
     "hermes_cli/observability/shared_metrics_startup.py", "hermes_cli/plugins_context.py",
-    "hermes_cli/quiet_single_query.py", "hermes_cli/single_query_steer.py", "plugins/blackbox/__init__.py",
+    "hermes_cli/quiet_single_query.py", "hermes_cli/single_query_steer.py",
     "plugins/kanban-home-cards/__init__.py")}
 _PLACES = ("worker", "nested", "delegate", "cron", "chat")
 
@@ -478,14 +478,6 @@ def _steer_turns(rig):
     return may_run_steer_turns({"final_response": "x"})
 
 
-def _turn_row_names_the_host(rig):
-    from plugins import blackbox
-    from tools import terminal_tool
-
-    rig.mp.setattr(terminal_tool, "_get_env_config", lambda: {"env_type": "local"})
-    return blackbox._placement_host() is not None
-
-
 def _no_home_cards(rig):
     from hermes_cli import plugins
 
@@ -544,7 +536,6 @@ _ANSWERS = {
     _startup_is_measured: _NOT_BELOW,
     _process_role: ("worker", "worker", "worker", "worker", "cli"),
     _steer_turns: _NOT_BELOW,
-    _turn_row_names_the_host: _OWNER,
     _no_home_cards: ("kanban-worker", "kanban-worker", "kanban-worker", "kanban-worker", None),
 }
 
@@ -562,8 +553,9 @@ def test_a_reader_answers_as_it_did_before(rig, reader, place):
 
 # Codex's tools server acts for the worker, so its start command carries the worker's variables. Not listed here because
 # it is no question about this process: ``kanban_work_obligations.current_actor``, which refuses on any worker variable,
-# also in a script that entered no execution.
-_HANDED_ON = {_codex_may_write_the_board: ["codex_app_server.py:__init__[]"]}
+# also in a script that entered no execution. Nor is the blackbox plugin: it asks only the ownership predicate, and
+# its own tests/plugins folder (test_placement_host.py) asks that in these five places.
+_HANDED_ON = {_codex_may_write_the_board: ["codex_app_server.py:__init__ in", "codex_app_server.py:__init__[]"]}
 
 
 class _WatchedEnviron(dict):
@@ -588,6 +580,10 @@ class _WatchedEnviron(dict):
         self._note(key, "[]")
         return super().__getitem__(key)
 
+    def __contains__(self, key):
+        self._note(key, " in")
+        return super().__contains__(key)
+
     def copy(self):
         return dict(self)
 
@@ -605,6 +601,15 @@ def test_no_listed_file_reads_the_task_variable(rig, reader):
 
     _run_in("worker", rig.card, rig.mp, ask)
     assert watched[0].readers == _HANDED_ON.get(reader, [])
+
+
+@pytest.mark.parametrize("guard", [_trusts_the_launch_dir, _asap_refused_at_once, _judge_fault_refuses_the_handoff],
+                         ids=lambda guard: guard.__name__.strip("_"))
+def test_a_guard_refuses_a_process_that_entered_no_execution(rig, guard):
+    """``hermes-acp``, or a script that imports our modules, under a worker: its variables still refuse it."""
+    rig.mp.setenv(_TASK, rig.card.id)
+    assert ex.current().kind == "unknown"
+    assert guard(rig) == _ANSWERS[guard][_PLACES.index("nested")]
 
 
 def test_a_described_environment_is_still_read(card):

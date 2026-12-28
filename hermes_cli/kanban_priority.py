@@ -4,8 +4,6 @@ from __future__ import annotations
 import logging
 import math
 
-from agent import execution
-
 _log = logging.getLogger(__name__)
 
 
@@ -17,9 +15,9 @@ def set_asap(conn, task_id: str, flag: bool) -> bool:
     label AND the operator token. A changed flag reaches the shared door unit in the same operation.
     """
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_identity import is_operator_label
+    from hermes_cli.kanban_identity import inherited_card, is_operator_label
     from hermes_cli.profiles import current_profile_name
-    if execution.current().task_id or kb._is_delegated_child():
+    if inherited_card() or kb._is_delegated_child():
         raise PermissionError("ASAP is operator-set only")
     _refuse_worker_ancestry()
     # Round 6 (Prism f1dbe6687476): the label alone is not operator-ness; the operator token is required too.

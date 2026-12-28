@@ -32,6 +32,14 @@ _EXTERNAL_SESSION_ID = re.compile(rf"mcp-({'|'.join(HARNESSES)})-[0-9a-f]{{12}}"
 external_server: bool = False
 
 
+def inherited_card() -> Optional[str]:
+    """The card this process runs under, for a guard that refuses on it. A process no entry point of ours described
+    (``hermes-acp``, a script that imports our modules) is described from its variables here, so it is refused too.
+    Never a grant: only ``owns_card`` is one."""
+    asker = execution.current()
+    return (execution.from_process_env() if asker.kind == "unknown" else asker).task_id
+
+
 def harness_of(session_id: Optional[str]) -> Optional[str]:
     """The harness the calling session runs in, or None for a session that did not come through the board server."""
     return _harness_named(session_id) if external_server else None
