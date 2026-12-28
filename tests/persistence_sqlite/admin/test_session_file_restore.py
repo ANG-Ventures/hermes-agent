@@ -220,6 +220,89 @@ def test_a_heat_is_refused_when_state_db_holds_other_content_for_a_message_of_th
     assert (held.file_rows, held.only_in_file, held.only_in_store) == (6, 6, 1)
 
 
+def test_a_heat_is_refused_when_state_db_holds_another_provider_text_for_a_message_of_the_file(at):
+    """Prism cd76e9be9765, round 3: ``api_content`` is rewritten in place too and was not compared, so the heat
+    named the file again and the fold wrote the file's older value over the new one. Every column a fold writes
+    is compared now."""
+    _restored_before_the_heat(at)
+    assert at.store.messages.set_latest_user_api_content("one", "before the heat", "new provider prompt")
+    with pytest.raises(SessionFileRefused) as refused:
+        at.door.heat_session("one")
+    assert refused.value.reason == "differs" and at.state() is None and at.shards() == ["one.db"]
+    with closing(sqlite3.connect(at.home / "state.db")) as conn:
+        assert conn.execute("SELECT api_content FROM messages WHERE session_id = 'one'").fetchall() == [
+            ("new provider prompt",)]
+    assert at.door.sweep_session_files(now=time.time() + 40 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0}
+
+
+def test_a_file_of_a_heat_state_db_has_no_record_of_is_kept_even_when_it_holds_no_new_message(at):
+    """``state.db`` cannot say it holds what such a file holds (a turn changes more than message rows), so the
+    record of the heat decides, not a compare of the messages."""
+    _restored_before_the_heat(at, rows=0)
+    for days in (2, 4):
+        assert at.door.sweep_session_files(now=time.time() + days * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0}
+    assert at.shards() == ["one.db"]
+    assert at.door.heat_session("one").status == "adopted" and at.door.fold_session("one").status == "folded"
+    assert at.texts() == ["before the heat"]
+
+
+def _heat_of(path: Path) -> tuple[int, int]:
+    with closing(sqlite3.connect(path)) as conn:
+        return conn.execute("SELECT first_id, heat FROM session_file_block").fetchone()
+
+
+def _two_histories(at: _Home) -> tuple[Path, Path]:
+    """Two heats of ``one`` that were handed the same block: ``(a state.db that knows only the first, one that
+    names the first as the session's file)``, with the file of the SECOND at the path, holding ``since the heat
+    0`` that no ``state.db`` has. A ``state.db`` put back from before the first heat hands its block out again."""
+    before = shutil.copy(at.backup(), at.home / "state.first")  # ``backup`` writes one path
+    at.door.heat_session("one")
+    first = _heat_of(at.file())
+    during = shutil.copy(at.backup(), at.home / "state.during")
+    assert at.door.fold_session("one").status == "folded"
+    after = shutil.copy(at.backup(), at.home / "state.after")
+    assert at.door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_GRACE_S)["trashed"] == 1
+    at.put_back(Path(before))
+    assert at.door.heat_session("one").status == "heated"
+    at.write_file(1)
+    second = _heat_of(at.file())
+    assert second[0] == first[0] and None not in (first[1], second[1]) and second[1] != first[1]
+    return Path(after), Path(during)
+
+
+def test_a_file_of_another_heat_that_was_given_the_same_block_is_never_swept(at, caplog):
+    """Prism 96d13a17bd44: ``state.db`` took the block for a record of the heat. Put back from a history in which
+    another heat had that block, it took the later heat's file for what a fold left, and two sweeps deleted the
+    only copy of its turns without a word."""
+    after, _during = _two_histories(at)
+    at.put_back(after)
+    old = time.time() - 2 * session_file.TRASH_KEEP_S
+    os.utime(at.file(), (old, old))
+    with caplog.at_level(logging.ERROR, logger="hermes_state"):
+        for days in (2, 4, 40):
+            assert at.door.sweep_session_files(now=time.time() + days * session_file.TRASH_KEEP_S)["trashed"] == 0
+    assert at.shards() == ["one.db"] and len(_kept_pages(caplog)) == 1
+    with closing(sqlite3.connect(at.file())) as conn:
+        assert conn.execute("SELECT content FROM messages ORDER BY id").fetchall()[-1] == ("since the heat 0",)
+    # Nor does a heat take its place, nor a delete of the session move it.
+    with pytest.raises(SessionFileRefused) as refused:
+        at.door.heat_session("one")
+    assert refused.value.reason == "differs" and at.shards() == ["one.db"] and at.state() is None
+    assert at.door.remove_session_files(["one"]) == 0 and at.shards() == ["one.db"]
+
+
+def test_a_fold_does_not_bring_home_the_file_of_another_heat_with_the_registered_block(at):
+    """The registry named a file by its block alone, so a ``state.db`` put back from while the first heat was
+    registered took the second heat's file for the session's and a fold would have brought it home."""
+    _after, during = _two_histories(at)
+    at.put_back(during)
+    assert at.state() == "file"
+    with pytest.raises(SessionFileRefused) as refused:
+        at.door.fold_session("one")
+    assert refused.value.reason == "state" and "another heat" in str(refused.value)
+    assert at.state() == "file" and at.texts() == ["before the heat"] and at.shards() == ["one.db"]
+
+
 def test_a_delete_by_the_restored_state_db_does_not_trash_the_only_copy(at, caplog, tmp_path):
     """Prism 939136cda597: to the restored ``state.db`` the session is old, open and empty, so the automatic prune
     deletes it, and the cleanup after a delete moved its file to the trash, where the sweep deleted it a day

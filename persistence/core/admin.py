@@ -14,7 +14,7 @@ from .errors import PermanentStoreError, PersistenceError
 
 __all__ = [
     "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "MoveProgress", "MoveSourceUnreadable", "ProfileRepairAdmin", "RepairGuard", "SESSION_ID_BLOCK",
-    "SessionFileMove", "SessionFileRelease", "SessionCopyDelta", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
+    "SessionFileMove", "SessionFileRecord", "SessionFileRelease", "SessionCopyDelta", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
     "StoreAdmin",
 ]
 
@@ -103,6 +103,15 @@ class SessionFileRelease:
     file_rows: Optional[int] = None
     only_in_file: Optional[int] = None
     only_in_store: Optional[int] = None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionFileRecord:
+    """Which file is a session's: the first id of the message-id block the file was given (``generation``) and the random number of the heat that made it (``heat``; None for a file made before heats were numbered). A block alone does not name a heat: a store put back from before a heat hands the same block to the next one."""
+
+    session_id: str
+    generation: Optional[int]
+    heat: Optional[int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,6 +445,18 @@ class ProfileRepairAdmin(Protocol):
         """The sessions whose turn data is in a file of their own (``sessions.file_state = 'file'``)."""
         ...
 
+    def session_file_registry(self) -> list[SessionFileRecord]:
+        """``sessions_in_files`` with the file the store names for each: its block and its heat."""
+        ...
+
+    def session_file_record(self, path: Path) -> Optional[SessionFileRecord]:
+        """Which heat's file is at ``path``, by the file's own word, wherever it lies (this home, a snapshot); None when nothing there can be read as the file of the session it is named for. A read."""
+        ...
+
+    def set_session_file_aside(self, session_id: str) -> Optional[Path]:
+        """Move whatever is at the session's path into the trash as ``*.replaced``, which no sweep deletes, and return where it went; None when nothing is there. No row of the store changes. For a restore about to put another heat's file at that path, under the home's maintenance reservation. ``SessionFileRefused`` (``in_use``, ``unprepared``) with nothing moved."""
+        ...
+
     def heat_session(self, session_id: str, *, source: Optional[str] = None,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
         """Move a session's turn data from the store into a file of its own, the only way such a file is made. With ``source`` a session the store does not hold is created first; without, ``NotFound``. A file already at the session's path that holds messages the store has no record of (the store was put back from before the heat that made it) is never replaced: it is named as the session's file again (``adopted``) when the store holds no message of the session the file lacks. ``SessionFileRefused``: ``state`` (it already has a file), ``unprepared``, ``host``, ``name``, ``changed`` (it was written while it was copied; nothing changed), ``differs`` (such a file and the store each hold messages the other lacks, or the store gave the file's ids to another session: ``release_session_file(discard_file=True)`` keeps the file). ``on_step`` is called after each step (``heat:1`` to ``heat:3``)."""
@@ -452,7 +473,7 @@ class ProfileRepairAdmin(Protocol):
         ...
 
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
-        """Rename into the trash each session file no registry row names (ten minutes after a fold, 24 hours otherwise) and delete what has been in the trash for 24 hours (a damaged or released file is kept): ``trashed`` and ``deleted``. A file the store has no record of that holds a message the store lacks is never moved: one ERROR line says what to run (``heat_session`` names it again). ``session_retention.run_auto_prune_and_vacuum`` is its one caller."""
+        """Rename into the trash each session file no registry row names (ten minutes after a fold, 24 hours otherwise) and delete what has been in the trash for 24 hours (a damaged, released or replaced file is kept): ``trashed`` and ``deleted``. A file that holds a message and was made by a heat the store has no record of (``SessionFileRecord``) is never moved: one ERROR line says what to run (``heat_session`` names it again). ``session_retention.run_auto_prune_and_vacuum`` is its one caller."""
         ...
 
     def remove_session_files(self, session_ids: Iterable[str]) -> int:

@@ -17,12 +17,15 @@ empty (no rows, no messages, no payload) without opening anything.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from contextlib import contextmanager
 from typing import Any, Callable, Collection, Iterable, Iterator, Literal, Mapping, Optional
 
 from persistence.sqlite._state.common import _id_chunks, _placeholders as _session_ids_placeholders
 from persistence import SessionId, SessionLedgered
-from persistence.core.admin import MoveProgress, ProfileRepairAdmin, SessionCopyMarks, SessionFileMove, SessionFileRelease
+from persistence.core.admin import (
+    MoveProgress, ProfileRepairAdmin, SessionCopyMarks, SessionFileMove, SessionFileRecord, SessionFileRelease,
+)
 from persistence.core.keys import session_key_profile
 from session_retention import emit_session_deleted
 from session_rules.route_entries import _session_key_namespace
@@ -398,6 +401,15 @@ class SQLiteProfileRepairAdmin(AdminFile):
 
     def sessions_in_files(self) -> list[str]:
         return [] if self._absent() else session_move.sessions_in_files(self)
+
+    def session_file_registry(self) -> list[SessionFileRecord]:
+        return [] if self._absent() else session_move.registry(self)
+
+    def session_file_record(self, path: Path) -> Optional[SessionFileRecord]:
+        return session_move.record_of(Path(path))
+
+    def set_session_file_aside(self, session_id: str) -> Optional[Path]:
+        return session_move.set_aside(self.db_path.parent, session_id)
 
     def heat_session(self, session_id: str, *, source: Optional[str] = None,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:

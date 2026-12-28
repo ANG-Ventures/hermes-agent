@@ -25,7 +25,7 @@ from tests.persistence_sqlite.conftest import store_for
 
 TURN = ({"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}, {"role": "user", "content": "more"})
 # A file as each version's release made it; the next version adds one line.
-FIXTURES = {1: "session_file_v1.sql", 2: "session_file_v2.sql"}
+FIXTURES = {1: "session_file_v1.sql", 2: "session_file_v2.sql", 3: "session_file_v3.sql"}
 
 
 def _home(scope) -> Path:
@@ -426,8 +426,10 @@ def test_a_refused_heat_leaves_the_file_another_heat_registered(backend, scope_a
             os.replace(theirs, path)  # another inode at the path
             with closing(sqlite3.connect(store_for(scope_a))) as conn:
                 conn.execute("UPDATE sessions SET file_state = 'file' WHERE id = 'one'")
-                conn.execute("INSERT INTO session_file_positions (session_id, device, inode, version, mark, generation) VALUES ('one', ?, ?, 1, NULL, ?)",
-                             (path.stat().st_dev, path.stat().st_ino, SESSION_ID_BLOCK))
+                with closing(sqlite3.connect(path)) as made:
+                    heat = made.execute("SELECT heat FROM session_file_block").fetchone()[0]
+                conn.execute("INSERT INTO session_file_positions (session_id, device, inode, version, mark, generation, heat) "
+                             "VALUES ('one', ?, ?, 1, NULL, ?, ?)", (path.stat().st_dev, path.stat().st_ino, SESSION_ID_BLOCK, heat))
                 conn.commit()
 
     with pytest.raises(SessionFileRefused) as refused:

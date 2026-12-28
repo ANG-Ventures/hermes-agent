@@ -52,7 +52,7 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file, _snapshot_epochs_restorable, drop_split_session_unit, is_session_file, quick_snapshot_entries,
+    _is_store_file, _snapshot_epochs_restorable, seal_session_unit, is_session_file, quick_snapshot_entries,
     restore_session_files, session_files_restorable,
     _print_replaced_data_warnings,
     _restore_auth_json,
@@ -2128,7 +2128,7 @@ def _create_quick_snapshot_locked(
         except (OSError, PermissionError) as exc:
             logger.warning("Could not snapshot %s: %s", rel, exc)
 
-    failed_dbs += drop_split_session_unit(manifest, staging_dir, failed_dbs + oversized_skipped)
+    session_files = seal_session_unit(manifest, staging_dir, failed_dbs, oversized_skipped)
     if failed_dbs:
         # Critical: update path used to log-and-continue with exit 0, so a
         # missing state.db backup looked like a successful pre-update snapshot
@@ -2163,7 +2163,7 @@ def _create_quick_snapshot_locked(
         "rotated": keep is not None,  # taken by an automatic rotation, not by a person
         "file_count": len(manifest),
         "total_size": sum(manifest.values()),
-        "files": manifest,
+        "files": manifest, "session_files": session_files,  # the registry state.db holds: one unit with it
         "failed_dbs": failed_dbs,
         "oversized_skipped": oversized_skipped,
     }
@@ -2316,7 +2316,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
     with exclusive_maintenance(homes):
         # Epoch safety is a whole-profile preflight: copying config first would
         # both partially roll back the profile and report a refused DB as success.
-        if not (_snapshot_epochs_restorable(files, _entry_paths) and session_files_restorable(files, _entry_paths, home)):
+        if not (_snapshot_epochs_restorable(files, _entry_paths) and session_files_restorable(meta, _entry_paths, home)):
             return False
 
         restored = 0
@@ -2361,7 +2361,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                 state_restored = state_restored or rel == "state.db"
             elif rel == "auth.json":
                 auth_restore_failed = True
-        session_files, sessions_failed = restore_session_files(files, _entry_paths, home, state_restored=state_restored)
+        session_files, sessions_failed = restore_session_files(meta, _entry_paths, home, state_restored=state_restored)
         restored += session_files
 
     logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
