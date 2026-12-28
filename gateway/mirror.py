@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from gateway import host_pin
 from hermes_cli.config import get_hermes_home
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,15 @@ def mirror_to_session(
                 "Mirror: no session found for %s:%s thread=%s user=%s (explicit_id=none, origin-scan bailed)",
                 platform, chat_id, thread_id, user_id,
             )
+            return False
+        # Before the write: a chat pinned before its first message must not be placed without this message. A
+        # marker with no message errs safe (the chat is not placed); a message with no marker is the fault, so a
+        # marker that cannot be written fails the mirror (the warning below, and False to the sender).
+        try:
+            host_pin.note_mirrored(get_hermes_home(), session_id)
+        except OSError as error:
+            logger.warning("Mirror: not written into session %s: its fabric marker could not be written: %s",
+                           session_id, error)
             return False
         _append_to_sqlite(session_id, {
             "role": role, "content": message_text, "timestamp": datetime.now().isoformat(),

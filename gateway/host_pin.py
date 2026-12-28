@@ -19,7 +19,10 @@ Nothing in the turn path calls this module yet; the session placement cards do.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
+import stat
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional
@@ -45,13 +48,70 @@ LEFT = "(left)"
 FRESH = "(new)"
 
 
+#: In the profile home: an empty file per session (named by the id's SHA-256) into whose gateway transcript
+#: something other than a turn wrote a message (``gateway.mirror``: a cron delivery, ``send_message``, a webhook).
+#: Such a message is history that no pool computer and no copy has: the chat is not ``FRESH`` any more.
+MIRRORED_DIR = "fabric-mirrored"
+
+
 #: ``PLACED_FILE`` as it was found when it could not be read: moved aside, and the placed file starts empty.
 PLACED_DAMAGED = PLACED_FILE + ".damaged"
+
+
+class MarkersUnreadable(OSError):
+    """Whether a message that is no turn's was written into a session's transcript cannot be told: the marker or
+    its folder is there and cannot be read as one. Never read as "no such message"."""
+
+
+def _is_absent(path: Path) -> bool:
+    """Nothing is at *path*, and that was read: any other failure to look raises ``OSError``."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    return False
 
 
 def placed_once(home: Path) -> bool:
     """Whether this profile ever placed a chat: its placed file, or that file moved aside as unreadable."""
     return (home / PLACED_FILE).is_file() or (home / PLACED_DAMAGED).is_file()
+
+
+def _mirrored_file(home: Path, session_id: str) -> Path:
+    return home / MIRRORED_DIR / hashlib.sha256(session_id.encode()).hexdigest()
+
+
+def note_mirrored(home: Path, session_id: str) -> None:
+    """Before a message that is no turn's is written into the gateway's transcript of *session_id*; raises
+    ``OSError`` when the marker cannot be written, and the caller then does not write the message. Nothing for a
+    profile that never placed a chat. A file of its own per session: the writer may be another process than the
+    gateway (cron, the CLI), and the placed file has one writer."""
+    # Only "neither file is there" skips the marker: a placed file that cannot be looked at is not "never placed".
+    if not (_is_absent(home / PLACED_FILE) and _is_absent(home / PLACED_DAMAGED)):
+        marker = _mirrored_file(home, session_id)
+        marker.parent.mkdir(mode=0o700, exist_ok=True)
+        marker.touch()
+
+
+def was_mirrored(home: Path, session_id: str) -> bool:
+    """Whether a message that is no turn's may be in the gateway's transcript of *session_id*: its marker is
+    there. The marker is written first, and a message is not written without it (``gateway.mirror``). False
+    only when the marker was looked for and is not there (no markers folder at all, or a folder that can be
+    listed and holds none for the session); anything else raises :class:`MarkersUnreadable`."""
+    markers, marker = home / MIRRORED_DIR, _mirrored_file(home, session_id)
+    try:
+        if _is_absent(markers):
+            return False
+        with os.scandir(markers):       # a file, a broken link or a folder this process may not list: raises
+            pass
+        if _is_absent(marker):
+            return False
+        is_marker = stat.S_ISREG(os.lstat(marker).st_mode)
+    except OSError as error:
+        raise MarkersUnreadable(f"{markers} cannot be read: {error}") from error
+    if not is_marker:
+        raise MarkersUnreadable(f"{marker} is not a marker file")
+    return True
 
 
 class Pin(NamedTuple):
