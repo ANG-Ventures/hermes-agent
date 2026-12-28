@@ -37,7 +37,8 @@ NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   
          "run_workers", "workspaces", "conversations")                          # D3
 PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
                  "executions",         # D3, agent/delegation_context.py
-                 "turn_facts")         # G1, gateway/session_results.py
+                 "turn_facts",         # G1, gateway/session_results.py
+                 "cron_occurrences")   # A1, cron/jobs.py: the profile that owns the cron store
 
 _log = logging.getLogger(__name__)
 _OFF: Mapping[str, Mode] = {name: "off" for name in NAMES + PROFILE_NAMES}
