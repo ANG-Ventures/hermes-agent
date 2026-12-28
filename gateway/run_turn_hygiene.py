@@ -517,6 +517,7 @@ class GatewayTurnHygieneMixin:
         """``except asyncio.TimeoutError`` body: cancel at the commit fence, record the failure
         cooldown, warn the user, and re-raise; returns the compressed transcript only when the
         worker crossed the commit boundary first."""
+        from agent.conversation_compression_deadline import stall_cause
         from gateway.run import _hygiene_compression_timeout_message
         fence = attempt.commit_fence
         _hyg_total_exhausted = fence.deadline_exceeded  # armed with the ceiling before the wait began
@@ -534,7 +535,7 @@ class GatewayTurnHygieneMixin:
             "session hygiene compression " + (
                 "cancelled at commit fence" if _hyg_fence_cancelled
                 else "total ceiling exhausted" if _hyg_total_exhausted
-                else "timed out with no output from the summary model"
+                else f"timed out {stall_cause(fence.local_step)}"
             ),
         )
         self._hmwa_hygiene_stamp(
@@ -559,8 +560,9 @@ class GatewayTurnHygieneMixin:
         else:
             logger.warning(
                 "Session hygiene compression for session %s made no progress for %.1fs "
-                "(total wait %.1fs, ceiling %.1fs); continuing without compression",
+                "(total wait %.1fs, ceiling %.1fs) %s; continuing without compression",
                 session_entry.session_id, fence.seconds_since_progress(), _hyg_elapsed, hs.total_ceiling_seconds,
+                stall_cause(fence.local_step),
             )
         _timeout_msg = _hygiene_compression_timeout_message(
             total_exhausted=_hyg_total_exhausted, elapsed=_hyg_elapsed,
