@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agent.lane_facts import lane_of
+from hermes_cli.kanban_tick_steps import tick_memo
 
 _log = logging.getLogger(__name__)
 
@@ -466,12 +467,15 @@ def effective_provider(task) -> str | None:
     try:
         from hermes_cli.profiles import resolve_profile_env  # unimportable = unknown provider, not a dead tick
         home = resolve_profile_env(task.assignee)
-        token = set_hermes_home_override(home)
-        try:
-            model = load_config().get("model", {})
-            return model.get("provider") if isinstance(model, dict) else None
-        finally:
-            reset_hermes_home_override(token)
+
+        def read():
+            token = set_hermes_home_override(home)
+            try:
+                model = load_config().get("model", {})
+                return model.get("provider") if isinstance(model, dict) else None
+            finally:
+                reset_hermes_home_override(token)
+        return tick_memo(("profile_provider", str(home)), read)     # a failed read is not kept: the next card reads again
     except (Exception, ConfigBackendUnavailable):  # the latter is a SystemExit: it would end the tick
         return None
 
@@ -643,11 +647,15 @@ def available_profile_fallback(
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
 
     try:
-        token = set_hermes_home_override(resolve_profile_env(task.assignee))
-        try:
-            chain = get_fallback_chain(load_config())
-        finally:
-            reset_hermes_home_override(token)
+        home = resolve_profile_env(task.assignee)
+
+        def read():
+            token = set_hermes_home_override(home)
+            try:
+                return get_fallback_chain(load_config())
+            finally:
+                reset_hermes_home_override(token)
+        chain = tick_memo(("profile_fallback_chain", str(home)), read)
     except (Exception, ConfigBackendUnavailable):  # the latter is a SystemExit: it would end the tick
         return None
     from types import SimpleNamespace
