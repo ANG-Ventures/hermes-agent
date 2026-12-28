@@ -1104,7 +1104,8 @@ def test_one_board_that_will_not_open_does_not_cost_the_other_claims_their_answe
     key = {"task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": None}
     _one_board_will_not_open(monkeypatch, fault)
     got = kwn.home_claim([{"board": "broken", **key}, {"board": "default", **key}])
-    assert [(row["i"], [ev["kind"] for ev in row["events"]]) for row in got] == [(1, ["review_requested"])]
+    assert [(row["i"], [ev["kind"] for ev in row["events"]]) for row in got["rows"]] == [(1, ["review_requested"])]
+    assert list(got["left_out"]) == ["broken"]                  # and the asker is told which board it was
 
 
 @_WILL_NOT_OPEN
@@ -1114,7 +1115,9 @@ def test_one_board_that_will_not_open_does_not_stop_the_list_of_the_other_boards
     task = _review_handoff_on_b(hosts)
     _one_board_will_not_open(monkeypatch, fault)
     monkeypatch.setattr(kwn, "_board_slugs_once", lambda _kb: iter(["broken", "default"]))
-    assert [(item["board"], item["sub"]["task_id"]) for item in kwn.home_pending(["default"], True)] == [("default", task)]
+    listed = kwn.home_pending(["default"], True)
+    assert [(item["board"], item["sub"]["task_id"]) for item in listed["items"]] == [("default", task)]
+    assert list(listed["left_out"]) == ["broken"]
 
 
 def _handoff_on_board(board: str) -> str:
@@ -1159,16 +1162,18 @@ def test_a_corrupt_a_busy_and_an_unreadable_board_each_cost_their_own_notices_on
     tried = _claims_tried(monkeypatch)
     with contextlib.closing(kbc.connect(board="busy")) as writer:
         writer.execute("BEGIN IMMEDIATE")
-        listed = kwn.home_pending(["default"], True)
-        got = kwn.home_claim(_claim_items(("broken", corrupt), ("garbled", garbled), ("busy", busy_1),
-                                          ("busy", busy_2), ("default", healthy)))
+        listed = kwn.home_pending(["default"], True)["items"]
+        claimed = kwn.home_claim(_claim_items(("broken", corrupt), ("garbled", garbled), ("busy", busy_1),
+                                              ("busy", busy_2), ("default", healthy)))
+        got = claimed["rows"]
         writer.execute("ROLLBACK")
     # a reader is not kept out by the writer: the busy board is listed, and it is its claim that waits
     assert sorted((item["board"], item["sub"]["task_id"]) for item in listed) == sorted(
         [("busy", busy_1), ("busy", busy_2), ("default", healthy)])
     assert [(row["i"], [ev["kind"] for ev in row["events"]]) for row in got] == [(4, ["review_requested"])]
     assert [task for task, _wait in tried] == [garbled, busy_1, healthy]       # the busy board is not waited for twice
-    later = kwn.home_claim(_claim_items(("busy", busy_1), ("busy", busy_2)))
+    assert sorted(claimed["left_out"]) == ["broken", "busy", "garbled"]
+    later = kwn.home_claim(_claim_items(("busy", busy_1), ("busy", busy_2)))["rows"]
     assert [row["i"] for row in later] == [0, 1]                               # the writer is done: nothing was lost
 
 
@@ -1177,7 +1182,7 @@ def test_a_claim_gives_up_on_a_boards_lock_before_the_asker_stops_waiting(hosts,
     _board_on_b_stale_copy_on_a(hosts)
     task = _review_handoff_on_b(hosts)
     tried = _claims_tried(monkeypatch)
-    assert [row["i"] for row in kwn.home_claim(_claim_items(("default", task)))] == [0]
+    assert [row["i"] for row in kwn.home_claim(_claim_items(("default", task)))["rows"]] == [0]
     assert tried[0][1] * (kbc._BUSY_MAX_RETRIES + 1) < kco.NOTIFY_S * 1000
 
 

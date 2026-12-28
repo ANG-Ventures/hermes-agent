@@ -117,6 +117,7 @@ READERS = {
     "notify-sub-op": "gateway.kanban_watchers_notifier:sub_op",
     "notify-facts": "gateway.kanban_watchers_notifier:home_facts",
     "notify-receipt": "gateway.kanban_notify_suppress:home_record_suppressed",
+    "notify-owner-scan": "gateway.kanban_owner_wake:home_scan",
     "plugin-request": "hermes_cli.kanban_coordinator:_plugin_request",
     "events": "hermes_cli.kanban_coordinator:board_events",
     "board-live": "hermes_cli.kanban_coordinator:board_live",
@@ -134,6 +135,10 @@ def _run(argv: list, *, timeout: float, capture: bool = True, stdin: Optional[st
 
 class KanbanBoardAway(RuntimeError):
     """The board database on this computer is not the live one: it moved, or is moving."""
+
+
+class HomeUnanswered(KanbanBoardAway):
+    """The board's home was asked and gave no answer within the time limit: it may have run the call."""
 
 
 class MoveRefused(RuntimeError):
@@ -203,19 +208,38 @@ def guest_home(root: Optional[Path] = None) -> str:
     """Why the dispatcher on this computer starts no card on the computer itself, or "" when it may: the board is
     here by a move and was first another computer's (the Studio). A card routed to the dispatcher's own computer
     names the Studio's files, accounts or devices; here it waits, and pool hosts take the rest."""
-    pointer = read_pointer(root if root is not None else _home())
-    if pointer.state != HERE or pointer.origin in ("", socket.gethostname()):
+    root = root if root is not None else _home()
+    pointer = read_pointer(root)
+    if pointer.state != HERE or not pointer.origin or same_host(pointer.origin, socket.gethostname(), root):
         return ""
     return f"the board's home is {socket.gethostname()}, not {pointer.origin}"
 
 
-def own_pool_host(root: Optional[Path] = None) -> str:
-    """The id of the pool host that is this computer, or "": this host name as the fleet's host registry knows it
-    (``kanban_worker_pool.pin_aliases``: pool ids, ssh aliases, host labels). On a home the board moved to that
-    entry is no destination for a loop, and no worker the move can count on: a loop placed on it runs here."""
+def _host_names(name: str, aliases: dict) -> frozenset:
+    """What one computer may be called: the name as written, the name without its domain, and the id the fleet's host
+    registry (``kanban_worker_pool.pin_aliases``: pool ids, ssh aliases, host labels, declared aliases) has for either."""
+    full = str(name).strip().lower()
+    short = full.split(".", 1)[0]
+    return frozenset(n for n in (full, short, aliases.get(full), aliases.get(short)) if n)
+
+
+def same_host(one: str, other: str, root: Optional[Path] = None) -> bool:
+    """Whether two host names are one computer. A computer's name changes with the network it is on
+    (``Mac-Studio.local``, ``Mac-Studio.lan``) and the registry may know it by an alias, so one spelling is never
+    compared with another as text."""
     from hermes_cli import kanban_worker_pool as kwp
-    fleet = (root if root is not None else _home()) / "fleet"
-    canon = kwp.pin_aliases(fleet).get(socket.gethostname().split(".", 1)[0].lower(), "")
+    aliases = kwp.pin_aliases((root if root is not None else _home()) / "fleet")
+    return bool(_host_names(one, aliases) & _host_names(other, aliases))
+
+
+def own_pool_host(root: Optional[Path] = None) -> str:
+    """The id of the pool host that is this computer, or "": this host name, with or without its domain, as the
+    fleet's host registry knows it (:func:`_host_names`). On a home the board moved to that entry is no destination
+    for a loop, and no worker the move can count on: a loop placed on it runs here."""
+    from hermes_cli import kanban_worker_pool as kwp
+    aliases = kwp.pin_aliases((root if root is not None else _home()) / "fleet")
+    full = socket.gethostname().strip().lower()
+    canon = aliases.get(full) or aliases.get(full.split(".", 1)[0], "")
     return "" if canon == kwp.PIN_STUDIO else canon
 
 
@@ -337,7 +361,7 @@ def _refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
     other new home starts no card on itself (:func:`guest_home`), so without a pool its dispatcher starts none. A
     return to the first computer is never refused for its count of pool hosts: it starts its own cards."""
     problems = list(new["problems"])
-    home_again = bool(origin) and new["host"] == origin
+    home_again = bool(origin) and same_host(new["host"], origin)
     if new["commit"] != old["commit"]:
         problems.append(f"it runs commit {new['commit']}, the old home {old['host']} runs {old['commit']}")
     if old["pool_hosts"] and new.get("pool_off"):
@@ -346,7 +370,7 @@ def _refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
     elif old["pool_hosts"] and not new["pool_hosts"] and not home_again:
         problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s); fleet/kanban-pool.json and "
                         "fleet/fleet-roles.json name none there")
-    elif new["host"] != (origin or old["host"]) and (new.get("pool_off") or not new["pool_hosts"]):
+    elif not same_host(new["host"], origin or old["host"]) and (new.get("pool_off") or not new["pool_hosts"]):
         problems.append("its dispatcher would start no card: a home the board moved to starts none on itself, and it "
                         "places none on a pool host ("
                         + (new.get("pool_off") or "fleet/kanban-pool.json and fleet/fleet-roles.json name none there") + ")")
@@ -1049,7 +1073,7 @@ def at_home(reader: str, pointer: Optional[Pointer] = None, /, **kwargs: Any) ->
         done = _send(pointer, "serve-reader", {"reader": reader, "kwargs": kwargs, "env": _forwarded_env()},
                      capture=True, timeout=NOTIFY_S if reader.startswith("notify-") else CALL_S)
     except subprocess.TimeoutExpired as exc:    # the home may have run it: for the caller, an answer that was lost
-        raise KanbanBoardAway(f"{pointer.line()}; it did not answer {reader} within {exc.timeout:.0f} s") from None
+        raise HomeUnanswered(f"{pointer.line()}; it did not answer {reader} within {exc.timeout:.0f} s") from None
     except OSError as exc:                      # ssh did not start (no file handle, no process slot): not asked
         raise KanbanBoardAway(f"{pointer.line()}; {reader} could not be sent: {exc}") from None
     if done.returncode or not done.stdout.strip():
