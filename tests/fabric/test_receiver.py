@@ -398,7 +398,8 @@ def test_a_store_that_went_back_in_time_cannot_overwrite_a_row_with_another_mess
     assert restored.send(store, whole=True)["result"] == "applied"
     assert _held(store) == restored.history()
     [tail] = store.tails()
-    assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["u3"]
+    # u2 as held is filed too: the store went back, so what it changed may be a write from before that
+    assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["u2", "u3"]
 
 
 def _went_back(host, *uids):
@@ -1141,6 +1142,37 @@ def test_a_restore_seen_while_the_host_holds_the_epoch_is_known_when_a_batch_fro
     assert store.push(delayed)["result"] == "tail"
     assert store.manifest(SESSION, 7)["manifest"] == _made(3)
     assert "delayed" in {row["message_uid"] for tail in store.tails() for row in store.tail_rows(tail["tail_id"])}
+
+
+def test_a_restore_that_shows_only_in_a_row_id_given_to_another_message_is_known_and_drops_no_edit(store):
+    """Epoch 7's host is put back from a backup, and writes until every version it gives is above the highest the
+    copy reached. Its whole session gives no version a second time, but row 2 now names another message: its store
+    went back. The edit of row 1 from before the restore is filed, and a batch from before the restore that arrives
+    after epoch 8 took over, with the highest version seen, does not bring the older manifest back."""
+    old = Host("gpu-box", 7)
+    edited = old.write("U")
+    old.write("A")
+    old.change(edited, content="edited before the restore")
+    assert old.send(store, whole=True)["result"] == "applied"
+    for number in range(3):
+        old.write(f"delayed-{number}")
+    delayed = old.batch(manifest=_made(2))
+    restored = _went_back(old, "U")
+    restored.writes = old.sent                      # the versions have caught up with the copy's
+    restored.write("B")
+    restored.change(edited, content="edited after the restore")
+    assert min(entry["version"] for entry in restored.rows.values()) > old.sent
+    assert restored.send(store, whole=True, manifest=_made(3))["result"] == "applied"
+
+    [tail] = store.tails()
+    assert sorted((row["message_uid"], row["content"]) for row in store.tail_rows(tail["tail_id"])) == [
+        ("A", "A"), ("U", "edited before the restore")]
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.send(store, whole=True)["result"] == "applied"
+    assert delayed["through_version"] > restored.writes
+    assert store.push(delayed)["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(3)
 
 
 def test_a_manifest_for_an_epoch_the_copy_never_held_is_filed_with_its_tail_not_as_the_epoch_s(store):

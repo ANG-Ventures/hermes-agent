@@ -23,7 +23,8 @@ a version it had already reached, with the highest version it had reached then (
 that pulled at a version above that one pulled after the write arrived, and saw it. Otherwise the version does not say
 whether it saw the write: the content is compared with the new history, and the row is filed unless the new history
 holds it. A row without that note is judged by its version alone, also when the new host edited it before its first
-push. A whole-session batch that itself gives a version a second time shows that its store went back, not how far:
+push. A whole-session batch that itself gives a version a second time, or a row id to another message, shows that its
+store went back, not how far:
 a row it changes may be a write from before the restore, not an older state of the same history, so each is filed.
 
 A batch may carry the session's LCM summary tree (``session_export.lcm``). Its rows are kept with the numbers of the
@@ -294,7 +295,8 @@ class CentralStore:
                                               "epoch = ?", (session_id, epoch)).fetchone() or (0,)) \
             if held and held.epoch == epoch else 0
         # Seen while the host holds the epoch: a whole session below the version it had reached, or one that gives
-        # a version a second time. Kept with the epoch's marks, for the manifests that arrive once it is retired.
+        # a version or a row id a second time. Kept with the epoch's marks, for the manifests that arrive once it
+        # is retired.
         went_back = batch["through_version"] < top
         if held and batch["after_version"] == 0:
             went_back = self._set_aside(conn, held, batch, top) or went_back
@@ -386,16 +388,18 @@ class CentralStore:
         epoch that wrote it: under the same epoch, a row the batch does not carry under its row id, and a row it
         carries in an older version than the one held, or in the same version with other content (a store that went
         back gives its versions a second time): that write is filed, not written over, and so is every row the batch
-        changes when it gives a version a second time (at or below *top*, and not the write held): its store went
-        back, and what it changes may be a write from before that; under a new epoch, where row
-        ids are another store's, a message the new history does not carry, and every row written after the version of
-        this copy the new history was built on (the new host never saw that write): every row, when it was built on
-        an epoch this copy never held. A write that arrived under a version the copy had already reached (``again``:
-        the highest it had reached) was given its version twice. A new host that pulled above that pulled after the
-        write arrived; else the version does not say whether it saw the write, so its content is compared with the
-        new history. A row from before that was noted (NULL) is compared when its host has a tail.
+        changes when it gives a version a second time (at or below *top*, and not the write held) or a row id to
+        another message: its store went back, and what it changes may be a write from before that; under a new
+        epoch, where row ids are another store's, a message the new history does not carry, and every row written
+        after the version of this copy the new history was built on (the new host never saw that write): every row,
+        when it was built on an epoch this copy never held. A write that arrived under a version the copy had already
+        reached (``again``: the highest it had reached) was given its version twice. A new host that pulled above
+        that pulled after the write arrived; else the version does not say whether it saw the write, so its content
+        is compared with the new history. A row from before that was noted (NULL) is compared when its host has a
+        tail.
 
-        True when the batch gives a version a second time."""
+        True when the batch gives a version a second time, or under the same epoch a row id of the copy to another
+        message: its store went back."""
         session_id, same_epoch = batch["session_id"], held.epoch == batch["epoch"]
         rows = {(entry["row_id"], entry["row"]["message_uid"]): entry for entry in batch["rows"]}
         sent_as: dict[str, list[Mapping[str, Any]]] = {}
@@ -411,6 +415,10 @@ class CentralStore:
         went_back = any(entry["version"] <= top and (
             (row_id, uid, entry["version"]) not in as_held
             or json.loads(as_held[row_id, uid, entry["version"]]) != entry["row"]) for (row_id, uid), entry in rows.items())
+        if same_epoch and not went_back:
+            # Its versions may all be above *top* by now, and a row id of the copy still names another message.
+            sent_ids = {row_id for row_id, _ in rows}
+            went_back = any(row_id in sent_ids and (row_id, uid) not in rows for row_id, uid, *_ in in_copy)
 
         def written_over(row_id: int, uid: str, version: int, row: str) -> bool:
             sent = rows.get((row_id, uid))
