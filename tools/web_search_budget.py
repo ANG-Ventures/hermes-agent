@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
 
+from agent import execution
 from agent.delegation_context import delegation_root_session_id
 from gateway.session_context import resolve_current_session_id
 
@@ -55,11 +56,10 @@ class Caller:
 
 
 def caller() -> Caller:
-    import os
     session = resolve_current_session_id() or ""
     root = delegation_root_session_id()
     return Caller(tree=root or session, delegation=session if root and root != session else "",
-                  card=(os.environ.get("HERMES_KANBAN_TASK") or "").strip())
+                  card=execution.current().task_id or "")
 
 
 def _root() -> Path:
