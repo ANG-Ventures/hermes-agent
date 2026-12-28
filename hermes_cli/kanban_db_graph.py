@@ -4,6 +4,7 @@ import sqlite3
 import time
 from typing import Any, Optional
 from hermes_cli import kanban_db as _kb
+from hermes_cli.kanban_event_status import STATUS_CHANGING_KINDS
 from hermes_cli.kanban_loop_host import BOOKED, STOP_WAIT, stop_wait
 
 
@@ -336,11 +337,34 @@ def run_has_event(conn: sqlite3.Connection, run_id: int, kind: str) -> bool:
     return conn.execute("SELECT 1 FROM task_events WHERE run_id = ? AND kind = ?", (run_id, kind)).fetchone() is not None
 
 
+def block_that_says(conn: sqlite3.Connection, task_id: str, begins: str) -> "tuple[Optional[int], Optional[_kb.Event]]":
+    """Id of the card's newest ``blocked`` event whose reason begins so, and the first event after it that changed the
+    card's status: what ended THAT block. Either is None when there is none."""
+    block = next((e.id for e in reversed(events_of_kind(conn, task_id, "blocked"))
+                  if str((e.payload or {}).get("reason")).startswith(begins)), None)
+    if block is None:
+        return None, None
+    kinds = STATUS_CHANGING_KINDS - {"assigned"}        # an assignee can change under a block that stands
+    after = conn.execute(f"SELECT * FROM task_events WHERE task_id = ? AND id > ? AND kind IN ({','.join('?' * len(kinds))}) "
+                         "ORDER BY id LIMIT 1", (task_id, block, *kinds)).fetchone()
+    return block, after and _kb.Event.from_row(after)
+
+
 def newest_run_event(conn: sqlite3.Connection, run_id: int, kind: str) -> dict:
     """Payload of the run's newest event of ``kind``; empty when it has none."""
     row = conn.execute("SELECT payload FROM task_events WHERE run_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
                        (run_id, kind)).fetchone()
     return _kb._json_dict(row[0]) if row is not None else {}
+
+
+def fences_let_go(task_id: str, sent: str, ended: str) -> list[str]:
+    """Fences of the card's runs that the operator let its next one start beside, with no proof that they are dead
+    (``kanban_loop_host._ask_operator``). Their host still cannot prove it: untold, it refuses the start he allowed."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(readonly=True) as conn:
+        return [newest_run_event(conn, word.run_id, sent)["fence"] for word in events_of_kind(conn, task_id, ended)
+                if word.run_id is not None and (word.payload or {}).get("how") == "operator"]
 
 
 # CROSS JOIN: the runs first, then each one's events by their index. Left to choose, the planner starts from the

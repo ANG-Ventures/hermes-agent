@@ -16,10 +16,16 @@ directory per run. The fence is ``<board>-<card>-<run id>`` (:data:`FENCE`): not
 - ``sound``: removed by whichever writer could not write (removing needs no space); the run then ends, and the stub
   is told why;
 - ``cgroup``: the cgroup of the connection that started the run, where the login shell gave it one (:func:`own_scope`);
-- ``lock``: held by the supervisor for as long as the loop runs and its output is read; holds the supervisor's pid.
+- ``lock``: held by the supervisor for as long as the loop runs and its output is read; holds the supervisor's pid;
+- ``adopts`` and ``childless``: written by a supervisor that is the run's child subreaper, the first when it begins,
+  the second last, once the kernel says it has no child left (:func:`_end_adopted`);
+- ``asked`` and ``answered``: two FIFOs, rung after a line is appended to ``req`` and to ``ans``, so the other side
+  reads it at once and not at its next look. A ring only wakes: what is lost of it costs one :data:`POLL_SECONDS`.
 
 The loop's own thread enforces those limits, and a loop that is stopped or wedged enforces nothing. So its supervisor,
-another process, reads ``heard`` too: at :data:`WATCH_SECONDS` it kills every process of the run (:func:`reap`).
+another process, reads ``heard`` too: at :data:`WATCH_SECONDS` it kills every process of the run (:func:`reap`). It
+waits for that moment on a timer that goes on while the machine is suspended, so a host that wakes past it ends the
+run first thing.
 
 Each connection runs :func:`main` once. It says it is here, and its first input line is then the header: the fence,
 how far the stub has read ``req`` and ``log``, the last answer it sent (appended again: the loop takes an answer once)
@@ -31,10 +37,25 @@ under a line that says where it ends, and the stub's lines into ``ans``. When th
 loop goes on; the next connection resumes at the offsets it is given.
 
 A run is over for the board only when this host has PROVEN it dead (:func:`end_run`): every process of it is gone.
-The proof is the run's cgroup holding no process, which also covers what left the loop's process group or session;
-on a host that gives a connection no cgroup of its own, that no process of this account carries the run's fence in
-its environment (:data:`FENCE_ENV`). The supervisor's lock, a missing directory and a stop that was only written
-prove nothing. A stop (a header, or a line down the connection) is answered with that proof or with ``dead: false``.
+There are three proofs, by what the host has:
+
+- ``cgroup``: the run's cgroup holds no process, which also covers what left the loop's process group or session;
+- ``reaper``: on Linux without such a cgroup. The supervisor is the child subreaper of the run: whatever loses its
+  parent becomes the supervisor's child, whatever its session, environment or speed, so a supervisor the kernel gives
+  no child any more had the last process of the run;
+- ``scan``: neither (macOS, or a supervisor that was killed). No process of this account carries the run's fence in
+  its environment (:data:`FENCE_ENV`). It misses a process that cleared its environment, and can miss a chain of
+  processes that each start the next one and exit, which is gone from each place before it is looked at. On both Macs
+  of the fleet it sees system binaries too (run there, macOS 27, System Integrity Protection off as the fleet has it).
+
+None of them covers what a command had ANOTHER service start for it: ``systemd-run --user`` without ``--scope`` (every
+Linux pool host lets a worker do that, and hermes-home's ``detached-run.py --pool`` does so on purpose), ``docker``,
+``at`` and ``cron``, a tmux server that ran before, ``ssh`` to another machine. Such a job was never a child of the
+run, carries no name of it and outlives it. It has no board access: what it may still do is write where the card's
+next run works.
+
+The supervisor's lock, a missing directory and a stop that was only written prove nothing. A stop (a header, or a
+line down the connection) is answered with that proof or with ``dead: false``.
 When the lock is free and both files are read to their end, this process says so, and once the stub answers that it
 has all of it, ends what the run left behind, proves it, removes the directory and exits :data:`GONE`: the only way
 the stub learns the run is dead. Without that answer the directory stays for the next connection
@@ -61,7 +82,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Collection, Iterator, Optional
 
 GONE = 93                   # exit code: this host proved the run dead (97 is the worker-key guard's)
 ORPHAN_SECONDS = 15 * 60    # a loop whose stub has proven nothing for this long ends itself
@@ -70,7 +91,8 @@ HOLD_SECONDS = 75           # and for this long: it starts no tool call until th
 FENCE_ENV = "HERMES_KANBAN_LOOP_FENCE"      # in the environment of every process of a run: its directory. Internal, not a setting
 STAMP_SECONDS = 5           # how often this process sends the stub a stamp of this host's clock to send back
 STALE_SECONDS = 24 * 3600   # a directory nothing came back for is removed by a later start
-POLL_SECONDS = 0.05         # how soon a new request of the loop's is seen
+POLL_SECONDS = 0.05         # how soon a new request of the loop's, or its answer, is seen when its ring was lost
+IDLE_SECONDS = 0.5          # how often the supervisor looks round when nothing wakes it
 LOOK_SECONDS = 0.5          # how often the attach asks whether the loop still runs, and whether it is still the newest
 ACK_SECONDS = 30            # for the stub to say it has read to the end, before the directory is removed
 STOP_SECONDS = 8            # a loop told to stop has this long to end itself and what it started; then all of it is killed
@@ -145,6 +167,23 @@ def say(directory: Path, word: dict) -> None:
             if ans.read(1) != b"\n":
                 ans.write(b"\n")
         ans.write(json.dumps(word).encode() + b"\n")
+
+
+def bell(directory: Path, name: str) -> int:
+    """One of a run's two FIFOs, open both ways: it is never at its end, and no open or ring of it waits."""
+    return os.open(directory / name, os.O_RDWR | os.O_NONBLOCK)
+
+
+def ring(fd: int) -> None:
+    with contextlib.suppress(BlockingIOError):      # full of rings nobody took: the next look finds the line
+        os.write(fd, b"!")
+
+
+def rung(fd: int, seconds: float, *others: int) -> None:
+    """Wait for a ring, or for input on one of ``others``, for ``seconds`` at most. The rings are taken."""
+    if fd in select.select([fd, *others], [], [], seconds)[0]:
+        with contextlib.suppress(BlockingIOError):  # another connection of the run took them
+            os.read(fd, CHUNK)
 
 
 def fault(directory: Path) -> None:
@@ -275,10 +314,9 @@ def reap(at: Path, fence: str, grace: float = 0) -> bool:
 def end_run(root: Path, fence: str, grace: float = 0) -> Optional[str]:
     """End the run and prove it dead. A loop that still runs is told to stop and given ``grace`` seconds to end
     itself and what it started; then every process of the run is killed (:func:`reap`). Returns the proof, or None
-    while something of it lives: ``cgroup`` when the cgroup of the connection that started it holds no process,
-    ``scan`` on a host that gave that connection none of its own (no process of this account carries the run's
-    directory in its environment). Needs no directory: one that was removed under a working loop is still named
-    in its processes."""
+    while something of it lives: ``cgroup``, ``reaper`` or ``scan`` (the module's docstring). The scan is made for
+    every one of them: it also finds what was moved out of the cgroup. Needs no directory: one that was removed under
+    a working loop is still named in its processes."""
     at = root / fence
     with contextlib.suppress(OSError):
         lock = os.open(at / "lock", os.O_RDWR)
@@ -287,11 +325,21 @@ def end_run(root: Path, fence: str, grace: float = 0) -> Optional[str]:
                 with contextlib.suppress(OSError):      # a full disk: the kill needs no stop line
                     say(at, {"stop": True})
                 _free(lock, grace)
+            if running(lock) and (at / "adopts").exists():
+                # Its supervisor kills the loop and then whatever comes back to it, and it alone can tell that nothing
+                # is left: killed here with the rest, it would leave that to a scan. So while it is at it, no proof.
+                with contextlib.suppress(OSError, ValueError):
+                    pid = int(os.pread(lock, 32, 0))
+                    os.kill(pid, signal.SIGTERM)
+                    os.kill(pid, signal.SIGCONT)  # windows-footgun: ok — pool hosts are POSIX
+                _free(lock, KILL_SECONDS)
+                if running(lock):
+                    return None
         finally:
             os.close(lock)
     if not reap(at, fence):
         return None
-    return "cgroup" if _scope(at) is not None else "scan"
+    return "cgroup" if _scope(at) is not None else "reaper" if (at / "childless").exists() else "scan"
 
 
 class Kept:
@@ -339,6 +387,7 @@ def supervise() -> None:
     at, told = Path(sys.argv[1]), []
     born = clock_ns()
     signal.signal(signal.SIGTERM, lambda *_: told.append(True))
+    adopts, alarm = _adopt(at), _Alarm()
     source, sink = os.pipe()
     # The loop leads its own group: it ends that group itself on a stop. Its input is this process's: the start.
     loop = subprocess.Popen(sys.argv[2:], stdout=sink, stderr=sink, start_new_session=True)  # detached-spawn: ok — see above
@@ -348,6 +397,8 @@ def supervise() -> None:
     while source >= 0 or left is None:
         if left is None and loop.poll() is not None:
             left = time.monotonic()
+        if adopts:
+            _bury(loop.pid)
         if left is None and (told or kept.failed):
             with contextlib.suppress(OSError):
                 os.killpg(loop.pid, signal.SIGKILL)  # windows-footgun: ok — pool hosts are POSIX
@@ -355,16 +406,100 @@ def supervise() -> None:
             _watch_ends(at)
         if left is not None and (told or time.monotonic() - left > DRAIN_SECONDS):
             break
-        if source < 0:
-            time.sleep(0.1)
-        elif select.select([source], [], [], 0.5)[0]:
+        alarm.at(at, born)
+        fds = [fd for fd in (source, alarm.fd) if fd >= 0]
+        ready = select.select(fds, [], [], IDLE_SECONDS if source >= 0 else 0.1)[0]
+        if source in ready:
             if data := os.read(source, CHUNK):
                 kept.take(data)
             else:
                 os.close(source)
                 source = -1
     kept.end()
+    if adopts:
+        _end_adopted()
+        with contextlib.suppress(OSError):      # its directory was removed, or a full disk: the scan has to do
+            (at / "childless").touch()
     sys.exit(loop.returncode if loop.returncode >= 0 else 128 - loop.returncode)
+
+
+def _adopt(at: Path) -> bool:
+    """Make this process the child subreaper of everything it starts (Linux): a process whose parent ends becomes its
+    child, not init's. False where there is no such thing."""
+    if not Path("/proc/thread-self/children").exists():
+        return False
+    import ctypes
+    adopts = ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0       # PR_SET_CHILD_SUBREAPER
+    if adopts:
+        (at / "adopts").touch()
+    return adopts
+
+
+def _bury(loop: int) -> None:
+    """Take the exit of every child that has ended, but the loop's own, which its ``Popen`` waits for."""
+    with contextlib.suppress(ChildProcessError):
+        while (ended := os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)) and ended.si_pid != loop:
+            os.waitpid(ended.si_pid, 0)
+
+
+def _descendants(pid: int) -> Iterator[int]:
+    """The processes below ``pid`` as the kernel lists them now, each before its own children."""
+    below = [pid]
+    while below:
+        for listed in Path(f"/proc/{below.pop()}/task").glob("*/children"):
+            with contextlib.suppress(OSError):
+                children = [int(child) for child in listed.read_text(encoding="ascii").split()]
+                below += children
+                yield from children
+
+
+def _kill_descendants() -> None:
+    for pid in _descendants(os.getpid()):
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)  # windows-footgun: ok — Linux only
+
+
+def _end_adopted() -> None:
+    """Kill what is left below this process until the kernel says it has no child, which with :func:`_adopt` means
+    no process of the run is left: one cannot start another and slip away between two looks. No pause between two
+    tries at first: such a chain lives a moment in each process. What no kill ends keeps this process, and its lock."""
+    began = time.monotonic()
+    while True:
+        _kill_descendants()
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return
+        if time.monotonic() - began > KILL_SECONDS:
+            time.sleep(IDLE_SECONDS)
+
+
+class _Alarm:
+    """A descriptor that is readable once the run's stub has proven nothing for :data:`WATCH_SECONDS`, on the clock
+    that goes on while the machine is suspended. A ``select``'s own timeout stands still then, so a host that woke
+    past the limit gave the run up to half a second more. Without timer descriptors (macOS, Python before 3.13) that
+    is still so."""
+
+    def __init__(self) -> None:
+        self.fd, self._set = -1, 0
+        if hasattr(os, "timerfd_create") and hasattr(time, "CLOCK_BOOTTIME"):
+            self.fd = os.timerfd_create(time.CLOCK_BOOTTIME, flags=os.TFD_NONBLOCK | os.TFD_CLOEXEC)
+
+    def at(self, directory: Path, born: int) -> None:
+        """Set it by the newest proof. Setting it again takes back that it went off."""
+        if self.fd < 0:
+            return
+        try:
+            due = max(os.stat(directory / "heard").st_mtime_ns, born) + int(WATCH_SECONDS * 1e9) + 1_000_000
+        except OSError:                             # the directory is gone, and that alone ends nothing
+            due = 0                                 # off
+        if due != self._set:
+            os.timerfd_settime_ns(self.fd, flags=os.TFD_TIMER_ABSTIME, initial=due)
+            self._set = due
+        else:
+            with contextlib.suppress(BlockingIOError):
+                os.read(self.fd, 8)                 # it went off and was acted on: quiet until it is set again
 
 
 def _unheard(at: Path, born: int) -> float:
@@ -378,10 +513,12 @@ def _unheard(at: Path, born: int) -> float:
 
 def _watch_ends(at: Path) -> None:
     """The loop did not end its run at its limit: end it for it. ``live`` goes first, as when the loop closes its
-    link, so no request of the run is handed to a stub that comes back; then every process of the run is killed. A
-    kill that leaves something is tried again at the supervisor's next look."""
+    link, so no request of the run is handed to a stub that comes back; then every process of the run is killed,
+    what is below this process first: that list is read in a moment, the scan of a whole host is not. A kill that
+    leaves something is tried again at the supervisor's next look."""
     with contextlib.suppress(OSError):
         os.unlink(at / "live")
+    _kill_descendants()
     with contextlib.suppress(OSError):
         if not (at / "why").exists():
             (at / "why").write_text(f"its stub proved nothing for {ORPHAN_SECONDS // 60} minutes and it did not end "
@@ -404,12 +541,13 @@ def older(name: str, than: str) -> bool:
                 and one[3].isdigit() and other[3].isdigit() and int(one[3]) < int(other[3]))
 
 
-def _tidy(root: Path, keep: str) -> None:
+def _tidy(root: Path, keep: str, beside: Collection[str] = ()) -> None:
     """Before a start: make the root, end every OLDER run of this card on this host and wait until it is proven
     dead (a run that was reclaimed while its stub was away; one whose directory is gone is found by its processes),
     or refuse the start. Then remove directories nothing came back for. ``keep`` is the fence of the start itself:
     when its loop runs already this connection attaches to it. A newer run is never touched: a start can arrive
-    late."""
+    late. ``beside``: the fences of runs the operator let this one start beside. Each is ended like the others, and
+    does not refuse the start when that cannot be proven."""
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     named = {Path(at).name for at in carried() if Path(at).parent == root}       # runs whose directory may be gone
     for name in sorted({d.name for d in root.iterdir()} | named):
@@ -418,7 +556,10 @@ def _tidy(root: Path, keep: str) -> None:
             continue
         if older(name, keep):
             if end_run(root, name, STOP_SECONDS) is None:
-                raise SystemExit(f"loop host: the older run {name} could not be ended; nothing was started")
+                if name not in beside:
+                    raise SystemExit(f"loop host: the older run {name} could not be ended; nothing was started")
+                print(f"loop host: the older run {name} could not be ended; started beside it on the operator's word",
+                      file=sys.stderr, flush=True)
             continue
         with contextlib.suppress(OSError):
             if name.startswith("."):                # a start that is under way, or one that died there
@@ -436,13 +577,15 @@ def _tidy(root: Path, keep: str) -> None:
 
 def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
     """Start the run's loop unless it has one: the rename is the fence. Returns the supervisor this call started."""
-    _tidy(root, at.name)
+    _tidy(root, at.name, head["start"].get("beside", ()))
     new = Path(tempfile.mkdtemp(prefix=".new-", dir=root))
     lock = os.open(new / "lock", os.O_CREAT | os.O_RDWR, 0o600)
     import fcntl                            # here, not at the top: see ``running``
     fcntl.flock(lock, fcntl.LOCK_EX)        # taken before the directory has its name: it is never seen without a lock
     for name in ("req", "ans", "sound", "heard", "live"):
         os.close(os.open(new / name, os.O_CREAT | os.O_WRONLY, 0o600))
+    for name in ("asked", "answered"):
+        os.mkfifo(new / name, 0o600)
     (new / "cgroup").write_text(own_scope(), encoding="utf-8")
     os.utime(new / "heard", ns=(0, 0))      # nothing is proven yet: the loop's first tool call waits for a stamp
     log = os.open(new / "log", os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
@@ -551,6 +694,7 @@ def attach(root: Path, fence: str, head: dict, stub: Reader, loop: Optional[subp
     (at / "relay").write_text(mine, encoding="utf-8")   # a connection that is still open somewhere gives way to this one
     out.write(json.dumps({"attached": True, "running": running(lock)}).encode() + b"\n")
     gone, looked, stamped = False, float("-inf"), float("-inf")
+    asked, answered = bell(at, "asked"), bell(at, "answered")   # open until this process ends, which is soon after
     with open(at / "req", "rb") as req, open(at / "log", "rb") as log, open(at / "ans", "ab") as ans:
         req.seek(head["req_at"])
         log.seek(head["log_at"])
@@ -563,7 +707,9 @@ def attach(root: Path, fence: str, head: dict, stub: Reader, loop: Optional[subp
                 out.write(piece)
                 moved = True
             out.flush()
-            while (line := stub.line(0 if moved else POLL_SECONDS)) is not None:
+            if not moved:
+                rung(asked, POLL_SECONDS, stub.fd)
+            while (line := stub.line(0)) is not None:
                 word = json.loads(line)
                 if word.get("stop"):
                     _prove(root, fence, out, STOP_SECONDS)
@@ -574,6 +720,7 @@ def attach(root: Path, fence: str, head: dict, stub: Reader, loop: Optional[subp
                     try:
                         ans.write(line + b"\n")
                         ans.flush()
+                        ring(answered)
                     except OSError:             # the loop will never hear this answer: the run ends here
                         fault(at)
                         end_run(root, fence)

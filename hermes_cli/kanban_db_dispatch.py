@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 from hermes_cli import kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli.kanban_launch_grace import launching
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 if TYPE_CHECKING:
@@ -1238,7 +1239,7 @@ def _terminate_reclaimed_worker(
         info["terminated"] = not _worker_alive(pid, started_at)
         return info
 
-    for _ in range(_klh.term_polls(conn, run_id)):
+    for _ in _klh.term_waits(conn, run_id):
         if not _kb._pid_alive(pid):
             info["terminated"] = True
             _kb._reap_terminated_worker_session(
@@ -2385,8 +2386,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 continue
             # Launch-window grace so a freshly-spawned worker isn't reclaimed
             # before its PID is visible on /proc.
-            started_at = _kb._to_epoch(_kb._row_get(row, "started_at"))
-            if started_at is not None and time.time() - started_at < _kb._resolve_crash_grace_seconds():
+            if launching(row["id"], _kb._to_epoch(_kb._row_get(row, "started_at")), _kb._resolve_crash_grace_seconds()):
                 continue
             if _worker_alive(row["worker_pid"], _kb._row_get(row, "worker_started_at")):
                 continue
@@ -2607,11 +2607,9 @@ def detect_crashed_workers(
             # Skip liveness check inside the launch-window grace period
             # so a freshly-spawned worker isn't reclaimed before its PID
             # is visible on /proc.
-            started_at = _kb._to_epoch(row["started_at"])  # ISO text or garbage must not abort the sweep (#97455)
-            if started_at is not None:
-                grace = _kb._resolve_crash_grace_seconds()
-                if time.time() - started_at < grace:
-                    continue
+            # ISO text or garbage must not abort the sweep (#97455)
+            if launching(row["id"], _kb._to_epoch(row["started_at"]), _kb._resolve_crash_grace_seconds()):
+                continue
             # Identity, not bare liveness: a recycled holder of a dead
             # worker's PID must not hide the crash forever (t_0ae83825).
             if _kb._recorded_worker_alive(
