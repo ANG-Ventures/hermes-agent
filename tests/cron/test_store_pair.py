@@ -18,6 +18,12 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _env_file_carries_the_settings(monkeypatch):
+    """These tests set the switches with ``setenv``; test_restore_leftovers.py has the ``.env`` rule."""
+    monkeypatch.setattr("cron.env_settings.launch_only_settings", lambda *_: [])
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     h = tmp_path / "home"

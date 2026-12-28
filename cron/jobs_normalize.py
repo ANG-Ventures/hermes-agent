@@ -33,3 +33,8 @@ def _normalize_failure_deliver(value: Any) -> Optional[str]:
     if isinstance(value, (list, tuple)):
         return ",".join(str(p).strip() for p in value if str(p).strip()) or None
     return _normalize_job_optional_text(value)
+
+
+def _jobs_from_id_map(jobs: dict[str, Any]) -> list[dict[str, Any]]:
+    """The jobs of an id-keyed ``jobs`` map (external tools): an inline ``id`` wins, else the key; junk is skipped."""
+    return [{**v, "id": v.get("id") or k} for k, v in jobs.items() if isinstance(v, dict)]
