@@ -308,11 +308,13 @@ def extend_chain(store: MessageStore, parent: str, child: str) -> None:
 
 def stored_ids(store: MessageStore, session_id: str, after: int = 0) -> dict[int, str]:
     """The host id of each of the session's own visible rows newer than row ``after``, the first copy of an id first;
-    read from two indexes alone."""
+    read from two indexes alone, as one value (see ``match_rows``)."""
     rows = "SELECT store_id FROM messages WHERE session_id = ? AND store_id > ? AND superseded_by IS NULL"
-    return dict(_connection(store).execute(
-        "SELECT store_id, host_uid FROM messages WHERE session_id = ? AND host_uid IS NOT NULL AND +store_id > ? "
-        f"AND +store_id IN ({rows}) ORDER BY host_uid, store_id", (session_id, after, session_id, after)).fetchall())
+    found, = _connection(store).execute(
+        "SELECT json_group_array(json_array(host_uid, store_id)) FROM messages WHERE session_id = ? "
+        f"AND host_uid IS NOT NULL AND +store_id > ? AND +store_id IN ({rows})",
+        (session_id, after, session_id, after)).fetchone()
+    return {store_id: uid for uid, store_id in sorted(json.loads(found))}
 
 
 def _own_and_merged(uids: Iterable[str]) -> tuple[str | None, frozenset[str]]:
@@ -457,6 +459,27 @@ def first_time(store: MessageStore, *key: str) -> bool:
 
 class HostUidMixin:
     """The part of ``ReconcileMixin`` that goes by id alone: whether the ids decide a call, the binding, the row map."""
+
+    def _is_deleted_chat(self: LCMEngine, session_id: str, messages: List[Dict[str, Any]]) -> bool:
+        """Whether the host saved this chat once and has no row for it now. Only the host's mark on a saved message
+        proves the save: a message gets its id before that, and the save can fail. Without a bound store, or when the
+        read fails, the answer is no: a deleted chat stored again is better than a lost one."""
+        store = getattr(self, "_persistence", None)
+        if store is None or not any(msg.get("_db_persisted") for msg in messages):
+            return False
+        try:
+            deleted = store.sessions.list_row(session_id) is None
+        except Exception as exc:  # health: allow BLE001 -- any backend's error means the same: not known
+            logger.warning("LCM could not ask if session=%s was deleted, its last messages are stored: %s",
+                           session_id, type(exc).__name__)
+            return False
+        if deleted:
+            logger.info("LCM does not store the end of session=%s: the chat was deleted", session_id)
+        return deleted
+
+    def _ingest_ended_session(self: LCMEngine, session_id: str, messages: List[Dict[str, Any]]) -> None:
+        if not self._is_deleted_chat(session_id, messages):
+            self._ingest_messages(messages)
 
     def _may_hold_unbound_rows(self: LCMEngine, places: List[Optional[int]]) -> bool:
         """In a session that has stored rows without an id: whether an unknown id may be one of theirs. ``places`` has

@@ -176,6 +176,7 @@ class _PackageSource(importlib.machinery.SourceFileLoader):
     """A completed SDK import belongs to one source tree and profile namespace."""
 
     revision: str | None = None
+    executed = False  # the package body ran to its end: a load that raised or hung is never reused
 
     def get_code(self, fullname: str) -> types.CodeType:
         # Equal-size releases installed within a second share a timestamp-based pyc.
@@ -247,6 +248,7 @@ def load_package(plugin_dir: Path, module_name: str) -> types.ModuleType:
     sys.modules[module_name] = module
     try:
         loader.exec_module(module)
+        loader.executed = True
         if _declaration(module) is not None:
             from providers.plugin_reload import tree_fingerprint
 
@@ -1047,7 +1049,21 @@ class PluginLoaderMixin:
         ``image_gen/openai`` cannot collide with ``tts/openai``)."""
         if manifest.path is None:
             raise ValueError("A directory plugin requires a path")
-        return load_package(Path(manifest.path), module_name or self._directory_module_name(manifest))
+        plugin_dir, name = Path(manifest.path), module_name or self._directory_module_name(manifest)
+        if manifest.source == "bundled":
+            # Bundled code ships in one commit with the core it imports, so only a restart may replace it: a sweep
+            # after a deploy ran Matrix's new adapter against its old siblings and old core (2026-12-28).
+            held = sys.modules.get(name)
+            source = getattr(held, "__loader__", None)
+            if held is not None and isinstance(source, _PackageSource) and source.executed \
+                    and source.path == str(plugin_dir / "__init__.py"):
+                return held
+            if manifest.kind == "platform":
+                from gateway.code_skew import detect_code_skew
+                if (skew := detect_code_skew()) is not None:
+                    raise ImportError(f"restart the gateway to load {self._platform_name_from_manifest(manifest)}: "
+                                      f"Hermes was updated from {skew[0]} to {skew[1]} after it started")
+        return load_package(plugin_dir, name)
 
     def _load_entrypoint_module(self, manifest: PluginManifest) -> types.ModuleType | Callable[..., Any]:
         """Load a pip-installed plugin via its entry-point reference: the module for a bare ``module`` target,

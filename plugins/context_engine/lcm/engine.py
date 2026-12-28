@@ -1048,8 +1048,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     def _resolve_db_path(self, hermes_home: str = "") -> Path:
         """Resolve the SQLite path for the active Hermes profile/home."""
-        if self._config.database_path:
-            return Path(self._config.database_path)
+        if database_path := self._config.database_path_for(hermes_home):
+            return Path(database_path)
         if hermes_home:
             return Path(hermes_home) / "lcm.db"
         # Final fallback must respect a redirected HERMES_HOME — a bare
@@ -1209,7 +1209,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         """
         if not hermes_home:
             return False
-        if self._config.database_path:
+        db_path = self._resolve_db_path(hermes_home)
+        current_db = Path(getattr(getattr(self, "_store", None), "db_path", ""))
+        if self._config.database_path and current_db == db_path:
             current_home = str(self._hermes_home or "")
             current_store_home = str(getattr(getattr(self, "_store", None), "_hermes_home", "") or "")
             if current_home == str(hermes_home) and current_store_home == str(hermes_home):
@@ -1222,8 +1224,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             logger.info("LCM rebound Hermes home for configured database path %s", hermes_home)
             return True
 
-        db_path = self._resolve_db_path(hermes_home)
-        current_db = Path(getattr(getattr(self, "_store", None), "db_path", ""))
         if current_db == db_path and str(self._hermes_home or "") == str(hermes_home):
             return False
 
@@ -4537,7 +4537,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         source: str,
         conversation_id: str,
     ) -> list[int]:
-        if not session_id or not suffix:
+        if not session_id or not suffix or self._is_deleted_chat(session_id, suffix):
             return []
         kept: list[Dict[str, Any]] = []
         for msg in suffix:
@@ -4846,7 +4846,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     # Best-effort final flush. Keep this path bounded because
                     # host gateways call session-end hooks from lifecycle paths
                     # that must not wait through SQLite's normal busy timeout.
-                    self._ingest_messages(messages)
+                    self._ingest_ended_session(session_id, messages)
                 except KeyboardInterrupt:
                     logger.warning(
                         "LCM session-end raw-message ingest interrupted; "
@@ -5180,7 +5180,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         return int(getattr(self._config, "grep_agent_window_chars", 0) or 0)
 
     def _database_path_source(self) -> str:
-        if self._config.database_path:
+        if self._config.database_path_for(self._hermes_home):
             return "config.database_path"
         if self._hermes_home:
             return "hermes_home"

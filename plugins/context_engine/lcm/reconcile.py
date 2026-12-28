@@ -50,6 +50,7 @@ from .ingest_protection import (
     recover_hermes_persisted_output_with_file_stat,
     redact_sensitive_value,
 )
+from .match_rows import match_rows_after
 from .message_content import normalize_content_value, scrub_surrogates, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
 
@@ -59,10 +60,6 @@ if TYPE_CHECKING:
     from .engine import LCMEngine
 
 logger = logging.getLogger(__name__)
-
-# Stored rows the row map reads between two progress reports. 67k rows took about 5 minutes on a loaded
-# gateway, so 1,000 are a few seconds of an idle limit of minutes.
-_ROW_MAP_PROGRESS_ROWS = 1000
 
 _PRESERVED_OBJECTIVE_CONTEXT_PREFIX = "[Current user objective preserved from compacted history]"
 # Each wrapper with the one separator the gateway puts after it ("\n\n" after
@@ -1754,11 +1751,10 @@ class ReconcileMixin(host_uid.HostUidMixin):
         return counts
 
     def _stored_rows_after_frontier(self: LCMEngine) -> List[Dict[str, Any]]:
+        """The rows a live row may be, with the columns that are compared."""
         found: List[Dict[str, Any]] = []
         after = self._last_compacted_store_id
-        while page := self._store.get_session_messages_after(
-            self._session_id, after_store_id=after, limit=_ROW_MAP_PROGRESS_ROWS
-        ):
+        while page := match_rows_after(self._store, self._session_id, after):
             note_local_progress()  # a long session is read for minutes on a busy host
             found.extend(page)
             after = page[-1]["store_id"]

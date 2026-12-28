@@ -23,6 +23,7 @@ from fabric.receiver.service import call
 from fabric.search import central_reads
 from fabric.sync import SyncLoop, SyncState, pull_session, sender, single_writer
 from fabric.sync.__main__ import _source, _tree, main as sync_main
+from fabric.sync.loop import answering
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.usage import TokenCounts
 from persistence_assembly import open_persistence, profile_scope
@@ -277,7 +278,8 @@ class Host(Side):
         results: list[str] = []
         loop: Any = SyncLoop([_source(path) for path in self.homes.values()], state,
                              sender(self.doors["receiver"], KEY_ID, self.key),
-                             lambda sid: grant if sid == session else self._grant(sid))
+                             lambda sid: grant if sid == session else self._grant(sid),
+                             answers=answering(self.doors["receiver"], KEY_ID, self.key))
         send = loop._send
 
         def noted(name: str, args: Any, size: int) -> Any:

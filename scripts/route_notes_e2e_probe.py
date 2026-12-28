@@ -404,9 +404,8 @@ def turn_main(a) -> int:
     key = entry.session_key
     if a.model_override:  # what the gateway /model handler persists for the session
         store.set_model_override(key, {"model": a.model_override, "provider": "claude-bpr"})
-        entry = store._entries[key]
     cfg = load_config()
-    model = (entry.model_override or {}).get("model") or cfg["model"]["default"]
+    model = (store.get_model_override(key) or {}).get("model") or cfg["model"]["default"]
     runtime = resolve_runtime_provider(requested="claude-bpr", target_model=model)
     db = SessionDB(db_path=home / "state.db")
     history = db.get_messages_as_conversation(entry.session_id) if a._turn else []

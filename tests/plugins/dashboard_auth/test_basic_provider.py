@@ -233,8 +233,7 @@ class TestRegister:
         assert p2.refresh_session(refresh_token=s.refresh_token).user_id == "admin"
 
     def test_forced_discover_plugins_without_secret_keeps_sessions(self, tmp_path, monkeypatch):
-        # Real forced re-discovery evicts and re-execs ``hermes_plugins.dashboard_auth__basic``.
-        # The fallback signing key must survive module eviction, not just a second register() call.
+        # Real forced re-discovery keeps the bundled module and runs its register() again.
         import hermes_cli.plugins as plugins_mod
 
         home = tmp_path / "hermes"
@@ -255,7 +254,7 @@ class TestRegister:
                 p2 = get_provider("basic")
                 assert p2 is not None and p2 is not p1
                 mod2 = sys.modules[type(p2).__module__]
-                assert mod2 is not mod1  # proves _load_directory_module evicted and re-executed it
+                assert mod2 is mod1  # bundled code is only replaced by a restart
                 assert p2.verify_session(access_token=s.access_token) is not None
                 assert p2.refresh_session(refresh_token=s.refresh_token).user_id == "admin"
         finally:
@@ -285,6 +284,7 @@ class TestRegister:
                 def _fail_write(*_args, **_kwargs):
                     raise OSError("read-only filesystem")
 
+                real_write = mod1.atomic_json_write
                 monkeypatch.setattr(mod1, "atomic_json_write", _fail_write)
                 p1.revoke_session(refresh_token=logged_out.refresh_token)
                 revoked_file = home / basic_plugin._REVOKED_PATH
@@ -294,13 +294,14 @@ class TestRegister:
                 p2 = get_provider("basic")
                 assert p2 is not None and p2 is not p1
                 mod2 = sys.modules[type(p2).__module__]
-                assert mod2 is not mod1
+                assert mod2 is mod1
                 assert p2.verify_session(access_token=logged_out.access_token) is None
                 with pytest.raises(RefreshExpiredError):
                     p2.refresh_session(refresh_token=logged_out.refresh_token)
                 assert p2.verify_session(access_token=kept.access_token) is not None
 
                 # Once disk writes succeed again, the earlier unsaved logout is flushed to disk too.
+                monkeypatch.setattr(mod2, "atomic_json_write", real_write)
                 p2.revoke_session(refresh_token=kept.refresh_token)
                 assert revoked_file.exists()
                 assert all(

@@ -64,11 +64,6 @@ def _make_runner():
             updated_at=datetime.now(),
             platform=old.platform,
             chat_type=old.chat_type,
-            model_override_identity=(
-                dict(old.model_override_identity)
-                if preserve_route_preferences and old.model_override_identity
-                else None
-            ),
             reasoning_override=(
                 dict(old.reasoning_override)
                 if preserve_route_preferences and old.reasoning_override
@@ -92,6 +87,13 @@ def _make_runner():
     }
 
     return runner
+
+
+def _pin(runner, identity):
+    """The chat's pinned choice, which this fixture's mock store cannot hold."""
+    from gateway.session import PersistedSessionRouteLookup
+    runner._pinned_model_choice = lambda key: dict(identity)
+    runner._persisted_session_route_identity = lambda key: PersistedSessionRouteLookup("valid", dict(identity))
 
 
 def test_session_runtime_unavailable_persisted_route_raises():
@@ -143,16 +145,16 @@ async def test_new_command_preserves_session_route_preferences():
     }
     runner._session_reasoning_overrides[session_key] = {"enabled": True, "effort": "high"}
     entry = runner.session_store._entries[session_key]
-    entry.model_override_identity = {
+    _pin(runner, {
         "model": "gpt-4o",
         "provider": "openai",
         "api_mode": "codex_responses",
-    }
+    })
     entry.reasoning_override = {"enabled": True, "effort": "high"}
 
     await runner._handle_reset_command(_make_event("/new"))
 
-    assert runner._session_model_overrides[session_key]["model"] == "gpt-4o"
+    assert runner._session_model_override(session_key)["model"] == "gpt-4o"
     assert runner._session_reasoning_overrides[session_key] == {
         "enabled": True,
         "effort": "high",
@@ -172,11 +174,11 @@ async def test_manual_reset_banner_uses_preserved_effective_session_route(
     del runner._format_session_info
     session_key = build_session_key(_make_source())
     entry = runner.session_store._entries[session_key]
-    entry.model_override_identity = {
+    _pin(runner, {
         "model": "gpt-5.6-sol",
         "provider": "openai-codex",
         "api_mode": "codex_responses",
-    }
+    })
     entry.reasoning_override = {"enabled": True, "effort": "high"}
     runner._reresolve_model_override_credentials = lambda identity: {
         **identity,
@@ -281,12 +283,11 @@ async def test_reset_banner_redacts_session_endpoint_credentials(monkeypatch):
 
     runner = _make_runner()
     del runner._format_session_info
-    entry = runner.session_store._entries[build_session_key(_make_source())]
-    entry.model_override_identity = {
+    _pin(runner, {
         "model": "local-model",
         "provider": "custom-local",
         "api_mode": "openai",
-    }
+    })
     runner._reresolve_model_override_credentials = lambda identity: {
         **identity,
         "api_key": "route-api-key",
@@ -343,12 +344,11 @@ async def test_reset_banner_does_not_display_external_endpoint_spoofed_as_local(
 
     runner = _make_runner()
     del runner._format_session_info
-    entry = runner.session_store._entries[build_session_key(_make_source())]
-    entry.model_override_identity = {
+    _pin(runner, {
         "model": "external-model",
         "provider": "custom",
         "api_mode": "openai",
-    }
+    })
     runner._reresolve_model_override_credentials = lambda identity: {
         **identity,
         "api_key": "route-secret",
@@ -376,12 +376,11 @@ async def test_reset_banner_omits_local_endpoint_path_secret(monkeypatch):
 
     runner = _make_runner()
     del runner._format_session_info
-    entry = runner.session_store._entries[build_session_key(_make_source())]
-    entry.model_override_identity = {
+    _pin(runner, {
         "model": "local-model",
         "provider": "custom-local",
         "api_mode": "openai",
-    }
+    })
     runner._reresolve_model_override_credentials = lambda identity: {
         **identity,
         "api_key": "route-secret",
@@ -443,16 +442,16 @@ async def test_new_command_only_rotates_own_session_preferences():
     runner._pending_model_notes[session_key] = "[Note: switched to gpt-4o.]"
     runner._pending_model_notes[other_key] = "[Note: switched to claude-sonnet-4-6.]"
     entry = runner.session_store._entries[session_key]
-    entry.model_override_identity = {
+    _pin(runner, {
         "model": "gpt-4o",
         "provider": "openai",
         "api_mode": "codex_responses",
-    }
+    })
     entry.reasoning_override = {"enabled": True, "effort": "high"}
 
     await runner._handle_reset_command(_make_event("/new"))
 
-    assert runner._session_model_overrides[session_key]["model"] == "gpt-4o"
+    assert runner._session_model_override(session_key)["model"] == "gpt-4o"
     assert other_key in runner._session_model_overrides
     assert runner._session_state(session_key).conversation.reasoning_override["effort"] == "high"
     assert runner._session_state(other_key).conversation.reasoning_override is not None

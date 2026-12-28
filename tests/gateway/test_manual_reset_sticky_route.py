@@ -45,8 +45,8 @@ def _file_store(sessions_dir):
 
 def _seed_preferences(store, source=None):
     entry = store.get_or_create_session(source or _source())
+    store.set_model_override(entry.session_key, MODEL_IDENTITY)
     with store._lock:
-        entry.model_override_identity = dict(MODEL_IDENTITY)
         entry.reasoning_override = dict(REASONING_NONE)
         entry.last_served_identity = {
             "model": "temporary-fallback",
@@ -54,6 +54,10 @@ def _seed_preferences(store, source=None):
         }
         store._save()
     return entry
+
+
+def _choice(store, session_key):
+    return store.lookup_persisted_route_identity(session_key).identity
 
 
 def _write_reset_policy(home, value):
@@ -76,14 +80,15 @@ def test_session_store_manual_reset_rotates_transcript_and_preserves_exact_prefe
 
     assert new.session_id != old.session_id
     assert new.is_fresh_reset is True
-    assert new.model_override_identity == MODEL_IDENTITY
+    assert _choice(store, old.session_key) == MODEL_IDENTITY
     assert new.reasoning_override == REASONING_NONE
     assert new.last_served_identity is None
     assert store.load_transcript(new.session_id) == []
 
     persisted = json.loads((store.sessions_dir / "sessions.json").read_text())
     route_payload = persisted[old.session_key]
-    assert route_payload["model_override_identity"] == MODEL_IDENTITY
+    assert not route_payload.get("model_override_identity")  # the choice is stored once, in the pin store
+    assert _choice(_file_store(store.sessions_dir), old.session_key) == MODEL_IDENTITY
     assert route_payload["reasoning_override"] == REASONING_NONE
     raw = json.dumps(route_payload)
     assert "api_key" not in raw
@@ -270,8 +275,8 @@ def test_manual_reset_migrates_legacy_only_identity_without_secrets(store):
         "provider": "legacy-provider",
         "api_mode": "chat_completions",
     }
-    assert reset.model_override_identity == expected
-    assert reset.model_override is None
+    assert reset.session_id != old.session_id
+    assert _choice(reloaded, old.session_key) == expected
     raw = (store.sessions_dir / "sessions.json").read_text(encoding="utf-8")
     assert "model_override\"" not in raw
     assert "sk-must-not-survive" not in raw
@@ -280,9 +285,7 @@ def test_manual_reset_migrates_legacy_only_identity_without_secrets(store):
 
     restarted = _file_store(store.sessions_dir)
     restarted._ensure_loaded()
-    durable = restarted.entry_for(old.session_key)
-    assert durable.model_override_identity == expected
-    assert durable.model_override is None
+    assert _choice(restarted, old.session_key) == expected
 
 
 def _runner_for_manual_reset(store):
@@ -342,10 +345,9 @@ async def test_manual_reset_persisted_entry_wins_map_divergence(store, monkeypat
 
     new = store.entry_for(old.session_key)
     assert new.session_id != old.session_id
-    assert new.model_override_identity == MODEL_IDENTITY
     assert new.reasoning_override == REASONING_NONE
-    assert runner._session_model_overrides[old.session_key]["model"] == "gpt-5.6-sol"
-    assert runner._session_model_overrides[old.session_key]["api_key"] == "fresh-runtime-secret"
+    model, runtime = runner._resolve_session_agent_runtime(session_key=old.session_key, user_config={})
+    assert (model, runtime["api_key"]) == ("gpt-5.6-sol", "fresh-runtime-secret")
     assert runner._session_reasoning_overrides[old.session_key] == REASONING_NONE
     assert "Preserved explicit model and reasoning preferences" in str(reply)
     assert "/model reset" in str(reply)
@@ -367,7 +369,7 @@ async def test_manual_reset_preserves_but_marks_unavailable_model_preference(
         MessageEvent(text="/new", source=_source(), message_id="m-unavailable")
     )
 
-    assert store.entry_for(old.session_key).model_override_identity == MODEL_IDENTITY
+    assert _choice(store, old.session_key) == MODEL_IDENTITY
     assert old.session_key in runner._session_model_override_unavailable
     assert "model preference" in str(reply)
     assert "currently unavailable" in str(reply)

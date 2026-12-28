@@ -141,6 +141,22 @@ def test_pin_ignores_a_stored_pick_and_keeps_it(make_runner, lanes, monkeypatch,
     assert runner.session_store.get_model_override(key)["model"] == "flagship"
 
 
+@pytest.mark.parametrize("pin", [True, None])
+def test_a_pinned_channels_agent_outlives_its_turn_despite_a_stored_pick(make_runner, monkeypatch, pin):
+    """The turn ran the channel's model, not the pick, so the after-turn check must not read it as a fallback."""
+    runner = make_runner(model="opus", provider="own-lane", pin=pin)
+    key = runner.session_store.get_or_create_session(_post()).session_key
+    runner.session_store.set_model_override(key, {"model": "flagship", "provider": "own-lane"})
+    evicted = []
+    monkeypatch.setattr(runner, "_evict_cached_agent", evicted.append, raising=False)
+    ran = "opus" if pin else "flagship"
+    for model, expected in ((ran, []), ("sol", [key])):  # the route's own model, then a real fallback
+        agent = SimpleNamespace(model=model, provider="own-lane", _primary_runtime={"provider": "own-lane"})
+        runner._run_agent_evict_on_fallback(SimpleNamespace(
+            session_key=key, source=_post(), agent_holder=[agent], result_holder=[{"failed": False}]))
+        assert evicted == expected
+
+
 def test_a_managed_oauth_route_never_looks_the_channel_up(make_runner, monkeypatch):
     """Loaded or read back after a restart, it outranks the channel: no pin, no channel chain, no lookup."""
     host = "https://chatgpt.com/backend-api/codex"

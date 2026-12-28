@@ -15,7 +15,7 @@ reachability gate could see it::
     _handle_model_command                     (async def, gateway/slash_commands.py)
       _finish_switch                          (async def)
         _set_session_model_override           gateway/run.py  <- plain def
-          _model_override_is_persistable
+          _release_pinned_model_override
             _reresolve_model_override_credentials
               switch_model                    hermes_cli/model_switch.py
                 validate_requested_model      hermes_cli/models.py
@@ -114,7 +114,6 @@ REACHABLE_BASELINE = frozenset({
     "gateway/run_inbound.py _inbound_model_context_length -> requests.get",
     "gateway/run_startup.py _start_log_startup_environment -> open_credentialed_url",
     "gateway/run_startup.py _start_recover_previous_run -> urlopen",
-    "gateway/run_turn_prepare.py _hmwa_check_persisted_route -> requests.get",
     "gateway/run_background.py _run_background_task_inner -> requests.get",
     "gateway/slash_commands_goals.py _handle_refine_command -> requests.get",
     "gateway/slash_commands_login.py _run_login -> urlopen",

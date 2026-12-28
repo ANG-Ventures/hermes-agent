@@ -129,16 +129,28 @@ def _platform_owner(name: str) -> str:
     return str(getattr(entry, "plugin_name", "") or "")
 
 
+#: Bundled plugin directory -> its revision as this process first read it.
+_BUNDLED_REVISIONS: dict[str, str] = {}
+
+
 def _owner_revision(owner: str) -> str:
     """The code revision of the plugin ``owner`` (a plugin key) as its current load read it, "" when
     this scope's manager holds no such plugin (a platform core registers). It is a digest of the
     plugin's source, never a load count: a forced re-discovery re-imports every plugin, and only the
-    one whose code changed may read as changed. Call inside ``settled_plugin_registrations()``."""
+    one whose code changed may read as changed. A bundled plugin's loaded code only changes at a restart
+    (``PluginLoaderMixin._load_directory_module``), so its first reading holds for the process: a deploy
+    alone restarts no adapter. Call inside ``settled_plugin_registrations()``."""
     if not owner:
         return ""
     from hermes_cli.plugins import get_plugin_manager
     from hermes_cli.plugins_revision import plugin_revision
-    return plugin_revision(get_plugin_manager()._plugins.get(owner))
+    loaded = get_plugin_manager()._plugins.get(owner)
+    if loaded is None or loaded.manifest.source != "bundled":
+        return plugin_revision(loaded)
+    path = str(loaded.manifest.path)
+    if path not in _BUNDLED_REVISIONS:
+        _BUNDLED_REVISIONS[path] = plugin_revision(loaded)
+    return _BUNDLED_REVISIONS[path]
 
 
 def _requirements_met(entry: Any) -> Optional[bool]:

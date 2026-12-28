@@ -178,6 +178,20 @@ async def _say_owed(runner: Any, source: Any, home: Any, session_id: str, still_
     return owed_text(owed, host)
 
 
+def _shows(runner: Any, source: Any, still_current: Any) -> Any:
+    """``SessionHosts.run``'s *show*: one line to the chat while its turn waits, in a message of its own. An adapter
+    that shows only a turn's reply, a chat nobody reads and a run that is no longer current are shown nothing."""
+    async def show(line: str) -> None:
+        from gateway.run import _interim_metadata
+        adapter = runner._delivery_adapter_for(source) if still_current() else None
+        nobody = getattr(adapter, "shows_nobody", None)
+        if adapter is None or not getattr(adapter, "send_shows_text", True) or (
+                callable(nobody) and nobody(source.chat_id) is True):
+            return
+        await adapter.send(source.chat_id, line, metadata=_interim_metadata(runner._thread_metadata_for_source(source)))
+    return show
+
+
 def _page_notes(home: Any, what: str, error: Exception) -> None:
     from gateway.turn_error_pager import page_owed_bookkeeping
     from hermes_constants import profile_name_for_home
@@ -240,7 +254,8 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             context_prompt=ephemeral_prompt_for_turn(runner, source, context_prompt, channel_prompt) if pinned else "",
             platform=platform_value(getattr(source.platform, "value", source.platform)), chat=chat,
             token=get_secret_str(TOKEN_NAME), cancelled=lambda: not still_current(), has_history=has_history,
-            pin=pinned or "", grew=grew)    # the pin the checks above saw: one set since waits for the next turn
+            pin=pinned or "", grew=grew,    # the pin the checks above saw: one set since waits for the next turn
+            show=_shows(runner, source, still_current))
         if result is None:      # it runs here: what the chat is owed goes out before its reply
             await _say_owed(runner, source, home, session_id, still_current)
             return None

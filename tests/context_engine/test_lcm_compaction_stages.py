@@ -6,6 +6,7 @@ without a report. The host saw silence, blamed the summary model, dropped the at
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 import threading
@@ -39,7 +40,6 @@ def _answer(monkeypatch, before=lambda _prompt: None):
 
 @pytest.fixture
 def engine(tmp_path, monkeypatch):
-    monkeypatch.setattr(reconcile, "_ROW_MAP_PROGRESS_ROWS", 5, raising=False)
     _answer(monkeypatch)
     config = LCMConfig(
         database_path=str(tmp_path / "lcm.db"), fresh_tail_count=4, leaf_chunk_tokens=100,
@@ -99,7 +99,8 @@ def _delay(monkeypatch, owner, name, seconds):
 
 
 def test_long_row_map_after_the_summary_is_not_a_stall(engine, monkeypatch):
-    _delay(monkeypatch, engine._store, "get_session_messages_after", lambda rows: 0.05 * len(rows))
+    monkeypatch.setattr(reconcile, "match_rows_after", functools.partial(reconcile.match_rows_after, limit=5))
+    _delay(monkeypatch, reconcile, "match_rows_after", lambda rows: 0.05 * len(rows))
     messages = _messages()
     started = time.monotonic()
     (result, prompt), attempts, warnings = _compress(engine, messages, monkeypatch)

@@ -65,7 +65,6 @@ def _make_runner(history: list[dict[str, str]]):
     # stub the override machinery so the real GatewayRunner instance
     # (object.__new__, no __init__) doesn't AttributeError / return a mock model.
     runner._session_model_overrides = {}
-    runner._rehydrate_session_model_override = MagicMock(return_value=None)
     runner._session_key_for_source = MagicMock(
         return_value=build_session_key(_make_source())
     )
