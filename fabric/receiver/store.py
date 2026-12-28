@@ -398,8 +398,8 @@ class CentralStore:
         is compared with the new history. A row from before that was noted (NULL) is compared when its host has a
         tail.
 
-        True when the batch gives a version a second time, or under the same epoch a row id of the copy to another
-        message: its store went back."""
+        True when the batch gives a version a second time, or under the same epoch a row id of the copy or of this
+        host's tail to another message: its store went back."""
         session_id, same_epoch = batch["session_id"], held.epoch == batch["epoch"]
         rows = {(entry["row_id"], entry["row"]["message_uid"]): entry for entry in batch["rows"]}
         sent_as: dict[str, list[Mapping[str, Any]]] = {}
@@ -418,7 +418,8 @@ class CentralStore:
         if same_epoch and not went_back:
             # Its versions may all be above *top* by now, and a row id of the copy still names another message.
             sent_ids = {row_id for row_id, _ in rows}
-            went_back = any(row_id in sent_ids and (row_id, uid) not in rows for row_id, uid, *_ in in_copy)
+            went_back = any(row_id in sent_ids and (row_id, uid) not in rows for row_id, uid, *_ in in_copy) \
+                or self._gave_twice(conn, batch)        # or a message this host's tail already holds
 
         def written_over(row_id: int, uid: str, version: int, row: str) -> bool:
             sent = rows.get((row_id, uid))

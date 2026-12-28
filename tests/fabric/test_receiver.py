@@ -1175,6 +1175,32 @@ def test_a_restore_that_shows_only_in_a_row_id_given_to_another_message_is_known
     assert store.manifest(SESSION, 7)["manifest"] == _made(3)
 
 
+def test_a_restore_that_shows_only_in_a_row_id_the_host_s_tail_holds_is_known_and_drops_no_edit(store):
+    """Epoch 7's host deletes row 2 (X goes to its tail) and edits row 1, then is put back from before X and writes
+    until its versions are above the copy's. Its whole session gives row 2 to another message, and the copy no
+    longer holds row 2: only the tail shows that its store went back. The edit of row 1 from before the restore is
+    filed, not written over."""
+    old = Host("gpu-box", 7)
+    edited = old.write("A")
+    deleted = old.write("X")
+    assert old.send(store, whole=True)["result"] == "applied"
+    old.rows.pop(deleted)
+    old.change(edited, content="edited before the restore")
+    assert old.send(store, whole=True)["result"] == "applied"
+    restored = _went_back(old, "A")
+    restored.writes = old.sent                      # the versions have caught up with the copy's
+    assert restored.write("Y") == deleted
+    restored.change(edited, content="edited after the restore")
+    assert min(entry["version"] for entry in restored.rows.values()) > old.sent
+    assert restored.send(store, whole=True)["result"] == "applied"
+
+    assert [(row["message_uid"], row["content"]) for row in _held(store)] == [
+        ("A", "edited after the restore"), ("Y", "Y")]
+    [tail] = store.tails()
+    assert sorted((row["message_uid"], row["content"]) for row in store.tail_rows(tail["tail_id"])) == [
+        ("A", "edited before the restore"), ("X", "X")]
+
+
 def test_a_manifest_for_an_epoch_the_copy_never_held_is_filed_with_its_tail_not_as_the_epoch_s(store):
     """No batch of epoch 7 was applied here, so the store does not know which computer held it. The first to push
     late under it may be a rival: neither its manifest nor the next host's becomes epoch 7's. Each is with its tail."""
