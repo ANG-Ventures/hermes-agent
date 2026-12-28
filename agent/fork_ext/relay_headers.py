@@ -788,13 +788,18 @@ ELR_ROUTE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # ``env_url_var`` of each pooled face in hermes-home's lane-names.json. A PINNED face (claude-apx-N, claude-dtlx-N) is
 # not here: it dials the box or relay its registry row names, which may be another machine. Neither is a provider entry
 # the user gave a name of its own.
-# A list of names on purpose: a table that is edited, refused or missing must never lift this guard from a lane.
+# A list of names on purpose: a table that is edited, refused or missing must never lift this guard from a lane. The
+# table only adds to it (_loopback_only_lanes): a new pool gets headers and a receipt by name, so it gets the guard too.
 _LOOPBACK_ONLY_LANES = frozenset({*WITHOUT_A_TABLE, DUET_PROVIDER, "claude-bhpr", "claude-btprf", *_ELR_SEAT_RES})
 # Loopback origins admitted for a lane, so a client built with only the URL still finds the lane when its relay is not on
 # the registered port. This is lane identity, not affinity state: nothing clears it, so an admission ends with the
 # process. One that outlives its route is harmless: it holds only loopback addresses, is read only for a route with no
 # name, and means "dial directly, no redirects".
 _loopback_lane_origins: dict[str, str] = {}
+
+
+def _loopback_only_lanes() -> frozenset:
+    return _LOOPBACK_ONLY_LANES | pools()
 
 
 class LoopbackLaneRefused(ValueError):
@@ -812,10 +817,11 @@ def _own_name(name) -> str:
 
 def _guarded_lane(name) -> str:
     """``name`` as the loopback-only lane it is, through an old alias (claude-bpp) too, else ``""``."""
-    if name and name not in _LOOPBACK_ONLY_LANES:
+    lanes = _loopback_only_lanes()
+    if name and name not in lanes:
         from providers import get_provider_profile
         name = getattr(get_provider_profile(name), "name", "")
-    return name if name in _LOOPBACK_ONLY_LANES else ""
+    return name if name in lanes else ""
 
 
 def _named_route(name) -> tuple[str, str]:
@@ -836,8 +842,9 @@ def _lane_at(origin) -> str:
         return ""
     if origin in _loopback_lane_origins:
         return _loopback_lane_origins[origin]
-    if origin in _relay_origins_of(_LOOPBACK_ONLY_LANES):
-        return next((n for n in sorted(_LOOPBACK_ONLY_LANES) if origin in _relay_origins_of(frozenset({n}))), "")
+    lanes = _loopback_only_lanes()
+    if origin in _relay_origins_of(lanes):
+        return next((n for n in sorted(lanes) if origin in _relay_origins_of(frozenset({n}))), "")
     from agent.fork_ext.lane_settings import lane_set_to   # the registry holds what the plugins read at import
     return lane_set_to(origin)
 
@@ -935,6 +942,11 @@ def _registered_origin(name) -> str:
         return origin
     origins = _relay_origins_of(frozenset({name}))
     return next(iter(origins)) if len(origins) == 1 else ""
+
+
+def names_a_credit_key(provider) -> bool:
+    """A credit relay's lane: its replies name the API key that served them, never a seat."""
+    return str(provider or "").strip().lower() in _ELR_SEAT_RES
 
 
 def credit_seat_ok(provider, seat) -> bool:
