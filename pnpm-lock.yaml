@@ -805,6 +805,9 @@ importers:
       babel-plugin-react-compiler:
         specifier: 1.0.0
         version: 1.0.0
+      outtrue:
+        specifier: 1.1.1
+        version: 1.1.1(@typescript-eslint/parser@8.71.1(eslint@10.16.0(jiti@2.7.0)(supports-color@11.0.0))(supports-color@11.0.0)(typescript@6.0.3))(eslint@10.16.0(jiti@2.7.0)(supports-color@11.0.0))(oxlint@1.96.0(oxlint-tsgolint@7.0.2009))
       three:
         specifier: 0.180.0
         version: 0.180.0
@@ -5615,6 +5618,22 @@ packages:
   optionator@0.9.4:
     resolution: {integrity: sha512-6IpQ7mKUxRcZNLIObR0hz7lxsapSSIYNZJwXPGeF0mTVqGKFIXj1DQcMoT22S3ROcLyY/rz0PWaWZ9ayWmad9g==}
     engines: {node: '>= 0.8.0'}
+
+  outtrue@1.1.1:
+    resolution: {integrity: sha512-0pqQGviKkiPdgUXwXPckDGhrmndYUFQVJhJo3+ISaeIi3Om0z0gPC6byvmo1bvFCJggaKOaZVvtiI1MB9rsw3A==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+    hasBin: true
+    peerDependencies:
+      '@typescript-eslint/parser': '>=8.40.0'
+      eslint: '>=9.30.0'
+      oxlint: '>=1.92.0 <2'
+    peerDependenciesMeta:
+      '@typescript-eslint/parser':
+        optional: true
+      eslint:
+        optional: true
+      oxlint:
+        optional: true
 
   oxfmt@0.79.0:
     resolution: {integrity: sha512-92iLHGxAgtYk6jLp/1ZBnEeABveNduHZgMDQj7tyqO9iafuJG3q+YHJq0R5Aa4YT+E6xswMQXdmPZYMwynS8ig==}
@@ -12213,6 +12232,12 @@ snapshots:
       prelude-ls: 1.2.1
       type-check: 0.4.0
       word-wrap: 1.2.5
+
+  outtrue@1.1.1(@typescript-eslint/parser@8.71.1(eslint@10.16.0(jiti@2.7.0)(supports-color@11.0.0))(supports-color@11.0.0)(typescript@6.0.3))(eslint@10.16.0(jiti@2.7.0)(supports-color@11.0.0))(oxlint@1.96.0(oxlint-tsgolint@7.0.2009)):
+    optionalDependencies:
+      '@typescript-eslint/parser': 8.71.1(eslint@10.16.0(jiti@2.7.0)(supports-color@11.0.0))(supports-color@11.0.0)(typescript@6.0.3)
+      eslint: 10.16.0(jiti@2.7.0)(supports-color@11.0.0)
+      oxlint: 1.96.0(oxlint-tsgolint@7.0.2009)
 
   oxfmt@0.79.0:
     dependencies:
