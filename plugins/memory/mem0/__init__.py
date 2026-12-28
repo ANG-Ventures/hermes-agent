@@ -433,15 +433,20 @@ def _load_config() -> dict:
     # Only an absent override authorizes env-only destructive tools. Do not
     # use exists(): it can also return False when the path is inaccessible.
     try:
-        file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"), parse_constant=config_schema.reject_constant)
+        # NaN and Infinity are not JSON: such a file never authorizes a change. Search and save
+        # still read its other keys, as before (an invalid rerank deadline turns only rerank off).
+        def not_json(value):
+            config["_destructive_problem"] = "the memory config cannot be read"
+            return float(value)
+
+        file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"), parse_constant=not_json)
         if not isinstance(file_cfg, dict):
             raise ValueError("mem0.json must be an object")
         file_cfg.pop("_destructive_problem", None)  # internal load results, never profile settings
         file_cfg.pop("_config_unreadable", None)
         for key, value in file_cfg.items():
             if problem := config_schema.route_problem(key, value):
-                config["_destructive_problem"] = problem
-                break
+                config.setdefault("_destructive_problem", problem)
         config.update({k: v for k, v in file_cfg.items() if v is not None and v != ""})
     except FileNotFoundError:
         if config_path.is_symlink():  # dangling override

@@ -179,7 +179,7 @@ On `backend: hindsight` (`hindsight_backend.py`):
   an unreadable or malformed `mem0.json` disables forget, restore and delete even with the environment override.
   This includes non-JSON constants and an invalid explicit backend. `hindsight_atomic_delete` and `hindsight_curate`
   accept only JSON booleans. Omission means off; strings (even `"false"`), numbers and null disable destructive calls.
-  Search and save retain their usual fallback. Repair the file and start a new session.
+  Search and save still use what they can read. Repair the file and start a new session.
   Hide and erase inspect once. Only an explicit Busy can repeat the same key and generation. After a lost
   answer only receipt reads are sent, within the same 30 seconds. If unconfirmed, do not repeat the mutation: check
   `bin/mem0ctl hindsight-stack receipt --host HOST --key KEY`. `memory_forget(memory_id, restore=true)` takes a **document**
