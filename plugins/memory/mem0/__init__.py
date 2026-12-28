@@ -430,13 +430,19 @@ def _load_config() -> dict:
         config["user_id"] = user_id
 
     config_path = get_hermes_home() / "mem0.json"
-    if config_path.exists():
-        try:
-            file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
-            config.update({k: v for k, v in file_cfg.items()
-                           if v is not None and v != ""})
-        except Exception:
-            pass
+    # Only an absent override authorizes env-only destructive tools. Do not
+    # use exists(): it can also return False when the path is inaccessible.
+    try:
+        file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(file_cfg, dict):
+            raise ValueError("mem0.json must be an object")
+        file_cfg.pop("_config_unreadable", None)  # internal load result, never a profile setting
+        config.update({k: v for k, v in file_cfg.items() if v is not None and v != ""})
+    except FileNotFoundError:
+        if config_path.is_symlink():  # dangling override
+            config["_config_unreadable"] = True
+    except (OSError, ValueError, RecursionError):
+        config["_config_unreadable"] = True
 
     return config
 
@@ -446,6 +452,8 @@ def _resolve_backend(config: Optional[dict]) -> tuple:
     one recall reads (absent = the same). Each is "mem0" (default) or "hindsight". A combination
     that cannot work stays on mem0 for both and names the problem."""
     cfg = config or {}
+    if cfg.get("_config_unreadable"):
+        return "mem0", "mem0", "the memory config cannot be read"
     backend = str(cfg.get("backend") or "mem0").strip().lower()
     recall = str(cfg.get("recall_backend") or backend).strip().lower()
     problem = ""
@@ -1681,7 +1689,8 @@ class Mem0MemoryProvider(MemoryProvider):
             flag = self._config.get("destructive_tools_enabled", False)
         self._destructive_enabled = not self._read_only and self._truthy(flag)
         # Imported IDs can exist in both stores. Read fallback must not authorize a mem0 mutation.
-        if (problem and self._truthy(self._config.get("hindsight_atomic_delete"))
+        if self._config.get("_config_unreadable") or (
+                problem and self._truthy(self._config.get("hindsight_atomic_delete"))
                 and str(self._config.get("backend") or "mem0").strip().lower() != "mem0"):
             self._destructive_enabled = False
         # Per-key config overrides (all caps/limits tunable via mem0.json)
@@ -2878,6 +2887,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         tool_name = tool_names.current_name(tool_name)
+        if tool_name in ("memory_forget", "memory_delete") and (self._config or {}).get("_config_unreadable"):
+            return tool_error("not applied: the memory config cannot be read")
         # Not offered, but still routable (the manager indexes the tools before initialize() too).
         if self._read_only and tool_name not in ("memory_profile", "memory_search"):
             return tool_error(f"{tool_name}: memory is read-only for this profile. Nothing was changed.")

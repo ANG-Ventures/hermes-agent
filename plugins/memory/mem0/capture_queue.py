@@ -118,23 +118,22 @@ def held_by_delete(ledger: Any, agent_id: str) -> str:
 
 def append_ledger(path: Any, record: Dict[str, Any]) -> None:
     """Append one JSONL record to a destructive ledger (0o600) and fsync."""
-    newfile = not os.path.exists(path)
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
-    try:
-        # Serialize all writers (including outcomes and the queue reaper) across short
-        # writes. Closing the descriptor releases the lock even on an I/O error.
+    # Lock a sidecar across short writes by every writer, including the reaper.
+    # Windows byte-range locks on the ledger itself would block cap readers.
+    with open(str(path) + ".lock", "a+b") as lock:
         if os.name == "nt":
             import msvcrt
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
         else:
             import fcntl
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        if newfile:
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        _append_locked(path, record)
+
+
+def _append_locked(path: Any, record: dict[str, Any]) -> None:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
+    try:
         data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
         # Never truncate a crashed writer's tail or join the next attempt to it.
         if os.lseek(fd, 0, os.SEEK_END):
@@ -149,6 +148,14 @@ def append_ledger(path: Any, record: Dict[str, Any]) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+    # A previous writer may have created the file but died before syncing
+    # its directory entry. Existence alone is not evidence of durability.
+    if os.name == "posix":
+        directory = os.open(os.path.dirname(path) or ".", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 class CaptureQueue:

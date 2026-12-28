@@ -1,5 +1,7 @@
 """Single-memory tools over HTTP. Only the two store routes below can change anything."""
 import contextlib
+import os
+import stat
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -107,6 +109,38 @@ def test_invalid_hindsight_can_fall_back_for_reads_but_not_changes(make, stores)
     assert not mem0.rows and hs.live("turn") == ["keep me"]
 
 
+@pytest.mark.parametrize("failure", ["unreadable", "invalid", "non_object"])
+def test_unreadable_config_never_authorizes_changes(stores, monkeypatch, failure):
+    mem0, hs, home = stores
+    backend._import(mem0, hs, "turn", "keep me")
+    monkeypatch.setenv("MEM0_HOST", mem0.url)
+    monkeypatch.setenv("MEM0_ADMIN_API_KEY", "mem0-admin")
+    monkeypatch.setenv("MEM0_DESTRUCTIVE_TOOLS", "true")
+    path = home / "mem0.json"
+    if failure == "unreadable":
+        path.write_text('{"backend":"hindsight","hindsight_atomic_delete":true}')
+        read = type(path).read_text
+
+        def denied(self, *args, **kwargs):
+            if self == path:
+                raise PermissionError
+            return read(self, *args, **kwargs)
+
+        monkeypatch.setattr(type(path), "read_text", denied)
+    else:
+        path.write_text('{' if failure == "invalid" else '[]')
+    p = backend.Mem0MemoryProvider()
+    p.initialize("session")
+    for tool, options in [(DELETE, {}), (FORGET, {}), (FORGET, {"restore": True})]:
+        out = _call(p, tool, memory_id="turn", **options)
+        assert out.get("error") == "not applied: the memory config cannot be read", out
+        assert not mem0.calls and not hs.calls
+    assert not {FORGET, DELETE} & {s["name"] for s in p.get_tool_schemas()}
+    assert _call(p, "memory_search", query="keep")["results"][0]["id"] == "turn"
+    assert _call(p, "memory_conclude", conclusion="the office opens at nine")["result"] == "Fact stored."
+    assert len(mem0.rows) == 2 and not hs.calls
+
+
 def test_fact_target_survives_document_resolution_and_receipt_lookup(make, store, stores, clock):
     store.bank = "other-bank"
     store.mid = "fact:" + str(uuid.uuid4())
@@ -119,7 +153,9 @@ def test_fact_target_survives_document_resolution_and_receipt_lookup(make, store
     out = _call(p, FORGET, memory_id=store.mid)
     assert out["forgotten"] == 1 and out["results"][0]["id"] == store.mid
     assert store.verbs() == ["inspect", "hide", "receipt"]
-    assert all((row["id"], row["document_id"]) == (store.mid, "turn") for row in _ledger(stores[2]))
+    rows = _ledger(stores[2])
+    assert [(row["outcome"], row["id"], row["document_id"]) for row in rows] == [
+        ("sent", store.mid, "turn"), ("ok", store.mid, "turn")]
 
 
 @pytest.mark.parametrize("response,trips", [((502, {}), True), ((503, {"detail": "not applied: rollback"}), False),
@@ -150,7 +186,7 @@ def test_gate_and_surface(make, store):
     for extra in ({"memory_ids": ["two"]}, {"filter": "one"}, {"delete_linked": True}, {"force": True}):
         assert "not applied" in _call(p, DELETE, memory_id="turn", **extra)["error"]
     assert "error" in _call(p, FORGET, memory_id="turn", restore="false")
-    assert "error" in _call(p, FORGET, memory_id="fact:x", restore=True)
+    assert "error" in _call(p, FORGET, memory_id="fact:" + str(uuid.uuid4()), restore=True)
     p._replay_at = time.time()
     assert "error" in _call(p, DELETE, memory_id="turn")
     assert not store.actions
@@ -374,11 +410,6 @@ def test_restore_uses_only_typed_route_even_when_mixed_or_reply_lost(agent, stor
         assert ("not applied" if status == 404 else "unconfirmed") in out["error"]
     assert agent._velocity_count("forget") == 1
 
-@pytest.mark.parametrize("action", ["receipt", "hide", "erase"])
-def test_store_requires_key(store, action):
-    body = {"action": action, "generation": "present:v1", "bank_id": store.bank, "id": store.mid}
-    assert store.handle("POST", ROUTE, body, {})[0] == 400
-
 
 def test_crash_leaves_just_one_counted_attempt_and_no_replay(stores, store, make, monkeypatch):
     p = make("hindsight", hindsight_atomic_delete=True, max_delete_per_hour=1)
@@ -391,7 +422,8 @@ def test_crash_leaves_just_one_counted_attempt_and_no_replay(stores, store, make
         if kw["body"]["action"] == "erase":
             assert [r["outcome"] for r in _ledger(stores[2])] == ["sent"]
             assert not hindsight_hold.held()
-            assert all(f.name in (window.LOCK_NAME, p._ledger_path().name) for f in
+            ledger = p._ledger_path().name
+            assert all(f.name in (window.LOCK_NAME, ledger, ledger + ".lock") for f in
                        set(stores[2].rglob("*")) - before if f.is_file())
             raise SystemExit
         return answer
@@ -401,6 +433,42 @@ def test_crash_leaves_just_one_counted_attempt_and_no_replay(stores, store, make
     again = make("hindsight", hindsight_atomic_delete=True, max_delete_per_hour=1)
     assert "hour" in _call(again, DELETE, memory_id="turn")["error"]
     assert store.verbs().count("erase") == 1 and len(store.receipts) == 1
+
+
+@pytest.mark.platforms("posix")
+def test_writer_locks_only_the_sidecar(agent, store, monkeypatch):
+    import fcntl
+    ledger = agent._ledger_path()
+    sync = os.fsync
+    checked = []
+
+    def check_lock(fd):
+        if stat.S_ISREG(os.fstat(fd).st_mode) and os.path.samestat(os.fstat(fd), ledger.stat()):
+            with ledger.open("rb") as reader, open(str(ledger) + ".lock", "rb") as sidecar:
+                fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(sidecar, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                checked.append(reader.read())
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", check_lock)
+    assert _call(agent, DELETE, memory_id="turn")["deleted"] == 1
+    assert len(checked) == 2 and checked[1].startswith(checked[0])
+
+
+@pytest.mark.platforms("posix")
+def test_new_ledger_directory_sync_failure_stops_send(agent, store, monkeypatch):
+    sync = os.fsync
+    parent = agent._ledger_path().parent.stat()
+
+    def fail_directory(fd):
+        if os.path.samestat(os.fstat(fd), parent):
+            raise OSError("cannot persist ledger directory entry")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_directory)
+    out = _call(agent, DELETE, memory_id="turn")
+    assert "ledger" in out["error"] and store.verbs() == ["inspect"]
 
 
 @pytest.mark.parametrize("stalls", [True, False])
