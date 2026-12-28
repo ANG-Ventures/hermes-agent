@@ -497,19 +497,20 @@ def test_a_child_of_a_carried_card_keeps_its_studio_history(home, conn, tmp_path
     assert kws.ran_on_studio(conn, child) is True
 
 
-@pytest.mark.parametrize("prune", [False, True])
-def test_a_reader_of_a_dropped_card_is_not_bound_to_the_dropped_host(home, conn, tmp_path, prune):
-    rec.switch(home, workspaces="on")
-    tid, _ = _card(conn, tmp_path)
+@pytest.mark.parametrize("dropped_in", ["off", "shadow", "on"])
+def test_a_reader_of_a_dropped_card_stays_where_the_files_are(home, conn, tmp_path, caplog, dropped_in):
+    """A drop moves the card, not the cards that already read its old directory: that is on the last run's host."""
+    rec.switch(home, workspaces=dropped_in)
+    tid, path = _card(conn, tmp_path)
     _run(conn, tid, POOL)
     reader = kb.create_task(conn, title="reader", assignee="worker")
     with kb.write_txn(conn):
-        conn.execute("UPDATE tasks SET workspace_of = ? WHERE id = ?", (tid, reader))
-    assert kbw.resolve_bind(conn, reader) == (tid, POOL)
-    if prune:
-        _forget(conn, "worker_allocated")
+        conn.execute("UPDATE tasks SET workspace_of = ?, workspace_path = ? WHERE id = ?", (tid, path, reader))
     assert kcont.drop_origin(conn, tid, actor="op", files=[])
-    assert kbw.resolve_bind(conn, reader) == (tid, None)
+    for mode in ("off", "shadow", "on"):
+        rec.switch(home, workspaces=mode)
+        assert kbw.resolve_bind(conn, reader) == (tid, POOL), mode
+    assert not _mismatches(caplog)
     _run(conn, tid, OTHER)
     assert kbw.resolve_bind(conn, reader) == (tid, OTHER)
 

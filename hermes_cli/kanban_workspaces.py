@@ -496,14 +496,6 @@ def ran_on_studio(conn: sqlite3.Connection, task_id: str) -> Any:
     return False
 
 
-def starts_afresh(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Whether the card was given a new directory (a drop, a transfer) that no run has worked in yet: the host of its
-    last run holds the old one."""
-    path = _key(_where(conn, task_id)[0] or "")
-    here = [w for w in _own(conn, task_id) if w.path == path and w.state not in ("moved", "gone")]
-    return [(w.host, w.holder_run_id) for w in here] == [(STUDIO, None)]
-
-
 def _say(conn: sqlite3.Connection, key: str, field: str, text: str) -> None:
     from hermes_cli.kanban_db_connect import _main_db_file
 
