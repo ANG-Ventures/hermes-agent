@@ -98,7 +98,7 @@ def warm_shared_transport(base_url: str) -> None:
     ``SSL_CERT_FILE``): the transport is keyed by it, so any other value would warm one no turn uses."""
     from agent.model_metadata_http import resolve_verify
     from agent.process_bootstrap import build_keepalive_http_client
-    build_keepalive_http_client(base_url, verify=resolve_verify(base_url))
+    build_keepalive_http_client(base_url, verify=resolve_verify(base_url))  # lane-door: ok -- opens no connection
 
 
 def finish_boot_warmup() -> None:

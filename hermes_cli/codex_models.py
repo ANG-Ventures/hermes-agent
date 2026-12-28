@@ -192,14 +192,14 @@ def _fetch_models_from_api(access_token: str, base_url: Optional[str] = None) ->
         catalog_base = (base_url or "").strip().rstrip("/") or _codex_base_url()
         if not _codex_catalog_probe_allowed(access_token, catalog_base):
             return []
-        import httpx
+        from agent.fork_ext import lane_door
         # The per-account catalog needs ChatGPT-Account-ID (else ``{"models":[]}`` with HTTP 200
         # masquerades as "no models") and, for residency-enforced workspaces, the residency header.
         from agent.codex_headers import codex_account_headers
         headers = {"Authorization": f"Bearer {access_token}", **codex_account_headers(access_token)}
         from agent.model_metadata import fetch_codex_catalog_entries
         entries, _status = fetch_codex_catalog_entries(
-            lambda url: httpx.get(url, headers=headers, timeout=10), base_url=catalog_base)
+            lambda url: lane_door.get(url, headers=headers, timeout=10), base_url=catalog_base)
     except Exception as exc:
         logger.debug("Failed to fetch Codex models from API: %s", exc)
         return []

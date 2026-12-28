@@ -87,7 +87,7 @@ jobs:
         run: >-
           just check ${{ inputs.event_name == 'pull_request' && '--changed --base HEAD^1' || '--full' }}
           --only ${{ inputs.python
-            && 'footguns,config-writers,os-marker-fakes,desktop-design-tokens,detached-spawns,config-readers,install-root,backend-imports,dotenv-readers,profile-create-entry,tool-discovery,packaged-imports,shims'
+            && 'footguns,config-writers,os-marker-fakes,desktop-design-tokens,detached-spawns,config-readers,install-root,backend-imports,dotenv-readers,lane-door,profile-create-entry,tool-discovery,packaged-imports,shims'
             || 'desktop-design-tokens' }}
 
       # ── Fork-only static guards (blocking unless a step says report only, python lane) ─────

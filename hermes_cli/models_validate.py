@@ -897,10 +897,17 @@ def validate_requested_model(
 
     if not requested:
         return _reject("Model name cannot be empty.")
+    from agent.fork_ext.relay_headers import LoopbackLaneRefused, naming_route, require_loopback_lane
+    try:  # before any branch sends the key to the endpoint's listing
+        if base_url:
+            require_loopback_lane(base_url, provider)
+    except LoopbackLaneRefused as exc:
+        return _reject(str(exc))
     req = _Request(requested, lookup, provider, normalized, api_key, base_url, api_mode, headers)
-    for gate, branch in _LADDER:
-        if gate(req):
-            verdict = branch(req)
-            if verdict is not None:
-                return verdict
+    with naming_route(provider, base_url=base_url):
+        for gate, branch in _LADDER:
+            if gate(req):
+                verdict = branch(req)
+                if verdict is not None:
+                    return verdict
     raise AssertionError("unreachable: _validate_catalog_fallback always decides")

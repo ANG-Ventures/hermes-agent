@@ -432,13 +432,13 @@ class OpenAICompatibleVideoGenProvider(VideoGenProvider):
 
         # Env-only-proxy httpx client: a macOS system proxy (ExceptionsList invisible to httpx)
         # must not swallow a local/custom ``<NAME>_BASE_URL`` (#64888).
-        from agent.process_bootstrap import build_keepalive_http_client
+        from agent.fork_ext import lane_door
 
         client_kwargs: dict[str, Any] = {"api_key": self._api_key(), "base_url": self._base_url()}
-        http_client = build_keepalive_http_client(client_kwargs["base_url"])
+        http_client = lane_door.openai_http_client(client_kwargs["base_url"])
         if http_client is not None:
             client_kwargs["http_client"] = http_client
-        client = admit_model_client(openai.OpenAI(**client_kwargs))
+        client = admit_model_client(lane_door.sdk_client(openai.OpenAI, **client_kwargs))
         try:
             try:
                 video = self._create_and_poll(client, call_kwargs)
