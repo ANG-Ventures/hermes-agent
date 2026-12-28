@@ -36,7 +36,7 @@ import psutil
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
+from typing import Any, BinaryIO, Callable, Iterable, Mapping, Optional, Sequence, Union
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from hermes_cli.kanban_lazy import Module
 _kbd = Module("hermes_cli.kanban_db_dispatch")
@@ -72,6 +72,7 @@ from hermes_cli.kanban_review_schema import REQUIRED_REVIEW_LENSES as _REVIEW_LE
 from hermes_cli.kanban_review_schema import HEAD_SHA_PATTERN as _HEAD_SHA_PATTERN
 from hermes_cli.kanban_review_schema import validate_v2_fields as _validate_review_v2
 from hermes_cli import kanban_review_schema as _review_schema
+from hermes_cli import kanban_attachment_files as _files
 from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli import kanban_event_status as _kes
 from hermes_cli import kanban_orphan_scan
@@ -80,6 +81,7 @@ from hermes_cli import kanban_records as _krec
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
+from hermes_cli.kanban_attachment_files import AttachmentTooLarge
 from hermes_cli.kanban_identity import audit_author, harness_made, harness_of
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
@@ -9404,11 +9406,6 @@ def list_comments_after(
 # (defined near the top of this file) — one constant shared by the dashboard
 # HTTP endpoint, the agent toolset, and the CLI so the limit cannot drift
 # between surfaces.
-class AttachmentTooLarge(ValueError):
-    """Attachment over the size cap. A ``ValueError`` so generic 400 handlers
-    still catch it while the tool/CLI can give a 413-style message."""
-
-
 def _safe_attachment_name(raw: str) -> str:
     """Client filename -> safe basename: strip directories (both separators),
     control chars and leading dots (no dotfiles, no traversal); ValueError when
@@ -9419,17 +9416,6 @@ def _safe_attachment_name(raw: str) -> str:
     if not name:
         raise ValueError("invalid attachment filename")
     return name[:200]
-
-
-def _collision_free_path(dest_dir: Path, safe_name: str) -> Path:
-    """``foo.pdf`` -> ``foo.pdf``, ``foo (1).pdf``, ... first one that doesn't exist."""
-    stem, dot, ext = safe_name.partition(".")
-    candidate = safe_name
-    n = 1
-    while (dest_dir / candidate).exists():
-        candidate = f"{stem} ({n}){dot}{ext}"
-        n += 1
-    return dest_dir / candidate
 
 
 def store_attachment_bytes(
@@ -9444,25 +9430,46 @@ def store_attachment_bytes(
     if max_bytes is None:
         max_bytes = KANBAN_ATTACHMENT_MAX_BYTES
     if len(data) > max_bytes:
-        raise AttachmentTooLarge(f"attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
+        raise AttachmentTooLarge(max_bytes)
     safe_name = _safe_attachment_name(filename)
     dest_dir = task_attachments_dir(task_id, board=board)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = _collision_free_path(dest_dir, safe_name)
-    dest_path.write_bytes(data)
+    dest_path = _files.write_new(dest_dir, safe_name, data)
+    return _record_new_file(conn, task_id, dest_path, len(data), content_type, uploaded_by)
+
+
+async def store_attachment_upload(
+    conn: sqlite3.Connection, task_id: str, upload: Any, dest_dir: Path, safe_name: str, *,
+    content_type: Optional[str] = None, uploaded_by: Optional[str] = None,
+) -> int:
+    """:func:`store_attachment_bytes` for a streamed upload into a directory the caller checked."""
+    dest_path, size = await _files.write_upload(upload, dest_dir, safe_name, KANBAN_ATTACHMENT_MAX_BYTES)
+    return _record_new_file(conn, task_id, dest_path, size, content_type, uploaded_by)
+
+
+def _record_new_file(
+    conn: sqlite3.Connection, task_id: str, path: Path, size: int, content_type: Optional[str],
+    uploaded_by: Optional[str],
+) -> int:
+    """The row of a file this call created. Without a row (most commonly: no such task) the file goes too."""
     try:
-        if dest_path.read_bytes() != data:
-            raise OSError("attachment write verification failed: stored bytes differ from input")
         return add_attachment(
-            conn, task_id, filename=dest_path.name, stored_path=str(dest_path.resolve()),
-            content_type=content_type, size=len(data), uploaded_by=uploaded_by,
+            conn, task_id, filename=path.name, stored_path=str(path.resolve()),
+            content_type=content_type, size=size, uploaded_by=uploaded_by,
         )
-    except Exception:
-        # Don't leave an orphan blob if the metadata insert fails (most
-        # commonly: the task id doesn't exist).
-        with contextlib.suppress(OSError):
-            dest_path.unlink(missing_ok=True)
+    except BaseException:
+        _files.discard(_without_row(conn, (path,)))
         raise
+
+
+def _without_row(conn: sqlite3.Connection, paths: Iterable[Path]) -> list[Path]:
+    """The files no attachment row names. ``write_txn`` can raise after its COMMIT, so an exception alone does not say
+    the row is gone; when the board cannot be read, none is returned and the files stay."""
+    try:
+        return [path for path in paths if conn.execute(
+            "SELECT 1 FROM task_attachments WHERE stored_path = ?", (str(path.resolve()),)).fetchone() is None]
+    except sqlite3.Error:
+        return []
 
 
 def add_attachment(
@@ -12735,7 +12742,7 @@ def complete_task(
             # The card's Intent block into its own PR bodies before the ready flip (t_deee5435);
             # None when KANBAN_PR_INTENT/KANBAN_HANDOFF_PR_INTENT=0. Never raises.
             from hermes_cli import kanban_pr_intent as _intent
-            intent_fn = _intent.applier_for_task(conn, task_id, summary, metadata)
+            intent_fn, intent_due = _intent.for_handback(conn, task_id, summary, metadata, armable, result)
             # The handback's proof as a `worker-proof` PR artifact pinned to the handback head (t_3e0a8bd2);
             # None when KANBAN_PR_PROOF/KANBAN_HANDOFF_PR_PROOF=0. Never raises; once per (PR, head).
             from hermes_cli import kanban_pr_proof as _proof
@@ -12748,7 +12755,7 @@ def complete_task(
                     out = _fresh.check(
                         refs, task_id=task_id, allow_arm=allow_arm, armable=armable,
                         draft_ok=draft_ok is not None, flipped=dict(flip_records),
-                        intent=intent_fn, proof=proof_fn,
+                        intent=intent_fn, intent_due=intent_due, proof=proof_fn,
                         hold_plan=lambda drafts, held: _mh.plan(
                             drafts, kind=_mh.normalize_kind(draft_kind), held=held, why=draft_ok, task_id=task_id,
                             own_keys=armable | {f"{r.repo}#{r.number}" for r in branch_owned_prs}),
@@ -13522,12 +13529,12 @@ def _persist_scratch_completion_artifacts(
         dest: Optional[Path] = None
         try:
             attachment_dir.mkdir(parents=True, exist_ok=True)
-            dest = _unique_attachment_path(attachment_dir, resolved_src.name, used_destinations)
-            _copy_capped(resolved_src, dest, artifact)
+            dest, out = _files.create_new(functools.partial(
+                _files.unique_attachment_path, attachment_dir, resolved_src.name, used_destinations))
+            with out:
+                _copy_capped(resolved_src, out, artifact)
         except Exception as exc:
-            if dest is not None:
-                with contextlib.suppress(OSError):
-                    dest.unlink(missing_ok=True)
+            _files.discard(() if dest is None else (dest,))
             _discard_copies()
             if isinstance(exc, ArtifactPreservationError):
                 raise
@@ -13549,16 +13556,14 @@ def _persist_scratch_completion_artifacts(
 def _discard_staged_copies(copies: Iterable[Path], attachment_dir: Path) -> None:
     """Remove staged attachment copies whose DB rows never committed; a leaked
     copy would make the retry stage ``name_1.ext`` next to an orphan."""
-    for copied in copies:
-        with contextlib.suppress(OSError):
-            Path(copied).unlink(missing_ok=True)
+    _files.discard(copies)
     with contextlib.suppress(OSError):
         attachment_dir.rmdir()
 
 
-def _copy_capped(src: Path, dest: Path, artifact: str) -> None:
+def _copy_capped(src: Path, destination_file: BinaryIO, artifact: str) -> None:
     """Chunked copy that aborts if the file grows past the attachment cap mid-copy."""
-    with src.open("rb") as source_file, dest.open("xb") as destination_file:
+    with src.open("rb") as source_file:
         copied = 0
         while chunk := source_file.read(1024 * 1024):
             copied += len(chunk)
@@ -13687,18 +13692,6 @@ def _insert_completion_attachment(
         (task_id, filename, stored_path, size, uploaded_by, created_at),
     )
     _append_event(conn, task_id, "attached", {"filename": filename, "size": size, "by": uploaded_by})
-
-
-def _unique_attachment_path(directory: Path, filename: str, used: set[Path]) -> Path:
-    """Return a non-conflicting path under ``directory`` for ``filename``."""
-    safe_name = Path(filename).name or "artifact"
-    stem, suffix = Path(safe_name).stem or "artifact", Path(safe_name).suffix
-    candidate = directory / safe_name
-    idx = 1
-    while candidate in used or candidate.exists():
-        candidate = directory / f"{stem}_{idx}{suffix}"
-        idx += 1
-    return candidate
 
 
 def edit_task(
@@ -15823,7 +15816,7 @@ def request_review(
         return result
     except Exception:
         if staged_copies:
-            _discard_staged_copies(staged_copies, staged_copies[0].parent)
+            _discard_staged_copies(_without_row(conn, staged_copies), staged_copies[0].parent)
         raise
 
 

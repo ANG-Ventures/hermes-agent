@@ -813,7 +813,7 @@ def test_the_host_gate_judges_every_call_but_the_boards_whatever_the_profile_mat
 
 def test_the_whole_env_file_is_sent_and_board_authority_is_not(card, home, monkeypatch):
     profile = home / "profiles" / "alpha"
-    (profile / ".env").write_text("SOME_TOOL_KEY=v1\nCLAUDE_ALR_KEY=v2\nKANBAN_OPERATOR_TOKEN=no\n", encoding="utf-8")
+    (profile / ".env").write_text("SOME_TOOL_KEY=v1\nCLAUDE_ALR_KEY=v2\nKANBAN_OPERATOR_TOKEN=no\nHERMES_REAL_HOME=/x\n", encoding="utf-8")
     (profile / "auth.json").write_text("{}", encoding="utf-8")
     monkeypatch.setenv("HERMES_KANBAN_LINEAGE", f"{card}:1")
     env, secrets = stub_mod.loop_env(profile)
@@ -821,7 +821,7 @@ def test_the_whole_env_file_is_sent_and_board_authority_is_not(card, home, monke
     assert secrets == ["CLAUDE_ALR_KEY", "SOME_TOOL_KEY"]             # the env file's names, none of the card's own
     assert env["TERMINAL_ENV"] == "local"
     assert not {"KANBAN_OPERATOR_TOKEN", "HERMES_KANBAN_OWNER_PID", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_DB",
-                "HERMES_KANBAN_CLAIM_LOCK", "HERMES_KANBAN_LINEAGE", "KANBAN_WORKER_PLACEMENT"} & set(env)
+                "HERMES_KANBAN_CLAIM_LOCK", "HERMES_KANBAN_LINEAGE", "KANBAN_WORKER_PLACEMENT", "HERMES_REAL_HOME"} & set(env)
     import io
     import tarfile
     with tarfile.open(fileobj=io.BytesIO(stub_mod.home_tar(profile))) as tar:
