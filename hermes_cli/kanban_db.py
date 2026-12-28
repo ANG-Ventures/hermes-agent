@@ -10327,11 +10327,11 @@ def _spawned_owner_alive(conn, task_id, row, host_prefix):
     ).fetchone()[0]
     # Probe EVERY spawn in the interval, not just the newest: a run stamped
     # twice leaves an older PID that a later dead one must not vouch for.
-    # _set_worker_pid is the only worker_pid writer and always appends this
-    # event in the same txn, so an open run's row pid is covered here too.
+    # ``worker_registered`` is the only record of a worker whose launcher died; one that
+    # lost its claim exits on its own. Both pid writers append their event in the same txn.
     spawns = conn.execute(
         "SELECT id, run_id, payload, created_at FROM task_events "
-        "WHERE task_id = ? AND kind = 'spawned' AND id >= ? "
+        "WHERE task_id = ? AND id >= ? AND (kind = 'spawned' OR kind = 'worker_registered' AND IFNULL(json_extract(payload, '$.claim_lost'), 0) = 0) "
         "AND (run_id = ? OR (run_id IS NULL AND (? IS NULL OR id < ?))) "
         "ORDER BY id DESC",
         (task_id, boundary_id, row["id"], next_claim, next_claim),
@@ -10891,6 +10891,7 @@ def _open_review_run(
         from hermes_cli.kanban_failure_ownership import recheck_for_claim
         if recheck_for_claim(conn, task_id).action != 'claim':
             return None
+    _reclaim_dangling_run(conn, task_id, statuses=("review",), now=now, note="invariant recovery on re-claim")
     cur = conn.execute(
         """
         UPDATE tasks
@@ -17181,16 +17182,14 @@ def promote_task(
 def _reclaim_dangling_run(
     conn: sqlite3.Connection, task_id: str, *, statuses, now: int, note: str,
 ) -> None:
-    """Close a leaked open run before a status flip so the invariant
-    ``current_run_id IS NULL <=> run row terminal`` holds; no-op normally."""
+    """Close a leaked open run before a status flip, also one the card does not point at: the
+    database refuses a second open run (D3-04). No-op normally."""
     placeholders = ", ".join("?" for _ in statuses)
-    stale = conn.execute(
-        f"SELECT current_run_id FROM tasks WHERE id = ? AND status IN ({placeholders})",
-        (task_id, *statuses),
-    ).fetchone()
-    if stale and stale["current_run_id"]:
-        prior = conn.execute("SELECT worker_pid FROM task_runs WHERE id = ?",
-                             (int(stale["current_run_id"]),)).fetchone()
+    for run_id, worker_pid in conn.execute(
+        "SELECT id, worker_pid FROM task_runs WHERE task_id = ? AND ended_at IS NULL "
+        f"AND EXISTS (SELECT 1 FROM tasks WHERE id = ? AND status IN ({placeholders}))",
+        (task_id, task_id, *statuses),
+    ).fetchall():
         conn.execute(
             """
             UPDATE task_runs
@@ -17200,9 +17199,9 @@ def _reclaim_dangling_run(
                    claim_lock = NULL, claim_expires = NULL, worker_pid = NULL
              WHERE id = ? AND ended_at IS NULL
             """,
-            (note, now, int(stale["current_run_id"])),
+            (note, now, run_id),
         )
-        _stamp_no_worker_class(conn, int(stale["current_run_id"]), worker_pid=prior[0] if prior else None)
+        _stamp_no_worker_class(conn, run_id, worker_pid=worker_pid)
 
 
 def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str:
@@ -21643,7 +21642,8 @@ def end_orphaned_terminal_runs(
         "SELECT r.id, r.task_id, r.worker_pid, r.claim_lock, r.started_at, "
         "       r.last_heartbeat_at, r.max_runtime_seconds, r.metadata, "
         "       t.status AS task_status "
-        "FROM task_runs r JOIN tasks t ON t.id = r.task_id "
+        # CROSS JOIN: from the few open runs, not from every closed card (idx_runs_one_open would invite that).
+        "FROM task_runs r CROSS JOIN tasks t ON t.id = r.task_id "
         "WHERE r.ended_at IS NULL AND t.status IN ('done', 'archived')"
     ).fetchall()
     ended: list[int] = []
