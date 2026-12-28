@@ -10,9 +10,12 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import owner_reach
-from gateway.config import Platform
+from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.owner_reach import CALL_AFTER_TEXT_S, TEXT_AFTER_S, TICK_S
-from tests.gateway.test_owner_reach import OWNER, Fleet
+from gateway.platforms.base import BasePlatformAdapter
+from gateway.run import GatewayRunner
+from tests.gateway.test_owner_reach import IDS, OWNER, Fleet
+from tests.waiting import async_wait_until
 
 NOT_ANSWERED = (6, "RESULT: NOT-ANSWERED")
 
@@ -170,6 +173,67 @@ async def test_a_contact_between_the_filing_and_the_new_window_cancels(fleet, co
     await reach.tick("discord is retrying")
     await fleet.run(3600)
     assert fleet.sent == [] and fleet.why()[1:] == [why]
+
+
+class _Discord(BasePlatformAdapter):
+    """Hears ``user_id`` type while the gateway is still connecting."""
+    intake_age = 0.0
+
+    def __init__(self, user_id):
+        super().__init__(PlatformConfig(enabled=True, token="***"), Platform.DISCORD)
+        self.user_id = user_id
+
+    async def connect(self, *, is_reconnect=False):
+        self.note_inbound(self.user_id, "typing_start")
+        return True
+
+    async def disconnect(self):
+        self._mark_disconnected()
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        raise NotImplementedError
+
+    async def get_chat_info(self, chat_id):
+        return {"id": chat_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_id,sent,why", [
+    (OWNER, [], ["owner event: discord typing_start on default"]),
+    ("somebody else", [("text", "A47"), ("call", "A47: Which disk?")], [])])
+async def test_what_he_does_while_the_gateway_connects_cancels(fleet, monkeypatch, user_id, sent, why):
+    """The real ``GatewayRunner.start()`` and ``watch()`` as the new process."""
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(600)
+    monkeypatch.setenv("HERMES_HOME", str(fleet.root))
+    monkeypatch.setattr(owner_reach, "_active", None)
+    monkeypatch.setattr(owner_reach, "configured_owner_ids", lambda: IDS)
+    monkeypatch.setattr(owner_reach, "OwnerReach", lambda *args, **kwargs: fleet.start())
+    runner = GatewayRunner(GatewayConfig(platforms={Platform.DISCORD: PlatformConfig(enabled=True, token="***")},
+                                         sessions_dir=fleet.root / "sessions"))
+    monkeypatch.setattr(runner, "_create_adapter", lambda *_: _Discord(user_id))
+    monkeypatch.setattr(runner, "_start_spawn_background_watchers", lambda: None)
+    assert await runner.start()
+    fleet.clock.now += TICK_S
+    watcher = asyncio.create_task(owner_reach.watch(runner))
+    try:
+        await async_wait_until(lambda: owner_reach._active and owner_reach._active._inbox_seen, timeout=30)
+        await fleet.run(3600)
+    finally:
+        watcher.cancel()
+        await runner.stop()
+    assert fleet.sent == sent and fleet.why() == why
+
+
+@pytest.mark.asyncio
+async def test_a_peer_that_heard_him_before_its_first_tick_still_counts(fleet):
+    """Its early beat must not read as "serves no platform of his", which would let the others send without it."""
+    await _listening(fleet)
+    peer = fleet.start("aegis")
+    peer.saw("telegram", "message")
+    await fleet.settle()
+    assert json.loads(peer._beat_path("aegis").read_text())["serves"] is True
 
 
 @pytest.mark.asyncio

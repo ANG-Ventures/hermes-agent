@@ -185,6 +185,7 @@ class OwnerReach:
         """The owner did something, ``idle`` seconds ago."""
         if platform not in self.owner_ids:
             return
+        self.serves = True  # also before the first tick: a beat without it tells the other gateways not to wait for us
         self._check_clock()
         now = self.clock()
         at = now - idle
@@ -638,6 +639,7 @@ class OwnerReach:
 # ── the gateway's side ──────────────────────────────────────────────────────────────────────────
 
 _active: Optional[OwnerReach] = None
+_unwatched: Optional[OwnerReach] = None  # what ``listen`` made, until ``watch`` takes it over
 _failed: set[str] = set()
 
 
@@ -861,16 +863,33 @@ def _intake(runner: Any, ids: dict[str, frozenset[str]]) -> tuple[str, Optional[
     return "", oldest
 
 
-async def watch(runner: Any) -> None:
-    """Supervised gateway task. A respawn starts empty, like a restart."""
+async def _create() -> Optional[OwnerReach]:
     global _active
     from hermes_constants import get_default_hermes_root, get_process_hermes_home
     ids = await asyncio.to_thread(configured_owner_ids)
     if not ids:
+        return None
+    _active = OwnerReach(get_default_hermes_root(), get_process_hermes_home(), ids,
+                         inbox=await asyncio.to_thread(inbox_reach_enabled))
+    return _active
+
+
+@_hook
+async def listen() -> None:
+    """Before the first adapter connects: what he does while the gateway still starts must cancel too. Nothing is timed
+    or sent before ``watch`` runs."""
+    global _unwatched
+    _unwatched = await _create()
+
+
+async def watch(runner: Any) -> None:
+    """Supervised gateway task. A respawn starts empty, like a restart."""
+    global _unwatched
+    reach, _unwatched = _unwatched, None
+    reach = reach or await _create()
+    if reach is None:
         return
-    reach = _active = OwnerReach(get_default_hermes_root(), get_process_hermes_home(), ids,
-                                 inbox=await asyncio.to_thread(inbox_reach_enabled))
     logger.info("owner reach: on (off switch: %s)", reach.dir / "OFF")
     while runner._running:
-        await reach.tick(*_intake(runner, ids))
+        await reach.tick(*_intake(runner, reach.owner_ids))
         await asyncio.sleep(TICK_S)
