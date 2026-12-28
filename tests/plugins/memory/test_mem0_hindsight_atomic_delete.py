@@ -320,6 +320,24 @@ def test_a_held_delete_outlives_a_busy_store(stores, make, tool):
     assert _close() == 0 and not hs.live("b") and _deletes(hs) == ["a", "b", "b"]
 
 
+def test_a_connection_that_was_never_made_is_not_unknown(stores, make, monkeypatch):
+    """The store went away between the inspection and the change: nothing was sent, so the only copy goes back."""
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    pipe = p._get_capture_pipeline()
+    assert pipe.enqueue_conclude("d", {"text": OLD})
+    inspect = hindsight_backend.HindsightClient.inspect
+
+    def then_down(self, mid):
+        snap = inspect(self, mid)
+        hs.stop()
+        return snap
+    monkeypatch.setattr(hindsight_backend.HindsightClient, "inspect", then_down)
+    out = _call(p, "memory_delete", memory_id="d")
+    assert "was NOT applied" in out["error"] and not out.get("delete_unknown")
+    assert _rows(pipe._queue) == [("pending", OLD)] and p._velocity_count("delete") == 0
+
+
 def test_a_save_that_could_not_be_cancelled_is_not_called_not_found(stores, make, monkeypatch):
     """348138b6bf11, 187c81e3247a. The store has nothing, and this machine's queue is locked."""
     _, hs, home = stores

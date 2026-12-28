@@ -492,6 +492,8 @@ class HindsightClient(_DirectRestMem0Client):
         except Exception as e:
             if getattr(e, "rejected", False) or getattr(e, "not_applied", False):
                 raise
+            if isinstance(getattr(e.__cause__, "reason", None), (ConnectionRefusedError, socket.gaierror)):
+                raise NotApplied("not applied: no connection to the store") from e
             return self.lookup(mid, mark)
 
     def atomic(self, mid, action, reserve, limits, **terms):
@@ -504,14 +506,16 @@ class HindsightClient(_DirectRestMem0Client):
             reserve(mark, *rest)
             sent.append(mark)
         while True:
+            if is_interrupted():   # the caller was already told that the call is cancelled
+                raise NotApplied("not applied: the call was stopped")
             began = time.monotonic()
             try:
                 return self._atomic_now(mid, action, key, once, **terms)
             except Busy:
                 if limits["wait"] <= 0 or sent and not limits["resend"]:
                     raise
-            time.sleep(pause)
-            pause *= 2   # each try that is sent writes a ledger line
+            time.sleep(min(pause, max(limits["wait"], _DELETE_POLL_S)))
+            pause = min(pause * 2, 4.0)   # each try that is sent writes a ledger line
             limits["wait"] -= time.monotonic() - began
 
     def _atomic_now(self, mid, action, key, reserve, **terms):
@@ -550,6 +554,8 @@ class HindsightClient(_DirectRestMem0Client):
 
     def _release(self, doc: str, until: float, *, keep: bool) -> bool:
         """Put the held save back, or cancel it. False: that could not be done, and the save stays held, never sent."""
+        if not until:
+            return False
         try:
             return bool(self._on_queue(doc, ("UPDATE capture_queue SET status='pending', leased_until=NULL, model_verdict=NULL" if keep
                                              else "DELETE FROM capture_queue")
