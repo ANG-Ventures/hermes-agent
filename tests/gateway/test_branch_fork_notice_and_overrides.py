@@ -98,7 +98,7 @@ def _set_parent_overrides(runner, store, key, *, reasoning=True, model=True):
     if reasoning:
         assert entry.reasoning_override == {"enabled": True, "effort": "xhigh"}
     if model:
-        assert entry.model_override_identity["model"] == "claude-fable-5-1"
+        assert store.get_model_override(key)["model"] == "claude-fable-5-1"
 
 
 # ----------------------------------------------------------------------------- flags
@@ -205,18 +205,18 @@ async def test_branch_child_inherits_reasoning_and_model_overrides(store):
     child = store.entry_for(child_key)
     # Store entry (survives a restart) ...
     assert child.reasoning_override == {"enabled": True, "effort": "xhigh"}
-    assert child.model_override_identity["model"] == "claude-fable-5-1"
-    assert child.model_override_identity["provider"] == "claude-alr"
-    # ... AND the live maps the first child turn reads.
+    pin = store.get_model_override(child_key)
+    assert (pin["model"], pin["provider"]) == ("claude-fable-5-1", "claude-alr")
+    # ... AND what the first child turn reads.
     assert runner._session_reasoning_overrides[child_key] == {"enabled": True, "effort": "xhigh"}
-    assert runner._session_model_overrides[child_key]["model"] == "claude-fable-5-1"
-    assert runner._session_model_overrides[child_key]["api_key"] == "resolved-key"
+    model, runtime = runner._resolve_session_agent_runtime(session_key=child_key, user_config={})
+    assert (model, runtime["api_key"]) == ("claude-fable-5-1", "resolved-key")
     assert runner._resolved_effort_label(session_key=child_key) == "xhigh"
     # The reply names what was inherited, so a drop is visible.
     assert "claude-fable-5-1" in reply and "xhigh" in reply
     # The parent keeps its own overrides.
     assert runner._resolved_effort_label(session_key=parent_key) == "xhigh"
-    assert store.entry_for(parent_key).model_override_identity["model"] == "claude-fable-5-1"
+    assert store.get_model_override(parent_key)["model"] == "claude-fable-5-1"
 
 
 @pytest.mark.asyncio
@@ -234,7 +234,7 @@ async def test_branch_inherited_overrides_persist_in_store_file(store):
     child = reloaded.entry_for(build_session_key(_thread_source()))
     assert child is not None
     assert child.reasoning_override == {"enabled": True, "effort": "xhigh"}
-    assert child.model_override_identity["model"] == "claude-fable-5-1"
+    assert reloaded.get_model_override(build_session_key(_thread_source()))["model"] == "claude-fable-5-1"
 
 
 @pytest.mark.asyncio
@@ -249,8 +249,7 @@ async def test_branch_unresolvable_model_is_not_inherited_and_not_claimed(store)
     reply = await runner._handle_branch_command(MessageEvent(text="/fork idea", source=source))
 
     child_key = build_session_key(_thread_source())
-    assert store.entry_for(child_key).model_override_identity is None
-    assert child_key not in runner._session_model_overrides
+    assert runner._session_model_override(child_key) is None
     assert "claude-fable-5-1" not in reply
     # Reasoning still comes across: it needs no credential.
     assert store.entry_for(child_key).reasoning_override == {"enabled": True, "effort": "xhigh"}
@@ -292,7 +291,7 @@ async def test_branch_fresh_yields_no_overrides(store):
 
     child_key = build_session_key(_thread_source())
     child = store.entry_for(child_key)
-    assert child.reasoning_override is None and child.model_override_identity is None
+    assert child.reasoning_override is None and store.get_model_override(child_key) is None
     assert child_key not in runner._session_reasoning_overrides
     assert child_key not in runner._session_model_overrides
     assert runner._resolved_effort_label(session_key=child_key) == "medium"
@@ -314,7 +313,7 @@ async def test_branch_fresh_here_drops_overrides_on_the_shared_key(store):
 
     assert key not in runner._session_reasoning_overrides
     assert key not in runner._session_model_overrides
-    assert store.entry_for(key).model_override_identity is None
+    assert store.get_model_override(key) is None
     assert runner._resolved_effort_label(session_key=key) == "medium"
 
 
@@ -330,7 +329,7 @@ async def test_branch_parent_without_overrides_yields_none_and_reply_claims_none
 
     child_key = build_session_key(_thread_source())
     child = store.entry_for(child_key)
-    assert child.reasoning_override is None and child.model_override_identity is None
+    assert child.reasoning_override is None and store.get_model_override(child_key) is None
     assert child_key not in runner._session_reasoning_overrides
     assert child_key not in runner._session_model_overrides
     assert "Inherits" not in reply and "reasoning" not in reply.lower()

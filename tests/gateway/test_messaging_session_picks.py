@@ -201,14 +201,18 @@ async def test_a_cold_model_pick_resolves_against_the_chats_saved_provider(tmp_p
     runner, _source, route, viewer, root, fences = await _compressed_chat(tmp_path)
     saved = {'model': 'saved-model', 'provider': 'custom', 'base_url': 'http://127.0.0.1:9/v1'}
     runner.session_store.set_model_override(route, saved)
-    assert runner._session_model_override(route) is None  # on disk only, as after a restart
+    assert runner._held_model_override(route) is None  # in the pin store only, as after a restart
+    # The pin keeps no endpoint: the provider's own config gives it back on every use.
+    monkeypatch.setattr(runner, '_reresolve_model_override_credentials',
+                        lambda pin: {**pin, 'base_url': saved['base_url'], 'api_key': 'k'})
     try:
         picked = await viewer.dispatch(_mutate(root, fences, 'model', {'model': 'picked'}, 'cold-pick'))
 
         assert picked.get('result', {}).get('model') == 'picked', picked
         assert (seen['current_provider'], seen['current_base_url']) == ('custom', 'http://127.0.0.1:9/v1'), seen
         stored = runner.session_store.get_model_override(route)
-        assert (stored['model'], stored['provider'], stored['base_url']) == ('picked', 'custom', 'http://127.0.0.1:9/v1')
+        assert (stored['model'], stored['provider']) == ('picked', 'custom')
+        assert runner._session_model_choice(route)['base_url'] == 'http://127.0.0.1:9/v1'
     finally:
         await viewer.close()
         runner.session_store.close_all_db_handles()

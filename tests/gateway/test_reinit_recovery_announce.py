@@ -432,7 +432,6 @@ class TestManualSwitchStamp:
         store._entries[key] = _entry(key)
         runner.session_store.entry_for = lambda k: store._entries.get(k)
         runner.session_store.persist = lambda: None
-        runner._model_override_is_persistable = lambda o: None
         runner._set_session_model_override(key, {"model": FABLE[1], "provider": FABLE[0]})
         assert runner._override_target_just_changed.get(key) is True
 

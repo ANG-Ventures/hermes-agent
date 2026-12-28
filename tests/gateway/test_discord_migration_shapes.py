@@ -21,11 +21,11 @@ def test_legacy_aliases_converge_to_live_key(tmp_path, kind, backend, origin_pre
     legacy = "agent:main:discord:channel:123:456"
     pin = {"model": "pinned", "provider": "openrouter"}
     older = SessionEntry(session_key=canonical, session_id="older", created_at=now,
-                         updated_at=now, origin=live if origin_present else None, model_override=pin)
+                         updated_at=now, origin=live if origin_present else None)
     newer = SessionEntry(session_key=legacy, session_id="newer", created_at=now,
                          updated_at=now + timedelta(seconds=1),
                          origin=SessionSource(platform=Platform.DISCORD, chat_id="123", chat_type="channel", user_id="456") if origin_present else None)
-    data = {canonical: older.to_dict(), legacy: newer.to_dict()}
+    data = {canonical: {**older.to_dict(), "model_override": pin}, legacy: newer.to_dict()}  # an older version's row
     (tmp_path / "sessions.json").write_text(json.dumps(data))
     db = open_persistence(profile_scope(home=tmp_path)) if backend == "sqlite" else None
     if db:
@@ -40,7 +40,7 @@ def test_legacy_aliases_converge_to_live_key(tmp_path, kind, backend, origin_pre
     store.migrate_discord_session_keys({"123": kind})
     assert {entry.session_key for entry in store.snapshot_entries()} == {canonical}
     assert store.entry_for(canonical).session_id == "newer"
-    assert store.entry_for(canonical).model_override == pin
+    assert store.get_model_override(canonical) == pin
     assert store.get_or_create_session(live).session_key == canonical
     restored = SessionStore(tmp_path, GatewayConfig())
     restored._db = db

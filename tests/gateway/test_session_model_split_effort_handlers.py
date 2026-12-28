@@ -72,7 +72,7 @@ async def test_model_and_effort_asked_for_both_change(tmp_path, monkeypatch):
     await _wait_for(lambda: h.sent_with(_switched("gpt-5.5")), "the /model confirmation")
     await _wait_for(lambda: _effort(h) == "high", "the /reasoning high to land")
     await _drained(h)
-    assert h.runner._session_model_overrides[h.key()]["model"] == "gpt-5.5"
+    assert h.runner._session_model_override(h.key())["model"] == "gpt-5.5"
     assert not h.sent_with(REFUSED)
 
 
@@ -84,6 +84,6 @@ async def test_an_effort_the_user_did_not_ask_for_leaves_effort_untouched(tmp_pa
     assert "--reasoning high" in result["out"]["model"]["dropped"], result
     await _wait_for(lambda: h.sent_with(_switched("gpt-5.5")), "the /model confirmation")
     await _drained(h)
-    assert h.runner._session_model_overrides[h.key()]["model"] == "gpt-5.5"
+    assert h.runner._session_model_override(h.key())["model"] == "gpt-5.5"
     assert _effort(h) == "low"
     assert not h.sent_with(REFUSED)

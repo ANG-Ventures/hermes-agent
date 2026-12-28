@@ -169,6 +169,9 @@ async def test_typed_model_switch_probe_runs_off_the_event_loop(_home, monkeypat
         def entry_for(self, key):
             return self.entry
 
+        def set_model_override(self, key, override):
+            return True  # pinned: the switch then checks that the pin alone rebuilds the route
+
         def persist(self):
             pass
 
@@ -185,13 +188,13 @@ async def test_typed_model_switch_probe_runs_off_the_event_loop(_home, monkeypat
 
     hb = asyncio.create_task(_heartbeat())
     try:
-        result = await runner._handle_model_command(_event("/model fable-5-1 --provider claude-bpx-9"))
+        result = await runner._handle_model_command(_event("/model fable-5-1 --provider claude-bpx-9 --session"))
     finally:
         stop.set()
         await hb
 
     assert result is not None
-    assert probe_threads, "the persistence probe was never exercised"
+    assert probe_threads, "the credential re-resolve was never exercised"
     assert all(t != loop_thread for t in probe_threads), (
         "credential re-resolve (-> validate_requested_model -> fetch_api_models) ran ON the loop"
     )

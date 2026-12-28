@@ -38,7 +38,7 @@ def test_clear_chat_pin_is_visible_to_already_open_store(tmp_path):
     second = make_store(tmp_path)
     second._ensure_loaded()
     assert second.lookup_persisted_route_identity(entry.session_key).state == "valid"
-    first.clear_model_route_override(entry.session_key)
+    first.set_model_override(entry.session_key, None)
     assert second.lookup_persisted_route_identity(entry.session_key).state == "absent"
 
 
@@ -69,7 +69,7 @@ def test_legacy_channel_wake_resolves_pinned_runtime(tmp_path, monkeypatch):
     )
     assert model == PIN["model"]
     assert runtime["provider"] == PIN["provider"]
-    runner.session_store.clear_model_route_override(entry.session_key)
+    runner.session_store.set_model_override(entry.session_key, None)
     model, _ = runner._resolve_session_agent_runtime(
         user_config={"model": {"default": "unpinned-model", "provider": "openrouter"}},
         source=wake, session_key=wake_entry.session_key,

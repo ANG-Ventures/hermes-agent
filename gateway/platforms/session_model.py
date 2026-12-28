@@ -1,5 +1,6 @@
 """Credential-free adapter results; raw picker inputs remain inside core."""
 
+import logging
 from contextlib import contextmanager, nullcontext
 from copy import copy, deepcopy
 from typing import TYPE_CHECKING, TypedDict
@@ -9,6 +10,8 @@ from gateway.channel_pin import pin_drops
 
 if TYPE_CHECKING:
     from gateway.session import SessionSource
+
+logger = logging.getLogger(__name__)
 
 
 class SessionModelSettings(TypedDict):
@@ -44,16 +47,27 @@ class SessionModelPickerProvider(TypedDict):
     is_current: bool
 
 
+def declared_endpoint(cfg, provider):
+    """The endpoint config.yaml or the provider registry declares for *provider*: what a pinned choice, which
+    stores none, runs on. No credential is resolved."""
+    from hermes_cli.config import get_compatible_custom_providers
+    from hermes_cli.providers import resolve_provider_full
+    try:
+        row = resolve_provider_full(provider, cfg.get("providers"), get_compatible_custom_providers(cfg))
+    except Exception:
+        logger.debug("Provider %s could not be looked up", provider, exc_info=True)
+        return ""
+    return str(getattr(row, "base_url", "") or "")
+
+
 def _resolve_session_model_settings(runner, source, cfg):
     """Resolve raw presentation inputs only; no session allocation or runtime preparation."""
     model_cfg = cfg.get("model") or {}
     if not isinstance(model_cfg, dict):
         model_cfg = {"default": model_cfg}
     key = runner._session_key_for_source(source)
-    # A restart leaves the persisted /model pick unloaded until the next turn; read it, never rehydrate.
-    store = getattr(runner, "session_store", None)
     channel = runner._channel_override_for(source)
-    override = runner._session_model_override(key) or (store and store.get_model_override(key)) or {}
+    override = runner._session_model_override(key) or {}
     if pin_drops(channel, override):
         override = {}
     defaults = {
@@ -66,6 +80,9 @@ def _resolve_session_model_settings(runner, source, cfg):
             model=channel.model or defaults["model"],
             provider=channel.provider or defaults["provider"],
         )
+    provider = override.get("provider")
+    if provider and provider != defaults["provider"] and "base_url" not in override:
+        defaults["base_url"] = declared_endpoint(cfg, provider) or defaults["base_url"]
     result = {field: str(override.get(field) or default).strip() for field, default in defaults.items()}
     return {"session_key": key, **result}
 

@@ -308,19 +308,19 @@ async def test_failed_global_cleanup_keeps_new_identity_persisted(tmp_path, monk
     h.db.release.set()
     await h.adapter.handle_message(_ev("/model model-B"))
     await _drained(h)
-    real_clear = h.runner.session_store.clear_model_route_override
+    real_set = h.runner.session_store.set_model_override
 
-    def fail_clear(key):
-        raise OSError("clear failed")
+    def fail_clear(key, override):
+        if override is None:
+            raise OSError("clear failed")
+        return real_set(key, override)
 
-    monkeypatch.setattr(h.runner.session_store, "clear_model_route_override", fail_clear)
+    monkeypatch.setattr(h.runner.session_store, "set_model_override", fail_clear)
     await h.adapter.handle_message(_ev("/model model-A --global"))
     await _drained(h)
     assert h.sent_with(FOLLOWUP)
-    entry = h.runner.session_store.entry_for(h.key())
-    assert entry.model_override_identity["model"] == "model-A"
     assert h.runner.session_store.get_model_override(h.key())["model"] == "model-A"
-    monkeypatch.setattr(h.runner.session_store, "clear_model_route_override", real_clear)
+    monkeypatch.setattr(h.runner.session_store, "set_model_override", real_set)
 
 
 
