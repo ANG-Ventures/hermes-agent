@@ -1,0 +1,55 @@
+"""Where a ``/kanban`` was typed: a terminal, a gateway chat or the browser web chat.
+
+Some flags are the operator's and are refused to a chat sender. Each refusal used to read the process it ran
+in, and with the board on another computer that process is a plain one on the board's home: neither a gateway
+nor a web chat, so every such flag passed. The asking side now says which surface the text came from
+(:func:`slash_surface`) and the home runs it as that surface (:func:`forwarded_slash`). The claim can only
+narrow what the call may do: a terminal claims nothing.
+"""
+from __future__ import annotations
+
+import contextvars
+from typing import Optional
+
+# Set by ``kanban.run_slash`` for a ``/kanban`` typed in the CLI or TUI (never
+# the gateway, which is classified first). Not ``HERMES_INTERACTIVE``: agent
+# subprocesses (-q runs, workers) inherit that env flag.
+HAND_TYPED_SLASH: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "kanban_hand_typed_slash", default=False
+)
+# Set on the board's home while it runs a ``/kanban`` that a gateway chat on another computer sent there.
+FORWARDED_GATEWAY_SLASH: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "kanban_forwarded_gateway_slash", default=False
+)
+GATEWAY, WEB_CHAT = "gateway", "web_chat"
+
+
+def slash_surface() -> Optional[str]:
+    """The surface of a ``/kanban`` being run in this process: ``gateway``, ``web_chat`` or None (a terminal)."""
+    from hermes_cli import kanban, kanban_db as kb
+    if kb._process_is_gateway():
+        return GATEWAY
+    return WEB_CHAT if kanban.WEB_CHAT_SURFACE.get() else None
+
+
+def forwarded_slash(rest: str, *, surface: Optional[str], session_id: Optional[str] = None,
+                    chat_admin: Optional[bool] = None, chat_admin_key: Optional[str] = "allow_admin_from") -> str:
+    """On the board's home (``kanban_coordinator.READERS``): ``kanban.run_slash`` for a ``/kanban`` typed on
+    another computer, as the surface it was typed on. A surface this code does not know runs nothing."""
+    from hermes_cli import kanban
+    if surface not in (None, GATEWAY, WEB_CHAT):
+        return f"kanban: /kanban from the surface {surface!r} is not known on the board's home; nothing was run"
+    gateway = FORWARDED_GATEWAY_SLASH.set(surface == GATEWAY)
+    web_chat = kanban.WEB_CHAT_SURFACE.set(surface == WEB_CHAT)
+    try:
+        return kanban.run_slash(rest, session_id=session_id, chat_admin=chat_admin, chat_admin_key=chat_admin_key)
+    finally:
+        kanban.WEB_CHAT_SURFACE.reset(web_chat)
+        FORWARDED_GATEWAY_SLASH.reset(gateway)
+
+
+def forwarded_slash_created(rest: str, *, surface: Optional[str], **kw) -> list:
+    """:func:`forwarded_slash` as ``[text, id of the card a create made or None]`` (reader ``slash-created``)."""
+    from functools import partial
+    from hermes_cli.kanban_output import with_created
+    return with_created(partial(forwarded_slash, rest, surface=surface, **kw))

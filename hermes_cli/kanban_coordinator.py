@@ -101,8 +101,8 @@ READ_TOOLS = frozenset({"kanban_show", "kanban_list", "kanban_attachments", "kan
 # What a reader inside a long-lived process (gateway, dashboard) asks the board's home: name -> "module:function".
 # The function runs on the home with the caller's keyword arguments and returns something JSON can carry.
 READERS = {
-    "slash": "hermes_cli.kanban:run_slash",
-    "slash-created": "hermes_cli.kanban_coordinator:slash_created_here",
+    "slash": "hermes_cli.kanban_slash_surface:forwarded_slash",
+    "slash-created": "hermes_cli.kanban_slash_surface:forwarded_slash_created",
     "subscribe": "hermes_cli.kanban_db_notify:subscribe_chat",
     "notify-pending": "gateway.kanban_watchers_notifier:home_pending",
     "notify-claim": "gateway.kanban_watchers_notifier:home_claim",
@@ -1041,10 +1041,13 @@ def run_slash_created(rest: str, *, session_id: Optional[str] = None, chat_admin
     refusal = _not_forwarded(pointer, action, reads=action in READ_ACTIONS and action != "placement-holds")
     if refusal:
         return f"kanban: {refusal}", None
-    if chat_admin is None and kanban.WEB_CHAT_SURFACE.get():        # read where the chat is: the home has no surface
+    from hermes_cli.kanban_slash_surface import WEB_CHAT, slash_surface
+    surface = slash_surface()               # read where the chat is: the home's own process has no surface
+    if chat_admin is None and surface == WEB_CHAT:
         chat_admin, chat_admin_key = False, None
     try:
-        text, made = at_home("slash-created", pointer, rest=rest, session_id=session_id or kanban._caller_session_id(),
+        text, made = at_home("slash-created", pointer, rest=rest, surface=surface,
+                             session_id=session_id or kanban._caller_session_id(),
                              chat_admin=chat_admin, chat_admin_key=chat_admin_key)
         return text, made
     except KanbanBoardAway as exc:

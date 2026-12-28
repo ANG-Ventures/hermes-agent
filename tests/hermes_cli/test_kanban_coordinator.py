@@ -754,6 +754,56 @@ def test_slash_typed_in_a_chat_is_answered_by_the_boards_home(hosts):
     assert "not forwarded again" in kco.run_slash("--board default list")
 
 
+OPERATOR_FLAGS = ("--requires-unknown-ok", "--studio-pin-ok", "--retired-repo-ok")
+
+
+def _cards(hosts, home: str) -> dict:
+    hosts(home)
+    with kbc.connect_closing() as conn:
+        return {t.title: t for t in kb.list_tasks(conn)}
+
+
+def test_a_chat_cannot_pass_operator_flags_through_the_boards_home(hosts, monkeypatch):
+    from hermes_cli import kanban
+    _a, task = _board_on_b_stale_copy_on_a(hosts)
+    hosts("a")
+    typed = {flag: f"--board default create 'chat {flag}' --assignee alpha {flag} why" for flag in OPERATOR_FLAGS}
+    edits = {flag: f"--board default edit {task} --body changed {flag} why" for flag in OPERATOR_FLAGS}
+    # a terminal on a: the operator's flags are the operator's
+    assert "operator CLI flag" not in kco.run_slash("--board default create 'terminal' --assignee alpha --retired-repo-ok why")
+
+    with monkeypatch.context() as gateway:      # its own context: undoing the fixture's would end the two hosts
+        gateway.setattr(kb, "_process_is_gateway", lambda: True)        # a is the running gateway; b's process is not
+        for flag in OPERATOR_FLAGS:
+            for verb, rest in (("create", typed[flag]), ("edit", edits[flag])):
+                assert f"kanban {verb}: {flag} is an operator CLI flag" in kco.run_slash(rest, chat_admin=False), rest
+        made = kco.run_slash("--board default create 'from the chat' --assignee alpha", session_id="sess-a",
+                             chat_admin=False)
+    assert kco.away() is not None                                       # still a, with the board on b
+
+    token = kanban.WEB_CHAT_SURFACE.set(True)                           # the browser web chat on a
+    try:
+        assert "kanban create: --retired-repo-ok is an operator CLI flag" in kco.run_slash(typed["--retired-repo-ok"])
+        assert "kanban edit: --retired-repo-ok is an operator CLI flag" in kco.run_slash(edits["--retired-repo-ok"])
+    finally:
+        kanban.WEB_CHAT_SURFACE.reset(token)
+
+    cards = _cards(hosts, "b")
+    assert sorted(cards) == ["from the chat", "lives on b", "terminal"]      # nothing a chat sent with a flag was made
+    assert cards["lives on b"].body != "changed"
+    with kbc.connect_closing() as conn:
+        minted = {title: next(e.payload["minted_by"]["class"] for e in kb.list_events(conn, cards[title].id)
+                              if e.kind == "created") for title in ("from the chat", "terminal")}
+    assert made.split()[1] == cards["from the chat"].id
+    assert minted == {"from the chat": "gateway", "terminal": "hand"}
+
+
+def test_the_boards_home_runs_no_slash_from_a_surface_it_does_not_know(hosts):
+    _board_on_b_stale_copy_on_a(hosts)
+    answer = kco.at_home("slash", kco.away(hosts("a")), rest="--board default create 'x' --assignee alpha", surface="tv")
+    assert "is not known on the board's home" in answer and "x" not in _cards(hosts, "b")
+
+
 # What the delivery loop decides with and only the board can say (gateway.kanban_watchers_notifier.board_facts).
 _BOARD_FACTS = ("suppressed", "home_echo_ids", "close_gates", "wake_noise", "red_state", "red_keys", "ready_state")
 
