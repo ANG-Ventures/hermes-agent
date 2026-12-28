@@ -9,6 +9,7 @@ import json
 import pytest
 
 from gateway import kanban_boomerang_wake as ah
+from gateway import kanban_wake_land_note as land_note
 from hermes_cli import kanban_db as kb
 from tests.gateway import test_kanban_boomerang_wake_dispatch as dispatch
 from tests.gateway.test_kanban_boomerang_wake_dispatch import _claimed_entry, _mechanical_card, _run, _verdict
@@ -49,6 +50,22 @@ def test_only_a_whole_mechanical_note_gets_its_comment_id_recorded(env, row, ver
     got = [(r["event"], r["delegation_id"], r["surfaced_comment"], r["wake_event"])
            for r in map(json.loads, ledger.splitlines()) if "surfaced_comment" in r]
     assert got == ([("close", entry["delegation_id"], note.id, entry["event_id"])] if recorded else [])
+
+
+@pytest.mark.parametrize("body,whole", [
+    ('{"action": "surface", "summary": "%s", "evidence": []}', True),
+    ('```json\n{"action": "surface", "summary": "%s", "evidence": []}\n```', True),
+    ('{"action": "surface", "summary": "%s", "evidence": ["required check failed"], "evidence": []}', False),
+    ('{"action": "surface", "summary": "required check failed", "summary": "%s", "evidence": []}', False),
+    ('{"action": "surface", "summary": "%s", "findings": ["required check failed"], "findings": []}', False),
+    ('{"action": "surface", "summary": "%s", "evidence": ["required check failed"], "\\u0065vidence": []}', False),
+])
+def test_a_key_written_twice_withholds_the_id(body, whole):
+    """Prism 3200269e35d7: json.loads keeps the last value, so the first one reached neither the card nor the owner."""
+    message = f"<<<BOOMERANG-VERDICT nonce=ab12>>>\n{body % _LAND_LINE}\n<<<END-VERDICT>>>"
+    verdict = ah.parse_verdict({"verdict_nonce": "ab12"}, message)
+    assert verdict["summary"] == _LAND_LINE
+    assert land_note.is_whole(verdict, _LAND_LINE, message, "del-1") is whole
 
 
 def test_the_child_is_told_to_copy_the_line(env):

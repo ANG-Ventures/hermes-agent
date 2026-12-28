@@ -8,6 +8,7 @@ so a finding that was cut off or left in ``evidence`` never passes as a status n
 """
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -34,11 +35,15 @@ def mechanical_wake_brief(entry: dict) -> str:
 
 def is_whole(verdict: dict, comment: str, message: str, delegation_id: str) -> bool:
     """True when ``comment`` holds every word the child said: nothing cut from the summary, no evidence or findings beside
-    it, no other key in the block, and no text outside it but the delegation ID (Prism 4ef29766edd8: a finding written
-    there reaches neither the card nor the owner)."""
-    outside = message.partition("<<<BOOMERANG-VERDICT")[0] + message.rpartition("<<<END-VERDICT>>>")[2]
+    it, no other key in the block, no key written twice (json.loads keeps the last one only, Prism 3200269e35d7), and no
+    text outside it but the delegation ID (Prism 4ef29766edd8: a finding written there reaches neither the card nor the
+    owner). ``message`` has passed ``parse_verdict``, so it holds one block around one JSON object."""
+    above, _, rest = message.partition("<<<BOOMERANG-VERDICT")
+    block, _, below = rest.rpartition("<<<END-VERDICT>>>")
+    keys = [k for k, _ in json.loads(block[block.index("{"):block.rindex("}") + 1], object_pairs_hook=list)]
+    outside = above + below
     said = re.sub(r"(?i)delegation id|[\s:`*.]", "", outside.replace(delegation_id, ""))
-    return (verdict.get("summary") == comment and not said and verdict.keys() <= {"action", "summary", "evidence", "findings"}
+    return (verdict.get("summary") == comment and not said and len(keys) == len(verdict) and verdict.keys() <= {"action", "summary", "evidence", "findings"}
             and not verdict.get("evidence") and not verdict.get("findings"))
 
 
