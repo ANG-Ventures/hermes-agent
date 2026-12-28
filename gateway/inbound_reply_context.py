@@ -12,6 +12,8 @@ import asyncio
 import logging
 from typing import Any, Awaitable, Callable, Optional
 
+from session_rules.fork_markers import defuse_steer_origin
+
 # The ``cron.wrap_response`` header (cron/scheduler_delivery.py); unwrapped deliveries carry no marker.
 CRON_DELIVERY_PREFIX = "Cronjob Response: "
 # rich_sent_store tag on every message a wrapped delivery was split into: only the first chunk
@@ -80,7 +82,7 @@ def reply_pointer(reply_text: str, *, own_message: bool = False, replied_to: Opt
     A quoted bot message sent before its tool-call markup was stripped (#61217) has the markup
     redacted, on every platform, so it never re-enters the model as reply context."""
     from agent.message_sanitization import strip_internal_markup
-    reply_text = strip_internal_markup(reply_text) or ""
+    reply_text = defuse_steer_origin(strip_internal_markup(reply_text) or "")
     if not reply_text.lstrip().startswith(CRON_DELIVERY_PREFIX) and replied_to and replied_to[2]:
         from gateway import rich_sent_store
         platform, chat_id, message_id = replied_to

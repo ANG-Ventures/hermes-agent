@@ -118,3 +118,14 @@ def test_a_steered_reply_to_a_deleted_message_keeps_the_id_alone():
     origin, body, _ = _steered(reply_to_message_id="1586", reply_to_text=None)
     assert body == "fix this"
     assert origin["reply_to_message_id"] == "1586"
+
+
+@pytest.mark.parametrize("mask_on", [True, False])
+def test_a_steer_follows_the_inbound_card_mask_like_a_turn_opening_message(mask_on):
+    """A steer skips turn_context's mask, so the quote put a card number into the row and the model request."""
+    from tests.agent.test_redact_cards import VISA, _cfg
+
+    with _cfg(mask_card_numbers_user_messages=mask_on):
+        _, body, _ = _steered(reply_to_message_id="1586", reply_to_text=f"pay with {VISA}")
+    assert (VISA in body) is not mask_on
+    assert body.endswith(f'{VISA[-4:]}"]\n\nfix this')
