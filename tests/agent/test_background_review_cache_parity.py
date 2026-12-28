@@ -22,11 +22,11 @@ def test_same_model_review_reuses_exact_parent_tools_without_memory_provider():
 
     parent_tools = [
         {"type": "function", "function": {"name": "skill_view", "parameters": {}}},
-        {"type": "function", "function": {"name": "mem0_search", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "memory_search", "parameters": {"type": "object"}}},
     ]
     parent = SimpleNamespace(
         model="test-model", provider="openai", platform="cli", session_id="parent",
-        tools=parent_tools, valid_tool_names={"skill_view", "mem0_search"},
+        tools=parent_tools, valid_tool_names={"skill_view", "memory_search"},
         _cached_system_prompt="unchanged system", session_start=object(),
         _memory_store=None, _memory_enabled=False, _user_profile_enabled=False,
         enabled_toolsets=["skills", "memory"], disabled_toolsets=None,
@@ -66,7 +66,7 @@ def test_same_model_review_reuses_exact_parent_tools_without_memory_provider():
     # through the review's existing gate must still refuse it.
     set_thread_tool_whitelist({"skill_view"})
     try:
-        assert get_pre_tool_call_block_message("mem0_search", {"query": "x"})
+        assert get_pre_tool_call_block_message("memory_search", {"query": "x"})
         assert get_pre_tool_call_block_message("skill_view", {"name": "x"}) is None
     finally:
         clear_thread_tool_whitelist()
@@ -82,11 +82,11 @@ def test_review_fork_inherited_tools_survive_compaction_refresh_frozen_generatio
 
     parent_tools = [
         {"type": "function", "function": {"name": "skill_view", "parameters": {}}},
-        {"type": "function", "function": {"name": "mem0_search", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "memory_search", "parameters": {"type": "object"}}},
     ]
     parent = SimpleNamespace(
         model="test-model", provider="openai", platform="cli", session_id="parent",
-        tools=parent_tools, valid_tool_names={"skill_view", "mem0_search"},
+        tools=parent_tools, valid_tool_names={"skill_view", "memory_search"},
         _cached_system_prompt="unchanged system", session_start=object(),
         _memory_store=None, _memory_enabled=False, _user_profile_enabled=False,
         enabled_toolsets=["skills"], disabled_toolsets=None, request_overrides={},
@@ -115,11 +115,11 @@ def test_review_fork_inherited_tools_survive_compaction_refresh_frozen_generatio
     control = SimpleNamespace(**{k: _copy.deepcopy(v) for k, v in vars(fork).items()})
     control._tool_snapshot_generation = 0
     refresh_agent_mcp_tools(control, content_aware=True)
-    assert "mem0_search" not in control.valid_tool_names
+    assert "memory_search" not in control.valid_tool_names
 
     assert refresh_agent_mcp_tools(fork, content_aware=True) == set()
     assert fork.tools == before
-    assert fork.valid_tool_names == {"skill_view", "mem0_search"}
+    assert fork.valid_tool_names == {"skill_view", "memory_search"}
 
 
 def test_codex_review_fork_request_keeps_parent_cache_key_and_prefix():
@@ -143,14 +143,14 @@ def test_codex_review_fork_request_keeps_parent_cache_key_and_prefix():
     parent_tools = [
         {"type": "function", "function": {"name": "skill_view", "description": "v",
                                           "parameters": {"type": "object"}}},
-        {"type": "function", "function": {"name": "mem0_search", "description": "m",
+        {"type": "function", "function": {"name": "memory_search", "description": "m",
                                           "parameters": {"type": "object"}}},
     ]
     parent = SimpleNamespace(
         model="gpt-6-sol-900k", provider="openai-codex",
         base_url="https://chatgpt.com/backend-api/codex", platform="cli",
         session_id="20260924_093923_1574ec", tools=parent_tools,
-        valid_tool_names={"skill_view", "mem0_search"},
+        valid_tool_names={"skill_view", "memory_search"},
         _cached_system_prompt="PARENT SYSTEM", session_start=object(),
         _memory_store=None, _memory_enabled=False, _user_profile_enabled=False,
         enabled_toolsets=["skills", "memory"], disabled_toolsets=None,

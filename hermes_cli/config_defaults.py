@@ -3907,7 +3907,7 @@ OPTIONAL_ENV_VARS = OptionalEnvVars({
         "Supermemory API key", "https://supermemory.ai", tools=["supermemory_search"]),
     # ── Mem0 ──
     "MEM0_API_KEY": _tool("Mem0 Platform API key for semantic persistent memory", "Mem0 API key",
-        "https://app.mem0.ai", tools=["mem0_search"]),
+        "https://app.mem0.ai", tools=["memory_search"]),
     # ── OpenViking ──
     "OPENVIKING_API_KEY": _tool("OpenViking API key (leave blank for local dev mode)",
         "OpenViking API key", tools=["viking_search"]),

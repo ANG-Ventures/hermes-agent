@@ -17,11 +17,11 @@ PLAIN = "The NAS is at 10.0.0.10."
 
 
 def _save(p, tool, text):
-    return _call(p, tool, conclusion=text) if tool == "mem0_conclude" else p.remember(text)
+    return _call(p, tool, conclusion=text) if tool == "memory_conclude" else p.remember(text)
 
 
 @pytest.mark.parametrize("backend", ["mem0", "hindsight"])
-@pytest.mark.parametrize("tool", ["mem0_conclude", "mem0_remember"])
+@pytest.mark.parametrize("tool", ["memory_conclude", "memory_remember"])
 def test_an_uncited_owner_rule_is_refused_before_any_request(stores, make, backend, tool):
     mem0, hs, _ = stores
     p = make(backend)
@@ -38,13 +38,13 @@ def test_a_refused_save_is_neither_held_nor_queued(stores, make, monkeypatch):
     _, hs, _ = stores
     p = make("hindsight")
     monkeypatch.setattr(hindsight_hold, "active", lambda: True)
-    assert "error" in _call(p, "mem0_conclude", conclusion=UNCITED)
+    assert "error" in _call(p, "memory_conclude", conclusion=UNCITED)
     assert p.remember(UNCITED)["verdict"] == "refused_uncited"
     assert hindsight_hold.held() == []
     monkeypatch.setattr(hindsight_hold, "active", lambda: False)
     hs.stop()
-    assert "error" in _call(p, "mem0_conclude", conclusion=UNCITED)
-    assert _call(p, "mem0_conclude", conclusion=CITED)["queued"] is True
+    assert "error" in _call(p, "memory_conclude", conclusion=UNCITED)
+    assert _call(p, "memory_conclude", conclusion=CITED)["queued"] is True
     hs.start()
     _drain(p._get_capture_pipeline())
     (doc,) = hs.docs.values()
@@ -55,10 +55,10 @@ def test_a_standing_policy_needs_its_message(stores, make):
     _, hs, _ = stores
     p = make("hindsight")
     bare = "Ace's standing worker-lane policy is ALR by default for new cards"
-    assert "Nothing was stored" in _call(p, "mem0_conclude", conclusion=f"{bare}.")["error"]
+    assert "Nothing was stored" in _call(p, "memory_conclude", conclusion=f"{bare}.")["error"]
     assert hs.docs == {}
     cited = f"{bare} (Discord msg {MSG})."
-    assert _call(p, "mem0_conclude", conclusion=cited)["result"] == "Fact stored."
+    assert _call(p, "memory_conclude", conclusion=cited)["result"] == "Fact stored."
     (doc,) = hs.docs.values()
     assert doc["content"] == cited and doc["metadata"][owner_rule.SOURCE_KEY] == MSG
 
@@ -84,17 +84,17 @@ def test_a_register_id_counts_only_when_the_register_holds_it(stores, make):
     _, _, home = stores
     p = make("hindsight")
     text = "Ace ruled that every rule carries its source (sr_cite_rules)."
-    assert "error" in _call(p, "mem0_conclude", conclusion=text)
+    assert "error" in _call(p, "memory_conclude", conclusion=text)
     (home / "config").mkdir()
     (home / "config" / "owner-rules.jsonl").write_text(json.dumps({"op": "record", "id": "sr_cite_rules"}) + "\n", encoding="utf-8")
-    assert _call(p, "mem0_conclude", conclusion=text)["result"] == "Fact stored."
+    assert _call(p, "memory_conclude", conclusion=text)["result"] == "Fact stored."
 
 
 def _recall(p):
     """The three ways a row reaches the model: search, profile, automatic recall."""
     p.queue_prefetch("which rules carry their source")
     p._prefetch_future.result(timeout=10)
-    return (_call(p, "mem0_search", query="which rules")["results"], _call(p, "mem0_profile")["result"],
+    return (_call(p, "memory_search", query="which rules")["results"], _call(p, "memory_profile")["result"],
             p.prefetch("which rules carry their source"))
 
 
@@ -133,7 +133,7 @@ def test_a_result_shown_fact_by_fact_labels_each_fact(stores, make):
     _, hs, _ = stores
     _fact(hs, "turn", f"{PLAIN}\n{UNCITED}\n{CITED}")
     _fact(hs, "saved", "Ace requires a source for every decision.", owner_rule_source=MSG)
-    rows = _call(make("hindsight", hindsight_curate=True), "mem0_search", query="which rules")["results"]
+    rows = _call(make("hindsight", hindsight_curate=True), "memory_search", query="which rules")["results"]
     shown = {f["memory"]: f.get("owner_rule") for r in rows for f in (r, *r.get("same_document", []))}
     assert shown == {PLAIN: None, UNCITED: owner_rule.LABEL, CITED: None,
                      "Ace requires a source for every decision.": f"source: {MSG}"}

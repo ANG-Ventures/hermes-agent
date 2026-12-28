@@ -96,7 +96,7 @@ def _rotate_file(tmp_path, key):
 
 
 def _search(provider, query="needle"):
-    return json.loads(provider.handle_tool_call("mem0_search", {"query": query}))
+    return json.loads(provider.handle_tool_call("memory_search", {"query": query}))
 
 
 def test_401_with_rotated_file_rereads_key_once_and_retries(monkeypatch, tmp_path):

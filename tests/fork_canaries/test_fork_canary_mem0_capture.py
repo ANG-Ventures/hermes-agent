@@ -121,5 +121,5 @@ def test_a_secret_extracted_from_a_turn_is_forgotten_and_never_recalled(start, s
 
     assert len(store.rows) == 1
     assert SECRET not in json.dumps(store.rows), "the extracted secret is still in the store"
-    found = manager.handle_tool_call("mem0_search", {"query": "what is the api key"})
+    found = manager.handle_tool_call("memory_search", {"query": "what is the api key"})
     assert json.loads(found) == {"result": "No relevant memories found."}

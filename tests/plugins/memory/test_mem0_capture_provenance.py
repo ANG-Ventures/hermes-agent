@@ -1,10 +1,10 @@
 """capture_provenance: source_session_id / source_turn_at on auto-captured facts.
 
 Switch OFF (the default) must leave every write byte-identical to before: the drain path stamps
-only ``capture_idem`` and a mem0_conclude write gains nothing. Switch ON stamps, on the drain path,
+only ``capture_idem`` and a memory_conclude write gains nothing. Switch ON stamps, on the drain path,
 the turn's session and the arrival time of the turn's own user message (``source_turn_at``, with
 ``source_turn_at_defaulted`` when it was unknown or unconvertible and sync time was used), and only
-``source_session_id`` on mem0_conclude writes. Provenance never drops, delays or fails a capture.
+``source_session_id`` on memory_conclude writes. Provenance never drops, delays or fails a capture.
 
 The provider runs the REAL ``_DirectRestMem0Client`` against a local HTTP stub of the mem0 REST
 API, so what is asserted is the JSON body that would reach the server. No production store.
@@ -153,7 +153,7 @@ def test_raising_provenance_helper_enqueues_exactly_as_with_the_switch_off(on, m
 
 def test_conclude_gains_only_session_id_when_on(on):
     provider, store = on
-    out = json.loads(provider.handle_tool_call("mem0_conclude", {"conclusion": "Ace's NAS is a TrueNAS box."}))
+    out = json.loads(provider.handle_tool_call("memory_conclude", {"conclusion": "Ace's NAS is a TrueNAS box."}))
     assert out == {"result": "Fact stored."}
     md = store.posts[-1]["metadata"]
     assert md["source_session_id"] == "sess-init"
@@ -163,13 +163,13 @@ def test_conclude_gains_only_session_id_when_on(on):
 def test_conclude_session_follows_session_switch(on):
     provider, store = on
     provider.on_session_switch("sess-new")
-    provider.handle_tool_call("mem0_conclude", {"conclusion": "Ace's router is a UDM-SE."})
+    provider.handle_tool_call("memory_conclude", {"conclusion": "Ace's router is a UDM-SE."})
     assert store.posts[-1]["metadata"]["source_session_id"] == "sess-new"
 
 
 def test_conclude_is_unchanged_when_off(off):
     provider, store = off
-    provider.handle_tool_call("mem0_conclude", {"conclusion": "Ace's NAS is a TrueNAS box."})
+    provider.handle_tool_call("memory_conclude", {"conclusion": "Ace's NAS is a TrueNAS box."})
     assert set(store.posts[-1]["metadata"]) == {"write_kind", "dedup_hash"}
 
 
