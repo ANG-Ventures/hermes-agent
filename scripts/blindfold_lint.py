@@ -37,7 +37,8 @@ _REFLECTION = frozenset({"getattr", "hasattr", "setattr", "delattr"})
 _PYTEST_ENV = frozenset({"PYTEST_CURRENT_TEST", "PYTEST_XDIST_WORKER"})
 
 Site = tuple[int, str]  # (line, kind)
-Nodes = list[ast.AST]  # every node of one file, ``ast.walk`` order
+Nodes = list[ast.AST]  # the nodes of one file that a rule reads (``nodes_of``)
+_READ = (ast.Import, ast.ImportFrom, ast.Call, ast.Constant, ast.Compare, ast.Subscript, ast.Try, ast.If)
 
 
 def parse(path: Path) -> tuple[ast.Module, bool] | None:
@@ -49,6 +50,22 @@ def parse(path: Path) -> tuple[ast.Module, bool] | None:
         return ast.parse(text), _SHIM_MARKER in "".join(text.splitlines(keepends=True)[:3])
     except (OSError, SyntaxError, ValueError):
         return None
+
+
+def nodes_of(tree: ast.AST) -> Nodes:
+    """Every ``_READ`` node of ``tree``, from one walk (``ast.walk`` per rule was most of the lint's time)."""
+    found: Nodes = []
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, _READ):
+            found.append(node)
+        for value in vars(node).values():
+            if isinstance(value, ast.AST):
+                stack.append(value)
+            elif isinstance(value, list):
+                stack += [v for v in value if isinstance(v, ast.AST)]
+    return found
 
 
 def _literal(node: ast.AST | None) -> str | None:
@@ -169,10 +186,9 @@ class Sites:
         self._found: dict[str, list[str]] = {rule: [] for rule in RULES}
         self._turn_files = 0
 
-    def add(self, tree: ast.Module, rel: str) -> None:
+    def add(self, nodes: Nodes, rel: str) -> None:
         turn = any(fnmatch(rel, pattern) for pattern in TURN_RUNTIME)
         self._turn_files += turn
-        nodes = list(ast.walk(tree))
         for rule, check in RULES.items():
             self._found[rule] += (f"{rel}:{line} {kind}" for line, kind in check(nodes, turn))
 
