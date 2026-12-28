@@ -15,6 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import AbstractSet, Iterable, Iterator, Optional, Set, Tuple
 
+from agent import execution
 from utils.path_containment import is_within
 
 logger = logging.getLogger("agent.lsp.workspace")
@@ -240,7 +241,7 @@ def operator_workspace_roots() -> set[str]:
     # Work the model can schedule has no operator anchor: a kanban worker is launched in (with
     # TERMINAL_CWD =) the task's workspace and a cron run's session cwd is the job's workdir, and the
     # kanban_create / cronjob tools let the model pick both.
-    if os.environ.get("HERMES_KANBAN_TASK"):
+    if execution.current().task_id:
         return set()
     anchors = [os.getcwd]
     if not is_truthy_value(get_session_env("HERMES_CRON_SESSION", "")):
