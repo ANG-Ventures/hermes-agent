@@ -56,7 +56,7 @@ def _leaving(tmp_path):
 def test_without_a_cgroup_a_run_is_dead_only_once_its_supervisor_has_no_child_left(tmp_path):
     """A process that cleared its environment, and a chain of processes too quick for any list, both outlived the
     word "dead" on a host that gives a connection no cgroup (28 of 40 for the chain)."""
-    script, work = _leaving(tmp_path), tmp_path / "work"
+    script = _leaving(tmp_path)
     first, reader = _attached(tmp_path, script, start={"env": {}})
     try:
         _works(tmp_path, first, reader)
@@ -143,3 +143,11 @@ def test_a_board_call_does_not_wait_for_either_sides_next_look(tmp_path):
     finally:
         first.kill()
         _stop(tmp_path)
+
+
+def test_a_process_that_is_not_a_runs_is_left_as_it_is(monkeypatch):
+    from hermes_cli import kanban_loop_remote
+    monkeypatch.delenv(loop_attach.FENCE_ENV, raising=False)
+    before = subprocess.Popen.__init__, os.execve, os.posix_spawn
+    kanban_loop_remote.carry_fence()
+    assert (subprocess.Popen.__init__, os.execve, os.posix_spawn) == before

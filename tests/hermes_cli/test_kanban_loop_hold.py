@@ -100,5 +100,5 @@ def test_a_call_made_for_a_running_tool_and_a_plugins_own_wait(started):
 @pytest.mark.parametrize("args", [["--selftest"], []])
 def test_every_place_that_starts_a_tool_call_has_a_decision(args):
     r = subprocess.run([sys.executable, str(REPO / "scripts" / "check_loop_hold_sites.py"), *args],
-                       capture_output=True, text=True, timeout=300)
+                       capture_output=True, text=True, timeout=300, check=False)
     assert (r.returncode, r.stdout) == (0, ""), r.stdout + r.stderr

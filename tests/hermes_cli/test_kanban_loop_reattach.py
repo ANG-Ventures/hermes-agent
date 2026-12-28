@@ -890,14 +890,6 @@ def test_every_way_a_loop_starts_a_process_gives_it_the_runs_name(tmp_path):
     assert seen["lists"] == {"execute_code": True, "an MCP server": True}
 
 
-def test_a_process_that_is_not_a_runs_is_left_as_it_is(monkeypatch):
-    from hermes_cli import kanban_loop_remote
-    monkeypatch.delenv(loop_attach.FENCE_ENV, raising=False)
-    before = subprocess.Popen.__init__, os.execve, os.posix_spawn
-    kanban_loop_remote.carry_fence()
-    assert (subprocess.Popen.__init__, os.execve, os.posix_spawn) == before
-
-
 def test_one_look_that_finds_no_process_does_not_prove_a_run_dead(tmp_path, monkeypatch):
     """A process that forks and exits while the list is read is in neither half of it: the reader's chain was called
     dead while it ran in 35 of 40. The second look, after the first, finds what the first missed and ends it."""

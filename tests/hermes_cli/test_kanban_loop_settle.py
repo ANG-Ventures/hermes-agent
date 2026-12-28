@@ -227,15 +227,15 @@ def test_a_clock_set_back_an_hour_does_not_keep_a_dead_worker_running(card, monk
     """The start of the run is wall time. With the clock an hour behind it the worker read as just launched until the
     clock had caught up. The launch is also counted on the clock nothing can set."""
     from types import SimpleNamespace
-    from hermes_cli import kanban_db_dispatch as kbd
+    from hermes_cli import kanban_db_dispatch as kbd, kanban_launch_grace
     ahead = {"mono": 0.0}
     gone = subprocess.Popen(["true"])
     gone.wait()
     with kb.connect_closing() as conn, kb.write_txn(conn):
         for table, at in (("tasks", "id"), ("task_runs", "task_id")):
             conn.execute(f"UPDATE {table} SET worker_pid = ?, started_at = ? WHERE {at} = ?", (gone.pid, int(time.time()) + 3600, card))
-    monkeypatch.setattr(kbd, "_launches", {})
-    monkeypatch.setattr(kbd, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: time.monotonic() + ahead["mono"]}))
+    monkeypatch.setattr(kanban_launch_grace, "_launches", {})
+    monkeypatch.setattr(kanban_launch_grace, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: time.monotonic() + ahead["mono"]}))
     grace, started = kb._resolve_crash_grace_seconds(), time.time() + 3600
     with kb.connect_closing() as conn:
         kbd.detect_crashed_workers(conn)
@@ -244,8 +244,9 @@ def test_a_clock_set_back_an_hour_does_not_keep_a_dead_worker_running(card, monk
         kbd.detect_crashed_workers(conn)
         assert kb.get_task(conn, card).status != "running"
     ahead["mono"] = 0.0
-    assert grace > 1 and kbd._launching(card, started) and kbd._launching(card, started)
+    launching = lambda at: kanban_launch_grace.launching(card, at, grace)
+    assert grace > 1 and launching(started) and launching(started)
     ahead["mono"] = grace + 1
-    assert not kbd._launching(card, started)
-    assert kbd._launching(card, started + 5)                    # a new start of the card has its own wait
-    assert not kbd._launching(card, time.time() - grace - 1) and not kbd._launching(card, None)
+    assert not launching(started)
+    assert launching(started + 5)                               # a new start of the card has its own wait
+    assert not launching(time.time() - grace - 1) and not launching(None)

@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 from hermes_cli import kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli.kanban_launch_grace import launching
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 if TYPE_CHECKING:
@@ -2368,26 +2369,6 @@ class _CrashSweep:
     exited_hook_payloads: list[dict] = field(default_factory=list)
 
 
-_launches: dict[tuple[str, float], float] = {}      # (card, started_at) -> monotonic time this process first saw it running
-
-
-def _launching(task_id: str, started_at: Optional[float]) -> bool:
-    """Whether the card's worker was started so recently that its pid may not be visible yet. ``started_at`` is wall
-    time: once the clock was set back an hour a dead worker read as just started until the clock had caught up, and
-    its card never started again. So the wait also ends once this process has seen the start for that long on the
-    clock nothing can set."""
-    if started_at is None:
-        return False
-    grace, now = _kb._resolve_crash_grace_seconds(), time.monotonic()
-    if time.time() - started_at >= grace:
-        _launches.pop((task_id, started_at), None)
-        return False
-    if len(_launches) > 1000:       # starts that ended before a later look
-        for key in [k for k, seen in _launches.items() if now - seen > grace]:
-            del _launches[key]
-    return now - _launches.setdefault((task_id, started_at), now) < grace
-
-
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
     """Release every host-local ``running`` task whose worker PID is dead."""
     sweep = _CrashSweep()
@@ -2405,7 +2386,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 continue
             # Launch-window grace so a freshly-spawned worker isn't reclaimed
             # before its PID is visible on /proc.
-            if _launching(row["id"], _kb._to_epoch(_kb._row_get(row, "started_at"))):
+            if launching(row["id"], _kb._to_epoch(_kb._row_get(row, "started_at")), _kb._resolve_crash_grace_seconds()):
                 continue
             if _worker_alive(row["worker_pid"], _kb._row_get(row, "worker_started_at")):
                 continue
@@ -2626,7 +2607,8 @@ def detect_crashed_workers(
             # Skip liveness check inside the launch-window grace period
             # so a freshly-spawned worker isn't reclaimed before its PID
             # is visible on /proc.
-            if _launching(row["id"], _kb._to_epoch(row["started_at"])):  # ISO text or garbage must not abort the sweep (#97455)
+            # ISO text or garbage must not abort the sweep (#97455)
+            if launching(row["id"], _kb._to_epoch(row["started_at"]), _kb._resolve_crash_grace_seconds()):
                 continue
             # Identity, not bare liveness: a recycled holder of a dead
             # worker's PID must not hide the crash forever (t_0ae83825).

@@ -20,21 +20,21 @@ import sys
 import tempfile
 import warnings
 from pathlib import Path
-from typing import Dict, Iterator, List, Set, Tuple
+from typing import Iterator
 
 ROOT = Path(__file__).resolve().parent.parent
 SCAN = ("agent", "gateway", "cron", "tools", "hermes_cli", "acp_adapter", "tui_gateway", "terminal_backends", "plugins")
 SERVES = frozenset({"handle_tool_call", "dispatch_connector_call", "run_remote", "_dispatch_delegate_task"})
 OWNED = frozenset({("entry", "handler"), ("registry", "dispatch")})
 
-Key = Tuple[str, str]       # (repo-relative file, enclosing function)
+Key = tuple[str, str]       # (repo-relative file, enclosing function)
 
 _AGENT = "held: inside ``execute`` of _run_agent_tool_execution_middleware"
 _NESTED = "held: inside tools.calls._execute_tool"
 _DISPATCH = "held: registry.dispatch"
 _STUDIO = "free: runs on the board's host for a loop elsewhere, which held the call before it asked"
 _ENGINE = "free: the context engine's own recall, inside a call that was held or a turn"
-SITES: Dict[Key, str] = {
+SITES: dict[Key, str] = {
     ("agent/inline_tool_executors.py", "<module>"): _AGENT,             # the table of agent-level tools
     ("agent/inline_tool_executors.py", "resolve_invoke_tool_executor"): _AGENT,
     ("agent/memory_manager.py", "handle_tool_call"): _AGENT,
@@ -78,14 +78,14 @@ def _in(node: ast.AST, func: str) -> Iterator[str]:
         yield from _in(child, inner)
 
 
-def find_sites(root: Path) -> Set[Key]:
+def find_sites(root: Path) -> set[Key]:
     paths = [p for top in SCAN for p in (root / top).rglob("*.py")] + list(root.glob("*.py"))
     return {(p.relative_to(root).as_posix(), func) for p in paths
             if "tests" not in p.relative_to(root).parts and not p.name.startswith("test_")
             for func in _in(_parse(p), "<module>")}
 
 
-def check(root: Path, sites: Dict[Key, str]) -> List[str]:
+def check(root: Path, sites: dict[Key, str]) -> list[str]:
     found = find_sites(root)
     return [f"{file}:{func}: starts a tool call and has no row in SITES. Reach it through one of the three places that "
             "hold a silent loop (see kanban_loop_remote.hold_tool_calls) and add a row that names it, or one with why it is free."
@@ -93,7 +93,7 @@ def check(root: Path, sites: Dict[Key, str]) -> List[str]:
             f"{file}:{func}: SITES row matches no site. Remove it." for file, func in sorted(set(sites) - found)]
 
 
-def selftest() -> List[str]:
+def selftest() -> list[str]:
     src = "def start(entry):\n    def run():\n        return entry.handler({})\n    return run()\n"
     row = {("tools/x.py", "start"): _DISPATCH}
     cases = [
