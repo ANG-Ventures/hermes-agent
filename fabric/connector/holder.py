@@ -18,14 +18,16 @@ A message the gateway said it could not take, five times over ten minutes or mor
 the event and the error of the tries kept. The holder pages once for it (``scripts/lib/episode_pager.py`` of the
 install, when there is one; the same text is logged at ERROR either way), naming the chat and the file, and offers
 it no more. Nobody has read it, and nothing says it was. The pages go out one at a time, in the file's order;
-``holder-<bot_id>.dead.jsonl.paged`` keeps how many lines were paged for, so a holder that stopped before a page
-went out pages at its next start. The file takes ``DEAD_LETTER_MAX_BYTES``: a line that would pass it is not
+``holder-<bot_id>.dead.jsonl.paged`` keeps how many lines were paged for and which file they are of, so a holder
+that stopped before a page went out pages at its next start, and a file begun after the last was moved away is
+paged for from its first line. A line counts once its newline is written. The file takes ``DEAD_LETTER_MAX_BYTES``: a line that would pass it is not
 written, the holder pages once that the file is full, and the message stays held until the file is moved away.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -189,9 +191,12 @@ class DiscordHolder:
         record = {"at": time.time(), "buffer_id": entry.buffer_id, "chat": entry.chat, "tries": entry.tries,
                   "event": entry.event}
         line = (json.dumps(record) + "\n").encode("utf-8")
-        with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600), "ab") as out:
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600), "ab") as out:
             os.fchmod(out.fileno(), 0o600)  # one that was there already has the mode it came with
-            if os.fstat(out.fileno()).st_size + len(line) > DEAD_LETTER_MAX_BYTES:
+            size = os.fstat(out.fileno()).st_size
+            if size and os.pread(out.fileno(), 1, size - 1) != b"\n":
+                line = b"\n" + line  # a write cut short left a line with no end: this one must not be joined to it
+            if size + len(line) > DEAD_LETTER_MAX_BYTES:
                 text = (f"Discord holder, bot {self._holder.bot_id}: the dead-letter file {path} is full "
                         f"({DEAD_LETTER_MAX_BYTES} bytes). A message in chat {entry.chat[2]} that gateway "
                         f"{self._holder.gateway_id} cannot take was not written to it and stays held, as will the "
@@ -237,7 +242,7 @@ class DiscordHolder:
                         self._to_page.set()
                         break
                 paged += 1
-                await asyncio.to_thread(mark.write_text, str(paged), "utf-8")
+                await asyncio.to_thread(mark.write_text, f"{paged} {_file_of(lines)}", "utf-8")
 
     async def _status(self, _request: web.Request) -> web.Response:
         """For the operator on this computer: is Discord connected, is the gateway, and what waits for it."""
@@ -272,14 +277,27 @@ async def _page(key: str, text: str) -> bool:
     return not code
 
 
+def _written(path: Path) -> list[bytes]:
+    """The lines of the dead-letter file *path* that were written whole. What follows the last newline is a write
+    cut short: its message is still in the buffer, and the next line written ends it."""
+    return path.read_bytes().split(b"\n")[:-1] if path.exists() else []
+
+
+def _file_of(lines: list[bytes]) -> str:
+    """Which dead-letter file *lines* are of: its first line, which has the time it was written."""
+    return hashlib.sha256(lines[0]).hexdigest()
+
+
 def _not_paged(path: Path, mark: Path) -> tuple[list[bytes], int]:
     """The lines of the dead-letter file *path*, and how many of them *mark* says were paged for."""
-    lines = path.read_bytes().splitlines() if path.exists() else []
+    lines = _written(path)
     try:
-        paged = int(mark.read_text(encoding="utf-8"))
+        count, of = mark.read_text(encoding="utf-8").split()
+        paged = int(count)
     except (OSError, ValueError):
-        paged = 0
-    return lines, paged if paged <= len(lines) else 0  # moved away or cut: what is in it now was not paged for
+        return lines, 0
+    # Moved away or cut, and whatever was begun since: what is in it now was not paged for.
+    return lines, paged if 0 < paged <= len(lines) and of == _file_of(lines) else 0
 
 
 def forget_set_down(buffer: Buffer, path: Path) -> None:
@@ -289,7 +307,7 @@ def forget_set_down(buffer: Buffer, path: Path) -> None:
     waiting = {entry.buffer_id: entry for entry in buffer.unacked(buffer.chats()) if len(entry.tries) >= MAX_OFFERS}
     if not waiting or not path.exists():
         return
-    for line in path.read_bytes().splitlines():
+    for line in _written(path):
         try:
             record = json.loads(line)
             entry = waiting.get(record["buffer_id"])

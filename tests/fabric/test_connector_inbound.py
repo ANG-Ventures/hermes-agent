@@ -431,7 +431,7 @@ async def test_a_holder_stopped_before_it_paged_pages_at_its_next_start(adapter,
     monkeypatch.setattr(holder, "_page", paging)
     noted = Path(f"{dead}.paged")
     async with holder_running(adapter(), buffer):
-        await async_wait_until(lambda: noted.exists() and noted.read_text() == "1", timeout=30, what="the page, noted")
+        await async_wait_until(lambda: noted.exists() and noted.read_text().split()[0] == "1", timeout=30, what="the page, noted")
     assert len(pages.read_text().splitlines()) == 1
 
     again = []
@@ -476,6 +476,62 @@ async def test_a_holder_killed_between_the_line_and_the_forgetting_writes_no_sec
         renewed.note_failed(entry.buffer_id, "RuntimeError: no", float(offer), 5)
     forget_set_down(renewed, dead)
     assert renewed.get(entry.buffer_id) is entry
+
+
+@pytest.mark.asyncio
+async def test_a_dead_letter_file_begun_after_the_last_was_moved_away_is_paged_for_from_its_first_line(
+        adapter, tmp_path, pages):
+    """The operator moves a full file away and leaves ``.paged`` beside it. The mark is of the file that went:
+    the line a new file begins with was not paged for, however many lines the old one had."""
+    from fabric.connector.holder import dead_letter_path
+
+    buffer = Buffer(path=tmp_path / "holder-999.db")
+    dead = dead_letter_path(buffer.path, "999")
+
+    def line(buffer_id, at):
+        return json.dumps({"at": at, "buffer_id": buffer_id, "chat": ["discord", "agent:main:discord:dm:11", "11"],
+                           "tries": [{"at": at, "error": "RuntimeError: no"}], "event": {"text": "synthetic"}}) + "\n"
+
+    def keys():
+        written = pages.read_text().splitlines() if pages.exists() else []
+        return [page[page.index("--key") + 1] for page in map(json.loads, written)]
+    dead.write_text(line("1", 1.0))
+    async with holder_running(adapter(), buffer):
+        await async_wait_until(lambda: Path(f"{dead}.paged").exists(), timeout=30, what="the page, noted")
+    assert keys() == ["dead-999-1"]
+    dead.rename(tmp_path / "moved-away.jsonl")
+    dead.write_text(line("7", 2.0))
+    async with holder_running(adapter(), buffer):
+        await async_wait_until(lambda: len(keys()) == 2, timeout=30, what="the page for the new file's line")
+    assert keys() == ["dead-999-1", "dead-999-7"]
+
+
+@pytest.mark.asyncio
+async def test_a_dead_letter_line_with_no_end_is_not_a_line_and_the_next_is_not_joined_to_it(
+        adapter, tmp_path, pages, later, monkeypatch):
+    """A write cut short (a full disk) left every byte of the line but its newline. It is not written: the next
+    holder keeps the message and offers it, and the line it then writes is one of its own that reads as JSON."""
+    from fabric.connector.holder import dead_letter_path
+
+    buffer = Buffer(path=tmp_path / "holder-999.db")
+    dead = dead_letter_path(buffer.path, "999")
+
+    def killed(_buffer_id):
+        raise RuntimeError("the holder dies here")
+    async with holder_running(adapter(), buffer, "synthetic text", "another") as url:
+        await gateway_link(url, 2, ack=["another"], fail=["synthetic text"])
+        monkeypatch.setattr(buffer, "ack", killed)
+        offered = await fails_for_ten_minutes(url, later, "synthetic text")
+    dead.write_bytes(dead.read_bytes().removesuffix(b"\n"))
+    Path(f"{dead}.paged").unlink(missing_ok=True)
+
+    buffer = Buffer(path=buffer.path)
+    async with holder_running(adapter(), buffer, "a new one") as url:
+        await async_wait_until(lambda: len(buffer.unacked(buffer.chats())) == 2, what="the new message")
+        await gateway_link(url, 2, ack=["a new one"], fail=["synthetic text"])
+        await gateway_link(url, 1, fail=["synthetic text"])      # the gateway took another since: set down
+        await async_wait_until(lambda: not buffer.chats(), what="the message is set down")
+    assert [json.loads(one)["buffer_id"] for one in dead.read_text().splitlines()] == [offered, offered]
 
 
 @pytest.mark.asyncio

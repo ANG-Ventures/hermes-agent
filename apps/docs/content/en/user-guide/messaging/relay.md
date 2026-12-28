@@ -197,7 +197,8 @@ An outage in which the gateway takes nothing sets no message down, however long 
 link drops: the messages wait. The file takes 32 MiB. When a line would pass that, the holder pages once that the
 file is full and keeps the message, and every later one the gateway cannot take, until you move the file away. A
 holder that was stopped before it paged for a line pages for it at its next start
-(`holder-<bot_id>.dead.jsonl.paged` keeps how many lines were paged for).
+(`holder-<bot_id>.dead.jsonl.paged` keeps how many lines were paged for, and of which file: you can leave it
+where it is when you move the file away).
 
 ## Supported capabilities
 
