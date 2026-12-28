@@ -54,6 +54,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from hermes_cli.managed_scope import pinned_terminal_backend
+from tools.delegation_host_check import needs_this_host
 from tools.delegation_output_check import missing_output_location
 
 logger = logging.getLogger(__name__)
@@ -232,7 +233,8 @@ def settle_tasks(task_list: List[dict], host_reason: Optional[str] = None, inher
     """The check before any child is built: ``(tasks, None)``, or ``(tasks, one-line refusal)``.
 
     Any mode: a pool-bound task says where its files are kept (:func:`_refuse_unplaced_output`; ``inherited`` is the
-    call's own inheritance, for tasks that do not set theirs). ``default`` mode: a ``studio`` task has its reason.
+    call's own inheritance, for tasks that do not set theirs). ``default`` mode: a ``studio`` task has its reason, and a
+    task without a ``placement`` does not need this host (:func:`_refuse_misplaced`).
     ``host_reason`` comes from a caller inside Hermes whose children cannot work anywhere else (a boomerang wake,
     /review): its tasks without a ``placement`` become ``studio`` with that reason.
     """
@@ -244,10 +246,32 @@ def settle_tasks(task_list: List[dict], host_reason: Optional[str] = None, inher
     bad = [str(i) for i, t in enumerate(task_list)
            if t.get("placement") == PLACEMENT_STUDIO and not _clean_reason(t.get("studio_reason"))]
     if not bad:
-        return task_list, _refuse_unplaced_output(task_list, inherited)
+        return task_list, _refuse_misplaced(task_list) or _refuse_unplaced_output(task_list, inherited)
     return task_list, (f"No child started: task {', '.join(bad)} has placement \"studio\" without a studio_reason. Drop "
                        "placement to run on a pool host (the default), or add studio_reason naming what the child needs "
                        "that exists only on this host.")
+
+
+def _refuse_misplaced(task_list: List[dict]) -> Optional[str]:
+    """``default`` mode: one-line refusal when a task without a ``placement`` would go to the pool with a brief that needs
+    this host, else None. An explicit ``pool`` passes: the caller said it is meant.
+
+    Refused rather than warned (t_b6b1d3c8): the reply already said "pool (default ...)" and three briefs in one
+    morning ran on the wrong host. A fork child is checked too: its goal is this call's text."""
+    from hermes_constants import get_real_home
+    on_studio = _shown(socket.gethostname()) == "studio"
+    found = []
+    for i, task in enumerate(task_list):
+        placement = task.get("placement")
+        if placement not in (PLACEMENT_POOL, PLACEMENT_STUDIO) and _wants_pool(placement):
+            why = needs_this_host(task.get("goal"), task.get("context"), get_real_home(), on_studio)
+            if why:
+                found.append(f"task {i} {why}")
+    if not found:
+        return None
+    return (f"No child started: {'; '.join(found)}. That is on this host, but a task without a placement runs on a pool "
+            "host. In each such task set placement \"studio\" and a studio_reason to run it here, or placement \"pool\" to "
+            "confirm that a pool host is meant.")
 
 
 def _refuse_unplaced_output(task_list: List[dict], inherited: bool) -> Optional[str]:

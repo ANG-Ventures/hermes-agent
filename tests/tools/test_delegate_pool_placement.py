@@ -559,6 +559,91 @@ def test_a_caller_inside_hermes_names_its_reason_for_tasks_without_a_placement(b
                                      {"goal": "h", "placement": "pool"}]
 
 
+_MISPLACED = {"goal": "Build three packages. Card t_1.",
+              "context": "You run on the Mac Studio.\nCopy the form of '/Users/op/Research Files/First send/' exactly."}
+
+
+@pytest.fixture
+def studio(by_default, monkeypatch):
+    """``default`` mode on the Studio, whose user's home is /Users/op; no child may be built past the refusal."""
+    import agent.subagents.spawn as dt
+    import hermes_constants
+    monkeypatch.setattr(dpp.socket, "gethostname", lambda: "mac-studio-m3u")
+    monkeypatch.setattr(hermes_constants, "get_real_home", lambda env=None: "/Users/op")
+    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *_a: {})
+
+    class Built(Exception):
+        pass
+
+    def _build(**_kw):
+        raise Built
+
+    monkeypatch.setattr(dt, "_build_child_preserving_parent_tools", _build)
+
+    def dispatch(*tasks, **kw):
+        """The refusal line, or None when the call got as far as building a child."""
+        try:
+            return json.loads(dt.delegate_task(parent_agent=_Agent(None, depth=0), tasks=list(tasks), **kw))["error"]
+        except Built:
+            return None
+
+    return dispatch
+
+
+def test_a_brief_that_names_this_hosts_home_is_refused_without_a_placement(studio):
+    """t_b6b1d3c8: three such briefs in one morning ran on a pool host; the reply only said "pool (default)"."""
+    said = studio({"goal": "read the vendor changelog"}, _MISPLACED)
+    assert said.startswith("No child started: task 1 names /Users/op/Research.") and "\n" not in said
+    assert 'placement "studio" and a studio_reason' in said and 'placement "pool"' in said
+    assert "task 0" not in said
+    assert studio({**_MISPLACED, "placement": ""}) and studio({**_MISPLACED, "placement": "typo"})
+    assert studio(_MISPLACED, inherit_context=True)  # a fork's goal is this call's text too
+
+
+@pytest.mark.parametrize("task", [
+    {**_MISPLACED, "placement": "studio", "studio_reason": "the packages are here"},
+    {**_MISPLACED, "placement": "pool"},
+    {"goal": "Review PR 7 of o/r", "context": "Read https://example.com/Users/op2 and /home/ace/x; save nothing."},
+])
+def test_a_placed_brief_and_one_without_a_host_path_dispatch(studio, task):
+    assert studio(task) is None
+
+
+def test_the_home_path_check_is_for_default_mode_and_unplaced_callers_only(studio, monkeypatch):
+    assert dpp.settle_tasks([_MISPLACED], "reads the live board")[1] is None
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OPT_IN)  # an unmarked child runs here
+    assert dpp.settle_tasks([_MISPLACED])[1] is None
+
+
+@pytest.mark.parametrize("text, found", [
+    ("Read /Users/op/.hermes/plans/a.md.", "names /Users/op/.hermes/plans/a.md"),
+    ("The home is /Users/op.", "names /Users/op"),
+    ("rsync -a /Users/op/a/ nas:/mnt/tank/a/", "names /Users/op/a/"),
+    ("cp /Users/op/a /mnt/nas/a", "names /Users/op/a"),
+    ("Data: `/Users/op/Files/` ; pool host: `/mnt/files/`\nWrite /Users/op/out.md", "names /Users/op/out.md"),
+    ("Must run on the Mac Studio (files are local)", 'says "run on the Mac Studio"'),
+    ("You are on the **Mac Studio**.", 'says "are on the **Mac Studio"'),
+    ("Data: `/Users/op/Files/` ; pool host: `/mnt/files/`", None),
+    ("/Users/op/nas-video -> /mnt/nas-video", None),
+    ("Read /mnt/files/b.md (if that mount is missing: ssh studio 'cat \"/Users/op/My Files/b.md\"')", None),
+    ("Work in /Users/opal/x and ~/job/ and /Volumes/fleet-scratch/x", None),
+    ("Do not run pytest on the Studio. The gateway process runs on the Studio.", None),
+    ("do the heavy work on ci-box over ssh, not on the Studio", None),
+])
+def test_what_counts_as_needing_this_host(text, found):
+    from tools.delegation_host_check import needs_this_host
+
+    assert needs_this_host(text, None, "/Users/op", True) == found
+    assert needs_this_host("g", text, "/Users/op", True) == found
+
+
+def test_on_another_host_the_word_studio_is_not_this_host():
+    from tools.delegation_host_check import needs_this_host
+
+    assert needs_this_host("You run on the Mac Studio.", None, "/home/w", False) is None
+    assert needs_this_host("Read /home/w/a.md", None, "/home/w", False) == "names /home/w/a.md"
+
+
 def test_a_child_of_a_parent_on_a_pool_host_stays_with_it(by_default, monkeypatch):
     monkeypatch.setenv("TERMINAL_ENV", "ssh")
     monkeypatch.setenv("TERMINAL_SSH_HOST", "192.0.2.7")
