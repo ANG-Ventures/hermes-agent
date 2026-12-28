@@ -1115,7 +1115,7 @@ def test_the_per_run_home_marks_the_same_cache_breakpoints_as_the_profile(card, 
     monkeypatch.setenv("HERMES_HOME", str(profile))
     sent = []
     monkeypatch.setattr(stub_mod, "ssh_argv", lambda *a: ["true"])
-    monkeypatch.setattr(stub_mod, "serve", lambda connect, start, stub: sent.append(start) or 0)
+    monkeypatch.setattr(stub_mod, "serve", lambda connect, start, stub, tied: sent.append(start) or 0)
     assert stub_mod.main() == 0
     own = request(profile)
     assert str(own).count("'cache_control': {'type': 'ephemeral', 'ttl': '1h'}") == 2

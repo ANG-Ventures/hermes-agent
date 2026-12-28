@@ -18,6 +18,11 @@ host's proof that every process of it is gone, or after those ``GIVE_UP_SECONDS`
 For a run that ended without that word the dispatcher asks the host itself (``kanban_loop_host.settle_stops``), and
 starts no next run of the card before it. Once this process is told to end it applies no further request.
 
+All of that needs a dispatcher that waits. One whose process is older than this code (it keeps its code in memory
+across a deploy) starts this stub from the new files and knows no such wait: it would start the card's next run
+beside a loop that outlived this process. It does not set :data:`WAITS_ENV`, and its run is then ``tied``: the loop
+ends when its connection does, this process connects once, and a lost connection is a lost run, as before.
+
 This process lives as long as the run, so a deploy can replace the tree under it. Its imports are pinned to the commit
 it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs. For a host that does not have
 the last deploy yet the dispatcher names the commit before it (:data:`COMMIT_ENV`), and this process then runs that
@@ -64,6 +69,7 @@ FREE_LOSSES = 3            # lost loops per card before a loss exits 1 and the n
 EXIT_WAIT_SECONDS = 60     # the loop's own teardown after its receipt: silence this long on a live connection ends the wait
 TEARDOWN_SECONDS = 300     # after the receipt: how long this process keeps connecting again for the loop's last output
 COMMIT_ENV = "HERMES_KANBAN_LOOP_COMMIT"     # dispatcher to stub: the commit both ends run; internal, not a setting
+WAITS_ENV = "HERMES_KANBAN_LOOP_WAITS"       # dispatcher to stub: it starts no next run before this one is proven dead; internal
 GIVE_UP_SECONDS = 15 * 60 + 120     # no connection to the host for this long: its loop has ended itself (ORPHAN_SECONDS there)
 RETRY_MAX_SECONDS = 30     # the longest pause between two tries to connect again
 STOP_WAIT_SECONDS = 15     # for the host to end the run and prove it when this process is told to end (STOP_SECONDS there)
@@ -772,9 +778,10 @@ class Line:
                  f"again; the output read stops at byte {self.log_at}, the rest stays in {self.where()}")
 
 
-def serve(connect, start: dict, stub: Stub) -> int:
+def serve(connect, start: dict, stub: Stub, tied: bool = False) -> int:
     """Start the loop over ``connect()`` (a new connection's ``Popen``, its two pipes), answer its requests until it
-    ends, connecting again whenever the connection does first, and return this process's exit code."""
+    ends, connecting again whenever the connection does first, and return this process's exit code. ``tied``: one
+    connection, which the host is told to end the run with."""
     from agent.memory_provider import spawn_context_thread
     from hermes_cli.kanban_loop_attach import GONE
     line, ended = Line(connect, stub), threading.Event()
@@ -782,11 +789,11 @@ def serve(connect, start: dict, stub: Stub) -> int:
     before = {s: signal.signal(s, _stopped) for s in (signal.SIGTERM, signal.SIGHUP)}  # windows-footgun: ok — a board host with pool hosts is POSIX; this runs only for a card placed on one
     output: dict[str, str] = {}
     try:
-        rc, down = line.run(start=start), time.monotonic()
+        rc, down = line.run(start=start, **({"tied": True} if tied else {})), time.monotonic()
         # A start that went to the host may have started a loop, whatever became of its connection: it goes again,
         # under the same fence, until the loop says hello. A connection that never reached the host sent none, and a
         # host that refused in so many words (an exit code of its own) has no loop.
-        while rc != GONE and (stub.started or (stub.sent and (rc <= 0 or rc == 255))):
+        while not tied and rc != GONE and (stub.started or (stub.sent and (rc <= 0 or rc == 255))):
             if not line.tries:              # the connection that just ended had reached the loop: the wait starts here,
                 down = time.monotonic()     # not at the loop's last word, which a long command makes old
             away = time.monotonic() - down
@@ -866,12 +873,16 @@ def main() -> int:
         write_exit_status(KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
         return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
     stub = Stub(commit)
+    tied = os.environ.pop(WAITS_ENV, None) is None
     if not stub.kt.register_current_worker_from_env():
         return 0                        # the run was already reclaimed
     stub.on_tick({})                    # seeds the comment watermark: what is on the card now is in kanban_show
     _log(f"loop on {stub.host} at {commit[:12]}; environment names sent: {' '.join(sorted(env))}")
     masks = masks_for_loop(hermes_home_key(home))  # digests only: this adds no value to what is sent
     _log("credential digests sent: " + (str(sum(map(len, masks["sizes"].values()))) if masks else "none, masking is off"))
+    if tied:
+        _log("the dispatcher that started this run runs code from before a card's next run waited for its host's "
+             "proof (it is restarted later than its files were deployed): this loop ends with its connection, as before")
     registry = _usage_registry_path()   # the lane plugins mint ``claude-alr`` only where they can read it
     start = {"commit": commit, "task": stub.task, "argv": sys.argv[1:], "env": env, "secret_names": secret_names,
              "masks": masks, "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode(),
@@ -882,7 +893,7 @@ def main() -> int:
         # detached-spawn: ok — ssh must outlive a SIGTERM of this process's session long enough to carry the stop to the host
         return subprocess.Popen(ssh_argv(commit, stub.task), stdin=pipe, stdout=pipe, start_new_session=True)
 
-    code = serve(connect, start, stub)
+    code = serve(connect, start, stub, tied)
     if stub.code is None:
         from hermes_cli.kanban_worker_exit import write_exit_status
         write_exit_status(code)

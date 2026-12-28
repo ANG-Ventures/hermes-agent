@@ -159,9 +159,12 @@ def commit_on(host: str) -> Optional[str]:
 
 
 def stub_env(host: Any) -> dict[str, str]:
-    """What the stub of a loop on ``host`` is told beyond the worker's environment: the commit to run."""
-    from hermes_cli.kanban_loop_stub import COMMIT_ENV
-    return {COMMIT_ENV: commit_on(host.name) or ""}
+    """What the stub of a loop on ``host`` is told beyond the worker's environment: the commit to run, and that the
+    dispatcher that starts it holds the card's next run behind :func:`stop_wait`. A dispatcher that still runs the
+    code from before that wait (its process outlives a deploy) does not say so, and the stub then lets the loop end
+    with its connection, as it did then."""
+    from hermes_cli.kanban_loop_stub import COMMIT_ENV, WAITS_ENV
+    return {COMMIT_ENV: commit_on(host.name) or "", WAITS_ENV: "1"}
 
 
 def green_hosts() -> frozenset[str]:

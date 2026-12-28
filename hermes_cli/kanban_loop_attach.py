@@ -41,6 +41,9 @@ the stub learns the run is dead. Without that answer the directory stays for the
 (:data:`STALE_SECONDS` at most), so output is never removed unread. One case exits otherwise: a loop that ended
 before its first request refused the start, and the connection that started it exits with the loop's own code.
 
+A header may say ``tied`` (the stub of a dispatcher that does not wait for that proof, see the stub): when that
+connection ends, for whatever reason, this process ends the run with it (:func:`main`).
+
 Standard library only: this is what every connection waits for.
 """
 from __future__ import annotations
@@ -600,6 +603,14 @@ def main() -> None:
         raise SystemExit(f"loop host: {fence[:80]!r} is not a run's fence; nothing was started, stopped or read")
     root = Path.home() / ".hermes-worker" / "loops"
     loop = start(root, root / fence, head) if "start" in head else None
-    with contextlib.suppress(BrokenPipeError):
-        sys.exit(attach(root, fence, head, stub, loop))
+    if head.get("tied"):                        # this process is told to end as its connection does: not past the run
+        for signum in (signal.SIGTERM, signal.SIGHUP):  # windows-footgun: ok — a pool host is POSIX
+            signal.signal(signum, lambda *_: sys.exit(0))
+    try:
+        with contextlib.suppress(BrokenPipeError):
+            sys.exit(attach(root, fence, head, stub, loop))
+    finally:
+        if head.get("tied"):                    # nothing waits for this host's proof: the run ends with its connection
+            with contextlib.suppress(OSError):
+                end_run(root, fence, STOP_SECONDS)
     os._exit(0)                                 # the connection is gone: nothing more can be written to it

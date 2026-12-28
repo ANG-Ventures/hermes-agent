@@ -590,25 +590,32 @@ def _last(work):
 
 def _works(tmp_path, proc, reader):
     """Greet the loop of :data:`_WORKS` over a connection, then take the beats in hand and prove the stub once more;
-    returns that stamp."""
+    returns that stamp, once the host has booked it: a test that ends the connection right after would otherwise
+    race the proof, and the loop works for the hold after a proof that did arrive."""
     assert _request(reader)["op"] == "hello"
     _send(proc, {"seq": 1, "answer": None})
     reader.beats = False
     stamp = _stamp(reader)
     _send(proc, {"beat": stamp})
+    loops = tmp_path / "host-home" / ".hermes-worker" / "loops"
+    wait_until(lambda: any(heard.stat().st_mtime_ns >= stamp for heard in loops.glob("*/heard")), timeout=60)
     wait_until((tmp_path / "work").exists, timeout=60)
     return stamp
 
 
-def _held(tmp_path, fence=FENCE):
+def _held(tmp_path, proven, fence=FENCE):
     """Wait until the loop says it holds its tool calls: more often than it has said that they go on (it holds its
     first call too, until the stub's first proof). Its own word: a gap in its work proves nothing, a busy machine
-    makes one too, and then the next call starts after the test has looked."""
+    makes one too, and then the next call starts after the test has looked. ``proven``: the last stamp the stub
+    sent back. Until the hold after it has passed (3 s in :data:`_WORKS`) the loop may still start calls, and on a
+    slow machine it says it holds between two proofs as well, so its word counts only from then on, and a second
+    later: a call that was let through just before has started by then."""
     log = tmp_path / "host-home" / ".hermes-worker" / "loops" / fence / "log"
 
     def holds():
         said = log.read_bytes()
         return said.count(b"no tool call starts until it is back") > said.count(b"the stub is back; tool calls go on")
+    wait_until(lambda: loop_attach.clock_ns() > proven + (3 + 1) * 10 ** 9, timeout=60)
     wait_until(holds, timeout=120)
 
 
@@ -631,7 +638,7 @@ def test_a_loop_whose_stub_was_killed_starts_no_tool_call_after_the_hold_until_a
         first.kill()                                            # kill -9 of the stub: its connection just ends
         killed = time.time()
         first.wait()
-        _held(tmp_path)                                         # the work stopped,
+        _held(tmp_path, old)                                         # the work stopped,
         held = _last(work)
         assert held - killed < 3 + 10                           # within the hold of the kill,
         late, two = _attached(tmp_path, script, beats=False)    # and words of the dead stub's that arrive now
@@ -659,10 +666,10 @@ def test_a_held_tool_call_is_refused_when_its_hold_ends_by_a_stop_and_never_star
     script = _working(tmp_path)
     first, one = _attached(tmp_path, script, start={"env": {}})
     try:
-        _works(tmp_path, first, one)
+        proven = _works(tmp_path, first, one)
         first.kill()
         first.wait()
-        _held(tmp_path)                                         # a call is held now
+        _held(tmp_path, proven)                                 # a call is held now
         held = work.read_text(encoding="utf-8")
         pid = int((tmp_path / "work.pid").read_text(encoding="utf-8"))
         assert _stop(tmp_path) == ({"dead": True, "proof": "scan", "log_size": mock.ANY}, 0)
@@ -710,7 +717,7 @@ def test_with_the_network_frozen_and_the_stub_dead_the_loop_holds_also_when_the_
             _send(proc, {"beat": stamp})                        # the stub's last words, on their way
         wait_until(lambda: time.time() - frozen > 1, timeout=60)
         proc.kill()                                             # the stub is reclaimed; its stop reaches nobody
-        _held(tmp_path)
+        _held(tmp_path, stamp)
         held = _last(work)
         assert held - frozen < 3 + 10                           # never back: the work stopped within the hold
         relay.send_signal(signal.SIGCONT)                       # back: the last words arrive
