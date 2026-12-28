@@ -1156,10 +1156,10 @@ class ReconcileMixin:
             return None
 
     def _may_hold_unbound_rows(self: LCMEngine, places: List[Optional[int]]) -> bool:
-        """In a session that has stored rows without an id: whether an unknown id may be one of theirs. ``places`` has the stored row
-        of each live row, or None. Both are in the same order, so a stored copy of an unknown row that follows every
-        known one is newer than the last known one's. An unknown row before a known one, or no known row, proves
-        nothing."""
+        """In a session that has stored rows without an id: whether an unknown id may be one of theirs. ``places`` has
+        the stored row of each live row, or None. Both are in the same order, so a stored copy of an unknown row that
+        follows every known one is newer than the last known one's. An unknown row before a known one, or no known
+        row, proves nothing."""
         while places and places[-1] is None:
             places.pop()
         return not places or None in places or host_uid.has_unbound_rows(

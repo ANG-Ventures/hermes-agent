@@ -276,7 +276,9 @@ def record_emitted(store: MessageStore, session_id: str, uid: str, kind: str, no
         conn.commit()
 
 
-def _anchors(host: Sequence[Hashable], stored: Sequence[Hashable], i0: int, i1: int, p0: int, p1: int) -> dict[int, int]:
+def _anchors(
+    host: Sequence[Hashable], stored: Sequence[Hashable], i0: int, i1: int, p0: int, p1: int,
+) -> dict[int, int]:
     """Rows of ``host[i0:i1]`` whose text occurs once there and once in ``stored[p0:p1]``."""
     here, there = Counter(host[i0:i1]), Counter(stored[p0:p1])
     at = {stored[p]: p for p in range(p0, p1)}

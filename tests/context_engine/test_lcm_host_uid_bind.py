@@ -133,7 +133,8 @@ def worked(*between):
     """A question and two tool calls, which anchor the text matcher, with ``between`` in the middle."""
     def called(n):
         call = [{"id": f"c{n}", "type": "function", "function": {"name": "t", "arguments": "{}"}}]
-        return [row(f"a{n}", "", "assistant", tool_calls=call), row(f"t{n}", f"result {n}", "tool", tool_call_id=f"c{n}")]
+        return [row(f"a{n}", "", "assistant", tool_calls=call),
+                row(f"t{n}", f"result {n}", "tool", tool_call_id=f"c{n}")]
     return [row("q", "question"), *called(1), *between, *called(2)]
 
 
