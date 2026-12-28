@@ -636,7 +636,10 @@ def test_malformed_counts_cannot_change_the_budget(agent, store, caplog, rows):
 
 
 def test_deep_ledger_row_does_not_block_admission(agent, store, caplog):
-    agent._ledger_path().write_bytes(b"[" * 10000 + b"]" * 10000 + b"\n")
+    row = "[" * 500_000 + "]" * 500_000
+    with pytest.raises(RecursionError):
+        json.loads(row)
+    agent._ledger_path().write_text(row + "\n")
     assert _call(agent, DELETE, memory_id="turn")["deleted"] == 1
     assert any("1 malformed" in m for m in caplog.messages)
 
