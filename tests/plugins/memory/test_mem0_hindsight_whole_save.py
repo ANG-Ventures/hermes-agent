@@ -25,19 +25,19 @@ stores, make, quick = backend.stores, backend.make, backend.quick   # its fixtur
 def test_the_id_of_a_saved_text_is_that_of_the_whole_save(stores, make, curate):
     _, hs, _ = stores
     p = make("hindsight", hindsight_curate=curate)
-    _call(p, "mem0_conclude", conclusion="one\ntwo\nthree")
+    _call(p, "memory_conclude", conclusion="one\ntwo\nthree")
     (doc,) = hs.docs
     hs.whole.add(doc)
     hs.retain({"document_id": "other", "content": "four"})
 
     def found():
-        return {r["memory"]: r for r in _call(p, "mem0_search", query="what is there")["results"]}
+        return {r["memory"]: r for r in _call(p, "memory_search", query="what is there")["results"]}
     row = found()["one\ntwo\nthree"]
     assert row["id"] == doc and "same_document" not in row and found()["four"]["id"].startswith("fact:") == curate
-    assert _call(p, "mem0_forget", memory_id=row["id"])["forgotten"] == 1 and hs.live(doc) == [] and set(found()) == {"four"}
-    assert _call(p, "mem0_forget", memory_id=row["id"], restore=True)["result"] == "restored"
+    assert _call(p, "memory_forget", memory_id=row["id"])["forgotten"] == 1 and hs.live(doc) == [] and set(found()) == {"four"}
+    assert _call(p, "memory_forget", memory_id=row["id"], restore=True)["result"] == "restored"
     assert hs.live(doc) == ["one", "two", "three"] and set(found()) == {"one\ntwo\nthree", "four"}
-    assert _call(p, "mem0_delete", memory_id=row["id"])["deleted"] == 1
+    assert _call(p, "memory_delete", memory_id=row["id"])["deleted"] == 1
     assert set(hs.docs) == {"other"} and hs.live("other") == ["four"] and len(hs.facts) == 1
 
 
@@ -46,17 +46,17 @@ def test_a_delete_drops_a_queued_save_that_is_not_stored_yet_and_says_so(stores,
     _, hs, home = stores
     p = make("hindsight", hindsight_curate=curate)
     hs.stop()
-    assert _call(p, "mem0_conclude", conclusion="the NAS is at .10")["queued"] is True
+    assert _call(p, "memory_conclude", conclusion="the NAS is at .10")["queued"] is True
     hs.start()
     pipe = p._get_capture_pipeline()
     doc = pipe._queue._connect().execute("SELECT idem_key FROM capture_queue").fetchone()[0]
-    out = _call(p, "mem0_delete", memory_id=doc)
+    out = _call(p, "memory_delete", memory_id=doc)
     row, last = out["results"][0], _ledger(home)[-1]
     assert (out["deleted"], row["outcome"], row["queued_save_dropped"]) == (1, "deleted", True) and "not stored yet" in row["note"]
     assert (last["outcome"], last["queued_save_dropped"], p._velocity_count("delete")) == ("ok", True, 1)
     _drain(pipe)
     assert hs.docs == {}
-    again = _call(p, "mem0_delete", memory_id=doc)   # now it is nowhere
+    again = _call(p, "memory_delete", memory_id=doc)   # now it is nowhere
     assert again["deleted"] == 0 and again["results"] == [{"id": doc, "outcome": "not_found"}] and p._velocity_count("delete") == 1
 
 
@@ -66,14 +66,14 @@ def test_a_delete_leaves_a_queued_save_for_another_bank_or_host(stores, make, cu
     p = make("hindsight", hindsight_curate=curate)
     for other in (f"{hs.url}#someone", "http://elsewhere#ace"):
         left = _waiting(other)
-        assert _call(p, "mem0_delete", memory_id="turn")["results"] == [{"id": "turn", "outcome": "not_found"}] and left() == 1
+        assert _call(p, "memory_delete", memory_id="turn")["results"] == [{"id": "turn", "outcome": "not_found"}] and left() == 1
         CaptureQueue(cp.default_queue_path())._connect().execute("DELETE FROM capture_queue")
 
 
 def test_a_delete_takes_a_save_out_of_the_stores_own_queue(stores, make):
     _, hs, _ = stores
     hs.waiting.add("new")
-    row, = _call(make("hindsight", hindsight_curate=True), "mem0_delete", memory_id="new")["results"]
+    row, = _call(make("hindsight", hindsight_curate=True), "memory_delete", memory_id="new")["results"]
     assert (row["outcome"], row["queued_dropped"]) == ("deleted", 1) and "not stored yet" in row["note"] and not hs.waiting
 
 
@@ -84,7 +84,7 @@ def test_a_save_that_is_being_sent_is_not_said_to_be_not_found(stores, make, qui
     _waiting(p._get_client()._target)
     queue = p._get_capture_pipeline()._queue
     assert queue.lease_one()["idem_key"] == "turn"
-    out = _call(p, "mem0_delete", memory_id="turn")
+    out = _call(p, "memory_delete", memory_id="turn")
     assert out["results"][0]["outcome"] == "fail" and "still being written" in out["results"][0]["error"]
     assert queue.counts()["inflight"] == 1
 
@@ -103,14 +103,14 @@ def test_a_delete_in_an_outage_drops_the_waiting_save_and_says_what_is_left(stor
     row, = json.loads(p._delete_ids(p._get_client(), ["turn"], False, held={"linked_to": {"turn": "x"}}))["results"]
     assert row["outcome"] == "fail" and "queued_save_dropped" not in row and left() == 1
     (home / "mem0-destructive-ledger.jsonl").unlink()
-    out = _call(p, "mem0_delete", memory_id="turn")
+    out = _call(p, "memory_delete", memory_id="turn")
     row, = out["results"]
     assert (out["deleted"], row["outcome"], row["queued_save_dropped"], left()) == (0, "fail", True, 0)
     assert row["error"].startswith("queued save dropped; a stored copy, if there is one, was NOT deleted, re-issue")
     assert [r["outcome"] for r in _ledger(home)] == ["pending", "ok", "fail"] and p._velocity_count("delete") == 1
     assert p._is_breaker_open() == (not asked)
     if not asked:   # nothing waits now
-        assert "DOWN" in _call(p, "mem0_delete", memory_id="turn")["error"]
+        assert "DOWN" in _call(p, "memory_delete", memory_id="turn")["error"]
     hs.start()
     _drain(p._get_capture_pipeline())
     assert hs.docs == {}
@@ -126,7 +126,7 @@ def test_a_delete_confirmed_in_one_version_leaves_a_save_that_waits_for_the_dele
     assert out["results"] == [{"id": "turn", "outcome": "not_found"}] and left() == 1 and hs.waiting == {"turn"}
 
 
-WAY_OUT = ("mem0_delete by id {} alone (no delete_linked, no confirm_token) drops it and deletes the WHOLE saved turn, every fact in it, "
+WAY_OUT = ("memory_delete by id {} alone (no delete_linked, no confirm_token) drops it and deletes the WHOLE saved turn, every fact in it, "
            "not only the one asked for; use it only if all of it should go, otherwise leave it")
 
 
@@ -159,7 +159,7 @@ def test_the_way_out_of_one_refused_fact_names_its_document(stores, make):
     hs.retain({"document_id": doc, "content": "the door code is 1\nanother fact"})
     hs.open_saves[doc] = "cancelled, failed, pending, processing"   # the longest: the reply cuts an error
     asked = {"filter": "door code"}
-    row, = _call(p, "mem0_delete", **asked, confirm_token=_call(p, "mem0_delete", **asked)["confirm_token"])["results"]
+    row, = _call(p, "memory_delete", **asked, confirm_token=_call(p, "memory_delete", **asked)["confirm_token"])["results"]
     assert row["id"].startswith("fact:") and row["error"].endswith(WAY_OUT.format(doc)) and len(hs.live(doc)) == 2
 
 
@@ -170,13 +170,13 @@ def test_the_way_out_works_for_a_turn_that_waits_here_while_capture_is_off(store
     queue = CaptureQueue(cp.default_queue_path())
     assert queue.enqueue(doc, {"text": "text"}, kind="turn", target=p._get_client()._target)
     asked = {"filter": "door code"}
-    token = _call(p, "mem0_delete", **asked)["confirm_token"]
-    row, = _call(p, "mem0_delete", **asked, confirm_token=token)["results"]
+    token = _call(p, "memory_delete", **asked)["confirm_token"]
+    row, = _call(p, "memory_delete", **asked, confirm_token=token)["results"]
     assert row["id"].startswith("fact:") and row["outcome"] == "fail" and "ends by itself" not in row["error"]
     assert row["error"].endswith(WAY_OUT.format(doc) + " and ask again later")
     _drain(p._get_capture_pipeline())
     assert queue.counts()["pending"] == 1 and len(hs.live(doc)) == 2   # waiting did not end it
-    out = _call(p, "mem0_delete", memory_id=doc)
+    out = _call(p, "memory_delete", memory_id=doc)
     assert out["deleted"] == 1 and out["results"][0]["queued_save_dropped"] is True
     assert queue.counts().get("pending", 0) == 0 and doc not in hs.docs
 
@@ -192,7 +192,7 @@ def test_a_delete_that_fails_before_the_store_was_asked_to_delete_keeps_the_wait
     def no_answer(method, path, body, params):
         return (502, {}) if method == step and (method == "PATCH" or params.get("state") == "invalidated") else real(method, path, body, params)
     monkeypatch.setattr(hs, "handle", no_answer)
-    row, = _call(p, "mem0_delete", memory_id="turn")["results"]
+    row, = _call(p, "memory_delete", memory_id="turn")["results"]
     assert row["outcome"] == "fail" and "queued_save_dropped" not in row and left() == 1 and "turn" in hs.docs
 
 
@@ -202,7 +202,7 @@ def test_a_stopped_delete_drops_no_waiting_save(stores, make, monkeypatch):
     left = _waiting(p._get_client()._target)
     hs.fail_status = 503
     monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: True)
-    row, = _call(p, "mem0_delete", memory_id="turn")["results"]
+    row, = _call(p, "memory_delete", memory_id="turn")["results"]
     assert row["outcome"] == "fail" and "queued_save_dropped" not in row and left() == 1
 
 
@@ -214,7 +214,7 @@ capture_pipeline._DEFAULT_QUEUE_PATH = sys.argv[1]
 CaptureDrainWorker.start = lambda self: None
 p = Mem0MemoryProvider()
 p.initialize("session")
-p.handle_tool_call("mem0_delete", {"memory_id": "turn"})
+p.handle_tool_call("memory_delete", {"memory_id": "turn"})
 """
 
 
@@ -264,7 +264,7 @@ def test_a_refused_delete_gives_the_queued_save_back_unmarked(stores, make, monk
     _waiting(p._get_client()._target)
     real = hs.handle
     monkeypatch.setattr(hs, "handle", lambda m, *a: (403, {}) if m == "DELETE" else real(m, *a))
-    assert _call(p, "mem0_delete", memory_id="turn")["results"][0]["outcome"] == "fail"
+    assert _call(p, "memory_delete", memory_id="turn")["results"][0]["outcome"] == "fail"
     queue = p._get_capture_pipeline()._queue
     assert queue.counts()["pending"] == 1
     assert queue.lease_one(lease_s=1)["idem_key"] == "turn"   # the worker that has it now dies: that is no delete's hold
@@ -280,7 +280,7 @@ def test_a_failed_look_at_the_archive_after_a_delete_does_not_bring_the_memory_b
     def refused_once_deleted(method, path, *a):
         return (403, {}) if method == "GET" and "turn" not in hs.docs else real(method, path, *a)
     monkeypatch.setattr(hs, "handle", refused_once_deleted)
-    row, = _call(p, "mem0_delete", memory_id="turn")["results"]
+    row, = _call(p, "memory_delete", memory_id="turn")["results"]
     assert row["outcome"] == "fail" and row["queued_save_dropped"] is True and left() == 0
     monkeypatch.setattr(hs, "handle", real)
     _drain(p._get_capture_pipeline())
@@ -292,7 +292,7 @@ def test_a_delete_stopped_during_the_look_up_leaves_the_waiting_save(stores, mak
     p = make("hindsight", hindsight_curate=curate)
     left = _waiting(p._get_client()._target)
     monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: True)
-    row, = _call(p, "mem0_delete", memory_id="turn")["results"]
+    row, = _call(p, "memory_delete", memory_id="turn")["results"]
     assert row["outcome"] == "fail" and "stopped" in row["error"] and left() == 1
 
 
@@ -301,5 +301,5 @@ def test_a_save_dropped_by_a_delete_without_a_clear_answer_uses_the_hourly_cap(s
     p = make("hindsight", hindsight_curate=True)
     left, real = _waiting(p._get_client()._target), hs.handle
     monkeypatch.setattr(hs, "handle", lambda m, path, *a: (503, {}) if path == "/ext/fleet/memory-delete" else real(m, path, *a))
-    row, = _call(p, "mem0_delete", memory_id="turn")["results"]
+    row, = _call(p, "memory_delete", memory_id="turn")["results"]
     assert (row["outcome"], row["queued_save_dropped"], left(), p._velocity_count("delete")) == ("fail", True, 0, 1)

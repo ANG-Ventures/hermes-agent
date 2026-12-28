@@ -241,6 +241,8 @@ with a name allows that one name only.
 | `hermes_cli.profiles_run_elsewhere` | `run_elsewhere` | user-guide/multi-profile-gateways.md § Profiles a plugin runs elsewhere |
 | `cron.plugin_api` | whole module | plugins/index.md § Schedule a job once and read where cron delivers it |
 | `hermes_cli.gateway_platform_live` | `reconcile_running_gateway_platforms` | plugins/index.md § Reconcile a profile's platforms in a running gateway |
+| `agent.only_model_endpoint` | `admit_model_client` | environment-variables.md § HERMES_ONLY_MODEL_ENDPOINT |
+| `agent.only_model_endpoint` | `require_model_endpoint` | environment-variables.md § HERMES_ONLY_MODEL_ENDPOINT |
 | `agent.bounded_response` | `read_streaming_error_body` | model-provider-plugin.md § Public helpers for native Gemini reasoning |
 | `agent.gemini_model_family` | whole module | model-provider-plugin.md § Public helpers for native Gemini reasoning |
 | `agent.gemini_urls` | whole module | model-provider-plugin.md § Public helpers for native Gemini reasoning |

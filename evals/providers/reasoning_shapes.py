@@ -69,6 +69,7 @@ def run_matrix(surfaces):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     url = f"http://127.0.0.1:{server.server_port}/v1"
+    os.environ["HERMES_ONLY_MODEL_ENDPOINT"] = f"127.0.0.1:{server.server_port}"
     rows = []
     client = OpenAI(base_url=url, api_key="local-fixture", max_retries=0)
     agent = AIAgent(base_url=url, api_key="local-fixture", provider="custom", model="probe",

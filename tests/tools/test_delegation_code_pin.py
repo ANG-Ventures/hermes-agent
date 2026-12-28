@@ -183,6 +183,39 @@ def test_a_unit_starts_again_on_its_own_checkout(tmp_path):
     assert out == [str(REPO_ROOT / "tools" / "delegation_code_pin.py")] * 2
 
 
+KANBAN_UNIT = """
+import os, sys
+sys.path.insert(0, sys.argv.pop(1))
+import hermes_cli.main as cli
+from tools import delegation_code_pin as pin, delegation_unit_worker as duw
+again = pin._RESTART_ENV in os.environ
+def show():
+    print("START", os.environ["FROM_FILE"], os.environ["FROM_DOTENV"], flush=True)
+    return {}
+pin._load_all = show
+pin._written_since = lambda since: None if again else "agent.x"
+pin._name_move = lambda since, known_head="": ("from A to B", "B")
+duw.main = lambda **_kw: 0
+cli.main()
+"""
+
+
+@pytest.mark.platforms("posix")
+def test_a_restarted_kanban_unit_applies_the_profile_env_files_to_the_environment_it_was_started_with(tmp_path):
+    """Both kinds of env file, each with a line built from its own earlier value (Prism ae7ef6a631fc on #1889)."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / "overlay.sh").write_text('export FROM_FILE="$FROM_FILE:file"\n')
+    (home / ".env").write_text("FROM_DOTENV=${FROM_DOTENV}:dotenv\n")
+    (home / "config.yaml").write_text(f"agent:\n  process_env_files: [{home / 'overlay.sh'}]\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_", "KANBAN_"))}
+    env.update(HERMES_TEST_ISOLATION="1", HOME=str(tmp_path), HERMES_HOME=str(home), FROM_FILE="a", FROM_DOTENV="b")
+    proc = subprocess.run([sys.executable, "-P", "-c", KANBAN_UNIT, str(REPO_ROOT), "delegation-unit"], env=env,
+                          cwd=tmp_path, capture_output=True, text=True, timeout=100)
+    starts = [line for line in proc.stdout.splitlines() if line.startswith("START")]
+    assert starts == ["START a:file b:dotenv"] * 2, proc.stdout[-2000:] + proc.stderr[-2000:]
+
+
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("retries, restarts", [(0, 0), (1, 1)])
 def test_a_unit_starts_again_only_as_often_as_allowed(monkeypatch, retries, restarts):

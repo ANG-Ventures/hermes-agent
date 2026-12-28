@@ -539,6 +539,46 @@ class SessionTranscriptMixin(SessionStoreHost):
             logger.debug("has_platform_message_id lookup failed", exc_info=True)
             return False
 
+    def knows_platform_message_id_answerable(self, platform_message_id: str, adapter: Any) -> tuple[bool, bool]:
+        """``has_platform_message_id_answerable`` over every session of every profile ``adapter``'s bot can run in: a
+        message can be answered in another session than its channel's (a new thread, the session before a reset).
+        Only for a platform whose message ids are unique across its chats.
+
+        With several bots in one gateway a message that names two of them runs once for each, so only a session that
+        names this bot as its receiver proves that the message was handled. A session that names another bot or none
+        does not, and an adapter whose bot is unknown has no proof at all."""
+        from gateway.auto_resume import UNANSWERED_VOICE_NOTE_KEY
+        from gateway.session import _session_key_namespace
+        from gateway.session_identity import receiving_bot
+        try:
+            keys: dict[Optional[str], Optional[str]] = {None: None}  # profile -> a routing key that names its store
+            bot = None
+            if self.config.multiplex_profiles:
+                if (bot := receiving_bot(adapter)) is None:
+                    return (True, False)
+                # An archived session leaves the routing index but keeps its rows, so the bot's own profile and the
+                # targets of its routes are asked whether or not a live session names them.
+                served = [bot.profile, *(route.profile for route in self.config.profile_routes
+                                         if route.platform == adapter.platform.value
+                                         and route.bot_profile == bot.route_owner)]
+                routed = [key for key, entry in list(self._entries.items()) if entry.transport_profile == bot.profile]
+                keys.update({self._named_profile_for_key(key): key for key in (
+                    *(f"{_session_key_namespace(profile)}:" for profile in served), *routed)})
+            for profile, key in keys.items():
+                if profile is not None and self._profile_home_for_key(key) is None:
+                    continue  # a deleted profile has no store left to ask
+                store = self._persistence_for_key(key)
+                if store is None:
+                    return (False, False)
+                if store.messages.knows_platform_message_id(
+                        platform_message_id, unless_flag=UNANSWERED_VOICE_NOTE_KEY,
+                        transport_profile=bot and bot.profile):
+                    return (True, True)
+            return (True, False)
+        except Exception:
+            logger.debug("knows_platform_message_id lookup failed", exc_info=True)
+            return (False, False)
+
     def transcript_route(self, session_id: str) -> str:
         """The session id ``load_transcript`` reads for *session_id* (reroutes, then compression tip)."""
         return self._compression_tip_for_session_id(self._follow_reroutes(session_id)) or session_id

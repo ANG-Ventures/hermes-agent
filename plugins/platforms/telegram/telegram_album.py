@@ -92,10 +92,11 @@ async def send_animations(adapter: Any, chat_id: str, animations: list[tuple], m
 
 
 async def _send_each(adapter: Any, chat_id: str, photos: list[tuple], metadata: Optional[dict], human_delay: float,
-                     failed: list, deferred: list, linked: list) -> tuple[bool, bool]:
+                     failed: list, deferred: list, linked: list, unconfirmed: dict[str, str]) -> tuple[bool, bool]:
     """One upload per photo (``send_image_file``'s photo -> document fallbacks); failures land in
     ``failed``, and those a flood window deferred to a later re-upload also in ``deferred``; a photo
-    sent as its URL (and caption) in text lands in ``linked``, not delivered (#160210).
+    sent as its URL (and caption) in text lands in ``linked``, not delivered (#160210); one that may be in
+    the chat in ``unconfirmed``.
     Returns ``(delivered, ambiguous)``: a photo that may be in the chat counts as both."""
     delivered = ambiguous = False
     for photo_idx, (image_url, alt_text) in enumerate(photos):
@@ -104,6 +105,7 @@ async def _send_each(adapter: Any, chat_id: str, photos: list[tuple], metadata: 
         result = await _send_one(adapter, chat_id, image_url, alt_text, metadata)
         uncertain = _uncertain(result)
         ambiguous = ambiguous or uncertain
+        unconfirmed.update({image_url: ""} if uncertain else {})
         delivered = delivered or (result.success and not result.link_fallback) or uncertain
         if result.success and result.link_fallback:
             linked.append(image_url)
@@ -200,12 +202,14 @@ async def send_photo_album(
     URLs sent as text with their caption in place of a refused upload), ``refused`` (when
     ``per_photo_fallback`` is off: the first refused chunk's photos and every later one, in order,
     for the caller to send its own way) and
-    ``ambiguous`` (a chunk was sent but never confirmed) whenever any applies."""
+    ``ambiguous`` (a chunk was sent but never confirmed) whenever any applies; ``undelivered_images`` then names
+    the unconfirmed photos, as ``BasePlatformAdapter.send_multiple_images`` does."""
     from plugins.platforms.telegram.adapter import _redact_telegram_error_text as redact
     failed: list[tuple[str, str]] = []
     deferred: list[str] = []
     linked = list(linked or [])  # incl. GIF links sent before the album
     refused: list[tuple] = []
+    unconfirmed: dict[str, str] = {}
     try:
         from telegram import InputMediaPhoto
     except ImportError:  # SDK without media groups: every photo goes on its own
@@ -231,11 +235,12 @@ async def send_photo_album(
                         "[%s] send_media_group reply lost (chunk %d/%d); not resending, it may have been posted: %s",
                         adapter.name, chunk_idx + 1, len(chunks), redact(err), exc_info=True)
                     ambiguous = delivered = True
+                    unconfirmed.update((url, "") for url, _alt in sent)
                     continue
                 logger.warning("[%s] send_media_group refused (chunk %d/%d), falling back to per-image: %s",
                                adapter.name, chunk_idx + 1, len(chunks), redact(err), exc_info=True)
         if per_photo_fallback:
-            each_delivered, each_ambiguous = await _send_each(adapter, chat_id, sent, metadata, human_delay, failed, deferred, linked)
+            each_delivered, each_ambiguous = await _send_each(adapter, chat_id, sent, metadata, human_delay, failed, deferred, linked, unconfirmed)
             delivered, ambiguous = delivered or each_delivered, ambiguous or each_ambiguous
         else:
             # The caller's per-file fallback runs after we return, so later albums would land
@@ -244,11 +249,12 @@ async def send_photo_album(
             break
     if not chunks:  # no media-group support
         if per_photo_fallback:
-            each_delivered, each_ambiguous = await _send_each(adapter, chat_id, photos, metadata, human_delay, failed, deferred, linked)
+            each_delivered, each_ambiguous = await _send_each(adapter, chat_id, photos, metadata, human_delay, failed, deferred, linked, unconfirmed)
             delivered, ambiguous = delivered or each_delivered, ambiguous or each_ambiguous
         else:
             refused = list(photos)
-    detail = {"failed": failed, "deferred": deferred, "linked": linked, "refused": refused, "ambiguous": ambiguous} \
+    detail = {"failed": failed, "deferred": deferred, "linked": linked, "refused": refused, "ambiguous": ambiguous,
+              "undelivered_images": unconfirmed} \
         if failed or linked or refused or ambiguous else None
     error = None if delivered or refused else "all images failed to send" + (f": {failed[0][1]}" if failed else "")
     return SendResult(success=delivered, error=error, raw_response=detail)

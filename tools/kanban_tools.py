@@ -21,7 +21,7 @@ from typing import Any, Callable, Iterable, Optional
 from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
-from hermes_cli.kanban_identity import safe_comment_provenance
+from hermes_cli.kanban_identity import harness_of, safe_comment_provenance, verified_profile_author
 from tools.kanban_attach_source import Unreadable, read_attach_path
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
@@ -202,12 +202,11 @@ def _persisted_identity() -> str:
     home override under a multiplexed tick or turn, else the dispatcher's ``HERMES_PROFILE`` pin,
     else the process home; the generic ``"worker"`` only when nothing names a profile. Never taken
     from tool args: board records are injected into future workers' prompts, so a caller-supplied
-    identity could forge an authoritative-looking author (see #19713).
-    """
-    from hermes_cli.kanban_identity import verified_profile_author
+    identity could forge an authoritative-looking author (see #19713). A session
+    in another harness signs with the harness its session id names (``kanban_external_session``)."""
     from hermes_cli.profiles import current_profile_name
 
-    return verified_profile_author(current_profile_name("worker") or "worker")
+    return harness_of(_current_session_id()) or verified_profile_author(current_profile_name("worker") or "worker")
 
 
 def _kanban_handler(tool_name: str) -> Callable:
@@ -1110,7 +1109,8 @@ def _handle_list(args: dict, **kw) -> str:
     """Task summaries with the same core filters as the CLI."""
     _require_orchestrator_tool("kanban_list")
     include_archived = _parse_bool_arg(args, "include_archived")
-    flat = _parse_bool_arg(args, "all")
+    # A harness session's own id homes no card, so grouping by it would call the cards it may change not its own.
+    flat = _parse_bool_arg(args, "all") or bool(harness_of(_current_session_id()))
     limit = args.get("limit")
     try:
         limit = KANBAN_LIST_DEFAULT_LIMIT if limit is None else int(limit)

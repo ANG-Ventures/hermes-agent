@@ -17,6 +17,8 @@ import re
 import shlex
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
+from session_rules.recovery import RENAMED_MEMORY_TOOLS
+
 TURN_EFFECT_WRITE = "write"
 TURN_EFFECT_READ = "read"
 TURN_EFFECT_NONE = "none"
@@ -155,7 +157,7 @@ TOOL_EFFECTS: Dict[str, Union[str, Callable[[Dict[str, Any]], str]]] = {
     "skills_list": _R, "vision_analyze": _R, "video_analyze": _R, "todo": _R,
     "browser_snapshot": _R, "browser_get_images": _R, "browser_vision": _R,
     "ha_get_state": _R, "ha_list_entities": _R, "ha_list_services": _R,
-    "mem0_search": _R, "mem0_profile": _R,
+    "memory_search": _R, "memory_profile": _R,
     "lcm_grep": _R, "lcm_describe": _R, "lcm_expand": _R, "lcm_expand_query": _R,
     "lcm_load_session": _R, "lcm_status": _R, "lcm_doctor": _R,
     # outbound side effects
@@ -164,7 +166,7 @@ TOOL_EFFECTS: Dict[str, Union[str, Callable[[Dict[str, Any]], str]]] = {
 
 
 def classify_tool_call(name: Any, arguments: Any) -> str:
-    effect = TOOL_EFFECTS.get(str(name or ""))
+    effect = TOOL_EFFECTS.get(RENAMED_MEMORY_TOOLS.get(str(name or ""), str(name or "")))
     if effect is None:
         return TURN_EFFECT_WRITE
     if callable(effect):

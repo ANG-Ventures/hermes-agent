@@ -681,3 +681,102 @@ async def test_tap_on_a_question_the_agent_closed_is_refused():
     await ask_buttons.handle_interaction(adapter, _tap(buttons[2]))
     adapter.handle_message.assert_awaited_once()
     assert not list(adapter._asks_dir.glob("*.json"))
+
+
+# ── the text to the owner about a question he has not seen ──────────────────────────────────────
+
+@pytest.fixture
+def reach(tmp_path, monkeypatch):
+    from gateway import owner_reach
+    reach = owner_reach.OwnerReach(tmp_path, tmp_path, {"discord": frozenset({OWNER})})
+    monkeypatch.setattr(owner_reach, "_active", reach)
+    return reach
+
+
+async def _posted(adapter, *questions, blocking=None):
+    """``questions`` as a turn that a wake started asks them in a thread: its source names no guild."""
+    from gateway.run_turn_runner_clarify_delivery import ask_poster
+    source = _source(chat_name="Daemonarchy / #apollo / Fleet")
+    assert source.guild_id is None
+    ctx = SimpleNamespace(_status_chat_id=str(THREAD), source=source, session_key="s", _status_thread_metadata=None)
+    runner = SimpleNamespace(_ctx=ctx, _status_adapter_now=lambda: adapter)
+    await ask_poster(runner, None, [
+        {**q, "blocking": b} for q, b in zip(questions, blocking or [True] * len(questions))])()
+
+
+@pytest.mark.asyncio
+async def test_a_question_of_a_woken_turn_in_a_thread_is_texted_with_the_link_to_its_message(reach):
+    adapter = _adapter()
+    adapter.channel.id, adapter.channel.guild = THREAD, SimpleNamespace(id=9)
+    await _posted(adapter, _question())
+    await _posted(adapter, _question(), _question("Pay?", irreversible=True))  # two messages: only the thread is sure
+    assert [(q.link, q.where) for q in reach.questions.values()] == [
+        ("https://discord.com/channels/9/555/9001", "Discord, Daemonarchy / #apollo / Fleet"),
+        ("https://discord.com/channels/9/555", "Chat Daemonarchy / #apollo / Fleet on Discord")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card_fails,blocking,link", [
+    (True, (True, False), "https://discord.com/channels/9/555"),  # typed after the second card, whose id comes back
+    (False, (True, False), "https://discord.com/channels/9/555/9001"),
+    (False, (False, True), "https://discord.com/channels/9/555"),
+    (False, (True, True), "https://discord.com/channels/9/555")])
+async def test_the_link_is_a_message_only_when_that_message_holds_every_blocking_question(
+        reach, monkeypatch, card_fails, blocking, link):
+    adapter = _adapter()
+    adapter.channel.id, adapter.channel.guild = THREAD, SimpleNamespace(id=9)
+    send = ask_buttons.send
+
+    async def first_card_fails(adapter, chat_id, question, **kw):
+        return None if card_fails and question["question"] == "Ship?" else await send(adapter, chat_id, question, **kw)
+
+    monkeypatch.setattr(ask_buttons, "send", first_card_fails)
+    await _posted(adapter, _question("Ship?"), _question("Pay?"), blocking=blocking)
+    assert [q.link for q in reach.questions.values()] == [link]
+
+
+@pytest.mark.asyncio
+async def test_closing_the_first_card_does_not_leave_the_text_linked_to_it(reach):
+    adapter = _adapter()
+    adapter.channel.id, adapter.channel.guild = THREAD, SimpleNamespace(id=9)
+    await _posted(adapter, {**_question(), "ref": "r1"}, {**_question("Pay?"), "ref": "r2"})
+    from gateway import owner_reach
+    owner_reach.close("s", ["r1"])
+    assert [(q.text, q.link) for q in reach.questions.values()] == [("Pay?", "https://discord.com/channels/9/555")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("length,messages,link", [
+    (20, 1, "https://discord.com/channels/9/555/9001"), (900, 3, "https://discord.com/channels/9/555")])
+async def test_typed_questions_link_their_message_only_when_it_holds_them_all(reach, length, messages, link):
+    """Five irreversible questions share one text, which the adapter's own ``send`` splits when it is long."""
+    adapter = _adapter()
+    del adapter.send
+    ids = iter(range(9001, 9100))
+    adapter.channel = SimpleNamespace(id=THREAD, guild=SimpleNamespace(id=9),
+                                      send=AsyncMock(side_effect=lambda **kw: SimpleNamespace(id=next(ids))))
+    adapter._resolve_channel.return_value = adapter.channel
+    await _posted(adapter, *(_question(f"{n} " + "x" * length, irreversible=True) for n in range(5)))
+    assert adapter.channel.send.await_count == messages
+    assert [q.link for q in reach.questions.values()] == [link]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_link_lookup_keeps_the_question_and_he_can_still_cancel_it(reach):
+    adapter = _adapter()
+
+    async def fails(_chat_id):
+        raise RuntimeError("Discord is down")
+
+    adapter.chat_link = fails
+    await _posted(adapter, _question())
+    assert [q.link for q in reach.questions.values()] == [""]
+    reach.questions.clear()
+
+    async def he_writes(_chat_id):
+        reach.saw("discord", "message")
+        return "https://discord.com/channels/9/555"
+
+    adapter.chat_link = he_writes
+    await _posted(adapter, _question())
+    assert reach.questions == {}

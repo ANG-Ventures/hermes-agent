@@ -999,7 +999,7 @@ hermes kanban set-model <card> --model M --provider P --effort L \
 | `--model M` (or last positional) | Model the worker spawns with (`-m M`). `none` clears the model + provider override. |
 | `--provider P` | Provider the model belongs to (`--provider P`). Requires a model; cleared with it. |
 | `--effort L` / `--clear-effort` | Reasoning effort (`--reasoning L`): `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Independent of the model (see [per-task reasoning effort](#per-task-reasoning-effort)). |
-| `--pin-sub "<reason>"` | Required when `P` is a single sub (`claude-bpx-N` / `claude-apx-N`). Records a `sub pin:` comment and a `[PIN P: reason]` badge. Without it a single-sub route is refused. |
+| `--pin-sub "<reason>"` | Required when `P` is a single sub: every lane the lane record (`lane-names.json`) gives one seat, i.e. a name with an `x` face and a seat, such as `claude-bpx-N`, `claude-apx-N`, `claude-alx-N`, `claude-btpx-N`, `claude-dtlx-N`, `claude-clx-N` or `claude-elx-N`. Pools (`claude-alr`, `claude-bpr`, ...) do not take it. Records a `sub pin:` comment and a `[PIN P: reason]` badge. Without it a single-sub route is refused. |
 | `--pin-sub-fallback` | With `--pin-sub`: when the pinned sub is capped/cooling, ride its family pool (`bpx-N` → `claude-bpr`, `apx-N` → `claude-apr`) instead of waiting. |
 | `--allow-flagship "<reason>"` | Required for flagship models (Fable/Astra, `kanban.banned_worker_model_substrings`). Recorded as a `flagship override:` comment. Alias `--firepower`. |
 | `--reclaim` | Also abort a RUNNING worker so the next dispatch respawns it on the new route. Without it, a running worker keeps its old route until it finishes; the pin applies to the next run. |
@@ -1230,6 +1230,7 @@ Config knobs (all under `kanban:` in `~/.hermes/config.yaml`):
 | `auto_decompose_per_tick` | `3` | Cap on decompositions per dispatcher tick. Excess defers to the next tick. |
 | `orchestrator_profile` | `""` | Agent assigned to the root/orchestration task after decomposition. Empty = the root task keeps its own assignee, else the active default agent. |
 | `orchestrator_guidance_gate` | `true` | Only a card that decomposes work gets the "Orchestrator mode" block in its worker prompt: one assigned to `orchestrator_profile`, one that loads the `kanban-orchestrator` skill, or one that says decompose in its title or body. `kanban.orchestrator_guidance_gate: false` gives it to every worker. |
+| `closed_loadout` | `true` | Whether the card body line `loadout: closed` works. A card with that line starts its worker cut down, for a job that needs only the card and one repository (a PR review, a fix with a failing test): the `kanban-worker-closed` skill replaces `kanban-worker`, and only the `file`, `terminal`, `code_execution` and board tools stay, so the skills index, memory (`MEMORY.md`, `USER.md` and the memory provider), `skills.auto_load`, web and browser tools are not in the prompt. SOUL.md, the task protocol, the card's own `skills`, hooks and command approval do not change. A card without the line is not affected. `false` ignores the line. It is also ignored, with a warning in the dispatcher log, when the worker could not load `kanban-worker-closed`: the profile lacks or disables it, or the card's loop runs on a pool host and the skill is not in a shared skill directory the hosts mirror. Limits: install `kanban-worker-closed` next to `kanban-worker`, once, and for the worker's operating system. A copy limited to another system, or two copies, is not detected and the worker exits at start; in a profile without `kanban-worker`, a card whose own `skills` are all missing is blocked, not started. Set `kanban.closed_loadout` in the root `config.yaml`; read at every spawn. |
 | `default_assignee` | `""` | Where a child task lands when the LLM picks an unknown agent. Empty = fall back to the root task's assignee, else the active default. |
 | `auto_subscribe_on_create` | `true` | When `kanban_create` runs inside a persistent gateway/TUI session, terminal events resume that originating agent with a synthetic status turn. Set to `false` for passive completion or to require explicit `kanban_notify-subscribe` calls. Independent of `auto_decompose`. |
 | `cli_auto_subscribe` | `false` | Same auto-subscribe, but for `hermes kanban create` run on the CLI. Off by default because scripts and cron jobs also drive the CLI. When on, only a create carrying a full gateway session identity (`HERMES_SESSION_PLATFORM` + `HERMES_SESSION_CHAT_ID`, which the gateway exports into terminal subprocesses) subscribes; a bare CLI/cron/script create stays silent either way. |
@@ -1241,9 +1242,8 @@ Config knobs (all under `kanban:` in `~/.hermes/config.yaml`):
 | `lifecycle_route` | `"channel"` | With `lifecycle_channel` set: `channel` (default) sends every done / ready-for-review / blocked line to `lifecycle_channel`; review hand-offs still wake the owner and changes-requested stays in the subscriber's chat. `home` (opt-in) posts done / ready-for-review / blocked / changes-requested lines in the card's HOME chat (the origin chat of its home session); `lifecycle_channel` gets a line only when the card has no home (`[no-home]`) or the home cannot be reached (`[home-unreachable:<reason>]`). Re-home a card with `hermes kanban rehome <id> --session <sid>`. |
 | `lifecycle_home_digest_seconds` | `120` | Fold home-chat lines into one post per home chat once the oldest is this old. `0` = one post per line. |
 | `wake_owner_session` | `true` | A card event that needs its owner enqueues a handoff TURN into the card's home session when that session is live in an operator gateway: a `needs_input` block, a block whose reason names a time or precondition, a stalled/crashed/gave-up/timed-out worker, the last blocker of open children going done, or a review handback whose PR is red or dirty. One wake per card per 10 min; all cards due for one session go in one turn. The lifecycle line still posts. A card body line `wake: off` opts that card out. |
-| `studio_load_wake_minutes` | `30` | Minutes a ready card may wait on the agent start line (`studio_load`, the host's run queue is too long for new agents) before its home session gets a turn naming the card, the wait, the gate's reason and the `hermes kanban admit` command, or, when the card's agent loop would run on the board's host, what moves it instead. During a hold that command starts only a card whose agent loop runs on a pool host; `--studio-loop` overrides that for a card that needs the board's host, but never a recording, an agent pause or any other hold. Repeats at most every 2 h while the card is still held. `0` or `false` turns it off. Set `kanban.studio_load_wake_minutes` in the root `config.yaml`; read every dispatcher tick. |
-| `worker_loop_default` | `"studio"` | Where a worker's agent loop runs when its card has no `loop:` line. `"studio"` runs it on the board's host. `"host"` runs it on the card's pool host, behind a small stub process on the board's host, when `state/loop-host-readiness.txt` under the kanban home (the saved output of the fleet's readiness check) lists that host as green in every column. After an update a host that does not have the new commit yet still counts, and its loop and stub both run the commit the board's host ran before that update; a host two updates behind does not count. A host that refuses a card's loop is left out for that card until the next update; once every such host the card can use has refused it, or none has taken it for `loop_host_fallback_minutes`, the loop runs on the board's host and the run's `loop_host_fallback` event gives the reason. A body line `loop: studio` or `loop: host` decides for one card; `loop: host` needs only a host that the file lists as holding the current commit's generation, or as green one deploy behind. A card whose provider does not log in with a variable of its profile's `.env` (OAuth, `auth.json`, a key command) keeps its loop on the board's host. A provider behind a loopback relay other than the one in the file's `Relay door asked` line runs only on the hosts its `Also answers: <port> (<name>) on <hosts>` line names; the file `state/loop-host-doors.off` under the kanban home turns those lines off. `hermes kanban create` warns when no green host serves the card's provider. Set `kanban.worker_loop_default` in the root `config.yaml`; read at every start. |
-| `worker_loop_max_stubs` | `40` | With `worker_loop_default: "host"`: starts whose loop runs on a pool host skip the agent start line (`studio_load`) while fewer than this many of them run on the board. Past it they wait for the line like any other start. While the line holds, such a card is offered only to the open pool hosts that can run its loop; with none it waits `no_loop_host (<host>: <why>; ...)`, and no host is booked for it. A profile with `foreign_lane.worker_command` and `foreign_lane.pool_host: true` counts the same way on any pool host its card is placed on. Set `kanban.worker_loop_max_stubs` in the root `config.yaml`. |
+| `studio_load_wake_minutes` | `30` | Minutes a ready card may wait on the agent start line (`studio_load`, the host's run queue is too long for new agents) before its home session gets a turn naming the card, the wait, the gate's reason and the `hermes kanban admit` command, or, when the card's agent loop would run on the board's host, what moves it instead. During a hold that command starts only a card whose agent loop runs on a pool host; `--studio-loop` overrides that for a card that needs the board's host, but never a recording, an agent pause or any other hold. One tick wakes at most 3 chats, the longest-held card's first. Repeats at most every 2 h while the card is still held. `0` or `false` turns it off. Set `kanban.studio_load_wake_minutes` in the root `config.yaml`; read every dispatcher tick. |
+| `worker_loop_default` | `"studio"` | Where a worker's agent loop runs when its card has no `loop:` line. `"studio"` runs it on the board's host. `"host"` runs it on the card's pool host, behind a small stub process on the board's host, when `state/loop-host-readiness.txt` under the kanban home (the saved output of the fleet's readiness check) lists that host as green in every column. After an update a host that does not have the new commit yet still counts, and its loop and stub both run the commit the board's host ran before that update; a host two updates behind does not count. A host that refuses a card's loop is left out for that card until the next update; once every such host the card can use has refused it, or none has taken it for `loop_host_fallback_minutes`, the loop runs on the board's host and the run's `loop_host_fallback` event gives the reason. A body line `loop: studio` or `loop: host` decides for one card; `loop: host` needs only a host that the file lists as holding the current commit's generation, or as green one deploy behind. A card whose provider does not log in with a variable of its profile's `.env` (OAuth, `auth.json`, a key command) keeps its loop on the board's host. A provider behind a loopback relay other than the one in the file's `Relay door asked` line runs only on the hosts its `Also answers: <port> (<name>) on <hosts>` line names; the file `state/loop-host-doors.off` under the kanban home turns those lines off. `hermes kanban create` warns when no green host serves the card's provider. The number of loops on pool hosts is not limited by a count: a pool host takes one while its own free CPU and RAM allow, and the small stub each one keeps on the board's host skips the agent start line (`studio_load`) while that host has more than 5 % of its memory free. The file `state/worker-loop-resources.off` brings back the old limit of 70 per board. While the line holds, such a card is offered only to the open pool hosts that can run its loop; with none it waits `no_loop_host (<host>: <why>; ...)`, which names the missing door when no pool host serves its provider, and no host is booked for it. A profile with `foreign_lane.worker_command` and `foreign_lane.pool_host: true` counts the same way on any pool host its card is placed on. Set `kanban.worker_loop_default` in the root `config.yaml`; read at every start. |
 | `loop_host_fallback_minutes` | `10` | Minutes after a pool host refused a card's agent loop until, when no host has started it since, the loop runs on the board's host (and waits for `studio_load` like any such loop) until the next update. The run's `loop_host_fallback` event then says `no host took it within N min after a refusal by <hosts>`. `0` = right after the first refusal. Every run whose loop was asked for on a pool host and stayed on the board's host also has a `loop_stayed` event: `reason` (`no_door`, `no_login`, `no_table`, `not_green`, `refused`, `unplaced`, `card_line`, `no_stub`), `detail`, `provider`, `host` and the ready `hosts`. Set `kanban.loop_host_fallback_minutes` in the root `config.yaml`. |
 | `wake_owner_profiles` | `["default", "aegis"]` | Gateway profiles whose sessions count as operator sessions for `wake_owner_session`. |
 
@@ -1293,6 +1293,52 @@ surfaces, failures, blocked/review/human rows, `operator:` homes, and any row
 that has already failed once. Turns for different sessions are never combined.
 Off switch: create `<HERMES_HOME>/state/boomerang-coalesce.disabled` and every
 completion gets its own immediate turn again.
+
+#### Board-wake children
+
+At most `delegation.boomerang.wake_child.max_concurrent` (default `10`) of these
+children run at once in one gateway. Further wakes wait and start in arrival
+order. A waiting wake is a persisted claim: a gateway restart puts it back in its
+place without spending the wake's one restart retry, before any new wake gets a
+slot, and its 45-minute limit starts when its child starts.
+
+When a waiting wake's turn comes, the emergency stop
+(`<HERMES_HOME>/state/boomerang-wake.disabled`), the card and its home session are
+read again. With the stop present, or when a child may no longer handle the card
+(for example it gained a `spend` tag), no child runs and the original wake goes to
+the session that is the card's home now. A wake whose card was closed or deleted
+meanwhile, or whose review was answered, ends with outcome `dropped` and leaves one
+comment on the card that says why. A job's report (`mechanical_wake`) is not dropped
+then: it goes to the home session. A comment, an edit or a new home does not void the
+child's verdict; a new run, send-back or status change does.
+
+Every child asks the emergency stop once more right before it starts, also a wake
+that did not wait, a second child after an interrupt or a model fallback, and a
+rerun after a restart. A child stopped there does not run, and the wake goes to the
+card's home.
+
+A delivery to a chat that does not answer within 300 seconds gives up the wake's
+slot, stays owed and is retried.
+
+The waiting wakes are in `<HERMES_HOME>/gateway/kanban_boomerang_wake.json`. When that
+file is damaged, the gateway keeps it beside the original as
+`kanban_boomerang_wake.damaged-<date>.json`, logs an error, pages once and goes on
+with an empty queue. The wakes in the kept file are not run.
+
+A waiting wake is merged into a newer wake for the same card and the same live
+home session when both ask for the same kind of read, or when the card has changed status
+since the older one arrived. The newer wake takes the older one's place in line
+and carries its text; the older claim closes with outcome `merged` and names the
+newer one in `merged_into`. Wakes a job reports (`mechanical_wake`) are never
+merged, and a wake whose child has started is never merged.
+
+`hermes gateway status` shows how many children run, how many wakes wait and how
+long the oldest has waited. The gateway log has one `queued` line per wake that
+waits and one `starts after N s in the queue` line when it starts.
+
+Off switch: `max_concurrent: 0` starts every wake at once. The setting is read at
+every wake, with no restart. Questions between sessions
+(`delegation.boomerang.ask_session`) do not count towards the cap.
 
 | Key | Default | Description |
 | --- | --- | --- |

@@ -6537,7 +6537,7 @@ def _i0_counts(reason) -> bool:
     return not (code in _I0_EXEMPT or code.startswith("requires:"))
 
 
-_I0_EXEMPT = frozenset({"unassigned", "per_profile_cap", "studio_load"})
+_I0_EXEMPT = frozenset({"unassigned", "per_profile_cap", "studio_load", "no_loop_host"})
 
 
 def _portable_goes_remote(local_free: bool, cap_only, plan, browser_joined: bool = False,
@@ -7626,7 +7626,7 @@ def _dispatch_once_locked(
         available_profile_fallback, capped_provider, configured_min_eligible,
         configured_box_health, configured_pool_health_urls, configured_probes,
         configured_pool_shed, configured_pool_spawns_per_eligible, effective_provider,
-        pool_budget_eligible, pool_key, pool_route, shed_priority,
+        names_seat, pool_budget_eligible, pool_key, pool_route, shed_priority,
         configured_pool_relay_capacity, relay_free_slots, forget_relay_health,
     )
     health_probes = configured_probes()
@@ -7843,7 +7843,7 @@ def _dispatch_once_locked(
         # card) is not out of quota: the card works "as if the seat was in the pool". It rides its
         # family pool when that pool is admissible, else the profile ladder below; it never waits.
         fable_reserved = payload.get("reason") == "fable_reserved"
-        if task.pin_sub_reason and is_sub_pin_route(task.model_override, route_provider):
+        if (card_pinned and names_seat(task)) or (task.pin_sub_reason and is_sub_pin_route(task.model_override, route_provider)):
             # A deliberate pin (t_957ca870) bypasses the pool, not the
             # governors: a capped / cooling / circuit-open pinned sub WAITS. It
             # never drifts onto the profile ladder; only --pin-sub-fallback lets
@@ -8285,9 +8285,9 @@ def _dispatch_once_locked(
         # one on its pool host (kanban_loop_host). The claim asks again for the host it got; `kanban admit` asks there only.
         if wait is None and force_host is None:
             _start_held = _start_held or _sap.load_hold()
-            wait = None if _start_held and _host_loop(
-                row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None),
-                ask=functools.partial(provider_admission, book=False)) else _start_held
+            wait = _start_held and _klh.line_wait(
+                conn, _start_held, row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None),
+                _host_loop, lane_of=_lane_override_for, ask=functools.partial(provider_admission, book=False))
         if wait is not None:
             result.placement_waits[row["id"]] = wait
             continue
@@ -10384,22 +10384,21 @@ def _default_spawn(
         # profile-local worker sessions still register configured hooks.
         "--accept-hooks",
     ]
-    # Per-task force-loaded skills. Each name goes in its own
-    # `--skills X` pair rather than a single comma-joined arg: the CLI
-    # accepts both forms (action='append' + comma-split), but
-    # per-name pairs are easier to read in `ps` output and avoid any
-    # quoting ambiguity if a skill name ever contains unusual chars.
-    # Bundled kanban-worker skill — only inject when it actually resolves for
-    # the home the worker runs under (preloading a missing skill is fatal at
-    # CLI startup; the lifecycle contract still ships via KANBAN_GUIDANCE).
-    if _kb._kanban_worker_skill_available(env.get("HERMES_HOME")):
-        cmd.extend(["--skills", "kanban-worker"])
-    # Per-task force-loaded skills, one `--skills X` pair each. Dedupe against
-    # the built-in so we don't double-load kanban-worker.
-    if task.skills:
-        for sk in task.skills:
-            if sk and sk != "kanban-worker":
-                cmd.extend(["--skills", sk])
+    # The standing worker skill and the toolsets: the normal start, or the cut-down one the card's
+    # `loadout: closed` line asks for. A skill the home cannot load is left out: preloading a missing
+    # one is fatal at CLI startup, and the lifecycle contract still ships via KANBAN_GUIDANCE.
+    from agent.delegation_context import KANBAN_LOADOUT_ENV
+    from hermes_cli.kanban_worker_loadout import CLOSED_SKILL, standing_loadout
+    standing_skill, worker_toolsets = standing_loadout(
+        task, env.get("HERMES_HOME"), _root_kanban_cfg(), _resolve_worker_cli_toolsets(env.get("HERMES_HOME")),
+        _kb._kanban_worker_skill_available(env.get("HERMES_HOME")), host_loop or _klh.asked(task.body))
+    env.pop(KANBAN_LOADOUT_ENV, None)     # an inherited one is another card's
+    if standing_skill == CLOSED_SKILL:
+        env[KANBAN_LOADOUT_ENV] = "closed"
+    # One `--skills X` pair per name: easier to read in `ps`, no quoting ambiguity. Then the card's own.
+    for sk in dict.fromkeys([standing_skill, *(task.skills or ())]):
+        if sk and (sk == standing_skill or sk != "kanban-worker"):
+            cmd.extend(["--skills", sk])
     if task.model_override:
         # Provider resolution precedence: an explicit provider_override wins;
         # otherwise accept the fork's ``provider/model`` partition form encoded
@@ -10448,7 +10447,6 @@ def _default_spawn(
     # branch, not a nested one.
     if task.reasoning_effort:
         cmd.extend(["--reasoning", task.reasoning_effort])
-    worker_toolsets = _resolve_worker_cli_toolsets(env.get("HERMES_HOME"))
     if worker_toolsets:
         cmd.extend(["--toolsets", ",".join(worker_toolsets)])
     cmd.extend([

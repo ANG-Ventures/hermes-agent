@@ -1,4 +1,5 @@
 """``records.<name>``: the one switch family of the typed card records (ontology D1, D2, D3).
+For ``conversations`` the writer is the gateway and *shadow* and *on* are the same to it.
 
 ======== ==================== =============================================
 value    kernel writes rows   readers use
@@ -9,7 +10,8 @@ on       yes                  the rows
 ======== ==================== =============================================
 
 Read from the board owner's ``config.yaml`` (``kanban_home()``) only, as written: a board is shared by every profile,
-so two profiles must never write one board under different modes.
+so two profiles must never write one board under different modes. A record in ``PROFILE_NAMES`` is not on a board: it
+belongs to one profile and follows that profile's own ``config.yaml`` (:func:`profile_mode`).
 
 An absent, unreadable or unknown value is ``off``. A YAML boolean is not a mode: write ``'on'`` quoted, because YAML
 1.1 reads a bare ``on``, ``yes`` and ``true`` as the same value. Re-read when the file changes: no restart needed.
@@ -19,19 +21,20 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Any, Literal, Mapping
+from typing import Any, Callable, Literal, Mapping
 
 Mode = Literal["off", "shadow", "on"]
 MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 
-# Only ``prs`` and ``run_workers`` have a writer yet: the slice that writes a record reads its switch at the write,
-# and adds the default row in config_defaults.py. A slice with a new record adds its name here.
+# Only ``prs``, ``run_workers`` and ``conversations`` have a writer yet: the slice that writes a record reads its switch
+# at the write, and adds the default row in config_defaults.py. A slice with a new record adds its name here.
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
          "waits", "attrs", "actors", "landing",                                 # D2
-         "run_workers")                                                         # D3
+         "run_workers", "conversations")                                        # D3
+PROFILE_NAMES = ("delegation_units",)                                           # D3, tools/delegation_store/units.py
 
 _log = logging.getLogger(__name__)
-_OFF: Mapping[str, Mode] = {name: "off" for name in NAMES}
+_OFF: Mapping[str, Mode] = {name: "off" for name in NAMES + PROFILE_NAMES}
 _CACHE: dict[str, tuple[Any, Mapping[str, Mode]]] = {}
 _WARNED: dict[str, Any] = {}   # path -> signature of the unreadable file already logged
 
@@ -55,9 +58,9 @@ def _parse(section: Any) -> Mapping[str, Mode]:
     return out
 
 
-def _read(path: Path) -> Mapping[str, Mode]:
+def _read(path: Path, read_config: Callable[[Path], Any]) -> Mapping[str, Mode]:
     from utils import file_signature
-    from hermes_cli import kanban_db as kb
+    from hermes_cli.config_backend import ConfigBackendUnavailable
 
     try:
         sig = file_signature(os.stat(path))
@@ -67,8 +70,9 @@ def _read(path: Path) -> Mapping[str, Mode]:
     if cached is not None and cached[0] == sig:
         return cached[1]
     try:
-        out = _parse(kb._board_home_config_raw(path).get("records"))
-    except Exception as exc:   # not cached: a transient failure must not keep a writer off (Prism b487ee6273cb)
+        out = _parse(read_config(path).get("records"))
+    except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- off is the safe mode; logged below. The backend's outage is a SystemExit
+        # Not cached: a transient failure must not keep a writer off (Prism b487ee6273cb).
         if _WARNED.get(str(path)) != sig:
             _WARNED[str(path)] = sig
             _log.warning("records unreadable in %s (%s); every record switch reads off", path, type(exc).__name__)
@@ -78,13 +82,27 @@ def _read(path: Path) -> Mapping[str, Mode]:
 
 
 def modes() -> Mapping[str, Mode]:
-    """Every switch, from one ``stat`` of the board owner's config."""
+    """Every board switch, from one ``stat`` of the board owner's config."""
     from hermes_cli import kanban_db as kb
 
-    return _read(kb.kanban_home() / "config.yaml")
+    found = _read(kb.kanban_home() / "config.yaml", kb._board_home_config_raw)
+    return {name: found[name] for name in NAMES}
 
 
 def mode(name: str) -> Mode:
     if name not in NAMES:
         raise KeyError(f"unknown record switch {name!r}")
     return modes()[name]
+
+
+def profile_mode(name: str, home: Path) -> Mode:
+    """The switch of a per-profile record, from the ``config.yaml`` of the profile whose record it is."""
+    if name not in PROFILE_NAMES:
+        raise KeyError(f"unknown profile record switch {name!r}")
+    return _read(home / "config.yaml", _profile_config)[name]
+
+
+def _profile_config(path: Path) -> Any:
+    from hermes_cli.config import read_user_config_raw   # slow to import: only when there is a changed file to parse
+
+    return read_user_config_raw(path)

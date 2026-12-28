@@ -61,7 +61,7 @@ Connect the plugin to a standalone Mem0 server you run yourself — the Docker-s
      "api_key": "your-admin-api-key"
    }
    ```
-3. Start a fresh Hermes session and call `mem0_search` — it connects to your server.
+3. Start a fresh Hermes session and call `memory_search` — it connects to your server.
 
 The plugin authenticates with `X-API-Key` and uses the server's `/search` and `/memories` routes. `api_key` is optional — omit it only for servers running with `AUTH_DISABLED`.
 
@@ -84,6 +84,7 @@ The fleet's profiles are on the last row, `backend: hindsight`, since 2026-12-24
 | `backend`, `recall_backend` | `mem0`; the same as `backend` | an unusable value (unknown, `hindsight_host` not an http(s) URL, `recall_backend: mem0` with `backend: hindsight`) logs an ERROR and stays on mem0 for both |
 | `hindsight_host` | | base URL; `ca_bundle` applies to it too |
 | `hindsight_api_key` | | sent as a bearer token; without it, the secret `MEM0_HINDSIGHT_API_KEY` is used (how a kanban loop on a pool host gets it) |
+| `hindsight_key_refresh` | off | on a 401 the client reads `hindsight_api_key` from this file again and, if it differs, retries the call once: a rotated (or rolled back) key reaches a running gateway without a restart. Not when the file now names another host or bank |
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
 | `hindsight_curate` | off | forget and delete through the routes of our Hindsight fork: a single fact, `delete_linked`, by filter at any size, a wait for a running write (the four bullets from "One fact of a turn" below) |
@@ -95,10 +96,10 @@ Two more `mem0.json` keys, read when a provider is built (a new session):
 
 | key | default | |
 |---|---|---|
-| `read_only` | `false` | `true`: `mem0_search`, `mem0_profile` and the automatic recall work, nothing is saved. The save, forget and delete tools and the background reviewer's `mem0_remember` are not offered, turns are not captured, the shared capture queue is neither filled nor drained, and the client sends no request that writes. It wins over `capture`, `MEM0_CAPTURE` and `destructive_tools_enabled`. Any value that is not a plain "no" counts as `true` |
+| `read_only` | `false` | `true`: `memory_search`, `memory_profile` and the automatic recall work, nothing is saved. The save, forget and delete tools and the background reviewer's `memory_remember` are not offered, turns are not captured, the shared capture queue is neither filled nor drained, and the client sends no request that writes. It wins over `capture`, `MEM0_CAPTURE` and `destructive_tools_enabled`. Any value that is not a plain "no" counts as `true` |
 | `auto_recall` | `true` | `false`: no lookup at turn start and nothing injected; the model searches with the tools. For a session whose first message says nothing to search for (a kanban worker's is `work kanban task <id>`) |
 
-The prompt block and `mem0_conclude`'s description say whether turns are captured now (`capture`, `MEM0_CAPTURE`,
+The prompt block and `memory_conclude`'s description say whether turns are captured now (`capture`, `MEM0_CAPTURE`,
 `read_only`). A session keeps the text it started with until it is compacted, so a changed `capture` shows in the next
 session; the capture itself follows at once.
 
@@ -109,7 +110,7 @@ can still write with another client. The store logs every search under the profi
 
 | key | default | |
 |---|---|---|
-| `show_learned_date` | `false` | `true`: each recalled fact carries the day it was learned, in `temporal_tz`. The automatic recall shows `- (learned 2026-12-22) <fact>`, `mem0_search` adds `"learned": "2026-12-22"` to each result. The day is the store's `created_at` (Hindsight: the fact's `mentioned_at`, for a captured turn the day of the turn, for an imported memory the day mem0 stored it). A fact without a date shows none. `supersedes` takes a line with or without the date |
+| `show_learned_date` | `false` | `true`: each recalled fact carries the day it was learned, in `temporal_tz`. The automatic recall shows `- (learned 2026-12-22) <fact>`, `memory_search` adds `"learned": "2026-12-22"` to each result. The day is the store's `created_at` (Hindsight: the fact's `mentioned_at`, for a captured turn the day of the turn, for an imported memory the day mem0 stored it). A fact without a date shows none. `supersedes` takes a line with or without the date |
 
 Some facts already end in `| When: <date>`. That is the day of the event they tell of, written by the extraction, and not every
 fact has one. Ranking does not change.
@@ -119,13 +120,13 @@ when absent, and neither touches a foreground save or a replayed fact.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `dedup_cosine_threshold` | `0.95` | `mem0_remember` stores nothing when the closest stored fact scores this or more and the call names no `supersedes`. The reviewer gets the stored text back and can send only what is missing. Lower skips more repeats and more new facts: in a replay of one week (2026-12, 1,072 facts, two blind graders) the share of skipped facts whose main point the store did not hold was 3% at 0.92, 5-8% at 0.90, 17-22% at 0.85 and 38-44% at 0.80. Use 0.92; do not go below 0.90 |
+| `dedup_cosine_threshold` | `0.95` | `memory_remember` stores nothing when the closest stored fact scores this or more and the call names no `supersedes`. The reviewer gets the stored text back and can send only what is missing. Lower skips more repeats and more new facts: in a replay of one week (2026-12, 1,072 facts, two blind graders) the share of skipped facts whose main point the store did not hold was 3% at 0.92, 5-8% at 0.90, 17-22% at 0.85 and 38-44% at 0.80. Use 0.92; do not go below 0.90 |
 | `review_refuse_dated_status` | `false` | `true`: a fact that names itself a dated snapshot in its first 160 characters ("... state 2026-12-22 23:00 PT: ...", "... status as of Dec 22 ...") is refused, and the reviewer is asked for the part that lasts. "state since <date>" is stored |
 
 **Read flip.** mem0 stays the one system of record. The plugin writes nothing to Hindsight: the migration tool's catch-up
 copies new, forgotten, deleted and superseded rows from mem0, on a short interval. Until its next run Hindsight does
-not have a new memory, and **still returns one that was just forgotten or deleted**. "Recall" is `mem0_search` and the
-automatic recall; `mem0_profile`, forget, delete and the duplicate checks before a save read mem0. When Hindsight
+not have a new memory, and **still returns one that was just forgotten or deleted**. "Recall" is `memory_search` and the
+automatic recall; `memory_profile`, forget, delete and the duplicate checks before a save read mem0. When Hindsight
 fails or takes over 4 s (60% of `prefetch_wait_s` while a turn waits), that call reads mem0 instead and logs one line;
 after 5 failures in a row Hindsight is skipped for 2 minutes. Results carry the mem0 row id (`mem_id`, set by the
 import), so forget and delete work on them. A result without one has an id starting `hindsight:`, and forget and
@@ -165,7 +166,7 @@ On `backend: hindsight` (`hindsight_backend.py`):
 - **One captured turn is one document**: forgetting or deleting it by that id takes all of the turn's facts. Forget is
   reversible.
 - **One fact of a turn** (`hindsight_curate: true`, default off; needs an app with `HINDSIGHT_API_FLEET_CURATE: "on"`,
-  so switch that on in mem0-selfhost-deploy first). A `mem0_search` result is then named by its best fact, `id: "fact:<uuid>"`, with the
+  so switch that on in mem0-selfhost-deploy first). A `memory_search` result is then named by its best fact, `id: "fact:<uuid>"`, with the
   `document_id` beside it and the document's other matching facts under `same_document`; count, order and the automatic
   recall do not change. Forget, restore and delete take either id. A save that the store shows as its whole saved text
   (`fleet_saved_text`; the result says `saved_text`) has its document's id as `id`, so forget, restore and delete by the shown
@@ -175,7 +176,7 @@ On `backend: hindsight` (`hindsight_backend.py`):
   fact's id changes when its document is written anew (an old one is then "not_found": search again); a remaining fact that
   repeats the deleted words keeps them. **A memory that lost a fact takes no later text** under its document id, also after
   its last fact: a saved statement's id is made of its words, so saving the same words again is refused with "nothing was
-  stored" and the way out, which is to delete that id (by the operator, for a profile without `mem0_delete`). It does not
+  stored" and the way out, which is to delete that id (by the operator, for a profile without `memory_delete`). It does not
   expire; the same turn sent again adds nothing. The reply says
   so when the delete also dropped a waiting write of that turn (`queued_dropped`), when the turn has no vector now
   (`reembedded: false`), and when the typed graph could not be cleaned.
@@ -237,7 +238,7 @@ On `backend: hindsight` (`hindsight_backend.py`):
   in its archive.
 - **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's
   text, which this plugin does not scan: the store's own credential scan (mem0-selfhost-deploy) must cover it first.
-- **An outage**: automatic recall injects nothing and logs one line, `mem0_search` answers "store is DOWN", saves and
+- **An outage**: automatic recall injects nothing and logs one line, `memory_search` answers "store is DOWN", saves and
   turns are queued.
 - **Recall** is `POST /ext/fleet/recall`, one result per document with up to 3 of its facts joined. `rerank_deadline_ms`
   bounds the whole request. The `temporal_search` window is sent as `temporal_window`; it ranks,
@@ -247,18 +248,18 @@ On `backend: hindsight` (`hindsight_backend.py`):
   `"hindsight_kill": {"rerank": true}` (or `"keyword"`) turns one off, from the next search on, without a restart.
   `retrieval_kill` does not act here: the canary sets it from mem0's results. Hindsight returns no comparable `rerank_score`, so `prefetch_rerank_gate` and
   `prefetch_rerank_gap` fail open until they are calibrated for it. This bullet holds for the read flip too.
-- **Corrections** (`mem0_remember` with `supersedes`, the background reviewer's tool). By default the new fact is stored
+- **Corrections** (`memory_remember` with `supersedes`, the background reviewer's tool). By default the new fact is stored
   with the old text quoted in it and the old one stays live. With `supersedes_retires: true` the old one is forgotten,
   after the new one can be found, when the text names exactly one stored memory of the same bank and agent: one fact (its
   text, with or without the ` | When: ...` details), or one saved statement (what was saved, or its facts joined as a
   search returns them), which goes with all its facts. Several matches, none, or the joined facts of a captured turn
   change nothing, and the reply says so (`not_retired`). The hidden fact's reason is `[FORGOTTEN] superseded_by:<id of
-  the new document>`; `mem0_forget` with `restore` and the id in `retired` brings it back. Each one counts as a forget
+  the new document>`; `memory_forget` with `restore` and the id in `retired` brings it back. Each one counts as a forget
   against `max_forget_per_hour`.
 - **Saves** are acknowledged at once and extracted in the background: a new fact is not recallable in the same second.
-  **A save is not kept word for word in what recall returns**: `infer=false` is mem0's and does nothing here, so the extraction
-  rewrites the text into one or more facts. Of 586 deliberate saves after the write flip none came back word for word and
-  144 lacked at least one exact identifier (2026-12-25). Card t_93ecfcc0 is the fix.
+  **Recall returns a save word for word**: the extraction still writes facts from it (`infer=false` is mem0's and does nothing
+  here), but `fleet_saved_text`, on in production since 2026-12-26, shows the saved text in their place (748 of 749 saves in
+  the measurement). A save that was corrected, partly forgotten or too long for the answer is shown as its facts.
 - **mem0's maintenance window** does not refuse saves here. It still pauses the drain, so queued rows wait for it to close.
   `window open --store hindsight` holds every write (see "Maintenance window on Hindsight").
 
@@ -270,7 +271,7 @@ Who loads this plugin, and what each step means for them. The keys come from the
 | gateway sessions, TUI, api_server | yes | mem0 | recall Hindsight, writes mem0 | Hindsight only |
 | CLI, `hermes -z`, kanban workers | if the profile's `memory.provider` is mem0; not with `--ignore-rules` | mem0 | as the gateway | as the gateway; a queued row waits for the next process with that target |
 | cron agent jobs | yes (`skip_memory=False`) | mem0 | as CLI | as CLI |
-| background review (`mem0_remember`) | own provider, rebuilt when `mem0.json` changes | mem0 | mem0 (duplicate check and write) | Hindsight |
+| background review (`memory_remember`) | own provider, rebuilt when `mem0.json` changes | mem0 | mem0 (duplicate check and write) | Hindsight |
 | delegate children, the review fork's own agent, curator, batch runner, Feishu comments | no (`skip_memory=True`) | nothing | nothing | nothing |
 | `window.py replay` / `close` | client only | mem0 | mem0 | mem0: replay before the last catch-up, or run `readdress` first |
 | `hermes doctor`, `memory setup`, `config_schema.py`, `resolve_capture` importers | config only | no store call | no store call | no store call |
@@ -282,14 +283,14 @@ A memory that says something is the owner's rule or decision ("Ace ruled ...", "
 the message that proves it. The matcher, `ruling_citation.py`, is the text part of hermes-home's
 `scripts/lints/ruling-citation-lint.py`, which checks kanban cards: change a pattern there first, then here.
 
-- **Save.** `mem0_conclude` and `mem0_remember` refuse an uncited claim before anything is searched, queued or sent. The
+- **Save.** `memory_conclude` and `memory_remember` refuse an uncited claim before anything is searched, queued or sent. The
   source goes in the same sentence: a Discord message id, `Telegram msg <n>`, a message link, or an `sr_` id that
-  `<fleet home>/config/owner-rules.jsonl` holds. Another memory's id is not a source. It is also kept in the metadata (`owner_rule_source`), because Hindsight
-  rewrites the text and can lose the id. Writes held or queued before the check are not checked again.
+  `<fleet home>/config/owner-rules.jsonl` holds. Another memory's id is not a source. It is also kept in the metadata (`owner_rule_source`), because the facts
+  Hindsight extracts from the text can lack the id. Writes held or queued before the check are not checked again.
   `RULING_CITATION_LINT=0` turns the refusal off, as it does for cards. Automatic capture is not refused: it cannot be
   asked for an id.
 - **Recall.** A row that states such a rule and names no message anywhere in its text is labelled `no source message, not proof of a rule`: as
-  `owner_rule` in a `mem0_search` result (with `hindsight_curate`: on each fact it shows, judged alone), in brackets after the line in `mem0_profile` and the automatic recall. A row
+  `owner_rule` in a `memory_search` result (with `hindsight_curate`: on each fact it shows, judged alone), in brackets after the line in `memory_profile` and the automatic recall. A row
   whose text lacks an id kept in its metadata shows `source: <ids>` there. `supersedes` takes a line with or without that bracket. Nothing is changed or deleted in the store.
   `"owner_rule_label": false` in `mem0.json` (default `true`, read when a provider is built) turns the label off.
 
@@ -320,7 +321,7 @@ http(s) `user:password@` URL is dropped. See `capture_experience.py`.
 ## Identifier hint (`mem0_history_hint`, default off)
 
 The capture gate drops PR numbers, SHAs and card ids on purpose, so mem0 cannot answer "what happened on PR 1320".
-With `mem0_history_hint.enabled: true`, a `mem0_search` query that carries an identifier (the rerank gate's
+With `mem0_history_hint.enabled: true`, a `memory_search` query that carries an identifier (the rerank gate's
 exact-token shapes plus `PR 1320` / `#1320` with 3+ digits, `owner/repo#1320` kept whole, `t_<8 hex>`, 7-char short
 SHAs; dates, clock times, `run 10`, `build 2026` do not count) gets one additive key, `history_hint`, naming those
 identifiers and telling the model to call `lcm_grep` with them (`session_scope='all'`). The plugin reads no session
@@ -329,7 +330,7 @@ with no identifier: the reply is byte-identical to before. Keys: `enabled`, `max
 
 ## Private gbrain pages (`mem0_gbrain.private_slug_prefixes`, default absent)
 
-The gbrain document block and the `docs` key of `mem0_search` list page slugs and titles from the whole brain, in
+The gbrain document block and the `docs` key of `memory_search` list page slugs and titles from the whole brain, in
 every chat. `private_slug_prefixes` keeps the pages under a slug prefix out of both, except in the chats that own them:
 
 ```json
@@ -417,14 +418,14 @@ hermes memory setup mem0 --mode oss --oss-llm-key sk-... --dry-run
 
 | Tool | Description |
 |------|-------------|
-| `mem0_profile` | List one page of stored memories |
-| `mem0_search` | Semantic search by meaning |
-| `mem0_conclude` | Store one fact. Verbatim on `backend: mem0`; on `hindsight` rewritten into facts ("Saves" above) |
-| `mem0_forget` | Hide a memory from recall, reversible; only with `destructive_tools_enabled` |
-| `mem0_delete` | Delete a memory by ID; only with `destructive_tools_enabled` |
+| `memory_profile` | List one page of stored memories |
+| `memory_search` | Semantic search by meaning |
+| `memory_conclude` | Store one fact. Verbatim on `backend: mem0`; on `hindsight` extracted into facts and returned word for word ("Saves" above) |
+| `memory_forget` | Hide a memory from recall, reversible; only with `destructive_tools_enabled` |
+| `memory_delete` | Delete a memory by ID; only with `destructive_tools_enabled` |
 
-Each `mem0_search` result carries the memory's `id` next to `memory` and `score`; pass it to
-`mem0_forget` / `mem0_delete` as `memory_id`. The by-filter path of those tools reads the whole
+Each `memory_search` result carries the memory's `id` next to `memory` and `score`; pass it to
+`memory_forget` / `memory_delete` as `memory_id`. The by-filter path of those tools reads the whole
 in-scope store in pages of 100,000 rows (`limit`, then `offset`). The self-hosted `GET /memories`
 route caps `limit` at 100,000 and ignores `offset`, so on a larger store the by-filter call
 refuses with "truncated at N rows" and mints no token: search, then forget by id. A dry run that
@@ -491,7 +492,7 @@ the circuit breaker: a search nobody waited for changes nothing. The gbrain docu
 searched after the turn from that turn's message, kept for that (non-empty) session id only, never
 waited on, and labelled as matching an earlier message. A query over 4,000 characters is sent as
 its first and last 2,000. `prefetch_query_chars` (default 0 = off) makes the automatic lookup send only that many leading
-characters; `mem0_search` is not affected. Hindsight cuts a query at 500 tokens and answers a query it had to cut
+characters; `memory_search` is not affected. Hindsight cuts a query at 500 tokens and answers a query it had to cut
 through its slower stock pipeline, so 1400 (under 500 tokens for 81 of the 83 long messages measured) keeps
 long messages on the fast path. Removing the key or setting it false restores the previous-message lookup;
 all these keys are read when the provider is built, so a change needs a gateway restart.
@@ -504,7 +505,7 @@ admin key, `pin_user_id` with no user_id (file or `MEM0_USER_ID` in the profile 
 unknown capture modes. Exit 1 on any error. It prints key names only, never values. On a host
 whose agent tree predates the module: `ssh host 'python3 - --home ~/.hermes' < plugins/memory/mem0/config_schema.py`.
 
-### `mem0_conclude` returned `"queued": true`
+### `memory_conclude` returned `"queued": true`
 
 Self-hosted mode: the store was unreachable (connection refused, timeout, 5xx, or the
 circuit breaker was open), so the fact went into the durable capture queue
@@ -562,7 +563,7 @@ curl http://localhost:11434/api/tags
 
 ### Memories not appearing
 
-- `mem0_conclude` stores the text without extraction on `backend: mem0`; on `hindsight` search returns the facts extracted from it, in other words.
+- `memory_conclude` stores the text without extraction on `backend: mem0`; on `hindsight` search returns the saved text ("Saves" above).
 - Search uses semantic matching — try broader queries.
 - Check `user_id` matches between sessions (`$HERMES_HOME/mem0.json`).
 
@@ -572,7 +573,7 @@ curl http://localhost:11434/api/tags
 host-wide `<hermes root>/state/` (shared by every profile) and carry
 `{"started_at", "expires_at", "reason"}`; an expired flag is ignored.
 
-- `mem0-window.flag`: `mem0_conclude` appends the fact to `mem0-window-journal.jsonl` (mode 600) and
+- `mem0-window.flag`: `memory_conclude` appends the fact to `mem0-window-journal.jsonl` (mode 600) and
   returns a `result` telling the agent NOT to re-issue it (replay at close is the sole writeback). Only
   a failed journal write returns `{"error": "... re-issue after <expires_at> ..."}`. The flag check +
   append, flag removal in `close`, and journal rotation in `replay` all hold the host-wide
@@ -596,8 +597,8 @@ python3 -m plugins.memory.mem0.window close --store hindsight --dry-run     # wh
 python3 -m plugins.memory.mem0.window close --store hindsight               # replay, then end the window
 ```
 
-Without `--store hindsight` nothing here happens. While the window is open, `mem0_conclude`, `mem0_remember`,
-`mem0_forget` (restore too) and `mem0_delete` on `backend: hindsight` write the call to
+Without `--store hindsight` nothing here happens. While the window is open, `memory_conclude`, `memory_remember`,
+`memory_forget` (restore too) and `memory_delete` on `backend: hindsight` write the call to
 `<hermes root>/state/hindsight-window-journal.jsonl` (mode 600, fsynced) and answer `held: ...`. Reads go to the store as
 always. A by-filter change needs the store for its preview; its confirmed call is held as the ids that were confirmed.
 So does `delete_linked` (with `hindsight_curate`): the look for the replaced memories fails while the store is down.
@@ -607,7 +608,7 @@ Hourly caps, bulk caps and the secret check apply when a call is held, with the 
 nothing is left, so none overtakes a held one. It stops at the first row the store does not take (exit 1, window still
 open, nothing passes that row): fix the store and run it again. A row the store refuses for good (HTTP 4xx) or that
 cannot be read goes to `hindsight-window-rejected.jsonl`, exit 1. A save keeps the date it was said. A fact from
-`mem0_remember` is skipped at the replay only when the same text is already stored; the near-duplicate skip is off,
+`memory_remember` is skipped at the replay only when the same text is already stored; the near-duplicate skip is off,
 because no reviewer is there to answer it. With `supersedes_retires`, a held correction hides the old fact at the
 replay whatever the hourly cap says by then; if hiding fails the row stays held, and the next `close` only hides, without
 storing the correction again. When the old fact cannot be named (none, several, too common), the correction is stored and

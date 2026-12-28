@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent import chat_completion_helpers, fallback_events, fallback_policy
+from agent import chat_completion_helpers, fallback_policy
 from agent import usage_pricing
 from agent.fork_ext import relay_headers
 from plugins.blackbox import store as blackbox_store
@@ -31,8 +31,6 @@ APR_FACES = ("claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude
         relay_headers._POOL_AFFINITY_PROVIDERS,
         relay_headers._POOL_CAPABILITY_PROVIDERS,
         chat_completion_helpers._POOLED_PROVIDERS,
-        fallback_policy.RELAY_PROVIDERS,
-        fallback_events.RELAY_PROVIDERS,
         usage_pricing.NOTIONAL_ANTHROPIC_PROVIDERS,
     ],
 )
@@ -40,6 +38,14 @@ APR_FACES = ("claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude
 def test_alr_is_a_member_wherever_apr_is(members, face):
     assert "claude-apr" in members
     assert face in members
+
+
+@pytest.mark.parametrize("capability", ["eligibility", "seat_attribution"])
+@pytest.mark.parametrize("face", ["claude-alr", "claude-alrs", "claude-alrf"])
+def test_alr_falls_back_as_apr_does(claude_lane_table, face, capability):
+    """Fallback reads the lane table; claude-dalrs and claude-dalrf are no lanes there (test_fallback_lane_facts.py)."""
+    assert fallback_policy.pool_can("claude-apr", capability)
+    assert fallback_policy.pool_can(face, capability)
 
 
 @pytest.mark.parametrize("face", APR_FACES)

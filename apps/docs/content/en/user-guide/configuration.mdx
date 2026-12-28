@@ -216,8 +216,10 @@ The kanban board can store facts about a card as rows instead of working them ou
 
 ```yaml
 records:
-  prs: "off"           # which pull requests belong to a card
-  run_workers: "off"   # each worker process of a run, with its exit code
+  prs: "off"             # which pull requests belong to a card
+  reviews: "off"         # review turns, and the verdicts on pull requests
+  run_workers: "off"     # each worker process of a run, with its exit code
+  conversations: "off"   # one lasting id per chat, in gateway/conversations.db; the gateway writes it
 ```
 
 | Value | Effect |
@@ -227,6 +229,23 @@ records:
 | `"on"` | Rows are written, and readers use them. A row that fails also fails the board write |
 
 Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
+
+For `records.conversations`, `shadow` and `on` do the same: a row that fails is logged, the message is still answered, and the next save of that route writes the row again.
+
+`records.delegation_units` is separate: it belongs to one profile, not to the board, and is read from that profile's own `config.yaml`. It keeps each background `delegate_task` unit as a row in `state/delegation_units.db` next to `state/async-delegations.json`:
+
+```yaml
+records:
+  delegation_units: "off"
+```
+
+| Value | Effect |
+|---|---|
+| `"off"` | Only the JSON file is used (default) |
+| `"shadow"` | Rows are written too. Hermes still reads the file, and logs `record_mismatch` once for each unit whose row differs. A damaged database is renamed and rebuilt, unless it has units the file lost |
+| `"on"` | Rows are written and read. An unreadable database stops new background tasks. Finished results are kept until it is readable again, and the refused `delegate_task` call says how many |
+
+The JSON file is written in every mode, so you can switch back to `"off"` at any time.
 
 ## Environment Variable Substitution
 
@@ -1584,6 +1603,8 @@ lcm:
 ```
 
 Once a day LCM checks its search index for damage. It checks a private copy, so nobody waits for the database: in memory up to 64 MB, above that a file-system clone (APFS, XFS, Btrfs), which shares its data with the original. Where the file system cannot clone (ext4), or less than a tenth of the database's size is free, a larger database is not checked: `/lcm doctor` then says `unchecked` and why. Without clones, `/lcm doctor repair` still checks it by hand, in place, which blocks writes to it meanwhile.
+
+A damaged index is rebuilt (by `/lcm doctor repair apply`, or at start when its tables are broken) as a second index beside the old one, about 0.1 seconds of write lock at a time, so saves go on. That needs free space of half the database's size and at least 1 GB; with less, the old index is kept and the repair says so. If Hermes stops during a rebuild, a later start goes on with it.
 
 Plugin engines are **never auto-activated** — you must explicitly set `context.engine` to the plugin name. Available engines can be browsed and selected via `hermes plugins` → Provider Plugins → Context Engine.
 
@@ -3603,6 +3624,8 @@ delegation:
   orchestrator_enabled: true                # Global kill switch. When false, role="orchestrator" is ignored and every child is forced to leaf regardless of max_spawn_depth.
   boomerang:
     ask_session: true                       # A question from one gateway chat session to another (control-socket verb `ask`) is answered at once by a read-only fork of the target. false = the verb refuses and the caller sends an ordinary queued wake. Read on each ask.
+    wake_child:
+      max_concurrent: 10                    # Board-wake children (the forks that assess a card event before it reaches the chat) running at once in this gateway; the rest wait in arrival order. 0 = no cap. Read at every wake. See Kanban → Board-wake children.
   oneshot_max_children: 2                   # Total subagents a one-shot run (hermes chat -q / --oneshot) may spawn; 0 = unlimited. Interactive and gateway sessions are never capped by this.
   resumable_ttl_hours: 48                   # A child stopped by a restart, crash or provider failure stays continuable (delegate_task action=continue) this long, and its worktree is kept from the startup sweep.
   max_resumable: 32                         # Per profile, how many such children keep their worktree pinned; the oldest beyond it loses its pin (the record stays).

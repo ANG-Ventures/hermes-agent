@@ -91,6 +91,34 @@ def test_a_hold_that_clears_inside_30_minutes_says_nothing(load):  # health: all
         assert _wakes(conn, tid) == []
 
 
+@pytest.mark.usefixtures("home")
+def test_cards_that_come_due_together_wake_three_chats_a_tick_longest_held_first():
+    """2026-12-26 02:10: 76 held cards came due in 5 minutes and about 20 chats woke within 3 seconds."""
+    with kb.connect_closing() as conn:
+        cards = _cards(conn, 76)
+        chat = {t: f"chat-{i % 20}" for i, t in enumerate(cards)}
+        for i, t in enumerate(cards):
+            _set(conn, t, session_id=chat[t])
+            _row(conn, t, 200 - i)
+        ticks = []
+        while (woke := slw.notify(conn, dict.fromkeys(reversed(cards), WHY))):
+            ticks.append(woke)
+        assert [len({chat[t] for t in woke}) for woke in ticks] == [3] * 6 + [2]
+        assert [chat[woke[0]] for woke in ticks] == [f"chat-{n}" for n in range(0, 20, 3)]
+        assert sorted(t for woke in ticks for t in woke) == sorted(cards)       # nobody is dropped
+        assert all(len(_wakes(conn, t)) == 1 for t in cards)
+
+
+@pytest.mark.usefixtures("home")
+def test_a_card_with_no_home_session_takes_no_chats_place():
+    with kb.connect_closing() as conn:
+        cards = _cards(conn, 8)
+        for i, t in enumerate(cards):
+            _set(conn, t, session_id=None if i < 4 else f"chat-{i}")
+            _row(conn, t, 90 - i)
+        assert slw.notify(conn, dict.fromkeys(cards, WHY)) == cards[:7]
+
+
 @pytest.mark.parametrize("between", [
     dict(kind="claimed", x=1), dict(kind="allocation_wait", cleared=True), dict(code="local_full")])
 @pytest.mark.usefixtures("home")

@@ -34,6 +34,8 @@ from hermes_cli.model_policy import (
     sub_pin_admission_error,
 )
 
+pytestmark = pytest.mark.usefixtures("lane_names")
+
 OPUS = "claude-opus-5-5"
 REGISTRY = {"subs": [
     {"key": "local", "enabled": True, "pool_enabled": False},

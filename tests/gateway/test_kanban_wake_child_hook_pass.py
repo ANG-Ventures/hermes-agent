@@ -12,6 +12,7 @@ import pytest
 from gateway import kanban_boomerang_wake as ah
 from gateway import kanban_wake_child_route as wcr
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401  (env is a fixture)
+    _reconcile,
     _REAL_RUN_ENTRY, _card, _claimed_entry, _claims, _kill, _worker_close, env,
 )
 from tests.gateway.test_kanban_wake_child_route import _registry  # noqa: F401  (autouse fixture)
@@ -125,7 +126,7 @@ def test_restart_redispatch_is_seen_once(env):
     _worker_close(tid)
     entry = _claimed_entry(env, tid)
     _kill(env, entry)
-    assert asyncio.run(ah.reconcile(env["runner"])) == 1
+    assert _reconcile(env) == 1
     [new] = env["dispatched"][1:]
     assert new["key"] == entry["key"] + "#restart1"
     seen, calls = _hooks(mp), _delegate(mp, {"status": "completed", "summary": "no verdict"})

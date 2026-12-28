@@ -59,8 +59,8 @@ def sidecar_path(path: Path, delegation_id: str) -> Path:
     return sidecar_dir(path) / f"{safe}.json"
 
 
-def read_offloaded_record(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
-    """The full record an ``offloaded`` stub points at, or None (missing / hash mismatch)."""
+def read_sidecar(path: Path, record: Any) -> bytes | None:
+    """The bytes of the file an ``offloaded`` stub points at, or None (missing / hash mismatch)."""
     marker = record.get("offloaded") if isinstance(record, dict) else None
     if not isinstance(marker, dict) or not isinstance(marker.get("sidecar"), str):
         return None
@@ -68,13 +68,20 @@ def read_offloaded_record(path: Path, record: dict[str, Any]) -> dict[str, Any] 
         raw = (path.parent / marker["sidecar"]).read_bytes()
     except OSError:
         return None
-    if hashlib.sha256(raw).hexdigest() != marker.get("sha256"):
-        return None
+    return raw if hashlib.sha256(raw).hexdigest() == marker.get("sha256") else None
+
+
+def parse_sidecar(raw: bytes | None) -> dict[str, Any] | None:
     try:
-        full = json.loads(raw.decode("utf-8"))
+        full = json.loads(raw.decode("utf-8")) if raw is not None else None
     except ValueError:
         return None
     return full if isinstance(full, dict) else None
+
+
+def read_offloaded_record(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
+    """The full record an ``offloaded`` stub points at, or None (missing / hash mismatch)."""
+    return parse_sidecar(read_sidecar(path, record))
 
 
 _PREVIEW_END = re.compile(r"\.\.\. \[(\d{1,12}) chars offloaded\]\Z")

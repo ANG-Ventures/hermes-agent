@@ -58,6 +58,8 @@ from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from hermes_cli import kanban_identity
+
 POINTER = "coordinator.json"
 STAGING = "coordinator-move"
 HERE, MOVING, AWAY = "here", "moving", "away"
@@ -808,7 +810,8 @@ def _forwarded_env() -> dict:
 def _caller() -> dict:
     """What a forwarded call says about its caller. ``hand``: a person typed it (this side's terminal is not there)."""
     from hermes_cli import kanban_db as kb
-    return {"env": _forwarded_env(), "hand": kb.classify_create_origin() == kb.CREATE_ORIGIN_HAND}
+    return {"env": _forwarded_env(), "hand": kb.classify_create_origin() == kb.CREATE_ORIGIN_HAND,
+            "external_server": kanban_identity.external_server}
 
 
 def _as_caller(payload: dict) -> None:
@@ -818,6 +821,7 @@ def _as_caller(payload: dict) -> None:
     env = payload.get("env") or {}
     kb.HAND_TYPED_SLASH.set(bool(payload.get("hand")))
     vouched_sessions = frozenset(payload.get("sessions") or ())
+    kanban_identity.external_server = bool(payload.get("external_server"))
     for name in (*FORWARDED_ENV, "HERMES_PROFILE_NAME", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
         os.environ.pop(name, None)
     os.environ.update({k: env[k] for k in FORWARDED_ENV if env.get(k)})
@@ -971,12 +975,15 @@ def _serve_tool(payload: dict) -> int:
     """On the board's home: run one forwarded ``kanban_*`` tool call and print its answer as the last line."""
     _as_caller(payload)
     import tools.kanban_tools  # registers the toolset
+    from tools import kanban_external_session as external
     from tools.registry import registry, tool_error
     entry = registry.get_entry(str(payload["name"]))
     kw = {"task_id": payload["task_id"]} if payload.get("task_id") else {}
     with contextlib.redirect_stdout(sys.stderr):
         if entry is None or entry.toolset != "kanban":
             answer = tool_error(f"{payload['name']} is not a board tool")
+        elif kanban_identity.external_server and not external.enabled():
+            answer = tool_error(external.OFF_MESSAGE)       # the asking computer reads its own switch, not this one
         else:
             answer = entry.handler(dict(payload["args"]), **kw)
     print(answer)

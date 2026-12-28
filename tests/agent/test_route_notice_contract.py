@@ -17,6 +17,8 @@ import pytest
 
 from agent import fallback_policy as fp
 
+pytestmark = pytest.mark.usefixtures("claude_lane_table")
+
 UTC = dt.timezone.utc
 
 

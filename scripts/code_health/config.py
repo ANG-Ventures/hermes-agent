@@ -190,6 +190,12 @@ RULES: tuple[Rule, ...] = (
          " as an argument, or keep the helper in the package that owns the knowledge. A real"
          " exception takes `# health: allow HX018 -- <why>`; see utils/AGENTS.md", "ast",
          include=("utils/*",)),
+    # A test rig's switch forbids every real model lane only while every client passes its one check.
+    Rule("HX019", "model client built past the test-rig fence", "write the construction as"
+         " `admit_model_client(OpenAI(...))` (`agent.only_model_endpoint`), or pass it straight to"
+         " `install_llm_response_hook`; a client this check cannot see (a subprocess, raw HTTP) calls"
+         " `require_model_endpoint(url)` before it connects. Without it `HERMES_ONLY_MODEL_ENDPOINT`"
+         " lets a rig reach a paid lane", "ast", exclude=SINGLE_PROFILE),
 )
 
 RULES_BY_ID = {rule.id: rule for rule in RULES}

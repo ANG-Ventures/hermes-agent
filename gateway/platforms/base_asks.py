@@ -41,6 +41,10 @@ class AsksMixin:
                 user_id="" if source.is_bot else source.user_id)  # a bot that started the turn is not who is asked
         return result
 
+    async def chat_link(self, chat_id: str) -> str:
+        """A web link that opens the chat, ``""`` where the platform has none."""
+        return ""
+
     @property
     def asks_have_buttons(self) -> bool:
         """Whether ``send_ask`` posts buttons that stay live, so a question answered in words must be closed."""

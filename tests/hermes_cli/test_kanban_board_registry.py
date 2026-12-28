@@ -238,14 +238,70 @@ def test_board_of_task_ambiguous_on_two_live_boards(home):
         kb.board_of_task(tid)
 
 
-def test_board_of_task_ambiguous_live_plus_archived_marks_the_archived(home):
+def test_board_of_task_skips_an_archived_board(home):
     kb.create_board("alpha")
     kb.create_board("old")
     tid = _card("alpha")
     _copy_card(tid, "alpha", "old")
+    only_old = _card("old")
     kb.write_board_metadata("old", archived=True)
-    with pytest.raises(kb.KanbanCardAmbiguous, match=r"old \(archived\)"):
-        kb.board_of_task(tid)
+    assert kb.board_of_task(tid) == "alpha"
+    with pytest.raises(kb.KanbanCardNotFound, match="skipped 1 archived"):
+        kb.board_of_task(only_old)
+
+
+def _tombstone_with_empty_db(slug: str) -> Path:
+    """``boards rm`` leaves the tombstone; a bare ``sqlite3 <path>`` open then leaves a 0-byte file."""
+    kb.create_board(slug)
+    kb.remove_board(slug)
+    db = kb.board_dir(slug) / "kanban.db"
+    assert [p.name for p in db.parent.iterdir()] == ["board.json"]
+    db.touch()
+    return db
+
+
+def test_show_without_board_answers_beside_an_archived_leftover(home):
+    """2026-12-27: 14 such files made every verb without ``--board`` fail (t_5104273e)."""
+    kb.create_board("alpha")
+    tid = _card("alpha", title="the live card")
+    db = _tombstone_with_empty_db("old")
+    assert "the live card" in kanban.run_slash(f"show {tid}")
+    assert db.stat().st_size == 0
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o000])
+def test_zero_byte_db_of_a_live_board_refuses(home, mode):
+    """A live board's empty DB is a lost DB: its cards may be in a backup, so no verb may act as if it had none."""
+    from hermes_cli import kanban_records
+
+    kb.init_db()
+    kb.create_board("alpha")
+    tid = _card("alpha")
+    kb.create_board("lost")
+    db = kb.board_dir("lost") / "kanban.db"
+    db.unlink()
+    db.touch()
+    db.chmod(mode)
+    for card in (tid, "t_deadbeef"):
+        with pytest.raises(kb.KanbanBoardUnreadable, match="board lost is unreadable"):
+            kb.board_of_task(card)
+    assert "board lost is unreadable" in kanban.run_slash(f"comment {tid} hello")
+    with kbc.connect_closing(board="alpha") as conn:
+        assert kb.list_comments(conn, tid) == []
+    with pytest.raises(kanban_records.RecordsUnreadable, match="lost"):
+        kanban_records.read_everywhere(dict, "tasks", "", ())
+
+
+def test_records_skip_an_archived_leftover_but_not_an_empty_pin(home, monkeypatch, tmp_path):
+    from hermes_cli import kanban_records
+
+    kb.create_board("alpha")
+    _tombstone_with_empty_db("old")
+    assert "old" not in dict(kanban_records._layout())
+    pin = tmp_path / "pinned.db"
+    pin.touch()
+    _pin(monkeypatch, pin)
+    assert dict(kanban_records._layout())[kb.PINNED_SLUG] == pin
 
 
 def test_board_of_task_fails_closed_on_an_unreadable_board(home):

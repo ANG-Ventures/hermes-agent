@@ -51,12 +51,12 @@ STARTED, REFUSED, LOST = "loop_host_started", "loop_host_refused", "loop_host_lo
 # What the dispatcher stamped on this process that the loop needs too. The grant, run id, claim lock, board path and
 # lineage tag (it holds the run id) are deliberately absent.
 _SPAWN_NAMES = (
-    "HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE", "HERMES_KANBAN_BRANCH", "HERMES_KANBAN_DECOMPOSES",
+    "HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE", "HERMES_KANBAN_BRANCH", "HERMES_KANBAN_DECOMPOSES", "HERMES_KANBAN_LOADOUT",
     "HERMES_KANBAN_CARD_BRAIN", "HERMES_KANBAN_SHIM_MODEL_CAPPED_FROM", "KANBAN_CLAIMED_CARD_PIN",
     "KANBAN_PLACEMENT_CAPS", "KANBAN_DEADLINE_EPOCH", "KANBAN_MAX_RUNTIME_S", "TERMINAL_TIMEOUT",
     "TERMINAL_MAX_FOREGROUND_TIMEOUT", "HERMES_PROFILE", "HERMES_SESSION_SOURCE", "HERMES_TENANT", "GH_CALLER",
     "HERMES_GATEWAY_INSTALL_DISABLED", "BROWSER_LEASE_URL", "BROWSER_LEASE_TOKEN", "BROWSER_LEASE_CLASS",
-    "BROWSER_LEASE_EXPIRES_AT", "BROWSER_RUN_TOKEN")
+    "BROWSER_LEASE_EXPIRES_AT", "BROWSER_RUN_TOKEN", "HERMES_ONLY_MODEL_ENDPOINT", "HERMES_MODEL_TEST_RIG")
 # Never taken from the profile's .env, like every HERMES_KANBAN_* name: board authority, and what is the host's own.
 _NEVER_SENT = frozenset({
     "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HOME", "PATH", "PYTHONPATH", "TMPDIR",
@@ -164,6 +164,11 @@ def stub_argv(loop_argv: list[str]) -> list[str]:
 
 
 # -- what is sent -------------------------------------------------------------------------------------------------
+
+def mirrored_skill_dir(entry: str) -> bool:
+    """Whether a ``skills.external_dirs`` entry is one the hosts mirror. No other skill of the profile is sent."""
+    return bool(_SKILLS.match(entry))
+
 
 def _portable(value: Any) -> Any:
     """``value`` with skill dirs on the host's mirror and every other ``/Users/`` path dropped."""
@@ -558,6 +563,13 @@ def main() -> int:
     env, secret_names = loop_env(home)  # before this process loads the profile's .env for its own handlers
     load_hermes_dotenv(hermes_home=home)
     apply_process_env_files(load_config_readonly())
+    from agent.only_model_endpoint import real_start_refusal
+    if refusal := real_start_refusal("kanban worker"):
+        from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+        from hermes_cli.kanban_worker_exit import write_exit_status
+        _log(refusal)
+        write_exit_status(KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
+        return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
     stub = Stub(commit)
     if not stub.kt.register_current_worker_from_env():
         return 0                        # the run was already reclaimed
