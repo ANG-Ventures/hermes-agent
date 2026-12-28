@@ -14,6 +14,7 @@ import shutil
 
 import pytest
 
+from agent import execution
 from approval import write_approval as wa
 from hermes_cli import write_approval_commands as commands
 
@@ -416,9 +417,11 @@ def test_staged_hint_names_the_pending_dir_on_headless_surfaces(hermes_home, mon
     monkeypatch.delenv("HERMES_CRON_SESSION")
 
     monkeypatch.setenv("HERMES_KANBAN_TASK", "task-7")
+    monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())  # as every entry point does at start
     r = _stage_one_memory_write()
     assert "review with /memory pending" not in r["message"], r["message"]
     monkeypatch.delenv("HERMES_KANBAN_TASK")
+    monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())  # as every entry point does at start
 
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "api_server")
     r = _stage_one_memory_write()

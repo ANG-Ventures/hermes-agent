@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from agent import execution
+
 
 def _names(selection, disabled=None):
     from tools.schemas import get_tool_definitions
@@ -127,6 +129,7 @@ def test_selection_is_scoped_and_preserves_worker_and_deny_boundaries(legacy, tm
     assert not _names(sorted(_get_platform_tools(load_config(), "cli")))
 
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
+    monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())  # as every entry point does at start
     worker = _names(["file"])
     assert "kanban_complete" in worker
     assert "kanban_list" not in worker

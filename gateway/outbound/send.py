@@ -11,6 +11,7 @@ import re
 
 logger = logging.getLogger(__name__)
 
+from agent import execution
 from gateway.outbound.targets import (
     _HOME_CHANNEL_ENV_OVERRIDES, resolve_send_target, unknown_platform_error,
 )
@@ -85,7 +86,7 @@ def _check_send_message():
     reply with more than the ~200-char first-line truncation the kanban
     notifier applies.
     """
-    if os.environ.get("HERMES_KANBAN_TASK") and _is_dispatcher_owned_worker_process():
+    if execution.current().owns_card and _is_dispatcher_owned_worker_process():
         return True
     from gateway.session_context import get_session_env
     platform = get_session_env("HERMES_SESSION_PLATFORM", "")

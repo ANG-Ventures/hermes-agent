@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from agent import execution
 from terminal_backends.ssh import SSHEnvironment
 from terminal_backends import ssh as ssh_env
 from tests.waiting import wait_until
@@ -177,6 +178,7 @@ class TestBuildSSHCommand:
         monkeypatch.setenv("KANBAN_WORKER_PLACEMENT", json.dumps(
             {"host": "ace-media", "env": {"TERMINAL_CWD": "/Volumes/fleet-scratch/workspaces/default/t_abc"}}))
         monkeypatch.setenv("HERMES_KANBAN_TASK", "t_abc")
+        monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())  # as every entry point does at start
         monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", "/Users/x/.hermes/kanban/workspaces/t_abc")
         monkeypatch.setenv("HERMES_KANBAN_DB", "/Users/x/.hermes/kanban.db")
         env = SSHEnvironment(host="h", user="u")
@@ -194,6 +196,7 @@ class TestBuildSSHCommand:
         from agent import delegation_context
 
         monkeypatch.setenv("HERMES_KANBAN_TASK", "t_abc")
+        monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())  # as every entry point does at start
         probe = 'echo "[${HERMES_KANBAN_TASK-}]"'
         monkeypatch.delenv("KANBAN_WORKER_PLACEMENT", raising=False)
         captured = self._capture_run_bash(monkeypatch, SSHEnvironment(host="h", user="u"), probe)
