@@ -30,7 +30,9 @@ def http_client(url: Any, provider: Any = None, *, async_mode: bool = False, **k
         return cls(**kwargs)
     from agent.fork_ext.loopback_transport import pin_to_loopback
 
-    return pin_to_loopback(cls(**{**kwargs, "trust_env": False, "follow_redirects": False}))
+    # max_redirects: ``follow_redirects`` is only a default, which a single request may override
+    return pin_to_loopback(cls(**{**kwargs, "trust_env": False, "proxy": None, "mounts": None, "transport": None,
+                                  "follow_redirects": False, "max_redirects": 0}))
 
 
 def _send(method: str, url: str, provider: Any, kwargs: dict[str, Any]) -> Any:

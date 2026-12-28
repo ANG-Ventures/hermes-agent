@@ -73,7 +73,7 @@ def net(monkeypatch):
             monkeypatch.setenv(spelling, f"http://127.0.0.1:{servers['proxy'].server_port}")
     for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.delenv(name, raising=False)
-    seen.port = servers["relay"].server_port
+    seen.port, seen.proxy_port = servers["relay"].server_port, servers["proxy"].server_port
     seen.url = f"http://127.0.0.1:{seen.port}/v1"
     yield seen
     for server in servers.values():
@@ -213,6 +213,37 @@ def test_an_sdk_client_of_a_lane_without_a_url_is_refused(monkeypatch, identity)
             with pytest.raises(lane_door.LoopbackLaneRefused):
                 lane_door.sdk_client(sdk_class, *identity, api_key=KEY, **url)
     assert lane_door.sdk_client(openai.OpenAI, "openai", api_key=OWN_KEY)
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_no_argument_or_request_option_lifts_the_doors_policy(async_mode, net):
+    """An explicit proxy (Prism 78501591089c) or a per-request redirect (22cf62a780a5) is the caller's, not the lane's."""
+    proxy = httpx.HTTPTransport(proxy="http://127.0.0.1:9") if not async_mode else None
+    client = lane_door.http_client(net.url, LANE, async_mode=async_mode, timeout=5, transport=proxy,
+                                   proxy=f"http://127.0.0.1:{net.proxy_port}", mounts={"http://": proxy})
+    net.redirect = True
+
+    async def send():
+        async with client:
+            await client.post(net.url + "/models", headers=BEARER, json={}, follow_redirects=True)
+
+    with pytest.raises(httpx.TooManyRedirects):
+        if async_mode:
+            asyncio.run(send())
+        else:
+            client.post(net.url + "/models", headers=BEARER, json={}, follow_redirects=True)
+    assert len(net.relay) == 1 and net.elsewhere == [] and net.proxy == []
+
+
+@pytest.mark.parametrize("url", [None, ""])
+def test_a_route_named_by_its_scope_alone_is_refused_without_a_url(url):
+    """The auxiliary client passes no name, only the scope's (Prism 64d618e36e83)."""
+    import openai
+
+    with rh.naming_route(LANE, base_url="http://127.0.0.1:8765/v1"):
+        with pytest.raises(lane_door.LoopbackLaneRefused, match=LANE):
+            lane_door.sdk_client(openai.OpenAI, api_key=KEY, base_url=url)
+        assert rh.require_loopback_lane("https://openrouter.ai/api/v1") == ""   # a public catalog is still not the lane
 
 
 # ── The side paths, through the code a user runs ────────────────────────────────────────────────

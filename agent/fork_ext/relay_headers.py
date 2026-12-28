@@ -858,9 +858,10 @@ def current_route_name() -> str:
 
 def _scoped_name(base_url) -> str:
     """The surrounding route's name, unless it is a loopback-only lane's and ``base_url`` is another endpoint: a
-    context-window lookup for a lane also reads public catalogs (openrouter.ai), which are not the lane."""
+    context-window lookup for a lane also reads public catalogs (openrouter.ai), which are not the lane. A missing URL
+    is no other endpoint: the client would fill in one of its own."""
     name, origin = _route_name.get()
-    return "" if origin and _relay_origin(base_url) != origin and _named_route(name)[0] else name
+    return "" if origin and base_url and _relay_origin(base_url) != origin and _named_route(name)[0] else name
 
 
 @contextmanager
