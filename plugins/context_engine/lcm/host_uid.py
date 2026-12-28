@@ -41,6 +41,8 @@ _MAX_ANCESTORS = 8  # a row still live after more compactions than this is store
 _MERGE_WINDOW = 5_000  # newest rows of a session searched for merged ids: every turn brings an unknown id, and no
                        # index covers the merged ones. A merge older than this is stored again, never lost.
 _MAX_REPORTED = 50_000
+_BIND_ROWS = 20_000  # a session with more rows no summary has replaced is not bound and stays on text: each of them has
+#                      to be read and compared (about 40 us), or a second copy of a text would go unseen
 
 _reported: set[tuple[str, ...]] = set()
 _reported_lock = threading.Lock()
@@ -317,7 +319,7 @@ def bind(store: MessageStore, session_id: str, pairs: Iterable[tuple[int, str]])
 
         UPDATE messages SET host_uid = NULL WHERE store_id IN (
             SELECT j.value FROM metadata m, json_each(m.value) j WHERE m.key LIKE 'host_uid_bound:%');
-        DELETE FROM metadata WHERE key LIKE 'host_uid_bound:%';
+        DELETE FROM metadata WHERE key LIKE 'host_uid_bound:%' OR key LIKE 'host_uid_unproven:%';
     """
     key = f"host_uid_bound:{session_id}"
     with _own_transaction(store) as conn:
@@ -410,11 +412,6 @@ def proven_pairs(host: Sequence[Hashable], stored: Sequence[Hashable], fixed: Ma
     return pairs
 
 
-def _was_reported(store: MessageStore, *key: str) -> bool:
-    with _reported_lock:
-        return (str(store.db_path), *key) in _reported
-
-
 def first_time(store: MessageStore, *key: str) -> bool:
     """True once per process for *key* on this store: the gateway builds a new engine on many turns, and each would
     log the same difference again."""
@@ -488,8 +485,8 @@ class HostUidMixin:
     ) -> None:
         """A resume, in every mode: stored rows from before the ids get theirs. Text says that ``messages`` up to
         ``text_start`` are stored; ``proven_pairs`` says which row each one is. ``compared`` are the same rows as the
-        text matcher read them. A row that is not proven keeps no id. Each unknown id is tried once per process; a
-        try that failed does not count."""
+        text matcher read them. A row that is not proven keeps no id, and is listed under
+        ``host_uid_unproven:<session>`` in ``metadata`` so it is tried once; a try that failed does not count."""
         with self._comparison_guard("binding"):
             if not text_start or not has_unbound_rows(self._store, self._session_id):
                 return
@@ -499,7 +496,16 @@ class HostUidMixin:
             # A merged row has several ids and its stored copy could take only one.
             wanted = {idx: uids[idx][0] for idx in rows
                       if idx < text_start and len(uids.get(idx, ())) == 1 and uids[idx][0] not in found}
-            if all(_was_reported(self._store, "unproven", self._session_id, uid) for uid in wanted.values()):
+            # A session is tried once, also over restarts: only ids that no earlier try left unproven start another.
+            tried_key = f"host_uid_unproven:{self._session_id}"
+            if set(self._store.read_metadata_json(tried_key) or []).issuperset(wanted.values()):
+                return
+            rows_after, = _connection(self._store).execute(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ? AND store_id > ?",
+                (self._session_id, self._last_compacted_store_id)).fetchone()
+            if rows_after > _BIND_ROWS:
+                if first_time(self._store, "too long to bind", self._session_id):
+                    logger.info("LCM did not bind stored rows, too many: session=%s rows=%d", self._session_id, rows_after)
                 return
             # Two ends of one list, the longer is used: a live row may be any row that no summary has replaced yet, and
             # a second copy of its text that is not looked at would make the first look like the only one.
@@ -537,8 +543,10 @@ class HostUidMixin:
             bound = bind(self._store, self._session_id, [
                 (stored[pos]["store_id"], wanted[rows[at]]) for at, pos in sorted(pairs.items()) if rows[at] in wanted
             ])
-            for uid in wanted.values():
-                first_time(self._store, "unproven", self._session_id, uid)
+            unproven = sorted(set(wanted.values()).difference(stored_ids(self._store, self._session_id, before).values()))
+            if unproven:
+                with _own_transaction(self._store):
+                    self._store.write_metadata_json([tried_key], json.dumps(unproven))
             logger.info("LCM bound stored rows to host ids: session=%s bound=%d unproven=%d",
                         self._session_id, bound, len(wanted) - bound)
 

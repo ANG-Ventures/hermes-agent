@@ -326,6 +326,36 @@ def test_a_binding_that_failed_is_tried_again(rig, monkeypatch):
     assert r.ids() == [m[MESSAGE_UID] for m in live]
 
 
+def test_an_id_left_unproven_is_not_searched_again_after_a_restart(rig, monkeypatch):
+    ok = row("ok", "ok", "assistant")
+    r = rig().start("content").send(without_ids(worked(ok, ok))).start("content").send(worked(ok))
+    unproven = ("SELECT value FROM metadata WHERE key LIKE 'host_uid_unproven:%'",)
+    assert r.ids() == ["q", "a1", "t1", None, None, "a2", "t2"] and r.query(*unproven) == [('["ok"]',)]
+    searched, real = [], LCMEngine._stored_rows_after_frontier
+    monkeypatch.setattr(LCMEngine, "_stored_rows_after_frontier", lambda self: searched.append(1) or real(self))
+    monkeypatch.setattr(reconcile.host_uid, "_reported", set())  # a new process remembers nothing
+    r.start("content").engine._bind_stored_rows(worked(ok), worked(ok), 6)
+    assert searched == []
+    r.stop()
+    with sqlite3.connect(r.home / "lcm.db") as conn:
+        conn.executescript(reconcile.host_uid.bind.__doc__.split("undone:")[1])
+    assert r.ids() == [None] * 7 and r.query(*unproven) == []
+    r.start("content").engine._bind_stored_rows(worked(ok), worked(ok), 6)
+    assert searched == [1] and r.ids() == ["q", "a1", "t1", None, None, "a2", "t2"]
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_session_with_more_rows_than_the_cap_is_not_bound(rig, monkeypatch, mode):
+    live = turns(6)
+    r = rig().start("content").send(without_ids(live))
+    monkeypatch.setattr(reconcile.host_uid, "_BIND_ROWS", 5)
+    r.start(mode).send([*live, row("n1", "new")])
+    assert r.ids() == [None] * 6 + ["n1"]  # text still knows the old rows
+    monkeypatch.setattr(reconcile.host_uid, "_BIND_ROWS", 7)
+    r.start(mode).send([*live, row("n1", "new")])
+    assert r.ids() == [m[MESSAGE_UID] for m in live] + ["n1"]
+
+
 def hide(r, store_id, by):
     with sqlite3.connect(r.home / "lcm.db") as conn:
         conn.execute("UPDATE messages SET superseded_by = ? WHERE store_id = ?", (str(by), store_id))
