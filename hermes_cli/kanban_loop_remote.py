@@ -1,9 +1,27 @@
 """Pool-host side of a worker whose agent loop runs on its card's host (``hermes_cli.kanban_loop_stub`` starts it).
 
-stdin and stdout are the connection to the stub, one JSON line per message; the loop's own output goes to stderr, which
-ssh carries into the card's run log. The first line holds the commit, the per-run home and the environment. After
-that the loop asks and the stub answers, one request at a time. A board write either went down this live connection or
-the run is over: nothing is buffered or sent twice. When the input closes, this process group ends.
+``hermes_cli.kanban_loop_attach`` starts this process in a session of its own, so it outlives the stub's ssh
+connection. Its input is one line, the start: the commit, the per-run home and the environment. After that the loop
+asks and the stub answers, one request at a time, through two files of this host that the attach carries
+(:class:`Spool`); what the loop prints reaches the card's run log the same way. A request is written once and waits
+for its answer for as long as the stub is away: a board write is made once, by the stub, which sends an answer again
+after a lost connection and never the write. A board call waits for its answer until the link closes, and the
+executor's own deadline is raised over that wait, so the model is never told a call timed out that can still be
+applied.
+
+The stub may be gone for good while this process cannot know it, and the card's next run starts once this host has
+proven this run dead, or 16 minutes after the stub was last known alive. So once the stub has proven nothing for
+``kanban_loop_attach.HOLD_SECONDS`` this process starts no tool call (:meth:`Spool.hold`; one that runs already is left
+alone). A call that was held is started only on a new proof of the stub; when its wait ends any other way it is
+refused, never started late. What does not pass ``registry.dispatch`` goes on during the hold: the ``memory`` and
+``todo_list`` tools, model calls, a child agent (whose own tool calls are held), and commands already running, in
+the background or not. They are this run's own and end with it.
+
+The run ends when the stub says stop, when a write of the run's files fails, or after
+``kanban_loop_attach.ORPHAN_SECONDS`` of that silence, and always the same way (:meth:`Spool._end`): every process it
+started, whatever process group or session it moved to, then this process and its group. On a host that gives the run
+no cgroup those processes are found by the run's name in their environment, so this process puts it into the
+environment of every process it starts (:func:`carry_fence`), whatever environment the caller built for it.
 """
 from __future__ import annotations
 
@@ -17,6 +35,7 @@ import os
 import queue
 import re
 import signal
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -29,6 +48,8 @@ from terminal_backends.loop_oom_order import protect_loop
 
 TICK_SECONDS = 20.0         # one request for the operator's new comments and the heartbeat
 END_GRACE_SECONDS = 30.0    # after the input closes: SIGTERM, this long to finish, SIGKILL
+END_OTHERS_SECONDS = 5.0    # a run that ends itself: what it started has this long between its SIGTERM and SIGKILL
+HELD_SECONDS = 240.0        # a tool call waits this long for the stub's proof, then is refused: under the executor's deadline
 REGISTRY = "usage-registry.json"
 NO_BOARD = "/dev/null/no-board-on-a-pool-host"     # a board open fails here and creates nothing
 CODE_REMOVED = "code_generation_removed"     # failure reason of a failed exit whose own source tree is gone
@@ -36,6 +57,10 @@ CODE_REMOVED = "code_generation_removed"     # failure reason of a failed exit w
 
 class LinkClosed(Exception):
     """The connection is gone (or busy past the caller's wait): the request was not answered."""
+
+
+class Held(Exception):
+    """A tool call may not start, and why: the stub has proven nothing for too long, or this run is over."""
 
 
 class Unattached:
@@ -117,6 +142,189 @@ class Link:
             raise LinkClosed(op)
         return reply["answer"]
 
+    def hold(self) -> None:
+        """Return when a tool call may start; raise :class:`Held` when it may not. Nothing to wait for here: this
+        link ends with its connection, and this process with it."""
+
+
+class Spool(Link):
+    """The link as files of the run's directory on this host: requests are appended to one, answers are read from
+    the other as the attach appends them. Requests are numbered and carry the run's fence, and only the answer that
+    carries the number of the request in flight is taken: one the stub sent twice is taken once, and one to another
+    request never. The link closes on a ``stop`` line, on a write that failed, or once the stub has proven nothing
+    for ``ORPHAN_SECONDS`` (``heard``, see ``kanban_loop_attach``). Closing removes ``live`` first: the attach hands
+    no request of this run to the stub after that, so one answered here with "not retried" is never applied."""
+
+    def __init__(self, directory: str):
+        from hermes_cli.kanban_loop_attach import clock_ns
+        self._at, self._clock = Path(directory), clock_ns
+        self._req = os.open(self._at / "req", os.O_WRONLY | os.O_APPEND)
+        self._ans, self._heard = os.open(self._at / "ans", os.O_RDONLY), os.open(self._at / "heard", os.O_RDONLY)
+        self._lock, self._answers = threading.Lock(), queue.SimpleQueue()
+        self.closed = self.receipt = False
+        self.why = ""               # why the link closed
+        self._sent = self._taken = 0
+        self._asked, self._born = threading.Event(), clock_ns()
+
+    def read_start(self) -> dict:
+        return json.loads(sys.stdin.buffer.readline())     # the attach wrote it and closed the pipe
+
+    def watch(self, on_close=None) -> None:
+        super().watch(on_close or self._end)
+
+    def silent(self) -> float:
+        """Seconds since the stub last proved it was there; before its first proof, longer than any limit."""
+        return (self._clock() - os.fstat(self._heard).st_mtime_ns) / 1e9
+
+    def hold(self) -> None:
+        """Return when a tool call may start: the stub has proven itself within ``HOLD_SECONDS``. Waits up to
+        :data:`HELD_SECONDS` for that proof, and nothing else lets a call that waited start: when the link closes
+        meanwhile (a stop, the 15-minute end) or the time is up, :class:`Held` is raised and the call is refused. An
+        exception, not a return value: a caller that forgets to look cannot start the call."""
+        from hermes_cli.kanban_loop_attach import HOLD_SECONDS
+        until, held = time.monotonic() + HELD_SECONDS, False
+        while not self.closed and self.silent() > HOLD_SECONDS:
+            if time.monotonic() >= until:
+                raise Held(f"the board's host has proven nothing for {self.silent():.0f} s, and this run starts no "
+                           "tool call until it does. Not started; call it again")
+            if not held:
+                held = True
+                print(f"loop host: nothing from the stub for {HOLD_SECONDS} s; no tool call starts until it is back",
+                      file=sys.stderr, flush=True)
+            time.sleep(0.5)
+        if self.closed:
+            raise Held(f"this run is over ({self.why}). Not started")
+        if held:
+            print("loop host: the stub is back; tool calls go on", file=sys.stderr, flush=True)
+
+    def request(self, op: str, *, wait: float = -1, **fields: Any) -> Any:
+        if self.closed or not self._lock.acquire(timeout=wait):
+            raise LinkClosed(op)
+        try:
+            self._sent += 1
+            self._asked.set()
+            data = json.dumps({"op": op, "seq": self._sent, "fence": self._at.name, **fields}, default=str).encode() + b"\n"
+            try:
+                while data:
+                    data = data[os.write(self._req, data):]
+            except OSError as exc:      # a full disk: what was written of the line is never completed nor sent again
+                self._fail(f"could not write a request ({exc})")
+                raise LinkClosed(op) from exc
+            reply = self._answers.get()
+        finally:
+            self._lock.release()
+        if reply is None:
+            self._answers.put(None)     # every later caller sees the end too
+            raise LinkClosed(op)
+        return reply["answer"]
+
+    def _over(self, why: str) -> None:
+        """Close the link. ``live`` goes first (removing needs no space): from here on no request is handed on."""
+        if self.closed:
+            return
+        self.why = why
+        with contextlib.suppress(OSError):
+            os.unlink(self._at / "live")
+        self.closed = True
+        with contextlib.suppress(OSError):
+            (self._at / "why").write_text(why, encoding="utf-8")
+        with contextlib.suppress(OSError):
+            print(f"loop host: {why}; this run ends", file=sys.stderr, flush=True)
+
+    def _fail(self, why: str) -> None:
+        """End this run on a failed write of its files: say why where the stub will find it, and close the link, which
+        ends the run (:meth:`_read`)."""
+        from hermes_cli.kanban_loop_attach import fault
+        fault(self._at)
+        self._over(why)
+
+    def _read(self, on_close) -> None:
+        from hermes_cli.kanban_loop_attach import CHUNK, ORPHAN_SECONDS, POLL_SECONDS
+        rest, why = b"", "a write of its files failed"
+        while not self.closed:
+            data = os.read(self._ans, CHUNK)
+            if not data:
+                if min(self.silent(), (self._clock() - self._born) / 1e9) > ORPHAN_SECONDS:
+                    why = f"its stub proved nothing for {ORPHAN_SECONDS // 60} minutes, so it ended itself"
+                    break
+                if self._sent > self._taken:
+                    time.sleep(POLL_SECONDS)        # an answer is on its way
+                elif self._asked.wait(1.0):         # nothing is: a stop is seen within the second
+                    self._asked.clear()
+                continue
+            *lines, rest = (rest + data).split(b"\n")
+            words = [w for w in map(_word, lines) if w]
+            if any("stop" in w for w in words):
+                why = "it was told to stop"
+                break
+            for word in words:
+                if self._taken < self._sent == word.get("seq"):
+                    self._taken = self._sent
+                    self._answers.put(word)
+        self._over(why)
+        self._answers.put(None)
+        on_close()
+
+    def _end(self) -> None:
+        """End the run from inside, as a host that proves it dead does (``kanban_loop_attach.reap``): every process
+        it started, wherever that went, SIGTERM and :data:`END_OTHERS_SECONDS` later SIGKILL; then this process."""
+        from hermes_cli.kanban_loop_attach import reap
+        try:
+            reap(self._at, self._at.name, END_OTHERS_SECONDS)
+        finally:                    # whatever became of the others: this process and its group end
+            end_process_group()
+
+
+def _word(line: bytes) -> Optional[dict]:
+    """One line of the answers file; None for a line a dead connection cut off (its answer comes again)."""
+    try:
+        word = json.loads(line)
+    except ValueError:
+        return None
+    return word if isinstance(word, dict) else None
+
+
+def _board_call_floor(_args: dict) -> float:
+    """How long a board call may wait for its answer: until a link whose stub is gone has closed itself."""
+    from hermes_cli.kanban_loop_attach import ORPHAN_SECONDS
+    return ORPHAN_SECONDS + END_GRACE_SECONDS
+
+
+_POPEN_ENV = 9      # where ``env`` is among ``Popen``'s arguments after ``args``, in every Python this runs on
+
+
+def carry_fence() -> None:
+    """Make every process this one starts carry the run's name (``kanban_loop_attach.FENCE_ENV``): the host's proof
+    that the run is dead, where it has no cgroup, is that no process carries it. A child that is given this
+    process's environment has it already. One that is given an environment built for it (``execute_code``, an MCP
+    server, a PTY command: each from its own list of names) gets it added here, in the three calls every such start
+    goes through: ``subprocess.Popen`` (``subprocess.run``, asyncio and anyio start their children with it),
+    ``os.execve`` (``os.execvpe``, ``os.spawnve`` and a PTY's fork end in it) and ``os.posix_spawn``. No-op in a
+    process that is not a run's."""
+    from hermes_cli.kanban_loop_attach import FENCE_ENV
+    at = os.environ.get(FENCE_ENV)
+    if at is None:
+        return
+
+    def named(env: Any) -> Any:
+        return env if env is None else {**env, FENCE_ENV: at}
+
+    popen = subprocess.Popen.__init__
+
+    def start(self: Any, args: Any, *rest: Any, **kw: Any) -> None:
+        if len(rest) > _POPEN_ENV:          # ``env`` given by position
+            rest = (*rest[:_POPEN_ENV], named(rest[_POPEN_ENV]), *rest[_POPEN_ENV + 1:])
+        elif "env" in kw:
+            kw["env"] = named(kw["env"])
+        popen(self, args, *rest, **kw)
+
+    def with_name(call: Any) -> Any:
+        return lambda path, argv, env, **kw: call(path, argv, named(env), **kw)
+
+    subprocess.Popen.__init__ = start       # type: ignore[method-assign]
+    for name in ("execve", "posix_spawn", "posix_spawnp"):
+        setattr(os, name, with_name(getattr(os, name)))
+
 
 def end_process_group() -> None:
     os.killpg(0, signal.SIGTERM)  # windows-footgun: ok — pool hosts are POSIX; this process leads the group
@@ -162,6 +370,17 @@ def forward_board(link: Link) -> None:
     for entry in registry.get_all_entries():
         if entry.toolset == "kanban":
             entry.handler = forwarder(entry.name)
+            entry.deadline_floor = _board_call_floor     # the answer or the link's end comes first, never a timeout
+    dispatch = registry.dispatch
+
+    def held(name: str, args: dict, **kw: Any) -> Any:
+        try:
+            link.hold()                                  # every tool starts here: none does while the stub is silent
+        except Held as why:
+            return tool_error(f"{name}: {why}")
+        return dispatch(name, args, **kw)
+
+    registry.dispatch = held
 
     state: dict[str, Any] = {"due": 0.0, "progress_at": None}
     notes: list[str] = []
@@ -260,16 +479,13 @@ def check_ready(start: dict) -> None:
 
 
 def main() -> None:
-    link = Link(os.dup(0), os.dup(1))       # dup'd descriptors are not inherited by children
+    link = Spool(sys.argv[1])                   # the run's directory: this process leads its own session already
+    start = link.read_start()
     with open(os.devnull, "rb") as null:
         os.dup2(null.fileno(), 0)
-    os.dup2(2, 1)
-    with contextlib.suppress(PermissionError):
-        # detached-spawn: ok — no child: this process leads the group it ends itself when its connection closes
-        os.setsid()  # windows-footgun: ok — pool hosts are POSIX
-    start = link.read_start()
     check_ready(start)
     protect_loop()      # before this process starts anything
+    carry_fence()
     home = make_home(start, Path.home() / ".hermes-worker" / "runs")
     os.environ.update(start["env"])
     # Set here, not sent: the marker only tells this process apart from its children. The grant is the stub's.

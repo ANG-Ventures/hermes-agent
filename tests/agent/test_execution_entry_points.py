@@ -83,10 +83,9 @@ from hermes_cli import kanban_loop_remote as m
 home = Path(os.environ["HERMES_HOME"], "runs", "r1", "profiles", "p")
 home.mkdir(parents=True)
 start = {"env": {"HERMES_KANBAN_TASK": "t_1", "HERMES_KANBAN_WORKSPACE": os.getcwd()}, "secret_names": [], "argv": []}
-m.Link = lambda *_: SimpleNamespace(read_start=lambda: start, watch=lambda: None, request=lambda *_a, **_k: None)
+m.Spool = lambda *_: SimpleNamespace(read_start=lambda: start, watch=lambda: None, request=lambda *_a, **_k: None)
 m.check_ready, m.make_home, m.forward_board = (lambda _: None), (lambda *_: home), report
-out = os.dup(1)
-os.setsid = lambda: os.dup2(out, 1)  # main() has just sent stdout to stderr; the report needs it
+sys.argv = ["hermes", str(home)]  # its supervisor names the run's directory
 m.main()
 """
 

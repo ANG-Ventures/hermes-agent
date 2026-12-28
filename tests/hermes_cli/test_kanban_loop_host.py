@@ -49,8 +49,7 @@ _FAKE_LOOP = """
 import json, os, sys
 sys.path.insert(0, @REPO@)
 from hermes_cli import kanban_loop_remote as r
-link = r.Link(os.dup(0), os.dup(1))
-os.dup2(2, 1)
+link = r.Spool(sys.argv[1])
 start = link.read_start()
 os.environ.update(start["env"], HERMES_KANBAN_OWNER_PID=str(os.getpid()), HERMES_KANBAN_DB=r.NO_BOARD)
 link.watch(on_close=lambda: None)
@@ -63,6 +62,26 @@ from tools.registry import registry
 def call(name, args):
     return registry.get_entry(name).handler(args)
 """
+
+
+_ATTACH = """
+import os, sys
+sys.path.insert(0, @REPO@)
+os.environ["HOME"] = sys.argv[2]
+from hermes_cli import kanban_loop_attach as a
+a.loop_argv = lambda at: [sys.executable, sys.argv[1], str(at)]
+@PATCH@
+a.main()
+"""
+
+
+def attach_argv(script, host_home, patch=""):
+    """argv of a connection to this machine: the real attach, which starts ``script`` as the run's loop. The attach
+    keeps and sweeps its loops under its home, so that is always a directory of the test: on a pool host the
+    account's own holds the loops of real runs. ``patch`` is a line of Python that shortens a wait of the attach
+    (``a``) for this connection."""
+    return [sys.executable, "-c", _ATTACH.replace("@REPO@", repr(str(REPO))).replace("@PATCH@", patch), str(script),
+            str(host_home)]
 
 
 def _profile(root, name="alpha", config=None, env="RIG_KEY=sk-rig-0123456789abcdef\n"):
@@ -98,14 +117,10 @@ def _serve(tmp_path, script, stub=None):
     path, out = tmp_path / "loop.py", tmp_path / "seen.json"
     path.write_text(_FAKE_LOOP.replace("@REPO@", repr(str(REPO))) + textwrap.dedent(script), encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
-    proc = subprocess.Popen([sys.executable, str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
-    try:
-        start = {"env": {"HERMES_KANBAN_TASK": os.environ["HERMES_KANBAN_TASK"]}, "out": str(out)}
-        code = stub_mod.serve(proc, start, stub or stub_mod.Stub(COMMIT))
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait()
+    start = {"env": {"HERMES_KANBAN_TASK": os.environ["HERMES_KANBAN_TASK"]}, "out": str(out)}
+    code = stub_mod.serve(lambda: subprocess.Popen(attach_argv(path, tmp_path / "host-home"), stdin=subprocess.PIPE,
+                                                   stdout=subprocess.PIPE, env=env),
+                          start, stub or stub_mod.Stub(COMMIT))
     return code, json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
 
 
@@ -343,41 +358,13 @@ def test_the_host_refuses_another_commit():
         remote.check_ready({"commit": "0" * 40})
 
 
-def test_a_closed_connection_ends_the_loops_group_and_board_calls_are_not_retried(tmp_path):
-    out = tmp_path / "after.json"
-    script = tmp_path / "loop.py"
-    script.write_text(_FAKE_LOOP.replace("@REPO@", repr(str(REPO))).replace("link.watch(on_close=lambda: None)", "") +
-                      textwrap.dedent("""
-        import signal, time
-        r.forward_board(link)
-        def term(*_):
-            seen["after"] = call("kanban_comment", {"body": "late"})
-            save()
-            os._exit(7)
-        signal.signal(signal.SIGTERM, term)
-        link.watch()
-        time.sleep(60)
-    """), encoding="utf-8")
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
-    proc = subprocess.Popen([sys.executable, str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
-                            start_new_session=True)
-    try:
-        proc.stdin.write(json.dumps({"env": {"HERMES_KANBAN_TASK": "t_x"}, "out": str(out)}).encode() + b"\n")
-        proc.stdin.close()
-        assert proc.wait(60) == 7
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-    assert proc.stdout.read() == b""                    # nothing was written after the end
-    assert "Not retried" in json.loads(out.read_text(encoding="utf-8"))["after"]
-
-
 # -- group 1c: a deploy while the run lives (t_d0245a39) ------------------------------------------------------------
 
 _DEPLOYED_STUB = """
 import os, sys
 from hermes_cli import kanban_loop_stub as stub
-stub.ssh_argv = lambda commit, task: [sys.executable, os.environ["RIG_LOOP"]]
+stub.ssh_argv = lambda commit, task: [sys.executable, "-c", os.environ["RIG_ATTACH"], os.environ["RIG_LOOP"],
+                                         os.environ["HOME"]]
 sys.exit(stub.main())
 """
 
@@ -433,6 +420,7 @@ def studio(card, tmp_path, monkeypatch):
                 time.sleep(0.05)
         """) + textwrap.dedent(script), encoding="utf-8")
         env = {**os.environ, "PYTHONPATH": str(tree), "PATH": f"{bin_dir}:{os.environ['PATH']}", "RIG_LOOP": str(loop),
+               "RIG_ATTACH": attach_argv(loop, tmp_path)[2],
                "TERMINAL_ENV": "ssh", "TERMINAL_SSH_HOST": "pool-1.test", "TERMINAL_SSH_USER": "worker",
                "HOME": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}
         env.pop("HERMES_KANBAN_OWNER_PID")
@@ -842,7 +830,7 @@ _HOST_OWN = {"GIT_AUTHOR_NAME": "Host Worker", "GIT_AUTHOR_EMAIL": "worker@host.
              "GIT_COMMITTER_NAME": "Host Worker", "GIT_COMMITTER_EMAIL": "worker@host.invalid"}
 
 _HOST_LOOP = """
-import json, os, sys, time, types
+import json, os, subprocess, sys, time, types
 sys.path.insert(0, @REPO@)
 import hermes_cli
 from hermes_cli import kanban_loop_remote as r
@@ -864,6 +852,8 @@ def loop():     # in place of the agent: a foreground and a background command t
     seen["marked"] = os.environ.get(mark, "").split() if mark else []
     seen["loop"] = {n: get_secret(n) for n in @NAMES@}
     seen["home"] = os.environ["HERMES_HOME"]
+    seen["bare"] = subprocess.run([sys.executable, "-c", "import os; print(os.environ.get('HERMES_KANBAN_LOOP_FENCE'))"],
+                                  env={"PATH": os.environ["PATH"]}, stdout=subprocess.PIPE, text=True).stdout.strip()
     with open(@OUT@, "w", encoding="utf-8") as f:
         json.dump(seen, f)
 
@@ -895,14 +885,10 @@ def host_loop(card, home, tmp_path, monkeypatch):
     host_env = {k: v for k, v in os.environ.items()
                 if not k.startswith(("HERMES_KANBAN_", "KANBAN_")) and k not in ("HERMES_HOME", "GH_CALLER")}
     assert not set(_ENV_FILE) & set(host_env)           # the loop gets the env file's names from the stub alone
-    proc = subprocess.Popen([sys.executable, str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            env={**host_env, **_HOST_OWN, "HOME": str(host_home)})
-    try:
-        code = stub_mod.serve(proc, start, stub_mod.Stub(COMMIT))
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait()
+    code = stub_mod.serve(lambda: subprocess.Popen(attach_argv(script, host_home), stdin=subprocess.PIPE,
+                                                   stdout=subprocess.PIPE,
+                                                   env={**host_env, **_HOST_OWN, "HOME": str(host_home)}),
+                          start, stub_mod.Stub(COMMIT))
     assert code == 0 and out.exists(), "the loop did not run its two commands"
     seen = json.loads(out.read_text(encoding="utf-8"))
     assert seen["home"].startswith(str(host_home / ".hermes-worker" / "runs")), seen["home"]
@@ -931,6 +917,7 @@ def test_a_host_loops_command_keeps_the_hosts_and_the_cards_own_variables(host_l
         assert command["HERMES_KANBAN_WORKSPACE"] == os.environ["HERMES_KANBAN_WORKSPACE"]
         assert command["HERMES_HOME"] == host_loop["home"]
         assert command["HOME"] and command["PATH"]
+        assert command["HERMES_KANBAN_LOOP_FENCE"] == host_loop["bare"] != "None"  # a child given a built environment too
 
 
 def test_a_declared_passthrough_name_still_reaches_a_host_loops_command(monkeypatch):
@@ -1128,7 +1115,7 @@ def test_the_per_run_home_marks_the_same_cache_breakpoints_as_the_profile(card, 
     monkeypatch.setenv("HERMES_HOME", str(profile))
     sent = []
     monkeypatch.setattr(stub_mod, "ssh_argv", lambda *a: ["true"])
-    monkeypatch.setattr(stub_mod, "serve", lambda proc, start, stub: sent.append(start) or proc.wait())
+    monkeypatch.setattr(stub_mod, "serve", lambda connect, start, stub, tied: sent.append(start) or 0)
     assert stub_mod.main() == 0
     own = request(profile)
     assert str(own).count("'cache_control': {'type': 'ephemeral', 'ttl': '1h'}") == 2
@@ -1203,7 +1190,7 @@ def test_a_host_loops_own_start_reaches_the_profiles_lane_with_cache_markers(car
     monkeypatch.setenv("HERMES_USAGE_REGISTRY", str(registry))
     script.write_text(_REAL_START.replace("@HOME@", repr(str(host_home))).replace("@REPO@", repr(str(REPO))),
                       encoding="utf-8")
-    monkeypatch.setattr(stub_mod, "ssh_argv", lambda *a: [sys.executable, str(script)])
+    monkeypatch.setattr(stub_mod, "ssh_argv", lambda *a: attach_argv(script, host_home))
     monkeypatch.setattr(sys, "argv", ["stub", "-p", "alpha", "--cli", "chat", "-q", "work the card"])
     try:
         stub_mod.main()

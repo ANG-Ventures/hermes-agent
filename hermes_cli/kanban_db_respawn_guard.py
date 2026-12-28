@@ -18,6 +18,8 @@ from typing import Any
 from typing import Iterator
 from typing import Optional
 
+from hermes_cli import kanban_loop_host as _klh
+
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import _PrStateResolver
 
@@ -436,6 +438,10 @@ def check_respawn_guard(
             return "active_pr"
 
     return None
+
+
+# Before every other rule: a loop of the card that its dead stub never stopped may still work (t_49ce70da).
+check_respawn_guard = _klh.after_stop_wait(check_respawn_guard)
 
 
 _GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_comments": "created_at"}
