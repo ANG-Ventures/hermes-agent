@@ -12,7 +12,7 @@ read-only.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, cast
@@ -64,9 +64,9 @@ class _ExistingStore(MessageStore):
 class _Resumed(Exception):
     """Ends the ingest where the engine has found out which live rows are stored and would store the others."""
 
-    def __init__(self, compared: Optional[list[dict[str, Any]]], text_start: int, decided: bool) -> None:
+    def __init__(self, compared: Optional[list[dict[str, Any]]], text_start: int) -> None:
         super().__init__()
-        self.compared, self.text_start, self.decided = compared, text_start, decided
+        self.compared, self.text_start = compared, text_start
 
 
 class _OfflineEngine(LCMEngine):
@@ -84,7 +84,7 @@ class _OfflineEngine(LCMEngine):
         return count
 
     def _known_after_binding(self, messages, compared, text_start, known, decided):  # type: ignore[override]
-        raise _Resumed(compared, text_start, decided is not None)
+        raise _Resumed(compared, text_start)
 
     def start(self, session_id: str, platform: str) -> None:
         """``on_session_start`` without its writes."""
@@ -108,9 +108,8 @@ class _OfflineEngine(LCMEngine):
         try:
             self._ingest_messages_unlogged(messages)
         except _Resumed as resumed:
-            compared, start = resumed.compared, resumed.text_start
-            if compared is not None and not resumed.decided:
-                return self._bind_resumed(messages, compared, start, why, rows, apply=apply)
+            if resumed.compared is not None:
+                return self._bind_resumed(messages, resumed.compared, resumed.text_start, why, rows, apply=apply)
         return Outcome(self._session_id, why, rows, 0, 0, 0)
 
     def _bind_resumed(self, messages: list[dict[str, Any]], compared: list[dict[str, Any]], start: int, why: str,
@@ -130,7 +129,7 @@ def _live_list(state: Persistence, session_id: str) -> list[dict[str, Any]]:
         session_id, ConversationRequest(repair_alternation=True)) if row.role != "session_meta"]
 
 
-def bind_stored(home: Path, *, session_id: str = "", every: bool = False, apply: bool = False,
+def bind_stored(home: Path, *, session_id: Optional[str] = None, every: bool = False, apply: bool = False,
                 config: Optional[LCMConfig] = None) -> Iterator[Outcome]:
     """Bind ``session_id``, or without one every session that a resume leaves out; with ``every`` also those the next
     resume would bind, which would stay unbound if the text matcher were gone by then. A session without a live list, or
@@ -150,21 +149,21 @@ def bind_stored(home: Path, *, session_id: str = "", every: bool = False, apply:
         engine.shutdown()
 
 
-def run(home: Path, *, session_id: str, every: bool, apply: bool, out: Callable[[str], None] = print) -> int:
+def run(home: Path, *, session_id: Optional[str], every: bool, apply: bool) -> int:
     """The command: one line per session, then the totals. Counts only, never text."""
     total = [0, 0, 0, 0]
     sessions = 0
-    out("\t".join(_COLUMNS))
+    print("\t".join(_COLUMNS))
     try:
         for one in bind_stored(home, session_id=session_id, every=every, apply=apply):
             counts = (one.rows, one.bound, one.unproven, one.new)
-            out("\t".join([one.session, one.why, *map(str, counts)]))
+            print("\t".join([one.session, one.why, *map(str, counts)]))
             total = [a + b for a, b in zip(total, counts)]
             sessions += 1
     except sqlite3.Error as exc:
-        out(f"Stopped: {type(exc).__name__}: {exc}. The sessions above are done; run the command again for the rest.")
+        print(f"Stopped: {type(exc).__name__}: {exc}. The sessions above are done; run the command again for the rest.")
         return 1
-    out("\t".join([f"{sessions} sessions", "", *map(str, total)]))
-    out("Written. The undo is in the docstring of host_uid.bind." if apply else
+    print("\t".join([f"{sessions} sessions", "", *map(str, total)]))
+    print("Written. The undo is in the docstring of host_uid.bind." if apply else
         "Dry run: nothing was written. --apply writes.")
     return 0

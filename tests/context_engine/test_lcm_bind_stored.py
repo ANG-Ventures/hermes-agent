@@ -2,6 +2,7 @@
 
 Each test has a real ``state.db`` with the live list and an ``lcm.db`` whose rows are from before the ids.
 """
+import argparse
 import hashlib
 import sqlite3
 import sys
@@ -12,7 +13,7 @@ import pytest
 from persistence.conversation.messages import ConversationRequest, NewMessage
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import open_persistence, profile_scope
-from plugins.context_engine.lcm import bind_stored, host_uid
+from plugins.context_engine.lcm import bind_stored, cli, host_uid
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
 from session_rules.turns import MESSAGE_UID
@@ -152,6 +153,25 @@ def test_a_live_row_the_store_does_not_have_is_new(home, small_cap):
     assert home.bind() == {"s": ("long", 8, 8, 0, 1)}
 
 
+def test_a_new_row_is_counted_when_the_ids_alone_decide(home):
+    """The unbound row is older than the last known one, so the resume compares no text. It still stores the new row."""
+    live = [row("b", "answer", "assistant"), row("c", "not stored")]
+    home.session("s", live, [row("x", "old"), live[0]])
+    with sqlite3.connect(home.path / "lcm.db") as conn:
+        conn.execute("UPDATE messages SET host_uid = 'b' WHERE content = 'answer'")
+    assert home.bind(every=True) == {"s": ("resume", 2, 0, 0, 1)}
+    home.resume("s", home.live("s"))
+    assert home.ids("s") == [(None, None), ("b", None), ("c", None)]
+
+
+def test_a_stored_row_that_has_only_its_merged_ids_gets_its_own(home):
+    home.session("s", [row("a", "one"), row("b", "two"), row("c", "answer", "assistant")])
+    with sqlite3.connect(home.path / "lcm.db") as conn:
+        conn.execute("UPDATE messages SET host_absorbed_uids = '[\"b\"]' WHERE role = 'user'")
+    assert home.bind() == home.bind(apply=True) == {"s": ("merged", 2, 2, 0, 0)}
+    assert home.ids("s") == [("a", '["b"]'), ("c", None)]
+
+
 def test_a_session_a_resume_binds_is_left_to_it_unless_it_is_named(home):
     home.session("s", turns(4))
     home.session("other", turns(4))
@@ -174,3 +194,21 @@ def test_the_command(home, monkeypatch, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert lines[:3] == ["session\twhy\trows\tbound\tunproven\tnew", "s\tresume\t4\t4\t0\t0", "1 sessions\t\t4\t4\t0\t0"]
     assert [uid for uid, _ in home.ids("s")] == ["u0", "u1", "u2", "u3"]
+
+
+def test_an_empty_session_id_is_refused(capsys):
+    """``--session "$UNSET" --apply`` must not write to every session."""
+    parser = argparse.ArgumentParser()
+    cli.register_cli(parser)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["bind-stored", "--session", "", "--apply"])
+    assert "the session id is empty" in capsys.readouterr().err
+
+
+def test_an_engine_whose_cli_fails_leaves_the_other_commands(home, monkeypatch):
+    from plugins import context_engine
+    (home.path / "config.yaml").write_text("context:\n  engine: lcm\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home.path))
+    assert [one["name"] for one in context_engine.discover_engine_cli_commands()] == ["lcm"]
+    monkeypatch.setitem(sys.modules, "plugins.context_engine.lcm.cli", None)
+    assert context_engine.discover_engine_cli_commands() == []

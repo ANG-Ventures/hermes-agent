@@ -5,6 +5,13 @@ import argparse
 from pathlib import Path
 
 
+def _session_id(value: str) -> str:
+    """An empty id, from an unset shell variable, must not mean every session."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("the session id is empty")
+    return value
+
+
 def register_cli(parser: argparse.ArgumentParser) -> None:
     commands = parser.add_subparsers(dest="lcm_command", required=True)
     bind = commands.add_parser(
@@ -13,7 +20,8 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
                     "more than 20,000 rows since the last compaction, and those with a message merged from several. "
                     "Prints counts per session. Writes nothing without --apply.")
     which = bind.add_mutually_exclusive_group()
-    which.add_argument("--session", default="", metavar="ID", help="Only this session, also if a resume would search it")
+    which.add_argument("--session", type=_session_id, metavar="ID",
+                       help="Only this session, also if a resume would search it")
     which.add_argument("--all", action="store_true", help="Also the sessions whose next resume would search them")
     bind.add_argument("--apply", action="store_true", help="Write the ids (back up lcm.db first)")
 

@@ -348,8 +348,8 @@ def bind(store: MessageStore, session_id: str, pairs: Iterable[tuple[int, Unpack
     key = f"host_uid_bound:{session_id}"
     with _own_transaction(store) as conn:
         bound = [store_id for store_id, uid, *merged in pairs if conn.execute(
-            "UPDATE messages SET host_uid = ?, host_absorbed_uids = ? WHERE store_id = ? AND session_id = ? "
-            "AND host_uid IS NULL AND host_absorbed_uids IS NULL "
+            "UPDATE messages SET host_uid = ?, host_absorbed_uids = COALESCE(host_absorbed_uids, ?) "
+            "WHERE store_id = ? AND session_id = ? AND host_uid IS NULL "
             "AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id = ? AND host_uid = ?)",
             (uid, json.dumps(merged) if merged else None, store_id, session_id, session_id, uid)).rowcount]
         if bound:

@@ -139,10 +139,14 @@ def discover_engine_cli_commands() -> list[dict]:
     engine_dir = _loader.plugin_child_dir(_CONTEXT_ENGINE_PLUGINS_DIR, name)
     if engine_dir is None or not (engine_dir / "cli.py").is_file():
         return []
-    cli = importlib.import_module(f"{__name__}.{name}.cli")
     summary = _loader.read_plugin_description(engine_dir)
-    return [{"name": name, "help": summary, "description": summary, "setup_fn": cli.register_cli,
-             "handler_fn": getattr(cli, f"{name}_command")}]
+    try:
+        cli = importlib.import_module(f"{__name__}.{name}.cli")
+        return [{"name": name, "help": summary, "description": summary, "setup_fn": cli.register_cli,
+                 "handler_fn": getattr(cli, f"{name}_command")}]
+    except Exception as exc:  # health: allow BLE001 -- a broken engine must not take the other plugins' commands away
+        logger.warning("Context engine '%s' has no commands, its cli.py failed: %s", name, exc)
+        return []
 
 
 def _register_host_token_counter(engine_dir: Path, name: str) -> None:
