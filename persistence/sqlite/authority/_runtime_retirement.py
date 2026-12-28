@@ -75,7 +75,7 @@ def delete_in_transaction(holder, conn, session_id, payload, *, media_root, owne
                         (json.dumps(targets),)).fetchone() is not None:
             raise AuthorityRefusal('session_pinned', field='session_id', detail='the delete would remove a pinned chat')
     require_idle(holder, conn, targets)
-    retire_sessions(conn, targets, media_root=media_root)
+    retire_sessions(conn, targets, media_root=media_root, files=holder.session_files)
     for sid in targets:
         _bump_conversation_generation(holder, conn, sid, 'session_reset')
         conn.execute('UPDATE sessions SET parent_session_id=NULL, runtime_revision=runtime_revision+1 WHERE parent_session_id=?', (sid,))

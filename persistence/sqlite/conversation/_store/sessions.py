@@ -256,12 +256,13 @@ def _collect_delegate_child_ids(conn, parent_ids: list[str]) -> list[str]:
 
 def _delete_delegate_children(
     conn, parent_ids: list[str], *, media_root: str, orphaned_child_ids: Optional[list[str]] = None,
+    files: bool = False,
 ) -> list[str]:
     """Cascade-delete delegate children; ``orphaned_child_ids`` (when given) receives the ids of
     stragglers orphaned below so the caller can recompute their denormalized recency."""
     ids = _collect_delegate_child_ids(conn, parent_ids)
     from persistence.sqlite.conversation._store.retirement import retire_sessions
-    retire_sessions(conn, ids, media_root=media_root)
+    retire_sessions(conn, ids, media_root=media_root, files=files)
     for chunk in _id_chunks(ids):
         ph = _session_ids_placeholders(chunk)
         conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
@@ -1931,10 +1932,10 @@ def delete_session(
         ):
             return False
         from persistence.sqlite.conversation._store.retirement import retire_sessions
-        retire_sessions(conn, scope, media_root=media_root)
+        retire_sessions(conn, scope, media_root=media_root, files=holder.session_files)
         orphaned_child_ids: list[str] = []
         delegate_ids = _delete_delegate_children(
-            conn, scope, media_root=media_root, orphaned_child_ids=orphaned_child_ids)
+            conn, scope, media_root=media_root, orphaned_child_ids=orphaned_child_ids, files=holder.session_files)
         direct_orphans, affected_root_ids = _collect_orphan_effective_last_active_targets(conn, scope)
         orphaned_child_ids.extend(direct_orphans)
         for sid in scope:  # orphan remaining children (branches) so FK is satisfied
@@ -1999,7 +2000,7 @@ def delete_session_if_empty(holder: StoreHolder, session_id: str, sessions_dir: 
         # (ON DELETE RESTRICT) and delete without re-evaluating eligibility. Housekeeping, not
         # a user delete: its fence ages out at the horizon (an untitled row is never a Bot Chat).
         from persistence.sqlite.conversation._store.retirement import retire_sessions
-        retire_sessions(conn, [session_id], expiring=[session_id], media_root=media_root)
+        retire_sessions(conn, [session_id], expiring=[session_id], media_root=media_root, files=holder.session_files)
         conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         _delete_unreferenced_system_prompts(conn)
         return True
@@ -2076,10 +2077,10 @@ def delete_sessions(
                 return 0
             expanded = expand(existing)
         from persistence.sqlite.conversation._store.retirement import retire_sessions
-        retire_sessions(conn, expanded, media_root=media_root)
+        retire_sessions(conn, expanded, media_root=media_root, files=holder.session_files)
         orphaned_child_ids: list[str] = []
         delegate_ids = _delete_delegate_children(
-            conn, expanded, media_root=media_root, orphaned_child_ids=orphaned_child_ids)
+            conn, expanded, media_root=media_root, orphaned_child_ids=orphaned_child_ids, files=holder.session_files)
         direct_orphans, affected_root_ids = _collect_orphan_effective_last_active_targets(conn, expanded)
         orphaned_child_ids.extend(direct_orphans)
         for chunk in _id_chunks(expanded):
@@ -2126,7 +2127,7 @@ def delete_empty_sessions(holder: StoreHolder, sessions_dir: Optional[Path] = No
             f"SELECT id FROM sessions WHERE {_EMPTY_SWEEP_WHERE}"
         ).fetchall()}
         from persistence.sqlite.conversation._store.retirement import retire_prunable
-        session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root)
+        session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root, files=holder.session_files)
         if not session_ids:
             return 0
         orphaned_child_ids, affected_root_ids = _collect_orphan_effective_last_active_targets(

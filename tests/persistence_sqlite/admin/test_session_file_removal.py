@@ -27,6 +27,7 @@ def real():
     """``(home, store, session-file door)`` of a profile opened as the application opens it, holding the ended
     sessions ``one``, ``two`` and ``three`` of one old message each: the work after a delete finds the door itself."""
     home = profile_home("removal")
+    (home / "config.yaml").write_text("persistence:\n  provider: sqlite-sessions\n", encoding="utf-8")
     scope = persistence_assembly.profile_scope(home=home)
     store = persistence_assembly.open_persistence(scope)
     for session_id in ("one", "two", "three"):

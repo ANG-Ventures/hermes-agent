@@ -402,7 +402,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                                 return []
                             retired = retire_prunable(
                                 conn, sorted(ids), media_root=media_root,
-                                filter_quiet=_drop_parents_with_surviving_continuations,
+                                filter_quiet=_drop_parents_with_surviving_continuations, files=holder.session_files,
                             )
                             if not retired:
                                 return []
@@ -459,7 +459,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                             return []
                         retired = retire_prunable(
                             conn, still_empty, media_root=media_root,
-                            filter_quiet=_drop_parents_with_surviving_continuations,
+                            filter_quiet=_drop_parents_with_surviving_continuations, files=holder.session_files,
                         )
                         if not retired:
                             return []
@@ -518,7 +518,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                         # now; retire_prunable then skips any row whose ledger holds work (one busy row
                         # cannot abort the sweep) and fences reset/compression conversations whole.
                         ids = [sid for sid in still_stale if not _write_guards_reject(holder, conn, sid)]
-                        retired = retire_prunable(conn, ids, media_root=media_root)
+                        retired = retire_prunable(conn, ids, media_root=media_root, files=holder.session_files)
                         if not retired:
                             return []
                         orphaned_child_ids, affected_root_ids = _collect_orphan_effective_last_active_targets(

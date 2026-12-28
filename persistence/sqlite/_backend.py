@@ -281,6 +281,7 @@ class SQLiteBackend:
                 except BaseException:
                     _registry.release_or_close(fresh)
                     raise
+            fresh.session_files = self._session_files
         with self._lock:
             current = self._holders.get(key)
             closed = self._closed
