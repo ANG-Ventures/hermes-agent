@@ -264,6 +264,30 @@ def test_a_completion_still_folds_when_a_person_wrote_after_it(backend, scope_a)
     assert ran == ["hello", "done-1+2", "later wake"]
 
 
+def test_a_returned_wake_beside_a_newer_one_waits_and_the_next_admit_replaces_both(backend, scope_a):
+    """A return undoes its claim exactly, so two rows of one key can wait. Both were accepted and neither ran, so
+    neither may vanish while an owner is stopping; the next wake for the key replaces the two."""
+    from persistence.authority.admissions import AdmissionFacts, AdmissionHold
+    store = backend.open(scope_a)
+    epoch = _session(store)
+
+    def wake(request):
+        decision = AdmissionHold()
+        row = store.admissions.admit(epoch=epoch, principal_id="p", session_id="s", request_id=request, payload={"text": request},
+                                     facts=AdmissionFacts("wake", "kanban", "card:t_1"), hold_result=decision)[0]
+        return row.admission_id, decision.coalesced
+    first, _ = wake("first")
+    claim = store.admissions.claim(epoch=epoch, session_id="s")
+    second, replaced = wake("second")
+    assert replaced == ()
+    store.admissions.return_claim(epoch=epoch, admission_id=first, generation=claim.generation,
+                                  queued_owner_epoch=claim.queued_owner_epoch)
+    assert {row.admission_id for row in store.admissions.list(session_id="s")} == {first, second}
+    third, replaced = wake("third")
+    assert set(replaced) == {first, second}
+    assert [row.admission_id for row in store.admissions.list(session_id="s")] == [third]
+
+
 def test_a_record_that_cannot_be_written_loses_only_itself(backend, scope_a):
     store = backend.open(scope_a)
     if not store.capabilities.physical_admin:

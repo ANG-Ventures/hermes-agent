@@ -159,6 +159,74 @@ async def test_whoever_waits_on_a_wake_the_move_replaced_is_told(tmp_path, monke
         assert waiter.done() and old.admission_id not in authority.waiters
 
 
+@pytest.mark.asyncio
+async def test_whoever_waits_on_a_wake_a_newer_one_replaced_is_told(tmp_path, monkeypatch, durable_chat_queue):
+    from gateway import session_results
+    from gateway.platforms.event import MessageEvent
+    from tests.gateway.test_automation_notification_category import _native_owner
+    _runner, authority, adapter, source, metadata = await _native_owner(tmp_path, monkeypatch, 'human-1')
+    monkeypatch.setattr(session_results, 'admission_facts', lambda *a, **k: AdmissionFacts('wake', 'kanban', 'card:t_1'))
+    try:
+        def wake(name):
+            return authority.admit_automation(
+                adapter, MessageEvent(text=name, source=source, internal=True, metadata=dict(metadata)), name)
+        old = await wake('old')
+        waiter = authority.waiters.setdefault(old.admission_id, asyncio.get_running_loop().create_future())
+        new = await wake('new')
+        rows = authority.persistence.admissions
+        assert rows.get(admission_id=old.admission_id).outcome == 'cancelled'
+        assert rows.get(admission_id=new.admission_id).status == 'queued'
+        assert waiter.done() and old.admission_id not in authority.waiters
+    finally:
+        authority.runner.session_store.close_all_db_handles()
+
+
+def test_a_retry_is_not_refused_for_queued_wakes(tmp_path, monkeypatch):
+    from gateway import session_authorities, slash_commands_session
+    from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX
+
+    def refusal(authors):
+        rows = [SimpleNamespace(status='queued', author_kind=author) for author in authors]
+        store = SimpleNamespace(admissions=SimpleNamespace(list=lambda session_id: rows))
+        authority = SimpleNamespace(_require_admission_open=lambda: None, logical_owner=lambda sid: sid)
+        monkeypatch.setattr(session_authorities, 'active_authority', lambda runner: authority)
+        monkeypatch.setattr(slash_commands_session, '_authority_store', lambda authority: store)
+        runner = SimpleNamespace(_session_key_for_source=lambda source: 'route', session_store=SimpleNamespace(
+            lookup_by_session_key=lambda key: SimpleNamespace(session_id='s')))
+        mixin = next(value for value in vars(slash_commands_session).values()
+                     if isinstance(value, type) and '_retry_authority_refusal' in vars(value))
+        return mixin._retry_authority_refusal(runner, None)
+    assert refusal(['wake'] * 8 + ['person'] * (ADMISSION_QUEUE_MAX - 1)) is None
+    assert refusal(['person'] * ADMISSION_QUEUE_MAX) and refusal([None] * ADMISSION_QUEUE_MAX)
+
+
+def _queue_row(name, seq, status='queued', author=None, rank=None):
+    return {'admission_id': name, 'seq': seq, 'status': status, 'intent': 'queue', 'author_kind': author, 'rank': rank}
+
+
+def test_a_run_behind_a_person_admitted_later_does_not_read_as_started():
+    from gateway.platforms.api_server_run_busy import _running_head
+    run, person = _queue_row('run', 1, author='api'), _queue_row('person', 2, author='person')
+    assert _running_head([run, person], run) is None, 'queued behind the person'
+    assert _running_head([run, person], person) is False
+    running = _queue_row('running', 3, status='started', author='person')
+    assert _running_head([run, running], run) is running
+    plain = [_queue_row('a', 1), _queue_row('b', 2)]
+    assert _running_head(plain, plain[0]) is False and _running_head(plain, plain[1]) is None
+
+
+def test_a_restart_rejoins_a_batch_in_the_order_it_was_claimed(tmp_path, monkeypatch):
+    from gateway.session_detached_workers import _resume_row
+    db, authority = _authority(tmp_path, monkeypatch)
+    with db:
+        ids = [db.admissions.admit(epoch=authority.epoch, principal_id='p', session_id='s', request_id=name,
+                                   payload={'text': name}, facts=AdmissionFacts('person'))[0].admission_id for name in 'abc']
+        assert db.turn_facts.move(admission_id=ids[2], before=ids[1])
+        claim = db.admissions.claim(epoch=authority.epoch, session_id='s', head=ids[0], batch=(ids[2], ids[1]))
+        row = _resume_row(db, db.admissions.get(admission_id=claim.admission_id))
+    assert row['payload']['text'].split() == ['a', 'c', 'b']
+
+
 @pytest.mark.platforms('posix')
 @pytest.mark.live_system_guard_bypass
 @pytest.mark.slow_test(240, reason='boots a real gateway daemon twice')
