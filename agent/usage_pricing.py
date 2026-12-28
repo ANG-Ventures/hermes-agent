@@ -1798,26 +1798,35 @@ _OFFICIAL_DOCS_PRICING: dict[tuple[str, str], PricingEntry] = {
             pricing_version="google-pricing-2027-01-01",
         ),
     ),
-    # gemini-3.5-flash routes to gemini-3.6-flash (deprecations page, read 2026-12-28), so it
-    # carries that row's rates and its 2027-01-01 switch (t_20d54e5a).
+    # gemini-3.5-flash: $1.50 / $9 / $0.15 cached until Google routed the id to gemini-3.6-flash on
+    # 2026-10-08 (changelog of that day); from then on that row's rates and its 2027-01-01 switch.
     (
         "google",
         "gemini-3.5-flash",
     ): PricingEntry(
-        input_cost_per_million=Decimal("0.75"),
-        output_cost_per_million=Decimal("3.75"),
-        cache_read_cost_per_million=Decimal("0.075"),
+        input_cost_per_million=Decimal("1.50"),
+        output_cost_per_million=Decimal("9.00"),
+        cache_read_cost_per_million=Decimal("0.15"),
         source="official_docs_snapshot",
-        source_url="https://ai.google.dev/gemini-api/docs/pricing",
-        pricing_version="google-gemini-3.5-flash-routed-3.6-flash-2026-12-28",
-        superseded_at=datetime(2027, 1, 1, tzinfo=UTC),
+        source_url="https://ai.google.dev/pricing",
+        pricing_version="google-pricing-2026-07-07",
+        superseded_at=datetime(2026, 10, 8, tzinfo=UTC),
         superseded_by=PricingEntry(
-            input_cost_per_million=Decimal("1.50"),
-            output_cost_per_million=Decimal("7.50"),
-            cache_read_cost_per_million=Decimal("0.15"),
+            input_cost_per_million=Decimal("0.75"),
+            output_cost_per_million=Decimal("3.75"),
+            cache_read_cost_per_million=Decimal("0.075"),
             source="official_docs_snapshot",
-            source_url="https://ai.google.dev/gemini-api/docs/pricing",
-            pricing_version="google-pricing-2027-01-01",
+            source_url="https://ai.google.dev/gemini-api/docs/changelog",
+            pricing_version="google-gemini-3.5-flash-routed-3.6-flash-2026-10-08",
+            superseded_at=datetime(2027, 1, 1, tzinfo=UTC),
+            superseded_by=PricingEntry(
+                input_cost_per_million=Decimal("1.50"),
+                output_cost_per_million=Decimal("7.50"),
+                cache_read_cost_per_million=Decimal("0.15"),
+                source="official_docs_snapshot",
+                source_url="https://ai.google.dev/gemini-api/docs/pricing",
+                pricing_version="google-pricing-2027-01-01",
+            ),
         ),
     ),
     (
