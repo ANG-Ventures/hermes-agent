@@ -648,7 +648,8 @@ def test_a_slash_that_names_a_file_here_is_not_sent_to_the_boards_home(hosts, tm
     note.write_text("typed on a")
     hosts("a")
     for rest in (f"--board default attach {task} {note}", f"--board default create 'from a file' --assignee alpha --body-file {note}",
-                 f"--board default edit {task} --body-file {note}"):
+                 f"--board default edit {task} --body-file {note}",
+                 f"--board default request-changes {task} 'fix it' --coverage @{note}"):      # Prism 8237cba17b4a
         answer = kco.run_slash(rest)
         assert f"{note} is a file of this computer" in answer and "nothing was sent" in answer, answer
     hosts("b")
@@ -663,6 +664,8 @@ def test_only_the_argument_that_names_the_file_is_replaced():
         ["create", "n.md", "--body-file", "/t/n.md"]
     assert swap(["complete", "t", "--js=@f", "--result", "@f"], "--json", "@f", "@/t/f") == \
         ["complete", "t", "--js=@/t/f", "--result", "@f"]
+    assert swap(["request-changes", "t", "@f", "--coverage", "@f"], "--coverage", "@f", "@/t/f") == \
+        ["request-changes", "t", "@f", "--coverage", "@/t/f"]
     assert swap(["attach", "t", "r.txt", "--name", "r.txt"], "", "r.txt", "/t/r.txt") == \
         ["attach", "t", "/t/r.txt", "--name", "r.txt"]
 

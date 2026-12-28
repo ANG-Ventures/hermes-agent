@@ -95,6 +95,7 @@ FORWARDED_VERBS = frozenset({
     "log", "runs", "heartbeat", "context", "assignees", "obligation", "home-lint"})
 LOCAL_VERBS = frozenset({"clone", "base-check"})     # git on this computer; they read no board
 CARRIED_MAX = 25 * 1024 * 1024                      # one --body-file or attached file sent with a forwarded call
+AT_PATH_FLAGS = {"--json": "json_input", "--coverage": "coverage"}     # flag -> argparse dest; the value may be @PATH
 # rsync rules under kanban/boards, each anchored to a board's own directory: an attachment may have any name.
 _BOARD_DIRS = ("/*", "/_archived/*")
 # The boards' own files: not the databases (copied by backup), the attachments, or what is this computer's own.
@@ -871,10 +872,11 @@ def _send(pointer: Pointer, verb: str, payload: dict, *, capture: bool) -> subpr
 
 
 def _named_files(args: argparse.Namespace) -> dict:
-    """``{option: token}`` for the files of this computer a verb names: ``--body-file``, ``--json @PATH`` and
-    ``attach``'s path (option ``""``)."""
-    structured = str(getattr(args, "json_input", None) or "")
-    named = {"--body-file": getattr(args, "body_file", None), "--json": structured if structured.startswith("@") else None,
+    """``{option: token}`` for the files of this computer a verb names: ``--body-file``, ``--json @PATH``,
+    ``request-changes --coverage @PATH`` and ``attach``'s path (option ``""``)."""
+    at_path = {flag: value if (value := str(getattr(args, dest, None) or "")).startswith("@") else None
+               for flag, dest in AT_PATH_FLAGS.items()}
+    named = {"--body-file": getattr(args, "body_file", None), **at_path,
              "": getattr(args, "path", None) if args.kanban_action == "attach" else None}
     return {option: token for option, token in named.items() if token and token != "-"}
 
@@ -883,7 +885,7 @@ def _carried(args: argparse.Namespace) -> list[dict]:
     """The files of this computer a forwarded verb names, with their bytes."""
     files = []
     for option, token in _named_files(args).items():
-        path = Path(token[1:] if option == "--json" else token).expanduser()
+        path = Path(token[1:] if option in AT_PATH_FLAGS else token).expanduser()
         if path.stat().st_size > CARRIED_MAX:
             raise MoveRefused(f"{token} is over {CARRIED_MAX} bytes; it is not sent to the board's home")
         files.append({"option": option, "token": token, "name": path.name, "b64": base64.b64encode(path.read_bytes()).decode()})
