@@ -7,11 +7,19 @@ closed for them without mutating the process-global environment.
 """
 from __future__ import annotations
 
+import logging
 import os
+import sys
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
-from typing import Iterator, Mapping, MutableMapping, overload
+from typing import Callable, Iterator, Mapping, MutableMapping, TypeVar, overload
+
+from agent import execution
+from hermes_scope import _STATE as _SCOPE_STATE, current_state
+
+_log = logging.getLogger(__name__)
+_T = TypeVar("_T", bool, str)
 
 _DELEGATED_CHILD_CONTEXT: ContextVar[bool] = ContextVar("hermes_delegated_child_context", default=False)
 # The delegation's own id, fixed at entry: compression rotates the child's session id mid-run, and
@@ -53,6 +61,63 @@ KANBAN_ENV_KEYS: tuple[str, ...] = (
     # Fork worker identity: exit-status sidecar path and the non-transitive owner pid (#586).
     "HERMES_KANBAN_EXIT_FILE", KANBAN_OWNER_PID_ENV,
 )
+
+
+_LOGGED_MISMATCHES: set[tuple[str, str, str]] = set()
+# ``records.executions`` per profile home bound in ``hermes_scope`` (None: the process's own), read at the first question
+# and kept: these predicates run on every tool call. _OFF_HOMES repeats the homes that read off, for the hot path.
+_MODES: dict[str | None, str] = {}
+_OFF_HOMES: set[str | None] = set()
+_child_flag, _scope_node = _DELEGATED_CHILD_CONTEXT.get, _SCOPE_STATE.get
+
+
+def _executions_mode() -> str:
+    """Which of its two answers a predicate below gives. ``off``: the variables and context flags. ``shadow``: the
+    same, and log where ``agent.execution`` differs. ``on``: ``agent.execution``. A switch that cannot be read is off."""
+    home = current_state().home
+    mode = _MODES.get(home)
+    if mode is None:
+        try:
+            from hermes_cli.record_switch import active_mode
+
+            mode = active_mode("executions")
+        except execution.FAULTS as exc:  # trimmed install, corrupt config, backend down: a question must be answered
+            mode = "off"
+            execution.warn(_log, "records.executions could not be read, off for this process: %r", exc)
+        _MODES[home] = mode
+        if mode == "off":
+            _OFF_HOMES.add(home)
+    return mode
+
+
+def _answer(old: Callable[[], _T], new: Callable[[], _T]) -> _T:
+    mode = _executions_mode()
+    if mode == "on":
+        return new()
+    was = old()
+    if mode == "shadow":
+        with suppress(*execution.FAULTS):  # shadow only watches: neither the new answer nor the log may reach the caller
+            _log_difference(was, new)
+    return was
+
+
+def _log_difference(was: bool | str, new: Callable[[], bool | str]) -> None:
+    now: object
+    try:
+        now = new()
+        if now == was:
+            return
+        kind = execution.current().kind
+    except execution.FAULTS as exc:  # the fault is the difference logged below
+        now, kind = exc, "error"
+    predicate = caller = sys._getframe(2)
+    while caller.f_code.co_filename == __file__ and caller.f_back:
+        caller = caller.f_back
+    where, name = f"{caller.f_code.co_filename}:{caller.f_lineno}", predicate.f_code.co_name
+    if (key := (name, where, kind)) not in _LOGGED_MISMATCHES:  # once per call site: some run on every tool call
+        _LOGGED_MISMATCHES.add(key)
+        _log.warning("record_mismatch name=executions key=%s old=%r new=%r kind=%s pid=%d caller=%s",
+                     name, was, now, kind, os.getpid(), where)
 
 
 def _live_dispatched_worker_roots(procs: list) -> set[int]:
@@ -159,7 +224,9 @@ def delegated_child_context(session_id: str | None = None, *, delegation_id: str
     try:
         from gateway.session_context import scoped_current_session_id  # lazy: it calls is_delegated_child_context()
 
-        with scoped_current_session_id(session_id):
+        child = execution.started_or_unknown("delegate_child", session_id=session_id or "",
+                                             root_session_id=_DELEGATION_ROOT.get())
+        with execution.enter(child), scoped_current_session_id(session_id):
             yield
     finally:
         _DELEGATION_ID.reset(id_token)
@@ -191,7 +258,11 @@ def delegation_root_session_id() -> str:
 
 def is_delegated_child_context() -> bool:
     """Return True while code is running for a delegate_task child."""
-    return bool(_DELEGATED_CHILD_CONTEXT.get())
+    node = _scope_node()  # current_state() spelled out: with the switch off this costs under twice the bare flag
+    if (None if node is None else node.state.home) in _OFF_HOMES:
+        return _child_flag()
+    return _answer(_child_flag,
+                   lambda: any(e.kind == "delegate_child" for e in execution.lineage()))
 
 
 def owns_kanban_worker_authority() -> bool:
@@ -222,8 +293,10 @@ def owns_kanban_worker_authority() -> bool:
     var. Once the stamp IS present it is authoritative, which is what makes a
     dispatcher-spawned worker's children fail closed.
     """
-    import os
+    return _answer(_env_grant_is_ours, lambda: any(e.owns_card for e in execution.lineage()))
 
+
+def _env_grant_is_ours() -> bool:
     if not (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
         return False
     owner = (os.environ.get(KANBAN_OWNER_PID_ENV) or "").strip()
@@ -268,14 +341,20 @@ def current_delegation_id() -> str:
     return _DELEGATION_ID.get()
 
 
-def enter_non_dispatcher_owned_context() -> Token[bool]:
-    """Token form of :func:`non_dispatcher_owned_context` for long try/finally scopes."""
-    return _NON_DISPATCHER_OWNED_CONTEXT.set(True)
+_CronTokens = tuple[Token[bool], Token[tuple[execution.Execution, ...]]]
 
 
-def exit_non_dispatcher_owned_context(token: Token[bool]) -> None:
-    """Restore the flag saved by :func:`enter_non_dispatcher_owned_context`."""
-    _NON_DISPATCHER_OWNED_CONTEXT.reset(token)
+def enter_non_dispatcher_owned_context(session_id: str = "") -> _CronTokens:
+    """Token form of :func:`non_dispatcher_owned_context` for long try/finally scopes. *session_id*: the cron job's."""
+    job = execution.started_or_unknown("cron_job", session_id=session_id)  # first: a flag set before a fault would stay
+    return _NON_DISPATCHER_OWNED_CONTEXT.set(True), execution.push(job)
+
+
+def exit_non_dispatcher_owned_context(tokens: _CronTokens) -> None:
+    """Restore what :func:`enter_non_dispatcher_owned_context` saved."""
+    flag, entered = tokens
+    execution.pop(entered)
+    _NON_DISPATCHER_OWNED_CONTEXT.reset(flag)
 
 
 @contextmanager
@@ -297,9 +376,21 @@ def is_dispatcher_owned_worker_context() -> bool:
     False for delegate_task children, for cron jobs fired in-process from a worker, and
     (fork #586) for ordinary child processes that merely inherited a worker's environment.
     """
-    if is_delegated_child_process_context() or _NON_DISPATCHER_OWNED_CONTEXT.get():
+    return _answer(_flags_say_worker, lambda: bool(_execution_card()))
+
+
+def _flags_say_worker() -> bool:
+    if (_DELEGATED_CHILD_CONTEXT.get() or os.environ.get(DELEGATED_CHILD_ENV_MARKER)
+            or _NON_DISPATCHER_OWNED_CONTEXT.get()):
         return False
-    return owns_kanban_worker_authority()
+    return _env_grant_is_ours()
+
+
+def _execution_card() -> str:
+    """The card the current execution owns, ``""`` for none. A process that carries the descendant marker is never a
+    worker, even with a task variable and no owner stamp."""
+    now = execution.current()
+    return (now.task_id or "") if now.owns_card and not os.environ.get(DELEGATED_CHILD_ENV_MARKER) else ""
 
 
 def explicit_board_intent_is_pinned() -> bool:
@@ -315,7 +406,7 @@ def explicit_board_intent_is_pinned() -> bool:
     also escape that fence. Outside these fences an explicit board is the
     caller's own intent and wins.
     """
-    if _DELEGATED_CHILD_CONTEXT.get():
+    if is_delegated_child_context():
         return True
     if os.environ.get(DELEGATED_CHILD_ENV_MARKER):
         return True
@@ -328,9 +419,8 @@ def owned_kanban_task() -> str:
     kanban toolset interactively, and children/cron runs inherit the env var — so every
     reader that turns the task id into worker behaviour (guidance, stop nudge, terminal
     outcomes) goes through this one helper."""
-    if not is_dispatcher_owned_worker_context():
-        return ""
-    return (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    return _answer(lambda: (os.environ.get("HERMES_KANBAN_TASK") or "").strip() if _flags_say_worker() else "",
+                   _execution_card)
 
 
 def closed_worker() -> bool:
@@ -340,7 +430,7 @@ def closed_worker() -> bool:
 
 def is_delegated_child_process_context() -> bool:
     """Return True in this process or a subprocess spawned by a child."""
-    return bool(_DELEGATED_CHILD_CONTEXT.get()) or bool(os.environ.get(DELEGATED_CHILD_ENV_MARKER))
+    return is_delegated_child_context() or bool(os.environ.get(DELEGATED_CHILD_ENV_MARKER))
 
 
 def _fenced_kanban_root() -> str:
@@ -380,7 +470,7 @@ def kanban_path_is_fenced(path: os.PathLike[str] | str) -> bool:
     process: always for an in-process delegate child (the parent's own board); for a spawned
     descendant only when *path* is the dispatcher-pinned ``HERMES_KANBAN_DB`` or lies under the
     fenced root the marker carries. A legacy ``"1"`` marker fences everything."""
-    if _DELEGATED_CHILD_CONTEXT.get():
+    if is_delegated_child_context():
         return True
     marker = os.environ.get(DELEGATED_CHILD_ENV_MARKER, "")
     if not marker:

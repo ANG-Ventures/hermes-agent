@@ -1,7 +1,7 @@
 """Background-review mem0 write path (memory.background_review_mem0_write).
 
 The 2026-06 version of this feature was dark from merge until it was reverted: the dispatch
-whitelist admitted mem0_remember but the tool was never in the tools[] the review fork inherits,
+whitelist admitted memory_remember but the tool was never in the tools[] the review fork inherits,
 so the model never saw it. These tests drive the real chain (config -> registry check_fn ->
 toolset resolution -> fork tools[] -> fork whitelist -> registry dispatch -> mem0 REST) against a
 temp HERMES_HOME, with only the HTTP layer faked.
@@ -118,7 +118,7 @@ def _dispatch(fact, supersedes=""):
     token = set_current_write_origin("background_review")
     try:
         args = {"fact": fact, **({"supersedes": supersedes} if supersedes else {})}
-        return json.loads(handle_function_call("mem0_remember", args))
+        return json.loads(handle_function_call("memory_remember", args))
     finally:
         reset_current_write_origin(token)
 
@@ -126,16 +126,16 @@ def _dispatch(fact, supersedes=""):
 def test_knob_on_tool_is_resident_in_fork_tools_whitelisted_and_writes(mem0_home):
     fake = mem0_home(knob=True)
     parent_tools = _parent_tools()
-    assert "mem0_remember" in _names(parent_tools)
+    assert "memory_remember" in _names(parent_tools)
 
     fork = _fork_from(parent_tools)
-    assert "mem0_remember" in _names(fork.tools)  # visible to the model
+    assert "memory_remember" in _names(fork.tools)  # visible to the model
 
     from agent.background_review import _review_tool_whitelist
     whitelist, _ = _review_tool_whitelist(fork, None, review_memory=True)
-    assert "mem0_remember" in whitelist  # and dispatchable
+    assert "memory_remember" in whitelist  # and dispatchable
     skill_only, _ = _review_tool_whitelist(fork, None, review_memory=False)
-    assert "mem0_remember" not in skill_only  # a skill-nudge review gets no memory writes
+    assert "memory_remember" not in skill_only  # a skill-nudge review gets no memory writes
 
     out = _dispatch("Ace prefers dense utilitarian dashboards.")
     assert out["verdict"] == "stored", out
@@ -145,7 +145,7 @@ def test_knob_on_tool_is_resident_in_fork_tools_whitelisted_and_writes(mem0_home
 
 def test_knob_on_tool_resident_under_an_explicit_platform_toolsets_list(mem0_home, tmp_path):
     """A gateway resolves a SAVED ``platform_toolsets`` list (``memory``, ``skills``, ...) to
-    toolset keys, not the ``hermes-<platform>`` composite. mem0_remember must ride one of those
+    toolset keys, not the ``hermes-<platform>`` composite. memory_remember must ride one of those
     keys, or the parent's tools[] never holds it and the review fork cannot see it (the
     2026-10-05..10-15 dark period: 2 ledger rows ever)."""
     mem0_home(knob=True)
@@ -157,22 +157,22 @@ def test_knob_on_tool_resident_under_an_explicit_platform_toolsets_list(mem0_hom
 
     enabled = sorted(_get_platform_tools(load_config(), "discord"))
     parent_tools = get_tool_definitions(enabled_toolsets=enabled, quiet_mode=True)
-    assert "mem0_remember" in _names(parent_tools)
+    assert "memory_remember" in _names(parent_tools)
 
     fork = _fork_from(parent_tools)
     from agent.background_review import _review_tool_whitelist
     whitelist, _ = _review_tool_whitelist(fork, None, review_memory=True)
-    assert "mem0_remember" in whitelist
+    assert "memory_remember" in whitelist
 
 
 def test_knob_off_tool_absent_everywhere(mem0_home):
     mem0_home(knob=False)
     parent_tools = _parent_tools()
-    assert "mem0_remember" not in _names(parent_tools)
+    assert "memory_remember" not in _names(parent_tools)
     fork = _fork_from(parent_tools)
     from agent.background_review import _review_tool_whitelist
     whitelist, _ = _review_tool_whitelist(fork, None, review_memory=True)
-    assert "mem0_remember" not in whitelist
+    assert "memory_remember" not in whitelist
 
 
 def test_ladder_dedups_supersedes_and_ledgers(mem0_home, tmp_path):
@@ -273,8 +273,8 @@ def test_refused_correction_says_the_older_fact_is_still_stored(mem0_home, tmp_p
 def test_foreground_call_is_refused(mem0_home):
     fake = mem0_home(knob=True)
     from tools.calls import handle_function_call
-    out = json.loads(handle_function_call("mem0_remember", {"fact": "x is y"}))
-    assert "error" in out and "mem0_conclude" in out["error"]
+    out = json.loads(handle_function_call("memory_remember", {"fact": "x is y"}))
+    assert "error" in out and "memory_conclude" in out["error"]
     assert fake.rows == []
 
 
@@ -284,7 +284,7 @@ def test_review_prompt_carries_mem0_clause_only_when_resident():
     def agent(tools):
         return SimpleNamespace(tools=tools, session_id="s")
 
-    on = [{"function": {"name": "mem0_remember"}}]
+    on = [{"function": {"name": "memory_remember"}}]
     _, prompt_on = spawn_background_review_thread(agent(on), [], review_memory=True, task_cfg={})
     _, prompt_off = spawn_background_review_thread(agent([]), [], review_memory=True, task_cfg={})
     _, prompt_skill = spawn_background_review_thread(agent(on), [], review_skills=True, task_cfg={})
@@ -298,12 +298,12 @@ def test_summary_surfaces_mem0_store_only():
 
     msgs = [
         {"role": "assistant", "tool_calls": [
-            {"id": "a", "function": {"name": "mem0_remember", "arguments": "{\"fact\": \"f\"}"}},
-            {"id": "b", "function": {"name": "mem0_remember", "arguments": "{\"fact\": \"g\"}"}}]},
+            {"id": "a", "function": {"name": "memory_remember", "arguments": "{\"fact\": \"f\"}"}},
+            {"id": "b", "function": {"name": "memory_remember", "arguments": "{\"fact\": \"g\"}"}}]},
         {"role": "tool", "tool_call_id": "a", "content": json.dumps({"result": "Fact stored.", "verdict": "stored"})},
         {"role": "tool", "tool_call_id": "b", "content": json.dumps({"result": "dup", "verdict": "deduped_exact"})},
     ]
-    assert summarize_background_review_actions(msgs, []) == ["Long-term memory (mem0) updated"]
+    assert summarize_background_review_actions(msgs, []) == ["Long-term memory updated"]
 
 
 def test_case_differs_is_not_an_exact_duplicate(mem0_home):
@@ -341,8 +341,8 @@ def test_provider_switched_away_from_mem0_refuses(mem0_home, tmp_path):
 
 def test_read_only_profile_is_not_offered_the_tool(mem0_home, tmp_path):
     mem0_home(True)
-    assert "mem0_remember" in _names(_parent_tools())
+    assert "memory_remember" in _names(_parent_tools())
     (tmp_path / "mem0.json").write_text(json.dumps({"read_only": True}))
     from tools.registry import invalidate_check_fn_cache
     invalidate_check_fn_cache()
-    assert "mem0_remember" not in _names(_parent_tools())
+    assert "memory_remember" not in _names(_parent_tools())

@@ -1272,7 +1272,7 @@ def _refuse_archived_tombstone(path: Path) -> None:
             raw = json.loads(tombstone.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return
-        if isinstance(raw, dict) and raw.get("archived"):
+        if isinstance(raw, dict) and _kb.board_archived(path.parent.name, raw):
             raise ValueError(
                 f"kanban board {path.parent.name!r} is archived; "
                 "refusing to recreate its database"
@@ -1310,7 +1310,7 @@ def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
     if not slug or slug == _kb.DEFAULT_BOARD:
         return
     meta = _kb.read_board_metadata(slug)
-    if meta.get("archived"):
+    if _kb.board_archived(slug, meta):
         raise ValueError(f"kanban board {slug!r} is archived; refusing to recreate its database")
     if not _kb.board_metadata_path(slug).exists():
         raise ValueError(f"kanban board {slug!r} does not exist; create it with `hermes kanban boards create {slug}`")

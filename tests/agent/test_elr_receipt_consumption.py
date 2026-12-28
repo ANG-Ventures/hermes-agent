@@ -346,9 +346,15 @@ def test_forged_origin_receipt_ignored(bb, lane, base_url):
     assert getattr(agent, "_api_call_recording_failures", 0) == 0
 
 
-def test_unregistered_lane_is_never_trusted(bb, registered):
+def test_unregistered_lane_is_never_trusted(bb, registered, monkeypatch):
     """No registry entry, no guessed endpoint: gemini-elr on the right port is still not a receipt."""
+    import providers
+
     del registered["gemini-elr"]
+    # The lane is bundled (plugins/model-providers/gemini-elr), so hide its real registration too.
+    lookup = providers.get_provider_profile
+    monkeypatch.setattr(providers, "get_provider_profile", lambda n: None if n == "gemini-elr" else lookup(n))
+    monkeypatch.setattr(rh, "_provider_base_url", lambda n: None)
     relay = _Relay("gemini-credit")
     agent = _agent("gemini-elr")
     _call(agent, _client(ELR["gemini-elr"], [relay.answer([("serve", "persona-a", _body())])]))

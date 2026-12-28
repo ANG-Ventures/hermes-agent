@@ -216,9 +216,10 @@ The kanban board can store facts about a card as rows instead of working them ou
 
 ```yaml
 records:
-  prs: "off"           # which pull requests belong to a card
-  reviews: "off"       # review turns, and the verdicts on pull requests
-  run_workers: "off"   # each worker process of a run, with its exit code
+  prs: "off"             # which pull requests belong to a card
+  reviews: "off"         # review turns, and the verdicts on pull requests
+  run_workers: "off"     # each worker process of a run, with its exit code
+  conversations: "off"   # one lasting id per chat, in gateway/conversations.db; the gateway writes it
 ```
 
 | Value | Effect |
@@ -228,6 +229,8 @@ records:
 | `"on"` | Rows are written, and readers use them. A row that fails also fails the board write |
 
 Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
+
+For `records.conversations`, `shadow` and `on` do the same: a row that fails is logged, the message is still answered, and the next save of that route writes the row again.
 
 `records.delegation_units` is separate: it belongs to one profile, not to the board, and is read from that profile's own `config.yaml`. It keeps each background `delegate_task` unit as a row in `state/delegation_units.db` next to `state/async-delegations.json`:
 
@@ -243,6 +246,21 @@ records:
 | `"on"` | Rows are written and read. An unreadable database stops new background tasks. Finished results are kept until it is readable again, and the refused `delegate_task` call says how many |
 
 The JSON file is written in every mode, so you can switch back to `"off"` at any time.
+
+`records.executions` is separate: each profile's own `config.yaml` sets it. It chooses how Hermes decides whether the running code is a card's worker or something that worker started:
+
+```yaml
+records:
+  executions: "off"
+```
+
+| Value | Effect |
+|---|---|
+| `"off"` | Environment variables and context flags decide (default) |
+| `"shadow"` | The same, and `record_mismatch name=executions` is logged where the typed value would answer differently |
+| `"on"` | The typed value decides |
+
+A process reads `records.executions` once per profile, so a change takes effect at the next process start: restart the gateway after changing it.
 
 ## Environment Variable Substitution
 

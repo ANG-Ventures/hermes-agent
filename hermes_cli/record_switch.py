@@ -1,4 +1,5 @@
 """``records.<name>``: the one switch family of the typed card records (ontology D1, D2, D3).
+For ``conversations`` the writer is the gateway and *shadow* and *on* are the same to it.
 
 ======== ==================== =============================================
 value    kernel writes rows   readers use
@@ -13,24 +14,28 @@ so two profiles must never write one board under different modes. A record in ``
 belongs to one profile and follows that profile's own ``config.yaml`` (:func:`profile_mode`).
 
 An absent, unreadable or unknown value is ``off``. A YAML boolean is not a mode: write ``'on'`` quoted, because YAML
-1.1 reads a bare ``on``, ``yes`` and ``true`` as the same value. Re-read when the file changes: no restart needed.
+1.1 reads a bare ``on``, ``yes`` and ``true`` as the same value. Re-read when the file changes: no restart needed,
+except ``executions``: ``agent/delegation_context.py`` asks once per process and profile.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping
 
 Mode = Literal["off", "shadow", "on"]
 MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 
-# Only ``prs`` and ``run_workers`` have a writer yet: the slice that writes a record reads its switch at the write,
-# and adds the default row in config_defaults.py. A slice with a new record adds its name here.
+# Only ``prs``, ``run_workers`` and ``conversations`` have a writer yet: the slice that writes a record reads its switch
+# at the write, and adds the default row in config_defaults.py. A slice with a new record adds its name here.
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
          "waits", "attrs", "actors", "landing",                                 # D2
-         "run_workers")                                                         # D3
-PROFILE_NAMES = ("delegation_units",)                                           # D3, tools/delegation_store/units.py
+         "run_workers", "conversations")                                        # D3
+PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
+                 "executions")         # D3, agent/delegation_context.py
 
 _log = logging.getLogger(__name__)
 _OFF: Mapping[str, Mode] = {name: "off" for name in NAMES + PROFILE_NAMES}
@@ -59,6 +64,7 @@ def _parse(section: Any) -> Mapping[str, Mode]:
 
 def _read(path: Path, read_config: Callable[[Path], Any]) -> Mapping[str, Mode]:
     from utils import file_signature
+    from hermes_cli.config_backend import ConfigBackendUnavailable
 
     try:
         sig = file_signature(os.stat(path))
@@ -69,7 +75,8 @@ def _read(path: Path, read_config: Callable[[Path], Any]) -> Mapping[str, Mode]:
         return cached[1]
     try:
         out = _parse(read_config(path).get("records"))
-    except Exception as exc:   # not cached: a transient failure must not keep a writer off (Prism b487ee6273cb)
+    except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- off is the safe mode; logged below. The backend's outage is a SystemExit
+        # Not cached: a transient failure must not keep a writer off (Prism b487ee6273cb).
         if _WARNED.get(str(path)) != sig:
             _WARNED[str(path)] = sig
             _log.warning("records unreadable in %s (%s); every record switch reads off", path, type(exc).__name__)
@@ -97,6 +104,24 @@ def profile_mode(name: str, home: Path) -> Mode:
     if name not in PROFILE_NAMES:
         raise KeyError(f"unknown profile record switch {name!r}")
     return _read(home / "config.yaml", _profile_config)[name]
+
+
+def active_mode(name: str) -> Mode:
+    """:func:`profile_mode` of the active profile, as this process may read its config: a managed worker keeps the
+    config it was started with, and ``--ignore-user-config`` reads none."""
+    from agent import safe_worker_policy
+    from hermes_cli.config_backend import user_config_ignored
+    from hermes_constants import get_hermes_home
+
+    policy = safe_worker_policy._policy   # not worker_config_snapshot(): it raises in a forked child
+    if policy is not None:
+        return _frozen(policy.config_json)[name]
+    return "off" if user_config_ignored() else profile_mode(name, get_hermes_home())
+
+
+@lru_cache(maxsize=1)
+def _frozen(config_json: str) -> Mapping[str, Mode]:
+    return _parse(json.loads(config_json).get("records"))
 
 
 def _profile_config(path: Path) -> Any:

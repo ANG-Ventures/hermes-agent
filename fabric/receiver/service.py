@@ -52,6 +52,7 @@ CALLS: dict[str, Callable[[CentralStore, Mapping[str, Any]], Any]] = {
     "manifest": lambda store, args: store.manifest(args["session_id"], args.get("epoch")),
     "tails": lambda store, args: store.tails(),
     "tail": lambda store, args: store.tail_rows(args["tail_id"]),
+    "tail_tree": lambda store, args: store.tail_tree(args["tail_id"]),
     "keep": lambda store, args: store.keep_tail(args["tail_id"]),
     "purge": lambda store, args: store.purge_tails(args["older_than_ms"]),
 }

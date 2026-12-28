@@ -12,7 +12,7 @@ from . import ruling_citation as lint
 from .config_schema import _truthy
 
 LABEL = "no source message, not proof of a rule"
-# Metadata of a cited save: Hindsight rewrites the text, and an exact id can be lost from it.
+# Metadata of a cited save: the facts Hindsight extracts from the text can lack the id.
 SOURCE_KEY = "owner_rule_source"
 _LEARNED_RE = re.compile(r"^\s*(?:- )?\(learned \d{4}-\d\d-\d\d\) ")  # ``show_learned_date``
 _SUFFIX_RE = re.compile(rf" \[(?:{re.escape(LABEL)}|source: [^\[\]]+)\]\s*$")
@@ -66,7 +66,7 @@ def note(row: Any, config: Any) -> str:
 
 
 def noted(shown: dict, metadata: Any, config: Any) -> dict:
-    """One fact as mem0_search shows it: judged by its own text; a kept source is its whole document's."""
+    """One fact as memory_search shows it: judged by its own text; a kept source is its whole document's."""
     label = note({"memory": shown["memory"], "metadata": metadata}, config)
     return {**shown, "owner_rule": label} if label else shown
 

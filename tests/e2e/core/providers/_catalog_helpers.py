@@ -177,10 +177,12 @@ def _observe_register(profile):
     try:
         frame = frame.f_back if frame is not None else None
         while frame is not None:
-            filename = frame.f_globals.get("__file__")
-            if filename:
+            # An SDK plugin only declares its profile: core registers it later, from a loader frame whose
+            # ``plugin_dir`` names the folder. An older plugin registers it from its own file.
+            source = frame.f_locals.get("plugin_dir") or frame.f_globals.get("__file__")
+            if source:
                 try:
-                    rel = Path(filename).resolve().relative_to(root)
+                    rel = Path(source).resolve().relative_to(root)
                 except ValueError:
                     rel = None
                 if rel is not None and rel.parts:

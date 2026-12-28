@@ -1073,7 +1073,8 @@ def test_every_call_of_the_door_needs_a_credential_and_one_without_it_touches_no
     clock[0] = T0 + 45 * DAY_MS
     before = (store.tails(), store.export_session(SESSION), store.position(SESSION))
     calls = {"push": other.batch(whole=True), "position": {"session_id": SESSION}, "session": {"session_id": SESSION},
-             "manifest": {"session_id": SESSION}, "tails": {}, "tail": {"tail_id": 1}, "keep": {"tail_id": 1},
+             "manifest": {"session_id": SESSION}, "tails": {}, "tail": {"tail_id": 1}, "tail_tree": {"tail_id": 1},
+             "keep": {"tail_id": 1},
              "purge": {"older_than_ms": 30 * DAY_MS}}
     assert set(calls) == set(service.CALLS)
     malformed = "credential: must be '<key_id> <at_ms> <body_bytes> <body_sha256> <mac>'"

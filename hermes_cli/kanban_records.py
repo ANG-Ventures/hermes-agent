@@ -336,15 +336,16 @@ def _reading(what) -> Iterator[None]:
 
 
 def _layout() -> list:
-    """``(slug, path)`` of every board, plus a ``HERMES_KANBAN_DB`` pin no board owns. A board directory without a
-    ``kanban.db`` holds no card (``board_of_task``'s rule), nor does an archived board's zero-byte one; a missing
-    default board is unreadable."""
+    """``(slug, path)`` of every board ``board_of_task`` searches, plus the ``HERMES_KANBAN_DB`` pin's (the caller
+    chose it, archived or not). A board directory without a ``kanban.db`` holds no card; a missing default board is
+    unreadable."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_board_registry import board_db_layout, empty_archived_leftover
+    from hermes_cli.kanban_db_board_registry import searched_boards
 
-    boards = [(slug, path) for slug, path in board_db_layout() if not empty_archived_leftover(slug, path)]
     pin = kb.raw_db_pin()
-    if pin and kb.pinned_board() == kb.PINNED_SLUG:
+    pinned = kb.pinned_board()
+    boards, _, _ = searched_boards(keep=pinned)
+    if pinned == kb.PINNED_SLUG:
         boards.append((kb.PINNED_SLUG, kb.Path(pin).expanduser()))
     return [(slug, path) for slug, path in boards if slug == kb.DEFAULT_BOARD or path.exists()]
 

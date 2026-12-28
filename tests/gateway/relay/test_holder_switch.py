@@ -1,23 +1,30 @@
 """``platforms.discord.connection: holder``: which connection the loader leaves on, and who still finds Discord."""
 import asyncio
+import errno
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import hermes_yaml as yaml
 
+from agent.secret_scope import reset_secret_scope, set_secret_scope
 from cron.scheduler_delivery import _resolve_target_transport
 from fabric.connector.__main__ import hold
-from gateway import relay
+from gateway import config_loader, relay, run_platform_reconcile
 from gateway.authz_mixin import GatewayAuthorizationMixin
 from gateway.config import Platform, load_gateway_config
+from gateway.config_loader import read_yaml_layers
 from gateway.kanban_watchers import GatewayKanbanWatchersMixin
 from gateway.kanban_watchers_notifier import _adapter_for_subscription, live_platform_names
 from gateway.outbound import send
 from gateway.outbound.send import _resolve_platform_config
 from gateway.profile_routing import parse_profile_routes
-from gateway.relay.holder_switch import connects_elsewhere, send_only
+from gateway.relay import holder_switch
+from gateway.relay.holder_switch import Holder, connects_elsewhere, discord_holder, send_only
+from gateway.relay.ws_transport import _ws_dial_url
+from hermes_cli import config_backend
 
 URL = "http://127.0.0.1:18840"
 HOLDER = {"url": URL, "bot_id": "999", "gateway_id": "aegis"}
@@ -79,6 +86,481 @@ def test_a_relay_named_in_the_platforms_block_stays_the_relay(load):
                   relay={"enabled": True, "extra": {"relay_url": "wss://connector.example"}})
     assert config.platforms[Platform.RELAY].extra["relay_url"] == "wss://connector.example"
     assert config.platforms[Platform.DISCORD].enabled
+
+
+def test_the_holder_is_read_once_and_again_when_what_it_was_read_from_changes(load, monkeypatch, tmp_path, caplog):
+    reads = []
+    monkeypatch.setattr(config_loader, "read_yaml_layers",
+                        lambda *args, **kwargs: reads.append(args) or read_yaml_layers(*args, **kwargs))
+
+    def asked():
+        """What four askers in a row are told, and whether any of them had config.yaml read."""
+        reads.clear()
+        told = {discord_holder() for _ in range(4)}
+        assert len(told) == 1
+        return told.pop(), bool(reads)
+
+    load({"connection": "holder", "holder": HOLDER})
+    assert asked() == (Holder(URL, "999", "aegis"), False)
+    load({"connection": "holder", "holder": {**HOLDER, "url": "http://127.0.0.1:18841"}})  # same size, same moment
+    assert asked() == (Holder("http://127.0.0.1:18841", "999", "aegis"), False)
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"platforms": {"discord": {
+        "connection": "holder", "holder": {**HOLDER, "gateway_id": "${HOLDER_TEST_NAME}"}}}}))
+    monkeypatch.setenv("HOLDER_TEST_NAME", "apollo")
+    assert asked() == (Holder(URL, "999", "apollo"), True)
+    monkeypatch.setenv("HOLDER_TEST_NAME", "hermes")            # the file is as it was
+    assert asked() == (Holder(URL, "999", "hermes"), True)
+    scoped = set_secret_scope({"HOLDER_TEST_NAME": "aegis"}, profile_home=str(tmp_path))  # Prism 43eb8ad70b0b
+    try:
+        assert asked() == (Holder(URL, "999", "aegis"), True)
+    finally:
+        reset_secret_scope(scoped)
+    assert asked()[0] == Holder(URL, "999", "hermes")
+    monkeypatch.setenv("GATEWAY_RELAY_URL", "wss://connector.example")
+    assert asked() == (None, True)
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(other))
+    monkeypatch.delenv("GATEWAY_RELAY_URL")
+    assert asked()[0] is None                                    # another home has its own answer
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    assert asked()[0] == Holder(URL, "999", "hermes")
+
+    monkeypatch.delenv("GATEWAY_RELAY_SECRET")
+    caplog.clear()
+    for _ in range(3):
+        load_gateway_config()
+    assert [record.getMessage() for record in caplog.records if "has no effect" in record.getMessage()] == [
+        "platforms.discord.connection has no effect, this gateway connects to Discord itself: "
+        "GATEWAY_RELAY_SECRET is not set"]
+
+
+def test_a_config_that_cannot_be_read_just_now_keeps_the_last_answer(load, monkeypatch, tmp_path):
+    """One failed read of config.yaml must not make a gateway behind a holder connect to Discord itself: the bot
+    would be online twice. Its answer is not kept either, so the next ask reads again."""
+    def too_many_open_files(*_args, **_kwargs):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    load({"connection": "holder", "holder": HOLDER})
+    assert discord_holder() == Holder(URL, "999", "aegis")
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", too_many_open_files)
+        failing.setenv("HOLDER_TEST_OTHER", "1")                 # the answer is read again, and cannot be
+        assert discord_holder() == Holder(URL, "999", "aegis")
+    monkeypatch.setenv("HOLDER_TEST_OTHER", "1")                 # as it was when the read failed
+    discord = load_gateway_config().platforms[Platform.DISCORD]
+    assert (discord.enabled, connects_elsewhere(discord), relay.relay_url()) == (False, True, URL)
+    load({"connection": "local", "holder": HOLDER})
+    assert discord_holder() is None                              # what the settings say still wins
+
+    # A process's first read: no answer of the settings to keep. As for a config.yaml the loader drops, which
+    # enables no relay either: this gateway connects itself, and asks again next time.
+    first = tmp_path / "first"
+    first.mkdir()
+    (first / "config.yaml").write_text(yaml.safe_dump({"platforms": {"discord": {
+        "connection": "holder", "holder": HOLDER}}}))
+    monkeypatch.setenv("HERMES_HOME", str(first))
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", too_many_open_files)
+        assert discord_holder() is None
+    assert discord_holder() == Holder(URL, "999", "aegis")
+
+
+def test_the_relay_veto_comes_from_the_read_that_named_the_holder(load, monkeypatch):
+    """The reader's H5: ``platforms.relay.enabled: false`` forbids the holder. Asked in a read of its own, a read
+    that failed just then said "no veto", and the holder was named and kept after reads worked again."""
+    load({"connection": "holder", "holder": HOLDER}, relay={"enabled": False})
+    assert discord_holder() is None
+    working, reads = config_loader.read_yaml_layers, []
+
+    def only_the_first_two_work(*args, **kwargs):
+        reads.append(args)
+        if len(reads) > 2:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return working(*args, **kwargs)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", only_the_first_two_work)
+        failing.setenv("HOLDER_TEST_OTHER", "1")                 # the answer is read again
+        assert discord_holder() is None
+        assert reads
+    monkeypatch.setenv("HOLDER_TEST_OTHER", "1")                 # as it was then: the kept answer is given
+    assert discord_holder() is None
+
+def _connections(config):
+    """``(this gateway connects to Discord itself, it dials the holder)`` in a loaded *config*."""
+    discord, through = config.platforms.get(Platform.DISCORD), config.platforms.get(Platform.RELAY)
+    return bool(discord and discord.enabled), bool(through and through.enabled and through.extra["relay_url"] == URL)
+
+
+def _too_many_open_files(*_args, **_kwargs):
+    raise OSError(errno.EMFILE, "Too many open files")
+
+
+def test_a_load_and_its_holder_come_from_one_read(load, monkeypatch):
+    """The reader's P1-b: the loader's read works, the next read of config.yaml fails. The load asked the holder
+    check, which read again, got nothing, and a strict load came back with Discord connecting from here."""
+    load({"connection": "holder", "holder": HOLDER})
+    reads = []
+
+    def one_read(*args, **kwargs):
+        if reads:
+            _too_many_open_files()
+        reads.append(args)
+        return read_yaml_layers(*args, **kwargs)
+    monkeypatch.setattr(config_loader, "read_yaml_layers", one_read)
+    holder_switch._answers.clear()                               # nothing kept answers this load
+    assert _connections(load_gateway_config(strict=True)) == (False, True)
+
+
+def test_a_relay_switched_off_is_read_from_the_same_read_as_the_holder(load, monkeypatch):
+    """Prism 864290ee2fb7: the veto of ``platforms.relay.enabled: false`` came from a read of its own. When only
+    that one failed, the holder was kept as the answer and Discord stayed off with the relay off too."""
+    load({"connection": "holder", "holder": HOLDER}, relay={"enabled": False})
+    reads = []
+
+    def one_read(*args, **kwargs):
+        if reads:
+            _too_many_open_files()
+        reads.append(args)
+        return read_yaml_layers(*args, **kwargs)
+    monkeypatch.setenv("HOLDER_TEST_OTHER", "1")                 # the answer is read again
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", one_read)
+        assert discord_holder() is None
+    assert _connections(load_gateway_config()) == (True, False)
+
+
+def _runner(monkeypatch, config):
+    """A gateway on *config* as its start leaves it, with its adapter starts and stops recorded, not run:
+    ``(runner, retired, started)``; *started* holds each platform and the relay URL registered for it by then."""
+    from gateway.platform_registry import platform_registry
+    from gateway.run import GatewayRunner
+
+    runner, retired, started = GatewayRunner(config), [], []
+    runner._running = True
+    asyncio.run(runner._note_boot_platform_signature())
+
+    async def retire(platform, *, replaced=False):
+        retired.append(platform)
+
+    async def hot_start(items, **_predecessors):
+        entry = platform_registry.loaded_entry_any_scope("relay")
+        started.extend((platform, entry and entry.adapter_factory(platform_config)._transport._url)
+                       for platform, platform_config, _print in items)
+    monkeypatch.setattr(runner, "_retire_primary_platform", retire)
+    monkeypatch.setattr(runner, "_hot_start_primary_platforms", hot_start)
+    monkeypatch.setattr(runner, "_recover_primary_plugins", lambda _home: [])
+    return runner, retired, started
+
+
+@pytest.fixture
+def no_relay_registered():
+    from gateway.platform_registry import platform_registry
+    platform_registry.unregister("relay")
+    yield
+    platform_registry.unregister("relay")
+
+
+def test_a_gateway_started_while_config_cannot_be_read_does_not_connect_and_asks_again(
+        load, monkeypatch, tmp_path, no_relay_registered):
+    """The reader's P1-a, with the real loader and watcher tick. A gateway behind a holder starts while config.yaml
+    cannot be read: the home remembers the holder, so the bot's token does not connect it from here. A home with
+    nothing to remember does connect, and the next tick re-decides with no edit to config.yaml: the relay it then
+    starts is registered for the holder (Prism 27badcf27fd2: the start registered none)."""
+    kept = tmp_path / holder_switch.LAST_ANSWER_FILE
+    config = load({"connection": "holder", "holder": HOLDER})
+    assert not kept.exists()                                     # a load writes nothing: the gateway does, off its loop
+    _runner(monkeypatch, config)
+    assert json.loads(kept.read_text()) == HOLDER
+    holder_switch._answers.clear()                               # the next process
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
+        started = load_gateway_config()
+    assert (started.yaml_unreadable, _connections(started)) == (True, (False, True))
+
+    holder_switch._answers.clear()
+    kept.unlink()                                                # a home that never had a good read
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
+        runner, retired, started = _runner(monkeypatch, load_gateway_config())
+    assert _connections(runner.config) == (True, False)
+    discord = runner.config.platforms[Platform.DISCORD]
+    runner.adapters[Platform.DISCORD] = SimpleNamespace(config=discord)
+    runner._primary_build_prints = {Platform.DISCORD: runner._primary_build_print(Platform.DISCORD, discord)}
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
+        asyncio.run(runner._reconcile_primary_platforms_if_changed())
+    assert (retired, started) == ([], [])                        # still unreadable: nothing changes, asked again
+    asyncio.run(runner._reconcile_primary_platforms_if_changed())
+    assert (retired, started) == ([Platform.DISCORD], [(Platform.RELAY, _ws_dial_url(URL))])
+    assert json.loads(kept.read_text()) == HOLDER
+    del retired[:], started[:]
+    runner.adapters.pop(Platform.DISCORD)
+    asyncio.run(runner._reconcile_primary_platforms_if_changed())
+    assert (retired, started) == ([], [])                        # a good read: no more asking
+
+
+def test_a_start_that_can_read_neither_the_config_nor_the_kept_answer_connects_nowhere(load, monkeypatch, tmp_path):
+    """Prism b70800f11a25: too many open files takes the read of ``discord_holder.json`` with the one of
+    config.yaml. Nobody knows then who has the connection, and the bot's token must not answer that."""
+    load({"connection": "holder", "holder": HOLDER})
+    holder_switch._answers.clear()                               # the next process
+    (tmp_path / holder_switch.LAST_ANSWER_FILE).mkdir()          # there, and not to be read
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
+        started = load_gateway_config()
+        assert (_connections(started), started.discord_holder[1], discord_holder()) == ((False, False), False, None)
+    assert _connections(load_gateway_config()) == (False, True)
+
+
+def test_a_home_that_never_named_a_holder_connects_from_its_token_whatever_cannot_be_opened(
+        load, monkeypatch, tmp_path):
+    """The reader's OFF-1, first case: too many open files at a gateway's first load takes config.yaml, and the
+    open of a ``discord_holder.json`` that is not there fails the same way. Such a home never named a holder: as
+    before there was a switch, Discord connects from the token in ``.env``."""
+    load({"require_mention": True})
+    holder_switch._answers.clear()                               # the next process
+    read_text = Path.read_text
+
+    def no_descriptor(path, *args, **kwargs):
+        if path.name == holder_switch.LAST_ANSWER_FILE:
+            _too_many_open_files()
+        return read_text(path, *args, **kwargs)
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
+        failing.setattr(Path, "read_text", no_descriptor)
+        started = load_gateway_config()
+    assert (started.yaml_unreadable, _connections(started)) == (True, (True, False))
+
+
+def _ticks(runner, monkeypatch, count):
+    """How many times *count* watcher ticks of *runner* load its config."""
+    loads, load_strict = [], run_platform_reconcile.load_platform_config_strict
+
+    def counted():
+        loads.append(1)
+        return load_strict()
+    with monkeypatch.context() as counting:
+        counting.setattr(run_platform_reconcile, "load_platform_config_strict", counted)
+        for _tick in range(count):
+            asyncio.run(runner._reconcile_primary_platforms_if_changed())
+    return len(loads)
+
+
+def _said(caplog, text):
+    return [record.levelname for record in caplog.records if text in record.getMessage()]
+
+
+def test_a_read_that_failed_is_tried_again_and_one_that_stays_broken_ever_less_often(
+        load, monkeypatch, tmp_path, caplog):
+    """Prism a54dabb63f42: a running gateway reads an edit while config.yaml cannot be opened. The edit's
+    signature was noted as unreadable and no later tick read it: the old adapters stayed until another edit.
+    The reader's OFF-1, second case: a gateway started on a config.yaml that stays broken loaded it on every
+    tick. Both are read again with no edit to wait for, on the 1st, 2nd, 4th, 8th ... tick, and said once."""
+    runner, _retired, _started = _runner(monkeypatch, load({"require_mention": True}))
+    assert _ticks(runner, monkeypatch, 3) == 0                   # a good read: nothing to ask
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"platforms": {"discord": {"require_mention": False}}}))
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
+        assert _ticks(runner, monkeypatch, 10) == 5              # the edit's tick, then the 1st, 2nd, 4th, 8th after
+    assert _said(caplog, "config.yaml cannot be read") == ["WARNING"]
+    assert runner._unreadable_platform_configs
+    assert _ticks(runner, monkeypatch, 8) == 1                   # the next retry reads it; then nothing to ask
+    assert not runner._unreadable_platform_configs
+
+    (tmp_path / "config.yaml").write_text("platforms: [")        # and one that is broken at the start, and stays so
+    holder_switch._answers.clear()
+    caplog.clear()
+    runner, _retired, _started = _runner(monkeypatch, load_gateway_config())
+    assert runner.config.yaml_unreadable
+    assert _ticks(runner, monkeypatch, 10) == 4
+    assert _said(caplog, "config.yaml cannot be read") == ["WARNING"]
+
+
+def test_a_config_that_stays_broken_is_read_again_every_quarter_of_an_hour(load, monkeypatch, tmp_path):
+    """The gaps between two reads of a config that stays unreadable stop growing at ``_UNREAD_RETRY_MAX_TICKS``:
+    a gateway behind a holder that connected by itself must not wait hours for the read that takes it back."""
+    (tmp_path / "config.yaml").write_text("platforms: [")
+    holder_switch._answers.clear()
+    runner, _retired, _started = _runner(monkeypatch, load_gateway_config())
+    most = run_platform_reconcile._UNREAD_RETRY_MAX_TICKS
+    _ticks(runner, monkeypatch, 4 * most)                        # the gaps have grown as far as they do
+    assert [_ticks(runner, monkeypatch, most) for _window in range(4)] == [1, 1, 1, 1]
+
+
+def test_a_start_with_no_discord_settings_at_all_still_goes_through_the_holder(load, monkeypatch, tmp_path):
+    """A gateway behind a holder starts while config.yaml cannot be read, and nothing else names Discord (no token
+    in this ``.env``: the holder has it). The config then has no Discord block at all; the relay to the holder the
+    home remembers is on all the same."""
+    monkeypatch.delenv("DISCORD_BOT_TOKEN")
+    _runner(monkeypatch, load({"connection": "holder", "holder": HOLDER}))  # the home remembers the holder
+    holder_switch._answers.clear()                               # the next process
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
+        started = load_gateway_config()
+    assert Platform.DISCORD not in started.platforms
+    relay_config = started.platforms[Platform.RELAY]
+    assert (relay_config.enabled, relay_config.extra["relay_url"]) == (True, URL)
+
+
+def test_a_managed_config_that_stays_unreadable_is_said_once(load, monkeypatch, tmp_path, caplog):
+    """The reader's OFF-1, second case: each of those loads logged the managed layer's failure with its traceback,
+    about 2,900 times a day."""
+    from hermes_cli import managed_scope
+
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    (managed / "config.yaml").write_text(yaml.safe_dump({"platforms": {"discord": {"require_mention": False}}}))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    managed_scope.invalidate_managed_cache()
+    load_managed_config = managed_scope.load_managed_config
+
+    def unreadable(*, strict=False):
+        if strict:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return {}
+    monkeypatch.setattr(managed_scope, "load_managed_config", unreadable)
+    getattr(config_loader, "_managed_failure", []).clear()       # the next process
+    runner, _retired, _started = _runner(monkeypatch, load({"require_mention": True}))
+    assert runner.config.discord_holder == (None, False)
+    assert _ticks(runner, monkeypatch, 10) == 4
+    assert _said(caplog, "managed scope: failed to apply config overlay") == ["WARNING"]
+    monkeypatch.setattr(managed_scope, "load_managed_config", load_managed_config)
+    assert _ticks(runner, monkeypatch, 8) == 1                   # read whole at the next retry, and no more asking
+
+
+def test_discord_switched_off_is_no_half_written_config(load, monkeypatch, tmp_path):
+    """Prism f7b6d27cf5d2: a holder named only in the managed config.yaml, no config.yaml in the home. The
+    administrator switches Discord off there, and the home having no settings of its own does not make that a
+    write that has not finished."""
+    from hermes_cli import managed_scope
+
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    for enabled, connections in ((True, (False, True)), (False, (False, False))):
+        (managed / "config.yaml").write_text(yaml.safe_dump({"platforms": {"discord": {
+            "enabled": enabled, "connection": "holder", "holder": HOLDER}}}))
+        managed_scope.invalidate_managed_cache()
+        assert (_connections(load_gateway_config()), bool(discord_holder())) == (connections, enabled)
+
+
+def test_a_managed_config_left_out_of_a_load_is_not_read_as_saying_nothing(load, monkeypatch, tmp_path):
+    """Prism a1cc31054cac: the loader leaves out, with a warning, a managed config.yaml it cannot read. The holder
+    named there was then decided from that load's YAML, in which it was not: Discord connected from here. Such a
+    load applies the YAML of that one read (Prism 869693954844: it applied a second read's, holder block and all,
+    and did not believe it)."""
+    from hermes_cli import managed_scope
+
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    (managed / "config.yaml").write_text(yaml.safe_dump({"platforms": {"discord": {
+        "connection": "holder", "holder": HOLDER}}}))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    managed_scope.invalidate_managed_cache()
+    assert _connections(load({"require_mention": True})) == (False, True)
+    load_managed_config, failures = managed_scope.load_managed_config, [OSError(errno.EMFILE, "Too many open files")]
+
+    def unreadable_once(*, strict=False):
+        if failures:
+            failure = failures.pop()
+            if strict:
+                raise failure
+            return {}
+        return load_managed_config(strict=strict)
+    monkeypatch.setattr(managed_scope, "load_managed_config", unreadable_once)
+    monkeypatch.setenv("HOLDER_TEST_OTHER", "1")                 # nothing kept answers this load
+    loaded = load_gateway_config()
+    assert (_connections(loaded), loaded.discord_holder[1], failures) == ((False, True), False, [])
+
+    holder_switch._answers.clear()                               # a home that keeps no answer: local until the next tick
+    failures.append(OSError(errno.EMFILE, "Too many open files"))
+    first = load_gateway_config()
+    assert (_connections(first), first.discord_holder) == ((True, False), (None, False))
+    assert "connection" not in first.platforms[Platform.DISCORD].extra
+
+
+def test_a_load_decides_from_the_config_it_read(load, monkeypatch, tmp_path):
+    """Prism 8ded9543c269: config.yaml is replaced after the load looked at what it had kept and before it reads.
+    The kept answer matched the file as it was, and the load took it over the YAML in its hands."""
+    load({"connection": "local", "holder": HOLDER})
+    asked = holder_switch.asked
+
+    def replaced_after(home):
+        before = asked(home)
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"platforms": {"discord": {
+            "connection": "holder", "holder": HOLDER}}}))
+        return before
+    monkeypatch.setattr(holder_switch, "asked", replaced_after)
+    assert _connections(load_gateway_config()) == (False, True)
+
+
+def test_a_config_that_is_empty_or_whose_managed_part_cannot_be_read_is_no_answer(load, monkeypatch, tmp_path):
+    """The reader's P2-b and the half-written file: neither says ``local``, and neither is kept as an answer."""
+    from hermes_cli import managed_scope
+
+    load({"connection": "holder", "holder": HOLDER})
+    for half_written in ("", "# written by the dashboard\n"):
+        (tmp_path / "config.yaml").write_text(half_written)
+        assert discord_holder() == Holder(URL, "999", "aegis")
+        assert _connections(load_gateway_config()) == (False, True)
+    (tmp_path / "config.yaml").unlink()
+    assert discord_holder() == Holder(URL, "999", "aegis")
+    assert load({"connection": "local", "holder": HOLDER}).platforms[Platform.DISCORD].enabled
+    assert (discord_holder(), (tmp_path / holder_switch.LAST_ANSWER_FILE).exists()) == (None, False)
+    (tmp_path / "config.yaml").write_text("")                    # and an empty file after ``local`` is local
+    assert discord_holder() is None
+
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    (managed / "config.yaml").write_text(yaml.safe_dump({"platforms": {"discord": {
+        "connection": "holder", "holder": HOLDER}}}))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    managed_scope.invalidate_managed_cache()
+    assert discord_holder() == Holder(URL, "999", "aegis")
+
+    def unreadable(*, strict=False):
+        if strict:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return {}
+    with monkeypatch.context() as failing:
+        failing.setattr(managed_scope, "load_managed_config", unreadable)
+        failing.setenv("HOLDER_TEST_OTHER", "1")                 # the answer is read again, and cannot be
+        assert discord_holder() == Holder(URL, "999", "aegis")
+        assert _connections(load_gateway_config()) == (False, True)
+    monkeypatch.setenv("HOLDER_TEST_OTHER", "1")                 # as it was when the read failed
+    assert discord_holder() == Holder(URL, "999", "aegis")
+
+
+def test_a_variable_that_goes_while_the_environment_is_copied_does_not_fail_the_ask(load, monkeypatch):
+    """Another thread's ``del os.environ[name]`` (a .env reload) during the copy raises KeyError out of
+    ``os.environ.items()``. The ask is then answered from the settings, without the kept answer."""
+    class Environment(dict):
+        gone = 0
+
+        def items(self):
+            if self.gone:
+                self.gone -= 1
+                raise KeyError("HOLDER_TEST_GONE")
+            return super().items()
+
+    load({"connection": "holder", "holder": HOLDER})
+    environment = Environment(os.environ)
+    monkeypatch.setattr(os, "environ", environment)
+    environment.gone = 1
+    assert discord_holder() == Holder(URL, "999", "aegis")
+    assert (environment.gone, discord_holder()) == (0, Holder(URL, "999", "aegis"))
+
+    # The config backend copies the environment at its first use in a process, which can be this ask.
+    first_use = [KeyError("HOLDER_TEST_GONE")]
+
+    def backend(real=config_backend.get_config_backend):
+        if first_use:
+            raise first_use.pop()
+        return real()
+    monkeypatch.setattr(config_backend, "get_config_backend", backend)
+    assert (discord_holder(), first_use, discord_holder()) == (Holder(URL, "999", "aegis"), [], Holder(URL, "999", "aegis"))
 
 
 def test_a_switched_off_discord_stays_off(load):

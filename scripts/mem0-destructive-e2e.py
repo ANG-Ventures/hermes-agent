@@ -70,23 +70,23 @@ def main() -> int:
         check("seed", bool(beta_id and alpha_id), f"{len(allm)} memories")
 
         # 2) forget beta → recall hides it
-        fo = call("mem0_forget", {"memory_id": beta_id, "reason": "e2e superseded"})
+        fo = call("memory_forget", {"memory_id": beta_id, "reason": "e2e superseded"})
         check("forget.tombstone", fo.get("forgotten") == 1, json.dumps(fo)[:100])
         time.sleep(2.0)
-        prof = call("mem0_profile", {})
+        prof = call("memory_profile", {})
         check("forget.hidden_from_profile",
               "cats dream" not in prof.get("result", "") and _FORGOTTEN_PREFIX not in prof.get("result", ""),
               "beta absent from recall")
 
         # 3) restore beta → recall shows it again
-        rs = call("mem0_forget", {"memory_id": beta_id, "restore": True})
+        rs = call("memory_forget", {"memory_id": beta_id, "restore": True})
         check("restore", rs.get("result") == "restored", json.dumps(rs)[:100])
         time.sleep(2.0)
-        prof2 = call("mem0_profile", {})
+        prof2 = call("memory_profile", {})
         check("restore.visible_again", "cats dream" in prof2.get("result", ""), "beta back in recall")
 
         # 4) hard delete alpha (by-id) → gone
-        de = call("mem0_delete", {"memory_id": alpha_id})
+        de = call("memory_delete", {"memory_id": alpha_id})
         check("delete.by_id", de.get("deleted") == 1, json.dumps(de)[:100])
         time.sleep(2.0)
         try:

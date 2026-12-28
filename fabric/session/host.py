@@ -348,7 +348,20 @@ class SessionHost:
         if copy is None and has_history and not self._history(session_id):
             raise RuntimeError("the gateway holds earlier messages of this conversation, and neither the central copy "
                                "nor this computer has them: it would start empty here")
+        if copy is not None:    # for the pull: what the receiver filed beside this conversation (``pull._beside``)
+            copy["filed"] = [[tail["epoch"], tail["rows"]] for tail in self._central("tails", session_id)
+                             if tail["session_id"] == session_id]
         return copy
+
+    def _tell_replaced(self, session_id: str, count: int) -> None:
+        """The pull is about to replace *count* messages here that the conversation does not hold: this computer
+        pushed them after the session had moved, and the receiver filed them beside it. The gateway owes the owner
+        that line from now on; without its word nothing is replaced, and the turn does not start."""
+        logger.warning("fabric session %s: the pull replaces %d message(s) here that the conversation lacks",
+                       session_id, count)
+        if not (self.link.request("replaced", session_id=session_id) or {}).get("noted"):
+            raise RuntimeError("the gateway did not note that messages of this conversation on this computer are "
+                               "replaced; nothing was replaced")
 
     def _agent(self, session_id: str, platform: str) -> Any:
         from gateway.run import (
@@ -416,7 +429,8 @@ class SessionHost:
             # Before the grant is adopted: until then the grants file names the grant this computer held the session
             # under last, and the loop sends the rows it still has here under that one. The pull waits for them.
             pulled = arrive(self.home, session_id, grant["epoch"],
-                            lambda sid: self._pull(sid, bool(message.get("has_history"))), profile_name=self.profile)
+                            lambda sid: self._pull(sid, bool(message.get("has_history"))), profile_name=self.profile,
+                            replaces=lambda count: self._tell_replaced(session_id, count))
             self.lease.adopt(grant, sent_at)
             # Before the turn spends anything: the holder refuses a frame of a session that showed it no grant, and
             # a short turn ends before the serving loop's next hold. A hold the holder does not take ends it here.

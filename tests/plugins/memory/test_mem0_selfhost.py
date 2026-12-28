@@ -104,9 +104,9 @@ def test_selfhost_tools_use_direct_rest_with_api_key_and_response_mapping(monkey
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     provider = _selfhost_provider(monkeypatch, tmp_path)
 
-    conclude = json.loads(provider.handle_tool_call("mem0_conclude", {"conclusion": "store this"}))
-    search = json.loads(provider.handle_tool_call("mem0_search", {"query": "needle", "top_k": 3}))
-    profile = json.loads(provider.handle_tool_call("mem0_profile", {}))
+    conclude = json.loads(provider.handle_tool_call("memory_conclude", {"conclusion": "store this"}))
+    search = json.loads(provider.handle_tool_call("memory_search", {"query": "needle", "top_k": 3}))
+    profile = json.loads(provider.handle_tool_call("memory_profile", {}))
 
     assert conclude == {"result": "Fact stored."}
     assert search == {"results": [{"id": "m-search", "memory": "matched fact", "score": 0.87}], "count": 1}
@@ -127,7 +127,7 @@ def test_selfhost_tools_use_direct_rest_with_api_key_and_response_mapping(monkey
     assert search_call["body"]["user_id"] == "ace"
     # search is a READ -> user-scoped only, no agent_id
     assert "agent_id" not in search_call["body"]
-    # mem0_profile -> get_all (READ) -> user-scoped only, no agent_id
+    # memory_profile -> get_all (READ) -> user-scoped only, no agent_id
     assert profile_call["query"] == {"user_id": ["ace"]}
 
 
@@ -153,7 +153,7 @@ def test_selfhost_delete_uses_rest_delete_after_read_before_destroy(monkeypatch,
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     provider = _selfhost_provider(monkeypatch, tmp_path, destructive=True)
 
-    result = json.loads(provider.handle_tool_call("mem0_delete", {"memory_id": "m-delete"}))
+    result = json.loads(provider.handle_tool_call("memory_delete", {"memory_id": "m-delete"}))
 
     assert result["deleted"] == 1
     assert result["results"] == [{"id": "m-delete", "outcome": "deleted", "was": "doomed"}]
@@ -257,7 +257,7 @@ def test_mem0_json_overrides_selfhost_env_config(monkeypatch, tmp_path):
     provider = Mem0MemoryProvider()
     provider.initialize("test-session")
 
-    result = json.loads(provider.handle_tool_call("mem0_search", {"query": "scope"}))
+    result = json.loads(provider.handle_tool_call("memory_search", {"query": "scope"}))
 
     assert result["count"] == 1
     assert calls[0]["netloc"] == "file-host"
@@ -280,7 +280,7 @@ def test_selfhost_401_surfaces_error_and_records_failure_without_fabricated_memo
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     provider = _selfhost_provider(monkeypatch, tmp_path)
 
-    result = json.loads(provider.handle_tool_call("mem0_search", {"query": "needle"}))
+    result = json.loads(provider.handle_tool_call("memory_search", {"query": "needle"}))
 
     assert "error" in result
     assert "401" in result["error"]
@@ -602,7 +602,7 @@ def test_search_threads_keyword_search_to_the_wire():
 def test_keyword_search_config_is_resolved_and_forwarded_from_both_call_sites(monkeypatch, tmp_path):
     """Regression (PR #102 review, thread 1): `keyword_search: true` in mem0.json must
     be read by initialize() into self._keyword_search and forwarded by BOTH the
-    queue_prefetch and mem0_search call-sites."""
+    queue_prefetch and memory_search call-sites."""
     import json as _json
     from importlib import import_module
     mod = import_module("plugins.memory.mem0")
@@ -628,10 +628,10 @@ def test_keyword_search_config_is_resolved_and_forwarded_from_both_call_sites(mo
 
     monkeypatch.setattr(provider, "_get_client", lambda: _FakeClient())
 
-    # mem0_search call-site forwards it
-    provider.handle_tool_call("mem0_search", {"query": "what runs the relay"})
+    # memory_search call-site forwards it
+    provider.handle_tool_call("memory_search", {"query": "what runs the relay"})
     assert any(c.get("keyword_search") is True for c in sent), \
-        "mem0_search did not forward keyword_search to the wire"
+        "memory_search did not forward keyword_search to the wire"
 
     # prefetch call-site forwards it: the turn's search starts in on_turn_start, prefetch() joins it
     sent.clear()
@@ -836,7 +836,7 @@ def test_mem0_search_per_call_rerank_overrides_profile(monkeypatch, tmp_path):
     """The model may force rerank per-call, overriding the configured profile."""
     client = _SearchCapturingClient()
     provider = _provider_with(monkeypatch, tmp_path, client, rerank_cfg="true")
-    provider.handle_tool_call("mem0_search", {"query": "needle", "rerank": False})
+    provider.handle_tool_call("memory_search", {"query": "needle", "rerank": False})
     assert client.searches[-1]["rerank"] is False
 
 
@@ -942,7 +942,7 @@ def test_temporal_off_by_default_no_window(monkeypatch, tmp_path):
     client = _DatedSearchClient(_FACTS)
     provider = _temporal_provider(monkeypatch, tmp_path, client)  # temporal_search unset
     assert provider._temporal_search is False
-    provider.handle_tool_call("mem0_search", {"query": "what did we do on June 20th", "top_k": 3})
+    provider.handle_tool_call("memory_search", {"query": "what did we do on June 20th", "top_k": 3})
     assert client.searches[-1]["top_k"] == 3        # no over-fetch when off
 
 
@@ -951,7 +951,7 @@ def test_temporal_on_but_no_expression_is_passthrough(monkeypatch, tmp_path):
     (no over-fetch, original order preserved)."""
     client = _DatedSearchClient(_FACTS)
     provider = _temporal_provider(monkeypatch, tmp_path, client, temporal_search=True)
-    out = provider.handle_tool_call("mem0_search", {"query": "what is my postgres password", "top_k": 3})
+    out = provider.handle_tool_call("memory_search", {"query": "what is my postgres password", "top_k": 3})
     assert client.searches[-1]["top_k"] == 3         # no over-fetch
     memories = [r["memory"] for r in json.loads(out)["results"]]
     assert memories[0] == "off-window A"             # original semantic order kept
@@ -963,7 +963,7 @@ def test_temporal_on_overfetches_and_boosts_in_window_row(monkeypatch, tmp_path)
     client = _DatedSearchClient(_FACTS)
     provider = _temporal_provider(monkeypatch, tmp_path, client,
                                   temporal_search=True, temporal_overfetch=50)
-    out = provider.handle_tool_call("mem0_search", {"query": "what did we do on June 20th", "top_k": 2})
+    out = provider.handle_tool_call("memory_search", {"query": "what did we do on June 20th", "top_k": 2})
     # over-fetched the deeper candidate pool
     assert client.searches[-1]["top_k"] == 50
     payload = json.loads(out)
@@ -980,7 +980,7 @@ def test_temporal_parse_failure_is_non_fatal(monkeypatch, tmp_path):
     provider = _temporal_provider(monkeypatch, tmp_path, client, temporal_search=True)
     monkeypatch.setattr(mod, "parse_temporal_window",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    out = provider.handle_tool_call("mem0_search", {"query": "on the 20th", "top_k": 3})
+    out = provider.handle_tool_call("memory_search", {"query": "on the 20th", "top_k": 3})
     payload = json.loads(out)
     assert payload["count"] == 3                      # recall still works
     assert client.searches[-1]["top_k"] == 3         # fell back to plain fetch (no window)
@@ -1041,7 +1041,7 @@ def test_temporal_reranked_never_reranks_the_deep_pool(monkeypatch, tmp_path):
     client = _TwoLegClient(_RANKED, _DEEP)
     provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
     assert provider._temporal_overfetch == 20                       # default deep pool
-    provider.handle_tool_call("mem0_search", {"query": "what did we do on June 20th", "top_k": 3})
+    provider.handle_tool_call("memory_search", {"query": "what did we do on June 20th", "top_k": 3})
     legs = sorted((bool(s["rerank"]), s["top_k"]) for s in client.searches)
     assert legs == [(False, 20), (True, 3)]
 
@@ -1052,7 +1052,7 @@ def test_temporal_reranked_merge_order(monkeypatch, tmp_path):
     client = _TwoLegClient(_RANKED, _DEEP)
     provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
     out = json.loads(provider.handle_tool_call(
-        "mem0_search", {"query": "what did we do on June 20th", "top_k": 3}))
+        "memory_search", {"query": "what did we do on June 20th", "top_k": 3}))
     assert [r["memory"] for r in out["results"]] == [
         "ranked in-window", "deep in-window", "ranked out-of-window"]
 
@@ -1064,7 +1064,7 @@ def test_temporal_reranked_late_deep_pool_is_dropped(monkeypatch, tmp_path):
     provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
     t0 = time.monotonic()
     out = json.loads(provider.handle_tool_call(
-        "mem0_search", {"query": "what did we do on June 20th", "top_k": 3}))
+        "memory_search", {"query": "what did we do on June 20th", "top_k": 3}))
     assert time.monotonic() - t0 < 1.0 - mod._TEMPORAL_DEEP_GRACE_S / 2
     assert [r["memory"] for r in out["results"]] == [
         "ranked in-window", "ranked out-of-window", "ranked out-of-window 2"]
@@ -1075,7 +1075,7 @@ def test_temporal_reranked_failed_deep_pool_keeps_recall(monkeypatch, tmp_path):
     client = _TwoLegClient(_RANKED, _DEEP, deep_error=RuntimeError("deep down"))
     provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
     out = json.loads(provider.handle_tool_call(
-        "mem0_search", {"query": "what did we do on June 20th", "top_k": 3}))
+        "memory_search", {"query": "what did we do on June 20th", "top_k": 3}))
     assert out["count"] == 3
     assert out["results"][0]["memory"] == "ranked in-window"
 
@@ -1084,7 +1084,7 @@ def test_temporal_reranked_no_window_is_one_unchanged_search(monkeypatch, tmp_pa
     client = _TwoLegClient(_RANKED, _DEEP)
     provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
     out = json.loads(provider.handle_tool_call(
-        "mem0_search", {"query": "what is my postgres password", "top_k": 3}))
+        "memory_search", {"query": "what is my postgres password", "top_k": 3}))
     assert [(bool(s["rerank"]), s["top_k"]) for s in client.searches] == [(True, 3)]
     assert [r["memory"] for r in out["results"]] == [r["memory"] for r in _RANKED]
 
@@ -1093,7 +1093,7 @@ def test_temporal_deep_leg_is_sent_unlogged(monkeypatch, tmp_path):
     """One question = one recall event: the deep leg carries no_recall_log, the reranked one does not."""
     client = _TwoLegClient(_RANKED, _DEEP)
     provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
-    provider.handle_tool_call("mem0_search", {"query": "what did we do on June 20th", "top_k": 3})
+    provider.handle_tool_call("memory_search", {"query": "what did we do on June 20th", "top_k": 3})
     flags = sorted((bool(s["rerank"]), bool(s.get("no_recall_log"))) for s in client.searches)
     assert flags == [(False, True), (True, False)]
 
@@ -1104,7 +1104,7 @@ def test_temporal_deep_leg_skipped_when_the_store_would_log_it(monkeypatch, tmp_
     client = _TwoLegClient(_RANKED, _DEEP, suppressible=False)
     provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
     out = json.loads(provider.handle_tool_call(
-        "mem0_search", {"query": "what did we do on June 20th", "top_k": 3}))
+        "memory_search", {"query": "what did we do on June 20th", "top_k": 3}))
     assert [(bool(s["rerank"]), s["top_k"]) for s in client.searches] == [(True, 3)]
     assert client.probes == 1
     assert [r["memory"] for r in out["results"]] == [
@@ -1117,7 +1117,7 @@ def test_temporal_deep_leg_skipped_for_a_client_without_the_probe(monkeypatch, t
         recall_log_suppressible = None
     client = _NoProbe(_RANKED, _DEEP)
     provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
-    provider.handle_tool_call("mem0_search", {"query": "what did we do on June 20th", "top_k": 3})
+    provider.handle_tool_call("memory_search", {"query": "what did we do on June 20th", "top_k": 3})
     assert [(bool(s["rerank"]), s["top_k"]) for s in client.searches] == [(True, 3)]
 
 
@@ -1217,7 +1217,7 @@ def test_temporal_window_is_padded_one_day(monkeypatch, tmp_path):
     client = _DatedSearchClient(rows)
     provider = _temporal_provider(monkeypatch, tmp_path, client, temporal_search=True)
     out = json.loads(provider.handle_tool_call(
-        "mem0_search", {"query": "what did we do on June 21st", "top_k": 2}))
+        "memory_search", {"query": "what did we do on June 21st", "top_k": 2}))
     assert out["results"][0]["memory"] == "day before, PT"
 
 

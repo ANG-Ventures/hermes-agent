@@ -2288,10 +2288,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # <kanban.workspaces_root>/.templates; refresh keeps a template in every root.
         "templates_roots": [],
     },
-    # Typed card records (hermes_cli/record_switch.py), one switch per record: off | shadow | on, read from the board
-    # owner's (root) config.yaml. off writes nothing. shadow writes rows and a failed row never fails the board write.
-    # on: a failed row fails the board write. Quote 'on': YAML reads a bare on as true, which is off here.
-    "records": {"prs": "off", "reviews": "off", "run_workers": "off", "delegation_units": "off"},  # delegation_units: the profile's own
+    # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
+    # prs, reviews, run_workers: the board owner's (root) config.yaml. off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does.
+    # delegation_units, executions: each profile's own; executions is read once per process (a change waits for a restart).
+    "records": {"prs": "off", "reviews": "off", "run_workers": "off", "conversations": "off", "delegation_units": "off", "executions": "off"},  # conversations: the root config.yaml too, rows in gateway/conversations.db
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
@@ -3907,7 +3907,7 @@ OPTIONAL_ENV_VARS = OptionalEnvVars({
         "Supermemory API key", "https://supermemory.ai", tools=["supermemory_search"]),
     # ── Mem0 ──
     "MEM0_API_KEY": _tool("Mem0 Platform API key for semantic persistent memory", "Mem0 API key",
-        "https://app.mem0.ai", tools=["mem0_search"]),
+        "https://app.mem0.ai", tools=["memory_search"]),
     # ── OpenViking ──
     "OPENVIKING_API_KEY": _tool("OpenViking API key (leave blank for local dev mode)",
         "OpenViking API key", tools=["viking_search"]),

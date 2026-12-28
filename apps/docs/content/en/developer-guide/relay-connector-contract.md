@@ -324,6 +324,12 @@ read off the stored secret record at the WS upgrade, never asserted in a frame):
   reconnect. The connector acks the buffer entry only after this, giving
   drain-without-dup on the **delivery leg**: an instance that dies mid-drain
   redelivers exactly the unacked tail; an acked entry never redelivers.
+- `{"type":"inbound_failed", "bufferId", "error"}` (gateway → connector, optional) —
+  this offer of a buffered delivery failed with `error`, and it stays unacknowledged.
+  Sent only to a Discord holder (`platforms.discord.connection: holder`), which counts
+  the failures of an entry over its links and, at the fifth, writes it to its
+  dead-letter file, pages once and stops offering it. A connector with no handler for
+  the frame ignores it and redelivers as ever.
 
 **Buffer + drain.** While flipped, the connector appends inbound to a durable
 per-instance delivery-leg buffer (`delivery:<instanceId>`) instead of pushing it

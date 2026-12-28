@@ -169,8 +169,13 @@ def _append(record: Dict[str, Any], filename: str = JOURNAL_FILENAME) -> None:
             # on disk as an unparseable line — deliberately: the guard reports
             # it rather than silently swallowing evidence of a crash.
             prefix = "" if _ends_with_newline(path) else "\n"
+            line = json.dumps(record, ensure_ascii=False)
+            try:
+                line.encode("utf-8")
+            except UnicodeEncodeError:  # a lone surrogate: escaped, the line is not lost
+                line = json.dumps(record)
             with open(path, "a", encoding="utf-8") as f:
-                f.write(prefix + json.dumps(record, ensure_ascii=False) + "\n")
+                f.write(prefix + line + "\n")
                 f.flush()
                 os.fsync(f.fileno())
     except Exception:

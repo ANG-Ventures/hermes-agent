@@ -7,6 +7,7 @@ silently replaced by the nested one. Both overwrite whatever legacy gateway.json
 """
 
 import contextlib
+import contextvars
 import copy
 import functools
 import json
@@ -509,6 +510,13 @@ def seed_core_bridge_extra(yaml_cfg: dict, platforms_data: dict, set_env: Callab
         set_env("SIGNAL_REQUIRE_MENTION", str(signal_cfg["require_mention"]).lower())
 
 
+#: The loader's own read sets a list here: ``read_yaml_layers`` then puts in it the failure of a managed layer it
+#: dropped. Not a keyword: the loader calls ``read_yaml_layers(home)``, and stand-ins for it take no more.
+_MANAGED_LEFT_OUT: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar("_MANAGED_LEFT_OUT", default=None)
+#: The failure of the managed layer the loader last warned about, while it lasts.
+_managed_failure: list[str] = []
+
+
 def read_yaml_layers(home: Path, *, strict_managed: bool = False, local_file: bool = False) -> dict:
     """User ``config.yaml`` with the managed overlay applied — the YAML the gateway loader sees.
 
@@ -542,7 +550,20 @@ def read_yaml_layers(home: Path, *, strict_managed: bool = False, local_file: bo
     # Managed scope: overlay administrator-pinned values (this loader bypasses
     # hermes_cli.config.load_config, so managed quick_commands / stt would otherwise be ignored).
     from hermes_cli import managed_scope
-    return managed_scope.apply_managed_overlay(yaml_cfg, strict=strict_managed)
+    managed_left_out = _MANAGED_LEFT_OUT.get()
+    if managed_left_out is None or strict_managed:
+        return managed_scope.apply_managed_overlay(yaml_cfg, strict=strict_managed)
+    try:
+        merged = managed_scope.apply_managed_overlay(yaml_cfg, strict=True)
+    except Exception as exc:
+        # Once for each failure: the gateway reads again, with no edit to wait for, a config it could not read.
+        if _managed_failure != [repr(exc)]:
+            logger.warning("managed scope: failed to apply config overlay", exc_info=True)
+            _managed_failure[:] = [repr(exc)]
+        managed_left_out.append(exc)
+        return yaml_cfg
+    _managed_failure.clear()
+    return merged
 
 
 def with_yaml_fallback(home: Path, read: Callable[[], T], fallback: Callable[[], T], *, strict: bool = False) -> T:
@@ -606,19 +627,26 @@ def read_systemd_watchdog_setting(home: Path, *, local_file: bool = False) -> An
     return data[key] if key in data else _coerce_dict(data.get("gateway")).get(key)
 
 
-def load_yaml_layer(home: Path, gw_data: dict) -> None:
-    """Overlay YAML and retract missing bridge-owned settings only after a successful load."""
+def load_yaml_layer(home: Path, gw_data: dict) -> Optional[dict]:
+    """Overlay YAML and retract missing bridge-owned settings only after a successful load. Returns the YAML read,
+    None when a managed config.yaml that cannot be read was left out of it."""
     from gateway.platforms._shared import yaml_env_refresh
 
     with yaml_env_refresh():
-        _load_yaml_layer(home, gw_data)
+        return _load_yaml_layer(home, gw_data)
 
 
-def _load_yaml_layer(home: Path, gw_data: dict) -> None:
+def _load_yaml_layer(home: Path, gw_data: dict) -> Optional[dict]:
     """Overlay ``read_yaml_layers`` onto *gw_data* in place. Raises on any failure (caller warns + falls back)."""
-    yaml_cfg = read_yaml_layers(home)
+    left_out: list = []  # the Discord holder is not decided from YAML whose managed layer was dropped
+    noting = _MANAGED_LEFT_OUT.set(left_out)
+    try:
+        yaml_cfg = read_yaml_layers(home)
+    finally:
+        _MANAGED_LEFT_OUT.reset(noting)
+    whole = not left_out
     if not yaml_cfg:
-        return
+        return yaml_cfg if whole else None
 
     gateway_section = yaml_cfg.get("gateway")
     bridge_toplevel_keys(yaml_cfg, gateway_section, gw_data)
@@ -661,6 +689,7 @@ def _load_yaml_layer(home: Path, gw_data: dict) -> None:
     apply_plugin_yaml_hooks(yaml_cfg, gateway_platforms, platforms_data, registry,
                             warned=warned, authored=authored, managed_extra=managed_extra, entries=entries)
     bridge_core_env_settings(yaml_cfg, platforms_data)
+    return yaml_cfg if whole else None
 
 
 @dataclass(frozen=True)

@@ -39,11 +39,14 @@ class Entry:
     event: Mapping[str, Any]
     #: The link this entry was last written to. A new link (a reconnect, or another host) gets it again.
     sent_on: Optional[object] = None
+    #: ``{"at", "error"}`` of each offer the chat's host said it could not take (``Buffer.note_failed``).
+    tries: tuple[Mapping[str, Any], ...] = ()
 
 
 class Buffer:
     def __init__(self, max_entries: int = MAX_ENTRIES, path: Optional[Path] = None) -> None:
         self._max = max_entries
+        self.path = path
         self._entries: dict[str, Entry] = {}  # in arrival order
         if path is not None:  # the file holds messages of the chats: its owner reads it, nobody else
             os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
@@ -51,7 +54,9 @@ class Buffer:
         self._db = sqlite3.connect(path or ":memory:")
         with self._db:
             self._db.execute("CREATE TABLE IF NOT EXISTS entry (id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                             "chat TEXT NOT NULL, event TEXT NOT NULL)")
+                             "chat TEXT NOT NULL, event TEXT NOT NULL, tries TEXT)")
+            if "tries" not in [column[1] for column in self._db.execute("PRAGMA table_info(entry)")]:
+                self._db.execute("ALTER TABLE entry ADD COLUMN tries TEXT")  # a file from before the column
             self._db.execute("CREATE TABLE IF NOT EXISTS taken (message_id TEXT PRIMARY KEY, at REAL NOT NULL)")
             self._db.execute("CREATE TABLE IF NOT EXISTS file (media_id TEXT PRIMARY KEY, path TEXT NOT NULL, "
                              "at REAL NOT NULL)")
@@ -65,9 +70,10 @@ class Buffer:
             self._forget_old()
         #: When this buffer first existed. It cannot say of an earlier message whether it was handled.
         self.since: float = self._db.execute("SELECT at FROM born").fetchone()[0]
-        for number, chat, event in self._db.execute("SELECT id, chat, event FROM entry ORDER BY id"):
+        for number, chat, event, tries in self._db.execute("SELECT id, chat, event, tries FROM entry ORDER BY id"):
             platform, scope_id, chat_id = json.loads(chat)
-            self._entries[str(number)] = Entry(str(number), (platform, scope_id, chat_id), json.loads(event))
+            self._entries[str(number)] = Entry(str(number), (platform, scope_id, chat_id), json.loads(event),
+                                               tries=tuple(json.loads(tries or "[]")))
 
     def add(self, chat: Chat, event: Mapping[str, Any], message_ids: Iterable[str] = ()) -> Entry:
         """Keep *event*. *message_ids* are the platform messages in it: several when the adapter joined them."""
@@ -102,6 +108,16 @@ class Buffer:
         with self._db:
             self._db.execute("DELETE FROM entry WHERE id = ?", (int(buffer_id),))
         return True
+
+    def note_failed(self, buffer_id: str, error: str) -> tuple[Mapping[str, Any], ...]:
+        """Keep that an offer of the entry failed with *error*, in the file: the count outlives a restart of the
+        holder and of the host. Returns every failed offer of it so far, oldest first."""
+        entry = self._entries[buffer_id]
+        tries = (*entry.tries, {"at": time.time(), "error": error})
+        with self._db:
+            self._db.execute("UPDATE entry SET tries = ? WHERE id = ?", (json.dumps(tries), int(buffer_id)))
+        entry.tries = tries
+        return tries
 
     def chats(self) -> set[Chat]:
         """The chats something is still owed to."""

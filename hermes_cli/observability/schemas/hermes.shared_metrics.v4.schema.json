@@ -5856,6 +5856,7 @@
                 "manage_connections",
                 "mem0_remember",
                 "memory",
+                "memory_remember",
                 "mixture_of_agents",
                 "patch",
                 "process_manage",

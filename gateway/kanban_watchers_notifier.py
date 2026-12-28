@@ -21,7 +21,7 @@ from typing import Any, Callable, Optional
 from agent.i18n import t
 
 from gateway.kanban_notify_failures import format_timed_out_notice, is_capped_error
-from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
+from gateway.kanban_watchers_common import _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
 
 
@@ -354,7 +354,7 @@ def _board_slugs_once(kb: Any):
     board path. Call under ``_pin_first()``: on a dispatcher-pinned box each enumerated slug must map to the pinned
     DB, never to that slug's own (empty) physical file."""
     seen_db_paths: set[str] = set()
-    for board_meta in _list_boards(kb):
+    for board_meta in kb.sweep_boards():
         slug = board_meta.get("slug") or kb.DEFAULT_BOARD
         db_path = board_meta.get("db_path")
         try:
@@ -759,7 +759,7 @@ class _Collector:
         # internally and would otherwise land outside it.
         kb = self.kb
         seen_db_paths: set[str] = set()
-        for board_meta in kb.enumerating_each(_list_boards(kb)):
+        for board_meta in kb.enumerating_each(kb.sweep_boards()):
             slug = board_meta.get("slug") or kb.DEFAULT_BOARD
             db_path = board_meta.get("db_path")
             try:

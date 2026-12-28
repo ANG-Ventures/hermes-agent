@@ -1175,7 +1175,7 @@ class TestMemoryToolToolsetGate:
 class GatedToolsAfterInitProvider(FakeMemoryProvider):
     """Provider whose tool set GROWS at initialize() time.
 
-    Models mem0: ``mem0_forget``/``mem0_delete`` are only emitted by
+    Models mem0: ``memory_forget``/``memory_delete`` are only emitted by
     ``get_tool_schemas()`` once ``destructive_tools_enabled`` is read in
     ``initialize()``. Before init the provider advertises only its base tools.
     """

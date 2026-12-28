@@ -59,8 +59,8 @@ _SPAWN_NAMES = (
     "BROWSER_LEASE_EXPIRES_AT", "BROWSER_RUN_TOKEN", "HERMES_ONLY_MODEL_ENDPOINT", "HERMES_MODEL_TEST_RIG")
 # Never taken from the profile's .env, like every HERMES_KANBAN_* name: board authority, and what is the host's own.
 _NEVER_SENT = frozenset({
-    "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HOME", "PATH", "PYTHONPATH", "TMPDIR",
-    "MEM0_CA_BUNDLE"})      # a file of the Studio's
+    "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HERMES_REAL_HOME", "HOME", "PATH",
+    "PYTHONPATH", "TMPDIR", "MEM0_CA_BUNDLE"})      # a file of the Studio's
 _SKILLS = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|/(?:Users|home)/[^/]+)/\.hermes/skills-shared(?=/|$)")
 _HOST_SKILLS = "${HOME}/.hermes-worker/skills-shared"     # the hosts' existing one-way mirror
 MEMORY = "mem0.json"
@@ -551,7 +551,9 @@ def main() -> int:
     except (OSError, subprocess.SubprocessError) as exc:
         _log(f"imports not pinned to {commit[:12]}, a deploy during this run can break board calls: {exc}")
     from agent.delegation_context import claim_kanban_worker_authority
+    from agent.execution import enter_process_from_env
     claim_kanban_worker_authority()
+    enter_process_from_env()
     home = Path(os.environ["HERMES_HOME"])
     from agent.redact_home_files import masks_for_loop
     from hermes_cli.config import load_config_readonly

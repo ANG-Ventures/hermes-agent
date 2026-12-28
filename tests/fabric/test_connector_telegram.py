@@ -528,6 +528,36 @@ async def test_a_moved_live_location_whose_handover_fails_is_not_lost(bot_api, h
 
 
 @pytest.mark.asyncio
+async def test_a_stopped_share_does_not_lose_the_move_that_is_read_again(bot_api, holders, monkeypatch):
+    """The stop edit is handled while the cancelled move waits at Telegram, and takes the share's note with it."""
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.5, 0.5))
+    holder = await holders()
+    host = await holder.host()
+    pin = bot_api._inbound({"id": USER, "type": "private", "first_name": "S"}, USER,
+                           location={"latitude": 0.0, "longitude": 0.0, "live_period": 900})
+    await async_wait_until(lambda: host.inbound, what="the pin")
+    await host.ack(host.inbound[0][1])
+    tries = await failing_once(holder)
+    share, handling = holder.inbound._share, []
+
+    async def noted_share(event):
+        handling.append(asyncio.current_task())
+        return await share(event)
+    holder.inbound._share = noted_share
+    message = pin["message"]
+    for seconds, location in ((5, {"latitude": 0.0, "longitude": 0.001, "live_period": 900}),
+                              (6, {"latitude": 0.0, "longitude": 0.001})):
+        bot_api._push({"update_id": next(bot_api._update_ids), "edited_message": {
+            **message, "edit_date": message["date"] + seconds, "location": location}})
+    await async_wait_until(lambda: tries, what="the first try")
+    handling[0].cancel()
+    await async_wait_until(lambda: len(host.inbound) == 2 or not bot_api.kept(), what="the move, or its loss")
+    assert len(host.inbound) == 2, "Telegram was told to forget the move, and no host has it"
+    assert "longitude: 0.001" in tries[-1]
+    await host.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("during", ["_share", "the wait for another try"])
 async def test_a_message_cancelled_before_its_handover_is_read_again(bot_api, holders, monkeypatch, during):
     """The adapter holds a cancelled batch itself, but not a command, which it hands over at once."""
