@@ -51,8 +51,9 @@ probe is not needed. A refusal lists each host's own reason; nothing is retried.
 
 There is no bulk form, no ``--max`` and no reordering: the 09-29 load-243
 incident was a bulk override (t_689b81b7). Every admission writes an
-``admission_override`` event naming the actor, host, reason and the band +
-headroom it overrode.
+``admission_override`` event naming the actor, host, reason, the band +
+headroom it overrode and the host's memory room before this card
+(``mem_room_gb``; for ``any`` read after the pick, t_81402f5c).
 """
 
 from __future__ import annotations
@@ -71,7 +72,7 @@ from hermes_cli import kanban_placement_reasons as _pr
 from hermes_cli.kanban_lazy import Module
 kbd = Module("hermes_cli.kanban_db_dispatch")
 
-from hermes_cli.kanban_dispatch_defaults import ADMISSION_EVENT as EVENT, ADMIT_ANY
+from hermes_cli.kanban_dispatch_defaults import ADMISSION_EVENT as EVENT, ADMIT_ANY, ROOM_OF
 from hermes_cli.kanban_loop_host import ADMIT_FULL_LOOP, BOOKED
 CONSUMER = "kanban"        # the placement consumer whose estimate prices one card (kanban_headroom.CONSUMER)
 LOCAL = "studio"           # the canonical name of the dispatcher's own host (kwp.PIN_STUDIO)
@@ -307,6 +308,46 @@ def measure_remote(host, signal, workspaces_root: Optional[str] = None) -> Measu
     }, threshold_error=err, boards=boards)
 
 
+def placed_room(table, name: str, task_id: str) -> dict:
+    """``{mem_room_gb, need_ram_gb}`` for the host the allocator just picked (``--host any``, t_81402f5c): its pushed
+    sample and the shared ledger through ``admission.admit``, before this card (whose own booking is left out and is
+    ``need_ram_gb``). A reading that is missing says why in ``mem_room_unknown``; it never raises, so it never stops
+    a start."""
+    from hermes_cli.fleet_placement import admission as _ad
+    from hermes_cli.fleet_placement import alloc_client
+    from hermes_cli.fleet_placement import placement as pl
+
+    def unknown(why: str, need: Optional[float] = None) -> dict:
+        return {"mem_room_gb": None, "need_ram_gb": need, "mem_room_unknown": why}
+    try:
+        now = time.time()
+        hid, limits, _, leases, err = _fwa_inputs(table, name, _ad.Estimate(), now=now)
+        if err or table is None or hid not in table.hosts:
+            return unknown(err or f"{name} is not in the placement table")
+        own = [le for le in leases if le.host == hid and str(le.job_id or "").split("#", 1)[0] == task_id]
+        need = round(own[-1].need.ram_gb, 2) if own else None
+        sample = pl.sample_for(table, alloc_client.read_samples(now=now), hid)
+        if sample is None or sample.status != "fresh":
+            return unknown("no fresh sample", need)
+        others = [le for le in leases if le not in own]
+        free = _ad.admit(pl._sample_row(table.hosts[hid], sample), _ad.Estimate(), others, host=hid, limits=limits,
+                         now=now).free
+        return {"mem_room_gb": round(free["mem_gb"], 2), "need_ram_gb": need} if "mem_gb" in free else \
+            unknown("no memory reading in the sample", need)
+    except Exception as exc:  # health: allow BLE001 -- runs in the claim's event write; the fault is recorded in the event and printed
+        return unknown(f"{type(exc).__name__}: {exc}")
+
+
+def room_warning(host: str, payload: dict) -> Optional[str]:
+    """The operator's line when ``host`` had less memory room than this card books, or the room is not known."""
+    room, need = payload.get("mem_room_gb"), payload.get("need_ram_gb")
+    if room is None:
+        return f"{host}: memory room is not known ({payload.get('mem_room_unknown') or 'not measured'}); started anyway"
+    if need is not None and room < need:
+        return f"{host} has {room:g} GB room, this card's class books {need:g} GB; started anyway"
+    return None
+
+
 # -- the verb -------------------------------------------------------------------
 
 def _running_host(conn, task, canon: Callable[[str], str] = lambda w: w) -> str:
@@ -374,13 +415,20 @@ def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dic
         payload = {"source": "cli admit", "actor": _actor(), "host": host, "reason": reason.strip()}
         if any_host:
             payload["asked"] = ADMIT_ANY
+            table = getattr(getattr(plan, "signal", None), "placement_table", None)
+            room: dict = {}
+
+            def room_of(name: str) -> dict:
+                room.update(placed_room(table, name, task_id))
+                return room
         if studio_loop:
             payload["studio_loop"] = True
         # The allocator judges every axis of the host it picks, the CPU line included, so `any` probes nothing more.
         floor = None if any_host else _floor(measure_local_fn or measure_local, measure_remote_fn, payload)
         try:
             res = kbd.admit_once(conn, task_id, host, board=board, spawn_fn=spawn_fn, spillover=plan,
-                                 admission_event=payload, admit_floor=floor, studio_loop=studio_loop,
+                                 admission_event={**payload, ROOM_OF: room_of} if any_host else payload,
+                                 admit_floor=floor, studio_loop=studio_loop,
                                  **_tick_knobs(kanban_cfg), lock_wait_s=_LOCK_WAIT_SECONDS)
         except Exception as exc:
             # The claim names THIS process; once it exits nothing heartbeats or
@@ -401,6 +449,7 @@ def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dic
             raise AdmitRefused(f"{task_id}: {why}{released}")
     if any_host:
         host = payload["host"] = dict(res.placed)[task_id]
+        payload.update(room)
     out = {"task_id": task_id, "host": host, "pid": getattr(after, "worker_pid", None),
            "workspace": spawned[0][2], "payload": payload, "loop_on_host": loop_on_host}
     if out["pid"] is None:
@@ -452,11 +501,13 @@ def _floor(measure_local_fn, measure_remote_fn, payload: dict):
             pool_host, getattr(plan, "signal", None))
         refusal = floor_refusal(m)
         mem = m.sample.get("mem_available_gb")
+        after = m.extra.get("fwa_free", {}).get("mem_gb")          # the verdict's own number, this card included
         measured = {
             "cpu_busy": m.sample.get("cpu_busy"),
             "mem_available_gb": round(float(mem), 2) if _finite(mem) else None,
             "mem_reserve_gb": getattr(m.limits, "mem_reserve_gb", None),
-            "need_ram_gb": getattr(m.need, "ram_gb", None), **m.extra,
+            "need_ram_gb": getattr(m.need, "ram_gb", None),
+            "mem_room_gb": None if after is None else round(after + m.need.ram_gb, 2), **m.extra,
         }
         payload.update(measured)
         return refusal, measured, m.boards
@@ -601,11 +652,15 @@ def cmd_admit(args) -> int:
         print(f"kanban admit: REFUSED {exc}", file=sys.stderr)
         return 1
     p = res["payload"]
-    how = ("picked by the allocator, every gate of the host kept" if p.get("asked") == ADMIT_ANY else
+    how = (f"picked by the allocator, every gate of the host kept; mem room {p.get('mem_room_gb')} GB, "
+           f"this card books {p.get('need_ram_gb')} GB" if p.get("asked") == ADMIT_ANY else
            f"overrode band={p.get('band')} allowance={p.get('gate_allowance', '-')}; "
            f"FWA binding={p.get('fwa_binding')} cpu_busy={p.get('cpu_busy')}, mem {p.get('mem_available_gb')} GB "
            f"/ reserve {p.get('mem_reserve_gb')} GB")
     print(f"kanban admit: {res['task_id']} spawned on {res['host']} pid={res['pid']} ({how}) event={EVENT}")
+    warning = room_warning(res["host"], p)
+    if warning:
+        print(f"kanban admit: WARNING {warning}", file=sys.stderr)
     if res["host"] != LOCAL:
         print(f"kanban admit: {res['task_id']}: " + (
             f"its agent loop runs on {res['host']}" if res["loop_on_host"] else
