@@ -253,6 +253,10 @@ def _unreadable_receipt(profile: str, error: Exception, states: dict, installed=
             "error": f"config.yaml cannot be read; the running gateway kept its current platforms ({error})"}
 
 
+#: Watcher ticks between two reads of a config that stays unreadable: about a quarter of an hour.
+_UNREAD_RETRY_MAX_TICKS = 32
+
+
 def load_platform_config_strict():
     """The live reconcile's ONE config read: the startup loader's fallback to ``.env`` /
     ``gateway.json`` on a YAML failure would read as "every YAML-only platform is gone"."""
@@ -431,6 +435,7 @@ class GatewayPlatformReconcileMixin:
     _primary_dotenv: Optional[dict] = None  # the .env values the last read put into os.environ (standalone)
     _primary_installing: bool = False  # the reconcile is installing a plugin the new credentials need
     _unreadable_signatures: Optional[dict] = None  # profile -> the file signature whose config failed to load
+    _unread_retry: Optional[tuple] = None  # (that signature, ticks between two retries, ticks left to skip)
     _platform_change_ledger: Optional[PlatformChangeLedger] = None
 
     @property
@@ -461,6 +466,7 @@ class GatewayPlatformReconcileMixin:
             self._primary_credential_print = baseline.credential_print
             self._primary_dotenv = baseline.dotenv
             self._primary_platform_signature = baseline.signature
+        await self._remember_discord_holder()
 
     def _primary_config_is_file_backed(self) -> bool:
         """Only a config ``load_gateway_config()`` produced belongs to this home's config.yaml/.env.
@@ -506,8 +512,41 @@ class GatewayPlatformReconcileMixin:
         from gateway.run_profile_reconcile import profile_serve_signature
         signature = await asyncio.to_thread(profile_serve_signature, self._primary_platform_home())
         primary = getattr(self, "_primary_profile_name", None) or "default"
-        if signature not in (self._primary_platform_signature, self._unreadable_platform_configs.get(primary)):
+        unreadable = self._unreadable_platform_configs.get(primary)
+        if signature not in (self._primary_platform_signature, unreadable):
             await self.reconcile_profile_platforms(None, reason=reason)
+        elif signature == unreadable or self._primary_config_was_not_read():
+            if self._unread_retry_due(signature):
+                await self.reconcile_profile_platforms(None, reason=reason)
+        else:
+            self._unread_retry = None
+
+    def _primary_config_was_not_read(self) -> bool:
+        """The running config is one a failed read of config.yaml left (the start's fallback to ``.env``, or a
+        load that left out a managed config.yaml it could not read)."""
+        holder = getattr(getattr(self, "config", None), "discord_holder", None)
+        return holder is not None and not holder[1]
+
+    def _unread_retry_due(self, signature) -> bool:
+        """Whether this tick reads again a config whose last read failed, with no edit to wait for. Such a read
+        can fail for a moment (too many open files): the edit it missed would never be applied, and a gateway
+        whose Discord goes through a holder would stay on its own connection. One that stays broken is not read
+        on every tick: on the 1st, 2nd, 4th, 8th ... tick after the failure, then every ``_UNREAD_RETRY_MAX_TICKS``."""
+        last, gap, skip = self._unread_retry or (None, 0, 0)
+        if last == signature and skip:
+            self._unread_retry = (signature, gap, skip - 1)
+            return False
+        gap = min(gap * 2, _UNREAD_RETRY_MAX_TICKS) if last == signature else 1
+        self._unread_retry = (signature, gap, gap - 1)
+        return True
+
+    async def _remember_discord_holder(self) -> Any:
+        """Keep the holder the running config's own read named for the gateway's next start (a file write, off
+        the loop). Returns that holder, None for none."""
+        from gateway.relay import holder_switch
+        loaded = getattr(getattr(self, "config", None), "discord_holder", None)
+        await asyncio.to_thread(holder_switch.remember, self._primary_platform_home(), loaded)
+        return loaded[0] if loaded and loaded[0] is not holder_switch.NOT_KNOWN else None
 
     def _schedule_platform_reconcile(self, profile_name: Optional[str], reason: str) -> None:
         """Loop-thread entry for event triggers (a plugin registering a platform, a cancelled reconnect
@@ -860,6 +899,8 @@ class GatewayPlatformReconcileMixin:
         """``(plan applied, plugins installed first, config signature after their install marker or None)``."""
         fresh, wanted, self._primary_blocked_platforms, installed, own_write = (
             await self._run_housekeeping_in_executor(self._load_primary_platforms_now))
+        self.config.discord_holder = getattr(fresh, "discord_holder", None)  # ty: ignore[missing-attribute]
+        holder = await self._remember_discord_holder()
         built = getattr(self, "_primary_build_prints", None)
         if built is None:
             built = self._primary_build_prints = {}
@@ -881,6 +922,12 @@ class GatewayPlatformReconcileMixin:
                 self.config.platforms[platform] = fresh.platforms[platform]
             else:
                 self.config.platforms.pop(platform, None)
+        from gateway.config import Platform
+        if holder is not None and Platform.RELAY in (*plan.restart, *plan.start):
+            # A start that could not read config.yaml registered no relay, and one registered for another URL
+            # would dial that: the adapter built below is the registered one.
+            from gateway.relay import register_relay_adapter
+            await asyncio.to_thread(register_relay_adapter, url=holder.url)
         await self._restart_primary_platforms(
             plan.restart, [(p, *wanted[p]) for p in (*plan.restart, *plan.start)])
         return plan, installed, own_write

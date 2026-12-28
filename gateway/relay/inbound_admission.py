@@ -2,10 +2,40 @@
 import asyncio
 import logging
 
+from gateway.relay.holder_switch import discord_holder
+from gateway.relay.transport import RedeliveryNeeded
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger("gateway.relay.adapter")
 _REGISTERED_POLL_S = 0.05
+#: How many of the gateway's connect timeouts a delivery waits for its adapter to be registered: 600 s as shipped.
+#: Boot registers the adapters once every platform has connected, each within one connect timeout, so a boot that
+#: still makes progress is far inside it, whatever ``gateway.platform_connect_timeout`` says; with 0 there (no
+#: limit on a connect) there is none here either. Past it the delivery fails with ``RedeliveryNeeded``, and so does
+#: every delivery from the same link that is not admitted yet: their frames stay unacknowledged, the transport
+#: drops the link, and the connector gives them again, in order, on the next. A frame with no ``bufferId`` cannot
+#: come again: it names no link, is lost when it is given up on, and neither drops the link nor holds back what
+#: came after it.
+REGISTERED_WAIT_CONNECTS = 20
+
+
+class AdmissionLanes(dict):
+    """``(platform, chat id)`` -> the chat's latest admission task: what admission keeps on its adapter."""
+
+    gave_up_link = None  #: the link a delivery was last given up on: its unadmitted frames come again
+
+
+async def on_inbound(adapter, event):
+    """The transport's inbound handler: ``adapter._on_inbound``. Behind a Discord holder a frame that raised there
+    stays unacknowledged, is reported as a failed offer and comes again: the replay must be handled, not dropped
+    as seen and then acknowledged, or the holder would forget a message nobody read. Any other connector's replay
+    is dropped as ever."""
+    try:
+        return await adapter._on_inbound(event)
+    except Exception:
+        if discord_holder() is not None:
+            adapter._seen_inbound.pop(adapter._inbound_dedupe_key(event) or "", None)
+        raise
 
 
 async def admit_relay_delivery(adapter, runner, event):
@@ -21,7 +51,9 @@ async def admit_relay_delivery(adapter, runner, event):
         event._relay_arrival = next(route_order)
     lanes = adapter._admission_lanes
     lane = (event.source.platform.value, event.source.chat_id)
-    task = asyncio.create_task(_admit_after(lanes.get(lane), adapter, runner, event))
+    wait_s = REGISTERED_WAIT_CONNECTS * runner._platform_connect_timeout_secs() or float('inf')
+    registered_by = asyncio.get_running_loop().time() + wait_s  # from arrival, not from its turn in the lane
+    task = asyncio.create_task(_admit_after(lanes.get(lane), adapter, runner, event, registered_by))
     lanes[lane] = task
     task.add_done_callback(lambda done: lanes.pop(lane) if lanes.get(lane) is done else None)
     adapter._background_tasks.add(task)  # cancelled with the adapter's work on shutdown
@@ -29,15 +61,46 @@ async def admit_relay_delivery(adapter, runner, event):
     return task
 
 
-async def _admit_after(previous, adapter, runner, event):
+async def _admit_after(previous, adapter, runner, event, registered_by):
+    link = getattr(event, '_relay_link', None)  # None: the frame cannot be given again (no bufferId, no WS reader)
     if previous is not None:
         await asyncio.wait([previous])  # its outcome is its own frame's ACK, not this one's
     # A connector writes what it held as soon as the link is up, and at boot the gateway registers its adapters
     # only once every platform has connected. Until then admission knows no owner for this adapter and would refuse
     # the message for good. An adapter that is never registered is disconnected, which cancels this task: no ACK.
+    # One that stays connected and unregistered (a boot that hangs) must not leave a polling task per message.
     while not runner._owning_profile(adapter, adapter.platform)[0]:
+        _comes_again(adapter, link)
+        if asyncio.get_running_loop().time() >= registered_by:
+            if link is not None:
+                adapter._admission_lanes.gave_up_link = link
+            raise RedeliveryNeeded(f"the {adapter.platform.value} adapter was not registered "
+                                   f"{REGISTERED_WAIT_CONNECTS} connect timeouts after a delivery came", link)
         await asyncio.sleep(_REGISTERED_POLL_S)
+    # Asked last, and of the link, not of the delivery before this one in the chat: that one may have named no
+    # link (no bufferId) and been admitted, with the given-up one before it.
+    _comes_again(adapter, link)
+    # One try, and no wait in the chat's lane. An error (not a refusal) leaves the frame unacknowledged with the
+    # link up, and the chat's later deliveries go on: the connector gives the frame again on its next link, where
+    # admission runs in a new task. A holder is told of the failure by the transport (``inbound_failed``) and
+    # stops offering a message that fails every time (``fabric.connector.ownership``).
     await _admit(adapter, runner, event)
+
+
+def _comes_again(adapter, link):
+    """Raise for a delivery from a link a delivery was given up on: the connector gives every unacknowledged frame
+    of that link again on the next, the given-up one first, and admitted now this one would run before it."""
+    if link is not None and link is adapter._admission_lanes.gave_up_link:
+        raise RedeliveryNeeded("an earlier delivery on this link was given up on", link)
+
+
+def _link_went(adapter, event):
+    """Whether the link *event*'s buffered frame came on is no longer the transport's. Admission asks the link who
+    the connector is and refuses (``permission_denied``) when there is none to ask, or none that is ready, so a
+    refusal then says nothing of the message: its frame stays unacknowledged. An ACK now would go out on the next
+    link, for a message nobody read. On its own link a refusal is for good, as ever."""
+    link = getattr(event, '_relay_link', None)  # None: no bufferId, or a transport without the WS reader
+    return link is not None and adapter._transport._ws is not link
 
 
 async def _admit(adapter, runner, event):
@@ -60,7 +123,7 @@ async def _admit(adapter, runner, event):
             from gateway.session_ingress_live_turn import remember_stopped
             remember_stopped(event)
             return
-        if exc.reason not in _PERMANENT_REFUSALS:
+        if exc.reason not in _PERMANENT_REFUSALS or _link_went(adapter, event):
             raise
         logger.warning("relay inbound refused (%s) for %s chat=%s; acknowledged, not replayed",
                        exc.reason, event.source.platform.value, event.source.chat_id)
