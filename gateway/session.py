@@ -25,7 +25,7 @@ from utils import atomic_replace
 from agent.persistent_reasoning import is_persistent_config
 from gateway.session_detached import detached_route_of
 from gateway.session_identity import BROADCAST_DM_PLATFORMS, receiving_bridge_home, transport_profile_of
-from gateway.session_persistence import ConversationWriter, SessionPersistenceMixin, _DB_UNPINNED, _SESSIONS_JSON_README
+from gateway.session_persistence import ConversationWriter, RoutingFile, SessionPersistenceMixin, _DB_UNPINNED, _SESSIONS_JSON_README
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
 from gateway.session_room_shape import SessionRoomShapeMixin, _matrix_ids
@@ -1247,23 +1247,7 @@ class SessionStore(
         self._reported_session_key_conflicts: set[tuple[str, str]] = set()
         self.on_session_key_conflict: Optional[Callable[[Any], None]] = None
         self.source_resolver: Optional[Callable[[SessionSource], None]] = None
-        # --- sessions.json mirror writer (off the event loop) --------------
-        # The legacy mirror is written with mkstemp + fsync + os.replace.  On
-        # the live Apollo gateway (2026-09-20) that rename blocked the event
-        # loop for >=30s, reached per turn from clear_resume_pending -> _save.
-        # When a running loop is on the calling thread the write is handed to
-        # this single writer thread, which COALESCES: N back-to-back saves
-        # collapse into one rename of the newest snapshot.
-        self._sessions_json_cv = threading.Condition(threading.Lock())
-        self._sessions_json_pending: Optional[
-            tuple[int, int, dict[str, Any], frozenset]
-        ] = None
-        self._sessions_json_writer: Optional[threading.Thread] = None
-        self._sessions_json_writer_stop = False
-        # Bumped every time the writer finishes a pending snapshot; lets
-        # flush() wait for durability without polling the filesystem.
-        self._sessions_json_written_seq = 0
-        self._sessions_json_queued_seq = 0
+        self._routing_file_state = RoutingFile()
         self._inflight_lock = threading.Lock()
         self._inflight_sessions: dict[str, _SessionFlight] = {}
         # An unscoped legacy Slack key is claimed once per process (two workspaces must not both
@@ -1280,7 +1264,7 @@ class SessionStore(
         # SessionTranscriptMixin._rebuild_fts_once for the cooldown this gates.
         self._fts_rebuild_last_attempt_at: Optional[float] = None
         self._has_active_processes_fn = has_active_processes_fn
-        self._write_sessions_json = bool(getattr(config, "write_sessions_json", True))
+        self._write_sessions_json = bool(getattr(config, "write_sessions_json", False))
 
         # Storage handles are cached per profile and resolved for the active scope per call, never bound
         # once: a multiplexed gateway serves every profile from ONE process and a handle frozen to
@@ -2459,97 +2443,6 @@ class SessionStore(
         stamp_cut_turn(entry, turn_started_at)
         return True
 
-    def _sessions_json_writer_loop(self) -> None:
-        """Drain the pending snapshot until stopped. One rename per wakeup."""
-        from gateway.routing_identity import SessionKeyConflict
-
-        while True:
-            with self._sessions_json_cv:
-                while (
-                    self._sessions_json_pending is None
-                    and not self._sessions_json_writer_stop
-                ):
-                    self._sessions_json_cv.wait()
-                if (
-                    self._sessions_json_pending is None
-                    and self._sessions_json_writer_stop
-                ):
-                    return
-            seq = 0
-            try:
-                with self._state.mirror_write_lock:
-                    with self._sessions_json_cv:
-                        pending = self._sessions_json_pending
-                        if pending is None:
-                            continue  # a newer inline write took its place
-                        seq, _generation, data, retired = pending
-                        self._sessions_json_pending = None
-                    self._save_sessions_json(
-                        data, **({"retired_keys": tuple(retired)} if retired else {})
-                    )
-            except SessionKeyConflict as exc:
-                self._reject_session_key_conflict(exc)
-            except Exception as exc:
-                # state.db already committed (see _dispatch_sessions_json_save:
-                # the mirror only runs off-thread when db_saved was True), so a
-                # mirror failure must not take the process down.
-                logger.warning(
-                    "gateway.session: deferred sessions.json mirror save "
-                    "failed after state.db commit: %s",
-                    exc,
-                )
-            finally:
-                with self._sessions_json_cv:
-                    # ``seq`` is the queue position of the snapshot just
-                    # written.  Coalescing means one write can satisfy several
-                    # queued positions, so the watermark jumps to seq rather
-                    # than incrementing -- that is what lets a waiter that
-                    # queued at position N return as soon as a write numbered
-                    # >= N lands.
-                    self._sessions_json_written_seq = max(self._sessions_json_written_seq, seq)
-                    self._sessions_json_cv.notify_all()
-
-    def _queue_sessions_json_save(
-        self,
-        data: dict[str, Any],
-        generation: int,
-        *,
-        retired_keys=(),
-    ) -> None:
-        """Hand the newest snapshot to the single writer thread.
-
-        Coalescing: only ONE pending snapshot is kept.  A newer generation
-        replaces an older one that has not been written yet, so N back-to-back
-        saves collapse into one mkstemp+fsync+rename.  Retired keys accumulate
-        across coalesced snapshots -- dropping them would let a superseded
-        write resurrect a key the newer snapshot deliberately retired.
-        """
-        with self._sessions_json_cv:
-            pending = self._sessions_json_pending
-            merged_retired = frozenset(retired_keys)
-            if pending is not None:
-                prev_seq, prev_gen, prev_data, prev_retired = pending
-                merged_retired = prev_retired | merged_retired
-                if prev_gen > generation:
-                    # A newer snapshot is already queued; keep it, but carry
-                    # this one's retired keys forward.
-                    self._sessions_json_pending = (
-                        prev_seq,
-                        prev_gen,
-                        prev_data,
-                        merged_retired,
-                    )
-                    return
-            self._sessions_json_queued_seq += 1
-            self._sessions_json_pending = (
-                self._sessions_json_queued_seq,
-                generation,
-                data,
-                merged_retired,
-            )
-            self._ensure_sessions_json_writer_locked()
-            self._sessions_json_cv.notify_all()
-
     def mark_user_stopped(
         self,
         session_key: str,
@@ -3007,23 +2900,6 @@ class SessionStore(
                     logger.exception("Session route conflict notification failed")
         raise conflict
 
-    def drain_sessions_json_writes(self, timeout: float = 10.0) -> bool:
-        """Block until every queued mirror write has been attempted.
-
-        For shutdown and for tests that need the on-disk file to be current.
-        Returns False on timeout.
-        """
-        deadline = time.monotonic() + timeout
-        with self._sessions_json_cv:
-            target = self._sessions_json_queued_seq
-            while self._sessions_json_written_seq < target:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                if not self._sessions_json_cv.wait(remaining):
-                    return False
-        return True
-
     @staticmethod
     def _loop_is_running() -> bool:
         """True when the CALLING thread is running an asyncio event loop.
@@ -3054,20 +2930,6 @@ class SessionStore(
         except Exception:
             logger.debug("turn handoff discard failed for %s", session_key, exc_info=True)
 
-    def _ensure_sessions_json_writer_locked(self) -> None:
-        """Start the writer thread on first use. Caller holds the condition."""
-        thread = self._sessions_json_writer
-        if thread is not None and thread.is_alive():
-            return
-        self._sessions_json_writer_stop = False
-        thread = threading.Thread(
-            target=self._sessions_json_writer_loop,
-            name="sessions-json-writer",
-            daemon=True,
-        )
-        self._sessions_json_writer = thread
-        thread.start()
-
     def _chat_pin_key(self, session_key: str, entry: Optional[SessionEntry] = None):
         entry = entry or self._entries.get(session_key)
         parts = session_key.split(":")
@@ -3080,19 +2942,6 @@ class SessionStore(
         if parts[2] == "discord":
             return parts[1], "discord", parts[4]
         return None
-
-    def stop_sessions_json_writer(self, timeout: float = 10.0) -> bool:
-        """Drain, then retire the writer thread."""
-        drained = self.drain_sessions_json_writes(timeout=timeout)
-        with self._sessions_json_cv:
-            self._sessions_json_writer_stop = True
-            thread = self._sessions_json_writer
-            self._sessions_json_cv.notify_all()
-        if thread is not None:
-            thread.join(timeout=timeout)
-        with self._sessions_json_cv:
-            self._sessions_json_writer = None
-        return drained
 
     def _find_session_key_conflict(self, candidate=None, *, entries: Optional[dict[str, SessionEntry]] = None):
         from gateway.routing_identity import SessionKeyConflict, assert_unique_routing_entries
@@ -3110,9 +2959,7 @@ class SessionStore(
     def flush(self) -> None:
         """Synchronously persist current in-memory session entries."""
         self._save_index()
-        # The save may have handed the legacy mirror to the writer thread (it
-        # does whenever the caller is on an event loop).  ``flush`` promises a
-        # durable write, so wait for the queue to drain before returning.
+        # A save on an event loop queues its sessions.json write; ``flush`` promises a durable one.
         self.drain_sessions_json_writes()
 
     def get_chat_model_pin(self, session_key: str):

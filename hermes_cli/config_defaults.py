@@ -3049,7 +3049,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # PHASE=liveness_starved_giveup.
         "liveness_starvation_load_factor": 2.0,
         "liveness_starvation_max_hold_s": 900.0,
-        "write_sessions_json": True,
+        "write_sessions_json": False,
         # One gateway for every profile on this host: the DEFAULT profile's gateway also connects
         # each named profile's bots (their own .env / config.yaml, per-profile secret scope) and
         # stamps the profile into session keys. This is the ONLY supported topology — there is no
