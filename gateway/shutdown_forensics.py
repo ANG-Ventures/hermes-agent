@@ -346,23 +346,27 @@ def session_lost_page_text(signal_name: str, console_uid: Optional[int], hermes_
 
 
 def page_console_session_lost(text: str) -> bool:
-    """Fire-and-forget critical page through the fleet pager (episode_pager.py -> fleet_alert -> notify.py, which
-    writes the notify-sends ledger). One key per 10-min window, so the N gateways of one teardown page once.
-    Popen only (no wait): the sender is in its own session and outlives this process. False when not started."""
+    """Critical page through fleet_alert. One key per 10-min window, so the N gateways of one teardown page once."""
+    return start_page(SESSION_LOST_PRODUCER, f"console-lost-{int(time.time() // 600)}", text,
+                      "--via", "fleet-alert", "--severity", "critical")
+
+
+def start_page(producer: str, key: str, text: str, *options: str) -> bool:
+    """Fire-and-forget page through the fleet pager (episode_pager.py -> notify.py, which writes the notify-sends
+    ledger): one per ``key``. Popen only (no wait): the sender is in its own session and outlives this process.
+    False when not started."""
     try:
         from hermes_constants import get_default_hermes_root
         script = get_default_hermes_root() / "scripts" / "lib" / "episode_pager.py"
         if not script.is_file():
             return False
-        key = f"console-lost-{int(time.time() // 600)}"
         subprocess.Popen(
-            [sys.executable, str(script), "page", "--producer", SESSION_LOST_PRODUCER, "--key", key,
-             "--via", "fleet-alert", "--severity", "critical", "--text", text],
+            [sys.executable, str(script), "page", "--producer", producer, "--key", key, *options, "--text", text],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            # detached-spawn: ok — the page is sent while the gateway dies and must outlive it
+            # detached-spawn: ok — the page may be sent while the gateway dies and must outlive it
             start_new_session=True, close_fds=True)
         return True
-    except Exception:
+    except Exception:  # health: allow BLE001 -- a page never stops what it reports; the caller logs False
         return False
 
 
