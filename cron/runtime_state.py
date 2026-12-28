@@ -1253,13 +1253,18 @@ _RECORD_TABLES = ("job_override", "job_local", "job_retired")
 
 def snapshot_records(conn: sqlite3.Connection, ids: Iterable[str]) -> Dict[str, Dict[str, List[tuple]]]:
     return {jid: {t: conn.execute(f"SELECT * FROM {t} WHERE job_id=?", (jid,)).fetchall()
-                  for t in _RECORD_TABLES} for jid in ids}
+                  for t in (*_RECORD_TABLES, "job_runtime")} for jid in ids}
 
 
 def restore_records(conn: sqlite3.Connection, snap: Dict[str, Dict[str, List[tuple]]]) -> None:
     """Put the records of a save whose jobs.json never landed back (caller owns the transaction)."""
     for jid, tables in snap.items():
         for table, rows in tables.items():
+            if table == "job_runtime":
+                # An only-mode removal can commit its row delete without a file rename. Restore
+                # missing history on interrupt, but never overwrite a newer heartbeat.
+                conn.executemany("INSERT OR IGNORE INTO job_runtime VALUES (?,?,?,?,?)", rows)
+                continue
             conn.execute(f"DELETE FROM {table} WHERE job_id=?", (jid,))
             for row in rows:
                 conn.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(row))})", row)

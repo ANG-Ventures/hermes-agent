@@ -1879,3 +1879,52 @@ def test_kill_at_each_restore_or_remove_write(live, tmp_path, monkeypatch, op, m
         return job is None
 
     assert _kill_at_every_step(tmp_path, mode, "1", op, [], [J], seed, observe)[-1]
+
+@pytest.mark.parametrize("mode", ["only", "both"])
+def test_interrupt_after_each_remove_write_keeps_history(live, monkeypatch, mode):
+    _mode(monkeypatch, mode)
+    real, rename = rs.transaction, cj.atomic_replace
+    for at in range(1, 25):
+        jid = f"job-{at}"
+        home = live.parent.parent / jid
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        (home / "cron").mkdir(parents=True)
+        _write(home / "cron/jobs.json", _definition(jid))
+        cj.mark_job_run(jid, True)
+        cj.maybe_flush_runtime_mirror(force=True)
+        before = cj.get_job(jid)["last_run_at"]
+        step = 0
+
+        def interrupt():
+            nonlocal step
+            step += 1
+            if step == at:
+                raise KeyboardInterrupt
+
+        @contextlib.contextmanager
+        def transaction(path):
+            with real(path) as conn:
+                yield conn
+            interrupt()
+
+        def publish(*args, **kwargs):
+            result = rename(*args, **kwargs)
+            interrupt()
+            return result
+
+        with monkeypatch.context() as m:
+            m.setattr(rs, "transaction", transaction)
+            m.setattr(cj, "atomic_replace", publish)
+            try:
+                assert cj.remove_job(jid)
+            except KeyboardInterrupt:
+                pass
+        with rs.connect(home / "cron") as conn:
+            if jid not in rs.read_records(conn).standing:
+                assert rs.read_row(conn, jid), at
+        job = cj.get_job(jid)
+        assert job is None or job.get("last_run_at") == before, at
+        if step < at:
+            assert job is None
+            return
+    pytest.fail("remove never finished")
