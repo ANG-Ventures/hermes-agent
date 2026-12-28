@@ -142,9 +142,7 @@ def _parse(ts: Any) -> Optional[datetime]:
         return None
 
 
-def _cutoff_key(key: str, started: Optional[datetime]) -> str:
-    if started is None:
-        return key
+def _cutoff_key(key: str, started: datetime) -> str:
     # Preserve subsecond cutoffs while keeping whole epochs integral.
     epoch = f"{started.timestamp():.6f}".rstrip("0").rstrip(".")
     return f"{key}-{epoch}"
@@ -259,7 +257,8 @@ def release_orphaned_claims() -> List[str]:
                 "cron.shutdown_replay.orphaned_claim job='%s' id=%s owner=%s: claim owner is "
                 "gone and left no replay marker (hard kill); released, not replayed",
                 name, job_id, owner)
-            key = _cutoff_key(f"orphaned-{job_id}", _parse(claim.get("at")))
+            # Nothing ends this page, so its key names the one stop; without a readable time, the boot that found it.
+            key = _cutoff_key(f"orphaned-{job_id}", _parse(claim.get("at")) or J._hermes_now())
             pages.append((key, (
                 f"cron job '{name}' ({job_id}) was claimed by {owner}, which died without a "
                 f"shutdown drain (hard kill). Its claim was released; the run was NOT replayed "
@@ -328,9 +327,7 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                     "cron.shutdown_replay.%s job='%s' id=%s run_id=%s age=%s: %s; retired, "
                     "not replayed", kind, name, job_id, run_id,
                     None if age is None else int(age), why)
-                key = f"{kind}-{job_id}"
-                if kind == "uncertain":
-                    key = _cutoff_key(key, marked_at)
+                key = _cutoff_key(f"{kind}-{job_id}", marked_at or now)
                 pages.append((key, (
                     f"cron one-shot '{name}' ({job_id}) was interrupted by a gateway shutdown, "
                     f"but it was not re-run: {why}. Re-run it by hand: {_rerun_command(job)}")))
