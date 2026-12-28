@@ -795,6 +795,7 @@ class GatewaySessionCommandsMixin:
         authority = active_authority(self)
         if authority is None:
             return None
+        from persistence.authority.admissions import budget_depth
         from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX
         from persistence.core.errors import AuthorityRefusal
         try:
@@ -805,7 +806,8 @@ class GatewaySessionCommandsMixin:
         if entry is None:
             return None
         rows = _authority_store(authority).admissions.list(session_id=authority.logical_owner(entry.session_id))
-        if sum(row.status == "queued" for row in rows) >= ADMISSION_QUEUE_MAX:
+        # The re-send is a person's: queued wakes have a limit of their own.
+        if budget_depth(((row.author_kind, None) for row in rows if row.status == "queued"), None) >= ADMISSION_QUEUE_MAX:
             from gateway.session_ingress import QUEUE_FULL_REPLY
             return QUEUE_FULL_REPLY
         return None

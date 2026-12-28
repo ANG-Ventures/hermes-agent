@@ -2291,44 +2291,44 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         return
 
     clock = TxnClock(conn)
-    with clock:
-        _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
-    _post_commit_open(conn)
     try:
-        _kb._recheck_pending_operator_gate(conn)
-        guarded_before = _kb._recheck_pending_home_session(conn)
-        yield conn
-        if guarded_before is not None:
-            _kb._record_pending_foreign_action(conn, guarded_before)
-    except Exception as exc:
-        # SQLite may already have auto-rolled-back (EIO, contention, corruption);
-        # don't let this secondary failure shadow the real one.
-        with contextlib.suppress(sqlite3.OperationalError):
-            conn.execute("ROLLBACK")
-        clock.ended()
-        _post_commit_drop(conn)
-        name_refusal(conn, exc)
-        raise
-    else:
+        with clock:
+            _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
         try:
-            commit(conn, clock)
-        except Exception:
-            # COMMIT exhausted retries with the txn still open; roll back so the
-            # connection isn't poisoned for the next BEGIN IMMEDIATE.
+            _post_commit_open(conn)
+            _kb._recheck_pending_operator_gate(conn)
+            guarded_before = _kb._recheck_pending_home_session(conn)
+            yield conn
+            if guarded_before is not None:
+                _kb._record_pending_foreign_action(conn, guarded_before)
+        except BaseException as exc:    # a Ctrl-C too: the next write on this connection needs it closed
+            # SQLite may already have auto-rolled-back (EIO, contention, corruption): that must not hide the real error.
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("ROLLBACK")
             clock.ended()
             _post_commit_drop(conn)
+            name_refusal(conn, exc)
             raise
-        clock.ended()
-        _post_commit_run(conn)
-        # Post-commit torn-extend check — raise now rather than silently corrupt.
-        _check_file_length_invariant(conn)
-        # Cross-board home index (t_11f2cf60): mirror the cards this commit
-        # (or any earlier event-writing commit on this board) touched, from
-        # the committed rows. Every guarded mutator and every execution-lane
-        # writer commits here. Best-effort, never raises.
-        _kb._sync_home_index(conn)
+        else:
+            try:
+                commit(conn, clock)
+            except BaseException:
+                # COMMIT exhausted retries or a Ctrl-C came first, with the txn still open; roll back so the next
+                # BEGIN IMMEDIATE can run.
+                with contextlib.suppress(sqlite3.OperationalError):
+                    conn.execute("ROLLBACK")
+                clock.ended()
+                _post_commit_drop(conn)
+                raise
+            clock.ended()
+            _post_commit_run(conn)
+            # Post-commit torn-extend check — raise now rather than silently corrupt.
+            _check_file_length_invariant(conn)
+            # Cross-board home index (t_11f2cf60): mirror the cards this board's commits touched, from the committed
+            # rows. Every guarded mutator and execution-lane writer commits here. Best-effort, never raises.
+            _kb._sync_home_index(conn)
+    finally:
+        clock.detach()      # a KeyboardInterrupt can come between the branches above
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.

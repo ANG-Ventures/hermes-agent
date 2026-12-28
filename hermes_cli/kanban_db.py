@@ -15805,7 +15805,7 @@ def request_review(
     # leave orphans that make the retry stage ``name_1.ext`` beside them.
     staged_copies: list[Path] = []
     try:
-        result = _request_review_txn(
+        return _request_review_txn(
             conn, task_id, summary=summary, metadata=metadata, reviewer=reviewer,
             expected_run_id=expected_run_id, force=force, allow_same_actor=allow_same_actor,
             now=now, staged_copies=staged_copies, _ret=_ret,
@@ -15813,7 +15813,6 @@ def request_review(
                 {"policy": _policy, "match": _neg_result} if _neg_result is not None else None
             ),
         )
-        return result
     except Exception:
         if staged_copies:
             _discard_staged_copies(_without_row(conn, staged_copies), staged_copies[0].parent)
@@ -15846,9 +15845,10 @@ def _request_review_txn(
     force, allow_same_actor, now, staged_copies, _ret, negative_result=None,
 ):
     """The transactional half of :func:`request_review` (artifact staging rides
-    inside the txn; the caller discards staged copies on rollback).
-    ``negative_result`` ({policy, match}) is recorded in the same txn so a
-    failed audit write rolls the transition back instead of orphaning it."""
+    inside the txn; the caller discards staged copies on rollback). ``negative_result`` ({policy, match})
+    is recorded in the same txn so a failed audit write rolls the transition back instead of orphaning it."""
+    # _end_run needs these: loaded here, so that their import does not run under the board's write lock.
+    from hermes_cli import kanban_headroom, kanban_worker_hosts  # noqa: F401
     with _krec.journal_at_commit(conn), write_txn(conn):
         if not _parents_satisfied(conn, task_id):
             return _ret(False, "parent dependencies are not satisfied")

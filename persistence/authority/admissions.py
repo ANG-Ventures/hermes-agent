@@ -48,13 +48,16 @@ __all__ = [
     "SteerTransfers",
     "TranscriptRewrite",
     "TurnBoundary",
+    "TurnRows",
     "UnheldMedia",
     "batch_after",
     "before_admission",
     "budget_depth",
     "check_facts",
+    "check_turn_cause",
     "claim_order",
     "has_facts",
+    "is_tail",
     "merged_wait",
     "moved_places",
     "overtaken",
@@ -146,12 +149,15 @@ class AdmissionRecord:
 class ClaimedAdmission(AdmissionRecord):
     """The row ``claim`` started: ``transcript_mark`` is the highest ``messages.id`` at the claim, ``queued_owner_epoch`` the ``owner_epoch`` the row held while queued, which ``return_claim`` restores. ``batch`` is the claimed siblings (``claim(batch=...)``) in FIFO order, each a ``ClaimedAdmission`` with its own ``queued_owner_epoch`` and an empty ``batch``.
 
+    ``turn_id`` names the turn record the claim began (``claim(turn_cause=...)``), on the head only; ``None`` when none was asked for.
+
     A grouped claim is one execution: every member is started under the same ``(owner_epoch, generation)`` on the same target, and that shared generation is the durable group key. ``return_claim``, ``settle``, ``mark_unknown``, ``recover`` and ``resolve_unknown`` addressed to ANY member move every member of its execution (the started or unknown rows on its target at its generation) together in one transaction.
     """
 
     transcript_mark: int
     queued_owner_epoch: int | None
     batch: tuple[ClaimedAdmission, ...] = ()
+    turn_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,6 +279,13 @@ class TurnBoundary:
     display_metadata: Mapping[str, Any] | None = None
 
 
+class TurnRows(NamedTuple):
+    """The ``messages.id`` of a turn's question and of its reply, as far as the caller knows them. ``settle`` reads a ``None`` from the transcript: the first user row above the claim's mark and, for a ``completed`` turn, the last assistant row without tool calls. After a compaction inside the turn it reads neither, since copied rows also lie above the mark."""
+
+    user_row: int | None = None
+    reply_row: int | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class CapturedResult:
     """The result this owner captured before its settlement write failed; ``resolve_unknown`` commits it."""
@@ -314,6 +327,12 @@ def check_facts(facts: AdmissionFacts | None) -> None:
     """``admit``'s ``facts`` must be :class:`AdmissionFacts` or ``None``, else ``invalid_params``."""
     if facts is not None and not isinstance(facts, AdmissionFacts):
         raise AuthorityRefusal("invalid_params", field="facts")
+
+
+def check_turn_cause(cause: str | None) -> None:
+    """``claim``'s ``turn_cause`` must be one of ``AUTHOR_KINDS`` or ``None``, else ``invalid_params``."""
+    if cause is not None and cause not in AUTHOR_KINDS:
+        raise AuthorityRefusal("invalid_params", field="turn_cause")
 
 
 def _is_wake(author_kind: str | None) -> bool:
@@ -373,6 +392,13 @@ class QueuedRow(NamedTuple):
 def has_facts(queue: Iterable[QueuedRow]) -> bool:
     """Whether any row was admitted with facts. A queue of rows without any keeps the rules from before facts were stored."""
     return any(row.author_kind is not None for row in queue)
+
+
+def is_tail(queue: Sequence[QueuedRow], admission_id: str, skip: Collection[str]) -> bool:
+    """Whether ``admission_id`` is the last row of ``queue`` (in claim order) to run, but for the rows ``skip``. A person admitted after a completion runs before it anyway, so the completion is still the tail. Without any facts the last admitted row is the tail."""
+    rows = queue if has_facts(queue) else sorted(queue, key=lambda row: row.seq)
+    rest = [row.admission_id for row in rows if row.admission_id not in skip or row.admission_id == admission_id]
+    return rest[-1:] == [admission_id]
 
 
 def overtaken(author_kind: str | None, seq: int, ahead: Iterable[tuple[str | None, int]]) -> bool:
@@ -520,25 +546,29 @@ class AdmissionRepository(Protocol):
         """
         ...
 
-    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD, batch: tuple[str, ...] = ()) -> ClaimedAdmission | Literal[False] | None:
+    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD, batch: tuple[str, ...] = (), turn_cause: str | None = None) -> ClaimedAdmission | Literal[False] | None:
         """Start the first queued row in :func:`claim_order` with its ``batch`` siblings (:func:`batch_after`): a redirect starts alone, but in a queue without any facts takes the rows admitted after it.
 
         ``batch`` is the exact ordered ids of the queued admissions right after ``head`` that this execution takes too; a non-empty ``batch`` needs ``head`` to name an admission, distinct ids and no ``head`` among them, else ``invalid_params`` (checked before the epoch).
         Order: epoch, ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), session (``not_found``); an ``unknown`` admission or worker on the session is ``unknown_execution``; a started admission or a live worker is ``None``; ``head`` other than :data:`ANY_HEAD` must name the current head (``None``: none queued) else ``False``; the queued rows after it must begin with exactly ``batch`` in order (a cancelled, steered, moved or missing sibling, or one :func:`batch_after` does not let start with the head) else ``False``, claiming nothing; an empty queue is ``None``; a head or sibling whose request id the session's queue hold names refuses ``queue_held``, claiming nothing. The claim bumps ``runtime_generation`` once and starts the head and every sibling under ``epoch`` at that generation.
+
+        ``turn_cause`` (who caused the turn, one of ``AUTHOR_KINDS``, else ``invalid_params``) also begins the execution's one turn record (``TurnFactsRepository``) in this write, and the claimed head names it (``turn_id``); a store error there claims nothing. ``None`` begins none.
         """
         ...
 
     def return_claim(self, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch: int | None, batch: Mapping[str, int | None] | None = None) -> AdmissionRecord:
         """Undo a claim whose turn never started (the claim's two updates reversed).
 
-        Order: epoch (``stale_epoch``); the row (``not_found``); a row already ``queued`` with no generation is returned unchanged; otherwise the row must be ``started`` with ``owner_epoch == epoch`` and this ``generation``, the session's ``runtime_generation`` must equal ``generation``, and no worker execution and no steering transfer may be bound to ``(epoch, generation)``, else ``stale_generation``; ``batch`` (the other members' ids to their ``queued_owner_epoch``) must name exactly the execution's other members, else ``invalid_params``. Every member goes back to ``queued`` with its ``queued_owner_epoch`` and no generation (each ``seq`` unchanged) and ``runtime_generation`` back to ``generation - 1``; no revision bump.
+        Order: epoch (``stale_epoch``); the row (``not_found``); a row already ``queued`` with no generation is returned unchanged; otherwise the row must be ``started`` with ``owner_epoch == epoch`` and this ``generation``, the session's ``runtime_generation`` must equal ``generation``, and no worker execution and no steering transfer may be bound to ``(epoch, generation)``, else ``stale_generation``; ``batch`` (the other members' ids to their ``queued_owner_epoch``) must name exactly the execution's other members, else ``invalid_params``. Every member goes back to ``queued`` with its ``queued_owner_epoch`` and no generation (each ``seq`` unchanged) and ``runtime_generation`` back to ``generation - 1``; no revision bump. The execution's turn record goes too: that turn never ran.
         """
         ...
 
-    def settle(self, *, epoch: int, admission_id: str, generation: int, outcome: Literal['completed', 'interrupted', 'rejected', 'failed'], result: Mapping[str, Any] | None = None, transfers: SteerTransfers | None = None, boundary: TurnBoundary | None = None) -> AdmissionRecord:
+    def settle(self, *, epoch: int, admission_id: str, generation: int, outcome: Literal['completed', 'interrupted', 'rejected', 'failed'], result: Mapping[str, Any] | None = None, transfers: SteerTransfers | None = None, boundary: TurnBoundary | None = None, turn_rows: TurnRows | None = None) -> AdmissionRecord:
         """Settle a started admission.
 
         Order: outcome (``invalid_params``); epoch; the row (``not_found``); its session (``not_found``); the composite fence (started, owned by ``epoch``, at ``generation``, the session at ``generation``; else ``stale_generation``); then: its workers retire, ``boundary`` closes the turn on the current physical transcript, ``result`` is stored compacted and encoded, the row goes terminal, the steering ``transfers`` settle (delivered ones ``steered`` on ``completed`` else ``interrupted``, undelivered ones queued again), the session revision bumps. Every member of the row's execution settles identically in the same write: ``boundary`` closes the turn once, ``result`` is stored for each member (compacted against that member's own text), every member goes terminal with ``outcome``.
+
+        The execution's turn record, if its claim began one, ends in this write with ``turn_rows`` (:class:`TurnRows`), as it does in :meth:`resolve_unknown`. A record that cannot be written is logged and never refuses the settlement.
         """
         ...
 

@@ -19,12 +19,14 @@ from persistence.authority.vocabulary import (
     ADMISSION_QUEUE_MAX, ADMISSION_WAKE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input,
     unnamed_input)
 from persistence.authority.admissions import (
-    QueuedRow, SteerEvidence, SteerTransfers, batch_after, before_admission, budget_depth, check_batch, check_facts,
-    check_return_batch, has_facts, merged_wait, raise_gate, stand_in, stopped_result, wait_values, wait_view)
+    QueuedRow, SteerEvidence, SteerTransfers, TurnRows, batch_after, before_admission, budget_depth, check_batch,
+    check_facts, check_return_batch, check_turn_cause, has_facts, merged_wait, raise_gate, stand_in, stopped_result, wait_values, wait_view)
 from persistence.core.errors import AuthorityRefusal
 
 from .._schema import _delete_meta, _meta_row
-from ..gateway.turn_facts import CLAIM_ORDER, QUEUED, hold_overtaking, note_admission, queued_rows, set_places
+from ..gateway.turn_facts import (
+    CLAIM_ORDER, QUEUED, begin, best_effort, discard, end_turn, hold_overtaking, note_admission, open_turn, queued_rows,
+    set_places)
 from ._admission_owner import authorize_admission, close_discarded_turn
 from ._queue_hold import add_held, held_requests, inherit_hold, release_hold, resume_hold
 from ._runtime import (
@@ -159,8 +161,9 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), kept_payload, digest, intent, epoch))
         if facts is not None:
-            note_admission(conn, admission_id=admission_id, author_kind=facts.author_kind, wake_kind=facts.wake_kind,
-                           coalesce_key=facts.coalesce_key, rank=same_key[0].order[2] if same_key else None)
+            best_effort(conn, 'admit', lambda: note_admission(
+                conn, admission_id=admission_id, author_kind=facts.author_kind, wake_kind=facts.wake_kind,
+                coalesce_key=facts.coalesce_key, rank=same_key[0].order[2] if same_key else None))
         new = QueuedRow(admission_id, request_id, intent, 0, facts and facts.author_kind)
         hold_overtaking(conn, session_id, before_admission(queue, (*named, *coalesced), new, held_requests(conn, session_id)))
         if hold_result is not None:  # ``kept`` is the fence's decision: an empty stored hold says nothing of it
@@ -223,14 +226,16 @@ _ANY_HEAD = object()
 
 
 def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD,
-                        batch=()) -> dict[str, Any] | Literal[False] | None:
+                        batch=(), turn_cause=None) -> dict[str, Any] | Literal[False] | None:
     """Claim the queue's head (``CLAIM_ORDER``). ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
     refuses right after the epoch fence. ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing queued); if
     the head is another row by the time this write runs, nothing is claimed and False tells the caller to re-read and
     validate the row that is now first. The claimed row carries ``queued_owner_epoch``, the ``owner_epoch`` it held
     while queued. ``batch`` is the exact ordered ids of the queued rows right after ``head`` that start with it at
     the same generation (one execution); a stale prefix claims nothing and answers False. The claimed head carries
-    ``batch``, its siblings' claimed rows."""
+    ``batch``, its siblings' claimed rows. ``turn_cause`` begins the execution's turn record in this write; the head
+    carries its ``turn_id``."""
+    check_turn_cause(turn_cause)
     batch = check_batch(head if isinstance(head, str) else None, batch)
     def write(conn):
         _epoch(conn, epoch)
@@ -277,6 +282,9 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         # A fresh claim starts with no wait: a returned claim's generation is reused, so its record must not read on.
         _drop_claim_records(conn, *(member['admission_id'] for member in started))
         started[0]['batch'] = tuple(started[1:])
+        if turn_cause is not None:
+            started[0]['turn_id'] = begin(conn, session_id=session_id, head_admission_id=row['admission_id'],
+                                          owner_epoch=epoch, generation=generation, cause=turn_cause)
         return started[0]
     return holder._execute_write(write)
 
@@ -333,6 +341,7 @@ def return_session_claim(holder, *, epoch: int, admission_id: str, generation: i
         if any(member['status'] != 'started' for member in others):
             raise AuthorityRefusal('stale_generation')
         check_return_batch((member['admission_id'] for member in others), batch)
+        best_effort(conn, 'return', lambda: discard(conn, turn_id=open_turn(conn, row)))
         epochs = {**(batch or {}), admission_id: queued_owner_epoch}
         for member_id in (admission_id, *(member['admission_id'] for member in others)):
             member_epoch = epochs[member_id]
@@ -345,9 +354,11 @@ def return_session_claim(holder, *, epoch: int, admission_id: str, generation: i
 
 
 def settle_session_input(holder, *, epoch: int, admission_id: str, generation: int, outcome: str,
-                         result: Mapping[str, Any] | None = None, _transfers: SteerTransfers | None = None, boundary=None) -> dict:
+                         result: Mapping[str, Any] | None = None, _transfers: SteerTransfers | None = None, boundary=None,
+                         turn_rows: TurnRows | None = None) -> dict:
     """``boundary`` (a ``TurnBoundary``) closes the turn on its current transcript in this same write, before the
-    result and the terminal status are stored; raising rolls the settlement back."""
+    result and the terminal status are stored; raising rolls the settlement back. The execution's turn record ends here,
+    with ``turn_rows``."""
     if outcome not in ('completed', 'interrupted', 'rejected', 'failed'):
         raise AuthorityRefusal('invalid_params')
     def write(conn):
@@ -358,6 +369,7 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
         if boundary is not None:
             close_discarded_turn(holder, conn, row, boundary.notice, replace_after=boundary.replace_after,
                                  display_metadata=boundary.display_metadata)
+        best_effort(conn, 'settle', lambda: _end_turn(conn, row, outcome, turn_rows))
         for member in members:
             if result is not None:
                 _store_result(conn, member, result)
@@ -368,6 +380,35 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)
+
+
+def _end_turn(conn, row, outcome, known: TurnRows | None) -> None:
+    turn_id = open_turn(conn, row)
+    if turn_id is None:
+        return
+    user_row, reply_row = known or TurnRows()
+    if user_row is None or (reply_row is None and outcome == 'completed'):
+        read = _turn_rows(conn, row, outcome)
+        user_row = read.user_row if user_row is None else user_row
+        reply_row = read.reply_row if reply_row is None else reply_row
+    end_turn(conn, turn_id=turn_id, user_row=user_row, reply_row=reply_row)
+
+
+def _turn_rows(conn, row, outcome) -> TurnRows:
+    """The turn's question and reply, read from its transcript (``TurnRows``)."""
+    from session_rules.turns import FAILED_TURN_DISPLAY_KIND
+    from ._local import local_physical_target
+    target = _canonical_chain(conn, local_physical_target(conn, row['target_session_id']))[-1]
+    written = 'FROM messages WHERE session_id=? AND id>? AND active=1'
+    args = (target, row['transcript_mark'])
+    if conn.execute(f'SELECT 1 {written} AND _compressed_summary=1 LIMIT 1', args).fetchone():
+        return TurnRows()
+    user = conn.execute(f"SELECT MIN(id) {written} AND role='user' AND COALESCE(observed,0)=0", args).fetchone()[0]
+    if outcome != 'completed':
+        return TurnRows(user)
+    return TurnRows(user, conn.execute(
+        f"SELECT MAX(id) {written} AND role='assistant' AND COALESCE(tool_calls,'') IN ('','[]') "
+        "AND COALESCE(display_kind,'')!=?", (*args, FAILED_TURN_DISPLAY_KIND)).fetchone()[0])
 
 
 def _store_result(conn, row, result) -> None:
@@ -697,6 +738,7 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
         close_discarded_turn(holder, conn, row, None if (
             _captured is not None and row['owner_epoch'] == epoch) else notice)
         _retire_admission_workers(conn, row, row['owner_epoch'])
+        best_effort(conn, 'resolve', lambda: _end_turn(conn, row, outcome, None))
         for member in members:
             conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
                          (outcome, member['admission_id']))

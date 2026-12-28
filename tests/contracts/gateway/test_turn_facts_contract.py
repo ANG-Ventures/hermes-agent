@@ -146,3 +146,161 @@ def test_tombstone_sweep_preserves_open_turns(tmp_path):
         assert store.holder()._execute_write(resweep) == {"recent"}
     finally:
         backend.close()
+
+
+def _session(store, sid="s"):
+    store.sessions.create(NewSession(session_id=SessionId(sid), source="telegram"))
+    return store.runtime.begin_epoch(instance_id="owner")
+
+
+def _admit(store, epoch, request, facts=None, **extra):
+    from persistence.authority.admissions import AdmissionFacts
+    return store.admissions.admit(epoch=epoch, principal_id="p", session_id="s", request_id=request, payload={"text": request},
+                                  facts=facts and AdmissionFacts(facts), **extra)[0]
+
+
+def _say(store, role, text, **fields):
+    from persistence.conversation.messages import NewMessage
+    return int(store.messages.append(SessionId("s"), NewMessage(role=role, content=text, **fields)))
+
+
+def _settle(store, epoch, claim, outcome="completed", **extra):
+    return store.admissions.settle(epoch=epoch, admission_id=claim.admission_id, generation=claim.generation,
+                                   outcome=outcome, result={}, **extra)
+
+
+def test_a_claim_begins_one_turn_and_its_return_takes_it_back(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = _session(store)
+    _admit(store, epoch, "first"), _admit(store, epoch, "second")
+    rows = [row.admission_id for row in store.admissions.list(session_id="s")]
+    claim = store.admissions.claim(epoch=epoch, session_id="s", head=rows[0], batch=(rows[1],), turn_cause="person")
+    turn = store.turn_facts.get(claim.turn_id)
+    assert (turn.head_admission_id, turn.cause, turn.owner_epoch, turn.generation, turn.ended_at) == (
+        rows[0], "person", epoch, claim.generation, None)
+    assert claim.batch[0].turn_id is None
+    store.admissions.return_claim(epoch=epoch, admission_id=claim.admission_id, generation=claim.generation,
+                                  queued_owner_epoch=claim.queued_owner_epoch,
+                                  batch={rows[1]: claim.batch[0].queued_owner_epoch})
+    assert store.turn_facts.get(claim.turn_id) is None
+    again = store.admissions.claim(epoch=epoch, session_id="s", turn_cause="person")
+    assert again.turn_id != claim.turn_id and store.turn_facts.get(again.turn_id) is not None
+
+
+def test_a_claim_without_a_cause_records_nothing_and_a_wrong_one_claims_nothing(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = _session(store)
+    _admit(store, epoch, "first")
+    with pytest.raises(PersistenceError, match="invalid_params"):
+        store.admissions.claim(epoch=epoch, session_id="s", turn_cause="nobody")
+    claim = store.admissions.claim(epoch=epoch, session_id="s")
+    assert claim.turn_id is None
+    _settle(store, epoch, claim)
+    assert store.turn_facts.cut(before_epoch=epoch + 1) == []
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "interrupted"])
+def test_settlement_ends_the_turn_with_its_question_and_reply(backend, scope_a, outcome):
+    store = backend.open(scope_a)
+    epoch = _session(store)
+    _say(store, "user", "earlier"), _say(store, "assistant", "earlier reply")
+    _admit(store, epoch, "ask")
+    claim = store.admissions.claim(epoch=epoch, session_id="s", turn_cause="person")
+    _say(store, "user", "overheard", observed=True)
+    asked = _say(store, "user", "ask")
+    _say(store, "assistant", "", tool_calls=({"id": "c", "type": "function", "function": {"name": "t", "arguments": "{}"}},))
+    _say(store, "tool", "done", tool_call_id="c")
+    replied = _say(store, "assistant", "answer")
+    _settle(store, epoch, claim, outcome)
+    turn = store.turn_facts.get(claim.turn_id)
+    assert (turn.user_row, turn.reply_row) == (asked, replied if outcome == "completed" else None)
+    assert turn.ended_at is not None
+
+
+def test_the_rows_a_caller_names_win_and_a_compacted_turn_names_none_itself(backend, scope_a):
+    from persistence.authority.admissions import TurnRows
+    store = backend.open(scope_a)
+    epoch = _session(store)
+    for request, known, expected in (("a", TurnRows(901, 902), (901, 902)), ("b", None, (None, None))):
+        _admit(store, epoch, request)
+        claim = store.admissions.claim(epoch=epoch, session_id="s", turn_cause="person")
+        _say(store, "user", "summary of before", compressed_summary=True)
+        _say(store, "user", request), _say(store, "assistant", "answer")
+        _settle(store, epoch, claim, **({"turn_rows": known} if known else {}))
+        turn = store.turn_facts.get(claim.turn_id)
+        assert (turn.user_row, turn.reply_row) == expected and turn.ended_at is not None
+
+
+def test_a_discarded_lost_turn_ends_too(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = _session(store)
+    _admit(store, epoch, "lost")
+    claim = store.admissions.claim(epoch=epoch, session_id="s", turn_cause="person")
+    asked = _say(store, "user", "lost")
+    after = store.runtime.begin_epoch(instance_id="next")
+    store.admissions.recover(epoch=after)
+    assert [turn.turn_id for turn in store.turn_facts.cut(before_epoch=after)] == [claim.turn_id]
+    store.admissions.resolve_unknown(epoch=after, admission_id=claim.admission_id, generation=claim.generation)
+    turn = store.turn_facts.get(claim.turn_id)
+    assert (turn.user_row, turn.reply_row) == (asked, None) and turn.ended_at is not None
+    assert store.turn_facts.cut(before_epoch=after) == []
+
+
+def test_a_completion_still_folds_when_a_person_wrote_after_it(backend, scope_a):
+    from persistence.authority.admissions import QueuedFold
+    store = backend.open(scope_a)
+    epoch = _session(store)
+    done = _admit(store, epoch, "done-1", "wake")
+    _admit(store, epoch, "hello", "person")
+    batch = _admit(store, epoch, "done-1+2", "wake", fold=QueuedFold(done.admission_id, frozenset()))
+    assert store.admissions.get(admission_id=done.admission_id).outcome == "cancelled"
+    _admit(store, epoch, "later wake", "wake")
+    with pytest.raises(PersistenceError, match="stale_generation"):
+        _admit(store, epoch, "done-1+2+3", "wake", fold=QueuedFold(batch.admission_id, frozenset()))
+    ran = []
+    while claim := store.admissions.claim(epoch=epoch, session_id="s"):
+        ran.append(claim.request_id)
+        _settle(store, epoch, claim)
+    assert ran == ["hello", "done-1+2", "later wake"]
+
+
+def test_a_returned_wake_beside_a_newer_one_waits_and_the_next_admit_replaces_both(backend, scope_a):
+    """A return undoes its claim exactly, so two rows of one key can wait. Both were accepted and neither ran, so
+    neither may vanish while an owner is stopping; the next wake for the key replaces the two."""
+    from persistence.authority.admissions import AdmissionFacts, AdmissionHold
+    store = backend.open(scope_a)
+    epoch = _session(store)
+
+    def wake(request):
+        decision = AdmissionHold()
+        row = store.admissions.admit(epoch=epoch, principal_id="p", session_id="s", request_id=request, payload={"text": request},
+                                     facts=AdmissionFacts("wake", "kanban", "card:t_1"), hold_result=decision)[0]
+        return row.admission_id, decision.coalesced
+    first, _ = wake("first")
+    claim = store.admissions.claim(epoch=epoch, session_id="s")
+    second, replaced = wake("second")
+    assert replaced == ()
+    store.admissions.return_claim(epoch=epoch, admission_id=first, generation=claim.generation,
+                                  queued_owner_epoch=claim.queued_owner_epoch)
+    assert {row.admission_id for row in store.admissions.list(session_id="s")} == {first, second}
+    third, replaced = wake("third")
+    assert set(replaced) == {first, second}
+    assert [row.admission_id for row in store.admissions.list(session_id="s")] == [third]
+
+
+def test_a_record_that_cannot_be_written_loses_only_itself(backend, scope_a):
+    store = backend.open(scope_a)
+    if not store.capabilities.physical_admin:
+        pytest.skip("a statement fails only in a real database")
+    epoch = _session(store)
+
+    def refuse(verb, table):
+        store.holder()._execute_write(lambda conn: conn.execute(
+            f"CREATE TRIGGER no_{table} BEFORE {verb} ON {table} BEGIN SELECT RAISE(ABORT, 'refused'); END"))
+    refuse("INSERT", "admission_facts")
+    _admit(store, epoch, "kept", "person")
+    assert [row.author_kind for row in store.admissions.list(session_id="s")] == [None]
+    claim = store.admissions.claim(epoch=epoch, session_id="s", turn_cause="person")
+    refuse("UPDATE", "turn_facts")
+    assert _settle(store, epoch, claim).status == "terminal"
+    assert store.turn_facts.get(claim.turn_id).ended_at is None

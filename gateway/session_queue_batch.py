@@ -208,6 +208,7 @@ def _refresh_resumes(authority, store, ref, rows):
 async def claim_ready(authority, store, ref, live, prepared, batch):
     """Claim precisely the validated snapshot, or ask the pump to retry."""
     from gateway.session_authority import admission_row
+    from gateway.session_results import turn_cause
     from gateway.session_runtime_workers import tracked_write
     resumes = prepared and any(r['payload'].get('cli_turn_v1', {}).get('goal_resume') for r in batch or [prepared])
     if resumes:
@@ -245,7 +246,10 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
                        submission_ids=prepared['submission_ids'])
         return authority._stamp_claim(ref, live, row)
     followers = (prepared or {}).get('batch_ids', ())
-    return await tracked_write(authority, lambda: store.admissions.claim(
-        epoch=authority.epoch, session_id=ref.session_id, gate=authority.gate_refusal(), head=head,
-        **({'batch': followers} if followers else {})),
-        then=stamp, runner=store.aio.call)
+
+    def claim():
+        cause = turn_cause(store, batch or ([prepared] if prepared else []))
+        return store.admissions.claim(
+            epoch=authority.epoch, session_id=ref.session_id, gate=authority.gate_refusal(), head=head,
+            **({'batch': followers} if followers else {}), **({'turn_cause': cause} if cause else {}))
+    return await tracked_write(authority, claim, then=stamp, runner=store.aio.call)

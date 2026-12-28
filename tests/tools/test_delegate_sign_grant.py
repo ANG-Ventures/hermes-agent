@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent import execution
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_sign_grants as ksg
 from tools import delegate_tool_sign_grant as dsg
@@ -77,6 +78,7 @@ def test_mint_refusals_write_no_grant(board, monkeypatch, case):
         monkeypatch.setattr("hermes_cli.kanban_identity.operator_label_proven", lambda name: False)
     if case == "worker":
         monkeypatch.setenv("HERMES_KANBAN_TASK", "t_deadbeef")
+        monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())  # as every entry point does at start
     with pytest.raises(dsg.SignGrantError):
         dsg.mint_for_child(task, child, parent)
     with kb.connect_closing() as conn:

@@ -6,9 +6,10 @@ import secrets
 import time
 from dataclasses import replace
 
-from persistence.authority.admissions import QueuedRow, moved_places, overtakes_hold, stand_in
+from persistence.authority.admissions import QueuedRow, TurnRows, moved_places, overtakes_hold, stand_in
 from persistence.core.errors import PermanentStoreError
 from persistence.gateway.turn_facts import TurnFacts
+from session_rules.turns import FAILED_TURN_DISPLAY_KIND
 
 from .._authority import authority_state
 from ..authority import admissions_rows as admission_rows
@@ -55,10 +56,15 @@ def join_key(tables, authority, session_id, key, before):
 
 
 def begin(tx, *, session_id, head_admission_id, owner_epoch, generation, cause, resume_of=None):
-    turns = tx.scope.setdefault('turn_facts', {})
-    if any((row.session_id, row.owner_epoch, row.generation) == (session_id, owner_epoch, generation)
-           for row in turns.values()):
-        raise PermanentStoreError('duplicate turn')
+    return start_turn(tx.scope, session_id=session_id, head_admission_id=head_admission_id, owner_epoch=owner_epoch,
+                      generation=generation, cause=cause, resume_of=resume_of)
+
+
+def start_turn(tables, *, session_id, head_admission_id, owner_epoch, generation, cause, resume_of=None):
+    turns = tables.setdefault('turn_facts', {})
+    for old in [row.turn_id for row in turns.values()
+                if (row.session_id, row.owner_epoch, row.generation) == (session_id, owner_epoch, generation)]:
+        del turns[old]
     turn_id = 'trn_' + secrets.token_hex(8)
     previous = turns.get(resume_of)
     turns[turn_id] = TurnFacts(turn_id, session_id, head_admission_id, owner_epoch, generation, cause,
@@ -72,6 +78,34 @@ def discard(tx, *, turn_id):
         return False
     del turns[turn_id]
     return True
+
+
+def open_turn(tables, row):
+    """The unfinished turn of *row*'s execution, by session and generation."""
+    found = [turn for turn in tables.get('turn_facts', {}).values() if turn.ended_at is None
+             and (turn.session_id, turn.generation) == (row['target_session_id'], row['generation'])]
+    return max(found, key=lambda turn: turn.owner_epoch, default=None)
+
+
+def drop_open_turn(tables, row):
+    if (turn := open_turn(tables, row)) is not None:
+        del tables['turn_facts'][turn.turn_id]
+
+
+def end_open_turn(tables, row, outcome, known, target):
+    turn = open_turn(tables, row)
+    if turn is None:
+        return
+    user, reply = known or TurnRows()
+    transcript = tables.get('messages', {}).get('transcripts', {}).get(target)
+    written = [r for r in (transcript.active() if transcript is not None else ()) if r.id > row['transcript_mark']]
+    if not any(getattr(r.message, 'compressed_summary', False) for r in written):
+        if user is None:
+            user = min((r.id for r in written if r.message.role == 'user' and not r.message.observed), default=None)
+        if reply is None and outcome == 'completed':
+            reply = max((r.id for r in written if r.message.role == 'assistant' and not r.message.tool_calls
+                         and r.message.display_kind != FAILED_TURN_DISPLAY_KIND), default=None)
+    tables['turn_facts'][turn.turn_id] = replace(turn, user_row=user, reply_row=reply, ended_at=time.time())
 
 
 class InMemoryTurnFacts:
@@ -121,7 +155,12 @@ class InMemoryTurnFacts:
 
     def cut(self, *, before_epoch):
         turns = self._tables().get('turn_facts', {}).values()
-        return sorted((row for row in turns if row.ended_at is None and row.owner_epoch < before_epoch),
+        admissions = authority_state(self._store, self._store.scope).snapshot['admissions']
+
+        def running(turn):
+            head = admissions.get(turn.head_admission_id) or {'status': None}
+            return head['status'] == 'started' and head['owner_epoch'] >= before_epoch
+        return sorted((row for row in turns if row.ended_at is None and row.owner_epoch < before_epoch and not running(row)),
                       key=lambda row: (row.started_at, row.turn_id))
 
 
