@@ -329,8 +329,11 @@ class HostSpec:
     # studio-arm): admission reads THAT host's sample (sample_for), and v1 cpu_saturable is inherited from it
     pressure_from: Optional[str] = None
     # a pressure_from guest is DEFAULT-DENY (Prism ae77b59991cb, t_59943ed5 r7): eligible only for the consumers its
-    # row names with ``eligible: true``; every other consumer is closed for it (``closed:guest-not-enrolled``)
+    # row names with ``eligible: true``; every other consumer is closed for it: ``closed:guest-not-eligible`` when its
+    # row says ``eligible: false`` (the owner's closure), ``closed:guest-not-enrolled`` when it has no such row
     enrolled: frozenset = frozenset()
+    # {consumer: card id or ""} for every row that says ``eligible: false``; the id is the first one in _ceiling_reason
+    not_eligible: Mapping[str, str] = dataclasses.field(default_factory=dict)
     # a pressure_from guest's OWN size in CPUs (its VM: OrbStack studio-arm is 12 vCPU while it is judged on the
     # Studio's 24P/32T): a discovered hardware fact only. It is no longer a cap (t_31911eb0): the guest's measured use
     # is fleet use, bounded by hosts.<id>.fleet_cap inside admission.admit().
@@ -457,6 +460,12 @@ def _eligible_errors(hid, c, cv) -> List[str]:
         elif cv["allocd"] not in ("armed", "spawn-only"):
             errs.append(f"hosts.{hid}.consumers.{c}.allocd must be armed|spawn-only")
     return errs
+
+
+def _closing_card(cv: Mapping) -> str:
+    """The card id an ``eligible: false`` row names first in its ``_ceiling_reason``, or ""."""
+    m = re.search(r"\bt_[0-9a-f]{8}\b", str(cv.get("_ceiling_reason") or ""))
+    return m.group(0) if m else ""
 
 
 LEGACY_COUNT_KEY = "slots"   # slots-vocab: allow dual reader for one deploy cycle (t_21a7ace3), then removed
@@ -985,6 +994,8 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
             serving_policy=h.get("serving_policy"),
             enrolled=frozenset(c for c, v in h["consumers"].items()
                                if isinstance(v, dict) and v.get("eligible") is True),
+            not_eligible={c: _closing_card(v) for c, v in h["consumers"].items()
+                          if isinstance(v, dict) and v.get("eligible") is False},
             ramp_cpus=tuple((job_class_for(c), float(v["ramp_cpus"])) for c, v in h["consumers"].items()
                             if isinstance(v, dict) and _num(v.get("ramp_cpus")) and v["ramp_cpus"] >= 0),
             fleet_cap=tuple(sorted((h.get("fleet_cap") or {}).items())), managed_only=_admitted_to_no_work(h),
@@ -1373,6 +1384,8 @@ def policy_refusal(spec: HostSpec, consumer: str, excluded: Optional[str], admit
     if spec.managed_only:
         return "closed:managed-only"
     if spec.pressure_from and consumer not in spec.enrolled:
+        if consumer in spec.not_eligible:
+            return f"closed:guest-not-eligible {spec.not_eligible[consumer]}".rstrip()
         return "closed:guest-not-enrolled"
     ceiling = spec.ceiling_for(consumer)
     if ceiling is not None and ceiling <= 0:
