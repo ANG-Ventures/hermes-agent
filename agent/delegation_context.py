@@ -16,7 +16,7 @@ from contextvars import ContextVar, Token
 from typing import Callable, Iterator, Mapping, MutableMapping, TypeVar, overload
 
 from agent import execution
-from hermes_constants import KANBAN_ENV_KEYS
+from hermes_constants import DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS
 from hermes_scope import _STATE as _SCOPE_STATE, current_state
 
 _log = logging.getLogger(__name__)
@@ -34,8 +34,6 @@ _DELEGATION_ROOT: ContextVar[str] = ContextVar("hermes_delegation_root", default
 # child session id -> tree root, written by the builder (see register_delegation_root).
 _ROOT_BY_CHILD: dict[str, str] = {}
 _ROOT_BY_CHILD_LOCK = threading.Lock()  # builders of different sessions run at once
-
-DELEGATED_CHILD_ENV_MARKER = "HERMES_DELEGATED_CHILD_CONTEXT"
 
 # Records WHICH process the dispatcher's Kanban grant belongs to. See
 # ``owns_kanban_worker_authority`` — this is the anchor that makes worker

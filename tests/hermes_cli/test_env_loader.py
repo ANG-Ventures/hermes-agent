@@ -680,6 +680,24 @@ def test_a_dotenv_never_replaces_the_card_a_process_was_given(tmp_path, monkeypa
         assert os.environ["HERMES_KANBAN_STOP_NUDGE"] == "0"  # a setting nobody gave it still comes from the file
 
 
+def test_a_dotenv_never_blanks_the_delegated_child_marker(tmp_path, monkeypatch):
+    """A child below a card with no card of its own stays marked, so its board path stays the one it was given."""
+    from hermes_cli import config as cfg
+
+    given = {"HERMES_DELEGATED_CHILD_CONTEXT": "1", "HERMES_KANBAN_DB": "/board-1.db"}
+    (tmp_path / ".env").write_text(
+        "HERMES_DELEGATED_CHILD_CONTEXT=\nHERMES_KANBAN_DB=/board-2.db\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    for name, value in given.items():
+        monkeypatch.setenv(name, value)
+    load = lambda: load_hermes_dotenv(hermes_home=tmp_path)  # noqa: E731
+    for step in (load, load, cfg.reload_env):  # the second load is the one that used to move the board
+        cfg.invalidate_env_cache()
+        step()
+        assert {name: os.environ.get(name) for name in given} == given
+
+
 def test_without_a_card_a_dotenv_board_path_still_wins_over_the_shell(tmp_path, monkeypatch):
     (tmp_path / ".env").write_text("HERMES_KANBAN_DB=/from-dotenv.db\n", encoding="utf-8")
     for name in ("HERMES_KANBAN_TASK", "HERMES_DELEGATED_CHILD_CONTEXT"):
