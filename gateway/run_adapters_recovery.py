@@ -631,7 +631,12 @@ class GatewaySecondaryReconnectMixin:
                 "[MULTIPLEX] Profile '%s': skipping platform '%s' - adapter creation returned None",
                 profile_name, pv,
             )
-        self._mark_adapter_unavailable(f"{profile_name}:{pv}", platform, retrying=heals, needs_attention=True)
+        from gateway.run import _profile_runtime_scope
+        # The hint reads this profile's failed plugin loads. The retry is queued outside: its task copies the context.
+        with self._scope_or_null(  # ty: ignore[missing-attribute]
+                functools.partial(_profile_runtime_scope, hydrate_secrets=False),
+                self._routed_profile_home(profile_name)):  # ty: ignore[missing-attribute]
+            self._mark_adapter_unavailable(f"{profile_name}:{pv}", platform, retrying=heals, needs_attention=True)
         if heals:
             self._schedule_secondary_profile_startup_reconnect(profile_name, platform, None)
 

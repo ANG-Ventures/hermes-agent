@@ -139,10 +139,10 @@ def test_a_deploy_alone_restarts_no_bundled_adapter(bundled, tmp_path, monkeypat
     asyncio.run(scenario())
 
 
-def _status() -> str:
+def _status(key: str = _NAME) -> str:
     from gateway.status import flush_runtime_status, read_runtime_status
     assert flush_runtime_status(timeout=10)
-    return read_runtime_status()["platforms"][_NAME]["error_message"]
+    return read_runtime_status()["platforms"][key]["error_message"]
 
 
 @pytest.mark.parametrize("deployed", [False, True])
@@ -189,3 +189,23 @@ def test_a_load_that_failed_for_another_reason_keeps_the_generic_status(bundled,
     asyncio.run(scenario())
     assert _status() == (f"No adapter available for enabled {_NAME}; check the plugin, dependencies, and "
                          "credentials. Retrying in the background.")
+
+
+def test_a_secondary_profile_refused_after_a_deploy_says_restart_from_its_first_status(bundled, tmp_path, monkeypatch):
+    """Plugin managers are per profile: the launch profile, with the platform off, holds no failed load to read."""
+    reviewer = tmp_path / "home" / "profiles" / "reviewer"
+    reviewer.mkdir(parents=True)
+    (reviewer / ".env").write_text("", encoding="utf-8")
+    _configure(reviewer, enabled="[]")
+    _configure(tmp_path / "home", enabled="[]", platform_on=False)
+    monkeypatch.setattr("hermes_cli.profiles.get_profile_dir", lambda _name: reviewer)
+
+    async def scenario():
+        runner = await _boot(tmp_path / "home")
+        _deploy(bundled, "v2")
+        _move_checkout(monkeypatch)
+        monkeypatch.setattr(runner, "_schedule_secondary_profile_startup_reconnect", lambda *_a: None)
+        await runner._start_one_profile_adapters("reviewer", reviewer, {})
+
+    asyncio.run(scenario())
+    assert _status(f"reviewer:{_NAME}").startswith(f"restart the gateway to load {_NAME}: ")
