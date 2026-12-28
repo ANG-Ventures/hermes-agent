@@ -20,7 +20,7 @@ import threading
 import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
-from tests.gateway.test_worker_compression_admission import rotating_pythonpath
+from tests.gateway.fixtures.rotating_compaction import rotating_pythonpath
 from tests.waiting import async_wait_until
 
 FOLLOWERS = ('FOLLOWER_1', 'FOLLOWER_2', 'FOLLOWER_3')
@@ -95,15 +95,15 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
         'auxiliary': {'title_generation': {'enabled': False},
                       'compression': {'provider': 'custom', 'model': 'summary', 'base_url': url}},
         'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'threshold_tokens': 12000,
-                        'threshold': 0.5},
+                        'threshold': 0.5, 'in_place': False},
         'platform_toolsets': {'cli': []}}))
     (home / 'models_dev_cache.json').write_text(json.dumps({'custom': {'id': 'custom', 'models': {
         name: {'id': name, 'name': name, 'limit': {'context': 64000 if name == 'original' else 1000000,
                                                  'output': 1000}}
         for name in ('original', 'summary')}}}))
     env = child_env() | dict(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
-                             PYTHONPATH=rotating_pythonpath(tmp_path, root), OPENAI_API_KEY='loopback-only',
-                             OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
+                             PYTHONPATH=rotating_pythonpath(tmp_path, root), OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url,
+                             PYTHONUNBUFFERED='1')
 
     def rows(sql, args=()):
         with closing(sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True)) as db:

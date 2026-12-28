@@ -40,7 +40,7 @@ from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, fetch_model_metadata
 from agent.native_compaction import native_compaction_settings, resolve_native_compaction_capabilities
 from agent.process_transport import is_local_server
 from agent.agent_init_ollama import _clamp_compressor_to_ollama_num_ctx, _configure_ollama_num_ctx
-from agent.agent_init_compression_notice import _emit_compression_summary
+from agent.agent_init_compression_notice import _emit_compression_summary, refuse_compaction_rotation
 from agent.primary_runtime_snapshot import _snapshot_primary_runtime
 from agent.process_bootstrap import _install_safe_stdio
 from agent.subdirectory_hints import SubdirectoryHintTracker
@@ -1467,27 +1467,6 @@ def _codex_app_server_auto(cfg: dict[str, Any]) -> str:
     return app_server_auto
 
 
-_rotation_refused_profiles: set[str] = set()
-_rotation_refused_lock = threading.Lock()
-
-
-def _refuse_compaction_rotation(cfg: dict[str, Any]) -> bool:
-    """``compression.in_place`` as this fork honors it: always True. A compaction that starts a new
-    session leaves cards, wakes and processes holding a dead session id, so a false value is refused
-    with one error per profile and process (one process can serve several profiles)."""
-    if not is_truthy_value(cfg.get("in_place"), default=True):
-        from hermes_cli.profiles import get_active_profile_name
-        profile = get_active_profile_name()
-        with _rotation_refused_lock:
-            first = profile not in _rotation_refused_profiles
-            _rotation_refused_profiles.add(profile)
-        if first:
-            logger.error(
-                "compression.in_place: false in profile %r is refused: compaction would end the session and "
-                "start a new one. Compacting in place; remove the setting from config.yaml.", profile)
-    return True
-
-
 def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
     """Parse the ``compression`` section. Defaults here MUST match DEFAULT_CONFIG."""
     cfg = _cfg_dict(_agent_cfg, "compression")
@@ -1558,7 +1537,7 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         checkpoint_required=checkpoint_required,
         # In-place compaction: no session-id rotation. default=True MUST match DEFAULT_CONFIG
         # (a False default flipped agents into rotation mode when the key was omitted).
-        in_place=_refuse_compaction_rotation(cfg),
+        in_place=refuse_compaction_rotation(cfg),
         # Opt-in: micro-compaction rewrites sent history per turn (breaks the cache prefix).
         micro_compact=is_truthy_value(cfg.get("micro_compact"), default=False),
         # Pass cadence in completed turns; each pass costs one prompt-cache break (>= 1).
