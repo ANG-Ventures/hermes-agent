@@ -505,20 +505,21 @@ def scrub(staged_root: Path, *, what: str = "export") -> None:
     staged_root = Path(staged_root)
     for dirpath, dirnames, filenames in os.walk(staged_root, followlinks=False):
         here = Path(dirpath)
-        drops = what == "export" and pair_home((*here.relative_to(staged_root).parts, JOBS_NAME)) is not None
+        where = here.relative_to(staged_root)
+        drops = what == "export" and pair_home((*where.parts, JOBS_NAME)) is not None
         if here.name == CRON_DIR and RETIRED_NAME in filenames:
             try:
                 _refuse_unsettled_retired_file(here, dropped=drops)
             except PairRefused as exc:
-                raise PairRefused(f"refusing {what}: {here.relative_to(staged_root)}: {exc}") from exc
+                raise PairRefused(f"refusing {what}: {where}: {exc}") from exc
         if here.name == CRON_DIR and DB_NAME in filenames and not (here / DB_NAME).is_symlink():
             try:
                 folded = _rs.fold_staged_copy(here)
             except _rs.RetiredJobsNotPortable as exc:
-                raise PairRefused(f"refusing {what}: {here.relative_to(staged_root)}: {exc}; {_KEPT_HINT}") from exc
+                raise PairRefused(f"refusing {what}: {where}: {exc}; {_KEPT_HINT}") from exc
             if not folded:
                 raise PairRefused(
-                    f"refusing {what}: {here.relative_to(staged_root)} has a {DB_NAME} that "
+                    f"refusing {what}: {where} has a {DB_NAME} that "
                     "cannot be folded in full into readable jobs.json definitions (the database "
                     "would ship unscrubbed); repair cron/jobs.json or run `hermes cron "
                     "runtime-export --to-json --retire` first")
