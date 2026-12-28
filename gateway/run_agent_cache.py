@@ -30,6 +30,7 @@ from gateway.session_prompt_pin import PROMPT_PIN_VERSION, sanitize_prompt_pin
 from hermes_cli.config import DEFAULT_CONFIG, cfg_get
 from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
 from hermes_cli.observability.shared_metrics_busy import observe_running_chats
+from utils.urls import is_unrouted_base_url
 
 
 def _default_pool_snapshot() -> str:
@@ -223,7 +224,11 @@ class GatewayAgentCacheMixin:
         from gateway.run import SessionRouteUnavailableError
         from gateway.run_turn_prepare import resolve_override_runtime_kwargs
         store = getattr(self, "session_store", None)
-        if self._session_model_override(session_key) is not None or store is None:
+        live = self._session_model_override(session_key)
+        if live is not None:
+            self._refresh_unrouted_override(session_key, live)
+            return
+        if store is None:
             return
         unavailable = getattr(self, "_session_model_override_unavailable", None)
         if unavailable is None:
@@ -298,6 +303,29 @@ class GatewayAgentCacheMixin:
             "Rehydrated persisted /model override for session=%s: model=%s provider=%s",
             session_key, override.get("model"), provider or "",
         )
+
+    @staticmethod
+    def _refresh_unrouted_override(session_key: str, override: dict) -> None:
+        """Resolve an in-memory override again when its lane had no address at switch time (``/model`` during
+        an outage keeps the refusal address with a key, so every later turn would reuse it). While the lane
+        still has none, the override keeps the refusal address: an empty one lets the SDK use the vendor's."""
+        if not is_unrouted_base_url(override.get("base_url")) or not override.get("provider"):
+            return
+        from gateway.run_turn_prepare import resolve_override_runtime_kwargs
+        try:
+            runtime = resolve_override_runtime_kwargs(override["provider"], override.get("model"), None)
+        except Exception:
+            logger.debug("Route of session=%s provider=%s is still unresolvable",
+                         session_key, override["provider"], exc_info=True)
+            return
+        if not runtime.get("base_url") or is_unrouted_base_url(runtime["base_url"]):
+            return
+        override.update({k: runtime.get(k) for k in (
+            "base_url", "api_key", "api_mode", "credential_pool", "requested_provider", "max_tokens")})
+        override["request_overrides"] = dict(runtime.get("request_overrides") or {})
+        override["capabilities"] = dict(runtime.get("capabilities") or {})
+        logger.info("Session /model override re-resolved, its lane has an address again: session=%s provider=%s",
+                    session_key, override["provider"])
 
     def _apply_session_model_override(self, session_key: str, model: str, runtime_kwargs: dict) -> tuple:
         """Apply /model session overrides (precedence over config.yaml defaults; ``None`` fields skipped
