@@ -102,6 +102,7 @@ TABLE_REL = Path("config") / "fleet-hosts.json"
 KINDS_REL = Path("state") / "fleet-pause" / "kinds.json"
 CONSUMER_KIND = work_estimate.CONSUMER_KIND   # consumer -> work kind; re-exported for callers
 RESERVATIONS_REL = Path("var") / "placement" / "headroom-reservations.json"
+LEASES_REL = Path("var") / "placement" / "leases.json"     # who holds a named lock (allocd /lease); no capacity
 ADMISSIONS_REL = Path("var") / "placement" / "admissions.jsonl"
 # Utilization admission (t_dc960eab R2 / t_da6f84f7; Ace 2026-10-18 14:33 / 15:5x): the kill switch is config.yaml
 # ``kanban.admission: utilization|legacy`` (read per call, mtime-cached); absent / unreadable / anything else = legacy,
@@ -424,7 +425,7 @@ class HostTable:
         return Footprint(**{k: float(v) for k, v in vals.items()})
 
 
-COORDINATION_HOST = "_fleet"   # allocd /lease fence rows (prism-portable R-4): zero need, never a work admission
+COORDINATION_HOST = "_fleet"   # where a /lease lock was a ledger row before LEASES_REL (D6-16): never a work admission
 MAX_CEILING = 1000   # prism-portable R-2 (t_24b005e5), = prism_pool_members.SAFETY_STOP and the prism-router registry ceiling (#823): the router's upper bound; an eligible row without a ceiling
 
 
@@ -2889,7 +2890,8 @@ def ledger_leases(path=None, *, now: Optional[float] = None, table: Optional[Hos
                                   gpu_mib=float(row.get("gpu_mb") or 0.0), source="lease")
         out.append(admission.Lease(host=host, job_class=str(row.get("job_class") or job_class_for(row["consumer"])), need=need,
                                    at=float(row["at"]) if _num(row.get("at")) else float("inf"),
-                                   job_id=row.get("job_id"), consumer=row["consumer"], **_commit_fields(row),
+                                   job_id=row.get("job_id"), consumer=row["consumer"], unit_id=row_unit_id(row),
+                                   **_commit_fields(row),
                                    **_growth_fields(row)))
     return out
 
@@ -3314,7 +3316,7 @@ def _growth_fields(row: Mapping) -> dict:
 
 def _counts_as_admission(row: Mapping) -> bool:
     """A growth row is a statement about running work, not a start: no consumer ceiling counts it."""
-    return row.get("job_class") != GROWTH_CLASS
+    return row_kind(row) != "ci-growth"
 
 
 def ci_growth_publish(host: str, owner: str, report: Mapping, *, recv_at: float, now: Optional[float] = None,
@@ -3432,8 +3434,8 @@ class StartRefConflict(PlacementError):
 
 # ── what a row is, and how far its job got (t_bc0b70f2, ontology D6-15) ───────────────────────────────────────────
 # Every new row carries kind, unit_id, ordered, work_kind, phase, phase_at and start_ref (row_fields). They are written
-# beside the old text (job_id, job_class); no decision reads them yet. A row without them (written before this, or by an
-# older copy of this module) is read by the old rule: row_kind() and phase "booked".
+# beside the old text (job_id, job_class). A row without them (written before this, or by an older copy of this module)
+# is read by the old rule, _untyped_row(), and has phase "booked".
 # ADDING A KIND OR A PHASE: a value a reader does not know is a LedgerError, and ONE such row stops the whole ledger
 # (every admit, renew and release). So a new value may be WRITTEN only after EVERY reader runs a module that knows it:
 # allocd, hermes-agent's vendored copy and the installed fleet_admission package.
@@ -3450,16 +3452,18 @@ def row_fields(kind: str, consumer: str, *, now: float, unit_id: Optional[str] =
 
 
 def row_kind(row: Mapping) -> str:
-    """The row's kind; for a row without one, the rule its text was told apart by before."""
-    if "kind" in row:
-        return row["kind"]
-    if row.get("job_class") == COMMIT_CLASS:
-        return "vm-commit"
-    if row.get("job_class") == GROWTH_CLASS:
-        return "ci-growth"
-    if _is_edit_row(row):
-        return "edit-hold"
-    return "start" if str(row.get("job_id") or "").startswith('["door",') else "capacity"
+    return row["kind"] if "kind" in row else _untyped_row(row)[0]
+
+
+def row_unit_id(row: Mapping) -> Optional[str]:
+    """The door unit a ``start`` row let start, else None."""
+    return row.get("unit_id") if "kind" in row else _untyped_row(row)[1]
+
+
+def start_row(rows: Iterable[Mapping], consumer: str, unit_id: str, now: float) -> Optional[Mapping]:
+    """The live row under which the start door let ``consumer``'s unit start, else None."""
+    return next((r for r in rows if r.get("consumer") == consumer and row_kind(r) == "start"
+                 and row_unit_id(r) == unit_id and _row_live(r, now)), None)
 
 
 def row_phase(row: Mapping) -> str:
@@ -3535,11 +3539,12 @@ def _locked(path: Path, timeout_s: Optional[float] = None, *, root=None):
         finally:
             fcntl.flock(fh, fcntl.LOCK_UN)
             # t_1d801469: name the holder (route, consumer, caller, pid) of every long hold, in any process
-            _durability()._note_hold("ledger_flock", Path(path).absolute().parent / "flock-holds.jsonl",
+            _durability()._note_hold("lease_flock" if path.name == LEASES_REL.name else "ledger_flock",
+                                     Path(path).absolute().parent / "flock-holds.jsonl",
                                      t_held - t_wait, time.monotonic() - t_held)
 
 
-def _read_ledger(path: Path) -> dict:
+def _read_ledger(path: Path, row_error=None) -> dict:
     """The ledger document. A MISSING file is an empty ledger; anything else that fails is LedgerError (a
     reserve()/release() must never replace a ledger it could not read: that drops live reservations)."""
     try:
@@ -3547,7 +3552,7 @@ def _read_ledger(path: Path) -> dict:
         text = (bound / path.name).read_text() if bound is not None else path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {"schema": SCHEMA, "rows": []}
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise LedgerError(f"{path}: unreadable: {exc}") from exc
     try:
         doc = json.loads(text)
@@ -3556,7 +3561,7 @@ def _read_ledger(path: Path) -> dict:
     if not isinstance(doc, dict) or not isinstance(doc.get("rows"), list):
         raise LedgerError(f"{path}: not a ledger document")
     for i, row in enumerate(doc["rows"]):
-        bad = _ledger_row_error(row)
+        bad = (row_error or _ledger_row_error)(row)
         if bad:
             # a malformed row is never read as expired: that would drop it on the next write (Prism 61a946fa)
             raise LedgerError(f"{path}: rows[{i}]: {bad}")
@@ -3592,6 +3597,56 @@ def _ledger_row_error(row) -> str:
     if row.get("job_class") == GROWTH_CLASS:
         return _growth_error(row)       # t_ffdc1bd8: a growth row is charged from its reports, so they must parse
     return ""
+
+
+def _untyped_row(row: Mapping) -> tuple:
+    """(kind, unit_id) of a row written without ``kind``: the one place that still tells rows apart by their text."""
+    if row.get("job_class") == COMMIT_CLASS:
+        return "vm-commit", None
+    if row.get("job_class") == GROWTH_CLASS:
+        return "ci-growth", None
+    if _is_edit_row(row):
+        return "edit-hold", None
+    job = str(row.get("job_id") or "")
+    if not job.startswith('["door",'):
+        return "capacity", None
+    try:
+        v = json.loads(job)
+    except ValueError:
+        return "start", None
+    # the text alone is not trusted (t_1e5701d1, 598bc0706042): the row's consumer must be the owner it names
+    return "start", v[2] if len(v) == 3 and v[1] == row.get("consumer") and isinstance(v[2], str) else None
+
+
+# ── named locks (D6-16): who may act as the one router. LEASES_REL, one row per (consumer, name) {id, consumer, name,
+# holder, until}, written by allocd only, under its own flock and as durably as the ledger.
+ROUTER_ACTIVE = "router-active"      # the one lock name; in the ledger it was the row's job_class
+
+
+def leases_path() -> Path:
+    return fleet_root() / LEASES_REL
+
+
+def _lock_row_error(row) -> str:
+    if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k]
+                                            for k in ("id", "consumer", "name", "holder")):
+        return "id, consumer, name and holder must be non-empty strings"
+    return "" if _num(row.get("until")) else f"until must be a finite epoch number, not {row.get('until')!r}"
+
+
+def lock_rows(now: Optional[float]) -> List[dict]:
+    """Every live lock (``now`` None: the lapsed ones too). No file = none taken yet; a file that cannot be read is
+    LedgerError, never "free"."""
+    return [r for r in _read_ledger(leases_path(), _lock_row_error)["rows"] if now is None or _row_live(r, now)]
+
+
+def ledger_lock_rows(now: float) -> List[dict]:
+    """Every live lock still kept as a ``_fleet`` row of the ledger (before D6-16, or after its undo), as lock_rows().
+    An /admit booking may name that host and class too: a row that holds room is work, a lock held none."""
+    return [{"id": r["id"], "consumer": r["consumer"], "name": r.get("job_class"), "holder": r.get("job_id"),
+             "until": r["until"]} for r in _read_ledger(reservations_path())["rows"]
+            if r["host"] == COORDINATION_HOST and r.get("job_class") == ROUTER_ACTIVE and _row_live(r, now)
+            and not any(r.get(k) for k in FOOTPRINT_KEYS)]
 
 
 def _write_ledger(path: Path, doc: dict, *, root=None) -> None:
@@ -4036,7 +4091,8 @@ def restore_existing_unlocked(path: Path, authorized: Mapping, *, ttl_s: float, 
     # a tail kept past its end (its release line not journaled yet, t_1e5701d1) is neither a match nor booked
     # (Prism a9577c0dc758)
     matches = [r for r in rows if _row_live(r, now) and (r['id'] == authorized['id'] or (
-               r.get('consumer') == authorized['consumer'] and r.get('job_id') == authorized.get('job_id')))]
+               r['consumer'] == authorized['consumer'] and row_kind(r) == 'start'
+               and row_unit_id(r) == row_unit_id(authorized)))]
     if len(matches) > 1 or (matches and any(matches[0].get(k) != authorized.get(k)
             for k in ('id', 'host', 'consumer', 'job_id', 'threads', 'ram_gb', 'gpu_mb', 'scratch_gb'))):
         raise PlacementError('existing-work ledger identity conflict')

@@ -88,6 +88,7 @@ class Lease:
     growth_owner: Optional[str] = None   # the authenticated door identity (``ci@<host>``) whose door rows it covers
     # t_1e5701d1 (598bc0706042): the ledger row's consumer. A door row nets a growth item only when it is the owner's.
     consumer: Optional[str] = None
+    unit_id: Optional[str] = None        # the door unit this lease let start (the row's unit_id); None = not a door start
 
 
 @dataclasses.dataclass(frozen=True)
@@ -115,21 +116,6 @@ class GrowthReport:
 #: a_hi - this is the lower bound of a report's read time when the publication names no earlier receipt (cold start):
 #: two COMMIT_CLOCK_SKEW_S-style bounds (clock offset + transit, both assumed <= 5 s, the fleet's NTP assumption).
 GROWTH_SKEW_S = 10.0
-
-
-def _door_unit(job_id, owner: str, consumer: Optional[str] = None) -> Optional[str]:
-    """The door unit id of a ledger row booked by allocd's start door for ``owner`` (job_id
-    ``["door", owner, unit]``, consumer ``owner``), else None. The door books that shape under the owner's own token;
-    the job_id text alone is not trusted (t_1e5701d1, 598bc0706042): the row's consumer must be the owner too."""
-    if consumer != owner or not isinstance(job_id, str) or not job_id.startswith('["door",'):
-        return None
-    try:
-        v = json.loads(job_id)
-    except ValueError:
-        return None
-    if isinstance(v, list) and len(v) == 3 and v[0] == "door" and v[1] == owner and isinstance(v[2], str):
-        return v[2]
-    return None
 
 
 def growth_balance(le: "Lease", sample_at: Optional[float], doors: Mapping[str, tuple]) -> float:
@@ -437,10 +423,8 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
         for le in leases:
             if le.growth or le.commit_gb is not None:
                 continue
-            for o in owners:
-                unit = _door_unit(le.job_id, o, le.consumer)
-                if unit is not None:
-                    doors[o][unit] = (le.at, float(le.need.ram_gb) if owes_ram(le) else 0.0)
+            if le.unit_id is not None and le.consumer in owners:
+                doors[le.consumer][le.unit_id] = (le.at, float(le.need.ram_gb) if owes_ram(le) else 0.0)
     for le in leases:
         in_rest = sample_at is None or le.at > float(sample_at) - settle_s
         in_cpu = sample_at is None or le.at > float(sample_at) - cpu_cut
@@ -679,6 +663,7 @@ class WaitingUnit:
     need: Estimate
     asap: bool = False
     id: str = ""
+    ordered: bool = False      # not interchangeable with its workload's other units (admission_demand.unit_ordered)
 
 
 @dataclasses.dataclass(frozen=True)
