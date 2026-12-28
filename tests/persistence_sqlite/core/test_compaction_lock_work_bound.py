@@ -18,6 +18,7 @@ import pytest
 from persistence.sqlite import _holder
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store import messages as store
+from persistence.sqlite.conversation._store.mutation_transcript import deactivate_message
 from persistence.sqlite.conversation._store.sessions import create_session
 
 SID = "s"
@@ -273,7 +274,7 @@ def _edit_live(db):
 
 
 def _undo(db):
-    store.deactivate_message(db, SID, _rows(db, "active = 1")[-1]["id"])
+    deactivate_message(db, SID, _rows(db, "active = 1")[-1]["id"])
 
 
 def _reconcile_race(db):

@@ -292,6 +292,8 @@ export interface Translations {
     estimatedCost: string;
     tokens: string;
     sessions: string;
+    /** Optional, English fallback. */
+    overAllProviders?: string;
     avgPerSession: string;
     apiCalls: string;
     toolCalls: string;

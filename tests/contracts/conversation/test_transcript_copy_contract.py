@@ -177,9 +177,9 @@ def test_copy_recounts_totals_a_deactivation_left_on_the_destination(backend, sc
         repo.append(SOURCE, msg("carry", 0))
     _create(backend, scope_a, DEST)
     repo.append(DEST, msg("ask", 0))
-    called = repo.append(DEST, msg("draft", 1, role="assistant", tool_calls=({"id": "c", "type": "function", "function": {"name": "x", "arguments": "{}"}},)))
-    assert repo.deactivate_message(DEST, called)
-    # Deactivation writes no counter, so the destination totals still hold the deactivated row and its call.
+    repo.append(DEST, msg("draft", 1, role="assistant", display_kind="note", tool_calls=({"id": "c", "type": "function", "function": {"name": "x", "arguments": "{}"}},)))
+    assert repo.deactivate_messages_by_display_kind(DEST, "note") == 1
+    # A deactivation by kind writes no counter, so the destination totals still hold the deactivated row and its call.
     before = totals(backend, scope_a, DEST)
     assert (before.message_count, before.tool_call_count) == (2, 1)
 

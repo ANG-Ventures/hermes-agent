@@ -326,7 +326,7 @@ class MessageWritesMixin(MessageBase):
         if row is None:
             return False
         if row.visibility is RowVisibility.ACTIVE:
-            self._deactivate(scope, session_id, row)
+            row.visibility = RowVisibility.REWOUND   # the counters drop the row with it
         return True
 
     def _deactivate(self, scope: ProfileScope, session_id: SessionId, row: _StoredRow) -> None:

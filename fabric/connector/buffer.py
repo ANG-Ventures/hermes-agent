@@ -39,8 +39,11 @@ class Entry:
     event: Mapping[str, Any]
     #: The link this entry was last written to. A new link (a reconnect, or another host) gets it again.
     sent_on: Optional[object] = None
-    #: ``{"at", "error"}`` of each offer the chat's host said it could not take (``Buffer.note_failed``).
+    #: ``{"at", "error"}`` of the offers the chat's host said it could not take: the first, and the latest ones
+    #: (``Buffer.note_failed``).
     tries: tuple[Mapping[str, Any], ...] = ()
+    #: The link whose offer of this entry was said to have failed: one offer is one failure, however often said.
+    failed_on: Optional[object] = None
 
 
 class Buffer:
@@ -109,11 +112,14 @@ class Buffer:
             self._db.execute("DELETE FROM entry WHERE id = ?", (int(buffer_id),))
         return True
 
-    def note_failed(self, buffer_id: str, error: str) -> tuple[Mapping[str, Any], ...]:
-        """Keep that an offer of the entry failed with *error*, in the file: the count outlives a restart of the
-        holder and of the host. Returns every failed offer of it so far, oldest first."""
+    def note_failed(self, buffer_id: str, error: str, at: float, keep: int) -> tuple[Mapping[str, Any], ...]:
+        """Keep that an offer of the entry failed with *error* at *at* (seconds, wall clock), in the file: the
+        count outlives a restart of the holder and of the host. Returns the failed offers kept, oldest first: the
+        first one and the latest ``keep - 1``, so a message that fails for days does not grow its row."""
         entry = self._entries[buffer_id]
-        tries = (*entry.tries, {"at": time.time(), "error": error})
+        tries = (*entry.tries, {"at": at, "error": error})
+        if len(tries) > keep:
+            tries = (tries[0], *tries[1 - keep:])
         with self._db:
             self._db.execute("UPDATE entry SET tries = ? WHERE id = ?", (json.dumps(tries), int(buffer_id)))
         entry.tries = tries

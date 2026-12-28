@@ -1258,7 +1258,7 @@ class MessageRepository(Protocol):
         ...
 
     def deactivate_message(self, session_id: SessionId, message_id: MessageId) -> bool:
-        """Mark one row of the session rewound (an inactive row stays as it is); False for a row outside the session."""
+        """Mark one row of the session rewound and take it and its tool calls off the session's counters (an inactive row, and the counters with it, stay as they are); False for a row outside the session."""
         ...
 
     def deactivate_messages_by_display_kind(self, session_id: SessionId, display_kind: str) -> int:

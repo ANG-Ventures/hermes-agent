@@ -15,7 +15,8 @@ from persistence.conversation.messages import TranscriptView
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.compression import publish_compression_child
 from persistence.sqlite.conversation._store import transcript_paging
-from persistence.sqlite.conversation._store.messages import append_messages_batch, deactivate_message
+from persistence.sqlite.conversation._store.messages import append_messages_batch
+from persistence.sqlite.conversation._store.mutation_transcript import deactivate_message
 from persistence.sqlite.conversation._store.sessions import create_session
 from persistence.sqlite.conversation._store.transcript_paging import get_messages_page
 

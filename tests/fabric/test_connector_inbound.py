@@ -266,27 +266,40 @@ async def test_a_message_to_another_bot_than_the_configured_one_is_not_kept(adap
     running.cancel()
 
 
-@pytest.mark.asyncio
-async def test_a_message_the_gateway_fails_five_times_goes_to_the_dead_letter_file_with_one_page(
-        adapter, tmp_path, monkeypatch, caplog):
-    """The 16:3x ruling, point 2, at the holder process: the message and the error of each try are one JSON line
-    in a file only its owner reads, the page names the chat and the file and goes out once, and the message waits
-    for nobody any more."""
+@pytest.fixture
+def pages(tmp_path, monkeypatch):
+    """The install's pager is a script that writes its arguments to the file returned, one line a page."""
     import hermes_constants
-    from fabric.connector.holder import dead_letter_path
-    from fabric.connector.ownership import MAX_OFFERS
 
-    pager, pages = tmp_path / "root" / "scripts" / "lib" / "episode_pager.py", tmp_path / "pages.jsonl"
+    pager, written = tmp_path / "root" / "scripts" / "lib" / "episode_pager.py", tmp_path / "pages.jsonl"
     pager.parent.mkdir(parents=True)
     pager.write_text("import json, sys\nwith open(%r, 'a') as out:\n    out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-                     % str(pages))
+                     % str(written))
     monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: tmp_path / "root")
-    buffer = Buffer(path=tmp_path / "holder-999.db")
-    wrapped = adapter()
+    return written
+
+
+@pytest.fixture
+def later(monkeypatch):
+    """Moves the wall clock on by so many seconds."""
+    import time
+    real, moved = time.time, [0.0]
+    monkeypatch.setattr(time, "time", lambda: real() + moved[0])
+
+    def move(seconds):
+        moved[0] += seconds
+    return move
+
+
+@contextlib.asynccontextmanager
+async def holder_running(wrapped, buffer, *texts):
+    """The holder process for bot 999 on *buffer*, which Discord gives one message in a chat of its own for each
+    of *texts* as it connects. Yields the holder's URL."""
     wrapped.disconnect = AsyncMock()
 
     async def connect_and_dispatch():
-        await wrapped._dispatch_incoming_message(message(DMChannel(11)))
+        for number, text in enumerate(texts):
+            await wrapped._dispatch_incoming_message(message(DMChannel(11 + number), id=5000 + number, text=text))
         return True
     wrapped.connect = connect_and_dispatch
     with socket.create_server(("127.0.0.1", 0)) as free:
@@ -294,35 +307,240 @@ async def test_a_message_the_gateway_fails_five_times_goes_to_the_dead_letter_fi
     url = f"http://127.0.0.1:{port}"
     running = asyncio.ensure_future(DiscordHolder(wrapped, HolderSettings(url, "999", HOST), SECRET, buffer).run())
     try:
-        await async_wait_until(buffer.chats, what="the message")
-        async with aiohttp.ClientSession() as http:
-            ws = await http.ws_connect(f"{url}/relay",
-                                       headers={"Authorization": f"Bearer {make_upgrade_token(HOST, SECRET)}"})
-            await ws.send_str(json.dumps({"type": "hello", "platform": "discord", "botId": "999"}) + "\n")
-            offered = None
-            while offered is None:
-                for frame in map(json.loads, filter(str.strip, (await ws.receive_str()).split("\n"))):
-                    offered = frame["bufferId"] if frame["type"] == "inbound" else offered
-            for offer in range(MAX_OFFERS):
-                await ws.send_str(json.dumps({"type": "inbound_failed", "bufferId": offered,
-                                              "error": f"OperationalError: try {offer}"}) + "\n")
-            dead = dead_letter_path(buffer.path, "999")
-            await async_wait_until(dead.exists, what="the dead-letter line")
-            await async_wait_until(pages.exists, timeout=30, what="the page")
-            await async_wait_until(lambda: not buffer.chats(), what="the message waits no more")
-            await ws.close()
+        await async_wait_until(lambda: len(buffer.chats()) >= len(texts) or running.done(), what="the messages")
+        yield url
     finally:
         running.cancel()
         await asyncio.gather(running, return_exceptions=True)
+
+
+async def gateway_link(url, expect, ack=(), fail=()):
+    """One link of the gateway to the holder at *url*: it is written *expect* messages, says of those with a text
+    in *fail* that their offer failed, then acknowledges those in *ack*, and goes when the holder has read that.
+    Returns ``{text: bufferId}`` of what it was written."""
+    offered, synced = {}, []
+
+    async def read(ws, until):
+        while not until():
+            for frame in map(json.loads, filter(str.strip, (await ws.receive_str()).split("\n"))):
+                if frame["type"] == "inbound":
+                    offered[frame["event"]["text"]] = frame["bufferId"]
+                synced.extend([frame] if frame["type"] == "outbound_result" else [])
+
+    async with aiohttp.ClientSession() as http:
+        ws = await http.ws_connect(f"{url}/relay",
+                                   headers={"Authorization": f"Bearer {make_upgrade_token(HOST, SECRET)}"})
+        await ws.send_str(json.dumps({"type": "hello", "platform": "discord", "botId": "999"}) + "\n")
+        await asyncio.wait_for(read(ws, lambda: len(offered) >= expect), 10)
+        for text in fail:
+            await ws.send_str(json.dumps({"type": "inbound_failed", "bufferId": offered[text],
+                                          "error": "OperationalError: no room"}) + "\n")
+        for text in ack:
+            await ws.send_str(json.dumps({"type": "inbound_ack", "bufferId": offered[text]}) + "\n")
+        await ws.send_str(json.dumps({"type": "outbound", "requestId": "read", "platform": "discord", "botId": "999",
+                                      "action": {"op": "fabric_hold"}}) + "\n")
+        await asyncio.wait_for(read(ws, lambda: synced), 10)
+        await ws.close()
+    return offered
+
+
+async def fails_for_ten_minutes(url, later, text, *, taken=()):
+    """Five links, the first to the last ten minutes apart: each is told the offer of *text* failed, and the
+    first takes the messages in *taken*. Returns the bufferId of *text*."""
+    from fabric.connector.ownership import MAX_OFFERS, SET_DOWN_SPAN_S
+
+    offered = await gateway_link(url, 1 + len(taken), ack=taken, fail=[text])
+    for _offer in range(1, MAX_OFFERS):
+        later(SET_DOWN_SPAN_S / (MAX_OFFERS - 1))
+        await gateway_link(url, 1, fail=[text])
+    return offered[text]
+
+
+@pytest.mark.asyncio
+async def test_a_message_the_gateway_fails_five_times_goes_to_the_dead_letter_file_with_one_page(
+        adapter, tmp_path, pages, later, caplog):
+    """The 16:3x ruling, point 2, at the holder process: the message and the error of each try are one JSON line
+    in a file only its owner reads (also when the file was there, readable by all), the page names the chat and
+    the file and goes out once, and the message waits for nobody any more."""
+    from fabric.connector.holder import dead_letter_path
+    from fabric.connector.ownership import MAX_OFFERS
+
+    buffer = Buffer(path=tmp_path / "holder-999.db")
+    dead = dead_letter_path(buffer.path, "999")
+    dead.write_text("")
+    dead.chmod(0o644)
+    async with holder_running(adapter(), buffer, "synthetic text", "another") as url:
+        offered = await fails_for_ten_minutes(url, later, "synthetic text", taken=["another"])
+        await async_wait_until(pages.exists, timeout=30, what="the page")
+        await async_wait_until(lambda: Path(f"{dead}.paged").exists(), what="the page is noted")
+        assert not buffer.chats()
     line, = map(json.loads, dead.read_text().splitlines())
     assert (line["buffer_id"], line["event"]["text"], line["chat"][2]) == (offered, "synthetic text", "11")
-    assert [one["error"] for one in line["tries"]] == [f"OperationalError: try {offer}" for offer in range(MAX_OFFERS)]
+    assert [one["error"] for one in line["tries"]] == ["OperationalError: no room"] * MAX_OFFERS
     assert dead.stat().st_mode & 0o777 == 0o600
     page, = map(json.loads, pages.read_text().splitlines())
     said = page[page.index("--text") + 1]
     assert page[0] == "page" and page[page.index("--key") + 1] == f"dead-999-{offered}"
     assert "chat 11" in said and str(dead) in said and "synthetic text" not in said
     assert [record.levelname for record in caplog.records if str(dead) in record.getMessage()] == ["ERROR"]
+
+
+@pytest.mark.asyncio
+async def test_a_full_dead_letter_file_takes_no_line_and_the_message_stays_held(
+        adapter, tmp_path, pages, later, monkeypatch):
+    """The file has a bound. A line that would pass it is not written and its message is not dropped: it stays
+    in the buffer, and the holder pages once that the file is full, however many failed offers find it so. With
+    room again the message's next failed offer sets it down."""
+    from fabric.connector import holder
+    from fabric.connector.holder import dead_letter_path
+
+    buffer = Buffer(path=tmp_path / "holder-999.db")
+    dead = dead_letter_path(buffer.path, "999")
+    monkeypatch.setattr(holder, "DEAD_LETTER_MAX_BYTES", 100)
+    async with holder_running(adapter(), buffer, "synthetic text", "another") as url:
+        await fails_for_ten_minutes(url, later, "synthetic text", taken=["another"])
+        await gateway_link(url, 1, fail=["synthetic text"])
+        await async_wait_until(pages.exists, timeout=30, what="the page")
+        assert (dead.read_text(), len(buffer.chats())) == ("", 1)
+        monkeypatch.setattr(holder, "DEAD_LETTER_MAX_BYTES", 1 << 20)    # the operator moved the file away
+        await gateway_link(url, 1, fail=["synthetic text"])
+        await async_wait_until(lambda: len(pages.read_text().splitlines()) == 2, timeout=30, what="its own page")
+        assert (len(dead.read_text().splitlines()), buffer.chats()) == (1, set())
+    full, set_down = [page[page.index("--key") + 1] for page in map(json.loads, pages.read_text().splitlines())]
+    assert (full, set_down.startswith("dead-999-")) == ("dead-full-999", True)
+
+
+@pytest.mark.asyncio
+async def test_a_holder_stopped_before_it_paged_pages_at_its_next_start(adapter, tmp_path, pages, later, monkeypatch):
+    """The fifth reader's H7b: the line is written, the message forgotten, and the holder stops before the pager
+    has run. The next holder pages for the line, once; the one after it does not page again."""
+    from fabric.connector import holder
+    from fabric.connector.holder import dead_letter_path
+
+    buffer = Buffer(path=tmp_path / "holder-999.db")
+    dead, paging = dead_letter_path(buffer.path, "999"), holder._page
+
+    async def never(_key, _text):
+        await asyncio.Event().wait()
+    monkeypatch.setattr(holder, "_page", never)
+    async with holder_running(adapter(), buffer, "synthetic text", "another") as url:
+        await fails_for_ten_minutes(url, later, "synthetic text", taken=["another"])
+        await async_wait_until(lambda: not buffer.chats(), what="the message is set down")
+    assert (len(dead.read_text().splitlines()), pages.exists()) == (1, False)
+
+    monkeypatch.setattr(holder, "_page", paging)
+    noted = Path(f"{dead}.paged")
+    async with holder_running(adapter(), buffer):
+        await async_wait_until(lambda: noted.exists() and noted.read_text().split()[0] == "1", timeout=30, what="the page, noted")
+    assert len(pages.read_text().splitlines()) == 1
+
+    again = []
+
+    async def record(key, _text):
+        again.append(key)
+        return True
+    monkeypatch.setattr(holder, "_page", record)
+    async with holder_running(adapter(), buffer, "a new one") as url:
+        await gateway_link(url, 1, ack=["a new one"])
+    assert again == []
+
+
+@pytest.mark.asyncio
+async def test_a_holder_killed_between_the_line_and_the_forgetting_writes_no_second_line(
+        adapter, tmp_path, pages, later, monkeypatch):
+    """The fifth reader's H7a: the line is in the file and the message still in the buffer. The next holder does
+    not offer it again (it could run, with its line saying nobody read it) and writes no second line."""
+    from fabric.connector.holder import dead_letter_path, forget_set_down
+
+    buffer = Buffer(path=tmp_path / "holder-999.db")
+    dead = dead_letter_path(buffer.path, "999")
+
+    def killed(_buffer_id):
+        raise RuntimeError("the holder dies here")
+    async with holder_running(adapter(), buffer, "synthetic text", "another") as url:
+        await gateway_link(url, 2, ack=["another"], fail=["synthetic text"])
+        monkeypatch.setattr(buffer, "ack", killed)
+        await fails_for_ten_minutes(url, later, "synthetic text")
+    assert len(dead.read_text().splitlines()) == 1
+
+    buffer = Buffer(path=buffer.path)                              # the next process reads the file
+    assert [entry.event["text"] for entry in buffer.unacked(buffer.chats())] == ["synthetic text"]
+    async with holder_running(adapter(), buffer, "a new one") as url:
+        assert await gateway_link(url, 1, ack=["a new one"]) == {"a new one": "3"}
+    assert (len(dead.read_text().splitlines()), buffer.chats()) == (1, set())
+
+    # A buffer file begun anew numbers from 1 again: a line with the same id is of another message.
+    renewed = Buffer(path=tmp_path / "holder-999-anew.db")
+    entry = renewed.add(("discord", "agent:main:discord:dm:11", "11"), {"text": "not that message"})
+    for offer in range(5):
+        renewed.note_failed(entry.buffer_id, "RuntimeError: no", float(offer), 5)
+    forget_set_down(renewed, dead)
+    assert renewed.get(entry.buffer_id) is entry
+
+
+@pytest.mark.asyncio
+async def test_a_dead_letter_file_begun_after_the_last_was_moved_away_is_paged_for_from_its_first_line(
+        adapter, tmp_path, pages):
+    """The operator moves a full file away and leaves ``.paged`` beside it. The mark is of the file that went:
+    the line a new file begins with was not paged for, however many lines the old one had."""
+    from fabric.connector.holder import dead_letter_path
+
+    buffer = Buffer(path=tmp_path / "holder-999.db")
+    dead = dead_letter_path(buffer.path, "999")
+
+    def line(buffer_id, at):
+        return json.dumps({"at": at, "buffer_id": buffer_id, "chat": ["discord", "agent:main:discord:dm:11", "11"],
+                           "tries": [{"at": at, "error": "RuntimeError: no"}], "event": {"text": "synthetic"}}) + "\n"
+
+    def keys():
+        written = pages.read_text().splitlines() if pages.exists() else []
+        return [page[page.index("--key") + 1] for page in map(json.loads, written)]
+    dead.write_text(line("1", 1.0))
+    async with holder_running(adapter(), buffer):
+        await async_wait_until(lambda: Path(f"{dead}.paged").exists(), timeout=30, what="the page, noted")
+    assert keys() == ["dead-999-1"]
+    dead.rename(tmp_path / "moved-away.jsonl")
+    dead.write_text(line("7", 2.0))
+    async with holder_running(adapter(), buffer):
+        await async_wait_until(lambda: len(keys()) == 2, timeout=30, what="the page for the new file's line")
+    assert keys() == ["dead-999-1", "dead-999-7"]
+
+
+@pytest.mark.asyncio
+async def test_a_dead_letter_line_with_no_end_is_not_a_line_and_the_next_is_not_joined_to_it(
+        adapter, tmp_path, pages, later, monkeypatch):
+    """A write cut short (a full disk) left every byte of the line but its newline. It is not written: the next
+    holder keeps the message and offers it, and the gateway takes it. The line written after it, for another
+    message, is one of its own, and the one cut short is never a line: no page says nobody read what was read."""
+    from fabric.connector.holder import dead_letter_path
+
+    buffer = Buffer(path=tmp_path / "holder-999.db")
+    dead = dead_letter_path(buffer.path, "999")
+
+    def killed(_buffer_id):
+        raise RuntimeError("the holder dies here")
+    async with holder_running(adapter(), buffer, "synthetic text", "another") as url:
+        await gateway_link(url, 2, ack=["another"], fail=["synthetic text"])
+        monkeypatch.setattr(buffer, "ack", killed)
+        offered = await fails_for_ten_minutes(url, later, "synthetic text")
+    dead.write_bytes(dead.read_bytes().removesuffix(b"\n"))
+    Path(f"{dead}.paged").unlink(missing_ok=True)
+
+    def keys():
+        written = pages.read_text().splitlines() if pages.exists() else []
+        return [page[page.index("--key") + 1] for page in map(json.loads, written)]
+    before = len(keys())                                         # the first holder may have paged for its line
+
+    buffer = Buffer(path=buffer.path)
+    async with holder_running(adapter(), buffer, "a new one") as url:
+        await async_wait_until(lambda: len(buffer.unacked(buffer.chats())) == 2, what="the new message")
+        new = await fails_for_ten_minutes(url, later, "a new one", taken=["synthetic text"])
+        await async_wait_until(lambda: f"dead-999-{new}" in keys()[before:], timeout=30, what="the page")
+    cut, whole = dead.read_text().splitlines()
+    with pytest.raises(ValueError):
+        json.loads(cut)
+    assert (json.loads(whole)["buffer_id"], keys()[before:], buffer.chats()) == (new, [f"dead-999-{new}"], set())
+    assert offered != new
 
 
 @pytest.mark.asyncio
