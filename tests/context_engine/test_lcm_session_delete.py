@@ -167,7 +167,8 @@ def test_a_deleted_chat_takes_its_saved_tool_outputs_with_it(chats):
         assert externalize_ingest_payload("the dipper paste", session_id=session_id, config=config, hermes_home=home)
     folder = get_hermes_home() / "lcm-large-outputs"
     (folder / "broken.json").write_bytes(b"\xff{")
-    (folder / "export.json").write_text('{"session_id": "gone", "content": "not written by LCM"}', encoding="utf-8")
+    (folder / "export.json").write_text('{"kind": "export", "session_id": "gone", "content": "not LCM\'s"}',
+                                       encoding="utf-8")
     not_ours = {folder / "broken.json", folder / "export.json"}
 
     assert sessions_cmd._delete(chats.store, "gone")
@@ -177,12 +178,20 @@ def test_a_deleted_chat_takes_its_saved_tool_outputs_with_it(chats):
     assert {json.loads(path.read_text(encoding="utf-8"))["session_id"] for path in left - not_ours} == {"kept"}
 
 
-def test_a_delete_leaves_a_payload_folder_that_profiles_share(chats, monkeypatch, tmp_path):
+@pytest.mark.parametrize("linked", [True, False])
+def test_a_delete_leaves_a_payload_folder_that_profiles_share(chats, monkeypatch, tmp_path, linked):
     """Another profile can have a chat of the same id, and its files look the same."""
-    monkeypatch.setenv("LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH", str(tmp_path / "shared"))
+    shared, staff = tmp_path / "shared", get_hermes_home() / "profiles" / "staff"
+    if linked:  # cloning a profile keeps such a link
+        shared.mkdir()
+        staff.mkdir(parents=True)
+        for home in (get_hermes_home(), staff):
+            (home / "lcm-large-outputs").symlink_to(shared, target_is_directory=True)
+    else:
+        monkeypatch.setenv("LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH", str(shared))
     chats.say("same-id", "text")
     theirs = externalize_ingest_payload("the staff paste", session_id="same-id", config=LCMConfig.from_env(),
-                                        hermes_home=str(get_hermes_home() / "profiles" / "staff"))
+                                        hermes_home=str(staff))
     assert sessions_cmd._delete(chats.store, "same-id")
     assert theirs["path"].exists()
 
@@ -214,6 +223,8 @@ def test_a_delete_in_another_profile_never_uses_this_process_s_database_override
     theirs = LCMEngine(config=LCMConfig(), hermes_home=str(staff)) if staff_has_store else None
     if theirs:
         theirs._store.append("same-id", {"role": "user", "content": "the staff plover"}, source="cli")
+    payload = externalize_ingest_payload("the plover paste", session_id="same-id", config=LCMConfig(),
+                                         hermes_home=str(staff))["path"]
     monkeypatch.setenv("LCM_DATABASE_PATH", str(launch / "lcm.db"))
 
     token = set_hermes_home_override(staff) if already_bound else None  # a gateway request is; the CLI is not
@@ -224,6 +235,7 @@ def test_a_delete_in_another_profile_never_uses_this_process_s_database_override
             reset_hermes_home_override(token)
 
     assert chats.found("plover") == ["same-id"]
+    assert not payload.exists()
     if theirs:
         assert Chats(None, theirs).found("plover") == []
         theirs.shutdown()

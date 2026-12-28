@@ -324,13 +324,14 @@ def forget_sessions(session_ids, hermes_home: str) -> None:
     from .externalize import remove_externalized_payloads
 
     config = LCMConfig.from_env()
-    if not Path(config.database_path_for(hermes_home) or Path(hermes_home) / "lcm.db").exists():
-        return
-    engine = LCMEngine(config=config, hermes_home=hermes_home)
-    try:
-        counts = _delete_clean_candidates_atomically(engine, set(session_ids), keep_shared=True)
-    finally:
-        engine.shutdown()
+    counts = {"messages_deleted": 0, "nodes_deleted": 0}
+    # A profile can have payload files and no lcm.db: its rows went to the launch profile's LCM_DATABASE_PATH before.
+    if Path(config.database_path_for(hermes_home) or Path(hermes_home) / "lcm.db").exists():
+        engine = LCMEngine(config=config, hermes_home=hermes_home)
+        try:
+            counts = _delete_clean_candidates_atomically(engine, set(session_ids), keep_shared=True)
+        finally:
+            engine.shutdown()
     files = remove_externalized_payloads(set(session_ids), config=config, hermes_home=hermes_home)
     logger.info("LCM forgot %d deleted session(s): %d message(s), %d summary node(s), %d payload file(s)",
                 len(session_ids), counts["messages_deleted"], counts["nodes_deleted"], files)

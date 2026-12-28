@@ -25,6 +25,8 @@ DEFAULT_LARGE_OUTPUT_DIRNAME = "lcm-large-outputs"
 _EXTERNALIZED_REF_RE = re.compile(
     r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):.*?;\s*ref=([^;\]\s]+)\]"
 )
+# <utc date>_<utc time>_<what>_<content digest>_<time_ns>.json, the name both writers below give a payload file.
+_PAYLOAD_FILENAME_RE = re.compile(r"\d{8}_\d{6}_.+_[0-9a-f]{12}_[0-9a-f]+\.json", re.DOTALL)
 _EXTERNALIZED_SEARCH_HEADER_BYTES = 64 * 1024
 _EXTERNALIZED_SEARCH_TAIL_BYTES = 64 * 1024
 
@@ -938,15 +940,16 @@ def remove_externalized_payloads(session_ids: Collection[str], *, config, hermes
     ``lcm_expand``), so no other chat loses anything. Reads the head of every file in the folder.
 
     A folder set by LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH is left alone: every profile of the process writes there, two
-    profiles can use one session id, and a file does not name its profile."""
-    if config.large_output_externalization_path:
-        logger.info("LCM keeps the payload files of %d deleted session(s): the configured folder may hold other "
-                    "profiles' files", len(session_ids))
-        return 0
+    profiles can use one session id, and a file does not name its profile. So is a linked folder: a cloned profile
+    keeps the link."""
     storage_dir = get_large_output_storage_dir(config, hermes_home=hermes_home, create=False)
+    if config.large_output_externalization_path or storage_dir.is_symlink():
+        logger.info("LCM keeps the payload files of %d deleted session(s): %s may hold other profiles' files",
+                    len(session_ids), storage_dir)
+        return 0
     removed = 0
     for path in storage_dir.glob("*.json"):
-        if not path.is_file():  # opening a pipe would wait for a writer
+        if not _PAYLOAD_FILENAME_RE.fullmatch(path.name) or not path.is_file():  # opening a pipe waits for a writer
             continue
         try:
             with path.open("rb") as handle:
