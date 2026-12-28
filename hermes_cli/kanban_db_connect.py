@@ -1866,10 +1866,7 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     _rebuild_drifted_tables(conn)
     # After the rebuild: a rebuilt kanban_notify_subs drops extra indexes.
     _kb._ensure_single_waker_index(conn)
-    if _table_exists(conn, "task_runs"):   # after the rebuild too: it renumbers the runs and drops their indexes
-        _krs.end_finished_runs(conn)
-        _backfill_legacy_inflight_runs(conn)
-        _krs.enforce_one_open_run(conn, _kb._stamp_no_worker_class)
+    _settle_open_runs(conn)   # after the rebuild too: it renumbers the runs and drops their indexes
     # Per-tick reads (t_f6296902): spawned events of the last 24 h, open runs on closed cards and
     # rate-limited closes. After the rebuild, which drops a table's indexes, and only over columns
     # a legacy table actually has (same reason as the ``tasks`` indexes above).
@@ -1951,6 +1948,14 @@ def backfill_workspace_of(conn: sqlite3.Connection) -> int:
                 (root, ev[0]),
             ).rowcount
     return n
+
+
+def _settle_open_runs(conn: sqlite3.Connection) -> None:
+    if _table_exists(conn, "task_runs"):   # not on a partial board
+        from hermes_cli import kanban_records_schema as _krs
+        _krs.end_finished_runs(conn)
+        _backfill_legacy_inflight_runs(conn)
+        _krs.enforce_one_open_run(conn, _kb._stamp_no_worker_class)
 
 
 def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:

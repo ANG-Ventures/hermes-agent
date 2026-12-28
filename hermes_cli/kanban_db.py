@@ -10324,13 +10324,11 @@ def _spawned_owner_alive(conn, task_id, row, host_prefix):
     ).fetchone()[0]
     # Probe EVERY spawn in the interval, not just the newest: a run stamped
     # twice leaves an older PID that a later dead one must not vouch for.
-    # Both worker_pid writers append an event in the same txn, so an open run's
-    # row pid is covered here too: _set_worker_pid ``spawned``, adopt_worker_pid
-    # ``worker_registered`` (the only record when the launcher died). A
-    # registration that lost its claim is a process that exits on its own.
+    # ``worker_registered`` is the only record of a worker whose launcher died; one that
+    # lost its claim exits on its own. Both pid writers append their event in the same txn.
     spawns = conn.execute(
         "SELECT id, run_id, payload, created_at FROM task_events "
-        "WHERE task_id = ? AND kind IN ('spawned', 'worker_registered') AND id >= ? "
+        "WHERE task_id = ? AND id >= ? AND (kind = 'spawned' OR kind = 'worker_registered' AND payload NOT LIKE '%claim_lost%') "
         "AND (run_id = ? OR (run_id IS NULL AND (? IS NULL OR id < ?))) "
         "ORDER BY id DESC",
         (task_id, boundary_id, row["id"], next_claim, next_claim),
@@ -10341,8 +10339,6 @@ def _spawned_owner_alive(conn, task_id, row, host_prefix):
             payload = json.loads(spawned["payload"] or "{}")
             pid = int(payload["pid"])
         except (TypeError, ValueError, KeyError):
-            continue
-        if payload.get("claim_lost"):
             continue
         token = _spawn_start_token(payload)
         candidates.append((pid, spawned["run_id"] is None,
