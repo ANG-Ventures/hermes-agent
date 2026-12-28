@@ -9,11 +9,12 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from persistence.authority.admissions import ActiveReplace, CarrierRewind, RetryRewriteRefused, SteerTransfers
+from persistence.authority.admissions import ActiveReplace, CarrierRewind, RetryRewriteRefused, SteerTransfers, is_tail
 from persistence.core.errors import AuthorityRefusal
 from session_rules.api_payloads import compacted_api_payload
 from session_rules.automation import folded_payload
 
+from ..gateway.turn_facts import queued_rows
 from ._runtime import (
     _execution_rows,
     ADMISSION_PREFIX,
@@ -81,14 +82,11 @@ def _fold_queued(conn, admission_id, session_id, skip):
     (a prompt admitted since the tail was read keeps the earlier result ahead of it; ``skip`` names
     the finishing process's ticks, withdrawn right after). The replaced row keeps only its own
     identity: its text and earlier identities ride the batch, so no fold stores them twice."""
-    row = conn.execute("SELECT seq, payload_json FROM session_admissions WHERE admission_id=? "
-                       "AND target_session_id=? AND status='queued'", (admission_id, session_id)).fetchone()
-    later = row and conn.execute("SELECT admission_id FROM session_admissions WHERE target_session_id=? "
-                                 "AND status='queued' AND seq>?", (session_id, row[0])).fetchall()
-    if row is None or any(other[0] not in skip for other in later):
+    if not is_tail(queued_rows(conn, session_id), admission_id, skip):
         raise AuthorityRefusal('stale_generation')
+    row = conn.execute('SELECT payload_json FROM session_admissions WHERE admission_id=?', (admission_id,)).fetchone()
     _replace_queued(conn, admission_id, session_id)
-    payload = folded_payload(json.loads(row[1]))
+    payload = folded_payload(json.loads(row[0]))
     conn.execute('UPDATE session_admissions SET payload_json=? WHERE admission_id=?',
                  (_sqlite_payload_json(payload), admission_id))
 

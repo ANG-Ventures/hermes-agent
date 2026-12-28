@@ -1497,7 +1497,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     _close_steer()
                 return {"final_response": "", "messages": [], "api_calls": 0, "interrupted": True,
                         "completed": False, "stale_run_generation": True}
-            from gateway.session_results import execution_result
+            from gateway.session_results import execution_result, run_as_claimed
             captured = execution_result.get()
             before = (getattr(agent, 'session_prompt_tokens', 0) or 0,
                       getattr(agent, 'session_completion_tokens', 0) or 0)
@@ -1513,7 +1513,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 try:
                     if turn_abandoned(ctx):  # history and attachment preparation can outlive the turn
                         raise TurnAbandoned(ctx.session_key)
-                    result = agent.run_conversation(api_message, **kwargs)
+                    result = run_as_claimed(agent, api_message, kwargs)
                 finally:
                     agent._silence_marker_needs_reply = False
             if captured is not None:

@@ -41,5 +41,6 @@ class TurnFactsRepository(Protocol):
     def get(self, turn_id: str) -> TurnFacts | None: ...
 
     def cut(self, *, before_epoch: int) -> list[TurnFacts]:
-        """Unfinished executions owned by earlier epochs, oldest first."""
+        """Unfinished executions owned by earlier epochs, oldest first. One a surviving worker still runs for
+        this epoch or a later one is not cut."""
         ...

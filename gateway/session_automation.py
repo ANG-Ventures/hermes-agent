@@ -155,6 +155,9 @@ def _waiting_completion(authority, evt, event):
     from gateway.session_authority import admission_row
     queued = [row for row in authority_persistence(authority).admissions.list(session_id=_route_owner(authority, entry))
               if row.status == 'queued']
+    if any(row.author_kind for row in queued):  # as the store's own check: a person's later prompt runs before it anyway
+        from persistence.authority.admissions import claim_order
+        queued.sort(key=lambda row: claim_order(intent=row.intent, author_kind=row.author_kind, rank=row.rank, seq=row.seq))
     process = str(evt.get('session_id') or '')
     skip = []
     while queued and _queued_tick(queued[-1], process, entry.session_key):
@@ -761,7 +764,9 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     from functools import partial
     from gateway.session_runtime_workers import tracked_write
     from gateway.session_authority import admission_row
+    from gateway.session_results import admission_facts
     admitted, replaced, refused = partial(authority._admitted, ref, event), [], partial(authority._wake_full_fifo, ref)
+    coalesced = []  # the queued rows this write cancelled because the new one took their key and place
     if replaces is not None:
         def admitted(row, admitted=admitted):
             # Held in the view before its drain is scheduled: a committed replacement of a row the view
@@ -779,6 +784,10 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         session_queue_hold.reserve(authority, ref, replaces, identity, 'automation:' + entry.session_key)
     store, payload = authority_persistence(authority), deepcopy(payload)
     from persistence.authority.admissions import QueuedFold
+
+    async def settled(row):
+        await _settle_coalesced(authority, ref, coalesced)
+        return admitted(row)
 
     def admit():
         # A replaced tick is cancelled in this admission's own transaction; one claimed or settled first
@@ -798,19 +807,31 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         gate = authority.gate_refusal()
         if gate is None and replay is not None and replay.existing_only:
             gate = _EXISTING_ONLY
-        decision = AdmissionHold()
+        decision, principal = AdmissionHold(), 'automation:' + entry.session_key
         row, created = store.admissions.admit(
-            epoch=authority.epoch, principal_id='automation:' + entry.session_key, session_id=ref.session_id,
+            epoch=authority.epoch, principal_id=principal, session_id=ref.session_id,
             request_id=identity, payload=payload, gate=gate,
+            facts=admission_facts(store, payload, principal_id=principal, request_id=identity, wake_kind=event.wake_kind),
             supersedes=replaces if fold is None else None,
             fold=None if fold is None else QueuedFold(replaces, frozenset(fold)), hold_result=decision)
         # The replaced row, and whether this write inherited its stored hold (decided in that write).
         replaced[:] = [replaces, decision.held] if created and replaces is not None else []
+        coalesced[:] = decision.coalesced
         if replay is not None:
             replay.created = created
         return admission_row(row)
-    return await tracked_write(authority, admit, then=admitted, ordered=True,
+    return await tracked_write(authority, admit, then=settled, ordered=True,
                                after=partial(authority._schedule_admitted, ref), refused=refused)
+
+
+async def _settle_coalesced(authority, ref, admission_ids):
+    """Rows an admission or a session move cancelled in its own write, because another took their key: whoever waits
+    on one reads it as cancelled, and its media goes."""
+    import asyncio
+    from gateway.session_settlement_recovery import _release_media
+    for admission_id in admission_ids:
+        authority._settle_cancelled(ref, admission_id)
+        await asyncio.to_thread(_release_media, authority, admission_id)
 
 
 _ROUTE_WAKE_PRODUCERS = frozenset({'kanban-wake', 'loop-tick'})
@@ -843,6 +864,7 @@ async def move_route_wakes(runner, session_key, old_session_id):
     from gateway.session_authority import LiveSession, admission_row
     from gateway.session_contract import SessionActor
     from gateway.session_detached import lane_source
+    from gateway.session_results import admission_facts
     from gateway.session_runtime_workers import tracked_write
     old = SessionRef(authority.profile_id, authority.logical_owner(old_session_id))
     new = SessionRef(authority.profile_id, authority.logical_owner(entry.session_id))
@@ -875,11 +897,13 @@ async def move_route_wakes(runner, session_key, old_session_id):
             moved = admission_row(store.admissions.admit(
                 epoch=authority.epoch, principal_id=row.principal_id, session_id=new.session_id,
                 request_id=row.request_id, payload=payload, gate=authority.gate_refusal(),
-                inherits_hold_from=old.session_id, hold_result=decision)[0])
-            return moved, decision.held
+                inherits_hold_from=old.session_id, hold_result=decision,
+                facts=admission_facts(store, payload, principal_id=row.principal_id, request_id=row.request_id))[0])
+            return moved, decision.held, decision.coalesced
 
-        def readmitted(result):
-            moved, held = result
+        async def readmitted(result):
+            moved, held, coalesced = result
+            await _settle_coalesced(authority, new, coalesced)
             # The old view's hold too: a Stop whose write failed (``hold_stored`` false) stored none.
             source = authority.sessions.get(old.session_id)
             held = held or (source is not None and moved['request_id'] in source.held_requests)
@@ -957,6 +981,7 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     from gateway.session_detached import lane_source
     chat_source = lane_source(live.source)  # the rotation detaches the old conversation off the route
 
+    cancelled = []  # rows the move cancelled: two under one key met on the fresh session
     moving = {}  # admission id -> request id of the old FIFO, for the view's hold (``fence``)
 
     def rotate_and_move():
@@ -971,9 +996,12 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
             store.sessions.create(NewSession(session_id=new.session_id, source=chat_source.platform.value))
         # An admission that reserved the old route before this rotation commits after it.
         authority.rotated_owners[old.session_id] = session_key
-        return entry, new, store.admissions.rehome_queued(
+        waiting = [row.admission_id for row in store.admissions.list(session_id=new.session_id)]
+        moved = store.admissions.rehome_queued(
             epoch=authority.epoch, old_session_id=old.session_id,
             new_session_id=new.session_id, principal_prefix='messaging:')
+        cancelled.extend(store.admissions.terminal_ids([*waiting, *moved]) if moved else ())
+        return entry, new, moved
 
     async def fence(result):
         # In the write's own task step, before any later ordered admission schedules the fresh FIFO.
@@ -984,6 +1012,7 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
         # A moved row the old view holds stays held: the store moved only a hold a Stop's write stored.
         fresh.held_requests.update(moving[aid] for aid in result[2] if moving.get(aid) in source_held)
         await fresh.claim_gate.acquire()
+        await _settle_coalesced(authority, new, cancelled)
         return result, fresh
 
     async with live.mutation_lock:
