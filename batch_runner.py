@@ -33,7 +33,7 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 
 from agent.conversation_compression_checkpoint import checkpoint_required_from_config
 from agent.delegation_context import claim_kanban_worker_authority
-from agent.execution import enter_process_from_env
+from agent.execution import current, enter_process, enter_process_from_env
 from agent.trajectory import redact_trajectory_value
 from tools.schemas import get_all_tool_names
 from run_agent import AIAgent
@@ -658,8 +658,9 @@ class BatchRunner:
         """Process all batches in a worker pool, checkpointing after each result."""
         print(f"\n🔧 Initializing {self.num_workers} worker processes...")
 
-        # The agents run in the pool, whose processes may start from nothing (spawn, forkserver): each enters its own.
-        with Pool(processes=self.num_workers, initializer=enter_process_from_env) as pool:
+        # The agents run in the pool, whose processes may start from nothing (spawn, forkserver). Each enters this one's
+        # execution, which owns no card there (another pid); from the variables, an unstamped grant would be each one's.
+        with Pool(processes=self.num_workers, initializer=enter_process, initargs=(current(),)) as pool:
             # output_dir as str for pickling
             tasks = [
                 (batch_num, batch_data, str(self.output_dir), completed_prompts_set, config)

@@ -193,10 +193,13 @@ def test_a_process_below_a_card_says_which(clean, start, owner, expected):
     assert _state(start, **{**_DISPATCHED, dc.KANBAN_OWNER_PID_ENV: owner}) == f"REPORT {expected}"
 
 
-@pytest.mark.parametrize("owner", [dc.KANBAN_OWNER_PID_PENDING, "1"])
-def test_the_processes_of_a_batch_run_are_below_the_card_and_never_own_it(clean, owner):
-    """The agents run in the pool, and a pool process may start from nothing (spawn, forkserver)."""
-    assert _state(_BATCH, mark="POOL ", **{**_DISPATCHED, dc.KANBAN_OWNER_PID_ENV: owner}) == \
+@pytest.mark.parametrize("method", [
+    "spawn", *(pytest.param(how, marks=pytest.mark.platforms("posix")) for how in ("fork", "forkserver"))])
+@pytest.mark.parametrize("owner", [dc.KANBAN_OWNER_PID_PENDING, "1", ""])
+def test_the_processes_of_a_batch_run_are_below_the_card_and_never_own_it(clean, owner, method):
+    """The agents run in the pool. A grant with no owner stamp counts for whoever reads it: only the batch run may."""
+    start = f"import multiprocessing; multiprocessing.set_start_method({method!r})\n{_BATCH}"
+    assert _state(start, mark="POOL ", **{**_DISPATCHED, dc.KANBAN_OWNER_PID_ENV: owner}) == \
         'POOL ["nested", false, "t_1", 7]'
 
 

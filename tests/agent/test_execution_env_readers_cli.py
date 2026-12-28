@@ -732,17 +732,20 @@ def _names_it(texts: dict[str, str]) -> dict[str, set[str]]:
         for target in (node.targets if isinstance(node, ast.Assign) else [node.target]) if isinstance(target, ast.Name)}
     found: dict[str, set[str]] = {}
 
-    def walk(node: ast.AST, name: str, where: str) -> None:
+    def walk(node: ast.AST, name: str, where: str, held: set[str]) -> None:
         for part in ast.iter_child_nodes(node):
             if (isinstance(part, ast.Constant) and part.value == _TASK
-                    or getattr(part, "id", None) in constants or getattr(part, "attr", None) in constants):
+                    or getattr(part, "id", None) in held or getattr(part, "attr", None) in held):
                 found.setdefault(name, set()).add(where or "<module>")
             scope = isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            walk(part, name, f"{where}.{part.name}".lstrip(".") if scope else where)
+            walk(part, name, f"{where}.{part.name}".lstrip(".") if scope else where, held)
 
     for name, text in texts.items():
         if name in trees or any(constant in text for constant in constants):
-            walk(trees.get(name) or ast.parse(text), name, "")
+            tree = trees.get(name) or ast.parse(text)
+            renamed = {part.asname for part in ast.walk(tree)
+                       if isinstance(part, ast.alias) and part.asname and part.name in constants}
+            walk(tree, name, "", constants | renamed)
     return found
 
 
@@ -756,7 +759,8 @@ def test_only_the_named_places_name_the_task_variable():
 @pytest.mark.parametrize("reader", [
     "import os\ndef f(): return os.environ.get('HERMES_KANBAN_TASK')",
     "from os import getenv\nclass C:\n    async def f(self): return getenv('HERMES_KANBAN_TASK')",
-    "from hermes_cli.x import MARK\ndef f(env): return MARK in env", "import x\ndef f(env): return env[x.KEYS[1]]"])
+    "from hermes_cli.x import MARK\ndef f(env): return MARK in env",
+    "def f(env):\n    from hermes_cli.x import MARK as M\n    return M in env", "import x\ndef f(env): return env[x.KEYS[1]]"])
 def test_a_new_reader_is_found(reader):
     marks = "MARK = 'HERMES_KANBAN_TASK'\nKEYS: tuple = ('A', 'HERMES_KANBAN_TASK')"
     [found] = _names_it({"hermes_cli/x.py": marks, "gateway/new.py": reader})["gateway/new.py"]
