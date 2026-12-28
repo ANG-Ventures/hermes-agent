@@ -8,22 +8,29 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-#: The brief says where it runs. A subject or a clause start comes first, so "the gateway process runs on the Studio" and
-#: "do not run pytest on the Studio" do not count.
+#: The brief says where it runs. Its subject is the child, or a clause starts there, so "the gateway will run on the
+#: Studio" and "do not run pytest on the Studio" do not count.
 _RUNS_ON_STUDIO = re.compile(
-    r"(?:(?:^|[.;:!?(\"'\n])\s*|\b(?:you|it|this (?:task|job|child|brief|work)|must|should|will)\s+)"
-    r"(?:must\s+|should\s+|will\s+)?"
+    r"(?:(?:^|[.;:!?(\"'\n])\s*|\bplease\s+|\b(?:you|it|this|(?:this|the) (?:task|job|child|brief|work))\s+)"
+    r"(?:please\s+)?(?:must\s+|should\s+|will\s+)?"
     r"((?:(?:run|work|execute)s?|(?:are\s+)?(?:running|working)|are)\s+(?:only\s+|directly\s+|locally\s+)?"
     r"on\s+(?:the\s+|this\s+)?[*_`]*(?:Mac\s+)?Studio\b)", re.I)
 
 #: A path a pool host can read, not the far side of ``host:/mnt/...``.
 _POOL_PATH = r"(?<![\w:/])(?<!:['\"])/mnt/"
-#: Between the two paths of a mapping. A bare copy ("rsync A /mnt/B") has none of these.
-_MAPS = r"(?:->|=>|→|\s=\s|\bpool\b|\bmount(?:ed|s)?\b|\bmap(?:s|ped)?\b|\bvisible\b)"
-#: The gap stays in one sentence.
+_ARROW = r"->|=>|→|\s=\s"
+#: The gap stays in one sentence. Before the mapping word it has no "to": "copy A to the share mounted at /mnt/B" is a
+#: copy, and the child still needs A.
 _GAP = r"(?:(?!\.\s)[^\n]){0,120}?"
-_MAPPED_AFTER = re.compile(rf"{_GAP}{_MAPS}{_GAP}{_POOL_PATH}", re.I)
-_MAPPED_BEFORE = re.compile(rf"{_POOL_PATH}{_GAP}{_MAPS}{_GAP}$", re.I)
+_GAP_NOT_TO = r"(?:(?!\.\s|\b(?:in)?to\b)[^\n]){0,120}?"
+#: ``A -> /mnt/B``, ``A ; pool host: /mnt/B``, ``A is mounted at /mnt/B``.
+_MAPPED_AFTER = re.compile(
+    rf"{_GAP_NOT_TO}(?:{_ARROW}|\bpool(?:\s+(?:host|path|side))?[*_`]*\s*:|\b(?:mounted|mapped|maps|visible)\b)"
+    rf"{_GAP}{_POOL_PATH}", re.I)
+#: ``/mnt/B = A``, ``/mnt/B (Studio: A)``, and a fallback: ``/mnt/B (if that mount is missing: ... A)``.
+_MAPPED_BEFORE = re.compile(
+    rf"{_POOL_PATH}{_GAP}(?:{_ARROW}|<-|←|\bstudio(?:\s+(?:host|path|side))?[*_`]*\s*:|\bif (?:that|the|this) mount\b)"
+    rf"{_GAP}$", re.I)
 
 
 def needs_this_host(goal: object, context: object, home: str, on_studio: bool) -> Optional[str]:
@@ -34,7 +41,7 @@ def needs_this_host(goal: object, context: object, home: str, on_studio: bool) -
     text = "\n".join(t for t in (goal, context) if isinstance(t, str))
     home = home.rstrip("/")
     if home:
-        for m in re.finditer(rf"(?<![\w.~-]){re.escape(home)}(?![\w-]|\.\w)[^\s'\"`),;]*", text):
+        for m in re.finditer(rf"(?<![\w.~-]){re.escape(home)}(?![\w]|-(?!>)|\.\w)(?:(?!->|=>|→)[^\s'\"`),;])*", text):
             if not (_MAPPED_AFTER.match(text, m.end()) or _MAPPED_BEFORE.search(text[max(0, m.start() - 300):m.start()])):
                 return f"names {m.group().rstrip('.:')[:120]}"
     said = _RUNS_ON_STUDIO.search(text) if on_studio else None
