@@ -139,6 +139,12 @@ def test_a_deploy_alone_restarts_no_bundled_adapter(bundled, tmp_path, monkeypat
     asyncio.run(scenario())
 
 
+def _status() -> str:
+    from gateway.status import flush_runtime_status, read_runtime_status
+    assert flush_runtime_status(timeout=10)
+    return read_runtime_status()["platforms"][_NAME]["error_message"]
+
+
 @pytest.mark.parametrize("deployed", [False, True])
 def test_a_bundled_platform_first_switched_on_after_a_deploy_waits_for_a_restart(
         bundled, tmp_path, monkeypatch, deployed):
@@ -154,12 +160,32 @@ def test_a_bundled_platform_first_switched_on_after_a_deploy_waits_for_a_restart
             _move_checkout(monkeypatch)
         _configure(tmp_path / "home", enabled="[]")
         await runner.reconcile_profile_platforms(None, reason="config")
+        if deployed:
+            statuses.append(_status())
+            due = runner._failed_platforms[Platform(_NAME)]["next_retry"]
+            await runner._reconnect_failed_platform(Platform(_NAME), due)  # the watcher's next retry
+            statuses.append(_status())
         return runner.adapters.get(Platform(_NAME))
 
+    statuses = []
     adapter = asyncio.run(scenario())
     loaded = get_plugin_manager()._plugins[f"platforms/{_NAME}"]
     if deployed:
         assert adapter is None
+        assert all(s.startswith("restart the gateway") for s in statuses), statuses
         assert loaded.error.startswith(f"restart the gateway to load {_NAME}")
+        assert statuses == [loaded.error] * 2
     else:
         assert adapter.synced == "v1" and not loaded.error
+
+
+def test_a_load_that_failed_for_another_reason_keeps_the_generic_status(bundled, tmp_path):
+    (bundled / "platforms" / _NAME / "adapter.py").write_text("raise ImportError('no such sdk')\n", encoding="utf-8")
+
+    async def scenario():
+        runner = await _boot(tmp_path / "home")
+        assert Platform(_NAME) not in runner.adapters
+
+    asyncio.run(scenario())
+    assert _status() == (f"No adapter available for enabled {_NAME}; check the plugin, dependencies, and "
+                         "credentials. Retrying in the background.")
