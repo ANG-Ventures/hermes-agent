@@ -471,7 +471,7 @@ def test_a_board_without_its_comments_is_not_restored(fake, tmp_path, capsys):
     assert "WITHOUT its moved comments" in capsys.readouterr().out and OLD not in _comments(root / "kanban.db")
     fresh = tmp_path / "fresh"
     shutil.copytree(root, backup._quick_snapshot_root(fresh) / snap)
-    backup.restore_quick_snapshot(snap, hermes_home=fresh)
+    assert not backup.restore_quick_snapshot(snap, hermes_home=fresh)   # other files went back; the board did not
     assert "put the right kanban-archive.db there first" in capsys.readouterr().out
     assert not (fresh / "kanban.db").exists() or not _comments(fresh / "kanban.db")
     shutil.copyfile(held, fresh / kar.ARCHIVE_NAME)
