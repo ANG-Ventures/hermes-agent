@@ -11,10 +11,13 @@ setting is read from that home's ``.env``. Outside multiplex the read is the pla
 from __future__ import annotations
 
 import os
+from pathlib import Path
+from typing import Optional
 
 from agent.secret_scope import (
     build_profile_secret_scope,
     current_secret_scope,
+    current_secret_scope_home,
     is_multiplex_active,
 )
 from hermes_constants import get_hermes_home
@@ -28,3 +31,22 @@ def cron_env_setting(name: str, default: str = "") -> str:
         scope = build_profile_secret_scope(get_hermes_home())
     value = scope.get(name)
     return default if value is None else str(value)
+
+
+def foreign_store_env(store_home: Path) -> Optional[dict[str, str]]:
+    """The ``.env`` of the profile that owns the cron store at *store_home*, or ``None`` when that is
+    the profile ``cron_env_setting`` answers for. A backup, the dashboard and a host gateway's ticker
+    work on other profiles' stores; a setting that says what a STORE holds is that profile's."""
+    from hermes_constants import get_routing_process_hermes_home, hermes_home_key
+
+    if not is_multiplex_active():
+        ours = get_routing_process_hermes_home()
+    elif current_secret_scope() is None:
+        ours = get_hermes_home()
+    else:
+        ours = current_secret_scope_home() or get_routing_process_hermes_home()
+    if hermes_home_key(ours) == hermes_home_key(store_home):
+        return None
+    from hermes_cli.profile_env import load_env_file
+
+    return load_env_file(Path(store_home) / ".env")
