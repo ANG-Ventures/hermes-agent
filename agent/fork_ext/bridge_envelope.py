@@ -81,7 +81,7 @@ def _user_kind(message: Mapping[str, Any]) -> str:
     origins = {origin for origin, _uid, _length in spans_of(message) or ()} or {known_origin(message.get(ORIGIN))} - {None}
     if origins:
         return ("human" if origins & _PERSON_ORIGINS
-                else "compaction_summary" if origins == {"summary"} else "harness_notice")
+                else "compaction_summary" if "summary" in origins else "harness_notice")
     metadata = message.get("display_metadata")
     if (has_scaffolding_flag(dict(message)) or message.get("_length_continuation_nudge")
             or (isinstance(metadata, Mapping) and metadata.get(INFLIGHT_TASK_RESTATEMENT))):

@@ -246,7 +246,7 @@ def test_a_rows_kind_comes_from_its_fields(fields, kind):
     (None, ["wake", "steer"], "human"),
     (None, ["context_note", "client"], "human"),
     (None, ["wake", "context_note"], "harness_notice"),
-    ("summary", ["summary", "summary"], "compaction_summary"),
+    (None, ["summary", "review"], "compaction_summary"),  # as the live row says, by its summary flag
 ])
 def test_a_joined_rows_kind_comes_from_its_parts(column, parts, kind):
     first, second = "a.py: 1 new error", "please fix it"
