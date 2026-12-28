@@ -1484,10 +1484,11 @@ def test_finished_job_put_back_in_the_file_can_be_cleared(live, monkeypatch, mod
     _mode(monkeypatch, mode)
     with pytest.raises(RuntimeError, match="only in git"):
         cj.clear_retired_job(K, by="ace", why="w")
-    _write(live, _definition(J), _definition(K))
-    assert _due(live) == {J} and K not in _file(live)
+    for prompt in ("old", "put back"):  # 3ea3fa630b44: the last one counts, not the first
+        _write(live, _definition(J), _definition(K, prompt=prompt))
+        assert _due(live) == {J} and K not in _file(live)
     assert cj.clear_retired_job(K, by="ace", why="w") == ["1"]
-    assert _due(live) == {J, K}
+    assert _due(live) == {J, K} and cj.get_job(K)["prompt"] == "put back"
 
 
 def test_file_replaced_during_the_fold_is_not_overwritten(live, monkeypatch):
