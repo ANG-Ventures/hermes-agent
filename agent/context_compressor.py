@@ -4781,7 +4781,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         if not _restated_request_text(inflight.get("content")):
             return compressed
         task_text = _request_text_as_typed(inflight.get("content"))
-        framed = _INFLIGHT_TASK_REPLAY_HEADER + "\n" + task_text
+        frame = _INFLIGHT_TASK_REPLAY_HEADER + "\n"
 
         if not self.quiet_mode:
             logger.info(
@@ -4805,12 +4805,11 @@ Write only the summary body. Do not include any preamble or prefix."""
         replay.pop("timestamp", None)
         if isinstance(replay.get("content"), str):
             # Plain text: rebuild from the header-stripped task text so a task surviving several compactions never stacks headers.
-            replay["content"] = framed
-            record_restatement(replay, inflight, framed, [])
+            replay["content"] = frame + task_text
+            record_restatement(replay, inflight, frame, task_text, [])
         else:
             # Multimodal parts: keep them, prepend the header text part.
-            replay["content"] = _append_text_to_content(
-                replay.get("content"), _INFLIGHT_TASK_REPLAY_HEADER + "\n", prepend=True)
+            replay["content"] = _append_text_to_content(replay.get("content"), frame, prepend=True)
         drop_stale_api_content(replay)
 
         # The replay is a replacement for the in-flight row, not an additional occurrence of it. When the original
@@ -4858,13 +4857,13 @@ Write only the summary body. Do not include any preamble or prefix."""
             # pre-flight check (#58753). Merge onto the carrier instead — its own metadata marks it synthetic, and the
             # header after its end marker lets _has_merged_inflight_replay (used by _ensure_compressed_has_user_turn)
             # see intent as present instead of inserting a second copy of the same request.
-            restated = "\n\n" + framed
+            restated = "\n\n" + frame + task_text
             carrier_parts = origin_parts(carrier)
             carrier["content"] = _append_text_to_content(carrier.get("content"), restated)
             carry_summary_into_replay_sidecars(carrier, suffix=restated)
             # The carrier absorbed a durable user turn: record its uid (merge witness).
             record_absorbed_message(carrier, inflight)
-            record_restatement(carrier, inflight, framed, carrier_parts)
+            record_restatement(carrier, inflight, frame, task_text, carrier_parts)
             # And its platform id: a rotated session holds only this row, and restart redelivery asks that
             # session whether the message was taken (has_platform_message_id); without it the turn runs twice.
             if inflight.get("platform_message_id") and not carrier.get("platform_message_id"):

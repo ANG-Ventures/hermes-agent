@@ -241,6 +241,20 @@ def test_a_rows_kind_comes_from_its_fields(fields, kind):
     assert row_kind({"role": "user", "content": "x", **fields}) == kind
 
 
+@pytest.mark.parametrize("column, parts, kind", [
+    ("continuation", ["continuation", None], "human"),  # as stored before the join reached the column
+    (None, ["wake", "steer"], "human"),
+    (None, ["context_note", "client"], "human"),
+    (None, ["wake", "context_note"], "harness_notice"),
+    (None, ["summary", "review"], "compaction_summary"),  # as the live row says, by its summary flag
+])
+def test_a_joined_rows_kind_comes_from_its_parts(column, parts, kind):
+    first, second = "a.py: 1 new error", "please fix it"
+    row = _user(1, f"{first}\n\n{second}", display_metadata={
+        "origin_spans": [[parts[0], None, len(first)], [parts[1], None, len(second)]]})
+    assert row_kind({**row, "origin": column}) == kind
+
+
 def _raise_for_uid_2(monkeypatch):
     real = bridge_envelope.row_kind
 

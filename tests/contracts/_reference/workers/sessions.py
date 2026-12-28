@@ -60,6 +60,7 @@ def new_message(wire: Mapping[str, Any]) -> NewMessage:
     values.update({field: wire[key] for key, field in _RENAMED.items() if key in wire})
     values["restored_from_store"] = wire.get("_restored_from_store") is True
     values["tool_write_retry"] = wire.get("_tool_write_retry") is True
+    values["merged_turn"] = "_merged_turn_prefix" in wire
     if wire.get("tool_calls"):
         values["tool_calls"] = wire["tool_calls"]
     for name in _TUPLES:

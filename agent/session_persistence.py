@@ -192,12 +192,24 @@ def without_summary_part(row: dict, strip: Callable[[dict], Optional[dict]]) -> 
     return stripped
 
 
-def record_restatement(row: dict, request: dict, text: str, before: Optional[List[OriginPart]]) -> None:
-    """``row`` now ends in *text*, the restatement of *request* after the parts *before*. Whoever wrote the request
-    wrote its restatement; on a summary carrier that is what follows the summary."""
-    asked_by = common_origin([part for part in origin_parts(request) or () if part[0] != "summary"])
-    if row.get("role") == "user":
-        record_origin_parts(row, None if before is None else [*before, (asked_by, message_uid_or_none(request), text)])
+def record_restatement(row: dict, request: dict, frame: str, asked: str, before: Optional[List[OriginPart]]) -> None:
+    """``row`` now ends in *frame* and *asked*, the restatement of *request* after the parts *before*. *asked* is the end
+    of the request's text, so each part of the request that reaches into it keeps its author and uid; the frame belongs
+    to the first of them. A request whose content is not text is one part of unknown origin."""
+    if row.get("role") != "user":
+        return
+    kept: List[OriginPart] = []
+    left = len(asked)
+    for origin, uid, text in reversed(origin_parts(request) or [(None, message_uid_or_none(request), asked)]):
+        if left <= 0:
+            break
+        kept.insert(0, (origin, uid, text[-left:]))
+        left -= len(text) + 2  # the blank line that joins two parts
+    if before is not None and kept:
+        origin, uid, text = kept[0]
+        record_origin_parts(row, [*before, (origin, uid, frame + text), *kept[1:]])
+    else:
+        record_origin_parts(row, None)
 
 
 def replace_context_note(row: dict, kept: Any, content: Any, note: Optional[str] = None) -> None:
@@ -233,10 +245,9 @@ def turn_row_origin(user_message: Any) -> Dict[str, str]:
     return {ORIGIN: origin} if origin else {}
 
 
-def stamp_review_prompt(agent) -> None:
-    """The row that opens a background review's turn is the review prompt, whoever started the review."""
-    row = getattr(agent, "_current_turn_staged", None)
-    if getattr(agent, "_memory_write_origin", None) == "background_review" and isinstance(row, dict):
+def stamp_review_prompt(agent, row: dict) -> None:
+    """*row* opens a turn: in a background review that is the review prompt, whoever started the review."""
+    if getattr(agent, "_memory_write_origin", None) == "background_review":
         stamp_origin(row, "review")
 
 
@@ -758,6 +769,8 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
     _fit_origin_spans(agent, msg, row)
     if isinstance(msg.get(DB_ROW_SNAPSHOT), str):
         row[DB_ROW_SNAPSHOT] = msg[DB_ROW_SNAPSHOT]
+        if MERGED_TURN_PREFIX in msg:  # the rewrite then stores the joined row's origin too, "none" included
+            row[MERGED_TURN_PREFIX] = ""
     return row
 
 
@@ -961,7 +974,7 @@ def _new_message(row: dict[str, Any]) -> NewMessage:
         absorbed_message_uids=tuple(row.get(ABSORBED_MESSAGE_UIDS) or ()), tool_call_uids=row.get(TOOL_CALL_UIDS),
         tool_call_uid=row.get(TOOL_CALL_UID), token_count=row["token_count"],
         restored_from_store=row.get(RESTORED_FROM_STORE) is True, tool_write_retry=row.get(TOOL_WRITE_RETRY) is True,
-        origin=row.get(ORIGIN))
+        origin=row.get(ORIGIN), merged_turn=MERGED_TURN_PREFIX in row)
 
 
 def _reserve_batch_uids(agent, rows: list[dict], messages: list[dict]) -> None:

@@ -21,7 +21,7 @@ from persistence.conversation.messages import (
 )
 from persistence.core.identity import JsonValue, MessageId, SessionId
 from session_rules.turns import (
-    _DB_PERSISTED_MARKER, MERGED_DURABLE_ROWS, OWN_ROW, RETIRED_DURABLE_ROWS, RETIRED_ROW, UNNAMED_DURABLE_ROWS, message_uid_or_none,
+    _DB_PERSISTED_MARKER, MERGED_DURABLE_ROWS, MERGED_TURN_PREFIX, OWN_ROW, RETIRED_DURABLE_ROWS, RETIRED_ROW, UNNAMED_DURABLE_ROWS, message_uid_or_none,
 )
 
 from .._backend import SQLiteStore, register_repository
@@ -140,6 +140,8 @@ def _message_dict(message: NewMessage) -> dict[str, Any]:
         msg[UNNAMED_DURABLE_ROWS] = message.unnamed_durable_rows
     if message.absorbed_row_ids:
         msg["_absorbed_row_ids"] = [int(i) for i in message.absorbed_row_ids]
+    if message.merged_turn:
+        msg[MERGED_TURN_PREFIX] = ""
     if message.restored_from_store:
         msg[RESTORED_FROM_STORE] = True
         if message.tool_write_retry:

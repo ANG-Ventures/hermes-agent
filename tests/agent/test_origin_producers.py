@@ -169,11 +169,33 @@ def test_a_typed_turn_is_not_claimed_by_the_agent(rig):
     assert ORIGIN not in row and is_human(row)
 
 
+def _user_origins(rows):
+    return [m.get(ORIGIN) for m in rows if m["role"] == "user"]
+
+
 def test_a_review_prompt_is_a_review(rig):
-    _db, agent, _seen = rig
+    """Live and stored: the turn-start flush writes the row before the loop's first request."""
+    db, agent, _seen = rig
     agent._memory_write_origin = "background_review"
     result = _run(rig, [_reply("nothing to save")])
-    assert [m[ORIGIN] for m in result["messages"] if m["role"] == "user"] == ["review"]
+    assert _user_origins(result["messages"]) == _user_origins(conversation(db, "sid")) == ["review"]
+
+
+def test_the_curators_prompt_is_a_review(rig, monkeypatch):
+    """``agent.curator`` builds its own agent and marks it a review after the constructor."""
+    from agent import curator
+
+    db, agent, _seen = rig
+    agent.client.chat.completions.create.side_effect = lambda **_kwargs: _reply("no change")
+    monkeypatch.setattr(curator, "_resolve_review_provider", lambda: ({}, "test/model", "openrouter", None))
+
+    class RigAgent(type(agent)):
+        def __new__(cls, **_kwargs):
+            return agent  # the rig's, so that its rows are stored
+
+    monkeypatch.setattr("run_agent.AIAgent", RigAgent)
+    assert curator._run_llm_review("review the skills")["error"] in (None, "")
+    assert _user_origins(conversation(db, "sid")) == ["review"]
 
 
 @pytest.mark.parametrize("origin", ["human", "wake", None])
@@ -401,6 +423,64 @@ def test_a_row_joined_after_it_was_stored_gets_its_spans_and_keeps_a_reaction(ri
     assert _parts(stored) == _parts(rows[0]) == [(m[ORIGIN], m["content"]) for m in before]
     assert ORIGIN not in stored
     assert message_reactions(db, "sid", rows[0]["_row_id"])
+
+
+def test_a_row_joined_to_one_without_a_uid_drops_its_stored_origin(rig):
+    """No absorbed uid tells the store of the join, so the flush does; the column reads as the live row."""
+    db, agent, _seen = rig
+    agent._ensure_db_session()
+    rows = [{"role": "user", "content": "a.py: 1 new error", ORIGIN: "continuation"}]
+    agent._flush_messages_to_session_db(rows, [])
+    row_id = rows[0]["_row_id"]
+    db.messages.set_reaction("sid", row_id, "👍", author="user")
+    rows.append({"role": "user", "content": "please fix it"})
+    assert agent._repair_message_sequence(rows) == 1
+    agent._flush_messages_to_session_db(rows, [])
+
+    [stored] = [m for m in db.messages.read_transcript("sid") if m.role == "user"]
+    assert (stored.id, stored.content, stored.origin) == (row_id, "a.py: 1 new error\n\nplease fix it", None)
+    [reloaded] = [m for m in conversation(db, "sid") if m["role"] == "user"]
+    assert _parts(reloaded) == _parts(rows[0]) == [("continuation", "a.py: 1 new error"), (None, "please fix it")]
+    assert ORIGIN not in rows[0] and message_reactions(db, "sid", row_id)
+
+
+def _carrier():
+    return {"role": "user", "content": "the summary\n\n" + _SUMMARY_END_MARKER, ORIGIN: "summary",
+            COMPRESSED_SUMMARY_METADATA_KEY: True}
+
+
+@pytest.mark.parametrize("on_carrier", [True, False])
+def test_a_restated_joined_request_keeps_its_parts(rig, on_carrier):
+    """Each part keeps its author and uid; the frame ahead of the request belongs to the first."""
+    _db, agent, _seen = rig
+    wake, ask = "a" * 32, "b" * 32
+    rows = [{"role": "user", "content": "job finished", ORIGIN: "wake", MESSAGE_UID: wake},
+            {"role": "user", "content": "what happened?", ORIGIN: "human", MESSAGE_UID: ask}]
+    agent._repair_message_sequence(rows)
+    request, restate = rows[0], agent.context_compressor._reappend_inflight_user_task
+    head = _INFLIGHT_TASK_REPLAY_HEADER + "\njob finished"
+    asked = [("wake", wake, len(head)), ("human", ask, len("what happened?"))]
+    summary = ("summary", None, len(_carrier()["content"]))
+    if not on_carrier:
+        [_first, _reply_row, row] = restate([_carrier(), {"role": "assistant", "content": "working"}], request)
+        assert spans_of(row) == asked and row["content"] == head + "\n\nwhat happened?"
+        assert ORIGIN not in row and is_human(row)
+        return
+    for _cycle in range(2):  # the second restates the request off the first one's carrier
+        [request] = restate([_carrier()], request)
+        assert spans_of(request) == [summary, *asked]
+        assert request["content"] == _carrier()["content"] + "\n\n" + head + "\n\nwhat happened?"
+        assert ORIGIN not in request and is_human(request)
+
+
+def test_a_restated_request_drops_the_parts_ahead_of_an_older_frame():
+    from agent.session_persistence import record_restatement
+
+    row = {"role": "user", "content": "FRAME\nask"}
+    request = {"role": "user", "content": "job\n\nFRAME\nask", "display_metadata": {
+        ORIGIN_SPANS: [["wake", "a" * 32, 3], ["human", "b" * 32, 9]]}}
+    record_restatement(row, request, "FRAME\n", "ask", [])
+    assert row[ORIGIN] == "human" and spans_of(row) is None
 
 
 def test_the_request_and_the_clients_view_do_not_change(rig):

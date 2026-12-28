@@ -27,7 +27,7 @@ from agent.message_metadata import INFLIGHT_TASK_RESTATEMENT, REQUEST_IDENTITY, 
 from agent.message_sanitization import is_interrupt_close_row, provider_owns_transcript
 from agent.prompt_cache_scope import inherited_conversation_id, own_conversation_id
 from persistence.conversation.messages import CONTENT_REFUSED_DISPLAY_KIND
-from session_rules.origin import HUMAN, known_origin
+from session_rules.origin import HUMAN, known_origin, spans_of
 from session_rules.turns import (
     ABSORBED_MESSAGE_UIDS, COMPRESSED_SUMMARY_METADATA_KEY, MESSAGE_UID, ORIGIN, STEER_DISPLAY_KIND, TOOL_CALL_UID,
     TOOL_CALL_UIDS, message_uid_or_none, stamp_message_uid, uid_list,
@@ -47,6 +47,8 @@ _NO_ROW_ROLES = ("system", "developer")
 # ``display_kind`` of a user row that still holds a person's words, and of an assistant row the model wrote.
 _HUMAN_DISPLAY_KINDS = (None, "", STEER_DISPLAY_KIND, "skill_invocation", CONTENT_REFUSED_DISPLAY_KIND)
 _MODEL_DISPLAY_KINDS = (None, "", "hidden", "confab_notice", CONTENT_REFUSED_DISPLAY_KIND)
+# Origins of a row, or of a part of a joined one, that may hold a person's words; unknown counts as theirs.
+_PERSON_ORIGINS = HUMAN | {"client", None}
 
 _skipped: Counter[str] = Counter()
 _skipped_lock = threading.Lock()
@@ -75,10 +77,11 @@ def _skip(reason: str) -> None:
 def _user_kind(message: Mapping[str, Any]) -> str:
     from agent.conversation_compression_scaffolding import has_scaffolding_flag
 
-    origin = known_origin(message.get(ORIGIN))
-    if origin is not None:
-        return ("human" if origin in HUMAN or origin == "client"
-                else "compaction_summary" if origin == "summary" else "harness_notice")
+    # A joined row answers from its parts: a store written before the join reached the column kept the first part's.
+    origins = {origin for origin, _uid, _length in spans_of(message) or ()} or {known_origin(message.get(ORIGIN))} - {None}
+    if origins:
+        return ("human" if origins & _PERSON_ORIGINS
+                else "compaction_summary" if "summary" in origins else "harness_notice")
     metadata = message.get("display_metadata")
     if (has_scaffolding_flag(dict(message)) or message.get("_length_continuation_nudge")
             or (isinstance(metadata, Mapping) and metadata.get(INFLIGHT_TASK_RESTATEMENT))):

@@ -203,7 +203,7 @@ class NewMessage:
 
     ``restored_from_store`` marks a row the writer saw durable in this session or a retry of a row whose uid it reserved in this session for a tool batch or an input-only write. ``append_batch`` does not insert such a row when it has no ``repair_target`` and no ``db_row_snapshot``, its uid names an active row of the session, and it replays exactly like that row: the same owned payload, ``api_content`` and ``codex_reasoning_items``, the stored content compared as a load returns it, and the stored token count, summary flag and uid maps standing in where the row lacks them. Its outcome is then ``REPAIRED`` with the stamp of the newest active row of its role carrying that uid. An edited copy, one with a new replay sidecar, or one whose uid names no active row is inserted as usual; nothing stores the mark. ``tool_write_retry`` marks a ``restored_from_store`` row that retries the writer's own tool-batch write still awaiting acknowledgement: that write may have committed and lost the row's compaction checkpoint to a newer one, so such a row also replays like its stored row without its checkpoint items, but only when a later ``tool_write_retry`` row of the batch still carries the checkpoint its own stored row holds. An exact replay is always tried first; nothing stores this mark either.
 
-    ``origin`` is who wrote the row, one of ``session_rules.origin.ORIGINS`` (the write refuses any other value with ``ValueError``); ``None`` is unknown. No ownership version, replay compare or display identity reads it. An in-place rewrite keeps the stored one, except when it records newly absorbed messages: then the row takes this one.
+    ``origin`` is who wrote the row, one of ``session_rules.origin.ORIGINS`` (the write refuses any other value with ``ValueError``); ``None`` is unknown. No ownership version, replay compare or display identity reads it. An in-place rewrite keeps the stored one, except when it records newly absorbed messages or ``merged_turn`` is set: then the row takes this one, ``None`` included. ``merged_turn`` says the writer joined another user row's text into this one, whether or not that row had a uid to record; nothing stores it.
 
     ``merged_durable_rows``, ``unnamed_durable_rows`` and ``absorbed_row_ids`` are the alternation repair's markers, named as on ``HeldMessage``; they name no column and no read returns them: the user rows merged into the message (two or more; 0 for none), the further durable rows it stands for on a reload without row ids (rows the repair dropped behind it or folded into it), and the row ids merged into it. A ``compact`` without a holding coverage proof widens the carried tail's rewind by them for each carried row without a ``repair_target``.
     """
@@ -240,6 +240,7 @@ class NewMessage:
     absorbed_row_ids: tuple[MessageId, ...] = ()
     restored_from_store: bool = False
     tool_write_retry: bool = False
+    merged_turn: bool = False
     origin: Optional[str] = None
 
     def __post_init__(self) -> None:
@@ -252,7 +253,7 @@ class NewMessage:
 
     @classmethod
     def from_live(cls, message: Mapping[str, Any]) -> NewMessage:
-        """One live message dict as the row a transcript write takes: every key the store reads off a message dict. A missing role is ``unknown``; ``platform_message_id`` falls back to ``message_id``; the uid keys read the live key (``_tool_call_uids``, ``_tool_call_uid``, ``_absorbed_message_uids``) when the dict has it, else the column name; ``tool_calls`` and the uid keys given as JSON text are decoded. ``_row_id`` and ``_db_row_snapshot`` become ``repair_target`` and ``db_row_snapshot``, which ``append_batch`` and ``compact`` read. The repair's markers read ``_merged_durable_rows``, ``_unnamed_durable_rows`` and ``_absorbed_row_ids``; a marker of the wrong type is left unset. ``restored_from_store`` and ``tool_write_retry`` are set only by ``_restored_from_store`` and ``_tool_write_retry`` holding ``True``."""
+        """One live message dict as the row a transcript write takes: every key the store reads off a message dict. A missing role is ``unknown``; ``platform_message_id`` falls back to ``message_id``; the uid keys read the live key (``_tool_call_uids``, ``_tool_call_uid``, ``_absorbed_message_uids``) when the dict has it, else the column name; ``tool_calls`` and the uid keys given as JSON text are decoded. ``_row_id`` and ``_db_row_snapshot`` become ``repair_target`` and ``db_row_snapshot``, which ``append_batch`` and ``compact`` read. The repair's markers read ``_merged_durable_rows``, ``_unnamed_durable_rows`` and ``_absorbed_row_ids``; a marker of the wrong type is left unset. ``restored_from_store`` and ``tool_write_retry`` are set only by ``_restored_from_store`` and ``_tool_write_retry`` holding ``True``; ``merged_turn`` by the presence of ``_merged_turn_prefix``."""
         get = message.get
         tool_calls = _json_text(get("tool_calls"), [])
         tool_call_uids = _json_text(_live_or_column(message, "_tool_call_uids", "tool_call_uids"), {})
@@ -279,7 +280,7 @@ class NewMessage:
             merged_durable_rows=_count(get("_merged_durable_rows")), unnamed_durable_rows=_count(get("_unnamed_durable_rows")),
             absorbed_row_ids=tuple(MessageId(i) for i in absorbed_ids if _count(i)) if isinstance(absorbed_ids, (list, tuple)) else (),
             restored_from_store=get("_restored_from_store") is True, tool_write_retry=get("_tool_write_retry") is True,
-            origin=get("origin"))
+            merged_turn="_merged_turn_prefix" in message, origin=get("origin"))
 
 
 @dataclass(frozen=True, slots=True)
