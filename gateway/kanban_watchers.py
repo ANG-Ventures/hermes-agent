@@ -3321,6 +3321,10 @@ class GatewayKanbanWatchersMixin:
                                     event_ts=max((ev.created_at for ev in d["events"]), default=None),
                                     carried_ids=_red_ids,
                                 )
+                                if plan and plan.get("key") != _alerts_entry.session_key:
+                                    if plan["mode"] == "shadow":
+                                        logger.warning("record_mismatch name=owed_wakes key=%s alerts home", sub["task_id"])
+                                    await finish_wakes(d, "handled", reason="alerts home")
                                 if _red_ids:
                                     from gateway import kanban_owner_wake as _ow_home
 
@@ -3362,7 +3366,8 @@ class GatewayKanbanWatchersMixin:
                                 session_id=_session_key,
                                 source=_source,
                                 wake_kind="kanban",
-                                metadata={**wake_meta(sub=kanban_wake_sub(_wake_kinds),
+                                metadata={**({"gateway_session_key": _session_key} if recorded else {}),
+                                          **wake_meta(sub=kanban_wake_sub(_wake_kinds),
                                                       card_id=sub["task_id"]),
                                           _fresh.META_KEY: [_fresh.card_entry(
                                     board_slug, sub["task_id"], _wake_kinds,
@@ -3409,8 +3414,11 @@ class GatewayKanbanWatchersMixin:
                             # A wake that keeps failing must show in normal logs: WARNING, with its traceback.
                             except Exception as _wk_err:  # health: allow BLE001 -- must not wedge the tick
                                 if recorded:
-                                    await _failed_wake("wakeup injection failed", _wk_err)
-                                    continue
+                                    # The passive delivery succeeded. Retry just the debt;
+                                    # do not rewind its line or count against the subscription.
+                                    dead = {i for i, ref in d["held"].items() if ref[2] >= MAX_SEND_FAILURES}
+                                    await finish_wakes(d, "dead", dead)
+                                    d["waiting"] = bool(d["held"]) or d.get("waiting")
                                 await finish_wakes(d, "retry")
                                 logger.warning(
                                     "kanban notifier: wakeup injection failed for %s: %s",
