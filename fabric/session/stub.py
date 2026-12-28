@@ -257,8 +257,14 @@ def session_env(home: Path) -> tuple[dict[str, str], list[str]]:
 
 
 def _ledger(home: Path, session_id: str) -> dict[str, str]:
-    """The session's entries in ``SILENT_FILE``, {id: what}, oldest first."""
-    return dict(was_placed(home, SILENT_FILE).get(session_id) or {})
+    """The session's entries in ``SILENT_FILE``, {id: what}, oldest first. What the code before the ledger
+    wrote (the names in one string, ", " between two) is read as entries too: each gets an id made of its
+    place and its name, the same at every read, and the next write of the session's entries keeps it."""
+    held = was_placed(home, SILENT_FILE).get(session_id) or {}
+    if isinstance(held, str):
+        held = {host_pin.old_entry_id(session_id, place, what): what
+                for place, what in enumerate(name for name in held.split(", ") if name)}
+    return dict(held)
 
 
 def left_silent(home: Path, session_id: str) -> list[str]:

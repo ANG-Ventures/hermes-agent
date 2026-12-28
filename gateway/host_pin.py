@@ -121,6 +121,11 @@ def _unseen_file(home: Path, session_id: str) -> Path:
     return home / UNSEEN_DIR / hashlib.sha256(session_id.encode()).hexdigest()
 
 
+def old_entry_id(session_id: str, place: int, what: str) -> str:
+    """The id of an owed line that was written before lines had ids: the same at every read."""
+    return "old-" + hashlib.sha256(f"{session_id}\n{place}\n{what}".encode()).hexdigest()[:28]
+
+
 def note_unseen(home: Path, session_id: str, host: str) -> None:
     """Under ``mirror_lock``: a message is written into the gateway's transcript of *session_id* while the chat is
     on *host* ("" for a pool computer that is not known). Raises ``OSError`` when it cannot be noted."""
@@ -132,12 +137,14 @@ def note_unseen(home: Path, session_id: str, host: str) -> None:
 
 def unseen(home: Path, session_id: str) -> list[tuple[str, str]]:
     """(entry id, computer) of each message ``note_unseen`` noted for the session and no delivered message has
-    said, oldest first. Raises ``OSError`` when that cannot be read (nothing there is [])."""
+    said, oldest first. Raises ``OSError`` when that cannot be read (nothing there is []). A line with no id
+    (written before lines had one: the computer's name alone) gets ``old_entry_id``."""
     try:
         lines = _unseen_file(home, session_id).read_text(encoding="utf-8-sig").splitlines()
     except FileNotFoundError:
         return []
-    return [(entry, host) for entry, _tab, host in (line.partition("\t") for line in lines)]
+    return [(entry, host) if tab else (old_entry_id(session_id, place, line), line)
+            for place, line in enumerate(lines) for entry, tab, host in (line.partition("\t"),)]
 
 
 def said_unseen(home: Path, session_id: str, ids: Collection[str]) -> None:

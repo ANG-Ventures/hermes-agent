@@ -984,3 +984,45 @@ def test_a_cron_brief_seeded_into_a_chat_on_a_pool_computer_is_written_once(tmp_
         scheduler_delivery._maybe_mirror_cron_delivery(job, "discord", "123", FLIGHT, enabled=not seeded)
         assert len(_transcript(store)) == 1 and len(host_pin.unseen(stack.home, SID)) == 1
     go(tmp_path, monkeypatch, steps)
+
+
+def test_owed_lines_written_before_they_had_ids_are_read_said_and_kept(tmp_path, monkeypatch):
+    """Prism 48c9c7ace43b. The files as the code on main wrote them (the names in one string; a computer's name
+    per line): every read of the ledger raised ``ValueError``, so a placed chat with a line owed was refused at
+    every message. Every reader and writer of the ledger over such files; then the stack."""
+    def as_main_wrote(home, first="host-a"):
+        (home / stub.SILENT_FILE).write_text(json.dumps({SID: first + ", host-b", "other": "host-c"}))
+        (home / host_pin.UNSEEN_DIR).mkdir(exist_ok=True)
+        host_pin._unseen_file(home, SID).write_text("host-b\n\n")
+    as_main_wrote(tmp_path)
+    assert stub.left_silent(tmp_path, SID) == ["host-a", "host-b"]
+    owed = stub.all_owed(tmp_path, SID)
+    assert whats(owed) == ["host-a", "host-b", stub.UNSEEN + "host-b", stub.UNSEEN]
+    assert stub.all_owed(tmp_path, SID) == owed and len({entry.id for entry in owed}) == 4     # the same ids
+    told = stub.to_say(tmp_path, SID, "host-b")
+    assert whats(told) == ["host-a", stub.UNSEEN + "host-b", stub.UNSEEN]
+    stub._owe(tmp_path, SID, stub.REPLACED + "host-b")              # a write: the entries keep their ids
+    host_pin.note_unseen(tmp_path, SID, "host-b")
+    assert stub.all_owed(tmp_path, SID)[:2] == owed[:2] and set(owed) < set(stub.all_owed(tmp_path, SID))
+    stub.said(tmp_path, SID, told)
+    stub.said(tmp_path, SID, told)
+    assert whats(stub.all_owed(tmp_path, SID)) == ["host-b", stub.REPLACED + "host-b", stub.UNSEEN + "host-b"]
+    stub._owes_nothing(tmp_path, SID, "host-b")
+    assert stub.left_silent(tmp_path, SID) == [stub.REPLACED + "host-b"]
+    assert stub.left_silent(tmp_path, "other") == ["host-c"]       # another chat's, still as main wrote it
+    stub._owes_nothing(tmp_path, "other", "host-c")
+    assert stub.left_silent(tmp_path, "other") == []
+
+    async def steps(stack):
+        a, b = Computer(stack, "host-a"), Computer(stack, "host-b")
+        await stack.say("host-a", "m1", has_history=False)
+        a.copy_now()
+        as_main_wrote(stack.home, "host-c")                         # host-a leaves with its word: not of host-a
+        runner, message = the_gateway(stack, monkeypatch)
+        reply = await message("host-b", "m2")                      # its check before the turn passes
+        assert reply["final_response"] == "host-b answers: m2" and [turn["message"] for turn in sent_turns(b)] == ["m2"]
+        assert "host-c did not answer" in runner.sent[0][1] and "2 messages were delivered" in runner.sent[0][1]
+        assert whats(stub.all_owed(stack.home, SID)) == ["host-b"]
+    (tmp_path / "stack").mkdir()
+    go(tmp_path / "stack", monkeypatch, steps)
+
