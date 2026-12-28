@@ -533,13 +533,21 @@ def _name_owns_endpoint(asked: str, named: dict) -> bool:
     openrouter.ai. So does a built-in name whose mirror (``model.base_url``, an env var, a pool row) is gone by then,
     so it owns only its default endpoint. An unregistered name (``custom:lane``) is defined by its own entry."""
     from hermes_cli.auth import PROVIDER_REGISTRY  # health: allow PLC0415 -- keep model_tools startup lazy
+    from hermes_cli.auth_declared_providers import provider_env_base_url  # health: allow PLC0415 -- same
     from hermes_constants import OPENROUTER_BASE_URL  # health: allow PLC0415 -- same
     name = asked.strip().lower()
     if name in ("auto", _RUNTIME_PROVIDER_CUSTOM) or name != (named["provider"] or "").strip().lower():
         return False
     if name != "openrouter" and name not in PROVIDER_REGISTRY:
         return True
-    default = OPENROUTER_BASE_URL if name == "openrouter" else PROVIDER_REGISTRY[name].inference_base_url
+    if name == "openrouter":
+        return _resolver_kept_endpoint(named, OPENROUTER_BASE_URL)
+    # A plugin may read its env var into its declared default at import (``router``), so the registry's default can
+    # itself be this process's mirror.
+    override = provider_env_base_url(PROVIDER_REGISTRY[name])
+    if override and _resolver_kept_endpoint(named, override):
+        return False
+    default = PROVIDER_REGISTRY[name].inference_base_url
     return bool(default) and _resolver_kept_endpoint(named, default)
 
 
