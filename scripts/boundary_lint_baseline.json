@@ -105,6 +105,7 @@
     "plugins/context_engine/lcm/parallel_summary.py agent.auxiliary_client.AuxiliaryExplicitCancellation": 1,
     "plugins/context_engine/lcm/parallel_summary.py agent.auxiliary_client.capture_aux_thread_state": 1,
     "plugins/context_engine/lcm/parallel_summary.py agent.auxiliary_client.raise_if_aux_cancel_requested": 1,
+    "plugins/context_engine/lcm/reconcile.py agent.message_content.stamp_message_uid": 1,
     "plugins/context_engine/lcm/sanitize.py agent.turn_context.drop_stale_api_content": 1,
     "plugins/context_engine/lcm/secret_mask.py agent.redact._CFG_ANCHORED_RE": 1,
     "plugins/context_engine/lcm/secret_mask.py agent.redact._CFG_DOTTED_RE": 1,
