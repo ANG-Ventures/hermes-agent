@@ -36,10 +36,12 @@ T = TypeVar("T")
 Step = Callable[[str], None]
 #: The most message rows one home write transaction of a fold takes, and how long a fold aims to hold the home
 #: file's write lock at a time: a transaction that took longer halves the next one's rows, down to
-#: ``_FOLD_FEWEST_ROWS``. After each the fold stays off the lock for as long as it held it, so a writer that waited
-#: gets in. Before this a 50,000-row session with every row changed was one transaction that held the lock for 8.5 s.
+#: ``_FOLD_FEWEST_ROWS`` (a commit costs what it costs however few rows it has). Rows the home file already holds
+#: as the file has them take no transaction at all. After each the fold stays off the lock for as long as it held
+#: it, so a writer that waited gets in. Before this a 50,000-row session with every row changed was one transaction
+#: that held the lock for 8.5 s.
 FOLD_BATCH_ROWS, FOLD_HOLD_S = 500, 0.1
-_FOLD_FEWEST_ROWS = 25
+_FOLD_FEWEST_ROWS = 100
 _ATTEMPTS = "SELECT t.* FROM tool_attempts t JOIN messages m ON m.id = t.request_row WHERE m.session_id = ?"
 _USAGE = "SELECT * FROM session_model_usage WHERE session_id = ?"
 _PUT_POSITION = ("INSERT OR REPLACE INTO session_file_positions (session_id, device, inode, version, mark, generation) "
@@ -169,7 +171,7 @@ class _Fold:
     def __init__(self, holder, file: sqlite3.Connection, session_id: str, path: Path) -> None:
         self.holder, self.file, self.session_id, self.path = holder, file, session_id, path
         self.generation = session_file.block_of(file)
-        self.longest_hold_s, self.rows = 0.0, min(100, FOLD_BATCH_ROWS)
+        self.longest_hold_s, self.writes, self.rows = 0.0, 0, min(_FOLD_FEWEST_ROWS, FOLD_BATCH_ROWS)
 
     def named(self, conn: sqlite3.Connection) -> None:
         if _registered(conn, self.session_id) != self.generation:
@@ -190,9 +192,9 @@ class _Fold:
             return self.holder._execute_write(run, timings=timings)
         finally:
             held = timings.get("exec_s", 0.0) + timings.get("commit_s", 0.0)
-            self.longest_hold_s = max(self.longest_hold_s, held)
+            self.longest_hold_s, self.writes = max(self.longest_hold_s, held), self.writes + 1
             if held > FOLD_HOLD_S:
-                self.rows = max(_FOLD_FEWEST_ROWS, self.rows // 2)
+                self.rows = max(min(_FOLD_FEWEST_ROWS, FOLD_BATCH_ROWS), self.rows // 2)
             elif held < FOLD_HOLD_S / 2:
                 self.rows = min(FOLD_BATCH_ROWS, self.rows * 2)
             time.sleep(held)
@@ -236,10 +238,24 @@ class _Fold:
                                                     f"{self.path} holds a row of that id; " + _WAY_OUT.format(session_id))
             return sum(conn.execute(upsert, tuple(row)).rowcount for row in rows)
 
-        shown, changed = {}, 0
+        def differing(rows: list) -> list:
+            """Those of the file's rows the home file does not hold as they are: read outside the write lock, which
+            the guards make safe (no one else writes them)."""
+            held = {row[0]: tuple(row) for row in home._read_retrying_ioerr(lambda conn: conn.execute(
+                f"SELECT {', '.join(names)} FROM messages WHERE id IN ({', '.join('?' * len(rows))})",
+                [row["id"] for row in rows]).fetchall())}
+            return [row for row in rows if held.get(row["id"]) != tuple(row)]
+
+        shown, changed, due = {}, 0, []
         cursor = file.execute(f"SELECT {', '.join(names)} FROM messages WHERE session_id = ? ORDER BY id", (session_id,))
-        while rows := cursor.fetchmany(self.rows):
+        while rows := cursor.fetchmany(FOLD_BATCH_ROWS):
             shown.update((row["id"], (row["display_identity"], row["display_order"])) for row in rows)
+            due += differing(rows)
+            while len(due) >= self.rows:
+                rows, due = due[:self.rows], due[self.rows:]
+                changed += self.write(lambda conn, rows=rows: put(conn, rows))
+        while due:
+            rows, due = due[:self.rows], due[self.rows:]
             changed += self.write(lambda conn, rows=rows: put(conn, rows))
         gone = [row[0] for row in self.read("SELECT id FROM messages WHERE session_id = ?") if row[0] not in shown]
         while ids := gone[:self.rows]:
@@ -257,6 +273,8 @@ class _Fold:
             self.write(lambda conn, some=some: conn.executemany(
                 "UPDATE messages SET display_identity = ?, display_order = ? WHERE id = ?", some))
         self.write(self._rest)
+        logger.info("fold of session %s: %d message rows in %d home transactions, the longest held %.3f s",
+                    session_id, changed, self.writes, self.longest_hold_s)
         return changed
 
     def _rest(self, conn: sqlite3.Connection) -> None:

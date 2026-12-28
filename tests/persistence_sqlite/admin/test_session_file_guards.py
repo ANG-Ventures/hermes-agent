@@ -268,12 +268,12 @@ def test_a_fold_that_dies_between_two_of_its_transactions_is_run_again(backend, 
     with pytest.raises(KeyboardInterrupt):
         admin.fold_session("one")
     with closing(sqlite3.connect(store_for(scope_a))) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM messages WHERE id >= ?", (SESSION_ID_BLOCK,)).fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE id >= ?", (SESSION_ID_BLOCK,)).fetchone()[0] == 4
         assert conn.execute("SELECT COUNT(*) FROM session_file_pass").fetchone()[0] == 0
     assert _registry(scope_a, "one")[0] == "file"
     monkeypatch.setattr(session_move._Fold, "write", write)
     done = admin.fold_session("one")
-    assert (done.status, done.rows) == ("folded", 6) and done.longest_hold_s > 0
+    assert (done.status, done.rows) == ("folded", 3) and done.longest_hold_s > 0
     with closing(sqlite3.connect(store_for(scope_a))) as conn:
         assert conn.execute("SELECT * FROM messages WHERE session_id = 'one' ORDER BY id").fetchall() == expected
 
