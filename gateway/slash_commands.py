@@ -26,6 +26,7 @@ from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_re
 from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
 from gateway.platforms.event import MessageEvent
+from gateway.run_runtime import note_running_stop
 from gateway.session import AsyncSessionStore, SessionSource, build_session_key, is_single_principal_session
 from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
@@ -854,6 +855,7 @@ class GatewaySlashCommandsMixin(
         await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None))
 
         async def _stop(key: str, invalidation_reason: str) -> None:
+            note_running_stop(self, 'user_stop', lambda live: live.route == key)  # a sibling key's turn too
             await self._interrupt_and_clear_session(
                 key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
                 invalidation_reason=invalidation_reason,
@@ -875,12 +877,10 @@ class GatewaySlashCommandsMixin(
             await _stop(run_key, "stop_command_handler")
             return EphemeralReply(t("gateway.stop.stopped") + _queue_suffix(run_key))
 
-        # No run under the caller's own key: a live turn in THIS chat may still carry a differently
-        # shaped key. One scan feeds both tiers; the chat tier is a superset of the thread-sibling
-        # tier (a sibling needs the caller's own thread slot, which satisfies the chat predicate), so
-        # it is the set to act on — acting on the sibling subset alone would reply "Stopped" while a
-        # same-thread run under a differently shaped key kept going. See `_chat_scoped_run_keys` for
-        # the shapes and isolation bounds; both tiers are authorization-gated.
+        # No run under the caller's own key: a live turn in THIS chat may still carry a differently shaped key. One
+        # scan feeds both tiers; the chat tier is a superset of the thread-sibling tier, so it is the set to act on:
+        # the siblings alone would reply "Stopped" while a same-thread run under another key kept going. See
+        # `_chat_scoped_run_keys` for the shapes and isolation bounds; both tiers are authorization-gated.
         runs = self._same_chat_runs(source, session_key)
         sibling_keys = self._sibling_thread_run_keys(source, runs)
         fallback_keys = self._chat_scoped_run_keys(source, runs)
@@ -2146,7 +2146,7 @@ class GatewaySlashCommandsMixin(
         event.accept_interrupt()  # past admission and slash access: the adapter may cancel the turn
         source = event.source
         session_key = self._session_key_for_source(source)
-        await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None))
+        await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None), cause='user_reset')
         self._invalidate_session_run_generation(session_key, reason="session_reset")
         # Evict the running-agent slot now that the generation is bumped: the in-flight run's own
         # guarded release (old generation) returns False and would leave a zombie slot that silently

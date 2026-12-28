@@ -82,6 +82,12 @@ def open_turn(conn, row):
     return found and found[0]
 
 
+def stop_turn(conn, *, turn_id, cause, restart_id=None):
+    return conn.execute(
+        'UPDATE turn_facts SET stop_cause=?, restart_id=? WHERE turn_id=? AND stop_cause IS NULL AND ended_at IS NULL',
+        (cause, restart_id, turn_id)).rowcount == 1
+
+
 def end_turn(conn, *, turn_id, user_row, reply_row):
     return conn.execute('UPDATE turn_facts SET user_row=?, reply_row=?, ended_at=? WHERE turn_id=? AND ended_at IS NULL',
                         (user_row, reply_row, time.time(), turn_id)).rowcount == 1
@@ -162,9 +168,12 @@ class SQLiteTurnFacts:
         return rows[0][0] if rows else None
 
     def stop(self, *, turn_id, cause, restart_id=None):
-        return self._write(lambda conn: conn.execute(
-            'UPDATE turn_facts SET stop_cause=?, restart_id=? WHERE turn_id=? AND stop_cause IS NULL AND ended_at IS NULL',
-            (cause, restart_id, turn_id)).rowcount == 1)
+        return self._write(lambda conn: stop_turn(conn, turn_id=turn_id, cause=cause, restart_id=restart_id))
+
+    def stop_running(self, *, turns, cause, restart_id=None):
+        return self._write(lambda conn: sum(
+            stop_turn(conn, turn_id=open_turn(conn, {'target_session_id': session_id, 'generation': generation}),
+                      cause=cause, restart_id=restart_id) for session_id, generation in turns))
 
     def finish(self, *, turn_id, user_row, reply_row):
         return self._write(lambda conn: end_turn(conn, turn_id=turn_id, user_row=user_row, reply_row=reply_row))

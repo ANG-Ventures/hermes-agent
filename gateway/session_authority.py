@@ -109,6 +109,8 @@ class LiveSession:
     shown: dict = field(default_factory=dict)
     # The old owner cannot deliver controls after handing this claim to its successor.
     handed_off_generation: int | None = None
+    # ``(generation, cause)`` of the last turn that was stopped (``run_runtime.note_stop``): its first cause wins.
+    stop_cause: tuple | None = None
     # ``(revision key, payload)`` of the last ``session.context_breakdown``: Desktop re-polls it on
     # every idle mount and reconnect, and a rebuild walks the whole stored transcript (#140667).
     context_breakdown: tuple | None = None
@@ -1355,7 +1357,7 @@ class SessionAuthority:
             row = admission_row(await authority_persistence(self).aio.admissions.get(admission_id=requested))
         return self._receipt(row)
 
-    async def interrupt(self, actor, ref, generation, *, on_stopped=None, terminal_error=None):
+    async def interrupt(self, actor, ref, generation, *, on_stopped=None, terminal_error=None, cause='user_stop'):
         self.authorize(actor, ref, 'session:control')
         handle = self._handle(ref)
         if handle.execution_generation != generation:
@@ -1384,6 +1386,9 @@ class SessionAuthority:
                         agent._turn_terminal_error = (getattr(agent, '_current_turn_id', None), terminal_error)
                 # Read here: once the lock is released the turn's adoption may consume both latches.
                 stopped = generation in (self.delivered_stops.get(ref.session_id), self.pending_stops.get(ref.session_id))
+        if stopped:
+            from gateway.run_runtime import note_stop
+            note_stop(self, ref.session_id, generation, cause)
         # Stop hard-cancels this turn (aborts compression too) before hold/await so hold errors never skip Stop.
         from agent.interrupt_compat import request_children_hard_interrupt, request_hard_interrupt
         from gateway.run_plugin_injection import wake_background_wait
