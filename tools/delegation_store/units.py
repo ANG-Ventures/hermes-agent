@@ -255,22 +255,24 @@ def _newer_rows(path: Path, rows: _Rows, meta: _Meta | None, registry: dict[str,
     """The records that ``registry``, read from the JSON file, must take from the rows."""
     if meta is None:
         return {}
-    (stamp_id, rev), candidates = _stamp(registry), rows.lost
+    every, in_file = {**rows.registry["records"], **rows.lost}, registry["records"]
+    damaged = set(registry.get("_invalid_record_ids", ()))  # in the file: never better than an intact row
+    stamp_id, rev = _stamp(registry)
     if stamp_id != meta.store_id or rev < meta.rev:
         _check(rows, meta)
-        candidates = {**rows.registry["records"], **rows.lost}
+        candidates = every
+    else:
+        candidates = {rid: record for rid, record in every.items() if rid in rows.lost or rid in damaged}
     newer = {}
     for rid, record in candidates.items():
-        in_file = registry["records"].get(rid)
-        if not _differs(in_file, record):
+        if not _differs(in_file.get(rid), record):
             continue
-        if record is not _UNREADABLE and rules.validate({rid: record})[0] and rid in registry["records"]:
-            if not rules.validate({rid: in_file})[0]:
-                continue  # the damage came with an import, and the file has been repaired
         if record is _UNREADABLE or rules.validate({rid: record})[0]:
+            if record is not _UNREADABLE and rid in in_file and rid not in damaged:
+                continue  # the damage came with an import, and the file has been repaired
             raise ValueError(f"the row of {rid} is damaged and the JSON file has no newer record")
-        chosen = rules.choose(record, in_file)
-        if chosen is not None and chosen is not in_file:
+        chosen = record if rid in damaged else rules.choose(record, in_file.get(rid))
+        if chosen is not None and chosen is not in_file.get(rid):
             newer[rid] = chosen
     if newer and not stamp_id:
         raise UnitsUnavailable(

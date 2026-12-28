@@ -350,7 +350,6 @@ def test_dispatch_and_completion_say_where_each_task_runs(monkeypatch):
 
 def test_a_local_fallback_opens_the_dispatch_reply_and_the_batch_result(monkeypatch):
     """t_4b6e6c7a: in ``opt_in`` mode a pool outage runs the child here; both messages say so before all else."""
-    from tools import async_delegation_store as store
     from tools import delegate_pool_placement as dpp
     from agent.completion_notices.rendering import _format_async_delegation
 
@@ -378,7 +377,6 @@ def test_a_local_fallback_opens_the_dispatch_reply_and_the_batch_result(monkeypa
     evt = process_registry.completion_queue.get(timeout=30)
     assert evt["local_fallbacks"] == 1
     assert _format_async_delegation(evt).splitlines()[1].startswith("POOL FALLBACK: 1 of 2 children ran on ")
-    assert store.preview_result({"results": [], "local_fallbacks": 1})["local_fallbacks"] == 1
 
 
 def test_one_task_can_take_the_studio_override(monkeypatch):

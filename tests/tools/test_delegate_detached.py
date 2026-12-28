@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.tools._delegation_rows import stored
 from agent.subagents import background as ad
 from agent.subagents.live_log import create_live_transcripts, live_transcript_root
 from tools import delegate_detached as dd
@@ -82,7 +83,7 @@ def _write(*records: dict) -> None:
 
 
 def _load(delegation_id: str) -> dict:
-    return json.loads(ad._registry_path().read_text(encoding="utf-8"))["records"][delegation_id]
+    return stored()["records"][delegation_id]
 
 
 def _fake_child(spawned: list, job_dir: Path, *, seconds: float, summary: str = "child done",

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.tools._delegation_rows import put_record, rows_db, stored
 from agent.subagents import background as ad
 from terminal_backends.process_registry import process_registry
 
@@ -141,7 +142,7 @@ def _dispatch(gate=None):
 
 
 def _load():
-    return json.loads(ad._registry_path().read_text(encoding="utf-8"))
+    return stored()
 
 
 def _write_record(record):
@@ -270,7 +271,7 @@ def test_dispatch_persists_generation_zero_before_success():
 def test_registry_permissions_are_owner_only():
     result, gate = _dispatch()
     assert result["status"] == "dispatched"
-    assert ad._registry_path().stat().st_mode & 0o777 == 0o600
+    assert rows_db().stat().st_mode & 0o777 == 0o600
     assert ad._registry_path().parent.stat().st_mode & 0o077 == 0
     gate.set()
 
@@ -643,14 +644,14 @@ def test_admission_preflight_agrees_with_persist_on_a_full_but_evictable_registr
 def test_resume_disabled_does_not_mutate_or_dispatch(monkeypatch):
     record = _running_record()
     _write_record(record)
-    before = ad._registry_path().read_bytes()
+    before = stored()
     monkeypatch.setattr(ad, "is_boot_id_alive", lambda boot: False)
     result = ad.recover_async_delegations(
         current_boot_id="200:2.0", runner_factory=lambda *args: pytest.fail("must not run"),
         resume_enabled=False,
     )
     assert result["claimed"] == 0
-    assert ad._registry_path().read_bytes() == before
+    assert stored() == before
 
 
 def test_dispatch_intent_is_durable_before_executor_submit(monkeypatch):
@@ -749,9 +750,9 @@ def test_registry_is_profile_scoped(tmp_path):
 def test_registry_integrity_mismatch_fails_closed():
     record = _running_record()
     _write_record(record)
-    raw = json.loads(ad._registry_path().read_text(encoding="utf-8"))
+    raw = stored()
     raw["records"][record["delegation_id"]]["source"]["tasks"][0]["goal"] = "tampered"
-    ad._registry_path().write_text(json.dumps(raw), encoding="utf-8")
+    put_record(record["delegation_id"], raw["records"][record["delegation_id"]])
     with pytest.raises(ad._store.RegistryError, match="integrity"):
         ad._store.read_registry()
 
@@ -766,9 +767,9 @@ def test_malformed_record_is_preserved_while_valid_sibling_recovers(monkeypatch)
             "records": {"bad": bad, "good": good},
         }
     )
-    raw = json.loads(ad._registry_path().read_text(encoding="utf-8"))
+    raw = stored()
     raw["records"]["bad"]["source"]["tasks"][0]["goal"] = "tampered"
-    ad._registry_path().write_text(json.dumps(raw), encoding="utf-8")
+    put_record("bad", raw["records"]["bad"])
     monkeypatch.setattr(ad, "is_boot_id_alive", lambda boot: False)
     gate = threading.Event()
     summary = ad.recover_async_delegations(
@@ -778,7 +779,7 @@ def test_malformed_record_is_preserved_while_valid_sibling_recovers(monkeypatch)
         ),
         max_async_children=1,
     )
-    after = json.loads(ad._registry_path().read_text(encoding="utf-8"))
+    after = stored()
     assert summary["claimed"] == 1
     assert summary["failed_validation"] == 1
     assert after["records"]["bad"]["source"]["tasks"][0]["goal"] == "tampered"
@@ -888,7 +889,7 @@ def test_secret_shaped_execution_settings_force_sync_fallback():
     )
     assert result["status"] == "rejected"
     assert result["reason"] == "registry_error"
-    assert not ad._registry_path().exists()
+    assert not rows_db().exists()
 
 
 def test_recovery_of_running_dead_owner_matches_recoverable_marker(monkeypatch):

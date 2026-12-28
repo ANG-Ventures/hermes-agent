@@ -14,12 +14,12 @@ path and must not regress.
 
 from __future__ import annotations
 
-import json
 import time
 
 import pytest
 
 from gateway.status import get_current_boot_id
+from tests.tools._delegation_rows import stored
 from agent.subagents import background as ad
 from terminal_backends.process_registry import process_registry
 
@@ -103,7 +103,7 @@ def _write(record: dict) -> None:
 
 
 def _load(delegation_id: str) -> dict:
-    registry = json.loads(ad._registry_path().read_text(encoding="utf-8"))
+    registry = stored()
     return registry["records"][delegation_id]
 
 

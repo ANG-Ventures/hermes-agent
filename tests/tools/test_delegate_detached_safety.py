@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.tools._delegation_rows import stored
 from agent.subagents import background as ad
 from tools import delegate_detached as dd
 from terminal_backends.process_registry import process_registry
@@ -112,7 +113,7 @@ def _write(*records: dict) -> None:
 
 
 def _load(delegation_id: str) -> dict:
-    return json.loads(ad._registry_path().read_text(encoding="utf-8"))["records"][delegation_id]
+    return stored()["records"][delegation_id]
 
 
 def _sleeper(spawned: list, seconds: float = 60, extra_argv: tuple = ()) -> subprocess.Popen:

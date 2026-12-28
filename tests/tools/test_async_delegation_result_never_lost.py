@@ -18,8 +18,9 @@ from agent.subagents import background as ad
 from tools import async_delegation_kanban as akb
 from tools import async_delegation_store as store
 from tools import delegation_unit_worker as duw
-from tools.delegation_store import sidecars, spill
+from tools.delegation_store import spill
 
+from tests.tools._delegation_rows import put_record, rows_db, sql, stored
 from tests.waiting import wait_until
 from tests.tools.test_async_delegation_lock_contention import _big_done_record, _hold_lock, _seed
 from tests.tools import test_delegation_unit_worker as units
@@ -192,11 +193,8 @@ def test_fifty_refused_results_stay_on_disk_and_none_is_delivered(home, tmp_path
         text = text[:-9] if kind == "unreadable" else text
         spill.spill_path(store.registry_path(), attempt).write_text(text)
         expected[text] = kind
-    path = store.registry_path()
-    raw = json.loads(path.read_text())
     for i in range(kinds.index("invalid_record"), 50, len(kinds)):
-        raw["records"][f"d{i}"]["integrity"] = "0" * 64
-    path.write_text(json.dumps(raw))
+        put_record(f"d{i}", {**stored()["records"][f"d{i}"], "integrity": "0" * 64})
     real = store._terminal_payload
 
     def payload(record, *args):
@@ -217,14 +215,22 @@ def test_fifty_refused_results_stay_on_disk_and_none_is_delivered(home, tmp_path
     assert out["queued"] == 0 and completions.empty() and _undelivered() == []
 
 
-@pytest.mark.parametrize("damage", ["{ not json", '{"schema_version": 999, "records": {}}'])
+def _not_a_database():
+    rows_db().write_text("not a database")
+
+
+def _of_newer_code():
+    sql("PRAGMA user_version = 999")
+
+
+@pytest.mark.parametrize("damage", [_not_a_database, _of_newer_code])
 def test_a_result_that_met_an_unreadable_registry_is_delivered_once_it_reads_again(
         unit, home, completions, capsys, damage):
-    good = store.registry_path().read_bytes()
+    good = rows_db().read_bytes()
 
     def factory(record, parent):
         def runner():
-            store.registry_path().write_text(damage)
+            damage()
             return {"status": "completed", "summary": "81 minutes of work"}
         return runner
 
@@ -235,7 +241,7 @@ def test_a_result_that_met_an_unreadable_registry_is_delivered_once_it_reads_aga
         akb.drain_profile(home, "200:2.0", scan=lambda task_id: [])
     assert _undelivered() == [kept] and _unclaimed() == [] and completions.empty()
 
-    store.registry_path().write_bytes(good)
+    rows_db().write_bytes(good)
     for _ in range(2):
         akb.drain_profile(home, "200:2.0", scan=lambda task_id: [])
     assert completions.get_nowait()["summary"] == "81 minutes of work"
@@ -267,31 +273,17 @@ def test_a_unit_refused_for_moved_code_behind_a_held_lock_ends_its_card(unit, sh
     holder.join(5)
 
 
-def test_a_preview_cut_again_keeps_the_count_of_the_original_text():
-    once = sidecars.preview("x" * 50_000)
-    assert once.endswith("... [49700 chars offloaded]")
-    assert sidecars.preview(once) == once
-    longer = "x" * 2000 + "... [48000 chars offloaded]"  # a stub from before previews were this short
-    assert sidecars.preview(longer) == once
-
-
-def test_a_text_that_ends_in_a_huge_count_is_cut_like_any_other():
-    """``int`` raises over 4,300 digits, and an offload that fails blocks every later admission."""
-    text = ("... [" + "9" * 4301 + " chars offloaded]").rjust(33_000, "x")
-    assert sidecars.preview(text) == "x" * 300 + "... [32700 chars offloaded]"
-
-
 def test_a_full_disk_leaves_the_result_for_the_next_tick(home, tmp_path, short_waits, completions, monkeypatch):
     _spill("d", _in_process("d", tmp_path), monkeypatch)
-    real = store._write
+    real = store.units.save
 
-    def full(path, registry):
+    def full(*args):
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(store, "_write", full)
+    monkeypatch.setattr(store.units, "save", full)
     akb._deliver_spilled(home, "200:2.0", {"queued": 0})
     assert len(_undelivered()) == 1 and not _unclaimed()
-    monkeypatch.setattr(store, "_write", real)
+    monkeypatch.setattr(store.units, "save", real)
     akb._deliver_spilled(home, "200:2.0", {"queued": 0})
     assert completions.get_nowait()["summary"] == "finished" and _undelivered() == []
 
@@ -413,12 +405,12 @@ def _nine_megabytes():
         records[f"done{i}"] = _big_done_record(f"done{i}", size=30_000)
         records[f"done{i}"]["terminal"]["result"]["results"][0]["tool_trace"] = [{"tool": "terminal"}] * 300
     _seed(records)
-    assert store.registry_path().stat().st_size > 9_000_000
+    assert rows_db().stat().st_size > 9_000_000
     return records
 
 
 def test_a_big_registry_does_not_delay_the_kept_file(home, tmp_path):
-    """The live 5 s lock wait: the shrink's own wait used to run first, so the file appeared after 10 s."""
+    """The live 5 s lock wait: another wait for the lock used to run first, so the file appeared after 10 s."""
     _nine_megabytes()
     attempt = _in_process("d", tmp_path)
     holder = _hold_lock(7.0)
@@ -435,16 +427,11 @@ def test_a_big_registry_does_not_delay_the_kept_file(home, tmp_path):
 def test_one_append_on_a_nine_megabyte_registry_holds_the_lock_briefly(home, tmp_path, monkeypatch):
     attempts = {}
     _nine_megabytes()
-    before = store.registry_path().read_bytes()
-    monkeypatch.setattr(store, "shrink_registry", lambda path: 0)
     for i in range(3):
         record, why = store.persist_dispatch(
             delegation_id=f"u{i}", durable_spec=_spec(tmp_path), boot_id=BOOT, dispatched_at=time.time())
         assert why is None
         attempts[f"u{i}"] = record["attempt"]["attempt_id"]
-    assert store.registry_path().stat().st_size > len(before) * 0.9
-    monkeypatch.undo()
-    monkeypatch.setenv("HERMES_HOME", str(home))
     holds = []
 
     def timing(path, write, started, acquired_at, caller="?"):
@@ -453,38 +440,7 @@ def test_one_append_on_a_nine_megabyte_registry_holds_the_lock_briefly(home, tmp
 
     monkeypatch.setattr(store, "_log_lock_timing", timing)
     for did, attempt in attempts.items():
-        store._REGISTRY_CACHE.clear()  # a unit's process starts cold
+        store.units._CACHE.clear()  # a unit's process starts cold
         assert store.append_terminal(did, attempt, {"status": "completed", "summary": "x"}, "completed")
     assert len(holds) == 3
     assert min(holds) < 0.2, holds  # the best of three: a loaded host stalls one, not all
-    assert store.registry_path().stat().st_size < store.SHRINK_REGISTRY_BYTES
-
-
-def test_shrink_keeps_every_body_readable_and_its_identity():
-    records = _nine_megabytes()
-    path = store.registry_path()
-    assert store.shrink_registry(path) == len(records)
-    store._REGISTRY_CACHE.clear()
-    registry = store.read_registry()
-    for did, original in records.items():
-        full = store.canonical_terminal(registry, did, path=path)["execution_result"]
-        assert full == original["terminal"]["result"]
-    assert store.shrink_registry(path) == 0
-
-
-def test_shrink_leaves_a_record_that_changed_meanwhile_alone(monkeypatch):
-    _nine_megabytes()
-    path = store.registry_path()
-    real = store.prepare_sidecar_dir
-
-    def another_process_edits(target):
-        monkeypatch.setattr(store, "prepare_sidecar_dir", real)
-        with store.locked_registry(path=path) as registry:
-            registry["records"]["done0"]["updated_at"] += 1
-        return real(target)
-
-    monkeypatch.setattr(store, "prepare_sidecar_dir", another_process_edits)
-    assert store.shrink_registry(path) == 239
-    record = json.loads(path.read_text())["records"]["done0"]
-    assert "offloaded" not in record and len(record["terminal"]["result"]["results"][0]["tool_trace"]) == 300
-    assert not list(sidecars.sidecar_dir(path).glob("done0.*"))

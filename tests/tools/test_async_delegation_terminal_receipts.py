@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from tests.tools._delegation_rows import put_record, stored
 from agent.subagents import background as ad
 from terminal_backends.process_registry import process_registry
 from tests._delegation_ledger import ledger_path, ledger_transaction
@@ -72,7 +73,7 @@ def dispatch(monkeypatch, *, batch=False, result=None, native=False, session_key
 
 
 def registry_record(delegation_id):
-    return json.loads(ad._registry_path().read_text())["records"][delegation_id]
+    return stored()["records"][delegation_id]
 
 
 @pytest.mark.parametrize("case", ["profile", "no-route", "no-parent", "tasks", "scalar-tasks", "stale", "exhausted"])
@@ -314,10 +315,9 @@ def test_invalid_canonical_record_cannot_poison_other_restores(monkeypatch, mirr
         bad, bad_event = failed_mirror(monkeypatch)
     good, _ = failed_mirror(monkeypatch)
     legacy("genuinely-lost")
-    path = ad._registry_path()
-    raw = json.loads(path.read_text())
-    raw["records"][bad]["outbox"][0]["payload"]["summary"] = "tampered"
-    path.write_text(json.dumps(raw))  # deliberately leave that record's checksum stale
+    record = registry_record(bad)
+    record["outbox"][0]["payload"]["summary"] = "tampered"
+    put_record(bad, record)  # deliberately leave that record's checksum stale
     q = queue.Queue()
     ad.restore_undelivered_completions(q)
     events = list(q.queue)
@@ -406,10 +406,9 @@ def test_mixed_corruption_both_replay_rails(monkeypatch, rail, caplog):
     checksum, _ = failed_mirror(monkeypatch, session_key=route)
     with ad._store.locked_registry() as registry:
         registry["records"][semantic]["outbox"][0]["payload"]["attempt_id"] = "wrong"
-    path = ad._registry_path()
-    raw = json.loads(path.read_text())
-    raw["records"][checksum]["outbox"][0]["payload"]["summary"] = "tampered"
-    path.write_text(json.dumps(raw))
+    record = registry_record(checksum)
+    record["outbox"][0]["payload"]["summary"] = "tampered"
+    put_record(checksum, record)
     q = queue.Queue()
     monkeypatch.setattr(process_registry, "completion_queue", q)
     if rail == "json":
@@ -499,7 +498,7 @@ def test_sqlite_replay_retains_canonical_producer_binding(monkeypatch, tmp_path)
     assert sql_event["event_id"] == json_event["event_id"]
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "other-profile"))
     ad.acknowledge_event_outbox(sql_event, outcome="delivered")
-    record = json.loads((home / "state/async-delegations.json").read_text())["records"][identifier]
+    record = stored(home)["records"][identifier]
     assert record["outbox"][0]["state"] == "delivered"
 
 
@@ -589,16 +588,15 @@ def test_canonical_sync_preserves_same_event_receipt(monkeypatch, disposition):
 
 def test_invalid_canonical_record_is_not_unknown(monkeypatch, caplog):
     identifier, event = failed_mirror(monkeypatch)
-    path = ad._registry_path()
-    raw = path.read_text()
-    path.write_text(raw.replace("receipt-nonce", "corrupted-nonce"))
+    raw = registry_record(identifier)
+    put_record(identifier, json.loads(json.dumps(raw).replace("receipt-nonce", "corrupted-nonce")))
     assert ad.restore_undelivered_completions(queue.Queue()) == 0
     with pytest.raises(ad._store.RegistryError):
         ad.claim_event_delivery(event, "consumer")
     assert row(identifier)["state"] == "running"
     assert row(identifier)["event_json"] is None
     assert "Could not recover" in caplog.text
-    path.write_text(raw)
+    put_record(identifier, raw)
     assert ad.claim_event_delivery(event, "retry")
 
 

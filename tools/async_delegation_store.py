@@ -9,13 +9,11 @@ from __future__ import annotations
 
 import copy
 import contextlib
-import hashlib
 import json
 import logging
 import os
 import re
 import sys
-import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -533,6 +531,7 @@ def _choose(row: dict[str, Any], in_file: Any) -> dict[str, Any] | None:
         return row
     row = {**copy.deepcopy(row), "state": SET_ASIDE}
     append_lifecycle_event(row, SET_ASIDE, f"was={state} unchanged_days={unchanged / 86400:.1f}")
+    row["integrity"] = _record_checksum(row)
     return row
 
 

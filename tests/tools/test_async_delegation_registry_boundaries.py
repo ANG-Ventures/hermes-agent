@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from tests.tools._delegation_rows import put_record, stored
 from tests.tools import test_async_delegation_terminal_receipts as helpers
 from agent.subagents import background as ad
 from tools import async_delegation_store as store
@@ -40,8 +41,8 @@ def test_registry_and_lock_share_one_resolved_home(monkeypatch, tmp_path, retarg
     with store.locked_registry():
         assert (first / "profile/state/async-delegations.lock").exists()
         assert not (second / "profile/state/async-delegations.lock").exists()
-    assert (first / "profile/state/async-delegations.json").exists()
-    assert not (second / "profile/state/async-delegations.json").exists()
+    assert (first / "profile/state/delegation_units.db").exists()
+    assert not (second / "profile/state/delegation_units.db").exists()
 
 
 @pytest.mark.parametrize("damage", ["missing-id", "null-outbox", "non-object-entry"])
@@ -63,7 +64,7 @@ def test_bad_active_record_is_quarantined_before_recovery_and_replay(
                 record["outbox"] = None
             else:
                 record["outbox"] = [None]
-        before = json.loads(store.registry_path().read_text())["records"][bad]
+        before = stored()["records"][bad]
         claimed, summary = store.claim_recoveries(
             current_boot_id="200:2", resume_enabled=True, owner_alive=lambda _: False
         )
@@ -71,7 +72,7 @@ def test_bad_active_record_is_quarantined_before_recovery_and_replay(
         assert summary["failed_validation"] == 1
         payloads = store.enqueue_pending_outbox(current_boot_id="replay-probe")
         assert [event["delegation_id"] for event in payloads] == [good]
-        after = json.loads(store.registry_path().read_text())["records"][bad]
+        after = stored()["records"][bad]
         assert after == before  # Quarantine does not repair or reseal the bad record.
     finally:
         ad._reset_for_tests()
@@ -92,13 +93,11 @@ def test_malformed_state_does_not_block_healthy_replay(
         worker()
         for _ in range(2):
             helpers.process_registry.completion_queue.get_nowait()
-        path = store.registry_path()
-        registry = json.loads(path.read_text())
-        damaged = registry["records"][bad]
+        damaged = stored()["records"][bad]
         damaged["state"] = state
         if valid_checksum:
             damaged["integrity"] = store._record_checksum(damaged)
-        path.write_text(json.dumps(registry))
+        put_record(bad, damaged)
 
         assert ad.enqueue_pending_outbox(current_boot_id="state-replay") == 1
         events = list(helpers.process_registry.completion_queue.queue)
@@ -117,7 +116,7 @@ def test_malformed_state_does_not_block_healthy_replay(
         assert helpers.row(good)["delivery_state"] == "delivered"
         assert ad.enqueue_pending_outbox(current_boot_id="next-boot") == 0
         assert ad.restore_undelivered_completions(queue.Queue()) == 0
-        assert json.loads(path.read_text())["records"][bad] == damaged
+        assert stored()["records"][bad] == damaged
         with pytest.raises(store.RegistryError):
             store.read_registry()
     finally:
@@ -529,7 +528,7 @@ def test_unconvertible_timestamp_is_quarantined_not_profile_fatal(
         with store.locked_registry() as registry:
             registry["records"][bad][field] = 10 ** 400
         # Precondition: this really is a valid, strictly-loadable record.
-        raw = json.loads(store.registry_path().read_text())["records"][bad]
+        raw = stored()["records"][bad]
         assert raw["integrity"] == store._record_checksum(raw)
         claimed, summary = store.claim_recoveries(
             current_boot_id="200:2", resume_enabled=True, owner_alive=lambda _: False
@@ -1459,5 +1458,5 @@ def test_a_credential_in_the_runner_result_never_reaches_the_registry_or_the_eve
     monkeypatch.setattr(helpers.process_registry, "completion_queue", queue.Queue())
     helpers.dispatch(monkeypatch, result={"status": "completed", "summary": f"key {secret}",
                                           "nested": [{"note": secret}]})[1]()
-    assert secret not in ad._registry_path().read_text()
+    assert secret not in json.dumps(stored())
     assert secret not in json.dumps(helpers.process_registry.completion_queue.get(timeout=5))

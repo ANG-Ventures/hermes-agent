@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from gateway.session_context import restore_session_vars, set_session_vars
+from tests.tools._delegation_rows import stored
 from tests.tools.test_delegate_apiserver_background import _fake_parent, _patch_delegate
 from agent.subagents import background as ad
 
@@ -238,7 +239,7 @@ def test_exact_cap_settled_history_makes_room_without_losing_pending_obligation(
     assert result["status"] == "dispatched"
     assert entered.wait(8)
     assert not release.is_set()
-    records = json.loads(ad._registry_path().read_text(encoding="utf-8"))["records"]
+    records = stored()["records"]
     assert set(records) == {pending, result["delegation_id"]}
     assert settled not in records
     assert registry_record(pending) == before
