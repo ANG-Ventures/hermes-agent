@@ -50,22 +50,28 @@ _ALL_HELP = "Show every source (cron, webhook, push, kanban, tool, one-shot) and
 
 def _add_session_files(sessions_subparsers) -> None:
     """The four by-hand commands of a session's own file (``persistence.provider: sqlite-sessions``)."""
-    note = (" Needs `persistence.provider: sqlite-sessions`. No turn uses a session file yet: from the heat to the "
+    warn = (" No turn uses a session file yet: from the heat to the "
             "fold state.db refuses every write to the session's messages, usage and turn counters, so a turn on a "
             "heated session fails at its first write. Heat only a session no process is writing.")
+    note = " Needs `persistence.provider: sqlite-sessions`." + warn
+    back = " Runs under any persistence.provider: it is a way back to state.db." + warn
     sessions_subparsers.add_parser(
         "prepare", help="Make the directories session files live in (once per home)",
         description="Make <home>/sessions/ and its 256 directories and sync each to disk. Refuses a home on a network "
             "file system, a SQLite that is not given WAL, and a process with fewer than 400 free descriptors." + note)
     heat = sessions_subparsers.add_parser(
         "heat", help="Move a session out of state.db into a SQLite file of its own",
-        description="Make the session's file, copy the session into it, then record it in state.db." + note)
+        description="Make the session's file, copy the session into it, then record it in state.db. A file that is "
+            "already there and holds messages state.db has no record of (state.db was put back from before an "
+            "earlier heat) is not replaced: it is recorded as the session's file again (adopted), and a fold then "
+            "brings its messages home." + note)
     heat.add_argument("session_id", help="Session to move into its own file")
     fold = sessions_subparsers.add_parser(
         "fold", help="Check a session's own file back into state.db",
         description="Apply the file's rows to state.db by id, 500 message rows a transaction, compare the two, then "
             "record the session as held by state.db again. A file being written is reported busy and left alone. "
-            "--all goes on past a session that fails and exits 1." + note)
+            "--all goes on past a session that fails and exits 1. Run `fold --all` before setting the provider back "
+            "to sqlite and before rolling back to a release without session files." + back)
     fold.add_argument("session_id", nargs="?", default=None, help="Session to check back in")
     _flag(fold, "--all", help="Check in every session that has a file")
     _flag(fold, "--offline", help="For a home whose processes are stopped: do not mark each file; refused while "
@@ -74,11 +80,12 @@ def _add_session_files(sessions_subparsers) -> None:
         "release", help="Give a session whose file is gone or empty back to state.db, losing what only the file held",
         description="For a session recorded as held by a file that is no longer there, or holds 0 bytes. It prints "
             "what state.db holds and what is lost, and changes nothing without --accept-loss. state.db keeps the rows "
-            "it holds; every row the file was given after the last copy into state.db is lost." + note)
+            "it holds; every row the file was given after the last copy into state.db is lost." + back)
     release.add_argument("session_id", help="Session whose file is missing or empty")
     _flag(release, "--accept-loss", help="Do it: rows only the file held are lost. Without it the loss is only printed")
     _flag(release, "--discard-file", help="Also release a session whose file is there, the way out when fold refuses "
-                                          "it: prints what each side holds; the file is kept in sessions/.trash")
+                                          "it, and for a file state.db has no record of that heat refuses: prints "
+                                          "what each side holds; the file is kept in sessions/.trash")
 
 
 def _add_browse(sessions_subparsers) -> None:

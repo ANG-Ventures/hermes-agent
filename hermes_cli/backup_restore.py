@@ -392,6 +392,228 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
             return False
 
 
+def quick_session_files(home: Path) -> list[str]:
+    """Every session's own SQLite file under *home* (``sessions/<2 hex>/<id>.db``, written under
+    ``persistence.provider: sqlite-sessions``), relative to it. While a session is in its file ``state.db`` lacks
+    every turn since it went there, so a quick snapshot of ``state.db`` alone would lose them on restore. None on
+    a home that never had one."""
+    return sorted(path.relative_to(home).as_posix() for path in (home / "sessions").glob("[0-9a-f][0-9a-f]/*.db")
+                  if path.is_file() and not path.is_symlink())
+
+
+def quick_snapshot_entries(state_files, home: Path, manifest):
+    """What a quick snapshot goes through: ``state_files``, then the session files, which are one unit with
+    ``state.db``. They are left out, and that is said, when ``state.db`` did not reach ``manifest`` (over the size
+    cap, a failed copy): restored without it, an older copy of a file would take the place of the only copy of the
+    turns written since."""
+    yield from state_files
+    session_files = quick_session_files(home)
+    if "state.db" in manifest:
+        yield from session_files
+    elif session_files:
+        print(f"  ⚠ Snapshot: {len(session_files)} session file(s) NOT captured: state.db was not, "
+              "and they are restored only with it")
+        logger.warning("Quick snapshot left out %d session file(s): state.db was not captured", len(session_files))
+
+
+def _session_door(home: Path):
+    """The door to the session files of the ``state.db`` in ``home`` (a profile, or a snapshot of one); None under
+    a backend that has none."""
+    from persistence.core.admin import AdminUnsupported
+    from persistence_assembly import open_profile_repair, profile_scope
+
+    admin = open_profile_repair(profile_scope(home=home), read_only=True)
+    return None if isinstance(admin, AdminUnsupported) else admin
+
+
+def _named_session_files(door, root: Path, files) -> tuple[list[dict], list[str]]:
+    """``(the registry of the state.db in root, why it and the session files under root are not one unit)``: one
+    entry (session id, block, heat, path, size) for each session that ``state.db`` says is in a file of its own.
+    Each such file must be among ``files`` and be the file of the heat ``state.db`` names."""
+    listed = {Path(rel).stem: rel for rel in files if is_session_file(rel)}
+    registry, why = [], []
+    for named in door.session_file_registry() if door is not None else ():
+        rel = listed.get(named.session_id)
+        if rel is None:
+            why.append(f"session {named.session_id} is in a file of its own that is not in the snapshot "
+                       "(not there, a link, over the size cap, or its copy failed)")
+            continue
+        found = door.session_file_record(root / rel)
+        if found is None or (found.generation, found.heat) != (named.generation, named.heat):
+            why.append(f"{rel} is not the file state.db names for session {named.session_id} (another heat's, or "
+                       "not readable)")
+            continue
+        registry.append({"session_id": named.session_id, "generation": named.generation, "heat": named.heat,
+                         "path": rel, "size": files[rel]})
+    return registry, why
+
+
+def seal_session_unit(manifest: dict, staging_dir: Path, failed_dbs: list, oversized) -> list[dict]:
+    """Make ``state.db`` and the session files of a snapshot one unit; the registry the staged ``state.db`` holds
+    (``_named_session_files``), which the snapshot's manifest carries as ``session_files``. The unit is published
+    only whole: when a file the staged ``state.db`` names is not staged (not there when it was copied, a link, over
+    the size cap, a copy that failed) or is another heat's, or any session file was missed, ``state.db`` and the
+    session files are taken back out, each reason is printed, and ``state.db`` is added to ``failed_dbs``.
+    Restored, such a ``state.db`` would name a file that is not there, or an unrelated later one."""
+    if "state.db" not in manifest:
+        return []
+    registry, why = _named_session_files(_session_door(staging_dir), staging_dir, manifest)
+    why += [f"{rel} was not copied" for rel in (*failed_dbs, *oversized) if is_session_file(rel)]
+    for rel in [rel for rel in manifest if rel == "state.db" or is_session_file(rel)]:
+        for side in ("-wal", "-shm"):  # what reading the staged copy left beside it
+            (staging_dir / (rel + side)).unlink(missing_ok=True)
+        if why:
+            (staging_dir / rel).unlink(missing_ok=True)
+            del manifest[rel]
+    if not why:
+        return registry
+    print("  ⚠ Snapshot: state.db and the session files NOT captured, they are restored only together: "
+          + "; ".join(why))
+    logger.error("Quick snapshot left out state.db and the session files: %s", "; ".join(why))
+    failed_dbs.append("state.db")
+    return []
+
+
+def is_session_file(rel: str) -> bool:
+    """Whether a quick-snapshot entry is one of :func:`quick_session_files`."""
+    parts = Path(rel).parts
+    return (len(parts) == 3 and parts[0] == "sessions" and len(parts[1]) == 2
+            and all(c in "0123456789abcdef" for c in parts[1]) and parts[2].endswith(".db"))
+
+
+def _restore_session_file(src: Path, dst: Path) -> bool:
+    """Restore a session's own file under the home's maintenance reservation, which the caller holds: reserving
+    its directory, as ``_safe_restore_db`` does for a database with a home of its own, would leave a lock file in
+    every shard."""
+    from hermes_cli.backup import verify_sqlite_integrity
+
+    source_check = verify_sqlite_integrity(src)
+    if not source_check["valid"]:
+        logger.error("Refusing SQLite restore from %s: %s", src, source_check["message"])
+        return False
+    try:
+        return _restore_db_pages(src, dst)
+    except (OSError, sqlite3.Error) as exc:
+        logger.error("%s", exc)
+        return False
+
+
+def _snapshot_epochs_restorable(files, entry_paths) -> bool:
+    """False (logged) when any listed ``state.db`` destination cannot prove its runtime epoch."""
+    for rel in files:
+        entry = entry_paths(rel)
+        if entry and entry[0].exists() and "state.db" in (entry[1].name, entry[1].resolve().name):
+            try:
+                _restore_destination_epoch(entry[1])
+            except OSError as exc:
+                logger.error("%s", exc)
+                return False
+    return True
+
+
+def _snapshot_registry(meta: dict, entry_paths) -> tuple[list[dict], list[str]]:
+    """``(the snapshot's registry, why its state.db and session files are not one unit)``. The manifest's own
+    ``session_files`` is checked against the files in the snapshot; a snapshot taken before the manifest carried it
+    is asked through its ``state.db``."""
+    files = meta.get("files", {})
+    state = entry_paths("state.db")
+    if state is None:
+        return [], ["its state.db leads outside the snapshot"]
+    door, root = _session_door(state[0].parent), state[0].parent
+    if "session_files" not in meta:
+        return _named_session_files(door, root, files)
+    why = []
+    for entry in meta["session_files"]:
+        rel = entry.get("path")
+        if rel not in files or not is_session_file(rel) or Path(rel).stem != entry.get("session_id"):
+            why.append(f"the manifest names {rel!r} for session {entry.get('session_id')!r} and does not list it")
+            continue
+        found = door.session_file_record(root / rel) if door is not None else None
+        if (found is None or (found.generation, found.heat) != (entry.get("generation"), entry.get("heat"))
+                or (root / rel).stat().st_size != entry.get("size")):
+            why.append(f"{rel} in the snapshot is not the file its manifest names for session {entry['session_id']}")
+    return ([] if why else list(meta["session_files"])), why
+
+
+def session_files_restorable(meta: dict, entry_paths, home: Path) -> bool:
+    """False (logged), before a restore changes any file, when the snapshot's ``state.db`` and session files are
+    not one unit: a session file the snapshot lists is not in it, or its place in the home leads elsewhere (a
+    link, through which the restore would write another database under this home's reservation); a file the
+    snapshot's registry names is missing from it or is another heat's (``_snapshot_registry``); or the live file
+    at the place of a named one is another heat's and there is no ``sessions/.trash`` to keep it in."""
+    files = meta.get("files", {})
+    for rel in filter(is_session_file, files):
+        entry = entry_paths(rel)
+        if entry is None or not entry[0].is_file() or entry[1].resolve() != home.resolve() / rel:
+            logger.error("Snapshot session file %s is missing from the snapshot, or its place in the home is a link; "
+                         "nothing was restored", rel)
+            return False
+    if "state.db" not in files:
+        return True
+    registry, why = _snapshot_registry(meta, entry_paths)
+    door = _session_door(home)
+    for entry in registry:
+        if (_other_heat_is_live(door, home / entry["path"], entry)
+                and not (home / "sessions" / ".trash").is_dir()):
+            why.append(f"{entry['path']} in the home is the file of another heat and there is no sessions/.trash "
+                       "to keep it in: run `hermes sessions prepare`")
+    if why:
+        logger.error("The snapshot's state.db and session files are not one unit; nothing was restored: %s",
+                     "; ".join(why))
+    return not why
+
+
+def _other_heat_is_live(door, dst: Path, entry: dict) -> bool:
+    """Whether something is at ``dst`` that is not the file of the heat ``entry`` names: restoring over it would
+    write over the only copy of what that other heat was given."""
+    if door is None or not os.path.lexists(dst):
+        return False
+    live = door.session_file_record(dst)
+    return live is None or (live.generation, live.heat) != (entry.get("generation"), entry.get("heat"))
+
+
+def restore_session_files(meta: dict, entry_paths, home: Path, *, state_restored: bool) -> tuple[int, bool]:
+    """Restore the session files of a snapshot AFTER its ``state.db``; ``(how many, whether one that was due was
+    not restored)``. They are one unit with that ``state.db``: when it was not restored (not in the snapshot, or
+    refused) no session file is, since each live file holds turns the live ``state.db`` lacks. A file the
+    snapshot's registry names is put back; a live file of ANOTHER heat at its place is first moved into
+    ``sessions/.trash`` as ``*.replaced``, which no sweep deletes, and that is said. Any other only where no file
+    is: it is what a fold left behind, or a file kept after an earlier restore (the only copy of its turns), and
+    the live file at its path may be a later heat's."""
+    from persistence.core.errors import PersistenceError
+
+    rels = [rel for rel in meta.get("files", {}) if is_session_file(rel)]
+    if not rels:
+        return 0, False
+    if not state_restored:
+        logger.error("The snapshot's %d session file(s) were not restored: its state.db was not, and they belong "
+                     "together. The live session files are as they were", len(rels))
+        return 0, True
+    named = {entry["path"]: entry for entry in _snapshot_registry(meta, entry_paths)[0]}
+    door = _session_door(home)
+    restored, failed = 0, False
+    for rel in rels:
+        src, dst = entry_paths(rel)
+        if rel not in named and os.path.lexists(dst):
+            continue
+        if rel in named and _other_heat_is_live(door, dst, named[rel]):
+            try:
+                kept = door.set_session_file_aside(named[rel]["session_id"])
+            except (PersistenceError, OSError) as exc:
+                logger.error("%s is the file of another heat and could not be moved aside (%s); it was not restored "
+                             "over", dst, exc)
+                failed = True
+                continue
+            print(f"  ⚠ Restore: {rel} in the home was the file of another heat than the snapshot's; it is kept as {kept}")
+            logger.error("Restore: %s was the file of another heat than the snapshot's and is kept as %s", dst, kept)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if _restore_snapshot_entry(rel, src, dst):
+            restored += 1
+        else:
+            failed = True
+    return restored, failed
+
+
 def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
     """Publish one quick-snapshot file over ``dst``; False (logged) when refused or failed."""
     try:
@@ -400,7 +622,7 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
             # (gateway, dashboard, another CLI session) see the
             # restored data instead of continuing to serve stale
             # cached pages from a replaced inode (issue #65942).
-            if not _safe_restore_db(src, dst):
+            if not (_restore_session_file if is_session_file(rel) else _safe_restore_db)(src, dst):
                 # Refused, failed, or source failed its integrity check:
                 # dst left as it was. Count as a failure, not a restore.
                 logger.error("Failed to restore %s: refused or source integrity check failed (see previous log)", rel)

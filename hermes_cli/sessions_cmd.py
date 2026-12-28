@@ -17,7 +17,9 @@ from pathlib import Path
 from hermes_cli.cli_hint import hint_arg
 from hermes_cli.cli_output import print_truncated
 from hermes_cli.sessions_cmd_browse import _relative_time, _session_browse_picker
-from persistence.core.errors import PersistenceError, PermanentStoreError, AuthorityRefusal, SessionWriteGuarded
+from persistence.core.errors import (
+    AuthorityRefusal, PermanentStoreError, PersistenceError, SessionFileRefused, SessionWriteGuarded,
+)
 from persistence.housekeeping.maintenance import PruneCriteria
 from session_retention import prune_with_cleanup
 
@@ -738,6 +740,12 @@ def _cmd_delete(args, *, persistence=None):
     except SessionWriteGuarded as exc:
         print(f"Cannot delete active session: {exc}")
         return 1
+    except SessionFileRefused:
+        # Only under a provider that does not read session files: `sqlite-sessions` gives the file up and deletes.
+        print(f"Cannot delete session '{resolved_session_id}': it, or a delegate child of it, is in a SQLite file of "
+              "its own, which this profile's persistence.provider does not read. Check the files back in with: "
+              "hermes sessions fold --all")
+        return 1
     except AuthorityRefusal as exc:
         # The ledger refuses to delete a session with accepted, unfinished turns; say what to do.
         if exc.reason == 'unknown_execution':
@@ -921,9 +929,16 @@ def _cmd_prune_or_archive(args, action, *, persistence=None):
         except (GatewayClientError, OSError, TimeoutError) as exc:
             return report_owner_failure(exc)
     elif prune:
-        outcome = prune_with_cleanup(
-            persistence, persistence.scope.profile_dir, _sessions_dir(), **bounds, criteria=criteria,
-            exclude_active_write_guards=True, media_root=_media_root())
+        try:
+            outcome = prune_with_cleanup(
+                persistence, persistence.scope.profile_dir, _sessions_dir(), **bounds, criteria=criteria,
+                exclude_active_write_guards=True, media_root=_media_root())
+        except SessionFileRefused as exc:
+            # Only under a provider that does not read session files: `sqlite-sessions` leaves such a session out.
+            print(f"Pruned {len(getattr(exc, 'committed_ids', ()))} session(s), then stopped: a session these "
+                  "filters match is in a SQLite file of its own, which this profile's persistence.provider does not "
+                  "read. Check the files back in with: hermes sessions fold --all")
+            return 1
         print(f"Pruned {outcome.count} session(s).")
     else:
         from session_retention import archive_sessions
