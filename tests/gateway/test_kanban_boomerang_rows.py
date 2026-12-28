@@ -1,4 +1,5 @@
 """Exercise the real boomerang state and dispatch against a scratch board."""
+# ruff: noqa: F811 -- shared pytest fixture
 import asyncio
 import json
 import sqlite3
@@ -75,3 +76,58 @@ def test_import_once_after_crash(rig):
     assert set(fresh.claims()) == set(data['claims'])
     assert before == rig.sql('SELECT id, gen, detail FROM owed_wakes')
     assert type(session_ask.new_state()) is bw.BoomerangWakeState
+
+
+def test_deferred_release_and_conversation_handback(rig, monkeypatch):
+    e = entry(rig, state='deferred')
+    e.pop('delegation_id')
+    e.update(row=bw.ROW_REVIEW_DEADMAN, route={'platform': 'telegram', 'chat_id': 'chat-1'}, home_sid='')
+    state = bw.BoomerangWakeState()
+    assert state.claim(e['key'], e)
+    wid, = rig.sql('SELECT id FROM owed_wakes WHERE not_before IS NOT NULL')
+    runner = rig.runner()
+    runner._adapter_for_source = lambda source: rig.adapter
+
+    async def child(runner, row, store, run):
+        did, handback = bw.handback_row(row, {'action': 'approve'}, turn_text='review finished')
+        handback['parts'] = [bw.PART_TURN]
+        store.update_claim(row['key'], state='terminal', outcome='approve', handback=(did, handback))
+
+    monkeypatch.setattr(bw.wake_queue, 'run_queued', child)
+
+    async def release():
+        assert await bw._release_deferred(runner, state.claims(), state, time.time()) == 1
+        await bw._INFLIGHT[e['key']]
+        assert await bw.deliver_handbacks(runner, state) == 1
+        assert await bw.deliver_handbacks(runner, bw.BoomerangWakeState()) == 0
+
+    asyncio.run(release())
+    assert rig.sql('SELECT id FROM owed_wakes WHERE not_before IS NULL') == [wid]
+    assert len(rig.adapter.handled) == 1
+    assert 'review finished' in rig.adapter.handled[0].text
+    assert not state.handbacks()
+
+
+def test_legacy_archive_restart_and_no_reread(rig, monkeypatch):
+    e = entry(rig, state='terminal')
+    state = bw.BoomerangWakeState()
+    state.path.parent.mkdir(exist_ok=True)
+    state.path.write_text('{}')
+    successor = dict(e, key=e['key'] + '#restart1', outcome='surfaced')
+    state.archive_path.write_text(''.join(json.dumps(r) + '\n' for r in [successor, dict(e, outcome='redispatched_after_restart')]))
+    assert state.get_claim(e['key'])['outcome'] == 'surfaced'
+    monkeypatch.setattr(bw, 'read_keyed_jsonl', lambda *args: pytest.fail('archive re-read'))
+    assert not bw.BoomerangWakeState().claim(e['key'], e)
+    assert rig.sql('SELECT state, attempts FROM owed_wakes') == [('handled', 2)]
+
+
+def test_old_profile_lock_excludes_import(rig):
+    from gateway.runtime_ownership import ProfileOwnership, OwnershipConflict
+    other = ProfileOwnership()
+    other.reserve([rig.home])
+    try:
+        with pytest.raises(OwnershipConflict):
+            bw.BoomerangWakeState().claims()
+    finally:
+        other.close()
+    assert not rig.states()

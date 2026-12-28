@@ -132,6 +132,9 @@ def gateway_op(action, board=None, **args):
     pointer = coordinator.away()
     if pointer is not None:
         return coordinator.at_home("gateway-wakes", pointer, board=board, action=action, **args)
+    if action == 'boom_home':
+        with db.connect_closing(board=board, readonly=True) as conn:
+            return _boom_recipient(conn, args['task_id'], args)
     if action == "boom_read":
         with db.connect_closing(board=board, readonly=True) as conn:
             return _boom_read(conn, **args)
@@ -272,17 +275,17 @@ def _import_pending(conn, *, row, profile):
     return row
 
 
-def _boom_read(conn, *, profile, event=None):
+def _boom_read(conn, *, profile, event=None, shadow=False):
     # Read only the hot set on a tick. Closed claims are fetched by event, never by archive scan.
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='boomerang_imports'").fetchone():
         return None
     marker = conn.execute("SELECT boards FROM boomerang_imports WHERE profile=?", (profile,)).fetchone()
-    if not marker:
+    if not marker and not shadow:
         return None
     where = "task_id=? AND cause_event_id=?" if event else "state IN ('claimed','deferred','delivered','dead')"
     rows = conn.execute("SELECT id,gen,attempts,detail FROM owed_wakes WHERE holder='boomerang' AND "
                         + where + " AND json_extract(detail,'$.gateway_profile')=?", (*(event or ()), profile))
-    return [json.loads(marker[0]), [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in rows]]
+    return [json.loads(marker[0] or '[]') if marker else [], [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in rows]]
 
 
 def _boom_recipient(conn, task, entry):
