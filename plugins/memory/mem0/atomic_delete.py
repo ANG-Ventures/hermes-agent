@@ -1,0 +1,197 @@
+"""One agent request. Only the store knows whether a keyed change committed."""
+import logging
+import time
+import urllib.error
+import uuid
+
+from . import hindsight_backend as hs
+from . import window
+
+_ROUTE = "/ext/fleet/memory-delete"
+_RETIRE = "/ext/fleet/retire"
+_BUSY = ("not applied: this memory is still being written", "not applied: the save queue is busy",
+         "not applied: another transaction holds this memory")
+
+
+def _no(why):
+    return {"error": f"not applied: {why}"}
+
+
+def _guard(provider, client, doc, until):
+    if provider._replay_at is not None or provider._window_open():
+        return "maintenance window; no hold or replay"
+    if provider._is_breaker_open():
+        return "store unavailable"
+    if doc:
+        try:
+            if client._on_queue(doc, "SELECT 1 " + client._QUEUED + "status IN ('pending','inflight')"):
+                return "a save of this document is queued on this machine"
+        except Exception:
+            return "cannot check the local save queue"
+    if hs.is_interrupted() or time.monotonic() >= until:
+        return "call stopped or out of time"
+    return ""
+
+
+def _inspect(client, mid, until):
+    snap = client._request("POST", _ROUTE, body={"bank_id": client.bank, "id": mid, "action": "inspect"},
+                           atomic=True, deadline=until)
+    if (not isinstance(snap, dict) or not all(isinstance(snap.get(k), str) and snap[k] for k in ("document_id", "generation"))
+            or not mid.startswith("fact:") and snap["document_id"] != mid
+            or any(type(snap.get(k)) is not bool for k in ("hard", "stored"))
+            or any(type(snap.get(k)) is not int or snap[k] < 0 for k in ("queued", "facts", "live"))):
+        raise ValueError("invalid inspection")
+    return snap
+
+
+def _receipt(answer, request):
+    return (isinstance(answer, dict) and all(answer.get(k) == request[k] for k in ("operation_key", "generation", "action"))
+            and answer.get("stored") is True and answer.get("erased") is (request["action"] == "erase")
+            and type(answer.get("facts")) is int and answer["facts"] >= 0 and answer.get("queued_dropped") == 0)
+
+
+def _poll(client, request, until):
+    lookup = {**{k: request[k] for k in ("operation_key", "bank_id", "id")}, "action": "receipt"}
+    while (now := time.monotonic()) < until and not hs.is_interrupted():
+        try:
+            answer = client._request("POST", _ROUTE, body=lookup, atomic=True, deadline=min(until, now + 2))
+            if _receipt(answer, request):
+                return answer
+        except Exception:  # a failed read says nothing about the write
+            pass
+        time.sleep(max(0, min(hs._DELETE_POLL_S, until - time.monotonic())))
+    return None
+
+
+def _refusal(client, error):
+    # Never forward a server body: validation errors can quote the input.
+    if error.code == 409:
+        reason = client._answer(error).get("reason")
+        if reason == "hard":
+            return "scrubbed memory cannot be forgotten"
+        if reason == "changed":
+            return "memory changed since inspection"
+    if error.code == 503 and client._detail(error).startswith("not applied"):
+        return "store refused the change (HTTP 503)"
+    if 300 <= error.code < 500 and error.code != 408:
+        return f"store refused the request (HTTP {error.code})"
+    return ""
+
+
+def _keyed(provider, client, doc, body, until):
+    # Reserve part of the remaining wait for receipt reads even if the reply stalls.
+    while True:
+        if why := _guard(provider, client, doc, until):
+            return _no(why)
+        now = time.monotonic()
+        try:
+            answer = client._request("POST", _ROUTE, body=body, atomic=True, deadline=now + (until - now) * .8)
+            if _receipt(answer, body):
+                break
+        except urllib.error.HTTPError as e:
+            if e.code == 409 and client._detail(e).startswith(_BUSY) and not client._answer(e).get("reason"):
+                if time.monotonic() + hs._DELETE_POLL_S >= until:
+                    return _no("store busy; try again later")
+                time.sleep(hs._DELETE_POLL_S)
+                continue
+            if why := _refusal(client, e):
+                return _no(why)
+        except Exception:
+            pass  # lost answer: only receipt reads from here on
+        answer = _poll(client, body, until)
+        if not answer:
+            return {"error": "unconfirmed, nothing more will be sent", "operation_key": body["operation_key"]}
+        break
+    erase = body["action"] == "erase"
+    count = "deleted" if erase else "forgotten"
+    changed = erase or answer["facts"] > 0
+    row = {"id": body["id"], "outcome": count if changed else "nothing_changed", "facts": answer["facts"]}
+    return {"results": [row], count: int(changed), "receipt": answer, **({"irreversible": True} if erase else {})}
+
+
+def _restore(client, doc, until):
+    # The typed route commits each eligible fact separately. It has no key or receipt.
+    try:
+        answer = client._request("POST", _RETIRE, atomic=True, deadline=until,
+                                 body={"bank_id": client.bank, "document_id": doc, "restore": True})
+        if (isinstance(answer, dict) and answer.get("document_id") == doc and isinstance(answer.get("restored"), list)
+                and all(isinstance(i, str) for i in answer["restored"])):
+            n = len(answer["restored"])
+            return {"id": doc, "facts": n, "result": "restored" if n else "nothing eligible to restore"}
+    except urllib.error.HTTPError as e:
+        if why := _refusal(client, e):
+            return _no(why)
+    except Exception:
+        pass
+    return {"error": "restore unconfirmed, nothing more will be sent; check the document for partial changes"}
+
+
+def _admit(provider, entry):
+    # Serialize count + fsync across providers/processes. Never lock across HTTP.
+    budget = entry["budget"]
+    try:
+        with window._journal_lock():
+            if provider._velocity_count(budget, strict=True) >= provider._destructive_cfg[f"max_{budget}_per_hour"]:
+                return f"hourly {budget} limit reached"
+            provider._ledger_append({**entry, "outcome": "sent", "rows": 1})
+    except Exception:
+        return "cannot read or append the destructive ledger"
+    return ""
+
+
+def change_one(provider, client, tool, args):
+    delete = tool == "memory_delete"
+    mid, restore = args.get("memory_id"), args.get("restore", False)
+    allowed = {"memory_id"} if delete else {"memory_id", "reason", "restore"}
+    if not isinstance(mid, str) or not mid.strip() or set(args) - allowed:
+        return _no("one memory per call; supply memory_id only, with optional forget reason or restore")
+    if type(restore) is not bool or not isinstance(args.get("reason", ""), str):
+        return _no("restore must be boolean and reason must be text")
+    if restore and mid.startswith("fact:"):
+        return _no("restore needs a document id and affects all its eligible forgotten facts")
+    if delete and (why := provider._cap_check("delete", 1, force=False, can_force=False)):
+        return _no(why)
+    until = time.monotonic() + hs._DELETE_WAIT_S
+    if why := _guard(provider, client, None if mid.startswith("fact:") else mid, until):
+        return _no(why)
+    try:
+        snap = _inspect(client, mid, until)
+    except urllib.error.HTTPError as e:
+        return _no(f"inspection refused (HTTP {e.code})")
+    except Exception:
+        provider._record_failure()
+        return _no("store inspection failed")
+    doc = snap["document_id"]
+    if why := _guard(provider, client, doc, until):
+        return _no(why)
+    if snap["queued"] or not snap["stored"]:
+        return _no("still being written at the store" if snap["queued"] else "document not found")
+    if not delete and not restore and snap["hard"]:
+        return _no("scrubbed memory cannot be forgotten")
+    budget = "delete" if delete else "forget"
+    entry = {"op": "restore" if restore else budget, "budget": budget, "mode": "id", "id": mid}
+    if not restore:
+        entry["operation_key"] = str(uuid.uuid4())
+        body = {"action": "erase" if delete else "hide", "id": mid, "bank_id": client.bank,
+                "generation": snap["generation"], "operation_key": entry["operation_key"]}
+        if not delete:
+            body["reason"] = (args.get("reason") or "superseded").replace("\n", " ")[:120]
+    if why := _admit(provider, entry):
+        return _no(why)
+    if restore:
+        why = _guard(provider, client, doc, until)
+        result = _no(why) if why else _restore(client, doc, until)
+    else:
+        result = _keyed(provider, client, doc, body, until)
+    error = result.get("error", "")
+    outcome = "ok" if not error else "unconfirmed" if "unconfirmed" in error else "fail"
+    if outcome == "unconfirmed":
+        provider._record_failure()
+    else:
+        provider._record_success()
+    try:
+        provider._ledger_append({**entry, "outcome": outcome, "rows": 0, **({"error": error} if error else {})})
+    except Exception:
+        logging.getLogger(__name__).warning("Hindsight outcome not logged; sent attempt still counts")
+        result["warning"] = "ledger outcome append failed; attempt counted"
+    return {"tool": tool, **result}

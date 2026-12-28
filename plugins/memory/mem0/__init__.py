@@ -2869,7 +2869,7 @@ class Mem0MemoryProvider(MemoryProvider):
             return [PROFILE_SCHEMA, SEARCH_SCHEMA]
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, save_text.conclude_schema(self._captures_turns())]
         if self._destructive_enabled:
-            schemas += save_text.destructive_schemas(self._curates())
+            schemas += save_text.destructive_schemas(self._curates(), atomic=self._atomic_delete())
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
@@ -3049,6 +3049,9 @@ class Mem0MemoryProvider(MemoryProvider):
                     only := [i for i in self._collect_ids(args) if self._recall_client.not_in_mem0(i)]):
                 return tool_error(f"{tool_name}: {', '.join(only)} came from Hindsight and has no mem0 id, so it "
                                   "cannot be changed here. Nothing was changed. Tell the user.")
+            if self._atomic_delete():
+                from . import atomic_delete
+                return json.dumps(atomic_delete.change_one(self, client, tool_name, args))
             try:
                 if tool_name == "memory_forget":
                     return self._handle_forget(client, args)
@@ -3058,6 +3061,9 @@ class Mem0MemoryProvider(MemoryProvider):
                 return tool_error(f"{tool_name} failed: {e}. {_write_failure_text(e)}", **getattr(e, "which_facts", {}))
 
         return tool_error(f"Unknown tool: {tool_name}")
+
+    def _atomic_delete(self) -> bool:
+        return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_atomic_delete", False))
 
     def _curates(self) -> bool:
         return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_curate", False))
@@ -3133,8 +3139,8 @@ class Mem0MemoryProvider(MemoryProvider):
         with self._ledger_lock:
             append_ledger(self._ledger_path(), record)
 
-    def _velocity_count(self, op: str) -> int:
-        """C8d: count trailing-hour terminal `ok` records of an op-type from the
+    def _velocity_count(self, op: str, *, strict=False) -> int:
+        """Count sent attempts (legacy: completed rows) in the trailing hour from the
         DURABLE ledger (not process memory — a restart can't reset the guard)."""
         n = 0
         if self._window_open():
@@ -3153,12 +3159,16 @@ class Mem0MemoryProvider(MemoryProvider):
                     try:
                         rec = json.loads(line)
                     except ValueError:
+                        if strict:
+                            raise
                         continue
-                    if (rec.get("op") == op and rec.get("outcome") in ("ok", "partial")
+                    if (rec.get("budget", rec.get("op")) == op and rec.get("outcome") in ("sent", "ok", "partial")
                             and rec.get("agent_id") == self._agent_id
                             and float(rec.get("ts", 0)) >= cutoff):
                         n += int(rec.get("rows", 1))
         except OSError:
+            if strict:
+                raise
             return n
         return n
 

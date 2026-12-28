@@ -211,7 +211,7 @@ class HindsightClient(_DirectRestMem0Client):
 
     # ---- transport ---------------------------------------------------------
     def _request(self, method, path, *, body=None, params=None, headers=None, missing_ok=False, busy_ok=False,
-                 doc="", **extra):
+                 doc="", atomic=False, **extra):
         headers = {"X-Fleet-Caller": self._agent_id, **(headers or {})}
 
         def send(key):
@@ -223,12 +223,14 @@ class HindsightClient(_DirectRestMem0Client):
                 return send(sent)
             except urllib.error.HTTPError as e:
                 # Refused before anything was done, so sending it again saves nothing twice. Once: a second 401 is the answer.
-                if e.code != 401 or self._key_file is None or not (key := self._rotated_key(sent)):
+                if (atomic and body.get("action") != "inspect") or e.code != 401 or self._key_file is None or not (key := self._rotated_key(sent)):
                     raise
                 logger.warning("hindsight: HTTP 401 and mem0.json has another key; retrying once with it")
                 self._key = key
             return send(key)
         except urllib.error.HTTPError as e:
+            if atomic:  # distinguish a definite Busy from a refusal or a lost reply; no legacy retry
+                raise
             if e.code == 404 and missing_ok and self._object_missing(e):
                 return None
             if e.code == 409 and (why := {"live": KeptLive, "changed": Changed}.get(self._answer(e).get("reason"))):

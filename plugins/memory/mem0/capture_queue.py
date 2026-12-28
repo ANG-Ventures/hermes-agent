@@ -126,7 +126,9 @@ def append_ledger(path: Any, record: Dict[str, Any]) -> None:
                 os.fchmod(fd, 0o600)
             except OSError:
                 pass
-        os.write(fd, (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+        data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        if os.write(fd, data) != len(data):
+            raise OSError("short ledger write")
         os.fsync(fd)
     finally:
         os.close(fd)
