@@ -53,6 +53,7 @@ def install_truststore() -> bool:
 
         truststore.inject_into_ssl()
         _memoize_openssl_bundle_reload()
+        _memoize_macos_anchor_array()
         _installed = True
         logger.debug("TLS trust: platform store (truststore)")
     except Exception as exc:
@@ -108,7 +109,8 @@ def _memoize_openssl_bundle_reload() -> None:
     idempotent, so a context configured against an unchanged bundle needs
     nothing more; only a bundle file actually changing triggers a reload.
     The platform verifier backends (macOS, Windows) have no such reload and
-    are left alone, as is any truststore layout we don't recognize.
+    are left alone here (macOS: :func:`_memoize_macos_anchor_array`), as is any
+    truststore layout we don't recognize.
     """
     try:
         from truststore import _api, _openssl
@@ -134,6 +136,59 @@ def _memoize_openssl_bundle_reload() -> None:
     except Exception:
         # Private-API drift: the reload cost returns, correctness never changes.
         logger.debug("truststore OpenSSL bundle memo not installed", exc_info=True)
+
+
+# A peer's chain is a handful of certificates and differs per host; a CA bundle is over a hundred and never changes.
+_MACOS_ANCHOR_MIN_CERTS = 16
+_MACOS_ANCHOR_SETS_MAX = 8
+
+
+def _memoize_macos_anchor_array() -> None:
+    """Build the CFArray of a context's extra trust anchors once per set of certificates, not per handshake.
+
+    ``ssl.create_default_context()`` loads OpenSSL's CA file (186 roots on the Mac Studio), and truststore's
+    macOS backend turns each of them into a ``SecCertificateRef`` with five ctypes calls on every handshake.
+    Each call releases the GIL, so in a gateway with busy threads one handshake waited for the GIL some 900
+    times: 2 ms idle, over 5 s against four busy threads, on the event loop for async clients
+    (``PHASE=event_loop_blocked`` in ``_der_certs_to_cf_cert_array``, 2026-12-28). The anchors handed to
+    Security.framework are the same ones; only the conversion is kept.
+    """
+    try:
+        from truststore import _api
+
+        if getattr(_api._configure_context, "__module__", None) != "truststore._macos":
+            return
+        import ctypes
+
+        from truststore import _macos
+
+        original = _macos._der_certs_to_cf_cert_array
+        retain = _macos.CoreFoundation.CFRetain
+        retain.argtypes, retain.restype = [ctypes.c_void_p], ctypes.c_void_p
+        release = _macos.CoreFoundation.CFRelease
+        arrays: dict[tuple[bytes, ...], Any] = {}
+
+        def _der_certs_to_cf_cert_array_once(certs: list[bytes]) -> Any:
+            if len(certs) < _MACOS_ANCHOR_MIN_CERTS:
+                return original(certs)
+            key = tuple(certs)
+            array = arrays.get(key)
+            if array is None:
+                built = original(certs)
+                if len(arrays) >= _MACOS_ANCHOR_SETS_MAX:
+                    return built
+                # Unlocked on purpose: a racing first build is merely repeated; a lock would make the loop wait for it.
+                array = arrays.setdefault(key, built)
+                if array is not built:
+                    release(built)
+            retain(array)  # the caller releases what it gets; the kept reference stays
+            return array
+
+        _macos._der_certs_to_cf_cert_array = _der_certs_to_cf_cert_array_once
+        logger.debug("TLS trust: macOS anchor array memoized per CA set")
+    except Exception:
+        # Private-API drift: the conversion cost returns, correctness never changes.
+        logger.debug("truststore macOS anchor memo not installed", exc_info=True)
 
 
 def _coerce_insecure(ssl_verify: Any) -> bool:

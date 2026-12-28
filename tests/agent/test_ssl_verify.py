@@ -804,6 +804,75 @@ assert getattr(_api._configure_context, "__module__", "") != "truststore._openss
     assert child.returncode == 0, child.stdout + child.stderr
 
 
+@pytest.mark.platforms("macos")
+def test_macos_extra_anchors_are_converted_once_and_still_decide_trust(tmp_path):
+    """t_c1f62af1: each handshake converted every loaded CA with ctypes calls that release the GIL and froze
+    the gateway's loop for 10 s. The conversion happens once per CA set, the kept array survives the caller's
+    release, and a chain is trusted with its root among the anchors and refused without it."""
+    import subprocess
+    import sys
+
+    pytest.importorskip("truststore")
+    child = subprocess.run([sys.executable, "-c", """
+import datetime, gc, ssl
+import certifi
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from truststore import _macos
+
+converted = []
+real = _macos.Security.SecCertificateCreateWithData
+def counting(*a):
+    converted.append(1)
+    return real(*a)
+
+from agent.ssl_verify import install_truststore
+assert install_truststore() is True
+
+def cert(cn, key, issuer, issuer_key, ca):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    name = lambda n: x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, n)])
+    b = (x509.CertificateBuilder().subject_name(name(cn)).issuer_name(name(issuer)).public_key(key.public_key())
+         .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+         .not_valid_after(now + datetime.timedelta(days=30))
+         .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+         .add_extension(x509.SubjectAlternativeName([x509.DNSName("host.test")]), critical=False))
+    if not ca:
+        b = b.add_extension(x509.ExtendedKeyUsage([x509.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+    return b.sign(issuer_key, hashes.SHA256())
+
+ca_key, key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+root, leaf = cert("Test Root", ca_key, "Test Root", ca_key, True), cert("host.test", key, "Test Root", ca_key, False)
+chain = [leaf.public_bytes(serialization.Encoding.DER)]
+
+def context(extra):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)._ctx
+    ctx.load_verify_locations(cafile=certifi.where())
+    if extra:
+        ctx.load_verify_locations(cadata=root.public_bytes(serialization.Encoding.PEM).decode())
+    return ctx
+
+def verifies(ctx):
+    try:
+        _macos._verify_peercerts_impl(ctx, chain, server_hostname="host.test")
+        return True
+    except ssl.SSLCertVerificationError:
+        return False
+
+trusting, plain = context(True), context(False)
+_macos.Security.SecCertificateCreateWithData = counting
+assert verifies(trusting) and not verifies(plain)
+first = len(converted)
+assert first > 200, first
+for _ in range(20):
+    assert verifies(trusting) and not verifies(plain)
+    gc.collect()
+assert len(converted) - first == 40, len(converted) - first  # the leaf alone, once per verify
+"""], capture_output=True, text=True, timeout=120, check=False)
+    assert child.returncode == 0, child.stdout + child.stderr
+
+
 @pytest.mark.platforms("linux")  # the OpenSSL backend that reloads per connection
 def test_memoized_context_still_verifies_and_picks_up_a_changed_bundle(tmp_path):
     """Real handshakes through ONE truststore context whose trust comes from the bundle OpenSSL's
