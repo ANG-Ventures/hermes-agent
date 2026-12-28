@@ -758,6 +758,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # Rows whose stored text was kept although the host sent the same message id with other text.
         self._uid_text_changed_count: int = 0
         self._host_uid_seen: host_uid.Seen | None = None
+        # Ids of rows this engine or an earlier one wrote into the live context itself (mode ``uid``).
+        self._emitted_uids: set[str] = set()
 
         # Track which store_ids have been ingested into the DAG
         self._last_compacted_store_id: int = 0
@@ -5722,6 +5724,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     def _is_replayed_context_scaffold_message(self, msg: Dict[str, Any]) -> bool:
         """Return true for active-context scaffolding that should not be re-ingested."""
+        if self._is_emitted_row(msg):
+            return True
         role = str(msg.get("role") or "")
         content = normalize_content_value(msg.get("content")) or ""
         if role == "system":
@@ -6264,6 +6268,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         n = len(messages)
         cursor = min(max(self._ingest_cursor, 0), n)
         known_uids = self._known_host_uids(messages)
+        by_id = self._decided_by_ids(messages, known_uids)
         scan_start = 0 if self._ingest_cursor_needs_reconcile else self._host_uid_scan_start(messages, cursor, known_uids)
         ignored_original_messages = [False] * n
         if self._compiled_ignore_message_patterns:
@@ -6308,26 +6313,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         with self._replay_identity_memo_scope():
             reconcile_consumed_durable_tail = False
             reconciled_this_call = False
+            reconcile_messages = None
             if self._ingest_cursor_needs_reconcile:
-                reconcile_messages = [
-                    original_msg
-                    if (
-                        (
-                            str(original_msg.get("role") or "") == "tool"
-                            and _is_hermes_persisted_output_marker(
-                                normalize_content_value(original_msg.get("content")) or ""
-                            )
-                            and self._has_any_durable_persisted_output_payload_for_marker(original_msg)
-                        )
-                        or (
-                            self._compiled_ignore_message_patterns
-                            and ignored_original_messages[idx]
-                        )
-                    )
-                    else replay_msg
-                    for idx, (original_msg, replay_msg) in enumerate(zip(messages, replay_messages))
-                ]
-                self._ingest_cursor = self._reconcile_ingest_cursor_from_store(reconcile_messages)
+                reconcile_messages = self._rows_the_text_matcher_reads(
+                    messages, replay_messages, ignored_original_messages)
+                self._ingest_cursor = self._resume_cursor(messages, replay_messages, reconcile_messages, by_id)
                 self._ingest_cursor_needs_reconcile = False
                 reconciled_this_call = True
                 # Did the reconcile advance the cursor PAST durable (non-scaffold)
@@ -6371,8 +6361,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             replay_messages,
             cursor,
             reconciled_this_call=reconciled_this_call,
-            reconcile_consumed_durable_tail=reconcile_consumed_durable_tail,
+            reconcile_consumed_durable_tail=reconcile_consumed_durable_tail or by_id is not None,
         )
+        known_uids = self._known_after_binding(messages, reconcile_messages, text_start, known_uids, by_id)
         new_indexes = self._rows_to_store(
             messages, replay_messages, text_start, known_uids, ignored=ignored_original_messages,
             reconciled_this_call=reconciled_this_call,
@@ -7310,11 +7301,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         i += 1
 
                     if not matched_direct_result and insert_missing_tool_stubs:
-                        sanitized.append({
+                        sanitized.append(self._emit_row({
                             "role": "tool",
                             "content": "[Result from earlier conversation — see context summary above]",
                             "tool_call_id": expected_id,
-                        })
+                        }, "note"))
                         inserted_stub_results += 1
 
                 while i + 1 < len(messages) and messages[i + 1].get("role") == "tool":
@@ -7936,6 +7927,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # Node ids placed in the summary prefix — used to dedupe proactive-recall
         # injection against summaries already visible in the active context.
         active_summary_node_ids: set = set()
+        node_of_part: dict[str, int] = {}
         all_nodes = self._dag.get_session_nodes(self._session_id)
         if all_nodes:
             # Group by depth, take the most recent uncondensed at each level
@@ -7956,6 +7948,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         f"{node.summary}\n"
                         f"[Expand for details: {node.expand_hint}]"
                     )
+                    node_of_part[summary_parts[-1]] = node.node_id
 
         if summary_parts:
             selected_parts = summary_parts
@@ -7976,7 +7969,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 # text surviving content flattening. ``_``-prefixed → stripped by the
                 # transport sanitizer / not copied by the allowlist-rebuild adapters,
                 # so it never reaches a provider request or perturbs the prompt cache.
-                result.append({"role": summary_role, "content": combined, "_lcm_summary": True})
+                nodes = [node_of_part[part] for part in selected_parts if part in node_of_part]
+                result.append(self._emit_row({"role": summary_role, "content": combined, "_lcm_summary": True},
+                                             "summary" if nodes else "objective", nodes))
 
         # Proactive memory injection (SPEC F, default-off). One bounded block is
         # placed adjacent to the summary prefix — a stable position below the
@@ -7987,7 +7982,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             tail_messages, summary_role, active_summary_node_ids
         )
         if proactive_msg is not None:
-            result.append(proactive_msg)
+            result.append(self._emit_row(proactive_msg, "note"))
 
         # Fresh tail
         result.extend(tail_selected)

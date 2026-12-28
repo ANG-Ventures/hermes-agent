@@ -105,6 +105,12 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     engine.py `_reuse_active_replay` keeps no cached row with other ids in mode uid;
     `_continue_compression_boundary` calls `_record_compaction_child`. A refresh that drops it stores a
     replayed transcript again; canary tests/context_engine/test_lcm_host_uid_replay.py fails.
+    Binding (t_113031bd, 2026-12-27): host_uid.py `bind`, `proven_pairs`, `record_emitted`, `stored_ids` (metadata keys
+    `host_uid_bound:<session>` list the rows bound, `host_uid_unproven:<session>` the ids tried in vain) and `HostUidMixin`: `_known_after_binding` (runs
+    `_bind_stored_rows`) and `_resume_cursor`, called from engine.py `_ingest_messages_unlogged`, whose list for the text matcher moved to reconcile.py
+    `_rows_the_text_matcher_reads`; `_store_id_map_by_host_uid` in front of the text map; `_emit_row`, called where
+    engine.py `_assemble_context` and `_sanitize_tool_pairs` write a row of their own. A refresh that drops it leaves
+    old sessions on text for ever; canary tests/context_engine/test_lcm_host_uid_bind.py fails.
   - Who is calling (t_d3e1a848, 2026-12-27): aux_session.py asks the host first, if it can answer: `in_delegated_child`
     and `get_session_env` of the plugin API (`_delegate_child`, `_frame_limit`); on a hook thread the parent comes
     from the owner of the child's own engine (`bind_host`, `_HOSTED_ENGINES`, `_off_stack_child_parent`).
