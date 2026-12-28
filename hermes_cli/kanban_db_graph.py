@@ -337,17 +337,17 @@ def run_has_event(conn: sqlite3.Connection, run_id: int, kind: str) -> bool:
     return conn.execute("SELECT 1 FROM task_events WHERE run_id = ? AND kind = ?", (run_id, kind)).fetchone() is not None
 
 
-def block_that_says(conn: sqlite3.Connection, task_id: str, begins: str) -> tuple[Optional[int], Optional[str]]:
-    """Id of the card's newest ``blocked`` event whose reason begins so, and the kind of the first event after it that
-    changed the card's status: what ended THAT block. Either is None when there is none."""
+def block_that_says(conn: sqlite3.Connection, task_id: str, begins: str) -> "tuple[Optional[int], Optional[_kb.Event]]":
+    """Id of the card's newest ``blocked`` event whose reason begins so, and the first event after it that changed the
+    card's status: what ended THAT block. Either is None when there is none."""
     block = next((e.id for e in reversed(events_of_kind(conn, task_id, "blocked"))
                   if str((e.payload or {}).get("reason")).startswith(begins)), None)
     if block is None:
         return None, None
     kinds = STATUS_CHANGING_KINDS - {"assigned"}        # an assignee can change under a block that stands
-    after = conn.execute(f"SELECT kind FROM task_events WHERE task_id = ? AND id > ? AND kind IN ({','.join('?' * len(kinds))}) "
+    after = conn.execute(f"SELECT * FROM task_events WHERE task_id = ? AND id > ? AND kind IN ({','.join('?' * len(kinds))}) "
                          "ORDER BY id LIMIT 1", (task_id, block, *kinds)).fetchone()
-    return block, after and after[0]
+    return block, after and _kb.Event.from_row(after)
 
 
 def newest_run_event(conn: sqlite3.Connection, run_id: int, kind: str) -> dict:

@@ -7,12 +7,14 @@ hour that lost many stubs the first tick opened one ssh connection per run.
 
 from __future__ import annotations
 
+import argparse
 import subprocess
 import sys
 import time
 
 import pytest
 
+from hermes_cli import kanban
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_loop_stub as stub_mod
 
@@ -170,6 +172,14 @@ def unproven(card, klh, clock):  # health: allow F811 -- pytest fixtures
         yield conn, run_id, cannot
 
 
+def _let_start_beside(tid, run_id):
+    """The operator's answer, as the question tells him to type it; the exit code."""
+    parser = kanban.build_parser(argparse.ArgumentParser().add_subparsers(dest="_top"))
+    with pytest.MonkeyPatch.context() as terminal:
+        terminal.delenv("HERMES_KANBAN_TASK", raising=False)    # his, not a worker's
+        return kanban.kanban_command(parser.parse_args(["unblock", "--start-beside", str(run_id), tid]))
+
+
 def test_a_run_its_host_cannot_prove_dead_is_put_to_the_operator_once(card, klh, clock, unproven):  # health: allow F811 -- pytest fixtures
     """The card waited for ever, and nobody was told. It is blocked with the question now, which the pager for such
     blocks sends; the host is asked on; nothing is asked twice."""
@@ -181,32 +191,57 @@ def test_a_run_its_host_cannot_prove_dead_is_put_to_the_operator_once(card, klh,
     assert (task.status, task.block_kind, len(blocks)) == ("blocked", "needs_input", 1)
     from hermes_cli import kanban_human_ask
     assert all(label in blocks[0]["reason"] for label in kanban_human_ask._LABELS)
+    assert f"`hermes kanban unblock --start-beside {run_id} {card}`" in blocks[0]["reason"]
     assert "pool-1" in blocks[0]["reason"] and stub_mod.Stub(COMMIT).fence in blocks[0]["reason"]
     assert _ended_words(conn, run_id) == [] and klh.stop_wait(conn, card, int(time.time())) == klh.STOP_WAIT
 
 
-def test_the_operators_unblock_starts_the_next_run_without_the_proof(card, klh, unproven):  # health: allow F811 -- pytest fixtures
+def test_the_operators_answer_starts_the_next_run_without_the_proof(card, klh, unproven):  # health: allow F811 -- pytest fixtures
     conn, run_id, cannot = unproven
-    assert kb.unblock_task(conn, card)
+    assert _let_start_beside(card, run_id) == 0
     _told(conn, klh, cannot)
     assert [w["how"] for w in _ended_words(conn, run_id)] == ["operator"]
     assert klh.stop_wait(conn, card, int(time.time())) is None and kb.get_task(conn, card).status == "ready"
 
 
-def test_a_scheduled_wake_is_not_the_operators_word_and_the_question_is_asked_again(card, klh, unproven):  # health: allow F811 -- pytest fixtures
-    """The wake of a card that was scheduled over the question writes the same ``unblocked`` event as the operator's
-    answer. Taken for it, it started the next run beside one that nobody had accepted."""
-    from hermes_cli.kanban_db_schedule import wake_due_scheduled
+def test_an_answer_about_another_run_or_to_another_block_is_refused(card, klh, unproven):  # health: allow F811 -- pytest fixtures
     conn, run_id, cannot = unproven
+    assert _let_start_beside(card, run_id + 1) == 1 and kb.get_task(conn, card).status == "blocked"
+    assert kb.unblock_task(conn, card) and kb.block_task(conn, card, reason="not now", kind="needs_input", loop_breaker=False)
+    assert _let_start_beside(card, run_id) == 1 and kb.get_task(conn, card).status == "blocked"
+    _told(conn, klh, cannot)
+    assert _ended_words(conn, run_id) == [] and klh.stop_wait(conn, card, int(time.time())) == klh.STOP_WAIT
+
+
+def _scheduled_and_woken(conn, tid):
+    from hermes_cli.kanban_db_schedule import wake_due_scheduled
     wake = int(time.time()) + 60
-    assert kb.schedule_task(conn, card, reason="later", wake_at=wake) and kb.set_schedule_wake(conn, card, wake_at=wake, actor="op")[0]
-    assert wake_due_scheduled(conn, now=wake + 1) == [card] and kb.get_task(conn, card).status == "ready"
+    assert kb.schedule_task(conn, tid, reason="later", wake_at=wake) and kb.set_schedule_wake(conn, tid, wake_at=wake, actor="op")[0]
+    assert wake_due_scheduled(conn, now=wake + 1) == [tid]
+
+
+def _retried_by_the_gateway(conn, tid):
+    from gateway import kanban_boomerang_wake as wake
+    task = kb.get_task(conn, tid)
+    block, = [e.id for e in kb.list_events(conn, tid) if e.kind == "blocked"]
+    entry = {"row": "blocked_assess", "task_id": tid, "event_id": block, "delegation_id": "del-1", "assessed_last_comment": 0,
+             "assessed_card_digest": kb.card_text_digest(task.title, task.body)}
+    wake._write_action(kb, conn, entry, {"action": "retry", "summary": "again"})
+
+
+@pytest.mark.parametrize("unblocked_by", [_scheduled_and_woken, _retried_by_the_gateway])
+def test_an_unblock_no_operator_made_is_not_his_answer_and_the_question_is_asked_again(card, klh, unproven, unblocked_by):  # health: allow F811 -- pytest fixtures
+    """Each writes the ``unblocked`` event a person's unblock writes. Taken for his answer, it started the next run
+    beside one that nobody had accepted."""
+    conn, run_id, cannot = unproven
+    unblocked_by(conn, card)
+    assert kb.get_task(conn, card).status == "ready"
     for _ in range(3):
         _told(conn, klh, cannot)
     assert _ended_words(conn, run_id) == [] and klh.stop_wait(conn, card, int(time.time())) == klh.STOP_WAIT
     asked = [e for e in kb.list_events(conn, card) if e.kind == "blocked"]
     assert len(asked) == 2 and kb.get_task(conn, card).status == "blocked"
-    assert kb.unblock_task(conn, card)                          # his answer, to the block that stands
+    assert _let_start_beside(card, run_id) == 0                 # his answer, to the block that stands
     _told(conn, klh, cannot)
     assert [w["how"] for w in _ended_words(conn, run_id)] == ["operator"]
 
@@ -230,7 +265,7 @@ def test_the_same_host_starts_the_run_the_operator_allowed_and_no_other(card, kl
     conn, run_id, cannot = unproven
     old, host_home, ran = stub_mod.Stub(COMMIT).fence, tmp_path / "host-home", tmp_path / "ran"
     (host_home / ".hermes-worker" / "loops" / old).mkdir(parents=True)
-    assert kb.unblock_task(conn, card)
+    assert _let_start_beside(card, run_id) == 0 if answered else kb.unblock_task(conn, card)
     if answered:
         _told(conn, klh, cannot)
         assert [w["how"] for w in _ended_words(conn, run_id)] == ["operator"]

@@ -17264,8 +17264,11 @@ def unblock_task(
     expect_last_comment: Optional[int] = None,
     expect_card_text: Optional[tuple] = None,
     expect_card_digest: Optional[str] = None,
+    start_beside: Optional[int] = None,
 ) -> bool:
     """Transition ``blocked``/``scheduled`` to its safe resumable phase.
+
+    ``start_beside``: the run the operator lets the next one start beside unproven (``kanban_loop_host.question_block``).
 
     ``comment`` = ``(author, body, run_id, session_ref)``: a status comment
     written in the SAME transaction as the transition, and only when it
@@ -17348,14 +17351,10 @@ def unblock_task(
                 conn, task_id, c_author, c_body,
                 run_id=c_run_id, session_ref=c_session_ref,
             )
-        _append_event(
-            conn, task_id, "unblocked",
-            (
-                {"status": new_status, "resume_status": resume_status}
-                if new_status != "ready" or resume_status != "ready"
-                else None
-            ),
-        )
+        said = {} if new_status == resume_status == "ready" else {"status": new_status, "resume_status": resume_status}
+        if start_beside is not None:
+            said["start_beside"] = start_beside
+        _append_event(conn, task_id, "unblocked", said or None)
         return True
 
 

@@ -43,7 +43,7 @@ stub was first seen dead: the loop ends itself after 15 minutes on its own, and 
 the run 20 seconds later. No shorter wait opens it, and no wall clock is compared on either side. A host that answers
 and cannot prove it is asked again every tick, for as long as it takes, and the run says so (:data:`UNPROVEN`). The
 card does not wait in silence for that: after :data:`ASK_SECONDS` it is blocked with the question to the operator
-(:func:`_ask_operator`), whose unblock starts the next run without the proof.
+(:func:`_ask_operator`), whose ``unblock --start-beside`` starts the next run without the proof.
 
 A native lane with ``foreign_lane.pool_host: true`` (cc-worker, t_2bdd2c0b) has no agent loop here either: its lane
 runs on whatever pool host its card is placed on, from that host's skills mirror. So it is a host loop on every pool
@@ -837,32 +837,41 @@ def _by_hand(start: dict) -> str:
             f"'HERMES_KANBAN_LOOP_FENCE=.*/{start.get('fence')}' /proc/[0-9]*/environ`, kill those pids, and repair "
             "what the answer names (no code generation: deploy the fleet's current one there). The next tick asks "
             f"again with a new scan and takes its proof; {ASK_SECONDS // 60} minutes after its stub died the card is "
-            "blocked with this question, and only your unblock then starts its next run without a proof")
+            "blocked with this question, and only your answer to it then starts its next run without a proof")
 
 
-def _question(run: Any) -> str:
-    """How the reason of the block that asks the operator about ``run`` begins: the block is the record of the question."""
-    return f"Run {run['id']} of this card is not proven dead on "
+def _question(run_id: int) -> str:
+    """How the reason of the block that asks the operator about the run begins: the block is the record of the question."""
+    return f"Run {run_id} of this card is not proven dead on "
+
+
+def question_block(conn: sqlite3.Connection, task_id: str, run_id: int) -> int:
+    """Id of the card's newest block with the question about the run; 0 (no event's id) when it was never asked."""
+    from hermes_cli.kanban_db_graph import block_that_says
+    return block_that_says(conn, task_id, _question(run_id))[0] or 0
 
 
 def _ask_operator(conn: sqlite3.Connection, run: Any, start: dict, why: str) -> bool:
     """The host of ``run`` answers and could not prove it dead for :data:`ASK_SECONDS`. Block the card with that
     question as soon as it is waiting for its next run; the pager for such blocks carries it to the card's chat. True
-    once the operator has unblocked THAT block: only this word starts the next run without a proof. A block that ended
-    any other way (the card was scheduled, and its wake unblocked it) is no answer, and the question is asked again."""
+    once the operator has ended THAT block with ``unblock --start-beside`` and this run: only this word starts the next
+    run without a proof. A block that ended any other way (a plain unblock, which the gateway, the dashboard and other
+    machines make too, or the wake of a card that was scheduled) is no answer, and the question is asked again."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_graph import block_that_says
     tid = run["task_id"]
-    if block_that_says(conn, tid, _question(run))[1] == "unblocked":
+    ended = block_that_says(conn, tid, _question(run["id"]))[1]
+    if ended is not None and (ended.payload or {}).get("start_beside") == run["id"]:
         return True
     task = kb.get_task(conn, tid)
     if task is not None and task.status in ("ready", "review") and not task.claim_lock:
         kb.block_task(conn, tid, kind="needs_input", loop_breaker=False, reason=(
-            f"{_question(run)}{start.get('host')}, so the next run waits.\n"
+            f"{_question(run['id'])}{start.get('host')}, so the next run waits.\n"
             f"Need: end what is left of run {run['id']} on {start.get('host')}, or say that the next run may start beside it.\n"
             f"Why: the host answers and cannot prove it: {why}. {_by_hand(start)}.\n"
-            f"How to reply: `hermes kanban unblock {tid}` starts the next run without the proof. If the host proves the "
-            "run dead first, the card unblocks itself."))
+            f"How to reply: `hermes kanban unblock --start-beside {run['id']} {tid}` starts the next run without the "
+            "proof; any other unblock does not, and the question comes back. If the host proves the run dead first, "
+            "the card unblocks itself."))
     return False
 
 
@@ -871,9 +880,8 @@ def _settle(conn: sqlite3.Connection, run: Any, word: dict) -> None:
     run (:func:`_ask_operator`), and by nothing since, is unblocked: it is answered. That goes first: a dispatcher
     that ends between the two finds the run unsettled and does the rest, while the run without its word holds the card."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_graph import block_that_says
     from hermes_cli.kanban_loop_stub import ENDED
-    if block := block_that_says(conn, run["task_id"], _question(run))[0]:
+    if block := question_block(conn, run["task_id"], run["id"]):
         kb.unblock_task(conn, run["task_id"], expect_block_event=block, comment=(
             "dispatcher", f"Run {run['id']} is over on its host now ({word['how']}): the question above is answered.", None, None))
     with kb.write_txn(conn):
@@ -887,7 +895,7 @@ def settle_stops(conn: sqlite3.Connection, ask: Callable[[dict, str], Optional[s
     three words written on it. ``dead``, with the host's proof that no process of it is left. Or ``unreachable``: for
     :data:`UNREACHED_SECONDS` of this host's monotonic clock every asking has ended without one word from the host,
     and as long has passed since the stub was first seen dead, by when the loop has ended itself. Or ``operator``:
-    the card was blocked with the question, and unblocked (:func:`_ask_operator`).
+    the card was blocked with the question, and he let the next run start beside this one (:func:`_ask_operator`).
 
     No answer is not unreachable. A host that answers and cannot prove the run dead (something of it still lives,
     its check failed or took too long, it has no code generation for the run's commit) is asked again every tick,

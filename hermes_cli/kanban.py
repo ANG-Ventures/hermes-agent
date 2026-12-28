@@ -4353,9 +4353,13 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
                 _run_id, _sess_ref = safe_comment_provenance(tid)
                 comment = (author, f"UNBLOCK: {reason}", _run_id, _sess_ref)
             expect = {k: getattr(args, k, None) for k in ("expect_block_event", "expect_last_comment")}
+            if (beside := getattr(args, "start_beside", None)) is not None:
+                from hermes_cli.kanban_loop_host import question_block
+                expect.update(start_beside=beside, expect_block_event=question_block(conn, tid, beside))
             if not kb.SqliteRecordStore(conn).unblock_task(tid, comment=comment, **expect):
                 failed.append(tid)
-                why = ("blocking state changed since the caller read it"
+                why = (f"not blocked with the question about run {beside}" if beside is not None
+                       else "blocking state changed since the caller read it"
                        if any(v is not None for v in expect.values()) else "not blocked/scheduled?")
                 print(f"cannot unblock {tid} ({why})", file=sys.stderr)
             else:
