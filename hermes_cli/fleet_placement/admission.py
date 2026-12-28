@@ -89,6 +89,10 @@ class Lease:
     # t_1e5701d1 (598bc0706042): the ledger row's consumer. A door row nets a growth item only when it is the owner's.
     consumer: Optional[str] = None
     unit_id: Optional[str] = None        # the door unit this lease let start (the row's unit_id); None = not a door start
+    # t_ec66068c (D6-19), the phase rule: from when the job can be in a sample. inf = it has not started, else when it
+    # started; None = not known, so the lease keeps the age rule. Read only with ``by_phase`` (counted_from, phase_leases).
+    phase_from: Optional[float] = None
+    by_phase: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -380,6 +384,17 @@ def _num(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+def counted_from(le: Lease) -> float:
+    """The time a lease's settle and ramp clocks count from: its admit time (the age rule), or by phase the time its job
+    started, and never while the job has not started."""
+    return le.phase_from if le.by_phase and le.phase_from is not None else le.at
+
+
+def phase_leases(leases: Iterable[Lease]) -> List[Lease]:
+    """The same leases under the phase rule. One whose phase is not known (phase_from None) stays under the age rule."""
+    return [le if le.phase_from is None else dataclasses.replace(le, by_phase=True) for le in leases]
+
+
 def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], *,
                 settle_s: float = DEFAULT_SETTLE_S, ramp: Optional[Mapping[str, float]] = None,
                 now: Optional[float] = None, by_sample_age: bool = False,
@@ -404,10 +419,13 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
     length keep ``settle_s`` (Prism 0e3b36bf01b8, 7f0d029d8dc5). None = settle_s for every axis (the rule before).
 
     ``ram_settle`` ({base job class: seconds}, Limits.ram_settle, t_e25aa78b): the RAM cutoff of that class. A class
-    without a row keeps ``settle_s``; commitments and growth rows have their own RAM rule and never read it."""
+    without a row keeps ``settle_s``; commitments and growth rows have their own RAM rule and never read it.
+
+    A ``by_phase`` lease (t_ec66068c) counts every one of these times from its job's start instead of its admit time,
+    and is charged in full until that start (counted_from)."""
     def owes_ram(le: Lease) -> bool:
         cut = (ram_settle or {}).get(le.job_class.split(":", 1)[0], settle_s)
-        return sample_at is None or le.at > float(sample_at) - cut
+        return sample_at is None or counted_from(le) > float(sample_at) - cut
 
     cpu_cut = settle_s if cpu_settle_s is None else float(cpu_settle_s)
     ramp_s = settle_s
@@ -426,8 +444,9 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
             if le.unit_id is not None and le.consumer in owners:
                 doors[le.consumer][le.unit_id] = (le.at, float(le.need.ram_gb) if owes_ram(le) else 0.0)
     for le in leases:
-        in_rest = sample_at is None or le.at > float(sample_at) - settle_s
-        in_cpu = sample_at is None or le.at > float(sample_at) - cpu_cut
+        since = counted_from(le)
+        in_rest = sample_at is None or since > float(sample_at) - settle_s
+        in_cpu = sample_at is None or since > float(sample_at) - cpu_cut
         in_ram = owes_ram(le)
         if le.growth:
             # t_ffdc1bd8: RAM = the published obligations at this sample (growth_balance), at any age; no cpu/gpu
@@ -441,8 +460,8 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
         if in_rest or in_cpu or in_ram:
             need = le.need
             r = (ramp or {}).get(le.job_class)
-            if (not le.holdback and math.isfinite(le.at) and _num(r) and 0 <= r < need.cpus and _num(now)
-                    and float(now) - le.at < ramp_s):
+            if (not le.holdback and math.isfinite(since) and _num(r) and 0 <= r < need.cpus and _num(now)
+                    and float(now) - since < ramp_s):
                 need = dataclasses.replace(need, cpus=float(r))
             if not in_cpu:
                 need = dataclasses.replace(need, cpus=0.0)

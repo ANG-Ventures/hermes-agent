@@ -33,7 +33,7 @@ import os
 import re
 import sqlite3
 import time
-from typing import Any, Collection, Dict, List, Optional
+from typing import Any, Callable, Collection, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -116,20 +116,82 @@ def held_by_delete(ledger: Any, agent_id: str) -> str:
     return _DELETE + json.dumps({"ledger": str(ledger), "agent_id": agent_id})
 
 
-def append_ledger(path: Any, record: Dict[str, Any]) -> None:
+def poll_lock(attempt: Callable[[], bool], stop: Callable[[], bool]) -> None:
+    """Take a lock without blocking on its holder. At least one try, then until ``stop``."""
+    while not attempt():
+        if stop():
+            raise TimeoutError("lock wait ended")
+        time.sleep(0.02)
+
+
+def lock_file(f: Any, stop: Optional[Callable[[], bool]] = None) -> None:
+    """Exclusive lock on an open file; with ``stop`` the wait can end (TimeoutError)."""
+    if os.name == "nt":
+        import msvcrt
+
+        def take(wait: bool) -> None:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+        busy: Any = PermissionError
+    else:
+        import fcntl
+
+        def take(wait: bool) -> None:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        busy = BlockingIOError
+
+    def attempt() -> bool:
+        try:
+            take(False)
+        except busy:
+            return False
+        return True
+
+    if stop is None:
+        take(True)
+    else:
+        poll_lock(attempt, stop)
+
+
+def append_ledger(path: Any, record: Dict[str, Any], stop: Optional[Callable[[], bool]] = None,
+                  *, before_write: Optional[Callable[[], None]] = None) -> None:
     """Append one JSONL record to a destructive ledger (0o600) and fsync."""
-    newfile = not os.path.exists(path)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    # Lock a sidecar across short writes by every writer, including the reaper.
+    # Windows byte-range locks on the ledger itself would block cap readers.
+    sidecar = f"{path}.lock"
+    with open(sidecar, "a+b") as lock:
+        lock_file(lock, stop)
+        if before_write is not None:
+            # Admission and the append are one critical section, even across processes.
+            before_write()
+        _append_locked(path, record)
+
+
+def _append_locked(path: Any, record: dict[str, Any]) -> None:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
     try:
-        if newfile:
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
-        os.write(fd, (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+        data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        # Never truncate a crashed writer's tail or join the next attempt to it.
+        if os.lseek(fd, 0, os.SEEK_END):
+            os.lseek(fd, -1, os.SEEK_END)
+            if os.read(fd, 1) != b"\n":
+                data = b"\n" + data
+        while data:
+            written = os.write(fd, data)
+            if not written:
+                raise OSError("short ledger write")
+            data = data[written:]
         os.fsync(fd)
     finally:
         os.close(fd)
+    # A previous writer may have created the file but died before syncing
+    # its directory entry. Existence alone is not evidence of durability.
+    if os.name == "posix":
+        directory = os.open(os.path.dirname(path) or ".", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 class CaptureQueue:

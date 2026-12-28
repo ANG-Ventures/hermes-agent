@@ -243,7 +243,9 @@ def test_a_connection_cut_for_a_minute_costs_a_delay_and_the_run_finishes_once(c
         assert [c.body for c in kb.list_comments(conn, card)][:2] == [
             "before the cut", "asked while the connection was cut"]
         task = kb.get_task(conn, card)
-        assert task.status == "done" and task.last_heartbeat_at >= began + CUT_SECONDS - 1    # the tick after the cut
+        assert task.status == "done"
+        # the tick after the cut: read from the run, the card's copy is cleared when its run ends (t_27b3ae0c)
+        assert kb.list_runs(conn, card)[-1].last_heartbeat_at >= began + CUT_SECONDS - 1
         assert sum(e.kind == "completed" for e in kb.list_events(conn, card)) == 1
     assert _events(card, stub_mod.LOST) == [] and len(_events(card, stub_mod.STARTED)) == 1
     assert len(_events(card, stub_mod.REATTACHED)) == 1

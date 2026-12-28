@@ -20,7 +20,7 @@ from hermes_cli import provider_seam
 from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider
 from agent.models_dev import (
     ModelCapabilities, ModelInfo, get_model_capabilities, get_model_info, list_provider_models)
-from utils import base_url_host_matches, base_url_hostname, base_url_origin
+from utils import base_url_host_matches, base_url_hostname, base_url_origin, is_unrouted_base_url
 # Re-exported: callers/tests patch hermes_cli.model_switch.<name>.
 from hermes_cli.model_switch_providers import (
     _NativePickerModelList, _collect_authed_provider_slugs, _credential_pool_is_usable,
@@ -2254,7 +2254,7 @@ def model_selection_config_updates(result: ModelSwitchResult, current_model_cfg:
     model_cfg = current_model_cfg if isinstance(current_model_cfg, dict) else {}
     updates: dict[str, Any] = {
         "default": result.new_model, "provider": result.target_provider,
-        "base_url": result.base_url or None, "api_mode": result.api_mode or None,
+        "base_url": None if is_unrouted_base_url(result.base_url) else result.base_url or None, "api_mode": result.api_mode or None,
     }
     if "context_length" in model_cfg:
         if should_clear_context_pin(

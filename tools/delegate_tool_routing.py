@@ -78,6 +78,19 @@ def persist_route(agent):
     return route
 
 
+def unrouted_refusal(durable_spec):
+    """Why a unit cannot run in its own process, or None: a task's lane had no address when its child was built.
+
+    A provider plugin answers ``http://127.0.0.1:1/unrouted-<lane>`` for such a lane. The unit's process resolves the
+    lane itself, and :func:`recover_route_parent` refuses any other address than the recorded one."""
+    for task in durable_spec["source"]["tasks"]:
+        route = task.get("parent_route") or {}
+        if str(route.get("base_url") or "").startswith("http://127.0.0.1:1/unrouted-"):
+            return (f"provider {route.get('provider')} has no address in this process right now, so the subagent could "
+                    "not start; use another provider, or retry when the lane is back")
+    return None
+
+
 def recover_route_parent(parent, route, *, credential_ref=None, delegation_cfg=None):
     from agent.route_snapshot import snapshot_parent
     from gateway.run import _resolve_runtime_agent_kwargs_for_provider

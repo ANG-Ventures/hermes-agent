@@ -190,6 +190,19 @@ def test_parent_build_failure_is_delivered_as_an_error(unit):
     assert _record(unit.did)["state"] == "failed"
 
 
+def test_a_unit_whose_child_could_not_be_built_is_a_failure(unit, home):
+    """delegate_task answers a refused build with an ``error`` and no ``status``. On 2026-12-28 three units that
+    never made a model call were recorded and delivered as completed (t_e3b71296)."""
+    create_live_transcripts([{"goal": "g"}], delegation_id=unit.did, home=home)
+    refused = Model(result={"error": "boomerang routing-unavailable: selected endpoint credentials"})
+    assert duw.run(runner_factory=refused.factory, parent_factory=_parent) == 0
+    rec = _record(unit.did)
+    [event] = [e for e in rec["outbox"] if e["type"] == "async_delegation"]
+    assert (rec["state"], event["payload"]["status"]) == ("failed", "error")
+    [task] = json.loads((live_transcript_root(home) / unit.did / "manifest.json").read_text(encoding="utf-8"))["tasks"]
+    assert task["status"] == "failed" and "routing-unavailable" in task["error"]
+
+
 def _killed(unit, home):
     """The runner is gone without a word: the crash sweep parked its card and the gateway's drain finds it."""
     from hermes_cli import kanban_db as kb

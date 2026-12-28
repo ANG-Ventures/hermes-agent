@@ -40,8 +40,9 @@ from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
-from . import conclude_gate
+from . import conclude_gate, config_schema
 from . import gbrain_recall
+from .turn_search import _TurnSearch
 from . import history_hint, learned_date, owner_rule, save_text, tool_names
 from .rerank_guard import (
     RERANK_BUILTIN,
@@ -164,35 +165,6 @@ def _error_fields(exc: BaseException) -> str:
         e = e.__cause__ or e.__context__
         seen += 1
     return f"error={type(exc).__name__} status={status if status is not None else '-'}"
-
-
-class _TurnSearch:
-    """The handle on_turn_start() returns for one turn. The provider keeps no table of these:
-    the turn holds the handle and hands the SAME object to prefetch(turn_handle=...), which
-    consumes it once. A search is never found again by query, session id or turn number.
-
-    ``status`` is fixed at start: ``started`` (a worker is filling result/error/answered),
-    ``gated`` (``reason`` trivial|specificity), ``busy`` (the in-flight cap was full) or
-    ``breaker_open``. The worker never touches the breaker; only the consuming turn does."""
-
-    __slots__ = ("provider", "session_id", "query", "status", "reason", "started", "deadline",
-                 "done", "result", "error", "answered", "consumed", "late")
-
-    def __init__(self, provider: Any, session_id: str, query: str, wait_s: float,
-                 status: str = "started", reason: str = ""):
-        self.provider = provider
-        self.session_id = session_id   # read once, at turn start; never re-read at consume
-        self.query = query
-        self.status = status
-        self.reason = reason
-        self.started = time.monotonic()
-        self.deadline = self.started + wait_s
-        self.done = threading.Event()
-        self.result = ""
-        self.error: Optional[BaseException] = None
-        self.answered = False   # the store answered the /search
-        self.late = ""   # what the store answered from when its full answer would have missed the wait
-        self.consumed = False
 
 
 def _shut_socket(sock: Any) -> None:
@@ -430,13 +402,29 @@ def _load_config() -> dict:
         config["user_id"] = user_id
 
     config_path = get_hermes_home() / "mem0.json"
-    if config_path.exists():
-        try:
-            file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
-            config.update({k: v for k, v in file_cfg.items()
-                           if v is not None and v != ""})
-        except Exception:
-            pass
+    # Only an absent override authorizes env-only destructive tools. Do not
+    # use exists(): it can also return False when the path is inaccessible.
+    try:
+        # NaN and Infinity are not JSON: such a file never authorizes a change. Search and save
+        # still read its other keys, as before (an invalid rerank deadline turns only rerank off).
+        def not_json(value):
+            config["_destructive_problem"] = "the memory config cannot be read"
+            return float(value)
+
+        file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"), parse_constant=not_json)
+        if not isinstance(file_cfg, dict):
+            raise ValueError("mem0.json must be an object")
+        file_cfg.pop("_destructive_problem", None)  # internal load results, never profile settings
+        file_cfg.pop("_config_unreadable", None)
+        for key, value in file_cfg.items():
+            if problem := config_schema.route_problem(key, value):
+                config.setdefault("_destructive_problem", problem)
+        config.update({k: v for k, v in file_cfg.items() if v is not None and v != ""})
+    except FileNotFoundError:
+        if config_path.is_symlink():  # dangling override
+            config["_config_unreadable"] = True
+    except (OSError, ValueError, RecursionError):
+        config["_config_unreadable"] = True
 
     return config
 
@@ -446,6 +434,8 @@ def _resolve_backend(config: Optional[dict]) -> tuple:
     one recall reads (absent = the same). Each is "mem0" (default) or "hindsight". A combination
     that cannot work stays on mem0 for both and names the problem."""
     cfg = config or {}
+    if cfg.get("_config_unreadable"):
+        return "mem0", "mem0", "the memory config cannot be read"
     backend = str(cfg.get("backend") or "mem0").strip().lower()
     recall = str(cfg.get("recall_backend") or backend).strip().lower()
     problem = ""
@@ -1679,14 +1669,20 @@ class Mem0MemoryProvider(MemoryProvider):
         flag = os.environ.get("MEM0_DESTRUCTIVE_TOOLS")
         if flag is None:
             flag = self._config.get("destructive_tools_enabled", False)
-        self._destructive_enabled = not self._read_only and str(flag).strip().lower() in ("1", "true", "yes", "on")
+        self._destructive_enabled = not self._read_only and self._truthy(flag)
+        # Imported IDs can exist in both stores. Read fallback must not authorize a mem0 mutation.
+        if self._config.get("_config_unreadable") or (
+                problem and str(self._config.get("backend", "mem0")).strip().lower() == "hindsight"):
+            self._config.setdefault("_destructive_problem", problem)
+        if self._config.get("_destructive_problem"):
+            self._destructive_enabled = False
         # Per-key config overrides (all caps/limits tunable via mem0.json)
         self._destructive_cfg = dict(_DEFAULT_DESTRUCTIVE)
         for k in self._destructive_cfg:
             if k in self._config and self._config[k] is not None:
                 try:
                     self._destructive_cfg[k] = type(self._destructive_cfg[k])(self._config[k])
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     pass
         # Startup orphan-recovery: the capture drain worker (and its lease-reaper) runs INSIDE a
         # daemon thread that dies with the process on a gateway restart. If rows were `inflight`
@@ -2140,7 +2136,7 @@ class Mem0MemoryProvider(MemoryProvider):
     def system_prompt_block(self) -> str:
         return save_text.prompt_block(self._user_id, read_only=self._read_only, capturing=self._captures_turns())
 
-    def _gbrain_pointers(self, query: str, *, limit: int, deadline_s: float) -> list:
+    def _gbrain_pointers(self, query: str, *, limit: int, deadline_s: float, with_text: bool = True) -> list:
         """Run the read-only gbrain document leg (Phase 2b). Returns
         [{file,title,score,line,docid}] pointers, and is
         degraded-safe — ANY failure (serve down, auth broken, deadline hit) -> []
@@ -2157,6 +2153,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._gbrain_missing_key_logged = True
                 logger.error("gbrain document leg off: %s", e)
             return []
+        text_chars = gbrain_recall.text_budget(cfg) if with_text else 0
         try:
             rows = gbrain_recall.gbrain_search(
                 query,
@@ -2165,8 +2162,10 @@ class Mem0MemoryProvider(MemoryProvider):
                 deadline_s=float(deadline_s),
                 url=url,
                 creds_path=creds_path,
+                with_text=text_chars > 0,
             )
-            return gbrain_recall.visible(rows, self._gbrain_hidden, int(limit)) if self._gbrain_hidden else rows
+            rows = gbrain_recall.visible(rows, self._gbrain_hidden, int(limit)) if self._gbrain_hidden else rows
+            return gbrain_recall.fill_passages(rows, text_chars) if text_chars else rows
         except Exception as e:  # belt-and-suspenders; gbrain_search already swallows
             logger.debug("gbrain prefetch leg failed: %s", e)
             return []
@@ -2228,6 +2227,14 @@ class Mem0MemoryProvider(MemoryProvider):
                     handle.done.set()
         if handle.status != "started":
             self._log_turn_wait(handle, handle.status)
+        # Note text matched to an earlier message would answer the wrong question, so with text on
+        # the documents are searched for this message, inside the wait the turn already has.
+        cfg = self._gbrain_cfg
+        if (self._gbrain_prefetch_enabled and gbrain_recall.text_budget(cfg) and handle.status != "busy"
+                and gbrain_recall.is_lookup_intent(query, int(cfg.get("intent_min_tokens", 1)))):
+            handle.docs = gbrain_recall.TurnDocs(lambda: self._gbrain_pointers(
+                _cap_query(query), limit=int(cfg.get("prefetch_limit", 3)),
+                deadline_s=min(wait_s, float(cfg.get("total_deadline_s", 4.0)))), spawn_context_thread)
         return handle
 
     def _log_turn_wait(self, handle: "_TurnSearch", outcome: str, waited_s: float = 0.0,
@@ -2299,6 +2306,10 @@ class Mem0MemoryProvider(MemoryProvider):
                     if handle.answered:
                         self._recall_side()._record_success()
                     self._log_turn_wait(handle, "ok", waited, f" late={handle.late}" if handle.late else "")
+        mem0_block = f"## Mem0 Memory\n{mem0_text}" if mem0_text else ""
+        if handle.docs is not None:
+            own = handle.query == query and handle.session_id and session_id == handle.session_id
+            return gbrain_recall.join_blocks(mem0_block, handle.docs.block(handle.deadline) if own else "")
         docs_block = ""
         if handle.session_id:
             with self._prefetch_lock:
@@ -2308,7 +2319,6 @@ class Mem0MemoryProvider(MemoryProvider):
         if docs_block:
             head, _, rest = docs_block.partition("\n")
             docs_block = f"{head}\n{_DOCS_PREVIOUS_LABEL}" + (f"\n{rest}" if rest else "")
-        mem0_block = f"## Mem0 Memory\n{mem0_text}" if mem0_text else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
     def prefetch(self, query: str, *, session_id: str = "", turn_handle: Any = None) -> str:
@@ -2455,8 +2465,8 @@ class Mem0MemoryProvider(MemoryProvider):
         # turn only warms the document leg from this message, for the next turn to use unwaited.
         current = self._prefetch_current_turn
         if current:
-            if not self._gbrain_prefetch_enabled:
-                return
+            if not self._gbrain_prefetch_enabled or gbrain_recall.text_budget(self._gbrain_cfg):
+                return  # off, or searched at turn start (text_chars)
             sid = str(session_id or "")
             if not sid:  # a document block is kept for a named session only, never for ''/None
                 return
@@ -2506,7 +2516,7 @@ class Mem0MemoryProvider(MemoryProvider):
                         gb_hits = self._gbrain_pointers(
                             run_query,
                             limit=int(self._gbrain_cfg.get("prefetch_limit", 3)),
-                            deadline_s=gb_eff_deadline,
+                            deadline_s=gb_eff_deadline, with_text=False,  # block may reach another session
                         )
                         gb_block = gbrain_recall.render_gbrain_block(gb_hits)
                         if gb_block:
@@ -2869,11 +2879,13 @@ class Mem0MemoryProvider(MemoryProvider):
             return [PROFILE_SCHEMA, SEARCH_SCHEMA]
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, save_text.conclude_schema(self._captures_turns())]
         if self._destructive_enabled:
-            schemas += save_text.destructive_schemas(self._curates())
+            schemas += save_text.destructive_schemas(self._curates(), atomic=self._atomic_delete())
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         tool_name = tool_names.current_name(tool_name)
+        if tool_name in ("memory_forget", "memory_delete") and (why := (self._config or {}).get("_destructive_problem")):
+            return tool_error(f"not applied: {why}")
         # Not offered, but still routable (the manager indexes the tools before initialize() too).
         if self._read_only and tool_name not in ("memory_profile", "memory_search"):
             return tool_error(f"{tool_name}: memory is read-only for this profile. Nothing was changed.")
@@ -3049,6 +3061,9 @@ class Mem0MemoryProvider(MemoryProvider):
                     only := [i for i in self._collect_ids(args) if self._recall_client.not_in_mem0(i)]):
                 return tool_error(f"{tool_name}: {', '.join(only)} came from Hindsight and has no mem0 id, so it "
                                   "cannot be changed here. Nothing was changed. Tell the user.")
+            if self._atomic_delete():
+                from . import atomic_delete
+                return json.dumps(atomic_delete.change_one(self, client, tool_name, args))
             try:
                 if tool_name == "memory_forget":
                     return self._handle_forget(client, args)
@@ -3059,12 +3074,15 @@ class Mem0MemoryProvider(MemoryProvider):
 
         return tool_error(f"Unknown tool: {tool_name}")
 
+    def _atomic_delete(self) -> bool:
+        return self._backend == "hindsight" and (self._config or {}).get("hindsight_atomic_delete") is True
+
     def _curates(self) -> bool:
-        return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_curate", False))
+        return self._backend == "hindsight" and (self._config or {}).get("hindsight_curate") is True
 
     def _save_waits(self, args: dict) -> bool:
         """A forget or delete by id has something to do here though the store is down: a save of that memory waits."""
-        if self._backend != "hindsight" or not self._destructive_enabled or args.get("restore"):
+        if self._backend != "hindsight" or self._atomic_delete() or not self._destructive_enabled or args.get("restore"):
             return False
         try:
             client = self._get_client()
@@ -3122,19 +3140,26 @@ class Mem0MemoryProvider(MemoryProvider):
 
     # --- C4 ledger: append-only, 0o600, write-before-act ---------------------
 
-    def _ledger_append(self, record: dict) -> None:
+    def _ledger_append(self, record: dict, stop: Optional[Callable[[], bool]] = None, *, before_write=None) -> None:
         """Append one JSONL record (never mutate a prior line) and fsync.
 
         Caller appends a `pending` record (fsync'd) BEFORE the irreversible op,
         then a terminal `ok`/`fail` record after. Two rows, never a rewrite.
+        ``stop`` bounds the waits for the locks (TimeoutError), never the write itself.
         """
         record = {"ts": time.time(), "agent_id": self._agent_id, **record}
-        from .capture_queue import append_ledger
-        with self._ledger_lock:
-            append_ledger(self._ledger_path(), record)
+        from .capture_queue import append_ledger, poll_lock
+        if stop is None:
+            self._ledger_lock.acquire()
+        else:
+            poll_lock(lambda: self._ledger_lock.acquire(blocking=False), stop)
+        try:
+            append_ledger(self._ledger_path(), record, stop, before_write=before_write)
+        finally:
+            self._ledger_lock.release()
 
-    def _velocity_count(self, op: str) -> int:
-        """C8d: count trailing-hour terminal `ok` records of an op-type from the
+    def _velocity_count(self, op: str, *, strict=False) -> int:
+        """Count sent attempts (legacy: completed rows) in the trailing hour from the
         DURABLE ledger (not process memory — a restart can't reset the guard)."""
         n = 0
         if self._window_open():
@@ -3144,22 +3169,32 @@ class Mem0MemoryProvider(MemoryProvider):
         if not path.exists():
             return n
         cutoff = time.time() - 3600.0
+        malformed = 0
         try:
-            with open(path, "r", encoding="utf-8-sig") as fh:
+            # A crash can split even a UTF-8 character. Decode one record at a time.
+            with open(path, "rb") as fh:
                 for line in fh:
-                    line = line.strip()
-                    if not line:
+                    if not line.strip():
                         continue
                     try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        continue
-                    if (rec.get("op") == op and rec.get("outcome") in ("ok", "partial")
-                            and rec.get("agent_id") == self._agent_id
-                            and float(rec.get("ts", 0)) >= cutoff):
-                        n += int(rec.get("rows", 1))
+                        rec = json.loads(line.decode("utf-8-sig"))
+                        if not isinstance(rec, dict):
+                            raise ValueError("expected a ledger record")
+                        rows = rec.get("rows", 1)
+                        if type(rows) is not int or rows < 0:
+                            raise ValueError("invalid ledger count")
+                        if (rec.get("budget", rec.get("op")) == op and rec.get("outcome") in ("sent", "ok", "partial")
+                                and rec.get("agent_id") == self._agent_id and float(rec.get("ts", 0)) >= cutoff):
+                            n += rows
+                    except (ValueError, TypeError, OverflowError, RecursionError):
+                        malformed += 1
         except OSError:
+            if strict:
+                raise
             return n
+        if malformed and malformed != getattr(self, "_ledger_warned", 0):
+            logger.warning("mem0: skipped %d malformed destructive ledger records", malformed)
+            self._ledger_warned = malformed
         return n
 
     # --- C3 confirm-token mint-store: random, single-use, TTL, set-hash ------

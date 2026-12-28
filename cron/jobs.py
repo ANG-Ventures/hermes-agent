@@ -49,7 +49,7 @@ from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron import extra_fire, jobs_error_text, run_outcome, store_health
+from cron import extra_fire, jobs_error_text, occurrence_store, run_outcome, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -442,6 +442,7 @@ def _jobs_lock():
         # See #80703.
         _jobs_lock_state.load_stamp = None
         _jobs_lock_state.load_baseline = None
+        _jobs_lock_state.occ_notes = {}
         lock_fd = None
         acquired = False
         try:
@@ -488,6 +489,7 @@ def _jobs_lock():
             _jobs_lock_state.depth = 0
             _jobs_lock_state.load_stamp = None
             _jobs_lock_state.load_baseline = None
+            _jobs_lock_state.occ_notes = None
             _jobs_lock_state.degraded = False
             _jobs_lock_state.no_backend = False
     # Outside the lock: the coalesced jobs.json mirror (t_94e91559) takes its own section.
@@ -3608,11 +3610,361 @@ def _with_job_runtime(job_id: Any, fn: Callable, missing: Any) -> Any:
         merged = _reconcile_job_fields(new_runtime, disk, base_runtime) if disk != base_runtime \
             else new_runtime
         _rs.upsert_rows(conn, {str(job_id): merged})
+    _write_occurrences({str(job_id): _rs.overlay_row(jobs[0], merged)})
     _flush_after_save(scope)
     return result
 
 
 _MISSING_FAST = object()
+
+
+# --- Occurrence rows beside the slot fields (docs/ontology/a1-providers-messages-cron.md, section 9, slice C2) ---
+#
+# ``records.cron_occurrences``: ``off`` (shipped) writes nothing; ``shadow`` keeps the ``occurrences`` table of
+# runtime_state.db in step with the slot fields and logs ``record_mismatch`` where it is not. The fields decide what
+# fires in every mode; until C4 reads the rows, ``on`` is the same as ``shadow``.
+#
+# A row follows the fields once they are committed, in a transaction of its own: a full disk makes SQLite drop the
+# whole transaction, savepoints too, so a shared one could lose a claim or a completion. A crash between the two
+# commits leaves the rows one step behind; the first scan of the next process brings them up.
+#
+# The points that change a slot only say what the fields cannot (``_note_occurrence``): how the old slot ended, which
+# slot a claim took, how a run ended. A writer that says nothing still gets rows that agree; a slot it gave up reads
+# ``cancelled``.
+#
+# ``done`` means the run is over, whatever its result: that is in the executions row of the same job and slot.
+# ``claimed`` covers the whole run: no writer in this module sees it start.
+
+_OCC_WAITING = ("due", "held")
+_OCC_IN_FLIGHT = ("claimed", "running")
+_OCC_BUSY_TIMEOUT_MS = 250  # a shadow row never waits longer than this for the database
+_OCC_PRUNE_INTERVAL_S = 3600.0
+_OCC_KEEP_CLOSED = 10  # per job. The store's 50 makes one prune hold the database for 1.2 s with 900 jobs.
+_occ_said: set[tuple[str, ...]] = set()  # mismatches (store, job, field) and failures (store, text) already logged
+_occ_brought_up: set[str] = set()  # stores whose rows this process has checked against every job
+_occ_pruned_at: dict[str, float] = {}
+
+
+@dataclass(frozen=True)
+class _Slots:
+    """What a job's fields say about its occurrences. Instants are UTC ISO text, as in the table."""
+
+    next_at: Optional[str] = None
+    pending: Optional[str] = None
+    restore: Optional[str] = None  # the scheduled slot under a queued run-now
+    owner: Optional[str] = None  # of the fire claim
+    refire_owed: bool = False  # an interrupted run waits for its restart_requeue / replay_pending
+    cause: occurrence_store.Cause = "schedule"  # of ``next_at``
+    prompt: Optional[str] = None
+    key: str = ""  # the expression ``next_at`` was computed from
+    key_stamped: bool = False  # else it is only the job's present one
+
+    def waiting(self, rows: list[occurrence_store.Occurrence]) -> list[str]:
+        """The slots still to run. A run-now of a one-shot past its time keeps ``next_run_at`` and the saved slot
+        while it runs, and uses that slot up."""
+        taken = any(r.state in _OCC_IN_FLIGHT and r.due_at == self.next_at and r.cause != "schedule" for r in rows)
+        return sorted({at for at in (self.next_at, self.pending, None if taken else self.restore) if at})
+
+
+def _occ_instant(value: Any) -> Optional[str]:
+    at = _parse_aware(value) if isinstance(value, str) else None
+    return at.astimezone(UTC).isoformat() if at is not None else None
+
+
+def _slots_of(job: Optional[dict[str, Any]]) -> _Slots:
+    if job is None:
+        return _Slots()
+    schedule, claim, pending = job.get("schedule") or {}, job.get("fire_claim"), job.get("pending_slot")
+    next_run = job.get("next_run_at")
+    retry, owed = job.get("unreachable_retry") or {}, job.get(RESTART_REQUEUE_KEY) or job.get("replay_pending")
+    cause: occurrence_store.Cause = "schedule"
+    if next_run and job.get("manual_run_at") == next_run:
+        cause = "manual"
+    elif next_run and (retry.get("at") == next_run or (
+            job.get("quota_hold_cron_expr") and job.get("quota_hold_until") == next_run)):
+        cause = "retry"
+    return _Slots(
+        next_at=_occ_instant(next_run),
+        pending=_occ_instant(pending.get("scheduled_at")) if isinstance(pending, dict) else None,
+        restore=_occ_instant(job.get(extra_fire.RESTORE_KEY)) if extra_fire.queued(job) else None,
+        owner=str(claim["by"]) if isinstance(claim, dict) and claim.get("by") else None,
+        refire_owed=bool(owed), cause=cause,
+        prompt=job.get("manual_run_prompt") if cause == "manual" else None,
+        key=str((schedule.get("kind") == "cron" and job.get(NEXT_RUN_EXPR_KEY)) or schedule.get("expr")
+                or schedule.get("run_at") or f"every {schedule.get('minutes')}m"),
+        key_stamped=schedule.get("kind") == "cron" and bool(job.get(NEXT_RUN_EXPR_KEY)))
+
+
+def _occurrences_on() -> bool:
+    """The switch of the profile that owns the store, not of the caller: two writers of one store must agree."""
+    from hermes_cli.record_switch import profile_mode
+
+    return profile_mode("cron_occurrences", _current_cron_store().cron_dir.parent) != "off"
+
+
+def _note_occurrence(job_id: Any, **said: Any) -> None:
+    """For the next save in this jobs-lock section: ``ended`` (state of a slot the job gives up), ``claimed`` (the
+    ``next_run_at``-style value and cause a fire claim takes), ``finished`` (a run ended; its success), ``unclaimed`` (the slot
+    that run used up and its cause, when it held no fire claim: ``cron run --wait``)."""
+    notes = getattr(_jobs_lock_state, "occ_notes", None)
+    if notes is not None:
+        notes.setdefault(str(job_id), {}).update(said)
+
+
+@contextlib.contextmanager
+def _occurrence_txn():
+    """A write transaction that gives up fast. As in ``_runtime_txn``, a file it made as root goes to the owner."""
+    base = _runtime_db_path()
+    fresh = not all(Path(str(base) + s).exists() for s in ("", "-wal", "-shm"))
+    try:
+        with _rs.connect(_current_cron_store().cron_dir) as conn:
+            assert conn is not None  # create=True
+            conn.execute(f"PRAGMA busy_timeout={_OCC_BUSY_TIMEOUT_MS}")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+    finally:
+        if fresh or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            _secure_runtime_db()
+
+
+def _occ_failed(exc: Exception) -> None:
+    said = (str(_runtime_db_path()), f"{type(exc).__name__}: {exc}")
+    if said not in _occ_said:
+        _occ_said.add(said)
+        logger.warning("cron_occurrences: rows not written to %s (%s); cron goes on by the job fields", *said)
+
+
+def _write_occurrences(records: dict[str, Optional[dict[str, Any]]], *, named_rows_only: bool = False) -> None:
+    """Bring the rows of *records* (merged job by id, None: removed) in step with their committed fields, then
+    compare. Never raises: nothing here may stop a fire. Caller holds ``_jobs_lock``."""
+    try:
+        notes = getattr(_jobs_lock_state, "occ_notes", None) or {}
+        said = {jid: notes.pop(jid, {}) for jid in records}
+        if not _occurrences_on():
+            _occ_brought_up.discard(str(_runtime_db_path()))  # the rows fall behind from here
+            return
+        if not records or _write_refused_by_r4():
+            return
+        from cron.runs_on import rows_for_this_host
+
+        # A job another computer runs keeps its rows in that computer's file.
+        here = {str(j["id"]) for j in rows_for_this_host(
+            [j for j in records.values() if j is not None], named_rows_only=named_rows_only)}
+        differ: list[tuple] = []
+        with _occurrence_txn() as conn:
+            for jid, job in records.items():
+                if job is None or jid in here:
+                    slots = _slots_of(job)
+                    _follow_slots(conn, jid, slots, said[jid], job or {})
+                    differ += [(jid, *found) for found in _occurrence_mismatches(conn, jid, slots)]
+        for jid, what, old, new in differ:
+            if (seen := (str(_runtime_db_path()), jid, what)) not in _occ_said:
+                _occ_said.add(seen)
+                logger.warning("record_mismatch name=cron_occurrences key=%s field=%s old=%r new=%r", jid, what, old, new)
+    except Exception as exc:  # health: allow BLE001 -- whatever fails here, the fields are committed and decide; it is logged
+        _occ_failed(exc)
+
+
+def _occurrences_after_save(jobs: list[Any], rows: dict[str, dict[str, Any]], deletes: Collection[str]) -> None:
+    """``_write_occurrences`` for what one save changed: *rows* as committed, and every job somebody noted."""
+    by_id = {str(j["id"]): j for j in jobs if isinstance(j, dict) and j.get("id")}
+    noted = getattr(_jobs_lock_state, "occ_notes", None) or {}
+    records: dict[str, Optional[dict[str, Any]]] = {jid: by_id[jid] for jid in noted if jid in by_id}
+    records.update({jid: _rs.overlay_row(by_id[jid], row) for jid, row in rows.items() if jid in by_id})
+    records.update(dict.fromkeys(deletes))
+    _write_occurrences(records)
+
+
+def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict[str, Any]) -> None:
+    now = _hermes_now().astimezone(UTC)
+    rows = occurrence_store.open_for(conn, jid)
+    move = occurrence_store.move
+    finished = "finished" in said
+    in_flight = [r for r in rows if r.state in _OCC_IN_FLIGHT]
+    over = None  # the run that ended in this write
+    for row in in_flight:
+        if row.owner == slots.owner:
+            continue
+        if slots.refire_owed:
+            to: occurrence_store.State = "interrupted"
+        elif finished and "unclaimed" not in said:
+            to, over = "done", row.id
+        else:  # released before it started, or its owner died
+            to = "due" if row.due_at in slots.waiting([]) else "cancelled"
+        move(conn, row.id, expect=row.state, to=to)
+    repeats = _occ_interrupted(conn, jid, slots, rows, bool(in_flight))
+    if slots.owner and not any(r.owner == slots.owner for r in in_flight):
+        slot, cause = said.get("claimed") or _occ_running_slot(job)
+        taken = _occ_ensure(conn, jid, _occ_instant(slot) or now.isoformat(), cause, slots.key, rerun=True)
+        assert taken is not None  # rerun=True
+        occurrence_store.claim(conn, taken, owner=slots.owner,
+                               lease_until=(now + timedelta(seconds=FIRE_CLAIM_TTL_SECONDS)).isoformat())
+    ended = said.get("ended") or (("missed" if in_flight or "unclaimed" in said else "done") if finished else "cancelled")
+    slot, cause = said.get("unclaimed") or (None, "manual")
+    alone = (_occ_instant(slot) or now.isoformat()) if "unclaimed" in said else None  # until a row takes it
+    rows = occurrence_store.open_for(conn, jid)
+    waiting = slots.waiting(rows)
+    for row in rows:
+        if row.state in _OCC_WAITING and row.due_at not in waiting:
+            # A slot still ahead was not missed, and no run used it up: it was only moved.
+            passed = row.due_at <= now.isoformat() or said.get("ended") == "done"
+            if row.due_at == alone:
+                to, alone = "done", None
+            else:
+                to = ended if passed else "cancelled"
+            move(conn, row.id, expect=row.state, to=to)
+    if alone:  # no slot, or ahead of the job's slot: a run of its own; else its slot has no waiting row
+        extra = _occ_ensure(conn, jid, alone, cause if slot else "manual", slots.key, rerun=True)
+        assert extra is not None  # rerun=True
+        move(conn, extra, expect="due", to="done")
+    for at in waiting:
+        cause, retry_of = "schedule", None
+        if at == slots.next_at and slots.cause != "schedule":
+            cause, retry_of = slots.cause, over if slots.cause == "retry" else None
+            if repeats and cause == "manual":
+                cause, retry_of = "replay" if (job.get("schedule") or {}).get("kind") == "once" else "requeue", repeats
+        taken = _occ_ensure(conn, jid, at, cause, slots.key, retry_of=retry_of, rekey=slots.key_stamped and at == slots.next_at,
+                            rerun=finished and not said["finished"])
+        if taken and at == slots.next_at and cause != "schedule":
+            conn.execute("UPDATE occurrences SET prompt=? WHERE id=? AND prompt IS NOT ?",
+                         (slots.prompt, taken, slots.prompt))
+
+
+def _occ_interrupted(conn, jid: str, slots: _Slots, rows: list[occurrence_store.Occurrence],
+                     was_in_flight: bool) -> Optional[str]:
+    """Keep a killed run's row ``interrupted`` while its re-fire is owed. Returns the row a re-fire now repeats."""
+    cut = [r.id for r in rows if r.state == "interrupted"]
+    if not slots.refire_owed:
+        for occ_id in cut:
+            occurrence_store.move(conn, occ_id, expect="interrupted", to="done")
+        return cut[-1] if cut else None
+    if not cut and not was_in_flight:  # request_restart_requeue comes after the killed run was recorded
+        last = conn.execute("SELECT id FROM occurrences WHERE job_id=? AND state='done'"
+                            " ORDER BY updated_at DESC LIMIT 1", (jid,)).fetchone()
+        if last is not None:
+            occurrence_store.move(conn, last[0], expect="done", to="interrupted")
+    return None
+
+
+def _occ_running_slot(job: dict[str, Any]) -> tuple[Any, occurrence_store.Cause]:
+    """The slot of a claim taken before the rows were kept."""
+    claim = job["fire_claim"]
+    if extra_fire.is_extra(job):
+        return claim.get("at"), "manual"
+    if (job.get("schedule") or {}).get("kind") == "once":
+        return job.get("next_run_at") or claim.get("at"), "schedule"
+    stamp = job.get("last_dispatch") or {}
+    dispatched, ran = _parse_aware(stamp.get("dispatched_at") or ""), _parse_aware(job.get("last_run_at") or "")
+    if dispatched and ran and ran >= dispatched:  # that dispatch has run; a provider's claim leaves no stamp
+        return claim.get("at"), "schedule"
+    return stamp.get("scheduled_at") or claim.get("at"), "schedule"
+
+
+def _occ_ensure(conn, jid: str, at: str, cause: occurrence_store.Cause, key: str, *, retry_of: Optional[str] = None,
+                rekey: bool = False, rerun: bool = False) -> Optional[str]:
+    """The id of a waiting row at *at*, made when there is none. *rekey*: *key* also goes on a row that is there.
+    None: the slot's row is in flight or over, and nothing says it runs again (*rerun*)."""
+    here = [row for row in occurrence_store.open_for(conn, jid) if row.due_at == at]
+    for row in here:
+        if row.state in _OCC_WAITING:
+            if rekey and row.schedule_key != key and row.cause == "schedule":
+                conn.execute("UPDATE occurrences SET schedule_key=? WHERE id=?", (key, row.id))
+            return row.id
+    if here and not rerun:  # a one-shot's next_run_at stays on the slot, or the run-now, that is running
+        return None
+    if cause == "manual" and rerun:  # a restart re-fire: the tick's advance gave its slot up before this claim
+        left = conn.execute("SELECT id FROM occurrences WHERE job_id=? AND due_at=? AND cause<>'schedule'"
+                            " AND state='missed'", (jid, at)).fetchone()
+        if left is not None:
+            occurrence_store.move(conn, left[0], expect="missed", to="due")
+            return left[0]
+    try:
+        return occurrence_store.plan(conn, jid, at, cause, schedule_key=key, retry_of=retry_of).id
+    except sqlite3.IntegrityError:
+        occ_id, state = _occ_slot_row(conn, jid, at)
+        if occ_id is None:
+            raise  # refused for another reason than the slot's one row
+    if state in ("missed", "cancelled"):  # the job is back on a slot it had left
+        conn.execute("UPDATE occurrences SET state='due', schedule_key=?, updated_at=? WHERE id=?",
+                     (key, datetime.now(UTC).isoformat(), occ_id))
+        return occ_id
+    if not rerun:
+        return None
+    return occurrence_store.plan(conn, jid, at, "retry", schedule_key=key, retry_of=occ_id).id
+
+
+def _occ_slot_row(conn, jid: str, at: str) -> tuple[Optional[str], Optional[str]]:
+    return conn.execute("SELECT id, state FROM occurrences WHERE job_id=? AND due_at=? AND cause='schedule'",
+                        (jid, at)).fetchone() or (None, None)
+
+
+def _occurrence_mismatches(conn, jid: str, slots: _Slots) -> list[tuple[str, Any, Any]]:
+    """``(field, by the fields, by the rows)`` where the two disagree; read back, not taken from the write."""
+    rows = occurrence_store.open_for(conn, jid)
+    waiting = [r for r in rows if r.state in _OCC_WAITING]
+    others = [r for r in rows if r.state not in _OCC_WAITING]
+    # A one-shot keeps its slot in next_run_at while it runs, and a slot that ran early comes up once more for the
+    # executions ledger to drop: the slot's own row says so already.
+    old = [at for at in slots.waiting(rows) if any(r.due_at == at for r in waiting)
+           or not (any(r.due_at == at for r in others) or _occ_slot_row(conn, jid, at)[1] == "done")]
+    pairs = [
+        ("open", old, sorted(r.due_at for r in waiting)),
+        ("next_run_at", min([*old, *(r.due_at for r in others)], default=None),
+         occurrence_store.next_run_at(conn, jid)),
+        ("fire_claim", [slots.owner] if slots.owner else [], [r.owner for r in others if r.state in _OCC_IN_FLIGHT]),
+    ]
+    if not slots.refire_owed:  # the other way round is a run killed before the rows were kept
+        pairs.append(("refire_owed", 0, sum(r.state == "interrupted" for r in others)))
+    for row in waiting:
+        if row.due_at == slots.next_at and row.due_at != slots.pending:
+            if row.cause == "schedule" and slots.key_stamped:
+                pairs.append(("next_run_expr", slots.key, row.schedule_key))
+            pairs.append(("manual_run_prompt", bool(slots.prompt), bool(row.prompt)))  # its text stays out of the log
+    return [pair for pair in pairs if pair[1] != pair[2]]
+
+
+def _bring_up_occurrences(jobs: list[dict[str, Any]], named_rows_only: bool) -> None:
+    """Once per process and store, and again after ``off``: the rows of every job, for a switch just turned on or a
+    crash between a field's commit and its row's."""
+    store = str(_runtime_db_path())
+    try:
+        if not _occurrences_on():
+            _occ_brought_up.discard(store)
+            return
+        if store in _occ_brought_up or not _split_store():
+            return
+        _occ_brought_up.add(store)  # before the write: a store that refuses rows must not cost every scan a try
+        records: dict[str, Optional[dict[str, Any]]] = {
+            str(j["id"]): j for j in jobs if j.get("id")}  # the scan gives the others an id, and its save their rows
+        with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+            for (jid,) in conn.execute("SELECT DISTINCT job_id FROM occurrences WHERE state IN"
+                                       " ('due','claimed','running','held','interrupted')").fetchall() if conn else ():
+                records.setdefault(jid, None)
+    except Exception as exc:  # health: allow BLE001 -- as in _write_occurrences
+        _occ_failed(exc)
+        return
+    _write_occurrences(records, named_rows_only=named_rows_only)
+
+
+def prune_occurrences() -> None:
+    """Drop old closed rows, at most hourly per store. The tick calls it once its jobs are dispatched."""
+    store = str(_runtime_db_path())
+    try:
+        if time.monotonic() - _occ_pruned_at.get(store, -_OCC_PRUNE_INTERVAL_S) < _OCC_PRUNE_INTERVAL_S:
+            return
+        if not _occurrences_on() or not _split_store() or not _runtime_db_path().exists() or not _runtime_write_allowed():
+            return
+        _occ_pruned_at[store] = time.monotonic()
+        with _occurrence_txn() as conn:
+            occurrence_store.prune(conn, keep_per_job=_OCC_KEEP_CLOSED)
+    except Exception as exc:  # health: allow BLE001 -- as in _write_occurrences
+        _occ_failed(exc)
 
 
 def _flush_after_save(scope: _SingleJobScope) -> None:
@@ -4212,6 +4564,7 @@ def _save_split_unlocked(
             with _runtime_txn() as conn:
                 rows, deletes, disk_rows = merged_changes(conn)
                 _rs.upsert_rows(conn, rows, delete_ids=deletes, current=disk_rows)
+            _occurrences_after_save(jobs, rows, deletes)
             refresh_baseline()
         return
 
@@ -4220,17 +4573,19 @@ def _save_split_unlocked(
         _jobs_lock_state.load_baseline = None
     gen = uuid.uuid4().hex
     with _gen_owner_lock(gen):  # held until the generation is applied or discarded
-        _save_split_two_phase(gen, defs, merged_changes, removed_ids=removed_ids,
-                              replace=replace, base_defs=base_defs,
-                              saved_baseline=saved_baseline, records=records)
+        rows, deletes = _save_split_two_phase(gen, defs, merged_changes, removed_ids=removed_ids,
+                                              replace=replace, base_defs=base_defs,
+                                              saved_baseline=saved_baseline, records=records)
+    _occurrences_after_save(jobs, rows, deletes)
     refresh_baseline()
 
 
 def _save_split_two_phase(gen, defs, merged_changes, *, removed_ids, replace, base_defs,
-                          saved_baseline, records) -> None:
+                          saved_baseline, records) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Stage -> rename -> apply for ``_save_split_unlocked`` (caller holds the generation's owner
     lock). Each staged row records the row it was computed from, so ``apply_pending`` merges a
-    sibling's intervening write instead of replacing it (Prism 682ece27eb8b)."""
+    sibling's intervening write instead of replacing it (Prism 682ece27eb8b). Returns the changed
+    rows and the deleted ids."""
     with _runtime_txn(lands=False) as conn:
         rows, deletes, disk_rows = merged_changes(conn)
         rows = {jid: r for jid, r in rows.items()
@@ -4296,6 +4651,7 @@ def _save_split_two_phase(gen, defs, merged_changes, *, removed_ids, replace, ba
             _rs.mark_due(conn)
         else:
             _record_mirror_written(conn, seq)
+    return rows, deletes
 
 
 _MIRROR_MARK_RE = re.compile(
@@ -5971,6 +6327,7 @@ def _record_run_outcome(
     ``no_change`` tick, or an empty/gated script run). The desktop's Bell tray reads it to tell
     results worth surfacing from bookkeeping-only ticks; a later run overwrites it either way.
     """
+    _note_occurrence(job.get("id"), finished=success)
     job["last_run_at"] = now
     job["last_run_silent"] = bool(silent)
     last_outcome = run_outcome.from_row(job.get("last_outcome"), job.get("last_error"))
@@ -6147,6 +6504,8 @@ def mark_job_run(
                     "mark_job_run: job_id %s fire claim owner changed; discarding stale completion",
                     job_id)
                 return False
+        if defer_to_live_fire_claim:
+            _note_occurrence(job_id, unclaimed=extra_fire.slot_used(job, _hermes_now(), True))
         now = _hermes_now().isoformat()
         extra = extra_fire.is_extra(job)  # read before the outcome clears the claim
         held = extra_fire.held_markers(job) if extra else {}
@@ -6407,6 +6766,7 @@ def advance_next_runs(job_ids) -> int:
                 job["schedule"], now, timezone=job.get("timezone"))
             if new_next and new_next != job.get("next_run_at"):
                 _record_interval_fire(job, now_dt, tick=True)
+                _note_occurrence(job["id"], ended="missed")  # a dispatched slot stays: pending_slot holds it
                 job["next_run_at"] = new_next
                 _stamp_next_run_expr(job)
                 advanced += 1
@@ -6491,6 +6851,7 @@ def claim_job_for_fire(
             completed, watermark = False, None  # recurring: a duplicate beats a silent skip
         if completed:
             if recurring:
+                _note_occurrence(job_id, ended="done")
                 nxt = compute_next_run(
                     job["schedule"], now.isoformat(), timezone=job.get("timezone"))
                 if nxt:
@@ -7058,6 +7419,7 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
         d.scan.on_saved.append(lambda job=d.job, due=d.next_run: write_missed(
             job, due, window_seconds=(
                 ONESHOT_GRACE_SECONDS if job.get("catch_up") is False else catchup_s)))
+        _note_occurrence(d.job["id"], ended="missed")
         d.scan.retire(d.job["id"])
         d.scan.on_saved.append(lambda job=d.job: record_cron_missed(job))
         d.scan.on_saved.append(lambda job=d.job, first=d.next_run: _book_missed(
@@ -7206,6 +7568,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
             return False
         completed_at = watermark = None  # recurring: a duplicate beats a silent skip
     if completed_at:
+        _note_occurrence(job["id"], ended="done")
         if not recurring:
             _settle_completed_oneshot(job, scan, completed_at)
             return False
@@ -7242,6 +7605,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     if recurring and not manual_run and job["id"] in scan.skip_slots:
         # Before the pending-slot stamp below: a stamped slot that nobody claims is restored and run late.
         if new_next := d.recompute_next():
+            _note_occurrence(job["id"], ended="missed")
             scan.persist(job["id"], next_run_at=new_next)
         return False
 
@@ -7324,6 +7688,7 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
     from cron.runs_on import rows_for_this_host
 
     raw_jobs = load_jobs()
+    _bring_up_occurrences(raw_jobs, named_rows_only)  # first: a slot this scan drops needs a row to close
     scan = _DueScan(raw_jobs, _hermes_now(), skip_slots=skip_slots)
     scan.needs_save = _normalize_due_scan_records(raw_jobs)
     jobs = [_apply_skill_fields(j) for j in copy.deepcopy(raw_jobs)]

@@ -1,8 +1,9 @@
 """The TTL sweep judges a run by its OWN activity (t_e5629cbe).
 
-``tasks.last_heartbeat_at`` survives a requeue. On 2026-12-26 the sweep read an
+``tasks.last_heartbeat_at`` used to survive a requeue. On 2026-12-26 the sweep read an
 earlier run's beat as the new run's silence and killed three healthy workers
-17-18 minutes into their runs (t_de53e96d, t_9a32847c, t_2ee104f0).
+17-18 minutes into their runs (t_de53e96d, t_9a32847c, t_2ee104f0). The board clears
+the beat when a run ends since t_27b3ae0c; the sweep must not rely on it.
 
 Every worker here is a real child process, the board is a throwaway file, and
 signals are really delivered unless a test says otherwise.
@@ -84,7 +85,8 @@ def _backdate(conn, tid, *, run_age, beat_age):
 
 
 def _card_with_inherited_beat(conn, spawn, *, run_age=1000):
-    """Run 1 beats, dies and is requeued; run 2 is live and has not beaten yet."""
+    """Run 1 beats, dies and is requeued; run 2 is live and has not beaten yet. The board clears the old beat;
+    ``_backdate`` puts one back on the card, as a board without the claim triggers leaves it."""
     tid = kb.create_task(conn, title="second run", assignee="a")
     first = spawn()
     _start_run(conn, tid, first)
@@ -92,7 +94,7 @@ def _card_with_inherited_beat(conn, spawn, *, run_age=1000):
     first.kill()
     first.wait(timeout=10)
     assert kb.reclaim_task(conn, tid, reason="first run died")
-    assert _row(conn, tid)["last_heartbeat_at"] is not None, "the beat must survive the requeue"
+    assert _row(conn, tid)["last_heartbeat_at"] is None, "the claim copy ends with its run (t_27b3ae0c)"
     child = spawn()
     _start_run(conn, tid, child)
     _backdate(conn, tid, run_age=run_age, beat_age=SILENT)

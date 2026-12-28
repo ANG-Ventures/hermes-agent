@@ -97,9 +97,6 @@ else:                                # scripts/lib on sys.path (every hermes-hom
 
 SCHEMA = 1
 TABLE_REL = Path("config") / "fleet-hosts.json"
-# Fleet-wide work-kind switches (t_47109d72, `fleet pause <host|all> --work <kind>`), written only by
-# scripts/lib/fleet_kinds.py. A live row closes its kind's consumers on its scope (one host, or every host).
-KINDS_REL = Path("state") / "fleet-pause" / "kinds.json"
 CONSUMER_KIND = work_estimate.CONSUMER_KIND   # consumer -> work kind; re-exported for callers
 RESERVATIONS_REL = Path("var") / "placement" / "headroom-reservations.json"
 LEASES_REL = Path("var") / "placement" / "leases.json"     # who holds a named lock (allocd /lease); no capacity
@@ -328,7 +325,8 @@ class HostSpec:
     # a guest on another host's box with no sampler of its own (t_59943ed5: the Studio's OrbStack Prism member
     # studio-arm): admission reads THAT host's sample (sample_for), and v1 cpu_saturable is inherited from it
     pressure_from: Optional[str] = None
-    # a pressure_from guest is DEFAULT-DENY (Prism ae77b59991cb, t_59943ed5 r7): eligible only for the consumers its
+    machine: Optional[str] = None        # the other row this host runs on (machine_of); None = its own machine
+    # a guest (``machine`` set) is DEFAULT-DENY (Prism ae77b59991cb, t_59943ed5 r7): eligible only for consumers its
     # row names with ``eligible: true``; every other consumer is closed for it: ``closed:guest-not-eligible`` when its
     # row says ``eligible: false`` (the owner's closure), ``closed:guest-not-enrolled`` when it has no such row
     enrolled: frozenset = frozenset()
@@ -387,7 +385,7 @@ class HostTable:
     profile_footprints: Mapping[str, Mapping[str, Footprint]] = dataclasses.field(default_factory=dict)
     scorer: str = DEFAULT_SCORER                 # the kill switch (v1|v2); active_scorer() applies PLACEMENT_SCORER
     fast_pick: str = "speed"                     # the F5 kill switch (speed|score), table key ``fast_pick``
-    # {host id: (pressure_from or None, aliases)} for EVERY row the table declares, the ones load_hosts() left out
+    # {host id: (machine_of or None, aliases)} for EVERY row the table declares, the ones load_hosts() left out
     # included: resource-domain membership is the registry's, not candidate eligibility's, so a closed guest's live
     # leases and reservations still count on its source (Prism 7e9f3e2ed307 / c2f0087775e6 / 03f3bf40fe6b)
     declared: Mapping[str, tuple] = dataclasses.field(default_factory=dict)
@@ -553,6 +551,29 @@ def _edit_share(doc, hid: str) -> Optional["EditShare"]:
     return EditShare(v["gpu"], float(v["cpus"]), float(v["ram_gb"]))
 
 
+def machine_of(hid: str, row: Mapping) -> Optional[str]:
+    """The row id of the machine that host ``hid`` runs on, or None when it is its own machine. ``box`` says it;
+    ``pressure_from`` is read only for a row without ``box``. The ONE rule (placement-collector.py uses it too)."""
+    src = row.get("box") or row.get("pressure_from")
+    return src if src != hid else None
+
+
+def _machine_errors(hid: str, h: Mapping, hosts: Mapping) -> List[str]:
+    """A row names one machine, and that row is a machine itself (sample_for and domain_of look one level up)."""
+    src, box = h.get("pressure_from"), h.get("box")
+    if "pressure_from" in h and (not isinstance(src, str) or src == hid or src not in hosts
+                                 or not isinstance(hosts[src], dict) or "pressure_from" in hosts[src]):
+        return [f"hosts.{hid}.pressure_from must name another host in hosts that has its own sample"]
+    if "box" in h and (not isinstance(box, str) or not box):
+        return [f"hosts.{hid}.box must be a host id"]
+    if src and box and box != hosts[src].get("box", src):              # as scripts/lints/fleet-roles-lint.py
+        return [f"hosts.{hid}: box {box}, but its pressure_from host {src} is on box {hosts[src].get('box', src)}"]
+    machine = machine_of(hid, h)
+    if isinstance(hosts.get(machine), dict) and machine_of(machine, hosts[machine]):
+        return [f"hosts.{hid}: its machine {machine} is itself a guest"]
+    return []
+
+
 def validate(doc) -> List[str]:
     if not isinstance(doc, dict):
         return ["top level must be an object"]
@@ -649,11 +670,8 @@ def validate(doc) -> List[str]:
         if isinstance(h, dict) and not (isinstance(h.get("unmeasurable_axes", []), list)
                                         and all(isinstance(a, str) for a in h.get("unmeasurable_axes", []))):
             errs.append(f"hosts.{hid}.unmeasurable_axes must be a list of strings")
-        if isinstance(h, dict) and "pressure_from" in h and (not isinstance(h["pressure_from"], str)
-                                                             or h["pressure_from"] == hid or h["pressure_from"] not in hosts
-                                                             or not isinstance(hosts[h["pressure_from"]], dict)
-                                                             or "pressure_from" in hosts[h["pressure_from"]]):
-            errs.append(f"hosts.{hid}.pressure_from must name another host in hosts that has its own sample")
+        if isinstance(h, dict):
+            errs.extend(_machine_errors(hid, h, hosts))
         if isinstance(h, dict) and "power_policy" in h and h["power_policy"] not in POWER_POLICIES:
             errs.append(f"hosts.{hid}.power_policy must be one of {list(POWER_POLICIES)} when present")
         if isinstance(h, dict) and "serving_policy" in h and h["serving_policy"] not in SERVING_POLICIES:
@@ -916,8 +934,9 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
     scorer = scorer or active_scorer(doc.get("scorer"))
     saturable = set((doc.get("scorer_v1") or {}).get("cpu_saturable", [])) \
         | {hid for hid, h in doc["hosts"].items() if h.get("cpu_saturable") is True}
-    # a pressure_from guest is judged on its host's sample, so it inherits that host's v1 cpu_saturable (t_59943ed5)
-    saturable |= {hid for hid, h in doc["hosts"].items() if h.get("pressure_from") in saturable}
+    machines = {hid: machine_of(hid, h) for hid, h in doc["hosts"].items()}
+    # a guest is judged on its machine's sample, so it inherits that host's v1 cpu_saturable (t_59943ed5)
+    saturable |= {hid for hid, m in machines.items() if m in saturable}
     # the speed file sits next to the table's state root (var/placement/), so a test table in tmp_path never reads
     # the live fleet's measurements
     speed = read_host_speed(speed_path if speed_path is not None else p.parent.parent / SPEED_REL, root=root) \
@@ -925,10 +944,10 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
     inv = read_inventory(inventory_path(p)) if inventory is None else inventory
     ram_settle = tuple(sorted((work_estimate.CONSUMER_CLASS[c], float(s)) for c, s in (doc.get(RAM_SETTLE_KEY) or {}).items()))
     hosts = {}
-    # a managed-only row that another row takes pressure from stays: the guest check below would close the guest with
+    # a managed-only row that is another row's machine stays: the guest check below would close the guest with
     # it (Prism be84387fc8d6, t_6eb55df0). It is kept as a pressure source only: policy_refusal closes it to every
     # consumer (managed_only).
-    parents = {h.get("pressure_from") for h in doc["hosts"].values()}
+    parents = set(machines.values())
     for hid, h in doc["hosts"].items():
         # the row that resolves as `local` stays too (t_388244df, Prism cae904cd9c93): the dispatcher's load gate
         # reads its kanban ceiling through that alias, so dropping it turns `eligible: false` into no ceiling at all
@@ -936,9 +955,9 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
         if _admitted_to_no_work(h) and hid not in parents and not local:
             continue        # a managed-only host (dell-rugged) is no candidate: left out silently (t_3f0eaa24)
         f = host_facts(hid, h, inv)
-        pressure_from = h.get("pressure_from")
+        machine = machines[hid]
         vm_cpus = None
-        if pressure_from in doc["hosts"]:
+        if machine in doc["hosts"]:
             # the guest's own size: its own facts (a typed or discovered row of its own) when it has them, else the
             # VM size the collector discovered for it (vm_cpus, OrbStack machine config); never its host's
             own = [inv[n] for n in [hid, *(h.get("aliases") or [])] if isinstance(inv.get(n), dict)]
@@ -948,13 +967,13 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
             # reads the host's 32): the VM's own measurement is authoritative (Prism c6575b98633e)
             own_thr = int(f["threads"]) if "cores" in f and "threads" in f else None
             vm_cpus = min(own_thr, vm) if own_thr is not None and vm is not None else (vm if vm is not None else own_thr)
-        if pressure_from in doc["hosts"]:
-            # EVERY pressure_from guest is sized from its host's DISCOVERED facts, resolved with the host's own row
+        if machine in doc["hosts"]:
+            # EVERY guest is sized from its host's DISCOVERED facts, resolved with the host's own row
             # (count_cores): it is judged on that host's sample, so its capacity is that host's too, like
             # sample_for() and the cpu_saturable inheritance. Its own facts only set vm_cpus above: a 16-vCPU VM on
             # an 8-thread box is never scored as 16 threads of capacity (Prism 8060dffe2210, t_b9ed3796).
             # Never a typed table fact (R2a); with no discovered host row the guest is left out like any host.
-            own_f, f = f, host_facts(pressure_from, doc["hosts"][pressure_from], inv)
+            own_f, f = f, host_facts(machine, doc["hosts"][machine], inv)
         else:
             own_f = f
         why = None
@@ -990,7 +1009,7 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
             st_speed=meas.get("st_speed", 1.0),
             speed_src="measured" if "mt_yield" in meas else "seed",
             st_speed_src="measured" if "st_speed" in meas else "seed",
-            pressure_from=h.get("pressure_from"), vm_cpus=vm_cpus, power_policy=h.get("power_policy"),
+            pressure_from=h.get("pressure_from"), machine=machine, vm_cpus=vm_cpus, power_policy=h.get("power_policy"),
             serving_policy=h.get("serving_policy"),
             enrolled=frozenset(c for c, v in h["consumers"].items()
                                if isinstance(v, dict) and v.get("eligible") is True),
@@ -1002,11 +1021,11 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
             settle_s=_settle_s_of(h), ram_settle=ram_settle, mem_swap_return=h.get("mem_swap_return") is True,
             ramp_by_sample_age=doc.get(RAMP_BY_SAMPLE_AGE_KEY) is True, video_edit=_edit_share(doc, hid))
     for hid, s in list(hosts.items()):
-        # a guest runs on its source's power: the source's power_policy binds it too, so another venue on the same
+        # a guest runs on its machine's power: the machine's power_policy binds it too, so another venue on the same
         # machine never bypasses the AC-only gate (Prism ed3ec771df33)
-        src = doc["hosts"].get(s.pressure_from) if s.pressure_from else None
+        src = doc["hosts"].get(s.machine) if s.machine else None
         if isinstance(src, dict):
-            # A pressure_from guest shares its parent's unsupported-axis contract, even when its own newer
+            # A guest shares its parent's unsupported-axis contract, even when its own newer
             # Linux sample wins. This declares platform limits; it neither fabricates PSI nor changes freshness.
             hosts[hid] = dataclasses.replace(
                 s, power_policy=s.power_policy if s.power_policy is not None else src.get("power_policy"),
@@ -1015,18 +1034,18 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
                 # t_3ba7e819: a guest judged on its source's sample shares the source's swap
                 mem_swap_return=s.mem_swap_return or src.get("mem_swap_return") is True,
                 unmeasurable_axes=tuple(dict.fromkeys((*s.unmeasurable_axes, *src.get("unmeasurable_axes", [])))))
-    for hid in [g for g, s in hosts.items() if s.pressure_from and s.pressure_from not in hosts]:
+    for hid in [g for g, s in hosts.items() if s.machine and s.machine not in hosts]:
         # the guest is judged on its host's sample and in its host's resource domain: with that host closed it would
         # be its own root, blind to every lease and reservation on the box (Prism 54f435021b7d). Closed with it.
-        _print_once((hid, "pressure_from"), f"placement: host {hid} left out of the table (closed): its pressure_from "
-                                            f"host {hosts[hid].pressure_from} is left out")
+        _print_once((hid, "machine"), f"placement: host {hid} left out of the table (closed): its machine "
+                                      f"{hosts[hid].machine} is left out")
         del hosts[hid]
     fps = {c: Footprint.of(fp) for c, fp in doc["footprints"].items() if not c.startswith("_")}
     pfps = {c: {pn: Footprint.of(pf) for pn, pf in fp["profiles"].items() if not pn.startswith("_")}
             for c, fp in doc["footprints"].items() if not c.startswith("_") and isinstance(fp.get("profiles"), dict)}
     cw = dict(DEFAULT_CLOSED_WHEN)
     cw.update({k: float(v) for k, v in (doc.get("closed_when") or {}).items() if not k.startswith("_")})
-    declared = {hid: (h.get("pressure_from"), tuple(h.get("aliases", []))) for hid, h in doc["hosts"].items()}
+    declared = {hid: (machines[hid], tuple(h.get("aliases", []))) for hid, h in doc["hosts"].items()}
     return HostTable(hosts=hosts, footprints=fps, closed_when=cw, path=p, default_first=doc.get("default_first"),
                      saturate_to=float(doc.get("saturate_to", DEFAULT_SATURATE_TO)), profile_footprints=pfps,
                      scorer=scorer, declared=declared, fast_pick=doc.get("fast_pick", "speed"),
@@ -1034,8 +1053,8 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
 
 
 class ExclusionsError(PlacementError):
-    """state/fleet-pause/kinds.json exists but cannot be read or parsed: admission fails CLOSED (Prism P1 4d6e2458).
-    B5-P3 (t_00664b58): var/placement/exclusions.json is no longer read; a pause fence is an fwa hold."""
+    """The holds of a host cannot be read: admission fails CLOSED. Nothing here raises it; prism-router's dispatcher
+    raises and catches it (it has this module from the fleet-admission wheel), and scripts/test-gate catches it."""
 
 
 # ── samples ──────────────────────────────────────────────────────────────────────────────────────
@@ -1107,7 +1126,7 @@ class Sample:
 
 
 def sample_for(table: "HostTable", samples: Mapping[str, Optional[Sample]], hid: str) -> Optional[Sample]:
-    """``hid``'s sample (any of its names). For a ``pressure_from`` guest (t_59943ed5: studio-arm has no sampler and
+    """``hid``'s sample (any of its names). For a guest (``machine_of``; t_59943ed5: studio-arm has no sampler and
     must be refused by the whole Studio's load like any worker) the source's sample, unless the guest's own (the
     mirror) is at least as new: a mirror is never fresher than the sample it copied, so an older mirror left by a
     failed write never masks newer source pressure (Prism 901e6ec92ac9 / f50e486852d3).
@@ -1115,7 +1134,7 @@ def sample_for(table: "HostTable", samples: Mapping[str, Optional[Sample]], hid:
     from a FRESH source sample, else unmeasured, so ac_only reads the box's charger whichever sample is newer."""
     own = next((v for k, v in samples.items() if table.resolve(k) == hid and v is not None), None)
     spec = table.hosts.get(hid)
-    src = table.resolve(spec.pressure_from) if spec is not None and spec.pressure_from else None
+    src = table.resolve(spec.machine) if spec is not None and spec.machine else None
     if not src or src == hid:
         return own
     up = sample_for(table, samples, src)
@@ -1131,12 +1150,12 @@ def sample_for(table: "HostTable", samples: Mapping[str, Optional[Sample]], hid:
 
 
 def domain_of(table: "HostTable", hid: str) -> set:
-    """The resource domain ``hid`` is judged in: its root (``pressure_from`` or itself) and every guest of that root.
+    """The resource domain ``hid`` is judged in: its root (``machine_of`` or itself) and every guest of that root.
     A guest borrows its host's MEASURED headroom, so a lease on any member is in-flight load on the same box
     (Prism cb27fe636cb4, t_59943ed5). Membership is read from the table's DECLARED rows (``table.declared``), so a
     member load_hosts() left out (closed: discovery missing or contradicting policy) stays in the domain: closing a
     venue never erases what was already promised on the box (Prism 7e9f3e2ed307 / c2f0087775e6 / 03f3bf40fe6b)."""
-    rows = {h: s.pressure_from for h, s in table.hosts.items()}
+    rows = {h: s.machine for h, s in table.hosts.items()}
     rows.update({h: src for h, (src, _a) in table.declared.items() if h not in rows})
 
     def src(h):          # the validated source id even when the table has no row for it (Prism 54f435021b7d)
@@ -1204,6 +1223,10 @@ def samples_from_pressure(doc: Mapping, *, now: float, stale_after_s: Optional[f
         )
         if row.get("status") not in (None, "fresh"):
             s.status, s.note = "absent", str(row.get("status"))
+            if _num(row.get("age_s")) and elapsed is not None:
+                # the caller's clock, as below: a down guest carries its machine's age_s, and sample_for keeps the
+                # guest's ``absent`` over the machine's fresh sample only while the two times are equal
+                s.at = now - (float(row["age_s"]) + elapsed)
         else:
             if _num(row.get("age_s")) and elapsed is not None:
                 age = float(row["age_s"]) + elapsed          # collector-normalized (producer clock + our elapsed)
@@ -1375,7 +1398,7 @@ class Headroom:
 
 def policy_refusal(spec: HostSpec, consumer: str, excluded: Optional[str], admitted: float = 0.0) -> Optional[str]:
     """The OPERATOR controls every admission path applies before any measurement (t_e5124426 r3, Prism 26a9b46c6a7b):
-    a live exclusion row for the host, a ``pressure_from`` guest's consumer it is not enrolled for (default-deny:
+    a live exclusion row for the host, a guest's (``machine_of``) consumer it is not enrolled for (default-deny:
     only ``consumers.<c>.eligible: true``), ``consumers.<c>.ceiling`` <= 0 (the consumer is not eligible there), or a
     positive ceiling already reached by ``admitted`` live admissions of this consumer (Prism 696cce63, f88f81bb2e24).
     -> the refusal reason, or None. headroom() (so choose()) and may_start() both call this; never copy the checks."""
@@ -1383,7 +1406,7 @@ def policy_refusal(spec: HostSpec, consumer: str, excluded: Optional[str], admit
         return f"excluded:{excluded}"
     if spec.managed_only:
         return "closed:managed-only"
-    if spec.pressure_from and consumer not in spec.enrolled:
+    if spec.machine and consumer not in spec.enrolled:
         if consumer in spec.not_eligible:
             return f"closed:guest-not-eligible {spec.not_eligible[consumer]}".rstrip()
         return "closed:guest-not-enrolled"
@@ -1469,40 +1492,6 @@ def _fwa_memo():
         except ImportError:
             return None
     return fwa_readers.memo()
-
-
-def kind_exclusions(table: "HostTable", consumer: str, path=None, *, now: float, root: Optional[Path] = None) -> Dict[str, str]:
-    """{host id: "kind_paused:<kind>@<scope> <id>"} for every live row of state/fleet-pause/kinds.json that pauses
-    ``consumer``'s work kind (CONSUMER_KIND), on its one host or, for scope ``all``, on every table host. A consumer
-    with no kind, or a MISSING file = {}. An unreadable or malformed file raises ExclusionsError (callers fail CLOSED,
-    like the exclusions file): a pause nobody can read is still a pause."""
-    kind = CONSUMER_KIND.get(consumer)
-    if kind is None:
-        return {}
-    now = _now(now)
-    p = Path(path) if path is not None else fleet_root(root=root) / KINDS_REL
-    try:
-        doc = json.loads(p.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as exc:
-        raise ExclusionsError(f"{p}: unreadable: {exc}") from exc
-    rows = doc.get("rows") if isinstance(doc, dict) else None
-    if not isinstance(rows, dict):
-        raise ExclusionsError(f"{p}: \"rows\" must be an object")
-    out: Dict[str, str] = {}
-    for key, row in sorted(rows.items()):
-        if (not isinstance(row, dict) or not isinstance(row.get("kind"), str) or not row["kind"].strip()
-                or not isinstance(row.get("scope"), str) or not row["scope"].strip()
-                or not _num(row.get("until"))):
-            raise ExclusionsError(f"{p}: row {key!r} lacks kind/scope/until")
-        if row.get("kind") != kind or float(row["until"]) <= now:
-            continue
-        why = f"kind_paused:{kind}@{row['scope']} {row.get('id') or '?'}"
-        hosts = list(table.hosts) if row["scope"] == "all" else [table.resolve(row["scope"]) or row["scope"]]
-        for hid in hosts:
-            out.setdefault(hid, why)
-    return out
 
 
 # ── FAB-X1 (t_ea5cc359): exclude for every computer, and the pin ─────────────────────────────────────────────────────
@@ -2091,15 +2080,11 @@ def may_start(host: str, consumer: str, footprint: Optional[Mapping] = None, *, 
     if hid is None:
         return False, f"closed:{host} not in config/fleet-hosts.json"
     # operator controls first, through the SAME helper headroom()/choose() use (Prism 26a9b46c6a7b): a drained host or
-    # an ineligible consumer is refused before any measurement; an unreadable kinds file fails CLOSED
-    try:
-        excl = kind_exclusions(table, consumer, base / KINDS_REL, now=now, root=root)
-    except ExclusionsError as exc:
-        return False, f"closed:exclusions unreadable ({exc})"
+    # an ineligible consumer is refused before any measurement
     held = fwa_hold(hid, consumer, now=now, root=base)   # FWA §5.3: the ONE hold record (B5-P3: no exclusions.json)
     if held:
         return False, f"closed:fwa {held}"
-    excl = {**agent_pause_exclusion(table, consumer, now=now, root=root), **excl}   # FAB-X1: the Studio exclude
+    excl = agent_pause_exclusion(table, consumer, now=now, root=root)   # FAB-X1: the Studio exclude
     if admitted is None:
         try:          # the count admit() hands choose() (live_admissions), so a full allocation refuses here too
             admitted = live_admissions(consumer, base / RESERVATIONS_REL, now=now, table=table, root=root).get(hid, 0)
@@ -2255,7 +2240,7 @@ def _band_pressure(spec: HostSpec, sample: Optional[Sample], fp: Footprint, *, c
     if sample is None or sample.status != "fresh":
         return None, ["no sample" if sample is None else f"{sample.status}" + (f" ({sample.note})" if sample.note else "")]
     # pressure only: ceilings / exclusions are admission policy, not host pressure (Prism bfc9d97abdd5)
-    spec = dataclasses.replace(spec, ceilings={}, enrolled=frozenset(), pressure_from=None)
+    spec = dataclasses.replace(spec, ceilings={}, enrolled=frozenset(), machine=None)
     if band_basis(mode, root=root) == "utilization":
         stale_after_s = _stale_after(stale_after_s)
         if stale_after_s is not None and now is not None and (
@@ -2433,7 +2418,7 @@ def bands_from_pressure(table: HostTable, doc: Mapping, *, now: float,
         if hid is None:
             continue
         spec, row = table.hosts[hid], {"band": {}, "reason": {}}
-        s = sample_for(table, samples, hid) if spec.pressure_from else s   # never an older mirror (901e6ec92ac9)
+        s = sample_for(table, samples, hid) if spec.machine else s   # never an older mirror (901e6ec92ac9)
         for c in names:
             # unfolded: band() folds it over hid's domain itself and reads it raw for the guest's VM cap (0b6cf97fb659)
             ctx = ctxs.get(c)
@@ -2508,6 +2493,8 @@ class Decision:
     rule: str = ""                           # which layer picked: affinity | continuity | priority | core_class:<c> | default_first | headroom
     scorer: str = DEFAULT_SCORER             # which scorer produced it (v2 adds denominators to as_row)
     mode: str = ""                           # admission mode that decided it (legacy | utilization; t_f73c65a8)
+    # t_ec66068c, under admission_rule shadow: the same decision by the phase rule, computed when called (allocd's record)
+    phase_twin: Optional[Callable] = dataclasses.field(default=None, repr=False, compare=False)
 
     def lines(self, table: HostTable) -> List[str]:
         # a candidate that is not in the table (rows reason `closed:not in config/fleet-hosts.json`) has no spec: name
@@ -2553,6 +2540,13 @@ class Decision:
         return row
 
 
+def _phase_twin(leases: Iterable["admission.Lease"], decide: Callable) -> Optional[Callable]:
+    """``decide`` over ``leases`` by the phase rule, to be called later; None when that rule charges them no differently."""
+    if not any(le.phase_from is not None and not le.by_phase for le in leases):
+        return None
+    return lambda: decide(admission.phase_leases(leases))
+
+
 def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sample]], *,
            candidates: Optional[Iterable[str]] = None, footprint: Optional[Mapping] = None,
            previous: Optional[str] = None, margin: float = DEFAULT_MARGIN,
@@ -2562,7 +2556,7 @@ def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sampl
            admitted: Optional[Mapping[str, float]] = None, stale_after_s: Optional[float] = DEFAULT_STALE_AFTER_S,
            mode: Optional[str] = None, leases: Optional[Iterable["admission.Lease"]] = None,
            history: Optional[List[dict]] = None,
-           kinds_path=None, root: Optional[Path] = None, pin: Optional[str] = None) -> Decision:
+           root: Optional[Path] = None, pin: Optional[str] = None) -> Decision:
     """The three layers over ``candidates`` (default: every host in the table).
 
     ``pin`` (FAB-X1, t_ea5cc359; None = the path before): that host or nothing, in the order capability, pin,
@@ -2589,15 +2583,16 @@ def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sampl
     stale_after_s = _stale_after(stale_after_s)
     fp = table.footprint(consumer, footprint if footprint is not None else (job.footprint if job else None),
                          profile=job.profile if job else None)
-    names = list(candidates) if candidates is not None else list(table.hosts)
+    candidates = list(candidates) if candidates is not None else None
+    names = candidates if candidates is not None else list(table.hosts)
     pin_id, pin_refusal, names = _pin_scope(table, pin, names, job)
     folded: Dict[str, Optional[Sample]] = {}
     for k, v in samples.items():
         hid = table.resolve(k)
         if hid is not None and (hid not in folded or folded[hid] is None):
             folded[hid] = v
-    for hid in table.hosts:                       # a pressure_from guest reads its host's sample (t_59943ed5), its
-        if table.hosts[hid].pressure_from:        # mirror only when as new (sample_for; Prism 901e6ec92ac9)
+    for hid in table.hosts:                       # a guest reads its machine's sample (t_59943ed5), its
+        if table.hosts[hid].machine:              # mirror only when as new (sample_for; Prism 901e6ec92ac9)
             folded[hid] = sample_for(table, samples, hid)
     now = _now(now)
     mode = admission_mode(root=root) if mode is None else mode     # after the input checks: a refused call reads nothing
@@ -2605,9 +2600,6 @@ def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sampl
     # the caller's map (an empty reason still excludes, Prism 95afdab6); B5-P3 (t_00664b58): exclusions_path is
     # ignored, an operator exclusion is an fwa hold (read below)
     excl = caller_exclusions(table, extra=exclusions)
-    # a paused work kind (state/fleet-pause/kinds.json) closes this consumer like an exclusion row (t_47109d72)
-    for k, v in kind_exclusions(table, consumer, kinds_path, now=now, root=root).items():
-        excl.setdefault(k, v)
     memo = _fwa_memo()                            # FWA §5.3: an fwa hold closes the host (I4)
     for hid in table.hosts:
         held = fwa_hold(hid, consumer, now=now, root=root, memo=memo)
@@ -2662,6 +2654,10 @@ def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sampl
 
     def done(d: Decision) -> Decision:
         d.scorer, d.mode = table.scorer, mode
+        d.phase_twin = _phase_twin(ctx.leases if util else (), lambda leases: choose(
+            table, consumer, samples, candidates=candidates, footprint=footprint, previous=previous, margin=margin,
+            exclusions=exclusions, job=job, reservations=reservations, require_axes=require_axes, now=now,
+            admitted=admitted, stale_after_s=stale_after_s, mode=mode, leases=leases, history=history, root=root, pin=pin))
         return d if pin is None else _pin_verdict(d, table, pin_id, pin_refusal, pin_id in excl, now, root)
     if not rows:
         return done(Decision(None, "no_candidates", rows, consumer, fp))
@@ -2870,6 +2866,61 @@ def admission_mode(path=None, *, root: Optional[Path] = None) -> str:
     return mode
 
 
+# ── which rule charges a booked job the sample cannot show yet (t_ec66068c, ontology D6-19) ───────────────────────
+# fleet/allocation-policy.json `admission_rule`, read per call. age: by the time since it was booked. phase: by what it
+# has done (admission.counted_from). shadow: age decides, and allocd records where phase would have answered differently.
+ADMISSION_RULE_KEY = "admission_rule"
+ADMISSION_RULES = ("age", "shadow", "phase")
+#: The consumers whose launcher calls /started. Every other consumer's rows keep the age rule, or they would be charged
+#: in full for as long as they live. Today: the kanban dispatcher (hermes-agent kanban_headroom.report_started).
+STARTS_REPORTED = ("kanban",)
+_RULE_CACHE: Dict[str, tuple] = {}
+
+
+def admission_rule_errors(policy: Mapping) -> List[str]:
+    v = policy.get(ADMISSION_RULE_KEY, "age")
+    return [] if v in ADMISSION_RULES else [f"{ADMISSION_RULE_KEY} must be one of {', '.join(ADMISSION_RULES)}, not {v!r}"]
+
+
+def admission_rule(*, root: Optional[Path] = None) -> str:
+    """The rule in force: "age" for a policy that is absent, unreadable or names no known rule (said once per file
+    version). Cached on (mtime, size)."""
+    try:
+        p = fleet_root(root=root) / "fleet" / "allocation-policy.json"
+        st = p.stat()
+    except (OSError, RuntimeError):      # RuntimeError: roots.RootRequired, an installed copy that was given no root
+        return "age"
+    key, sig = str(p), (st.st_mtime_ns, st.st_size)
+    hit = _RULE_CACHE.get(key)
+    if hit and hit[0] == sig:
+        return hit[1]
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8-sig"))
+        errs = admission_rule_errors(doc) if isinstance(doc, dict) else ["not an object"]
+    except (OSError, ValueError) as exc:
+        errs = [f"unreadable: {exc}"]
+    rule = "age" if errs else doc.get(ADMISSION_RULE_KEY, "age")
+    if errs:
+        sys.stderr.write(f"placement: {p}: {errs[0]}; read as age\n")
+    _RULE_CACHE[key] = (sig, rule)
+    return rule
+
+
+def reports_starts(consumer: str) -> bool:
+    """``consumer`` may be a door identity (``<workload>@<host>``)."""
+    return consumer.split("@", 1)[0] in STARTS_REPORTED
+
+
+def _phase_from(row: Mapping) -> Optional[float]:
+    """admission.Lease.phase_from of a capacity or start row. A row that names no phase (written by an older copy) or
+    whose consumer reports no starts: None."""
+    if "phase" not in row or not reports_starts(row["consumer"]) or row_kind(row) not in ("capacity", "start"):
+        return None
+    if row["phase"] != "started":
+        return math.inf
+    return float(row["phase_at"]) if _num(row.get("phase_at")) else None
+
+
 def class_usage_path(path=None, *, root: Optional[Path] = None) -> Path:
     return Path(path) if path is not None else fleet_root(root=root) / CLASS_USAGE_REL
 
@@ -2891,7 +2942,7 @@ def ledger_leases(path=None, *, now: Optional[float] = None, table: Optional[Hos
     """Every LIVE reservation row as an admission.Lease (host canonical with ``table``): admission.admit() counts
     only those younger than the sample (``live_leases``), so a running job is never booked twice."""
     now = _now(now)
-    out = []
+    out, rule = [], admission_rule(root=root)
     for row in _read_ledger(reservations_path(path, root=root))["rows"]:
         if not _row_live(row, now):
             continue
@@ -2904,6 +2955,7 @@ def ledger_leases(path=None, *, now: Optional[float] = None, table: Optional[Hos
         out.append(admission.Lease(host=host, job_class=str(row.get("job_class") or job_class_for(row["consumer"])), need=need,
                                    at=float(row["at"]) if _num(row.get("at")) else float("inf"),
                                    job_id=row.get("job_id"), consumer=row["consumer"], unit_id=row_unit_id(row),
+                                   phase_from=None if rule == "age" else _phase_from(row), by_phase=rule == "phase",
                                    **_commit_fields(row),
                                    **_growth_fields(row)))
     return out
@@ -3514,6 +3566,9 @@ def _ledger_directory(path, *, root=None):
 #: write, and again in _write_ledger immediately before the file is replaced, and raises to refuse it. None in every
 #: other program.
 LOCKED_CHECK = None
+#: t_ec66068c: allocd sets this to a function given the journal lines of each append, under the ledger lock: it learns
+#: which rows ended, and how far each got, in the one place every end passes. It must be quick and must not raise.
+JOURNALED = None
 #: allocd sets this to a callable that is true while it holds the role: release() then takes the ledger lock before it
 #: writes a CI start's record. None, or false: the record is written first, with the ledger lock not held, as before
 #: (a durable write under the ledger lock would queue every renewal behind it: t_2f30f5b5).
@@ -3756,6 +3811,8 @@ def _append_admissions(ap: Path, lines: List[dict], *, root=None) -> bool:
     Append and rotation share the journal's lock; an append that could not take it writes and never rotates."""
     if not lines:
         return True
+    if JOURNALED is not None:
+        JOURNALED(lines)
     try:
         stage = _durability()._stage
         with _ledger_directory(ap, root=root) as directory, contextlib.ExitStack() as opened:
@@ -3893,6 +3950,7 @@ def _prune(rows: List[dict], now: float, ap: Optional[Path] = None, *, root=None
             lapsed = _commit_until(r) if r.get("job_class") == COMMIT_CLASS else float(r["until"])
             gone.append(_ledger_line(at=now, host=r["host"], consumer=r["consumer"], job_id=r.get("job_id"),
                                      fp=_row_footprint(r), decision="expired", reservation=r["id"], phase=row_phase(r),
+                                     kind=row_kind(r),
                                      reason=f"ttl lapsed at {lapsed:.0f} without renew/release"))
     if tails and not _append_admissions(ap, [dict(r["release_line"]) for r in tails], root=root):
         live.extend(tails)
@@ -4399,6 +4457,7 @@ def _release_ledger(reservation_id: str, *, path=None, now: Optional[float] = No
                 tail = tail if tail is not None and tail > now else None
             lines.append(_ledger_line(at=now, host=r["host"], consumer=r["consumer"], job_id=r.get("job_id"),
                                       fp=_row_footprint(r), decision="released", reservation=r["id"], phase=row_phase(r),
+                                      kind=row_kind(r),
                                       reason=f"held {now - float(r.get('at') or now):.0f}s"))
             done.append(r)
             ok = True
