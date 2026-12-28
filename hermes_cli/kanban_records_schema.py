@@ -383,6 +383,9 @@ def end_finished_runs(conn: sqlite3.Connection) -> None:
     run table was just renumbered) a card also loses a pointer that is not to an open run of its own."""
     if conn.execute("SELECT 1 FROM task_runs WHERE ended_at IS NULL AND status <> 'running' LIMIT 1").fetchone():
         conn.execute("DROP TRIGGER IF EXISTS trg_runs_claim_change")
+        # What the trigger would have done for the other cards: a claim left on a ready card stops every later claim.
+        conn.execute(f"{_CLEAR_CLAIM} WHERE status <> 'running' AND id IN (SELECT task_id FROM task_runs WHERE ended_at IS NULL) "
+                     "AND id NOT IN (SELECT task_id FROM task_runs WHERE ended_at IS NULL AND status = 'running')")
         conn.execute("UPDATE task_runs SET ended_at = COALESCE(last_heartbeat_at, started_at) "
                      "WHERE ended_at IS NULL AND status <> 'running'")
     if not _has_claim_mirror(conn):

@@ -321,6 +321,21 @@ def test_ending_a_finished_run_keeps_the_claim_of_a_card_that_still_runs(db):
         assert _claim(conn, "tasks", tid) == _claim(conn, "task_runs", run) == ("h:1", 100, 7, "f", 50)
 
 
+@pytest.mark.parametrize("status", ["ready", "review"])
+def test_ending_the_only_finished_run_of_a_waiting_card_frees_the_card(db, status):
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="w")
+        old = _add_run(conn, tid)
+        conn.execute("UPDATE task_runs SET status = 'blocked' WHERE id = ?", (old,))
+        conn.execute("UPDATE tasks SET status = ?, current_run_id = NULL, claim_lock = 'h:1', claim_expires = 100 "
+                     "WHERE id = ?", (status, tid))
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        assert _open_runs(conn, tid) == [] and _claim(conn, "tasks", tid) == NO_CLAIM
+        claim = kb.claim_task if status == "ready" else kb.claim_review_task
+        assert claim(conn, tid, claimer="h:2") and _claim(conn, "tasks", tid)[0] == "h:2"
+
+
 def test_opening_a_migrated_board_again_changes_no_schema(db):
     """Any DDL makes every other process initialize the board again (t_9fc68c9f)."""
     def version():
