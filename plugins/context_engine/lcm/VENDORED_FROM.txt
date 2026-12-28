@@ -106,8 +106,10 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     `_continue_compression_boundary` calls `_record_compaction_child`. A refresh that drops it stores a
     replayed transcript again; canary tests/context_engine/test_lcm_host_uid_replay.py fails.
   - Who is calling (t_d3e1a848, 2026-12-27): aux_session.py asks the host first, if it can answer: `in_delegated_child`
-    and `get_session_env` of the plugin API (`_delegate_child`, `_frame_limit`, `_off_stack_child_parent`). Upstream only walks 32 frames, so a deeper child agent counts as the
-    foreground. The walk stays for the generation token, a background review and an older host. Canary:
+    and `get_session_env` of the plugin API (`_delegate_child`, `_frame_limit`); on a hook thread the parent comes
+    from the owner of the child's own engine (`bind_host`, `_HOSTED_ENGINES`, `_off_stack_child_parent`).
+    Upstream only walks 32 frames, so a deeper child agent counts as the foreground. The walk stays for the
+    generation token, a background review and an older host. Canary:
     tests/context_engine/test_lcm_aux_execution.py.
 
 FORK CODE DROPPED AS SUPERSEDED BY UPSTREAM (verified, not guessed):

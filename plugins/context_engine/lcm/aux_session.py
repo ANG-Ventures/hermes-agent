@@ -23,7 +23,7 @@ import weakref
 from pathlib import Path
 from typing import Any, Dict
 
-from .sqlite_util import connect_read, guard_connection
+from .sqlite_util import connect_read
 
 try:
     from gateway.session_context import get_session_env
@@ -109,13 +109,34 @@ def explicit_subagent_lineage(session_id: str) -> Dict[str, str]:
         return dict(record) if record else {}
 
 
+# Every live engine that knows its agent. A hook of a delegate child can reach another agent's engine, and the child may
+# run under another profile than its transcript: only the child's own agent always names its parent.
+_HOSTED_ENGINES_LOCK = threading.Lock()
+_HOSTED_ENGINES: "weakref.WeakSet[AuxiliarySessionMixin]" = weakref.WeakSet()
+
+
+def _off_stack_child_parent(child: str) -> str:
+    """Parent session of a delegate child whose agent is on another thread, ``""`` when no live agent has that id."""
+    with _HOSTED_ENGINES_LOCK:
+        engines = list(_HOSTED_ENGINES)
+    for engine in engines:
+        try:
+            owner = engine._engine_host.owner()
+        except ReferenceError:  # its agent is gone
+            continue
+        if owner.session_id == child:
+            return owner.parent_session_id or ""
+    return ""
+
+
 class AuxiliarySessionMixin:
     _engine_host: Any = None
-    _state_db_path: Any  # LCMEngine's
 
     def bind_host(self, host: Any) -> None:
         """Keep the ``EngineHost`` of the agent this engine serves (``central_grep`` asks it)."""
         self._engine_host = host
+        with _HOSTED_ENGINES_LOCK:
+            _HOSTED_ENGINES.add(self)
 
     def _thread_context_auxiliary_stack(self) -> list[str]:
         stack = getattr(self._thread_context, "auxiliary_session_stack", None)
@@ -658,22 +679,8 @@ class AuxiliarySessionMixin:
             del frame
         # No such agent on this thread's stack.
         if child and (not target_session_id or child == target_session_id):
-            return self._off_stack_child_parent(child)
+            return _off_stack_child_parent(child)
         return ""
-
-    def _off_stack_child_parent(self, child: str) -> str:
-        """Parent session of a delegate child whose agent is on another thread, from its ``state.db`` row."""
-        try:
-            uri = self._state_db_path().resolve().as_uri() + "?mode=ro"
-            conn = guard_connection(connect_read(uri, uri=True))
-            try:
-                row = conn.execute("SELECT parent_session_id FROM sessions WHERE id = ?", (child,)).fetchone()
-            finally:
-                conn.close()
-        except (sqlite3.Error, OSError, ValueError) as exc:  # no database yet, or host DB drift: unknown, as before
-            logger.debug("LCM delegate child parent probe failed: %s", exc)
-            return ""
-        return str(row[0] or "") if row else ""
 
     def _in_process_auxiliary_session_id_from_stack(self) -> str:
         active_ids = self._active_auxiliary_session_ids()
@@ -708,7 +715,7 @@ class AuxiliarySessionMixin:
         finally:
             del frame
         # No such agent on this thread's stack.
-        if child and is_known(child, self._off_stack_child_parent(child)):
+        if child and (child in active_ids or child in lineage_ids or is_known(child, _off_stack_child_parent(child))):
             return child
         return ""
 

@@ -10,9 +10,9 @@ import threading
 import pytest
 
 from agent import execution
+from agent.context_engine.contract import ContextOwner, EngineHost, OwnerRole
 from agent.delegation_context import delegated_child_context
 from gateway.session_context import scoped_current_session_id, set_current_session_id
-from hermes_state import SessionDB
 from plugins.context_engine.lcm import _ensure_engine_bound_to_session, aux_session
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
@@ -97,13 +97,14 @@ def _on_a_worker(fn):
 
 
 @pytest.fixture
-def state_db(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(CHAT, source="cli")
-    db.create_session(CHILD, source="subagent", parent_session_id=CHAT)
-    db.create_session("child-rotated", source="subagent", parent_session_id=CHILD)
-    yield db
-    db.close()
+def child_agent(tmp_path):
+    """The child's agent, alive on another thread. Its engine is in another profile than the chat, and no ``state.db`` names it."""
+    agent = _child()
+    own = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "routed.db")), hermes_home=str(tmp_path / "routed"))
+    own.bind_host(EngineHost(
+        lambda: ContextOwner(agent.session_id, agent._parent_session_id, OwnerRole.SUBAGENT, 1), None, None))
+    yield agent
+    own.shutdown()
 
 
 @pytest.fixture(params=["gateway_turn", "cli"])
@@ -119,7 +120,7 @@ def chat(request, monkeypatch):
             yield
 
 
-def test_the_turn_hook_of_a_child_stores_nothing_and_does_not_rebind(engine, state_db, chat):
+def test_the_turn_hook_of_a_child_stores_nothing_and_does_not_rebind(engine, child_agent, chat):
     def hook():
         _ensure_engine_bound_to_session(engine, CHILD, platform="subagent")
         engine.ingest([{"role": "user", "content": "the child's row"}])
@@ -134,16 +135,18 @@ def test_the_turn_hook_of_a_child_stores_nothing_and_does_not_rebind(engine, sta
     assert engine._store.get_session_count(CHILD) == engine._store.get_session_count(CHAT) == 0
 
 
-def test_the_turn_hook_of_a_child_that_rotated_names_its_new_id(engine, state_db, chat):
+def test_the_turn_hook_of_a_child_that_rotated_names_its_new_id(engine, child_agent, chat):
     with delegated_child_context(CHILD):
-        _child().call(lambda: engine.on_session_start(CHILD, platform="subagent"))
-        set_current_session_id("child-rotated")  # what a compression does
+        child_agent.call(lambda: engine.on_session_start(CHILD, platform="subagent"))
+        child_agent.session_id = "child-rotated"  # what a compression does, with the next line
+        set_current_session_id("child-rotated")
         assert _on_a_worker(engine._in_process_auxiliary_session_id_from_stack) == "child-rotated"
-        assert _on_a_worker(lambda: engine._in_process_parent_session_id({}, "child-rotated", False)) == CHILD
+        assert _on_a_worker(lambda: engine._in_process_parent_session_id({}, "child-rotated", False)) == CHAT
 
 
-def test_the_turn_hook_of_a_child_stores_nothing_in_the_childs_own_engine(engine, state_db, chat):
-    """What the host does: the child has an engine of its own, bound to the child; the preflight of the child's first call marks it."""
+def test_the_turn_hook_of_a_child_stores_nothing_in_the_childs_own_engine(engine, chat):
+    """What the host does: the child has an engine of its own, bound to the child; the preflight of the child's first call marks it.
+    The mark is enough: the hook may run on after the agent is gone."""
     engine.on_session_start(CHILD, platform="subagent")
     with delegated_child_context(CHILD):
         _child().call(lambda: engine.should_compress_preflight([{"role": "user", "content": "goal"}]))
@@ -152,7 +155,7 @@ def test_the_turn_hook_of_a_child_stores_nothing_in_the_childs_own_engine(engine
     assert engine._store.get_session_count(CHILD) == 0
 
 
-def test_an_engine_bound_to_an_unmarked_child_keeps_its_turns(engine, state_db, chat):
+def test_an_engine_bound_to_an_unmarked_child_keeps_its_turns(engine, child_agent, chat):
     engine.on_session_start(CHILD, platform="cli")
     with delegated_child_context(CHILD):
         assert _on_a_worker(engine._in_process_auxiliary_session_id_from_stack) == ""
