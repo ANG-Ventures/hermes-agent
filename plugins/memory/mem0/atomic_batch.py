@@ -93,9 +93,9 @@ def run(provider, client, tool, args, ids, versions, until, *, linked=None, forc
     for index, mid in enumerate(ids):
         parent = (linked or {}).get(mid)
         try:
-            result = single.change_one(provider, client, tool, {"memory_id": mid, **options},
-                                       version=versions.get(mid), linked_to=parent, forced=forced,
-                                       mode="filter" if "filter" in args else "id", deadline=until)
+            result: dict = single.change_one(
+                provider, client, tool, {"memory_id": mid, **options}, version=versions.get(mid),
+                linked_to=parent, forced=forced, mode="filter" if "filter" in args else "id", deadline=until)
         except Exception:
             logging.getLogger(__name__).exception("Stopped after an unexpected memory change error")
             result = {"error": "unconfirmed, nothing more will be sent; check this memory"}

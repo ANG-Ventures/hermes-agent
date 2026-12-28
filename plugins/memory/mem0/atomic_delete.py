@@ -187,6 +187,19 @@ def _validate(provider, args, mid, delete, restore, forced):
     return None
 
 
+def _request_body(bank, entry, generation, args, version):
+    delete = entry["op"] == "delete"
+    body = {"action": "erase" if delete else "hide", "id": entry["id"], "bank_id": bank,
+            "generation": generation, "operation_key": str(uuid.uuid4())}
+    if version:
+        body["version"] = version
+    if "linked_to" in entry:
+        body["linked"] = True
+    if not delete:
+        body["reason"] = (args.get("reason") or "superseded").replace("\n", " ")[:120]
+    return body
+
+
 def change_one(provider, client, tool, args, *, version=None, linked_to=None, forced=False, mode="id", deadline=None):
     delete = tool == "memory_delete"
     mid, restore = args.get("memory_id"), args.get("restore", False)
@@ -223,15 +236,8 @@ def change_one(provider, client, tool, args, *, version=None, linked_to=None, fo
     if mid.startswith("fact:"):
         entry["document_id"] = doc
     if not restore:
-        entry["operation_key"] = str(uuid.uuid4())
-        body = {"action": "erase" if delete else "hide", "id": mid, "bank_id": client.bank,
-                "generation": snap["generation"], "operation_key": entry["operation_key"]}
-        if version:
-            body["version"] = version
-        if linked_to:
-            body["linked"] = True
-        if not delete:
-            body["reason"] = (args.get("reason") or "superseded").replace("\n", " ")[:120]
+        body = _request_body(client.bank, entry, snap["generation"], args, version)
+        entry["operation_key"] = body["operation_key"]
     if why := _admit(provider, entry, until):
         return _no(why)
     if restore:

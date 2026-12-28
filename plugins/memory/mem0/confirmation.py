@@ -27,7 +27,7 @@ def locked(path, *, atomic):
         yield
 
 
-def save(path, store: dict, ttl: int) -> None:
+def save(path, store: dict, ttl: float) -> None:
     now = time.time()
     pruned = {t: r for t, r in store.items()
               if not r.get("consumed") and (now - r.get("issued_at", 0)) < ttl}
