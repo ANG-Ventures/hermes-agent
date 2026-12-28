@@ -1,4 +1,4 @@
-From 65a4ed2400915d69427d5f9b0ab3d205ca422bd0 Mon Sep 17 00:00:00 2001
+From b4660bb7f623a02eb4054c63e39f82d9b014ecf9 Mon Sep 17 00:00:00 2001
 From: Kyzcreig <9063726+Kyzcreig@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 03:20:00 -0800
 Subject: [PATCH] fix(reconcile): decide by the host's message_uid what a
@@ -13,6 +13,9 @@ The first message that is not stored starts the append, and what follows it is s
 and mapped in the order of the store. Text still decides for a message without an id, and for the whole batch when the
 ids cannot be read. Rows stored before this change get their id where text and place prove which message they are.
 
+A compaction finds the row of a message by id too, so a message the host has rewritten or folded since is still a
+source of its summary.
+
 Ten expectations in tests/test_first_cold_followup.py change: without a valid close receipt the replayed tail was
 stored again on purpose; now it is stored only from the first message with an unknown id.
 
@@ -20,13 +23,13 @@ Refs #631
 ---
  CHANGELOG.md                      |   3 +
  db_bootstrap.py                   |   6 +-
- engine.py                         |  14 +-
- host_uid.py                       | 115 +++++++++
- reconcile.py                      | 139 ++++++++++
+ engine.py                         |  21 +-
+ host_uid.py                       | 130 +++++++++
+ reconcile.py                      | 158 +++++++++++
  store.py                          |  16 +-
  tests/test_first_cold_followup.py |  15 +-
- tests/test_rebind_host_uid.py     | 413 ++++++++++++++++++++++++++++++
- 8 files changed, 705 insertions(+), 16 deletions(-)
+ tests/test_rebind_host_uid.py     | 447 ++++++++++++++++++++++++++++++
+ 8 files changed, 779 insertions(+), 17 deletions(-)
  create mode 100644 host_uid.py
  create mode 100644 tests/test_rebind_host_uid.py
 
@@ -66,7 +69,7 @@ index 7bf28cd..a2c0a69 100644
  
  # Core FTS5 virtual tables: presence is enough — their column layout is owned by
 diff --git a/engine.py b/engine.py
-index 6be4b3f..a238858 100644
+index 6be4b3f..b46580f 100644
 --- a/engine.py
 +++ b/engine.py
 @@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional
@@ -118,12 +121,26 @@ index 6be4b3f..a238858 100644
                  replay_text = text_content_for_pattern_matching(replay_msg.get("content")) or ""
                  original_text = text_content_for_pattern_matching(original_msg.get("content")) or ""
                  volatile_placeholder = self._is_volatile_ignored_quarantine_placeholder(
+@@ -5826,7 +5836,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
+ 
+     def _get_store_ids_for_messages(self, messages: List[Dict[str, Any]]) -> List[int]:
+         ids_by_message_id = self._get_store_id_map_for_messages(messages)
+-        return [ids_by_message_id[id(msg)] for msg in messages if id(msg) in ids_by_message_id]
++        # A message the host folded others into stands for their rows too.
++        folded = host_uid.rows_after(self._store, self._session_id,
++                                     [uid for msg in messages for uid in host_uid.uids_of(msg)[1:]],
++                                     self._last_compacted_store_id)
++        return [ids_by_message_id[id(msg)] for msg in messages if id(msg) in ids_by_message_id] + [
++            rows[0] for rows in folded.values()]
+ 
+     # -- Internal: summarization -------------------------------------------
+ 
 diff --git a/host_uid.py b/host_uid.py
 new file mode 100644
-index 0000000..5fddbb3
+index 0000000..9f2f1df
 --- /dev/null
 +++ b/host_uid.py
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,130 @@
 +"""Which of the host's messages are already stored, by the host's ``message_uid``.
 +
 +The host mints ``message_uid`` when it first saves a message and keeps it on every copy of that message, also over a
@@ -216,13 +233,28 @@ index 0000000..5fddbb3
 +    return found
 +
 +
-+def unbound_rows(store: Any, session_id: str) -> List[int]:
-+    """The stored rows of the session and its ancestors that have no id, oldest first. Asked as a difference so that
-+    both halves are answered from an index: ``host_uid IS NULL`` would read every row, past its whole content."""
++def unbound_rows(store: Any, session_id: str, frontier: int) -> List[int]:
++    """The rows without an id that a live message can be, oldest first: those after the compaction ``frontier``, and the
++    system prompt, which stays live. Asked as a difference so that both halves are answered from an index:
++    ``host_uid IS NULL`` would read every row, past its whole content."""
 +    sessions = _chain(store, session_id)
 +    rows = f"SELECT store_id FROM messages WHERE session_id IN ({_marks(sessions)})"
 +    return [row[0] for row in store.connection.execute(
-+        f"{rows} EXCEPT {rows} AND host_uid > '' ORDER BY store_id", (*sessions, *sessions)).fetchall()]
++        f"{rows} AND (store_id > ? OR role = 'system') EXCEPT {rows} AND host_uid > '' ORDER BY store_id",
++        (*sessions, frontier, *sessions)).fetchall()]
++
++
++def rows_after(store: Any, session_id: str, uids: Iterable[str], frontier: int) -> Dict[str, List[int]]:
++    """The session's rows of each id after the compaction ``frontier``, oldest first."""
++    found: Dict[str, List[int]] = {}
++    wanted = list(dict.fromkeys(uids))
++    for start in range(0, len(wanted), _BATCH):
++        batch = wanted[start:start + _BATCH]
++        for uid, store_id in store.connection.execute(
++                f"SELECT host_uid, store_id FROM messages WHERE session_id = ? AND host_uid IN ({_marks(batch)}) "
++                "AND store_id > ? ORDER BY store_id", (session_id, *batch, frontier)).fetchall():
++            found.setdefault(uid, []).append(store_id)
++    return found
 +
 +
 +def bind(store: Any, pairs: Mapping[int, str]) -> None:
@@ -240,7 +272,7 @@ index 0000000..5fddbb3
 +    pairs = {idx: place[text] for idx, text in sorted(messages.items()) if count[text] == 1 == stored[text]}
 +    return pairs if list(pairs.values()) == sorted(pairs.values()) else {}
 diff --git a/reconcile.py b/reconcile.py
-index 02ef769..fbc6d4d 100644
+index 02ef769..7e049c4 100644
 --- a/reconcile.py
 +++ b/reconcile.py
 @@ -20,9 +20,11 @@ from __future__ import annotations
@@ -263,7 +295,7 @@ index 02ef769..fbc6d4d 100644
  
  
  class ReconcileMixin:
-@@ -944,6 +947,142 @@ class ReconcileMixin:
+@@ -944,6 +947,146 @@ class ReconcileMixin:
          )
          return 0
  
@@ -289,7 +321,11 @@ index 02ef769..fbc6d4d 100644
 +            wanted = [uid for own in uids.values() for uid in own]
 +            known = host_uid.known(self._store, self._session_id, wanted)
 +            last_id = max(uids)
-+            unbound = (host_uid.unbound_rows(self._store, self._session_id)
++            # A closed session is bound again with frontier 0; what it had compacted is in the finalized one.
++            state = self._lifecycle.get_by_conversation(self._conversation_id)
++            closed = state is not None and state.last_finalized_session_id == self._session_id
++            frontier = max(self._last_compacted_store_id, state.last_finalized_frontier_store_id if closed else 0)
++            unbound = (host_uid.unbound_rows(self._store, self._session_id, frontier)
 +                       if len(known) < len(set(wanted)) or any(idx not in uids for idx in range(last_id)) else [])
 +            # Two kinds of row are never stored: those this engine wrote, and those the ignore patterns drop.
 +            scaffold = {idx for idx, msg in enumerate(compared) if self._is_replayed_context_scaffold_message(msg)}
@@ -406,6 +442,38 @@ index 02ef769..fbc6d4d 100644
      def _raw_externalized_placeholder_replay_identity(self, msg: Dict[str, Any]) -> tuple[str, str, str, str]:
          return (
              str(msg.get("role") or "unknown"),
+@@ -962,6 +1105,9 @@ class ReconcileMixin:
+         the store has, the surplus earliest active occurrences are treated as
+         synthetic/carry-over and left unmapped so they cannot steal later stored
+         literal copies with the same content.
++
++        A message whose host id is stored maps to that row whatever its text says now: a re-bind keeps the first text
++        of a message the host has rewritten since, and stores no second row for it.
+         """
+         candidates: list[Dict[str, Any]] = []
+         next_candidate_after = self._last_compacted_store_id
+@@ -1117,9 +1263,21 @@ class ReconcileMixin:
+                 probe_idx = match_idx + 1
+             return matched_message_ids
+ 
++        own_rows = host_uid.rows_after(
++            self._store, self._session_id,
++            [own[0] for msg in messages if (own := host_uid.uids_of(msg))], self._last_compacted_store_id,
++        )
++        place = {stored["store_id"]: idx for idx, stored in enumerate(candidates)} if own_rows else {}
++
+         ids_by_message_id: dict[int, int] = {}
+         store_idx = 0
+         for msg_idx, msg in enumerate(messages):
++            own_idx = next((place[row] for row in own_rows.get(next(iter(host_uid.uids_of(msg)), ""), ())
++                            if place.get(row, -1) >= store_idx), None)
++            if own_idx is not None:
++                ids_by_message_id[id(msg)] = candidates[own_idx]["store_id"]
++                store_idx = own_idx + 1
++                continue
+             msg_content = normalize_content_value(msg.get("content")) or ""
+             if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
+                 raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
 diff --git a/store.py b/store.py
 index 7ebfc41..5241f84 100644
 --- a/store.py
@@ -533,10 +601,10 @@ index 8f2d08c..89bd050 100644
          with _bound_engine(config, db.parent) as reader:
 diff --git a/tests/test_rebind_host_uid.py b/tests/test_rebind_host_uid.py
 new file mode 100644
-index 0000000..81873a5
+index 0000000..909bf86
 --- /dev/null
 +++ b/tests/test_rebind_host_uid.py
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,447 @@
 +"""Re-binding an existing session must not store the replayed messages again (#631).
 +
 +A host re-bind (restart, session switch) replays the post-compaction active context
@@ -549,6 +617,7 @@ index 0000000..81873a5
 +"""
 +from __future__ import annotations
 +
++import json
 +import sqlite3
 +import uuid
 +
@@ -892,6 +961,23 @@ index 0000000..81873a5
 +            ("start", start["message_uid"]), ("x", None), ("y", None), ("end", end["message_uid"]),
 +            *((m["content"], m["message_uid"]) for m in live[1:])]
 +
++    @pytest.mark.parametrize("closed", [False, True])
++    def test_a_compacted_row_is_no_message_of_the_live_list(self, tmp_path, closed):
++        eng, compressed = _compacted(tmp_path)
++        frontier = eng._last_compacted_store_id
++        if closed:
++            eng._lifecycle.finalize_session(eng._conversation_id, SESSION, frontier)
++        [(old,)] = _query(tmp_path, "SELECT content FROM messages WHERE role = 'user' AND store_id < ? ORDER BY store_id "
++                          "LIMIT 1", (frontier,))
++        _query(tmp_path, "UPDATE messages SET host_uid = NULL WHERE store_id <= ?", (frontier,))
++        tail = _tail(eng, compressed)
++        at = compressed.index(tail[0])
++        for again in (_new({"role": "user", "content": old}), [{"role": "user", "content": old}]):
++            before = _count(tmp_path, old)
++            live = [*compressed[:at], *again, tail[0] | {"content": "changed by the host"}, *tail[1:]]
++            _rebind_ingest(tmp_path, live)
++            assert _count(tmp_path, old) == before + 1
++
 +    def test_existing_database_gets_the_columns(self, tmp_path):
 +        path = tmp_path / "lcm.db"
 +        MessageStore(path).close()
@@ -950,6 +1036,22 @@ index 0000000..81873a5
 +    monkeypatch.setattr("hermes_lcm.host_uid.known", fail)
 +    _rebind_ingest(tmp_path, compressed)
 +    assert _rows(tmp_path) == n0 + len(_tail(eng, compressed))
++
++
++def test_changed_and_folded_messages_keep_their_rows_in_a_compaction(tmp_path):
++    messages = _saved(_transcript())
++    _engine(tmp_path)._ingest_messages(messages)
++    n0 = _rows(tmp_path)
++    user, call, result, done, second, *rest = messages[1:]
++    live = [messages[0], user, call, result | {"content": "[old tool result shortened by the host]"},
++            done | {"content": "done 0, and more", "_absorbed_message_uids": [second["message_uid"]]}, *rest]
++    eng = _rebind_ingest(tmp_path, live)
++    eng.compress(live, current_tokens=10**9)
++    assert _rows(tmp_path) == n0
++    sources = {row for ids, in _query(tmp_path, "SELECT source_ids FROM summary_nodes WHERE source_type = 'messages'")
++               for row in json.loads(ids)}
++    # Every row behind the frontier but the system prompt can be opened from a summary.
++    assert sources == set(range(2, eng._last_compacted_store_id + 1))
 
 base-commit: 6d5b9462d9181e92ad521b30844580f57f58f89a
 -- 

@@ -7,7 +7,9 @@
   The text matcher still runs first and still decides for a message without an id, and for the whole batch when the ids
   cannot be read.
 - Rows stored before this change get their id where text and place prove which message they are.
-- Only the re-bind path changes. A live session keeps using its cursor.
+- A compaction finds the stored row of a message by id first, so a message whose text the host changed is still a source
+  of its summary.
+- What gets stored changes only on a re-bind. A live session keeps using its cursor.
 
 ## Why
 A re-bind (host restart, session switch) replays the live context, and the store has to find out which of those messages
@@ -49,10 +51,13 @@ With this PR all 24 rows have an id and no id is stored twice. The last two user
 stored. On `main` the growth starts before any compaction in this run: my prompts end in a space, the host strips it when
 it loads the session, and the text no longer matches.
 
+The summary of that run lists rows 1 to 13 as its sources. That needs the lookup by id in the compaction: with ids in the
+re-bind only, it listed the six assistant rows and none of the user rows, again because of the space.
+
 The same run with the plugin replaced by this PR before turn 9: 72 rows, then 90 (one last copy, see Notes), then 92, 94, 96.
 
 ### What changes
-- `host_uid.py` (new): the two columns, the lookup by id, and the write that gives an old row its id.
+- `host_uid.py` (new): the two columns, the lookups by id, and the write that gives an old row its id.
 - `store.py`: both inserts write `host_uid` and `host_absorbed_uids`. Nothing else reads or returns them.
 - `reconcile.py`: `_reconcile_ingest_cursor_by_host_uid` corrects the text matcher's cursor.
   - Every id of a message is stored: skip it. The first stored text is kept, also when the host has shortened it since.
@@ -60,11 +65,14 @@ The same run with the plugin replaced by this PR before turn 9: 72 rows, then 90
     message.
   - A summary or objective this engine wrote is skipped as today, unless the host folded an unknown message into it.
   - The text matcher says "stored" but the id is unknown: store it, unless a stored row without an id has the same text
-    and lies between the rows of the messages around it. Such a row answers for one message only.
+    and lies between the rows of the messages around it. Such a row answers for one message only, and a row that a
+    summary already replaced (at or before the compaction frontier) answers for none, except the system prompt.
   - What follows the first unknown message is stored with it, also when its ids are known. The store only appends, and a
     compaction maps messages to rows in ascending order: one missing message put alone at the end would leave every
     message after it without a row. So a gap costs one ordered copy of the messages behind it, and the next re-bind
     knows them all.
+- `reconcile.py`, `_get_store_id_map_for_messages`: a message whose id is stored maps to that row, whatever its text says
+  now. Text decides for the others, as before. `_get_store_ids_for_messages` adds the rows of the messages folded into it.
 - `engine.py`: the re-bind calls it, and the store loop steps over this engine's own rows in that copy. A verified closed compaction
   view (#722) still comes first and is not touched. When a compaction opens a new session, its parent is noted in
   `metadata`, because the raw rows stay with the parent.
@@ -91,10 +99,10 @@ session opened by a compaction knows its parent's rows.
 six as they are and is meant to replace it.
 
 ## Validation
-- [x] Focused validation: `pytest tests/test_rebind_host_uid.py tests/test_first_cold_followup.py -q` -> `47 passed`
+- [x] Focused validation: `pytest tests/test_rebind_host_uid.py tests/test_first_cold_followup.py -q` -> `50 passed`
 - [x] Default validation:
   - [x] `pytest tests/test_lcm_core.py tests/test_lcm_engine.py tests/test_packaging_install.py -q` (part of the full run below)
-  - [x] `pytest -q` -> `3151 passed, 12 xfailed`; `main` on the same machine: `3124 passed, 12 xfailed`
+  - [x] `pytest -q` -> `3154 passed, 12 xfailed`; `main` on the same machine: `3124 passed, 12 xfailed`
   - [x] `scripts/validate_release.sh --full --keep-going` -> `PASS: release validation full`
   - [x] `git diff --check origin/main...HEAD && git diff --check && git diff --cached --check` -> clean
   - [x] `ruff check .` (0.15.13) -> `All checks passed!`
@@ -114,21 +122,21 @@ FAILED test_replaying_real_compacted_context_twice_appends_nothing
 FAILED test_replay_over_already_duplicated_store_appends_nothing
 FAILED test_new_turn_repeating_stored_tail_is_still_appended
 FAILED test_new_turn_after_clean_replay_is_appended
-4 failed, 1 passed, 22 deselected
+4 failed, 1 passed, 25 deselected
 ```
 
 With this PR:
 
 ```
-5 passed, 22 deselected
+5 passed, 25 deselected
 ```
 
 The file exactly as filed in the issue, without ids: `4 failed, 1 passed` on `main` and with this PR, with the same four counts.
 That is the "no id" behaviour above.
 
-The other 22 tests cover a gap in the store and the order after it, repeated messages, changed text, folded messages,
-ignored messages, old messages and rows without an id, a session opened by a compaction, a branch, and a failed lookup. On
-`main` 20 of them fail.
+The other 25 tests cover a gap in the store and the order after it, repeated messages, changed text, folded messages,
+the sources of a summary, ignored messages, old messages and rows without an id, a session opened by a compaction, a branch, and a failed lookup. On
+`main` 23 of them fail.
 
 ## Notes
 - **Ten expectations in `tests/test_first_cold_followup.py` change.** They asserted that without a valid close receipt the
