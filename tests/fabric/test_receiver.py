@@ -1119,6 +1119,30 @@ def test_a_batch_from_before_a_restore_that_arrives_first_after_it_does_not_brin
     assert store.manifest(SESSION, 7)["manifest"] == _made(4)
 
 
+@pytest.mark.parametrize("first, backup, rewritten", [(1, 0, 1), (5, 2, 0)], ids=[
+    "it gave a version a second time", "it pushed its whole session below the version it had reached"])
+def test_a_restore_seen_while_the_host_holds_the_epoch_is_known_when_a_batch_from_before_it_arrives(
+        store, first, backup, rewritten):
+    """Epoch 7's host writes one more row (that batch is delayed), is put back from a backup and pushes its whole
+    session while it still holds the epoch. After epoch 8 takes over the delayed batch arrives, with the highest
+    version seen and a row id no tail holds: the manifest is still the one made after the restore."""
+    old = _first_push(store, *(f"u{number}" for number in range(first)))
+    old.write("delayed")
+    delayed = old.batch(manifest=_made(2))
+    restored = _went_back(old, *(f"u{number}" for number in range(backup)))
+    for number in range(rewritten):
+        restored.write(f"u{number}", "written after the restore")
+    assert restored.send(store, whole=True, manifest=_made(3))["result"] == "applied"
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.send(store, whole=True)["result"] == "applied"
+
+    assert delayed["through_version"] > max(first, restored.writes)
+    assert store.push(delayed)["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(3)
+    assert "delayed" in {row["message_uid"] for tail in store.tails() for row in store.tail_rows(tail["tail_id"])}
+
+
 def test_a_manifest_for_an_epoch_the_copy_never_held_is_filed_with_its_tail_not_as_the_epoch_s(store):
     """No batch of epoch 7 was applied here, so the store does not know which computer held it. The first to push
     late under it may be a rival: neither its manifest nor the next host's becomes epoch 7's. Each is with its tail."""

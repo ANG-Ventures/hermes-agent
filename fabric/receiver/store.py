@@ -293,8 +293,11 @@ class CentralStore:
         top = max(held.version, *conn.execute("SELECT version FROM copy_manifest_marks WHERE session_id = ? AND "
                                               "epoch = ?", (session_id, epoch)).fetchone() or (0,)) \
             if held and held.epoch == epoch else 0
+        # Seen while the host holds the epoch: a whole session below the version it had reached, or one that gives
+        # a version a second time. Kept with the epoch's marks, for the manifests that arrive once it is retired.
+        went_back = batch["through_version"] < top
         if held and batch["after_version"] == 0:
-            self._set_aside(conn, held, batch, top)
+            went_back = self._set_aside(conn, held, batch, top) or went_back
         if held is None or held.epoch != epoch:
             conn.execute("DELETE FROM copy_chain WHERE session_id = ?", (session_id,))
         for entry in batch["rows"]:
@@ -311,6 +314,9 @@ class CentralStore:
         conn.execute("INSERT OR REPLACE INTO copy_sessions VALUES (?, ?, ?, ?, ?, ?)",
                      (session_id, host, epoch, batch["through_version"], json.dumps(export), lcm_epoch))
         self._put_manifest(conn, batch)
+        if went_back:
+            conn.execute("UPDATE copy_manifest_marks SET went_back = 1 WHERE session_id = ? AND epoch = ?",
+                         (session_id, epoch))
         conn.execute("INSERT INTO copy_chain SELECT ?, COALESCE(MAX(seq), 0) + 1, ? FROM copy_chain "
                      "WHERE session_id = ?", (session_id, wire.batch_hash(batch), session_id))
 
@@ -375,7 +381,7 @@ class CentralStore:
         if written != 1:
             raise _Resend(f"row {entry['row_id']} is another message in the copy")
 
-    def _set_aside(self, conn: sqlite3.Connection, held: _Held, batch: Mapping[str, Any], top: int) -> None:
+    def _set_aside(self, conn: sqlite3.Connection, held: _Held, batch: Mapping[str, Any], top: int) -> bool:
         """A whole-session batch replaces the conversation. What it no longer holds goes to the tail of the host and
         epoch that wrote it: under the same epoch, a row the batch does not carry under its row id, and a row it
         carries in an older version than the one held, or in the same version with other content (a store that went
@@ -387,7 +393,9 @@ class CentralStore:
         an epoch this copy never held. A write that arrived under a version the copy had already reached (``again``:
         the highest it had reached) was given its version twice. A new host that pulled above that pulled after the
         write arrived; else the version does not say whether it saw the write, so its content is compared with the
-        new history. A row from before that was noted (NULL) is compared when its host has a tail."""
+        new history. A row from before that was noted (NULL) is compared when its host has a tail.
+
+        True when the batch gives a version a second time."""
         session_id, same_epoch = batch["session_id"], held.epoch == batch["epoch"]
         rows = {(entry["row_id"], entry["row"]["message_uid"]): entry for entry in batch["rows"]}
         sent_as: dict[str, list[Mapping[str, Any]]] = {}
@@ -435,6 +443,7 @@ class CentralStore:
                          "GROUP BY row_id, message_uid, version, row)", {"session": session_id, "tail": tail_id})
         if not same_epoch:
             conn.execute("DELETE FROM copy_rows WHERE session_id = ? AND tail_id = 0", (session_id,))
+        return went_back
 
     # ---- the carry manifest
 
@@ -450,7 +459,8 @@ class CentralStore:
 
         A batch from before a restore that arrives after one from after it has the higher version and the older
         manifest. So once the host is known to have gone back (it was above in time and below in version, or gave a
-        row id or a version a second time), a higher version alone makes no manifest newer."""
+        row id or a version a second time, here or while it held the epoch), a higher version alone makes no
+        manifest newer."""
         key = (batch["session_id"], batch["epoch"])
         conn.execute("INSERT OR IGNORE INTO copy_manifest_marks (session_id, epoch, version, at_ms) SELECT session_id, "
                      "epoch, version, json_extract(manifest, '$.at_ms') FROM copy_manifests WHERE session_id = ? AND "
