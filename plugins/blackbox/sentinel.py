@@ -34,6 +34,7 @@ That is enforced structurally, not by hope:
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import socket
@@ -171,10 +172,13 @@ def _alert_and_stamp(model: str, provider: str, alert_fn: Callable[[str, str], b
 
 
 def _dispatch_alert(model: str, provider: str, alert_fn: Callable[[str, str], bool]) -> None:
-    """Fire the alert on a daemon thread. Fire-and-forget; never joined."""
+    """Fire the alert on a daemon thread. Fire-and-forget; never joined.
+
+    The turn's context goes with it: the alert names, and the stamp writes, the routed profile's store.
+    """
     thread = threading.Thread(
-        target=_alert_and_stamp,
-        args=(model, provider, alert_fn),
+        target=contextvars.copy_context().run,
+        args=(_alert_and_stamp, model, provider, alert_fn),
         name="blackbox-pricing-sentinel",
         daemon=True,
     )

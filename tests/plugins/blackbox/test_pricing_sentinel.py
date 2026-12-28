@@ -16,6 +16,7 @@ the real ~/.hermes/blackbox/turns.db is never touched.
 from __future__ import annotations
 
 import sys
+import threading
 import types
 
 import pytest
@@ -531,6 +532,40 @@ def test_alert_names_the_host_and_store_that_hold_the_turn(monkeypatch):
     monkeypatch.setattr(sentinel.socket, "gethostname", lambda: "pool-host-7")
     text = sentinel.render_alert("fable", "claude-alr")
     assert f"Recorded on: pool-host-7 {store._db_path()}" in text
+
+
+def test_dispatched_alert_uses_the_routed_profiles_store(tmp_path):
+    """Real dispatcher, turn routed to a profile that is not the launch home: the alert names that
+    profile's store and the ``alerted_at`` stamp lands in it."""
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    launch_db = store._db_path()
+    release = threading.Event()
+    sent: list[str] = []
+
+    def _alert(model, provider):
+        assert release.wait(10)
+        sent.append(sentinel.render_alert(model, provider))
+        return True
+
+    token = set_hermes_home_override(tmp_path / "worker")
+    try:
+        routed_db = store._db_path()
+        assert routed_db != launch_db
+        assert sentinel.observe_turn(UNPRICED_MODEL, "anthropic", "unknown", None, alert_fn=_alert)
+        with sentinel._PENDING_LOCK:
+            threads = list(sentinel._PENDING)
+    finally:
+        reset_hermes_home_override(token)
+    release.set()  # the turn's own scope is gone before the alert runs
+    for thread in threads:
+        thread.join(10)
+
+    assert len(sent) == 1
+    assert str(routed_db) in sent[0]
+    with store._connect(routed_db) as conn:
+        row = conn.execute("SELECT alerted_at FROM seen_unpriced_models").fetchone()
+    assert row["alerted_at"]
 
 
 def test_alert_still_renders_when_the_store_path_fails(monkeypatch):
