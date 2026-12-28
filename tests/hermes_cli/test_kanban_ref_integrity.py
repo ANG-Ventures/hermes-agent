@@ -65,11 +65,9 @@ def test_deleted_staged_copy_is_reported_on_every_committed_row(kanban_home):
             assert_no_dangling_staged_refs(conn, tid, after="request_review")
 
 
-@pytest.mark.allow_dangling_staged_refs
-def test_post_commit_cleanup_of_staged_copies_is_caught(kanban_home, monkeypatch):
+def test_post_commit_failure_keeps_the_staged_copies_the_rows_name(kanban_home, monkeypatch):
     """The #1859 shape, reproduced generically: the transition commits, then
-    a later step fails and its cleanup discards the copies the committed rows
-    name. The post-condition must flag it even though the call raised."""
+    a later step fails. Its cleanup must keep the copies the committed rows name."""
     real_txn = kb._request_review_txn
 
     def commit_then_fail(*a, **k):
@@ -90,5 +88,5 @@ def test_post_commit_cleanup_of_staged_copies_is_caught(kanban_home, monkeypatch
                 expected_run_id=claimed.current_run_id, reviewer="human",
             )
         assert kb.get_task(conn, tid).status == "review"
-        with pytest.raises(AssertionError, match="staged copies that do not exist"):
-            assert_no_dangling_staged_refs(conn, tid, after="request_review")
+        assert Path(kb.list_attachments(conn, tid)[0].stored_path).read_bytes() == b"{}"
+        assert_no_dangling_staged_refs(conn, tid, after="request_review")
