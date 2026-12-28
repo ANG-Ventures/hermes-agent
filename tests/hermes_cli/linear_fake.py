@@ -67,7 +67,9 @@ class FakeLinear:
     many ``Issue`` reads still answer not found. ``stale``: issue id -> how many reads still return the old row."""
 
     clock = staticmethod(time.monotonic)   # of the class: a file-backed fake stores its instance as JSON
-    auto_close_parents = False   # Team.autoCloseParentIssues: a parent whose sub-issues are all done is closed
+    # Team.autoCloseParentIssues, `Boolean` in Linear's public schema: a parent whose sub-issues are all done is closed.
+    # None, a null on the wire: nobody ever set it, which is off.
+    auto_close_parents = None
     # The request quota, as Linear documents it: one bucket that refills evenly, its state on every reply, and a refusal
     # that says how long to wait. ``retry_after``: what the refusal says instead (None: the header is not sent).
     hourly, refused_status, retry_after = 5000, 429, ""
