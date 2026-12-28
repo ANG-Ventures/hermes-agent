@@ -355,7 +355,9 @@ def note_late(config: Mapping[str, Any], home: Path, session_id: str, host: str)
     looked: per computer that wrote them, how many (``LATE``). The central copy is asked (``fabric.central_copy``'s
     ``receiver``, for at most ``LATE_ASK_S``); a profile that names none, and a chat that was never on a pool
     computer, ask nothing. What *host*, the computer the turn ran on, wrote itself is noted and owes no line: its
-    pull replaced those messages, and said so (``REPLACED``). Raises what the ask and the files raise."""
+    pull replaced those messages, and said so (``REPLACED``); the caller names it only after a turn that ran, since
+    one that failed may not have pulled. A tail holds what was sent late, also a message the conversation got
+    before: the line does not say that it lacks them. Raises what the ask and the files raise."""
     copy = (config.get("fabric") or {}).get("central_copy") or {}
     if not copy.get("receiver") or was_placed(home).get(session_id) in (None, FRESH):
         return
@@ -430,8 +432,8 @@ def owed_line(owed: Collection[Owed]) -> str:
         many = count > 1
         lines.append(f"{count} message{'s' if many else ''} of this chat written on "
                      f"{', '.join(dict.fromkeys(name for _, _, name in late))} reached the central copy after the "
-                     f"chat had moved on: {'they are' if many else 'it is'} not in the conversation, and "
-                     f"{'are' if many else 'is'} kept beside it there (`python -m fabric.receiver tails list`).")
+                     f"chat had moved on, and {'are' if many else 'is'} kept beside the conversation there (`python "
+                     f"-m fabric.receiver tails list`): the conversation may be without {'them' if many else 'it'}.")
     return f"({' '.join(lines)})" if lines else ""
 
 
@@ -1199,7 +1201,8 @@ class SessionHosts:
         frame = result.get("frame") or {}
         if frame and not frame.get("success"):
             logger.warning("fabric session %s: the reply from %s was refused: %s", session_id, host, frame.get("error"))
-        await _late(config, home, session_id, host)
+        if not result.get("failed"):    # a turn that failed may not have pulled: the next one asks, and says
+            await _late(config, home, session_id, host)
         owed = await _owed_after(home, session_id, host)
         return {**result, "host": host, "epoch": grant["epoch"], "final_response": turn["reply"],
                 "left_silent": silent_hosts(owed), "owed_line": owed_line(owed), "owed": owed}

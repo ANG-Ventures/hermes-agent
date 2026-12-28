@@ -88,11 +88,28 @@ def test_messages_that_reach_the_copy_after_the_chat_moved_on_are_said_once_with
         after = await stack.say(pin, "m5")
         line = stub.owed_line(stub.to_say(stack.home, SID, pin)) if after is None else after["owed_line"]
         assert "2 messages of this chat written on host-a reached the central copy after the chat had moved on" in line
-        assert "fabric.receiver tails list" in line
+        # Prism a2542033b2f6: a tail holds what was sent late, also what the conversation got before a lost answer.
+        assert "fabric.receiver tails list" in line and "may be without them" in line and "not in the" not in line
         if after is None:
             stub.said(stack.home, SID, stub.to_say(stack.home, SID, pin))
         again = await stack.say(pin, "m6")
         assert stub.owed_line(stub.to_say(stack.home, SID, pin) if again is None else again["owed"]) == ""
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_return_whose_pull_failed_does_not_count_its_late_messages_as_said(tmp_path, monkeypatch):
+    """Prism 478793462a9c: the turn back on host-a failed before its pull replaced anything, so no line was owed
+    of host-a's late messages; they were noted as said by that pull all the same, and no later reply said them."""
+    async def steps(stack):
+        a, b, _there = await moved_without_the_last_messages(stack)
+        b.copy_now()
+        a.up = True
+        a.copy_now()
+        monkeypatch.setattr(stack.hosts, "_replaced", lambda *_a: {"noted": False})
+        assert (await stack.say("host-a", "what is the code word?"))["failed"]
+        stack.now[0] += 100
+        after = await stack.say("host-b", "m5")
+        assert "2 messages of this chat written on host-a reached the central copy" in after["owed_line"]
     go(tmp_path, monkeypatch, steps)
 
 

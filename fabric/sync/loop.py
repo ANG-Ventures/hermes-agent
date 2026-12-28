@@ -175,7 +175,7 @@ class SyncLoop:
     def __init__(self, sources: Sequence[Source], state: SyncState, send: Send, leases: Leases, *,
                  before_push: BeforePush = lambda _session_id: None, clock: Callable[[], float] = time.monotonic,
                  now_ms: Callable[[], int] = _now_ms, chunk_bytes: int = CHUNK_BYTES,
-                 answers: Optional[Callable[[], bool]] = None) -> None:
+                 answers: Callable[[], bool]) -> None:
         self._sources, self._state, self._send, self._leases = list(sources), state, send, leases
         self._before_push, self._clock, self._now_ms, self._chunk = before_push, clock, now_ms, chunk_bytes
         self._waiting: OrderedDict[Key, float] = OrderedDict()    # written since the last push -> when that was noticed
@@ -185,7 +185,7 @@ class SyncLoop:
         self._tree: Optional[tuple[str, dict[str, Any]]] = None    # the tree whose pieces are being sent
         self._sweep_at = self._retry_at = clock()
         self._live_first = True
-        self._answers = answers or self._position_answers
+        self._answers = answers       # ``answering``: whether a receiver that gave no answer answers again
         self._silent = False        # the last round ended on a receiver that gave no answer
         for source in self._sources:
             source.go_on_from(state.marks(source.name))
@@ -198,9 +198,11 @@ class SyncLoop:
     def tick(self) -> None:
         """One round, about once a second: note what was written, push what is due, then one batch of the backlog."""
         now = self._clock()
-        if now < self._retry_at:
+        early = now < self._retry_at
+        if early:
             if not (self._silent and self._answers()):
                 return
+            self._retry_at = now        # the spacing was for a receiver that gives no answer: the next rounds run too
             logger.info("the receiver answers again, %d session(s) go now", len(self._waiting) + len(self._behind))
         self._silent = False
         try:
@@ -211,7 +213,8 @@ class SyncLoop:
             self._offer_due(now)
         except OSError as error:
             self._retry_at = now + WITHIN_S
-            self._silent = not isinstance(error, urllib.error.HTTPError)    # a refusal waits out the spacing
+            # A refusal waits out the spacing, and so does a receiver that answered the ask and not the push.
+            self._silent = not early and not isinstance(error, urllib.error.HTTPError)
             logger.warning("the receiver did not answer, %d session(s) wait: %s", len(self._waiting) + len(self._behind),
                            error)
         except SessionCopyWentBack:
@@ -220,16 +223,6 @@ class SyncLoop:
             self._retry_at = now + WITHIN_S
             logger.warning("a store could not be read: %s", error)
             self.close()
-
-    def _position_answers(self) -> bool:
-        """``answering`` through ``send``, for a loop that was given no ask of its own."""
-        try:
-            self._send("position", {"session_id": ""}, 0)
-        except urllib.error.HTTPError:
-            return True
-        except OSError:
-            return False
-        return True
 
     @contextmanager
     def _reading(self, source: Source) -> Iterator[None]:
