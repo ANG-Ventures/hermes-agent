@@ -172,7 +172,7 @@ def test_unknown_delete_requires_reconciliation(stores, make, monkeypatch, capsy
 
     def lost(method, path, *a):
         result = real(method, path, *a)
-        return (200, {}) if path == "/ext/fleet/memory-delete" else result
+        return (200, {}) if path == "/ext/fleet/memory-delete" and a[0]["action"] != "inspect" else result
 
     with monkeypatch.context() as m:
         m.setattr(hs, "handle", lost)
@@ -182,8 +182,11 @@ def test_unknown_delete_requires_reconciliation(stores, make, monkeypatch, capsy
     hs.retain({"document_id": doc, "content": NEW})
     hs.calls.clear()
     assert _close("--dry-run") == 1 and "reconcile" in capsys.readouterr().out.lower()
-    rc = _close()
-    assert (rc, len(hs.calls), len(hindsight_hold.held())) == (1, 0, 2), first
+    with monkeypatch.context() as m:
+        m.setattr(hs, "handle", lost)
+        rc = _close()
+    assert (rc, len(hs.calls), len(hindsight_hold.held())) == (1, 1, 2), first
+    assert hs.calls[0][2]["action"] == "receipt"
     assert hs.live(doc) == [NEW]
     for out in (first, capsys.readouterr().out):
         assert "delete outcome unknown" in out and "reconcile" in out.lower()

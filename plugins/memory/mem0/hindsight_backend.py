@@ -214,7 +214,7 @@ class HindsightClient(_DirectRestMem0Client):
                 raise why(str(self._answer(e).get("saves") or ""), doc) from None
             if e.code == 409 and busy_ok:   # /ext/fleet/memory-delete: a worker is writing it, nothing was changed
                 return False
-            if e.code == 503 and busy_ok and self._detail(e).startswith("not applied"):   # its own word, not a proxy's
+            if e.code == 503 and (busy_ok or path == "/ext/fleet/memory-delete") and self._detail(e).startswith("not applied"):   # its own word, not a proxy's
                 raise NotApplied("not applied: Hindsight's database refused (503)") from None
             if e.code == 409 and _LOST_A_FACT.fullmatch(self._detail(e)):
                 raise Closed("HTTP 409") from None
@@ -527,7 +527,7 @@ class HindsightClient(_DirectRestMem0Client):
             except Exception as e:
                 unknown = isinstance(e, DeleteUnknown)
                 why = ("The change may NOT have been applied. Check what is stored and reconcile the receipt before retrying."
-                       if unknown else _write_failure_text(e))
+                       if unknown else _write_failure_text(e) if "operation_key" in entry else "The change was NOT applied.")
                 row = {"id": mid, "outcome": "fail", "error": str(e)[:getattr(e, "shown", 120)],
                        **({"delete_unknown": True} if unknown else {"refused": True})}
                 info.update(error=why, **({"delete_unknown": True} if unknown else {}))

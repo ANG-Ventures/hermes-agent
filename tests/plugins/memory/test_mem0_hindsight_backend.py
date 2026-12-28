@@ -126,6 +126,7 @@ class _Hindsight(_Fake):
 
     def __init__(self):
         self.docs, self.facts, self.no_route, self.writing = {}, {}, None, set()
+        self.receipts = {}
         self.said = {}   # what /ext/fleet/memory-delete adds to its answer
         self.closed = set()   # documents that lost a fact
         self.links = {}   # memory id -> what /ext/fleet/linked answers
@@ -148,6 +149,37 @@ class _Hindsight(_Fake):
 
     def live(self, doc):
         return [f["text"] for f in self.facts.values() if f["document_id"] == doc and f["state"] == "valid"]
+
+    def keyed(self, body):
+        from plugins.memory.mem0.capture_scrub import is_secret
+        mid, action, key = body["id"], body["action"], body.get("operation_key")
+        if action == "receipt" or key in self.receipts:
+            return 200, self.receipts.get(key, {"pending": True})
+        one = self.facts.get(mid[5:]) if mid.startswith("fact:") else None
+        doc = one["document_id"] if one else mid
+        units = [one] if one else [f for f in self.facts.values() if f["document_id"] == doc]
+        original = self.docs.get(doc, {}).get("content", "")
+        generation = str(hash(json.dumps([units, original, doc in self.waiting])))
+        if action == "inspect":
+            return 200, dict(generation=generation, document_id=doc, stored=doc in self.docs,
+                             hard=any(f["metadata"].get("capture_scrubbed") for f in units),
+                             secret=any(is_secret(t) for t in [original, *(f["text"] for f in units)]))
+        if generation != body["generation"]:
+            return 409, {"reason": "changed"}
+        stored = doc in self.docs
+        queued = int(doc in self.waiting)
+        if action == "hide":
+            units = [f for f in units if f["state"] == "valid"]
+            for f in units:
+                f.update(state="invalidated", invalidation_reason="[FORGOTTEN] " + body.get("reason", ""))
+            self.waiting.discard(doc)
+        else:
+            code, out = self.memory_delete(mid, body.get("version"), body.get("linked"))
+            if code not in (200, 404):
+                return code, out
+        self.receipts[key] = dict(operation_key=key, generation=generation, action=action, facts=len(units),
+                                  queued_dropped=queued, erased=stored and action != "hide", stored=stored)
+        return 200, self.receipts[key]
 
     def memory_delete(self, mid, version=None, linked=False):
         """hindsight/ext/fleet_curate.py: one fact, or the whole document. One that lost a fact stays, and takes no text."""
@@ -195,6 +227,8 @@ class _Hindsight(_Fake):
             return 200, {**out, "about": {i: {"saved": "2026-12-22", "live": bool(self.live(i)), "version": self.version.get(i, "v")}
                                           for i in [body["id"], *out["ids"]]}}
         if (method, path) == ("POST", "/ext/fleet/memory-delete"):
+            if "action" in body:
+                return self.keyed(body)
             return self.memory_delete(body["id"], body.get("version"), body.get("linked", False))
         m = re.fullmatch(r"/v1/default/banks/([^/]+)/(memories|documents)(?:/(.+))?", path)
         if not m or method == self.no_route:
@@ -563,7 +597,7 @@ def test_atomic_document_delete_never_restores(stores, make, curate, scrub):
     else:
         assert _call(p, "mem0_delete", memory_id="d")["deleted"] == 1
     assert not hs.docs and not hs.facts
-    assert [(method, path) for method, path, *_ in hs.calls if method != "GET"] == [("POST", "/ext/fleet/memory-delete")]
+    assert [body["action"] for _, _, body, *_ in hs.calls] == ["inspect", "erase"]
 
 
 def test_atomic_document_delete_refuses_without_route_or_with_reserved_id(stores, make, monkeypatch):
@@ -1621,14 +1655,17 @@ def test_a_delete_without_an_answer_does_not_leave_a_write_that_revives_it(store
 
     def lost_reply(method, path, *a):
         result = real(method, path, *a)
-        return (answer, None if answer == 200 else {}) if path == "/ext/fleet/memory-delete" else result
+        return (answer, None if answer == 200 else {}) if path == "/ext/fleet/memory-delete" and a[0].get("action") != "inspect" else result
     monkeypatch.setattr(hs, "handle", lost_reply)
     out = _call(p, "mem0_delete", memory_id=doc)
     assert "may NOT have been applied" in out["error"]
-    assert out["results"][0]["queued_save_dropped"] and not hs.docs
+    assert not hs.docs
     if atomic:
+        assert out["delete_unknown"] and not out["results"][0].get("queued_save_dropped")
         assert "check" in out["error"].lower() and "Re-issue" not in out["error"]
         assert "unknown" in _ledger(stores[2])[-1]["error"]
+    else:
+        assert out["results"][0]["queued_save_dropped"]
     monkeypatch.setattr(hs, "handle", real)
     _drain(p._get_capture_pipeline())
     assert hs.docs == {}
@@ -1834,7 +1871,7 @@ def test_a_secret_in_an_extracted_fact_erases_the_document(stores, make, monkeyp
     real = hs.handle
     if atomic:
         monkeypatch.setattr(hs, "handle", lambda method, path, *a: (409, {"detail": "busy"})
-                            if path == "/ext/fleet/memory-delete" else real(method, path, *a))
+                            if path == "/ext/fleet/memory-delete" and a[0]["action"] == "scrub" else real(method, path, *a))
     else:
         hs.no_route = "DELETE"  # an unknown route is not "already deleted"
     p.sync_turn(f"the token is {SECRET}", "noted", session_id="s")
@@ -1853,8 +1890,8 @@ def test_atomic_scrub_retry_checks_beyond_clean_live_facts(stores, make, monkeyp
     p.sync_turn(f"the token is {SECRET}", "noted", session_id="s")
     pipe, real = p._get_capture_pipeline(), hs.handle
     with monkeypatch.context() as m:
-        m.setattr(hs, "handle", lambda method, path, *a: (None, {}) if path == "/ext/fleet/memory-delete"
-                  else real(method, path, *a))  # lost before commit
+        m.setattr(hs, "handle", lambda method, path, *a: (409, {"reason": "changed"})
+                  if path == "/ext/fleet/memory-delete" and a[0]["action"] == "scrub" else real(method, path, *a))
         pipe._worker.drain_once()
     assert pipe._queue.counts()["pending"] == 1
     doc, = hs.docs
@@ -1881,10 +1918,8 @@ def test_atomic_scrub_retry_never_readds_the_turn(stores, make, monkeypatch, fau
 
     def lost(method, path, body, params):
         result = real(method, path, body, params)
-        if fault == "reset" and path == "/ext/fleet/memory-delete":
-            return None, {}
-        if fault == "readback" and params.get("state") == "invalidated":
-            return 502, {}
+        if fault != "crash" and path == "/ext/fleet/memory-delete" and body["action"] != "inspect":
+            return (None, {}) if fault == "reset" else (502, {})
         return result
 
     with monkeypatch.context() as m:
