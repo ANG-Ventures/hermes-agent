@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import re
 import secrets
@@ -15,7 +16,10 @@ from agent.duet_receipt import PROVIDER as DUET_PROVIDER   # one spelling of the
 from agent.duet_receipt import note_shim
 from agent.lane_facts import WITHOUT_A_TABLE, ever_pools, lane_of, pool_words, pools
 from agent.relay_lanes import SEAT_PIN_RE, _LANE_RE
+from utils.env import env_var_enabled
 from hermes_constants import hermes_home_key
+
+logger = logging.getLogger(__name__)
 
 
 # t_7a8dead1: CLIProxyAPI answers a model call with ``X-Cpa-Trace-Id: <UTC time>-<login index>-<request id>``;
@@ -865,10 +869,16 @@ def _scoped_name(base_url) -> str:
 
 
 @contextmanager
-def naming_route(provider, requested_provider=None, base_url=None):
-    """Name the route everything inside belongs to. A bare ``custom`` clears an outer name: it is another route."""
-    token = _route_name.set((_own_name(provider) or _own_name(requested_provider),
-                             _relay_origin(base_url) if base_url else ""))
+def naming_route(provider, requested_provider=None, base_url=None, *, api_key=None):
+    """Name the route everything inside belongs to. A bare ``custom`` clears an outer name: it is another route.
+
+    An unnamed route takes ``requested_provider``'s name. When that is a lane and ``base_url`` is known, only a route
+    with the lane's address or its key takes it: an unnamed fallback at another vendor still carries the lane's name."""
+    name = _own_name(provider)
+    if not name and (name := _own_name(requested_provider)) and base_url and _named_route(requested_provider)[0]:
+        if _asked_lane(base_url, requested_provider, False, api_key) is None and not _lane_at(_relay_origin(base_url)):
+            name = ""
+    token = _route_name.set((name, _relay_origin(base_url) if base_url else ""))
     try:
         yield
     finally:
@@ -888,7 +898,21 @@ def _lane_at(origin) -> str:
     return lane_set_to(origin)
 
 
-def _loopback_lane(base_url, provider, requested_provider, just_resolved, api_key) -> str:
+def _asked_lane(base_url, requested_provider, just_resolved, api_key) -> Optional[str]:
+    """The lane (``""``: none) that ``requested_provider`` makes a route with no name of its own; None when that name
+    says nothing about a route at ``base_url``. The rule is :func:`_loopback_lane`'s."""
+    origin = _relay_origin(base_url) if base_url else ""
+    lane, entry_origin = _named_route(requested_provider)
+    if (lane and (just_resolved or not origin)) or (entry_origin and entry_origin == origin):
+        return lane
+    if lane and api_key:
+        from agent.fork_ext.lane_settings import holds_key_of
+        if holds_key_of(lane, requested_provider, api_key):
+            return lane
+    return None
+
+
+def _loopback_lane(base_url, provider, requested_provider, just_resolved, api_key, *, scoped=True) -> str:
     """The loopback-only lane this route names; for a route with no name, the one whose endpoint ``base_url`` is.
 
     A route with a name of its own (a pinned lane, ``codex-studio``, a user's entry) is never judged by its address: a
@@ -898,26 +922,36 @@ def _loopback_lane(base_url, provider, requested_provider, just_resolved, api_ke
     route holds that lane's own key: a fallback brings a key of its own."""
     if _own_name(provider):
         return _named_route(provider)[0]
-    origin = _relay_origin(base_url) if base_url else ""
-    lane, entry_origin = _named_route(requested_provider)
-    if (lane and (just_resolved or not origin)) or (entry_origin and entry_origin == origin):
-        return lane
-    if lane and api_key:
-        from agent.fork_ext.lane_settings import holds_key_of
-        if holds_key_of(lane, requested_provider, api_key):
-            return lane
-    if scoped := _scoped_name(base_url):
-        return _named_route(scoped)[0]
-    return _lane_at(origin)
+    asked = _asked_lane(base_url, requested_provider, just_resolved, api_key)
+    if asked is not None:
+        return asked
+    if scoped and (name := _scoped_name(base_url)):
+        return _named_route(name)[0]
+    return _lane_at(_relay_origin(base_url) if base_url else "")
 
 
-def require_loopback_lane(base_url, provider=None, requested_provider=None, *, just_resolved=False, api_key=None) -> str:
+def refusal_only_logged(lane, host, reason) -> bool:
+    """The kill switch of ``lane_door`` (its docstring says what it lifts): True when a refusal must not stop the call.
+    Never for gemini-elr, whose side paths were guarded before the door."""
+    # health: allow HX002 -- t_4d9b1fb6: an incident switch, read from the process so it works while config.yaml cannot be read
+    if lane == "gemini-elr" or not env_var_enabled("HERMES_LANE_DOOR_LOG_ONLY"):
+        return False
+    logger.warning("lane door: %s at %r would be refused (%s); HERMES_LANE_DOOR_LOG_ONLY is set, so the call goes on",
+                   lane, host, reason)
+    return True
+
+
+def require_loopback_lane(base_url, provider=None, requested_provider=None, *, just_resolved=False, api_key=None,
+                          main_turn=False) -> str:
     """THE guard of the loopback-only lanes. Call it before a client or an ``Authorization`` header is built; the client
     itself comes from ``lane_door``.
 
     Returns the lane the route belongs to (its client comes from :func:`refuse_redirects` and ignores the
     environment's proxies) or ``""`` for any other route. Raises when the lane's ``base_url`` is not on this
-    machine (:class:`LoopbackLaneRefused`), so the caller key and the prompt never leave it."""
+    machine (:class:`LoopbackLaneRefused`), so the caller key and the prompt never leave it.
+
+    ``main_turn`` marks the call sites older than ``lane_door``: its kill switch leaves them the rule they had then
+    (no ``api_key``, no :func:`naming_route`)."""
     lane = _loopback_lane(base_url, provider, requested_provider, just_resolved, api_key)
     if not lane:
         return ""
@@ -929,6 +963,9 @@ def require_loopback_lane(base_url, provider=None, requested_provider=None, *, j
     if scheme in ("http", "https") and _is_loopback_literal(host):
         _loopback_lane_origins[_relay_origin(base_url)] = lane
         return lane
+    if not (main_turn and _loopback_lane(base_url, provider, requested_provider, just_resolved, None, scoped=False)) \
+            and refusal_only_logged(lane, host, "not this machine"):
+        return ""
     from agent.fork_ext.lane_settings import where_set
     raise LoopbackLaneRefused(
         f"{lane} serves only a relay on this machine, but its base URL points at {host or 'no readable host'!r}. "

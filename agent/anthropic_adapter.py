@@ -816,7 +816,7 @@ def _build_anthropic_client_with_bearer_hook(
     # auth header follows each mint, the OAuth identity below the first one: a key_cmd switching
     # between OAuth and a Console key mid-session needs a client rebuild.
     from agent.fork_ext.relay_headers import refuse_redirects, require_loopback_lane
-    lane = require_loopback_lane(base_url, provider, requested_provider, api_key=token_provider)
+    lane = require_loopback_lane(base_url, provider, requested_provider, api_key=token_provider, main_turn=True)
     kwargs["http_client"] = build_bearer_http_client(
         token_provider, timeout=kwargs["timeout"],
         sends_as_api_key=(lambda token: not _is_oauth_token(token)) if is_native_anthropic_host(base_url) else None,
@@ -929,7 +929,7 @@ def build_anthropic_client(
     :func:`anthropic_route_is_oauth` for the same route; with ``requested_provider`` it names the
     custom entry whose ``extra_headers`` the client sends."""
     from agent.fork_ext.relay_headers import refuse_redirects, require_loopback_lane
-    lane = require_loopback_lane(base_url, provider, requested_provider, api_key=api_key)
+    lane = require_loopback_lane(base_url, provider, requested_provider, api_key=api_key, main_turn=True)
     sdk = _require_sdk("the Anthropic provider")
     # A kimi-oauth access token is a 15-minute JWT. Every rebuild site (agent init, /model
     # switch, fallback activation, credential rotation, auxiliary clients) funnels through

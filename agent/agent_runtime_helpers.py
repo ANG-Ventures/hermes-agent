@@ -1762,7 +1762,7 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     from agent.fork_ext import lane_door
     from agent.openai_client_transport import install_http_client
     route = getattr(agent, "provider", ""), getattr(agent, "requested_provider", "")
-    loopback_lane = lane_door.require_loopback_lane(client_kwargs.get("base_url"), *route, api_key=client_kwargs.get("api_key"))
+    loopback_lane = lane_door.require_loopback_lane(client_kwargs.get("base_url"), *route, api_key=client_kwargs.get("api_key"), main_turn=True)
     try:
         from providers import get_provider_profile
 
