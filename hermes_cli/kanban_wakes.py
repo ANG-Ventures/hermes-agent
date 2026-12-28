@@ -101,5 +101,5 @@ def open_for(conn: sqlite3.Connection, *, recipient: Optional[str] = None,
 
 
 def attempts(conn: sqlite3.Connection, *, task_id: str, trigger: str) -> int:
-    return int(conn.execute( "SELECT COALESCE(SUM(attempts), 0) FROM owed_wakes WHERE task_id = ? AND trigger = ?",
+    return int(conn.execute("SELECT COALESCE(SUM(attempts), 0) FROM owed_wakes WHERE task_id = ? AND trigger = ?",
                      (task_id, trigger)).fetchone()[0])

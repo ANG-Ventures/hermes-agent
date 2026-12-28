@@ -129,3 +129,67 @@ def test_deferred_restart(rig):
     assert rig.states() == [("deferred",)] and not rig.adapter.handled
     assert asyncio.run(defer.tick(rig.runner())) == 1
     assert rig.states() == [("delivered",)] and len(rig.adapter.handled) == 1
+
+def test_off_recorded_sequence(rig):
+    import hashlib
+    rec.switch(rig.home, owed_wakes="off")
+    runner = rig.runner()
+    pending = runner._kanban_pending_wakes
+    sub = dict(task_id=rig.tid, platform="telegram", chat_id="chat-1", conversation_id=rig.cid,
+               chat_type="dm", delivery_mode="notify+wake")
+    for cursor in (100, 101):
+        pending.add(board="default", sub=sub, sub_profile=None, cursor=cursor, kinds=["review_requested"],
+                    text="review", reason="busy", owner="human:apollo", home_sid=None, session_key="route",
+                    event_ts=80, now=cursor)
+        pending.write()
+    data = pending.path.read_bytes().replace(rig.tid.encode(), b"t_fixture")
+    # Captured by running the same sequence on the parent before the deferred-row change.
+    assert hashlib.sha256(data).hexdigest() == "4ae08efc62a12c00f29322ee23b864a11096de5963f4d1a3ea3721ea6ec62d91"
+    assert [asyncio.run(defer.tick(runner, now=105, downgrade=lambda row: reason))
+            for reason in ("busy", None, None)] == [0, 1, 0]
+    assert pending.path.read_bytes() == b'{"pending": {}}'
+    assert not rig.states()
+
+
+def test_shadow_uses_legacy_and_compares_route(rig, caplog):
+    rec.switch(rig.home, owed_wakes="shadow")
+    rig.tick()
+    assert rig.adapter.handled[0].source.chat_type == "dm"
+    assert rig.states() == [("delivered",)]
+    assert "record_mismatch name=owed_wakes key=" in caplog.text
+
+
+def test_merged_recipient(rig):
+    source = SessionSource(Platform.TELEGRAM, "chat-1", chat_type="group", user_id="survivor")
+    entry = rig.store.get_or_create_session(source)
+    survivor = conversations.upsert(source, profile="default", session_key=entry.session_key, session_id=entry.session_id)
+    assert conversations.merge(rig.cid, survivor)
+    rig.tick()
+    assert rig.sql("SELECT recipient FROM owed_wakes") == [(survivor,)]
+    assert rig.store.get_or_create_session(rig.adapter.handled[0].source).session_id == entry.session_id
+
+
+def test_retry_and_failure_limit(rig, monkeypatch):
+    async def fail(event):
+        raise OSError("offline")
+    monkeypatch.setattr(rig.adapter, "handle_message", fail)
+    rig.tick()
+    assert rig.states() == [("owed",)]
+    rig.sql("UPDATE owed_wakes SET attempts=11")
+    rig.tick()
+    assert rig.sql("SELECT state, attempts FROM owed_wakes") == [("dead", 12)]
+
+
+def test_recovered_stale_wake(rig):
+    collect(rig)
+    rig.sql("UPDATE tasks SET status='done'")
+    rig.tick()
+    assert not rig.adapter.handled and rig.states() == [("dropped",)]
+
+
+def test_one_turn_settles_both(rig):
+    with kbc.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, rig.tid, "review_requested", {"summary": "second"})
+    rig.tick()
+    assert len(rig.adapter.handled) == 1
+    assert rig.states() == [("delivered",), ("delivered",)]

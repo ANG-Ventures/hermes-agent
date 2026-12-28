@@ -461,7 +461,7 @@ async def take_wakes(d):
         if set(ids) != set(d["held"]):
             logger.warning("record_mismatch name=owed_wakes key=%s events=%s claimed=%s", sub["task_id"], ids, list(held))
         return
-    d["waiting"] = waiting
+    d["waiting"] = waiting or plan.get("waiting")
     if not plan.get("recipient"):
         logger.warning("kanban notifier: missing conversation %s for %s; passive only", plan["original"], sub["task_id"])
         sub["delivery_mode"] = "notify"
@@ -486,6 +486,13 @@ async def finish_pending(row, action):
                                 refs=row["wake_refs"])
 
 
+def _has_wake_debt(conn, sub):
+    from hermes_cli import kanban_wakes, record_switch
+
+    return (sub.get("conversation_id") and record_switch.mode("owed_wakes") == "on"
+            and any(r.state != "deferred" for r in kanban_wakes.open_for(conn, task_id=sub["task_id"])))
+
+
 def _has_news(conn: Any, sub: dict) -> bool:
     return bool(_kbn().unseen_events_for_sub(conn, **_sub_key(sub), kinds=TERMINAL_KINDS)[1])
 
@@ -503,7 +510,7 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> lis
                     _kbn().purge_stale_done_notify_subs(conn, max_age_days=gc_days)
                 for sub in _kbn().list_notify_subs(conn, notifier_profiles=set(profiles), include_unowned=include_unowned):
                     news = _has_news(conn, sub)
-                    if news or sub.get("open_claim") or (sub.get("conversation_id") and _wake_plan(sub).get("mode") == "on"):
+                    if news or sub.get("open_claim") or _has_wake_debt(conn, sub):
                         out.append({"board": slug, "sub": sub, "news": news})
     return out
 
@@ -525,7 +532,12 @@ def home_claim(items: list) -> list[dict]:
             sub = next((s for s in _kbn().list_notify_subs(conns[board], item["task_id"]) if _sub_key(s) == key), None)
             if not sub:
                 continue
-            old_cursor, cursor, events, wake = _claim_batch(conns[board], sub, how)
+            from hermes_cli.conversations import ConversationStoreUnavailable
+            try:
+                old_cursor, cursor, events, wake = _claim_batch(conns[board], sub, how)
+            except ConversationStoreUnavailable as exc:
+                logger.warning("kanban notifier: keeping %s for conversation retry: %s", sub["task_id"], exc)
+                continue
             if events:
                 task = kb.get_task(conns[board], item["task_id"])
                 out.append({"i": i, "wake": wake, "old_cursor": old_cursor, "cursor": cursor, "events": [asdict(ev) for ev in events],

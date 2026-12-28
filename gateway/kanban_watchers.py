@@ -2971,6 +2971,9 @@ class GatewayKanbanWatchersMixin:
                         except Exception as exc:
                             # Put back so a later tick can retry. After too many failures,
                             # dropping the subscription is the terminal action.
+                            if plan and (_target_gone or sub_fail_counts.get(sub_key, 0) + 1 >= MAX_SEND_FAILURES):
+                                await take_wakes(d)
+                                await finish_wakes(d, "dead", reason="passive send failed")
                             await _settle.delivery_failed(
                                 self, d, f"send failed for {sub['task_id']} on {platform_str}", exc,
                                 noun="send failures", gone=_target_gone,
@@ -3119,6 +3122,9 @@ class GatewayKanbanWatchersMixin:
                                 )
                         if recorded and _wake_kinds:
                             _session_key = plan["key"] if _is_push_adapter else plan["sid"]
+                        elif plan.get("mode") == "shadow" and not _is_push_adapter and _wake_kinds:
+                            if plan.get("sid") != _session_key:
+                                logger.warning("record_mismatch name=owed_wakes key=%s session differs", sub["task_id"])
                         if _wake_kinds:
                             _title = (task.title if task else sub["task_id"])[:120]
                             _assignee = task.assignee if task else ""
@@ -3258,9 +3264,11 @@ class GatewayKanbanWatchersMixin:
                             if d.get("held"):
                                 dead = {i for i, ref in d["held"].items() if ref[2] >= MAX_SEND_FAILURES}
                                 await finish_wakes(d, "dead", dead)
+                                if recorded:
+                                    # Do not unsubscribe younger coalesced wakes with the oldest.
+                                    sub_fail_counts[sub_key] = min((ref[2] - 1 for ref in d["held"].values()),
+                                                                   default=MAX_SEND_FAILURES - 1)
                                 await finish_wakes(d, "retry")
-                                if recorded and dead:
-                                    sub_fail_counts[sub_key] = MAX_SEND_FAILURES - 1
                             await _settle.delivery_failed(self, d, f"{label} for {sub['task_id']}", exc,
                                                           noun="wake failures", exc_info=True)
 
@@ -3326,7 +3334,11 @@ class GatewayKanbanWatchersMixin:
                                 profile=sub_profile or None,
                                 creator_session_key=_session_key,
                             )
-                            if _wake_identity.participant and not (
+                            if plan.get("mode") == "shadow" and plan.get("key"):
+                                store = getattr(self, "session_store", None)
+                                if store and store._generate_session_key(_source) != plan["key"]:
+                                    logger.warning("record_mismatch name=owed_wakes key=%s route differs", sub["task_id"])
+                            if not recorded and _wake_identity.participant and not (
                                 sub.get("user_id") or sub.get("user_id_alt")
                             ):
                                 logger.info(
@@ -3417,7 +3429,7 @@ class GatewayKanbanWatchersMixin:
                         # before reaching here). A reopened ``done`` card is
                         # re-subscribed explicitly by its controller; leaving
                         # the row would keep waking the origin session.
-                        if task_terminal and not d.get("waiting"):
+                        if task_terminal and not (d.get("waiting") or plan.get("waiting")):
                             await _to_thread_process_service(
                                 self._kanban_unsub, sub, board_slug,
                             )

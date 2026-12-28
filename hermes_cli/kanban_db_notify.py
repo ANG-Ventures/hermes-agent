@@ -1202,12 +1202,14 @@ def claim_unseen_events_for_sub(
                         wakes.owe(conn, task_id=task_id, cause_event_id=ev.id, recipient=recipient, trigger=ev.kind)
                 # The cursor may already be past a crashed batch. Replay just its wakes,
                 # never its passive lines, and leave the old cursor unchanged on put-back.
-                if wake["mode"] == "on" and take_over is None:
-                    due = {r.cause_event_id for r in wakes.open_for(conn, task_id=task_id, recipient=recipient)
-                           if r.cause_event_id <= cursor and (r.state == "owed" or
-                               (r.state == "claimed" and r.claim_expires <= time.time()))}
+                if wake["mode"] == "on":
+                    pending = wakes.open_for(conn, task_id=task_id, recipient=recipient)
+                    now = int(time.time())
+                    wake["waiting"] = any(r.state == "claimed" and r.claim_expires > now for r in pending)
+                    due = {r.cause_event_id for r in pending if r.cause_event_id <= old_cursor
+                           and (r.state == "owed" or (r.state == "claimed" and r.claim_expires <= now))}
                     if due:
-                        recovered = [e for e in _events_between(conn, task_id, min(due)-1, max(due), wake["kinds"])
+                        recovered = [e for e in _events_between(conn, task_id, min(due) - 1, max(due), wake["kinds"])
                                      if e.id in due]
                         wake["replay"] = [e.id for e in recovered]
                         events = recovered + events
