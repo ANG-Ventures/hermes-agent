@@ -82,7 +82,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Collection, Iterator, Optional
 
 GONE = 93                   # exit code: this host proved the run dead (97 is the worker-key guard's)
 ORPHAN_SECONDS = 15 * 60    # a loop whose stub has proven nothing for this long ends itself
@@ -488,14 +488,18 @@ class _Alarm:
 
     def at(self, directory: Path, born: int) -> None:
         """Set it by the newest proof. Setting it again takes back that it went off."""
-        with contextlib.suppress(OSError):          # the directory is gone, and that alone ends nothing
+        if self.fd < 0:
+            return
+        try:
             due = max(os.stat(directory / "heard").st_mtime_ns, born) + int(WATCH_SECONDS * 1e9) + 1_000_000
-            if self.fd >= 0 and due != self._set:
-                os.timerfd_settime_ns(self.fd, flags=os.TFD_TIMER_ABSTIME, initial=due)
-                self._set = due
-            elif self.fd >= 0:
-                with contextlib.suppress(BlockingIOError):
-                    os.read(self.fd, 8)             # it went off and was acted on: quiet until it is set again
+        except OSError:                             # the directory is gone, and that alone ends nothing
+            due = 0                                 # off
+        if due != self._set:
+            os.timerfd_settime_ns(self.fd, flags=os.TFD_TIMER_ABSTIME, initial=due)
+            self._set = due
+        else:
+            with contextlib.suppress(BlockingIOError):
+                os.read(self.fd, 8)                 # it went off and was acted on: quiet until it is set again
 
 
 def _unheard(at: Path, born: int) -> float:
@@ -537,12 +541,13 @@ def older(name: str, than: str) -> bool:
                 and one[3].isdigit() and other[3].isdigit() and int(one[3]) < int(other[3]))
 
 
-def _tidy(root: Path, keep: str) -> None:
+def _tidy(root: Path, keep: str, beside: Collection[str] = ()) -> None:
     """Before a start: make the root, end every OLDER run of this card on this host and wait until it is proven
     dead (a run that was reclaimed while its stub was away; one whose directory is gone is found by its processes),
     or refuse the start. Then remove directories nothing came back for. ``keep`` is the fence of the start itself:
     when its loop runs already this connection attaches to it. A newer run is never touched: a start can arrive
-    late."""
+    late. ``beside``: the fences of runs the operator let this one start beside. Each is ended like the others, and
+    does not refuse the start when that cannot be proven."""
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     named = {Path(at).name for at in carried() if Path(at).parent == root}       # runs whose directory may be gone
     for name in sorted({d.name for d in root.iterdir()} | named):
@@ -551,7 +556,10 @@ def _tidy(root: Path, keep: str) -> None:
             continue
         if older(name, keep):
             if end_run(root, name, STOP_SECONDS) is None:
-                raise SystemExit(f"loop host: the older run {name} could not be ended; nothing was started")
+                if name not in beside:
+                    raise SystemExit(f"loop host: the older run {name} could not be ended; nothing was started")
+                print(f"loop host: the older run {name} could not be ended; started beside it on the operator's word",
+                      file=sys.stderr, flush=True)
             continue
         with contextlib.suppress(OSError):
             if name.startswith("."):                # a start that is under way, or one that died there
@@ -569,7 +577,7 @@ def _tidy(root: Path, keep: str) -> None:
 
 def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
     """Start the run's loop unless it has one: the rename is the fence. Returns the supervisor this call started."""
-    _tidy(root, at.name)
+    _tidy(root, at.name, head["start"].get("beside", ()))
     new = Path(tempfile.mkdtemp(prefix=".new-", dir=root))
     lock = os.open(new / "lock", os.O_CREAT | os.O_RDWR, 0o600)
     import fcntl                            # here, not at the top: see ``running``

@@ -4,6 +4,7 @@ host that slept past the run's limit, and the ring that brings a board call over
 from __future__ import annotations
 
 import os
+import select
 import signal
 import statistics
 import subprocess
@@ -114,6 +115,22 @@ def test_a_host_that_wakes_past_the_limit_ends_the_run_before_its_supervisors_ne
     finally:
         first.kill()
         _stop(tmp_path)
+
+
+@pytest.mark.skipif(not hasattr(os, "timerfd_create"), reason="timer descriptors came with Python 3.13")
+def test_the_timer_is_off_once_the_runs_directory_is_gone(tmp_path, monkeypatch):
+    """It went off and nothing could take that back: every wait of the supervisor returned at once until its loop ended."""
+    monkeypatch.setattr(loop_attach, "WATCH_SECONDS", 0)
+    (tmp_path / "heard").touch()
+    alarm = loop_attach._Alarm()
+    try:
+        alarm.at(tmp_path, 0)
+        assert select.select([alarm.fd], [], [], 30)[0]
+        (tmp_path / "heard").unlink()
+        alarm.at(tmp_path, 0)
+        assert not select.select([alarm.fd], [], [], 0.2)[0]
+    finally:
+        os.close(alarm.fd)
 
 
 def test_a_board_call_does_not_wait_for_either_sides_next_look(tmp_path):

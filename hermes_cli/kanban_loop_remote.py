@@ -186,8 +186,10 @@ class Spool(Link):
     def hold(self) -> None:
         """Return when a tool call may start: the stub has proven itself within ``HOLD_SECONDS``. Waits up to
         :data:`HELD_SECONDS` for that proof, and nothing else lets a call that waited start: when the link closes
-        meanwhile (a stop, the 15-minute end) or the time is up, :class:`Held` is raised and the call is refused. An
-        exception, not a return value: a caller that forgets to look cannot start the call."""
+        meanwhile (a stop, the 15-minute end) or the time is up, :class:`Held` is raised and the call is refused. So is
+        one that was given up while it waited: the executor interrupts a call's thread before it tells the model that
+        the call timed out. An exception, not a return value: a caller that forgets to look cannot start the call."""
+        from tools.context import is_interrupted
         from hermes_cli.kanban_loop_attach import HOLD_SECONDS
         until, held = time.monotonic() + HELD_SECONDS, False
         while not self.closed and self.silent() > HOLD_SECONDS:
@@ -199,6 +201,8 @@ class Spool(Link):
                 print(f"loop host: nothing from the stub for {HOLD_SECONDS} s; no tool call starts until it is back",
                       file=sys.stderr, flush=True)
             time.sleep(0.5)
+            if is_interrupted():
+                raise Held("it timed out or was cancelled while it waited for the board's host. Not started")
         if self.closed:
             raise Held(f"this run is over ({self.why}). Not started")
         if held:

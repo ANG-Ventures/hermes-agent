@@ -7,8 +7,10 @@ The wait sat around ``registry.dispatch`` alone, so a connector call and every a
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -85,6 +87,39 @@ def test_calls_made_side_by_side_wait_too(agent, started):  # health: allow F811
     agent._execute_tool_calls_concurrent(_mock_assistant_msg(content="", tool_calls=[
         _mock_tool_call(name=name, arguments="{}", call_id=f"c{n}") for n, name in enumerate(names)]), said, "task")
     assert started == [] and [f"{name}: held" in m["content"] for name, m in zip(names, said)] == [True] * 3
+
+
+@pytest.mark.parametrize("side_by_side", [False, True])
+def test_a_call_that_timed_out_while_it_waited_never_starts(agent, started, tmp_path, monkeypatch, side_by_side):  # health: allow F811 -- pytest fixtures
+    """The model was told that the call timed out. When the stub came back later the call started all the same, and a
+    memory entry was written that nobody knew of."""
+    from agent import tool_executor
+    for name in ("req", "ans", "heard", "live"):
+        (tmp_path / name).touch()
+    for name in ("asked", "answered"):
+        os.mkfifo(tmp_path / name)
+    os.utime(tmp_path / "heard", (0, 0))                        # its stub has proven nothing
+    link, ends, ended = loop_remote.Spool(str(tmp_path)), [], threading.Event()
+    hold = link.hold
+
+    def noted():
+        try:
+            hold()
+            ends.append("let go")
+        except loop_remote.Held:
+            ends.append("refused")
+            raise
+        finally:
+            ended.set()
+    monkeypatch.setattr(link, "hold", noted)
+    loop_remote.hold_tool_calls(link)
+    for kind in ("sequential", "concurrent"):
+        monkeypatch.setattr(tool_executor, f"_resolve_{kind}_tool_timeout", lambda: 1.0)
+    run, said = agent._execute_tool_calls_concurrent if side_by_side else agent._execute_tool_calls_sequential, []
+    run(_mock_assistant_msg(content="", tool_calls=[_mock_tool_call(name="memory", arguments="{}", call_id="c1")]), said, "task")
+    assert "timed out" in said[0]["content"]
+    os.utime(tmp_path / "heard")                                # and now the stub is back
+    assert ended.wait(30) and ends == ["refused"] and started == []
 
 
 def test_a_call_made_for_a_running_tool_and_a_plugins_own_wait(started):

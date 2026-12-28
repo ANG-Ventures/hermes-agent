@@ -42,7 +42,7 @@ answered nothing at all for :data:`UNREACHED_SECONDS` of this host's monotonic c
 stub was first seen dead: the loop ends itself after 15 minutes on its own, and its supervisor kills what is left of
 the run 20 seconds later. No shorter wait opens it, and no wall clock is compared on either side. A host that answers
 and cannot prove it is asked again every tick, for as long as it takes, and the run says so (:data:`UNPROVEN`). The
-card does not wait in silence for that: after :data:`ASK_SECONDS` it is blocked, once, with the question to the operator
+card does not wait in silence for that: after :data:`ASK_SECONDS` it is blocked with the question to the operator
 (:func:`_ask_operator`), whose unblock starts the next run without the proof.
 
 A native lane with ``foreign_lane.pool_host: true`` (cc-worker, t_2bdd2c0b) has no agent loop here either: its lane
@@ -78,7 +78,6 @@ STUB_GIB = 0.25                     # one stub here: 63 live ones measured 2026-
 OWED = "loop_host_stop_owed"        # on an ended run: its stub was first seen dead, at this reading of this boot's monotonic clock
 STOP_WAIT = "loop_host_stop_unconfirmed"    # respawn-guard reason: a run of the card is not proven dead on its host
 UNPROVEN = "loop_host_unproven"     # on an ended run: its host answers, and cannot prove the run dead; why, and what to do
-ASKED = "loop_host_unproven_asked"  # on that run: its card was blocked with the question to the operator (``block``: that event)
 ASK_SECONDS = 3600                  # after the stub was seen dead, when the host still cannot prove it: then the operator is asked
 STOP_TRY_SECONDS = 30               # one connection that asks a host to end a run and prove it is given this long
 UNREACHED_SECONDS = 16 * 60         # a host that answers nothing for this long, the stub dead as long: its loop has ended itself
@@ -841,40 +840,44 @@ def _by_hand(start: dict) -> str:
             "blocked with this question, and only your unblock then starts its next run without a proof")
 
 
+def _question(run: Any) -> str:
+    """How the reason of the block that asks the operator about ``run`` begins: the block is the record of the question."""
+    return f"Run {run['id']} of this card is not proven dead on "
+
+
 def _ask_operator(conn: sqlite3.Connection, run: Any, start: dict, why: str) -> bool:
     """The host of ``run`` answers and could not prove it dead for :data:`ASK_SECONDS`. Block the card with that
-    question, once, as soon as it is waiting for its next run; the pager for such blocks carries it to the card's
-    chat. True once the operator has unblocked the card after it: that is the word that starts the next run."""
+    question as soon as it is waiting for its next run; the pager for such blocks carries it to the card's chat. True
+    once the operator has unblocked THAT block: only this word starts the next run without a proof. A block that ended
+    any other way (the card was scheduled, and its wake unblocked it) is no answer, and the question is asked again."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_graph import newest_event_id, newest_run_event
+    from hermes_cli.kanban_db_graph import block_that_says
     tid = run["task_id"]
-    if asked := newest_run_event(conn, run["id"], ASKED):
-        return newest_event_id(conn, tid, "unblocked") > asked["block"]
+    if block_that_says(conn, tid, _question(run))[1] == "unblocked":
+        return True
     task = kb.get_task(conn, tid)
-    if task is None or task.status not in ("ready", "review") or task.claim_lock:
-        return False
-    if kb.block_task(conn, tid, kind="needs_input", loop_breaker=False, reason=(
-            f"Run {run['id']} of this card is not proven dead on {start.get('host')}, so the next run waits.\n"
+    if task is not None and task.status in ("ready", "review") and not task.claim_lock:
+        kb.block_task(conn, tid, kind="needs_input", loop_breaker=False, reason=(
+            f"{_question(run)}{start.get('host')}, so the next run waits.\n"
             f"Need: end what is left of run {run['id']} on {start.get('host')}, or say that the next run may start beside it.\n"
             f"Why: the host answers and cannot prove it: {why}. {_by_hand(start)}.\n"
             f"How to reply: `hermes kanban unblock {tid}` starts the next run without the proof. If the host proves the "
-            "run dead first, the card unblocks itself.")):
-        with kb.write_txn(conn):
-            kb._append_event(conn, tid, ASKED, {"block": newest_event_id(conn, tid, "blocked")}, run_id=run["id"])
+            "run dead first, the card unblocks itself."))
     return False
 
 
 def _settle(conn: sqlite3.Connection, run: Any, word: dict) -> None:
     """Write ``word`` on the run: its card's next run may start. A card still blocked with the question about this
-    run (:func:`_ask_operator`), and by nothing since, is unblocked: it is answered."""
+    run (:func:`_ask_operator`), and by nothing since, is unblocked: it is answered. That goes first: a dispatcher
+    that ends between the two finds the run unsettled and does the rest, while the run without its word holds the card."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_graph import newest_run_event
+    from hermes_cli.kanban_db_graph import block_that_says
     from hermes_cli.kanban_loop_stub import ENDED
+    if block := block_that_says(conn, run["task_id"], _question(run))[0]:
+        kb.unblock_task(conn, run["task_id"], expect_block_event=block, comment=(
+            "dispatcher", f"Run {run['id']} is over on its host now ({word['how']}): the question above is answered.", None, None))
     with kb.write_txn(conn):
         kb._append_event(conn, run["task_id"], ENDED, {**word, "by": "dispatcher"}, run_id=run["id"])
-    if (asked := newest_run_event(conn, run["id"], ASKED)) and word["how"] != "operator":
-        kb.unblock_task(conn, run["task_id"], expect_block_event=asked["block"], comment=(
-            "dispatcher", f"Run {run['id']} is over on its host now ({word['how']}): the question above is answered.", None, None))
 
 
 def settle_stops(conn: sqlite3.Connection, ask: Callable[[dict, str], Optional[subprocess.Popen]] = _ask_stop) -> None:

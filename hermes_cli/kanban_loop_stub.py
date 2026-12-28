@@ -473,6 +473,15 @@ class Stub:
             self.sent = True
             self._event(SENT, fence=self.fence)
 
+    def beside(self) -> list[str]:
+        """Fences of the card's older runs that the operator let this one start beside, with no proof that they are dead
+        (``kanban_loop_host._ask_operator``). Their host still cannot prove it: untold, it refuses the start he allowed."""
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_graph import events_of_kind, newest_run_event
+        with kb.connect_closing() as conn:
+            return [str(newest_run_event(conn, word.run_id, SENT).get("fence")) for word in events_of_kind(conn, self.task, ENDED)
+                    if word.run_id and (word.payload or {}).get("how") == "operator"]
+
     def on_hello(self, msg: dict) -> None:
         if not self.started:
             self.started = True
@@ -886,6 +895,7 @@ def main() -> int:
     registry = _usage_registry_path()   # the lane plugins mint ``claude-alr`` only where they can read it
     start = {"commit": commit, "task": stub.task, "argv": sys.argv[1:], "env": env, "secret_names": secret_names,
              "masks": masks, "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode(),
+             "beside": stub.beside(),
              "slots": slot_view(),      # a file of the root, not the profile; a bare ``opus`` gets no cache markers
              "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else ""}
     def connect() -> subprocess.Popen:

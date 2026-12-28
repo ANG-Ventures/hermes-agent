@@ -8,6 +8,7 @@ hour that lost many stubs the first tick opened one ssh connection per run.
 from __future__ import annotations
 
 import subprocess
+import sys
 import time
 
 import pytest
@@ -15,7 +16,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_loop_stub as stub_mod
 
-from tests.hermes_cli.test_kanban_loop_host import COMMIT, card  # noqa: F401
+from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, attach_argv, card  # noqa: F401
 from tests.hermes_cli.test_kanban_loop_reattach import (  # noqa: F401
     FENCE, _answered, _answering, _ended_run, _ended_words, _unreached, clock)
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa: F401
@@ -154,7 +155,7 @@ def _waiting(conn, tid):
 @pytest.fixture
 def unproven(card, klh, clock):  # health: allow F811 -- pytest fixtures
     """The card waits for its next run; its host answered for over an hour that something of the last one lives."""
-    run_id = _ended_run(card)
+    run_id = _ended_run(card, stub_mod.Stub(COMMIT).fence)
     cannot, _asked = _answering('{"dead": false, "proof": null}')
     with kb.connect_closing() as conn:
         _waiting(conn, card)
@@ -180,7 +181,7 @@ def test_a_run_its_host_cannot_prove_dead_is_put_to_the_operator_once(card, klh,
     assert (task.status, task.block_kind, len(blocks)) == ("blocked", "needs_input", 1)
     from hermes_cli import kanban_human_ask
     assert all(label in blocks[0]["reason"] for label in kanban_human_ask._LABELS)
-    assert "pool-1" in blocks[0]["reason"] and FENCE in blocks[0]["reason"]
+    assert "pool-1" in blocks[0]["reason"] and stub_mod.Stub(COMMIT).fence in blocks[0]["reason"]
     assert _ended_words(conn, run_id) == [] and klh.stop_wait(conn, card, int(time.time())) == klh.STOP_WAIT
 
 
@@ -190,6 +191,62 @@ def test_the_operators_unblock_starts_the_next_run_without_the_proof(card, klh, 
     _told(conn, klh, cannot)
     assert [w["how"] for w in _ended_words(conn, run_id)] == ["operator"]
     assert klh.stop_wait(conn, card, int(time.time())) is None and kb.get_task(conn, card).status == "ready"
+
+
+def test_a_scheduled_wake_is_not_the_operators_word_and_the_question_is_asked_again(card, klh, unproven):  # health: allow F811 -- pytest fixtures
+    """The wake of a card that was scheduled over the question writes the same ``unblocked`` event as the operator's
+    answer. Taken for it, it started the next run beside one that nobody had accepted."""
+    from hermes_cli.kanban_db_schedule import wake_due_scheduled
+    conn, run_id, cannot = unproven
+    wake = int(time.time()) + 60
+    assert kb.schedule_task(conn, card, reason="later", wake_at=wake) and kb.set_schedule_wake(conn, card, wake_at=wake, actor="op")[0]
+    assert wake_due_scheduled(conn, now=wake + 1) == [card] and kb.get_task(conn, card).status == "ready"
+    for _ in range(3):
+        _told(conn, klh, cannot)
+    assert _ended_words(conn, run_id) == [] and klh.stop_wait(conn, card, int(time.time())) == klh.STOP_WAIT
+    asked = [e for e in kb.list_events(conn, card) if e.kind == "blocked"]
+    assert len(asked) == 2 and kb.get_task(conn, card).status == "blocked"
+    assert kb.unblock_task(conn, card)                          # his answer, to the block that stands
+    _told(conn, klh, cannot)
+    assert [w["how"] for w in _ended_words(conn, run_id)] == ["operator"]
+
+
+_ONE_LOOP = """
+import os, sys, types
+sys.path.insert(0, @REPO@)
+os.environ["HOME"] = @HOME@
+import hermes_cli
+from hermes_cli import kanban_loop_remote as r
+r.check_ready = lambda start: None
+hermes_cli.main = types.SimpleNamespace(main=lambda: open(@RAN@, "a").write("ran\\n"))
+r.main()
+"""
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_the_same_host_starts_the_run_the_operator_allowed_and_no_other(card, klh, unproven, tmp_path, monkeypatch, answered):  # health: allow F811 -- pytest fixtures
+    """The real stub and the real attach. The host still cannot prove the older run dead and refuses a start beside it:
+    also the one the operator had just allowed, on every try."""
+    conn, run_id, cannot = unproven
+    old, host_home, ran = stub_mod.Stub(COMMIT).fence, tmp_path / "host-home", tmp_path / "ran"
+    (host_home / ".hermes-worker" / "loops" / old).mkdir(parents=True)
+    assert kb.unblock_task(conn, card)
+    if answered:
+        _told(conn, klh, cannot)
+        assert [w["how"] for w in _ended_words(conn, run_id)] == ["operator"]
+    task = kb.claim_task(conn, card)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(task.current_run_id))
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", task.claim_lock)
+    script, text = tmp_path / "loop.py", _ONE_LOOP
+    for name, value in {"REPO": REPO, "HOME": host_home, "RAN": ran}.items():
+        text = text.replace(f"@{name}@", repr(str(value)))
+    script.write_text(text, encoding="utf-8")
+    lives = f"real = a.end_run; a.end_run = lambda root, fence, grace=0: None if fence == {old!r} else real(root, fence, grace)"
+    monkeypatch.setattr(stub_mod, "ssh_argv", lambda *a: attach_argv(script, host_home, lives))
+    monkeypatch.setattr(sys, "argv", ["stub"])
+    monkeypatch.setenv(stub_mod.WAITS_ENV, "1")
+    code = stub_mod.main()
+    assert (code == 0, ran.exists()) == (answered, answered)
 
 
 def test_a_proof_that_comes_after_the_question_answers_it(card, klh, unproven):  # health: allow F811 -- pytest fixtures
