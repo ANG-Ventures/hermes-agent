@@ -583,7 +583,7 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
     marks = verb_marks(target)
     if not marks:
         return int(handler(args) or 0)
-    want_json, buf = getattr(args, "json", False), io.StringIO()
+    want_json, buf = getattr(args, "json", False) or getattr(args, "as_json", False), io.StringIO()
     with contextlib.redirect_stdout(buf) if want_json else contextlib.nullcontext():
         rc = int(handler(args) or 0)
     targets = [getattr(args, n, None) for n in ("task_id", "parent_id", "child_id")]
