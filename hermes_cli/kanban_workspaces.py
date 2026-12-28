@@ -577,4 +577,6 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from hermes_cli import kanban_workspaces   # the copy the readers import: NOT_RECORDED is one object
+
+    sys.exit(kanban_workspaces.main())

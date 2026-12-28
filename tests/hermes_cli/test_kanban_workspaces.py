@@ -1,7 +1,9 @@
 """``workspaces`` (ontology D3, slice D3-05): which host holds a card's directory, as a row and not as an event replay."""
 from __future__ import annotations
 
+import runpy
 import sqlite3
+import sys
 import threading
 
 import pytest
@@ -351,6 +353,17 @@ def test_the_command_refuses_to_backfill_in_off(home, conn, capsys):
     assert kws.main(["backfill", "--apply"]) == 2
     assert kws.main(["backfill"]) == 0 and kws.main(["compare"]) == 0
     assert "dry run:" in capsys.readouterr().out
+
+
+def test_compare_run_as_a_command_counts_no_difference_where_nothing_is_recorded(home, conn, tmp_path, monkeypatch, capsys):
+    tid, _ = _card(conn, tmp_path)
+    run_id = _run(conn, tid, None)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_runs SET host = NULL WHERE id = ?", (run_id,))
+    monkeypatch.setattr(sys, "argv", ["kanban_workspaces", "compare"])
+    with pytest.raises(SystemExit) as end:
+        runpy.run_module("hermes_cli.kanban_workspaces", run_name="__main__")
+    assert end.value.code == 0 and "differences=0" in capsys.readouterr().out
 
 
 def test_a_board_rebuilt_from_linear_has_none_recorded(home, tmp_path, monkeypatch):
