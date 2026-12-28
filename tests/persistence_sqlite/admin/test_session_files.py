@@ -426,7 +426,7 @@ def test_a_refused_heat_leaves_the_file_another_heat_registered(backend, scope_a
             os.replace(theirs, path)  # another inode at the path
             with closing(sqlite3.connect(store_for(scope_a))) as conn:
                 conn.execute("UPDATE sessions SET file_state = 'file' WHERE id = 'one'")
-                conn.execute("INSERT INTO session_file_positions VALUES ('one', ?, ?, 1, NULL, ?)",
+                conn.execute("INSERT INTO session_file_positions (session_id, device, inode, version, mark, generation) VALUES ('one', ?, ?, 1, NULL, ?)",
                              (path.stat().st_dev, path.stat().st_ino, SESSION_ID_BLOCK))
                 conn.commit()
 

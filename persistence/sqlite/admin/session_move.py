@@ -44,6 +44,7 @@ FOLD_BATCH_ROWS, FOLD_HOLD_S = 500, 0.1
 _FOLD_FEWEST_ROWS = 100
 _ATTEMPTS = "SELECT t.* FROM tool_attempts t JOIN messages m ON m.id = t.request_row WHERE m.session_id = ?"
 _USAGE = "SELECT * FROM session_model_usage WHERE session_id = ?"
+# The whole row: ``applied_version`` goes back to NULL, the fold that began has finished.
 _PUT_POSITION = ("INSERT OR REPLACE INTO session_file_positions (session_id, device, inode, version, mark, generation) "
                  "VALUES (?, ?, ?, ?, ?, ?)")
 _WAY_OUT = ("`hermes sessions release {0} --discard-file` prints what each side holds; with `--accept-loss` it gives "
@@ -172,26 +173,39 @@ class _Fold:
         self.holder, self.file, self.session_id, self.path = holder, file, session_id, path
         self.generation = session_file.block_of(file)
         self.version = file.execute("SELECT version FROM session_copy_clock").fetchone()[0]
+        self.mark = self._mark(self.version)
         self.longest_hold_s, self.writes, self.rows = 0.0, 0, min(_FOLD_FEWEST_ROWS, FOLD_BATCH_ROWS)
+
+    def _mark(self, version: int) -> Optional[int]:
+        """The random mark the file gave a version; None when it no longer keeps it."""
+        row = self.file.execute("SELECT mark FROM session_copy_marks WHERE version = ?", (version,)).fetchone()
+        return row[0] if row else None
 
     def named(self, conn: sqlite3.Connection) -> None:
         if _registered(conn, self.session_id) != self.generation:
             raise SessionFileRefused("state", f"the registry does not name {self.path} as the file of session "
                                               f"{self.session_id!r}; " + _WAY_OUT.format(self.session_id))
         # A generation names a heat, not a version of its file: an older copy of the file (a restore) has it too,
-        # and applied it would take away the rows a later version already brought home.
-        copied = conn.execute("SELECT version FROM session_file_positions WHERE session_id = ?",
-                              (self.session_id,)).fetchone()[0]
-        if copied > self.version:
+        # and applied it would take away the rows a later version already brought home. The version counts from
+        # the fold's FIRST rows (a fold that died after them brought rows home too), and a copy that was written
+        # again after the restore reaches the same number with another mark.
+        version, mark, begun, begun_mark = conn.execute(
+            "SELECT version, mark, applied_version, applied_mark FROM session_file_positions WHERE session_id = ?",
+            (self.session_id,)).fetchone()
+        if begun is not None and begun >= version:
+            version, mark = begun, begun_mark
+        if version > self.version or None not in (mark, self._mark(version)) and mark != self._mark(version):
             raise SessionFileRefused("stale", (
-                f"{self.path} is at version {self.version} and state.db was already brought up to version {copied} "
-                f"of that file: it is an older copy; " + _WAY_OUT.format(self.session_id)))
+                f"{self.path} is at version {self.version} and state.db was already brought up to version {version} "
+                f"of that file: it is an older copy, or one written again since; " + _WAY_OUT.format(self.session_id)))
 
     def write(self, step: Callable[[sqlite3.Connection], T], *, passed: bool = True) -> T:
         def run(conn: sqlite3.Connection) -> T:
             self.named(conn)
             if passed:
                 conn.execute("INSERT OR IGNORE INTO session_file_pass (session_id) VALUES (?)", (self.session_id,))
+                conn.execute("UPDATE session_file_positions SET applied_version = ?, applied_mark = ? WHERE session_id "
+                             "= ? AND applied_version IS NOT ?", (self.version, self.mark, self.session_id, self.version))
             done = step(conn)
             conn.execute("DELETE FROM session_file_pass WHERE session_id = ?", (self.session_id,))
             return done
@@ -602,11 +616,13 @@ def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
     return released
 
 
-def _named(conn: sqlite3.Connection, session_id: str) -> bool:
+def _named(conn: sqlite3.Connection, home: Path, session_id: str) -> bool:
     """Whether the registry names the file at the path of ``session_id`` as a session's: this one's, or that of an
-    id that differs in case only, which a volume that folds case keeps at the same path."""
-    return conn.execute("SELECT 1 FROM sessions WHERE lower(id) = lower(?) AND file_state IS NOT NULL",
-                        (session_id,)).fetchone() is not None
+    id that differs in case only and is kept in the same shard, which a volume that folds case has at the same
+    path."""
+    shard = session_file.path_for(home, session_id).parent
+    return any(other == session_id or session_file.path_for(home, other).parent == shard for (other,) in conn.execute(
+        "SELECT id FROM sessions WHERE lower(id) = lower(?) AND file_state IS NOT NULL", (session_id,)))
 
 
 def trash_removed(admin: AdminFile, session_ids: Iterable[str]) -> int:
@@ -628,7 +644,7 @@ def trash_removed(admin: AdminFile, session_ids: Iterable[str]) -> int:
         return 0
 
     def unnamed(conn: sqlite3.Connection, session_id: str, path: Path) -> int:
-        if _named(conn, session_id) or session_file.look(path) is None:
+        if _named(conn, home, session_id) or session_file.look(path) is None:
             return 0
         session_file.to_trash(path)
         return 1
@@ -648,7 +664,8 @@ def sweep(admin: AdminFile, *, now: Optional[float] = None) -> dict[str, int]:
     after ``TRASH_KEEP_S``; and delete what has been in ``.trash/`` for ``TRASH_KEEP_S`` (a damaged file and one a
     release put aside are kept)."""
     now = time.time() if now is None else now
-    sessions = admin.db_path.parent / "sessions"
+    home = admin.db_path.parent
+    sessions = home / "sessions"
     done = {"trashed": 0, "deleted": 0}
     if not session_file.made(sessions / ".trash"):
         return done
@@ -660,13 +677,20 @@ def sweep(admin: AdminFile, *, now: Optional[float] = None) -> dict[str, int]:
 
     def unnamed(conn: sqlite3.Connection, path: Path) -> bool:
         # An unprepared store names no file.
-        if ("file_state" in _columns(conn, "sessions") and _named(conn, path.stem)) or age(path) < 0:
+        if ("file_state" in _columns(conn, "sessions") and _named(conn, home, path.stem)) or age(path) < 0:
             return False
         grace = session_file.TRASH_GRACE_S if session_file.retired(path, path.stem) else session_file.TRASH_KEEP_S
         if age(path) <= grace:
             return False
         session_file.to_trash(path)
         return True
+
+    def a_session_file(path: Path) -> bool:
+        """Whether ``path`` is where a session's file is kept: any other ``.db`` in a shard is not the sweep's."""
+        try:
+            return session_file.path_for(home, path.stem) == path
+        except SessionFileRefused:
+            return False
 
     def old(path: Path) -> bool:
         """Whether a file in ``.trash/`` is the sweep's to delete now."""
@@ -677,7 +701,7 @@ def sweep(admin: AdminFile, *, now: Optional[float] = None) -> dict[str, int]:
     with admin._writer("sweep_session_files") as holder:
         for path in sorted(sessions.glob("[0-9a-f][0-9a-f]/*.db")):
             try:
-                if path.stem not in named and age(path) > session_file.TRASH_GRACE_S:
+                if a_session_file(path) and path.stem not in named and age(path) > session_file.TRASH_GRACE_S:
                     # Under the home file's write lock: no heat registers the file while it is looked at and moved.
                     done["trashed"] += holder._execute_write(lambda conn, path=path: unnamed(conn, path))
             except SessionFileRefused as exc:  # one file that cannot be looked at or is open here: the rest still go

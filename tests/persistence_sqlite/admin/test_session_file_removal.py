@@ -164,6 +164,68 @@ def test_the_file_at_the_name_of_a_deleted_id_is_kept_while_an_id_of_another_cas
     assert alias.exists() and admin.fold_session(lower).status == "folded"
 
 
+def test_an_id_of_another_case_in_another_shard_does_not_keep_a_deleted_file(backend, scope_a):
+    """Prism 76cf6b9fcc5b: any registered id that differed in case only was taken to own the file, in whatever
+    shard its own file is: the transcript of the deleted id stayed in its shard for as long as the other was heated."""
+    admin = _seeded(backend, scope_a, "A", "a")
+    assert session_file.path_for(_home(scope_a), "A").parent != session_file.path_for(_home(scope_a), "a").parent
+    admin.heat_session("A")
+    admin.fold_session("A")
+    admin.heat_session("a")
+    assert admin.remove_session_files(["A"]) == 1 and _files(scope_a) == ["a.db"]
+
+
+def test_a_sweep_takes_only_a_file_at_the_path_of_a_session(real):
+    """Prism 1f77296df735: every ``*.db`` in a shard was the sweep's, so a database someone kept there was trashed
+    after a day and deleted after another."""
+    home, _store, door = real
+    shard = home / "sessions" / ("00" if session_file.path_for(home, "stray").parent.name != "00" else "01")
+    shard.mkdir(exist_ok=True)
+    kept = [shard / "notes.backup.db", shard / "stray.db"]  # no session id, and a session id in another's shard
+    for path in kept:
+        path.write_bytes(b"not a session")
+    for days in (10, 20):
+        done = door.sweep_session_files(now=time.time() + days * session_file.TRASH_KEEP_S)
+        assert done == {"trashed": 0, "deleted": 0} and all(path.exists() for path in kept)
+
+
+def test_a_never_active_prune_leaves_a_session_whose_rows_are_in_its_file(real, tmp_path):
+    """Prism e438bcab21e2: a session made and heated before its first turn has no row at home and looked never
+    active there; the prune deleted it and trashed the only transcript."""
+    home, store, door = real
+    seed_session(store, "fresh", "telegram", session_key="agent:main:telegram:dm:100")
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        conn.execute("UPDATE sessions SET started_at = 1.0 WHERE id = 'fresh'")
+        conn.commit()
+    assert [row.session_id for row in store.routing.never_active_keyed_sessions(older_than_days=30)] == ["fresh"]
+    door.heat_session("fresh")
+    with closing(sqlite3.connect(session_file.path_for(home, "fresh"))) as conn:
+        conn.execute(INSERT.replace("'one'", "'fresh'"), ("only in the file", "u1"))
+        conn.commit()
+    assert store.routing.prune_never_active(older_than_days=30, media_root=str(tmp_path)).sessions_deleted == 0
+    assert _shards(home) == ["fresh.db"] and door.fold_session("fresh").status == "folded"
+
+
+def test_a_delete_from_a_dashboard_with_no_gateway_moves_the_file_too(real, monkeypatch):
+    """Prism 3db06dba837c: the standalone dashboard runs the same ``session.mutate`` and only fired the hook."""
+    from gateway.owner_identity import host_owner_subject
+    from gateway.session_contract import SessionActor
+    from hermes_cli import web_server_sessions
+
+    home, store, door = real
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    door.heat_session("one")
+    door.fold_session("one")
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        revision, generation = conn.execute("SELECT runtime_revision, runtime_generation FROM sessions WHERE id = 'one'").fetchone()
+    persistence_assembly.close_all_stores()
+    actor = SessionActor(host_owner_subject(), str(home), frozenset({"session:read", "session:control"}), "http")
+    web_server_sessions._mutate_offline_store(None, actor, {
+        "session_id": "one", "request_id": "delete", "expected_revision": revision,
+        "expected_generation": generation, "operation": "delete", "payload": {}})
+    assert _shards(home) == [] and _trash(home) == ["one"]
+
+
 def test_a_sweep_goes_on_past_a_file_it_cannot_move(real, monkeypatch):
     """Prism 9be58ee9bc5a: one refused file ended the pass before the rest were trashed and before anything in
     the trash was deleted, on every pass for as long as that file stayed as it was."""

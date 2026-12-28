@@ -472,7 +472,15 @@ class _MoveBatch:
             # Gained ledger rows since the scan, or its rows are in a file of its own (fold it first): never copied.
             except (SessionLedgered, SessionFileRefused) as exc:
                 self._errors[sid] = exc
-        ordered = _parents_first([p for p in payloads.values() if p is not None])
+        # A row refused before it was read keeps its ancestors in the source: copied now, a parent would be in both
+        # stores until the child moves, and the next run takes the copy for the row whatever the source holds by then.
+        for sid in list(self._errors):
+            held = src_db.export_session_row(sid)
+            while held is not None and (parent := held["session"].get("parent_session_id")) not in self._errors:
+                if (held := payloads.get(parent)) is not None:
+                    self._errors[parent] = RuntimeError(
+                        f"its child {sid} did not move; kept in the {self.src.profile} store with it")
+        ordered = _parents_first([p for sid, p in payloads.items() if p is not None and sid not in self._errors])
         result: dict[str, dict[str, int]] = {sid: {"missing": 1} for sid, p in payloads.items()
                                              if p is None and sid not in self._errors}
         for payload in ordered:
@@ -496,10 +504,6 @@ class _MoveBatch:
         # Deleting a row detaches its children still in the source; a child that did not move
         # must find its parent there on the next run.
         awaited = {p["session"].get("parent_session_id") for p in ordered if p["session"]["id"] in self._errors}
-        # And a child that was refused before it was read (it is in a file of its own, or gained ledger rows).
-        for sid in self._errors.keys() - payloads.keys():
-            if (row := src_db.export_session_row(sid)) is not None:
-                awaited.add(row["session"].get("parent_session_id"))
         for payload in ordered:
             sid = payload["session"]["id"]
             if sid not in result or sid in awaited or "copied_incomplete" in result[sid]:

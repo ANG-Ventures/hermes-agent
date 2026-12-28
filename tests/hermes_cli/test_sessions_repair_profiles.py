@@ -696,7 +696,8 @@ def test_a_failing_row_moves_alone_and_its_lineage_waits_with_it(homes, monkeypa
 
 def test_a_child_in_a_file_of_its_own_keeps_its_parent_in_the_source(homes, monkeypatch):
     """Prism 5fa428d26cb9: a child whose rows are in a session file is refused before it is read, so nothing made
-    its parent wait: the parent moved, its source row was deleted, and the child's link to it was cleared for good."""
+    its parent wait: the parent moved, its source row was deleted, and the child's link to it was cleared for good.
+    The parent is not copied either: a copy left beside the source row is what the next run would take for it."""
     from persistence_assembly import open_profile_repair
 
     monkeypatch.setattr("hermes_cli.sessions_cmd_repair_profiles.default_snapshot", lambda store: "snap")
@@ -715,6 +716,11 @@ def test_a_child_in_a_file_of_its_own_keeps_its_parent_in_the_source(homes, monk
         assert session_row(root, "kid")["parent_session_id"] == "par" and session_row(root, "par") is not None
     finally:
         root.close()
+    acme = _store(homes["acme"])
+    try:
+        assert session_row(acme, "par") is None
+    finally:
+        acme.close()
     door.fold_session("kid")
     assert _run(apply=True) == 0
     acme = _store(homes["acme"])
