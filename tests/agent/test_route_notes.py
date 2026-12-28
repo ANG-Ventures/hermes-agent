@@ -548,7 +548,8 @@ def test_mid_turn_note_is_a_standalone_user_row_after_the_tool_result():
     assert [m["role"] for m in s.api_messages[-3:]] == ["assistant", "tool", "user"]
     assert s.api_messages[-1]["content"].startswith("[Route note: fell back to sonnet-5")
     ri.commit_call(a, s, call)
-    assert s.messages[-1] == {"role": "user", "content": call.note, "display_kind": ri.ROUTE_NOTE_DISPLAY_KIND}
+    assert s.messages[-1] == {"role": "user", "content": call.note, "origin": "context_note",
+                              "display_kind": ri.ROUTE_NOTE_DISPLAY_KIND}
     assert s.api_messages[-1]["role"] == "tool"  # the request copy is ephemeral
 
 

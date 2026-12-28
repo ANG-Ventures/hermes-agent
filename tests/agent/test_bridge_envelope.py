@@ -309,7 +309,7 @@ def test_a_review_is_a_branch_of_its_parent_for_all_its_requests(lanes, provider
         assert envelope["branch"]["kind"] == "review" and envelope["branch"]["branch_id"].startswith("review-")
         assert envelope["branch"]["parent_conversation_id"] == "P"
         assert envelope["branch"]["parent_message_uid"] == uid(4)
-    assert [r["kind"] for r in second["messages"][-3:]] == ["human", "model", "tool_result"]
+    assert [r["kind"] for r in second["messages"][-3:]] == ["harness_notice", "model", "tool_result"]
     assert second["messages"][:5] == first["messages"]  # the fork's own prompt keeps the uid it was given
     assert first["branch"] == second["branch"] != other["branch"]
 

@@ -5,9 +5,10 @@ import hashlib
 
 import logging
 import re
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from agent.context_compressor import (
     COMPRESSED_SUMMARY_METADATA_KEY, _DB_PERSISTED_MARKER, ContextCompressor,
@@ -25,10 +26,11 @@ from agent.message_metadata import (
     REPAIR_BOOKKEEPING_FIELDS,
     RESTORED_FROM_STORE, TOOL_CALL_UID, TOOL_CALL_UIDS, TOOL_WRITE_RETRY, TURN_TOKEN, copy_identity_fields, message_identity, tool_call_uid_from_history,
 )
+from session_rules.origin import ORIGIN_SPANS, known_origin, spans_of, stamp as stamp_origin
 from session_rules.tool_call_uids import tool_call_uid_map
-from session_rules.turn_spans import splice_turn_constituent
+from session_rules.turn_spans import rewrite_user_content, splice_turn_constituent
 from session_rules.turns import (
-    MERGED_TURN_SPANS, message_uid_or_none, _durable_content, _is_ephemeral_scaffolding,
+    MERGED_TURN_SPANS, message_uid_or_none, repair_message_sequence, uid_list, _durable_content, _is_ephemeral_scaffolding,
 )
 from agent.transcript_repair import sync_flushed_message_markers
 from persistence.conversation.messages import NewMessage, RowDisposition
@@ -100,6 +102,238 @@ def durable_user_row_content(agent, msg: dict, content: Any, api_content: Any) -
             api_content = content
         content = _content_with_turn_override(msg, content, override, getattr(agent, "_current_turn_message_uid", None))
     return content, api_content
+
+
+# --- who wrote which part of a joined user row (``display_metadata.origin_spans``, ``session_rules.origin``) ---
+# ``(origin, message uid, text)`` of one part. ``MERGED_TURN_SPANS`` holds the same layout without the origins, in memory.
+OriginPart = Tuple[Optional[str], Optional[str], str]
+
+
+def origin_parts(row: dict) -> Optional[List[OriginPart]]:
+    """The parts of a user row in text order: its recorded spans, else the whole row as one part. ``None`` when the
+    content is not text. A joined row without a usable layout is one part no uid names."""
+    content = row.get("content")
+    if not isinstance(content, str):
+        return None
+    spans = spans_of(row)
+    if spans is None:
+        opaque = uid_list(row.get(ABSORBED_MESSAGE_UIDS)) or MERGED_TURN_PREFIX in row
+        return [(known_origin(row.get(ORIGIN)), None if opaque else message_uid_or_none(row), content)]
+    parts, start = [], 0
+    for origin, uid, length in spans:
+        parts.append((origin, uid, content[start:start + length]))
+        start += length + 2
+    return parts
+
+
+def origin_parts_without(row: dict, content: Any, origin: str) -> Optional[List[OriginPart]]:
+    """``row``'s parts once a rewrite to ``content`` took out what ``origin`` wrote; ``None`` when that is not what
+    is left. Read before the rewrite."""
+    parts = origin_parts(row)
+    if parts is None or not isinstance(content, str):
+        return None
+    if len(parts) == 1:
+        return [(parts[0][0], parts[0][1], content)]
+    return [part for part in parts if part[0] != origin]  # ``record_origin_parts`` checks them against the text
+
+
+def common_origin(parts: Optional[List[OriginPart]]) -> Optional[str]:
+    """The one origin every part has, else ``None``."""
+    origins = {origin for origin, _uid, _text in parts or ()}
+    return origins.pop() if len(origins) == 1 else None
+
+
+def record_origin_parts(row: dict, parts: Optional[List[OriginPart]]) -> None:
+    """Record who wrote ``row``, whose content was just built from ``parts`` joined by a blank line.
+
+    One part: the row has that part's origin. Several: ``origin_spans`` names each, and the row keeps an origin only
+    when all share it. Parts that do not add up to the content leave neither, so a reader falls back to the wording
+    check and never loses a person's words. A layout of only unknown parts says nothing and is not recorded."""
+    kept = [part for part in parts or () if part[2]]
+    if not kept or "\n\n".join(text for _origin, _uid, text in kept) != row.get("content"):
+        kept = []
+    if (origin := common_origin(kept)) is not None:
+        row[ORIGIN] = origin
+    else:
+        row.pop(ORIGIN, None)
+    spans = [[origin, uid, len(text)] for origin, uid, text in kept]
+    metadata = row.get("display_metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    if len(spans) > 1 and any(span[0] for span in spans):
+        row["display_metadata"] = {**metadata, ORIGIN_SPANS: spans}
+    elif ORIGIN_SPANS in metadata:
+        row["display_metadata"] = {**metadata, ORIGIN_SPANS: None}  # the flush removes the stored layout too
+
+
+def settle_origin_spans(rows: List[Any]) -> None:
+    """Before compacted rows are written as new rows: a layout that does not tile its row's text goes, and the row's
+    origin with it."""
+    for row in rows:
+        metadata = row.get("display_metadata") if isinstance(row, dict) else None
+        if not isinstance(metadata, dict) or ORIGIN_SPANS not in metadata or spans_of(row) is not None:
+            continue
+        if metadata[ORIGIN_SPANS] is not None:
+            row.pop(ORIGIN, None)
+        _set_origin_spans(row, None)
+
+
+def record_merged_summary(row: dict, before: Optional[List[OriginPart]], leading: str) -> None:
+    """``row`` had a compaction summary merged into it: *leading* is the text now ahead of its old parts. ``""`` is the
+    layout that wraps the old text in a header instead: no parts, so no origin either."""
+    if row.get("role") == "user":
+        record_origin_parts(row, [("summary", None, leading.removesuffix("\n\n")), *before] if leading and before else None)
+
+
+def without_summary_part(row: dict, strip: Callable[[dict], Optional[dict]]) -> Optional[dict]:
+    """``strip(row)``, the row without its compaction summary; a joined row keeps who wrote the rest."""
+    stripped = strip(row)
+    if stripped is not None and ORIGIN_SPANS in (row.get("display_metadata") or {}) and stripped["content"] != row["content"]:
+        record_origin_parts(stripped, origin_parts_without(row, stripped["content"], "summary"))
+    return stripped
+
+
+def record_restatement(row: dict, request: dict, text: str, before: Optional[List[OriginPart]]) -> None:
+    """``row`` now ends in *text*, the restatement of *request* after the parts *before*. Whoever wrote the request
+    wrote its restatement; on a summary carrier that is what follows the summary."""
+    asked_by = common_origin([part for part in origin_parts(request) or () if part[0] != "summary"])
+    if row.get("role") == "user":
+        record_origin_parts(row, None if before is None else [*before, (asked_by, message_uid_or_none(request), text)])
+
+
+def replace_context_note(row: dict, kept: Any, content: Any, note: Optional[str] = None) -> None:
+    """Rewrite ``row`` to *content*: *kept*, which is the row without its old task list, and then the new *note*."""
+    parts = origin_parts_without(row, kept, "context_note")
+    rewrite_user_content(row, content)
+    if note:
+        parts = parts and [*parts, ("context_note", None, note)]
+    if note or parts is not None:
+        record_origin_parts(row, parts)
+        settle_origin_spans([row])
+
+
+# The agent whose turn runs in this context.
+_TURN_AGENT: ContextVar[Any] = ContextVar("hermes_origin_turn_agent", default=None)
+
+
+@contextmanager
+def turn_row_scope(agent) -> Iterator[None]:
+    """For one turn, ``turn_row_origin`` reads the turn's own row off *agent*."""
+    token = _TURN_AGENT.set(agent)
+    try:
+        yield
+    finally:
+        _TURN_AGENT.reset(token)
+
+
+def turn_row_origin(user_message: Any) -> Dict[str, str]:
+    """``{"origin": ...}`` of the running turn's own user row when it holds exactly *user_message*, else ``{}``: a row
+    of unknown origin is restored as unknown, which counts as a person's."""
+    row = getattr(_TURN_AGENT.get(), "_current_turn_staged", None)
+    origin = known_origin(row.get(ORIGIN)) if isinstance(row, dict) and row.get("content") == user_message else None
+    return {ORIGIN: origin} if origin else {}
+
+
+def stamp_review_prompt(agent) -> None:
+    """The row that opens a background review's turn is the review prompt, whoever started the review."""
+    row = getattr(agent, "_current_turn_staged", None)
+    if getattr(agent, "_memory_write_origin", None) == "background_review" and isinstance(row, dict):
+        stamp_origin(row, "review")
+
+
+def _set_origin_spans(row: dict, spans: Optional[list]) -> None:
+    """Set or remove the layout; metadata left empty goes, as if it had never been there."""
+    metadata = {k: v for k, v in (row.get("display_metadata") or {}).items() if k != ORIGIN_SPANS}
+    if spans:
+        metadata[ORIGIN_SPANS] = spans
+    if metadata:
+        row["display_metadata"] = metadata
+    else:
+        row.pop("display_metadata", None)
+
+
+def repair_message_sequence_with_origins(agent, messages: list[dict]) -> int:
+    """``repair_message_sequence``, recording on each user row it folded others into who wrote which part. The repair
+    keeps order, so a survivor holds its own text and that of every user row up to the next survivor."""
+    before = [(msg, origin_parts(msg)) for msg in messages if isinstance(msg, dict) and msg.get("role") == "user"]
+    repairs = repair_message_sequence(agent, messages)
+    if repairs <= 0:
+        return repairs
+    kept = {id(msg) for msg in messages}
+    joined: list[tuple[dict, list]] = []
+    for msg, parts in before:
+        if id(msg) in kept:
+            joined.append((msg, [parts]))
+        elif joined:
+            joined[-1][1].append(parts)
+    for msg, groups in joined:
+        if len(groups) > 1:
+            record_origin_parts(msg, None if None in groups else [part for parts in groups for part in parts])
+    return repairs
+
+
+def _origin_parts_with_override(agent, msg: dict) -> Optional[List[OriginPart]]:
+    """``msg``'s parts with the persist override in place of the current turn's own; ``None`` when no one part is it."""
+    turn_uid, override = getattr(agent, "_current_turn_message_uid", None), getattr(agent, "_persist_user_message_override", None)
+    parts = origin_parts(msg) or []
+    if [uid for _origin, uid, _text in parts].count(turn_uid) != 1 or not isinstance(override, str):
+        return None
+    return [(origin, uid, override if uid == turn_uid else text) for origin, uid, text in parts]
+
+
+def _fit_origin_spans(agent, msg: dict, row: dict) -> None:
+    """Make the layout on a row about to be written describe the text it stores: the persist override replaces the
+    current turn's own part."""
+    metadata = msg.get("display_metadata")
+    if row["role"] != "user" or not isinstance(metadata, dict) or not metadata.get(ORIGIN_SPANS):
+        return
+    if row["content"] == msg.get("content") or not isinstance(row["content"], str):
+        if spans_of(row) is None:
+            record_origin_parts(row, None)
+        return
+    record_origin_parts(row, _origin_parts_with_override(agent, msg))
+
+
+@contextmanager
+def _origin_spans_apart(agent, batch_rows: list[dict], batch_msgs: list[dict]) -> Iterator[None]:
+    """Write each batch row's layout where the store takes it, and leave the live dict saying what the stored row says.
+
+    A new row carries its layout. A rewrite of a stored row covers only its content columns and hands back metadata
+    the live dict lacks, so there the layout is taken off both dicts and merged into the row after the write. A write
+    that raises leaves the live dicts as they were."""
+    before, rewritten = [], []
+    for row, msg in zip(batch_rows, batch_msgs):
+        live, metadata = msg.get("display_metadata"), row.get("display_metadata")
+        if row["role"] != "user" or not (isinstance(live, dict) and ORIGIN_SPANS in live):
+            continue
+        before.append((msg, live))
+        spans = metadata.get(ORIGIN_SPANS) if isinstance(metadata, dict) else None
+        if isinstance(row.get("_row_id"), int) or isinstance(row.get(DB_ROW_SNAPSHOT), str):
+            rewritten.append((msg, spans))
+            spans = None
+        _set_origin_spans(row, spans)
+        row.setdefault("display_metadata", None)
+        _set_origin_spans(msg, spans)
+    try:
+        yield
+    except BaseException:
+        for msg, live in before:
+            msg["display_metadata"] = live
+        raise
+    for msg, spans in rewritten:
+        if _merge_origin_spans(agent, msg.get("_row_id") or msg.get("_db_persisted_row_id"), spans) and spans:
+            _set_origin_spans(msg, spans)
+
+
+def _merge_origin_spans(agent, row_id: Any, spans: Optional[list]) -> bool:
+    """Merge a layout into its stored row (``None`` removes the stored one); whether it landed."""
+    merge = getattr(_user_row_verbs(agent), "merge_message_display_metadata", None)
+    if not isinstance(row_id, int) or not callable(merge):
+        return False
+    try:
+        return bool(merge(agent.session_id, row_id, display_kind=None, display_metadata={ORIGIN_SPANS: spans}))
+    except Exception:
+        logger.warning("origin spans of row %s were not stored", row_id, exc_info=True)
+        return False
 
 
 def _summary_display_kind(msg: dict) -> Any:
@@ -521,6 +755,7 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
     # The merge witness rides on the survivor's row (an owned column: a row-addressed rewrite of the
     # survivor writes it too), so a restart sees which rows the composite folded.
     copy_identity_fields(msg, row)
+    _fit_origin_spans(agent, msg, row)
     if isinstance(msg.get(DB_ROW_SNAPSHOT), str):
         row[DB_ROW_SNAPSHOT] = msg[DB_ROW_SNAPSHOT]
     return row
@@ -968,12 +1203,16 @@ class SessionPersistenceMixin:
         if not (isinstance(msg, dict) and msg.get("role") == "user"):
             return
         if _override_replaces_content(msg, msg.get("content"), override):
+            joined = ORIGIN_SPANS in (msg.get("display_metadata") or {})
+            parts = _origin_parts_with_override(self, msg) if joined else None
             msg["content"], spans = _turn_override(
                 msg, msg.get("content"), override, getattr(self, "_current_turn_message_uid", None))  # sidecar-exempt: user row (checked above)
             if spans:
                 msg[MERGED_TURN_SPANS] = spans
             else:
                 msg.pop(MERGED_TURN_SPANS, None)
+            if joined and spans_of(msg) is None:  # a flush before this already fitted the layout to the stored text
+                record_origin_parts(msg, parts)
         if timestamp is not None:
             msg["timestamp"] = timestamp
         if platform_id is not None:  # load-bearing for restart drain-window recovery dedup (has_platform_message_id)
@@ -1020,7 +1259,7 @@ class SessionPersistenceMixin:
         while tail("_empty_recovery_synthetic", "_empty_terminal_sentinel"):
             messages.pop()
 
-    _repair_message_sequence = _forward("session_rules.turns", "repair_message_sequence")
+    _repair_message_sequence = _forward("agent.session_persistence", "repair_message_sequence_with_origins")
 
     def _flush_messages_to_session_db(self, messages: list[dict], conversation_history: Optional[list[dict]] = None):
         """Serialize direct and turn-boundary session flushes per agent."""
@@ -1059,7 +1298,7 @@ class SessionPersistenceMixin:
             replay = getattr(self, "_session_row_replay_pending", None) == self.session_id
             with timed(self, "collect"):
                 batch_rows, batch_msgs = _db_flush_collect(self, messages, conversation_history, replay)
-            with timed(self, "write"):
+            with timed(self, "write"), _origin_spans_apart(self, batch_rows, batch_msgs):
                 _db_flush_write(self, batch_rows, batch_msgs, messages)
             _record_turn_output_uids(self, batch_msgs)
             self._session_row_replay_pending = None
