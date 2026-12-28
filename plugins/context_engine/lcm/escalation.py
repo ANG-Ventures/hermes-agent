@@ -538,6 +538,7 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
     """
     try:
         from agent.auxiliary_client import call_llm
+        from agent.conversation_compression_deadline import waiting_for_summary_model
         call_kwargs = {
             "task": "compression",
             "messages": [{"role": "user", "content": prompt}],
@@ -555,7 +556,8 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             apply_lcm_model_route(call_kwargs, model)
         if timeout is not None:
             call_kwargs["timeout"] = timeout
-        response = call_llm(**call_kwargs)
+        with waiting_for_summary_model():
+            response = call_llm(**call_kwargs)
         refusal = _summary_refusal_reason(response, max_tokens)
         if refusal:
             raise SummaryRefusedError(refusal)
@@ -717,20 +719,6 @@ def _refusal_fallback_routes() -> list[dict]:
     return routes
 
 
-def _host_pinned_route() -> dict | None:
-    """The route the host pinned for this attempt after the configured one stalled, else None.
-
-    ``{}`` is the host's "no summary model" pin: every route stalled."""
-    from agent.context_compressor import pinned_summary_route
-
-    pin = pinned_summary_route()
-    if pin is None:
-        return None
-    if pin.get("deterministic") is True:
-        return {}
-    return {name: pin[name] for name in _REFUSAL_HOP_ROUTE_FIELDS if pin.get(name) not in (None, "")}
-
-
 def _refusal_route_label(route: dict) -> str:
     return f"{route.get('provider', '')}/{route.get('model', '')}"
 
@@ -741,26 +729,11 @@ def _refusal_route_key(route: dict) -> str:
     return f"fallback_chain=>{str(route.get('provider') or '').lower()}|{route.get('model')}|{base_url}"
 
 
-def _configured_route(model: str) -> dict:
+def _configured_route_identity(model: str) -> tuple[str, str] | None:
     resolved = _resolve_summary_route((model or "").strip())
-    return dict(zip(("provider", "model", "base_url"), resolved[1:])) if resolved else {}
-
-
-def _first_candidates(chain: list[str]) -> list[tuple[str, dict | None]]:
-    """``(configured model alias, pinned route or None)`` to ask first. After a stall that is only the route the
-    host pinned, as the configured routes are what stalled, or nothing when every route stalled."""
-    pinned = _host_pinned_route()
-    if pinned is None:
-        return [(m, None) for m in chain]
-    return [("", pinned)] if pinned else []
-
-
-def _refusal_hop_candidates(chain: list[str], asked: list[tuple[str, dict | None]]) -> list[tuple[str, dict | None]]:
-    """The ``fallback_chain`` routes that are neither configured here nor already asked."""
-    from agent.conversation_compression_routes import same_destination
-
-    tried = [_configured_route(m) for m in chain] + [r for _m, r in asked if r]
-    return [("", route) for route in _refusal_fallback_routes() if not any(same_destination(route, t) for t in tried)]
+    if resolved is None:
+        return None
+    return (resolved[1] or "").lower(), (resolved[2] or "").lower()
 
 
 def _invoke_summary_llm_chain(
@@ -777,7 +750,8 @@ def _invoke_summary_llm_chain(
     refused_routes: list[str] | None = None,
 ) -> Optional[str]:
     chain = _summary_model_chain(model, fallback_models)
-    candidates = _first_candidates(chain)
+    # (configured model alias, pinned fallback_chain route or None)
+    candidates: list[tuple[str, dict | None]] = [(m, None) for m in chain]
     skipped = 0
     drained: SummaryRelayDrainingError | None = None
     refused_here = False
@@ -792,13 +766,18 @@ def _invoke_summary_llm_chain(
             if hopped or not refused_here:
                 break
             hopped = True
-            extra = _refusal_hop_candidates(chain, candidates)
+            tried = {_configured_route_identity(m) for m in chain}
+            extra = [
+                ("", route)
+                for route in _refusal_fallback_routes()
+                if (str(route["provider"]).lower(), str(route["model"]).lower()) not in tried
+            ]
             if not extra:
                 break
             logger.warning(
                 "LCM summary refused on every configured route; hopping to "
                 "auxiliary.compression.fallback_chain: %s",
-                ", ".join(_refusal_route_label(r) for _m, r in extra if r),
+                ", ".join(_refusal_route_label(r) for _m, r in extra),
             )
             candidates.extend(extra)
         candidate_model, route = candidates[index]

@@ -52,10 +52,9 @@ from agent.conversation_compression_codex import _compress_context_via_codex_app
 from agent.native_manual_compaction import has_new_native_compaction_checkpoint, wrap_compress_with_native_manual
 from agent.turn_identity_projection import compress_keeping_turn, publish_selected_candidate, record_selection
 from agent.conversation_compression_deadline import (
-    CompressionClock, HostStages, _prior_timeout_failures, request_exceeds_model_window,
+    CompressionClock, HostStages, _prior_timeout_failures, compression_attempt_stalled, request_exceeds_model_window,
     resolve_context_compression_timeouts,
 )
-from agent.conversation_compression_routes import leaving_routes, resolve_compression_fallback_routes
 from agent.conversation_compression_scaffolding import (
     _SYNTHETIC_USER_FLAGS, _message_text, _strip_stale_todo_snapshot, _strip_stale_todo_snapshot_from_row,
     _todo_snapshot_is_only_content, close_todo_snapshot, is_user_role_scaffolding,
@@ -499,8 +498,9 @@ class CompressionCommitFence:
         self.clock = CompressionClock(time.monotonic)
         self._last_progress = time.monotonic()
         self._progress_observed = False
-        # The gateway's own step this attempt is in; "" while it waits for the summary model.
-        self.local_step = ""
+        self.stages: HostStages | None = None
+        self.local_step = ""  # the gateway's own step this attempt is in; "" while it waits for the summary model
+        self.stalled_step = ""  # ``local_step`` when the watchdog gave up on the attempt
         self._deadline: float | None = None
         self._hard_deadline: float | None = None
         self._retain_cancelled_lock_until_worker_done = False
@@ -552,7 +552,7 @@ class CompressionCommitFence:
         self._progress_observed = True
 
     def touch_local_progress(self, step: str | None = None) -> None:
-        """Restart the idle limit for the engine's own work; not provider output, so not ``progress_observed``.
+        """Restart the idle limit for the gateway's own work; not provider output, so not ``progress_observed``.
         Not once cancelled: the stall backoff reads how long the attempt was silent."""
         if self.is_cancelled:
             return
@@ -808,37 +808,6 @@ def _get_compress_timeout_executor():
         return _compress_timeout_executor
 
 
-def compression_attempt_stalled(
-    *, commit_fence: Optional[CompressionCommitFence], started_at: float, idle_timeout_seconds: Optional[float] = None
-) -> bool:
-    """Return whether a pre-commit cancel landed after the stall window.
-    An early ``/stop`` stays cooldown-neutral; an interrupt after the inactivity budget counts as a stall so
-    the next automatic turn does not blindly retry.
-
-    When the fence (or, without a fence, the attempt clock) has already sat idle for the configured
-    compression inactivity budget, the interrupt is a stalled attempt — the same condition the host timeout
-    uses — and the next automatic turn must not blindly retry that strategy (#96775).
-    """
-    idle = idle_timeout_seconds
-    if idle is None:
-        idle, _ceiling = resolve_context_compression_timeouts()
-    try:
-        idle = float(idle)
-    except (TypeError, ValueError):
-        return False
-    if idle <= 0:
-        return False
-    if commit_fence is not None:
-        try:
-            return float(commit_fence.seconds_since_progress()) >= idle
-        except Exception:
-            return False
-    try:
-        return (time.monotonic() - float(started_at)) >= idle
-    except (TypeError, ValueError):
-        return False
-
-
 def _stall_source_fingerprint(agent: Any, messages: Any, approx_tokens: Optional[int]) -> str:
     """Identity of the stalled source context + summary strategy."""
     compressor = getattr(agent, "context_compressor", None)
@@ -878,10 +847,106 @@ def _record_stall_interrupted_backoff(
     return True
 
 
+def resolve_compression_fallback_route() -> Optional[dict]:
+    """Return a task fallback route, or an eligible inherited main route for auto.
+
+    The chain is the user's declared answer to "the configured compression
+    route is unhealthy". The auxiliary client applies it from its exception
+    handler, so a route that *stalls* — connection open, no tokens, aborted by
+    the host's progress-aware timeout — never reaches it (#78981). This
+    resolves the same config into explicit ``call_llm`` route arguments the
+    stall path can pin onto one retry.
+
+    Only the first structurally complete entry is returned: one extra bounded
+    attempt is the budget for a stall, and if that entry cannot build a client
+    (or errors) the auxiliary client's own exception path still walks the rest
+    of the chain from there. Returns ``None`` when no entry is usable, which
+    keeps the historical continue-without-compression behaviour.
+    """
+    try:
+        from agent.auxiliary_client import (
+            _fallback_entry_api_key,
+            _get_auxiliary_task_config,
+            resolve_task_fallback_chain,
+        )
+
+        task_config = _get_auxiliary_task_config("compression")
+        # ``{provider: auto}`` resolves to the session's main model (context-
+        # local runtime); dropped when absent or equal to the stalled primary.
+        chain = resolve_task_fallback_chain("compression")
+        # Explicit task routes retain precedence. Auto tasks without one use
+        # the same eligibility policy as the auxiliary client's error path.
+        has_task_route = any(
+            str(entry.get("provider") or "").strip()
+            and str(entry.get("model") or "").strip()
+            for _i, entry in chain
+        )
+        inherited = False
+        if not has_task_route and str(task_config.get("provider") or "auto").strip().lower() == "auto":
+            from agent.auxiliary_client import (
+                _fallback_destination_from_entry,
+                _select_main_fallback_entry,
+            )
+
+            client, model, _provider, entry = _select_main_fallback_entry(
+                "compression", reason="summary stalled"
+            )
+            if entry is not None:
+                destination = _fallback_destination_from_entry(entry, client, model)
+                chain = [(0, dict(
+                    entry, model=model, base_url=destination.base_url,
+                    api_mode=destination.api_mode,
+                    api_key=_fallback_entry_api_key(entry) or getattr(client, "api_key", None),
+                ))]
+                inherited = True
+    except Exception:
+        logger.debug("compression fallback_chain lookup failed", exc_info=True)
+        return None
+    if not isinstance(chain, list):
+        return None
+
+    for index, entry in chain:
+        if not isinstance(entry, dict):
+            continue
+        provider = str(entry.get("provider") or "").strip()
+        model = str(entry.get("model") or "").strip()
+        # Both are required to name a route. _resolve_fallback_entry applies
+        # the same rule when the aux client walks this chain itself.
+        if not provider or not model:
+            continue
+        try:
+            api_key = _fallback_entry_api_key(entry)
+        except Exception:
+            logger.debug(
+                "compression fallback_chain[%d] api key resolution failed",
+                index,
+                exc_info=True,
+            )
+            api_key = None
+        from agent.auxiliary_client import _coerce_positive_timeout
+
+        timeout = _coerce_positive_timeout(entry.get("timeout"))
+        return {
+            "label": (
+                f"main fallback ({provider})" if inherited
+                else f"fallback_chain[{index}]({provider})"
+            ),
+            "provider": provider,
+            "model": model,
+            "base_url": str(entry.get("base_url") or "").strip() or None,
+            "api_key": api_key or None,
+            "api_mode": str(
+                entry.get("api_mode") or entry.get("transport") or ""
+            ).strip() or None,
+            "timeout": timeout,
+        }
+    return None
+
+
 def _stall_retry_routes(escalate_deterministic: bool) -> list:
-    """Pinned routes for the stall retry, in order: the configured chain, the session's model, then (only once a
+    """Pinned routes for the stall retry, in order: the configured chain entry, then (only once a
     stall-class backoff has already burned a window in this session) the deterministic fallback summary."""
-    routes = resolve_compression_fallback_routes()
+    routes = [route for route in (resolve_compression_fallback_route(),) if route is not None]
     if escalate_deterministic:
         from agent.context_compressor import DETERMINISTIC_SUMMARY_ROUTE
         routes.append(dict(DETERMINISTIC_SUMMARY_ROUTE))
@@ -897,7 +962,7 @@ def _retry_compression_on_fallback_chain(
     new_fence: Optional[Callable[[], CompressionCommitFence]] = None, escalate_deterministic: bool = False,
     hard_deadline_monotonic: Optional[float] = None,
 ) -> Optional[tuple[list, str]]:
-    """Re-run an aborted compression with the summary route pinned: once on each fallback route in order,
+    """Re-run an aborted compression with the summary route pinned: once on the configured chain entry,
     then — when ``escalate_deterministic`` (a stall backoff already burned one idle window this session,
     #112420) — once with the summary LLM skipped so compress() commits its deterministic fallback summary.
     Returns ``(messages, system_prompt)`` on real compression, else ``None`` and the caller degrades as
@@ -921,18 +986,16 @@ def _retry_compression_on_fallback_chain(
     if callable(getattr(hard_cancel, "is_set", None)) and hard_cancel.is_set():
         return None
     retry_fences: list[CompressionCommitFence] = []
-    routes = _stall_retry_routes(escalate_deterministic)
-    for place, route in enumerate(routes):
-        if retry_fences and retry_fences[-1].local_step:
+    for route in _stall_retry_routes(escalate_deterministic):
+        if retry_fences and retry_fences[-1].stalled_step:
             break  # the retry stalled in the gateway's own work, not on its model
-        with leaving_routes(routes[:place]):
-            recovered = _run_pinned_compression_retry(
-                route, retry_fences=retry_fences, worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
-                idle_timeout_seconds=idle_timeout_seconds, total_ceiling_seconds=total_ceiling_seconds,
-                precommit_deadline_monotonic=precommit_deadline_monotonic,
-                on_commit_overrun=on_commit_overrun, on_timeout_cause=on_timeout_cause, telemetry_agent=telemetry_agent,
-                new_fence=new_fence, hard_deadline_monotonic=hard_deadline_monotonic,
-            )
+        recovered = _run_pinned_compression_retry(
+            route, retry_fences=retry_fences, worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
+            idle_timeout_seconds=idle_timeout_seconds, total_ceiling_seconds=total_ceiling_seconds,
+            precommit_deadline_monotonic=precommit_deadline_monotonic,
+            on_commit_overrun=on_commit_overrun, on_timeout_cause=on_timeout_cause, telemetry_agent=telemetry_agent,
+            new_fence=new_fence, hard_deadline_monotonic=hard_deadline_monotonic,
+        )
         if recovered is not None:
             return recovered
     return None
@@ -999,21 +1062,13 @@ def _run_pinned_compression_retry(
         )
     compressor = getattr(telemetry_agent, "context_compressor", None)
     streak_before = getattr(compressor, "_fallback_compression_streak", 0)
-    timed_out = False
-
-    def _note_timeout(total_exhausted: bool, progress_observed: bool) -> None:
-        nonlocal timed_out
-        timed_out = True
-        if on_timeout_cause is not None:
-            on_timeout_cause(total_exhausted, progress_observed)
-
     try:
         from agent.context_compressor import pin_summary_route
         with pin_summary_route(route):
             result_msgs, result_prompt = run_compress_context_with_progress_timeout(
                 worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
                 idle_timeout_seconds=idle, total_ceiling_seconds=ceiling, on_commit_overrun=on_commit_overrun,
-                on_timeout_cause=_note_timeout, fence=retry_fence, telemetry_agent=telemetry_agent,
+                on_timeout_cause=on_timeout_cause, fence=retry_fence, telemetry_agent=telemetry_agent,
                 stall_fallback=False, precommit_deadline_monotonic=deadline,
                 hard_deadline_monotonic=None if deterministic else hard_deadline_monotonic,
             )
@@ -1022,9 +1077,6 @@ def _run_pinned_compression_retry(
         # turn "continue without compression" into a raised turn.
         logger.warning("Context compression fallback attempt on %s failed", route["label"], exc_info=True)
         return None
-    finally:
-        if not timed_out:
-            retry_fence.local_step = ""  # it ended by itself, so the step it was in is not a stall
     if result_msgs is messages:
         # Aborted or no-op: the worker hands back the caller's own list.
         logger.warning(
@@ -1277,8 +1329,8 @@ def run_compress_context_with_progress_timeout(
         since_progress = fence.seconds_since_progress()
         # Lease is free, so run the fallback BEFORE on_timeout: that callback records
         # the summary-failure cooldown, which would no-op the retry's summary call.
-        # An attempt that stalled in the gateway's own work: another model would only repeat that work.
-        if stall_fallback and not fence.local_step:
+        # Not after a stall in the gateway's own work: another model would only repeat that work.
+        if stall_fallback and not fence.stalled_step:
             recovered = _retry_compression_on_fallback_chain(
                 worker=fallback_worker or worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
                 idle_timeout_seconds=unclamped_idle, total_ceiling_seconds=unclamped_ceiling,
@@ -1321,7 +1373,7 @@ def run_compress_context_with_progress_timeout(
         # cancel() is a no-op for a running worker (fence handles that path).
         future.cancel()
         total_exhausted = fence.deadline_exceeded
-        stalled_step = fence.local_step
+        fence.stalled_step = fence.local_step
         # #97488 teardown (total-ceiling path only): give the cancelled worker a bounded grace to actually
         # exit before this host moves on. The worker checks the poison fence between provider phases, so a
         # cooperative worker exits quickly; an uninterruptible provider call is orphaned behind the fence
@@ -1348,7 +1400,6 @@ def run_compress_context_with_progress_timeout(
             # settled and its lease is free at this point, so retry exactly as the pre-commit cancel path
             # does.  A real compression result remains authoritative and returns immediately.
             if stall_fallback and _is_unchanged_snapshot(result):
-                fence.local_step = stalled_step  # not the steps it went through while unwinding
                 return _recover_from_stall()
             return result
 
@@ -4047,7 +4098,7 @@ def _run_summary_phase(
                 # Adopted list is fully durable: re-anchor persist idx at the end so the post-
                 # compression flush skips it; run_agent marker sync realigns _session_messages.
                 agent._persist_user_message_idx = len(messages)
-        attempt.stages.enter("memory hand-off", step="memory hand-off, before the summary")
+        attempt.stages.enter("memory hand-off before the summary")
         memory_context = _pre_compress_memory_context(agent, messages, checkpoint_required)
         compress_fn, compress_kwargs = _resolve_compress_call(
             agent, approx_tokens=approx_tokens, focus_topic=focus_topic, force=force, memory_context=memory_context,
@@ -4065,7 +4116,7 @@ def _run_summary_phase(
         lifecycle.engine_attempt = start_engine_attempt(
             agent, messages, attempt_id=attempt.seed["attempt_id"], trigger=attempt.seed["trigger_source"],
             approx_tokens=approx_tokens, focus_topic=focus_topic)
-        attempt.stages.enter("engine", step="")
+        attempt.stages.enter("engine", waits_for_model=True)
         compressed = _run_summary_dispatch(
             agent, messages, wrap_compress_with_native_manual(
                 agent, _with_legacy_call_shape(compress_fn), system_message=system_message, force=force,

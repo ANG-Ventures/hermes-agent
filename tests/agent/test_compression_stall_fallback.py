@@ -31,7 +31,7 @@ from agent.context_compressor import (
 )
 from agent.conversation_compression import (
     CompressionCommitFence,
-    resolve_compression_fallback_routes,
+    resolve_compression_fallback_route,
     run_compress_context_with_progress_timeout,
 )
 from tests.fixtures.storage_seed import seed_session
@@ -331,17 +331,17 @@ def test_same_turn_fallback_retry_is_not_gated_by_the_primary_stall_backoff(tmp_
         return [{"role": "user", "content": "summary of earlier turns"}, original[-1]]
 
     compressor.compress = fake_compress
-    real_routes = cc.resolve_compression_fallback_routes
+    real_route = cc.resolve_compression_fallback_route
 
     def route_after_primary_unwound():
         # Pin the race outcome from the report: the primary persisted its backoff before the retry ran.
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline and compressor._summary_failure_cooldown_until <= time.monotonic():
             time.sleep(0.001)
-        return real_routes()
+        return real_route()
 
     monkeypatch.setattr(cc, "resolve_context_compression_timeouts", lambda compression_cfg=None: (0.4, 4.0))
-    monkeypatch.setattr(cc, "resolve_compression_fallback_routes", route_after_primary_unwound)
+    monkeypatch.setattr(cc, "resolve_compression_fallback_route", route_after_primary_unwound)
     with _patch_chain([CHAIN_ENTRY]):
         out_msgs, _prompt = agent._compress_context(live, "sys", approx_tokens=50_000)
 
@@ -358,8 +358,9 @@ def test_same_turn_fallback_retry_is_not_gated_by_the_primary_stall_backoff(tmp_
 
 def test_resolved_route_carries_entry_credentials_and_timeout():
     with _patch_chain([CHAIN_ENTRY]):
-        [route] = resolve_compression_fallback_routes()
+        route = resolve_compression_fallback_route()
 
+    assert route is not None
     assert route["provider"] == "custom"
     assert route["model"] == "backup-summarizer"
     assert route["base_url"] == "https://fallback.invalid/v1"
@@ -377,8 +378,9 @@ def test_incomplete_chain_entries_are_skipped():
         CHAIN_ENTRY,
     ]
     with _patch_chain(chain):
-        [route] = resolve_compression_fallback_routes()
+        route = resolve_compression_fallback_route()
 
+    assert route is not None
     assert route["model"] == "backup-summarizer"
 
 

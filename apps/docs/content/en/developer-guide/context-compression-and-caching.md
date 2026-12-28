@@ -65,13 +65,9 @@ For building a context engine plugin, see [Context Engine Plugins](./context-eng
 
 ## Stalled summary fallback
 
-When the progress watchdog aborts a stalled summary, it retries compression with
-a pinned fallback route: each `auxiliary.compression.fallback_chain` entry in
-order, then the session's own model. All retries share the first attempt's total
-ceiling, and a context engine such as LCM uses the pinned route too. A summary
-the configured routes refuse goes through the same list, without the routes that
-already stalled. A retry starts over: LCM removes the nodes the dropped attempt
-stored. With `provider: auto` (including the default) and no complete
+When the progress watchdog aborts a stalled summary, it retries compression once
+with a pinned fallback route. An explicit `auxiliary.compression.fallback_chain`
+takes precedence. With `provider: auto` (including the default) and no complete
 task-chain route, the watchdog inherits the main `fallback_providers` policy
 (or legacy `fallback_model`). It uses the auxiliary error path's same candidate
 selection, including provider exclusions, health, credentials, and minimum
@@ -82,9 +78,8 @@ The gateway's own work around the summary (memory hand-offs, matching and storin
 rows, assembling the context, rebuilding the system prompt) restarts the watchdog
 at each step. If one step still outlasts the limit, the warning names that step
 and no other model is tried, because a model was not what it waited for. An attempt
-of a second or more logs the wall and CPU time of each step, in one
-`PHASE=compression_host_stages` line and, with LCM, one `PHASE=lcm_compaction_stages`
-line.
+of a second or more logs the wall and CPU time of each step in one
+`PHASE=compression_stages` line.
 
 If no eligible route exists or the bounded retry fails, compression is skipped
 without replacing the original context. `/stop` does not start a fallback, and

@@ -112,8 +112,8 @@ def test_hard_ceiling_stops_prompt_reading_once_and_keeps_history(summarizer_url
     summarize = _summarizing_worker(summarizer_url, commits, finished)
     if stalled_primary:
         # The configured route goes silent; the fallback route is the slow local server.
-        monkeypatch.setattr(conversation_compression, "resolve_compression_fallback_routes",
-                            lambda: [{"label": "local", "model": "stub", "timeout": 1.0}])
+        monkeypatch.setattr(conversation_compression, "resolve_compression_fallback_route",
+                            lambda: {"label": "local", "model": "stub", "timeout": 1.0})
     started = time.monotonic()
     messages, prompt = run_compress_context_with_progress_timeout(
         worker=_silent_worker if stalled_primary else summarize, fallback_worker=summarize,
@@ -195,7 +195,6 @@ def test_hard_ceiling_still_enforced_when_idle_timeout_is_disabled(monkeypatch):
     agent = SimpleNamespace(
         _conversation_root_id=lambda: None,
         _compression_commit_fence_stack=[],
-        _current_main_runtime=dict,
     )
     # Call unbound method via CompressionFacadeMixin
     msgs = [{"role": "user", "content": "hello"}]

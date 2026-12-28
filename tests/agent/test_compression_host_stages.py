@@ -23,8 +23,8 @@ IDLE_SECONDS = 1.0
 @pytest.fixture
 def agent(tmp_path, monkeypatch):
     _db, agent = _build_agent(tmp_path, "HOST_STAGES")
-    monkeypatch.setattr(cc, "resolve_compression_fallback_routes",
-                        lambda: [{"label": "backup", "model": "backup", "timeout": IDLE_SECONDS}], raising=False)
+    monkeypatch.setattr(cc, "resolve_compression_fallback_route",
+                        lambda: {"label": "backup", "model": "backup", "timeout": IDLE_SECONDS})
     agent.context_compressor.compress = lambda messages, **_kw: [
         {"role": "user", "content": "[CONTEXT COMPACTION] summary"}, {"role": "assistant", "content": "tail"}]
     agent.warnings = []
@@ -68,9 +68,9 @@ def test_slow_host_steps_commit_and_are_timed(agent, monkeypatch, caplog):
     with caplog.at_level(logging.INFO, logger="agent.build_stage_clock"):
         result, attempts = _compress(agent)
     assert (len(result), len(attempts), agent.warnings) == (2, 1, [])
-    [line] = [r.getMessage() for r in caplog.records if "PHASE=compression_host_stages" in r.getMessage()]
+    [line] = [r.getMessage() for r in caplog.records if "PHASE=compression_stages" in r.getMessage()]
     wall = {name: int(ms) for name, ms in re.findall(r"([a-z -]+):wall=(\d+),cpu=\d+", line)}
-    for stage in ("memory hand-off", "engine", "system prompt rebuild", "commit memory hand-off"):
+    for stage in ("memory hand-off before the summary", "engine", "system prompt rebuild", "commit memory hand-off"):
         assert wall[stage] >= 500, line
 
 
@@ -84,12 +84,12 @@ def test_stall_before_the_summary_was_asked_for_does_not_blame_or_retry_a_model(
     assert len(result) == len(_messages())
     assert len(attempts) == 1
     [warning] = agent.warnings
-    assert "at this step: memory hand-off, before the summary" in warning
+    assert "own step 'memory hand-off before the summary'" in warning
 
 
 def test_retry_that_ends_without_a_summary_does_not_skip_the_next_route(monkeypatch):
-    monkeypatch.setattr(cc, "resolve_compression_fallback_routes",
-                        lambda: [{"label": name, "model": name, "timeout": IDLE_SECONDS} for name in ("b1", "b2")])
+    monkeypatch.setattr(cc, "_stall_retry_routes",
+                        lambda _escalate: [{"label": name, "model": name, "timeout": IDLE_SECONDS} for name in ("b1", "b2")])
     messages, summary = _messages(), [{"role": "user", "content": "summary"}]
     release = threading.Event()
     fences = []

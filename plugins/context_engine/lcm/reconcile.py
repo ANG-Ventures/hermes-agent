@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
 from session_rules.turns import stamp_message_uid
 
+from agent.conversation_compression_deadline import note_local_progress
+
 from . import host_uid
 from .externalize import (
     extract_externalized_ref,
@@ -50,7 +52,6 @@ from .ingest_protection import (
 )
 from .message_content import normalize_content_value, scrub_surrogates, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
-from .stages import note_progress, note_row
 
 import logging
 
@@ -59,7 +60,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Stored rows the row map reads or compares between two progress reports. 67k rows took about 5 minutes on a loaded
+# Stored rows the row map reads between two progress reports. 67k rows took about 5 minutes on a loaded
 # gateway, so 1,000 are a few seconds of an idle limit of minutes.
 _ROW_MAP_PROGRESS_ROWS = 1000
 
@@ -1758,7 +1759,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
         while page := self._store.get_session_messages_after(
             self._session_id, after_store_id=after, limit=_ROW_MAP_PROGRESS_ROWS
         ):
-            note_progress()  # a long session is read for minutes on a busy host
+            note_local_progress()  # a long session is read for minutes on a busy host
             found.extend(page)
             after = page[-1]["store_id"]
         return found
@@ -1811,7 +1812,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
         previous_stored_cache = getattr(self, "_stored_row_identity_cache", None) or {}
         next_stored_cache: dict[int, tuple[tuple[Any, ...], tuple[Any, ...], Optional[tuple[Any, ...]]]] = {}
         for place, stored in enumerate(candidates):
-            note_row(place, every=_ROW_MAP_PROGRESS_ROWS)
+            note_local_progress()
             identity, cleanup_identity = self._cached_stored_row_identities(
                 stored,
                 previous_stored_cache,

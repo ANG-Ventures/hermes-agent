@@ -139,16 +139,16 @@ class TestPinnedRouteReaders:
         assert all(r["provider"] != "auto" for r in _compression_refusal_fallback_routes({}))
 
     def test_stall_route_resolves_auto_and_keeps_configured_index(self, monkeypatch):
-        from agent.conversation_compression import resolve_compression_fallback_routes
+        from agent.conversation_compression import resolve_compression_fallback_route
 
         monkeypatch.setattr(aux, "_fallback_entry_api_key", lambda entry: None)
         with aux.scoped_runtime_main({"provider": "kimi-coding", "model": "kimi-k3"}):
-            route = resolve_compression_fallback_routes()[0]
+            route = resolve_compression_fallback_route()
         assert (route["label"], route["provider"], route["model"], route["timeout"]) == (
             "fallback_chain[0](kimi-coding)", "kimi-coding", "kimi-k3", 300.0,
         )
         with aux.scoped_runtime_main({"provider": PRIMARY[0], "model": PRIMARY[1]}):
-            route = resolve_compression_fallback_routes()[0]
+            route = resolve_compression_fallback_route()
         assert (route["label"], route["model"]) == (
             "fallback_chain[1](openai-codex)", "gpt-6-luna-900k",
         )
@@ -174,21 +174,6 @@ def test_dead_primary_auto_rung_reaches_session_endpoint(seat):
     assert kwargs["explicit_api_key"] == SESSION_ENDPOINT["api_key"]
     assert kwargs["api_mode"] == "chat_completions"
     clients["openai-codex"].chat.completions.create.assert_not_called()
-
-
-@pytest.mark.parametrize(("backup_url", "session_listed"), [
-    ("https://backup.example/v1", True),  # same model name on another server
-    ("http://10.0.0.5:8000/v1/", False),
-    ("", False),  # the provider's own endpoint
-])
-def test_session_route_is_dropped_only_for_the_same_endpoint(monkeypatch, backup_url, session_listed):
-    backup = {"provider": "custom", "model": SESSION_ENDPOINT["model"], "base_url": backup_url}
-    monkeypatch.setattr(aux, "_get_auxiliary_task_config", lambda task: {
-        "provider": "custom", "model": "summarizer", "base_url": "https://s.example/v1",
-        "fallback_chain": [backup, {"provider": "auto"}],
-    })
-    urls = [e["base_url"] for _i, e in aux.resolve_task_fallback_chain("compression", dict(SESSION_ENDPOINT))]
-    assert urls == [backup_url] + [SESSION_ENDPOINT["base_url"]] * session_listed
 
 
 def test_resolved_entry_inherits_runtime_route_fields():
@@ -258,10 +243,10 @@ class TestPinnedRouteReadersKeepSessionRoute:
         assert comp._summary_main_runtime() == {**SESSION_ENDPOINT, "requested_provider": "my-lane"}
 
     def test_stall_route_carries_session_endpoint(self):
-        from agent.conversation_compression import resolve_compression_fallback_routes
+        from agent.conversation_compression import resolve_compression_fallback_route
 
         with aux.scoped_runtime_main(dict(SESSION_ENDPOINT)):
-            route = resolve_compression_fallback_routes()[0]
+            route = resolve_compression_fallback_route()
         assert (route["provider"], route["model"], route["base_url"], route["api_key"], route["api_mode"]) == (
             "custom", "qwen-local", "http://10.0.0.5:8000/v1", "session-key", "chat_completions",
         )

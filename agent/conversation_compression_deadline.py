@@ -13,6 +13,8 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+import time
+from collections.abc import Iterator
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -197,40 +199,90 @@ def compression_call_clock(base_url: str, task: str | None, monotonic):
         yield sleep_clock.awake_seconds
 
 
-# The attempt whose engine runs in this context, for ``note_local_progress``.
+def compression_attempt_stalled(
+    *, commit_fence: Optional[CompressionCommitFence], started_at: float, idle_timeout_seconds: Optional[float] = None
+) -> bool:
+    """Return whether a pre-commit cancel landed after the stall window.
+    An early ``/stop`` stays cooldown-neutral; an interrupt after the inactivity budget counts as a stall so
+    the next automatic turn does not blindly retry.
+
+    When the fence (or, without a fence, the attempt clock) has already sat idle for the configured
+    compression inactivity budget, the interrupt is a stalled attempt — the same condition the host timeout
+    uses — and the next automatic turn must not blindly retry that strategy (#96775).
+    """
+    idle = idle_timeout_seconds
+    if idle is None:
+        idle, _ceiling = resolve_context_compression_timeouts()
+    try:
+        idle = float(idle)
+    except (TypeError, ValueError):
+        return False
+    if idle <= 0:
+        return False
+    if commit_fence is not None:
+        try:
+            return float(commit_fence.seconds_since_progress()) >= idle
+        except Exception:
+            return False
+    try:
+        return (time.monotonic() - float(started_at)) >= idle
+    except (TypeError, ValueError):
+        return False
+
+
+# The attempt whose engine runs in this context, for the functions a context engine calls below.
 _active_fence: ContextVar[CompressionCommitFence | None] = ContextVar("compression_fence", default=None)
 
 
-def note_local_progress(step: str | None = None) -> None:
-    """A context engine's own work moved forward: stop when the host cancelled the attempt, else restart its
-    idle limit. *step* names the work that starts now; ``""`` is waiting for the summary model.
-    No-op outside a compression."""
-    from agent.auxiliary_client import raise_if_aux_cancel_requested
-
-    raise_if_aux_cancel_requested()
+def note_local_progress(stage: str | None = None) -> None:
+    """A context engine's own work moved forward: restart the attempt's idle limit. *stage* names and times the work
+    that starts now. No-op outside a compression."""
     fence = _active_fence.get()
-    if fence is not None:
-        fence.touch_local_progress(step)
+    if fence is None:
+        return
+    if stage is None or fence.stages is None:
+        fence.touch_local_progress(stage)
+    else:
+        fence.stages.enter(stage)
+
+
+def waiting_for_summary_model() -> contextlib.AbstractContextManager[None]:
+    """Around every provider call a context engine makes while it compacts. A timeout inside it is the model's, so
+    the host tries its fallback; the same silence outside it is the gateway's own work."""
+    fence = _active_fence.get()
+    return contextlib.nullcontext() if fence is None or fence.stages is None else fence.stages.waiting_for_model()
 
 
 def stall_cause(local_step: str) -> str:
     """What was silent when the idle limit passed, for the timeout messages."""
-    return f"with no progress at this step: {local_step}" if local_step else "with no output from the summary model"
+    if local_step:
+        return f"because the gateway's own step '{local_step}' ran past the idle limit"
+    return "with no output from the summary model"
 
 
 class HostStages:
-    """The host's own steps around the engine: each restarts the idle limit and is timed, one
-    ``PHASE=compression_host_stages`` line per attempt of a second or more. ``engine`` is the whole ``compress``."""
+    """The steps of one compression attempt: each restarts the idle limit and is timed, in one
+    ``PHASE=compression_stages`` line per attempt of a second or more, also when it was dropped."""
 
     def __init__(self, fence: Optional[CompressionCommitFence]) -> None:
-        self._fence, self._clock, self._stage = fence, BuildStageClock("compression_host_stages"), "admission"
+        self._fence, self._clock, self._stage = fence, BuildStageClock("compression_stages"), "admission"
+        if fence is not None:
+            fence.stages = self
 
-    def enter(self, stage: str, *, step: str | None = None) -> None:
-        """Start *stage*. *step* is what a timeout names, when that is more than the stage name."""
+    def enter(self, stage: str, *, waits_for_model: bool = False) -> None:
         self._clock.lap(self._stage)
         self._stage = stage
         if self._fence is not None:
-            self._fence.touch_local_progress(stage if step is None else step)
+            self._fence.touch_local_progress("" if waits_for_model else stage)
+
+    @contextlib.contextmanager
+    def waiting_for_model(self) -> Iterator[None]:
+        around = self._stage
+        self.enter("summary model", waits_for_model=True)
+        try:
+            yield
+        finally:
+            self.enter(around)
 
     def finish(self, session: object) -> None:
         self._clock.lap(self._stage)

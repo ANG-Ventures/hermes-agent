@@ -176,7 +176,7 @@ def _run_under_progress_timeout(
     def _on_timeout(idle, waited, since_progress):
         _report_compression_timeout(
             agent, idle=idle, waited=waited, since_progress=since_progress, total_ceiling=total_ceiling,
-            persist_activity=persist_activity, local_step=registration.fence.local_step, **timeout_cause,
+            persist_activity=persist_activity, local_step=registration.fence.stalled_step, **timeout_cause,
         )
 
     def _publish_new_fence():
@@ -318,8 +318,9 @@ class CompressionFacadeMixin:
 
             def _run(fence=None, target_messages=None, same_turn_fallback_recovery=False):
                 target = target_messages if target_messages is not None else messages
-                # Out-of-turn compaction (/compress, gateway hygiene) has no turn floor; its summary call needs one.
-                with bind_session_data_use(data_use_requirement(target)):
+                # Out-of-turn compaction (/compress, gateway hygiene) has no turn floor; its summary call needs one,
+                # and the session's own route: a plugin engine's summary call names none.
+                with bind_session_data_use(data_use_requirement(target)), _session_runtime(self):
                     return compress_context(
                         self, target, system_message,
                         approx_tokens=approx_tokens, task_id=task_id, focus_topic=focus_topic, force=force,
@@ -340,20 +341,17 @@ class CompressionFacadeMixin:
                     idle_timeout = hard_ceiling
                     total_ceiling = hard_ceiling
                 direct_path = idle_timeout <= 0 and hard_deadline is None
-            # The session's own route, for a plugin engine's summary call (it names none) and for the retry routes,
-            # which this thread resolves after a stall.
-            with _session_runtime(self):
-                if direct_path:
-                    result = _run(active_fence)
-                else:
-                    result = _run_under_progress_timeout(
-                        self, _run, messages, system_message,
-                        active_fence=active_fence, registration=registration,
-                        fence_registration_lock=fence_registration_lock,
-                        idle_timeout=idle_timeout, total_ceiling=total_ceiling, approx_tokens=approx_tokens,
-                        persist_activity=compaction_persists_session_activity(self, trigger),
-                        hard_deadline=hard_deadline,
-                    )
+            if direct_path:
+                result = _run(active_fence)
+            else:
+                result = _run_under_progress_timeout(
+                    self, _run, messages, system_message,
+                    active_fence=active_fence, registration=registration,
+                    fence_registration_lock=fence_registration_lock,
+                    idle_timeout=idle_timeout, total_ceiling=total_ceiling, approx_tokens=approx_tokens,
+                    persist_activity=compaction_persists_session_activity(self, trigger),
+                    hard_deadline=hard_deadline,
+                )
             _mirror_result_onto_live_lists(self, result, messages, direct_path=direct_path)
             _rebind_caller_session_context(self)
             if isinstance(result, tuple) and result and result[0] is not messages:

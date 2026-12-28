@@ -114,12 +114,19 @@ def _priced_summary_call(response: Any, *, provider: str, model: str,
         return None
 
 
-# ── Pinned summary route ── The summary call normally takes its route from ``auxiliary.compression``. After the
-# host's progress-aware timeout aborts a stalled summary (#78981), ``agent.conversation_compression`` re-runs
-# compression with the route pinned to a fallback: nothing raised, so the auxiliary client's own fallback never
-# ran. A ContextVar, not a compressor attribute: the aborted worker is still alive and shares the compressor.
-# Context is copied per worker, so the pin reaches the retry's whole call chain and nothing else. The built-in
-# compressor makes one summary call per run (#96603) and consumes the pin; an engine that makes several reads it.
+# ── Pinned summary route ───────────────────────────────────────────────── The summary call normally
+# resolves its provider/model from ``auxiliary.compression``. One caller needs to override that for a single
+# attempt: after the host's progress-aware timeout aborts a stalled summary (#78981),
+# ``agent.conversation_compression`` re-runs compression with the route pinned to a configured
+# ``fallback_chain`` entry. Nothing raised out of the stalled call, so the auxiliary client's own fallback
+# handling — which only runs from its exception path — never saw that failure. A ContextVar, not an
+# attribute on the compressor: the aborted worker is detached and still alive on the pool, and the
+# compressor object is shared with it. Context is copied per worker (``propagate_context_to_thread``), so
+# the pin reaches the retry's whole synchronous call chain and cannot leak into the stalled attempt or any
+# unrelated auxiliary call. Coverage is the single ``_generate_summary`` LLM call only. That is one call per
+# compression run (its only non-recursive call site is the compress path; the two recursive calls are the
+# deliberate main-model retry that must NOT re-issue the pin). The summary call is the ONLY auxiliary LLM
+# call a lean compaction attempt makes (#96603) — there are no sibling digest calls.
 _SUMMARY_ROUTE_PIN: contextvars.ContextVar[Optional[dict[str, Any]]] = (
     contextvars.ContextVar("hermes_summary_route_pin", default=None)
 )
@@ -136,12 +143,6 @@ def pin_summary_route(route: Optional[dict[str, Any]]):
         yield
     finally:
         _SUMMARY_ROUTE_PIN.reset(token)
-
-
-def pinned_summary_route() -> Optional[dict[str, Any]]:
-    """Read the pinned summary route and leave it in place, for an engine whose one attempt makes several summary
-    calls: each must stay off the route that stalled. The pin ends with the retry's own context."""
-    return _SUMMARY_ROUTE_PIN.get()
 
 
 def take_pinned_summary_route() -> Optional[dict[str, Any]]:
@@ -314,8 +315,7 @@ def _compression_refusal_fallback_routes(
     model). They are the only place a refused segment is re-sent: to a
     DIFFERENT model, once each, never to a route that already refused it.
     A ``{provider: auto}`` entry is the session's main model (``main_runtime``)
-    and is left out when it IS the configured compression primary. The main
-    model is also the last route when the chain does not name it.
+    and is left out when it IS the configured compression primary.
     """
     try:
         from agent.auxiliary_client import resolve_task_fallback_chain
@@ -3711,9 +3711,9 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         ``auxiliary.compression.fallback_chain`` route that has not refused
         this content (the place to configure a non-Claude summary model), and
         if none remain, abort compression with the session preserved
-        unchanged (``_last_summary_refusal_failure``). The session's main model
-        is the last route tried: it is the most expensive to cold-prefill, but
-        it is the one model known to accept this conversation.
+        unchanged (``_last_summary_refusal_failure``). The main model is NOT
+        tried: it is usually the same vendor with the same safeguards, and the
+        most expensive route to cold-prefill.
         """
         self._last_summary_error = error
         self._last_summary_refusal_failure = True

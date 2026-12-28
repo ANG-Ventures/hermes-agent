@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from agent.context_engine import ContextEngine
+from agent.conversation_compression_deadline import note_local_progress
 from agent.redact import redact_sensitive_json as _redact_secrets_json
 from agent.redact import redact_sensitive_text as _redact_secrets_text
 from agent.turn_context import drop_stale_api_content
@@ -149,7 +150,6 @@ from .sqlite_util import (
     _temporary_sqlite_busy_timeout,
     connect_read,
 )
-from .stages import CompactionStages, compaction_stages, describe_condensations, enter_stage, storing
 from .store import MessageStore
 from .storage_security import plaintext_path_policy, retention_status
 from .tokens import (
@@ -764,7 +764,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         # Track which store_ids have been ingested into the DAG
         self._last_compacted_store_id: int = 0
-        self._open_compaction: CompactionStages | None = None
 
         # Cursor: index in the current messages list up to which all
         # messages have been persisted.  After compress() shortens the
@@ -2390,12 +2389,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         """
         self._last_compression_made_progress = False
         try:
-            with compaction_stages(self):
-                compressed = self._compress_lossless(
-                    messages,
-                    current_tokens=current_tokens,
-                    focus_topic=focus_topic,
-                )
+            note_local_progress("store input")
+            compressed = self._compress_lossless(messages, current_tokens=current_tokens, focus_topic=focus_topic)
         except LCMFailOpenRecoveryError:
             raise
         except Exception as exc:
@@ -2484,7 +2479,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # session's DAG node count BEFORE this event so the log can report how many
         # nodes THIS compress built (delta), not just the lifetime total — the
         # lifetime figure alone misleads (a 22-day session shows 63 while building 3).
-        enter_stage("select")
         nodes_before = len(self._dag.get_session_nodes(self._session_id))
         critical_budget_pressure = self._critical_budget_pressure_reached(
             observed_tokens=observed_prompt_tokens,
@@ -2571,7 +2565,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 noop_reason = "no eligible leaf chunk selected"
                 break
 
-            enter_stage("summary", waits_for_model=True)
+            note_local_progress("prepare summary")
             # Pre-compaction extraction: best-effort, never blocks compaction
             if self._config.extraction_enabled:
                 self._run_pre_compaction_extraction(to_compact)
@@ -2580,7 +2574,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 to_compact,
                 focus_topic=focus_topic,
             )
-            enter_stage("row map", summary_ready=True)
+            note_local_progress("row map")
             remaining_messages = working_messages[leading_anchor_count + len(compacted_chunk):]
 
             source_store_ids = self._get_store_ids_for_messages(compacted_chunk)
@@ -2600,10 +2594,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 latest_at=latest_at,
                 expand_hint=self._extract_expand_hint(summary_text),
             )
-            with storing("store node") as record:
-                record(self._dag.add_node(node))
-                self._last_compacted_store_id = max(source_store_ids) if source_store_ids else 0
+            note_local_progress("store node")
+            self._dag.add_node(node)
             self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)
+            self._last_compacted_store_id = max(source_store_ids) if source_store_ids else 0
+            self._persist_frontier_marker()
 
             pressure_remaining_messages = pressure_messages[leading_anchor_count + len(compacted_chunk):]
             working_messages = working_messages[:leading_anchor_count] + remaining_messages
@@ -2689,7 +2684,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return sanitized_messages
 
         # Step 6: Check if condensation is needed
-        enter_stage("condense")
+        note_local_progress("condense")
         self._maybe_condense(
             focus_topic=focus_topic,
             leaf_compacted_this_turn=True,
@@ -2698,11 +2693,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
 
         # Step 7: Assemble new active context
-        enter_stage("assemble")
-        self._refresh_raw_backlog_debt(
-            working_messages,
-            observed_tokens=observed_prompt_tokens,
-        )
+        note_local_progress("assemble")
+        self._refresh_raw_backlog_debt(working_messages, observed_tokens=observed_prompt_tokens)
         leading_anchor_count = self._leading_anchor_count(working_messages)
         anchor_leading_count = self._leading_anchor_count(anchor_source_messages)
         self._pending_context_anchor_messages = anchor_source_messages[anchor_leading_count:]
@@ -2767,8 +2759,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
         finally:
             self._pending_context_anchor_messages = None
-        enter_stage("finish")  # the last place a cancelled attempt stops: what follows is final
-        self._persist_frontier_marker()
         self.compression_count += 1
         self._last_compression_status = "compacted"
         self._last_compression_noop_reason = ""
@@ -2786,15 +2776,23 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # only messages appended *after* this point get ingested next time.
         self._ingest_cursor = len(compressed)
         self._ingest_cursor_needs_reconcile = False
-        self._compaction_source = (
-            len(messages),
-            len(compressed),
-            self._replay_identity_digest(messages),
-        )
+        self._compaction_source = (len(messages), len(compressed), self._replay_identity_digest(messages))
 
-        # Nodes THIS compress built, then the session's total in parens: the total alone
-        # misleads (a long-lived session shows a large one while an event builds a few).
+        # Per-event node accounting: nodes THIS compress built = current total minus
+        # the pre-event snapshot. The lifetime total is kept in parens because it was
+        # the only figure the old line reported and it silently misled debugging (a
+        # long-lived session shows a large total while a single event builds a few).
         nodes_after = len(self._dag.get_session_nodes(self._session_id))
+        nodes_built = max(0, nodes_after - nodes_before)
+        condensations = getattr(self, "_last_condensations", None) or []
+        cascade_note = ""
+        if condensations:
+            # e.g. " condense=[d0→d1,d1→d2]" — the multi-level cascade is the dominant
+            # driver of a slow compress (each level is its own summarization pass);
+            # surfacing it inline turns "why was this slow" into one grep.
+            cascade_note = " condense=[%s]" % ",".join(
+                "d%d\u2192d%d" % (frm, to) for frm, to in condensations
+            )
         logger.info(
             "LCM compaction #%d: %d messages → %d (%d leaf pass%s, %d→%d tokens, "
             "+%d nodes built (%d total)%s%s)",
@@ -2805,9 +2803,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "es" if leaf_passes != 1 else "",
             count_messages_tokens(messages),
             count_messages_tokens(compressed),
-            max(0, nodes_after - nodes_before),
+            nodes_built,
             nodes_after,
-            describe_condensations(getattr(self, "_last_condensations", None) or []),
+            cascade_note,
             ", forced overflow recovery" if force_overflow else "",
         )
 
@@ -7444,7 +7442,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if remaining_seconds <= 0:
                 raise TimeoutError("threshold full sweep time budget exhausted")
             timeout_seconds = min(timeout_seconds, remaining_seconds)
-        enter_stage("condense summary", waits_for_model=True)
         summary_text, level = summarize_with_escalation(
             text=combined_text,
             source_tokens=source_tokens,
@@ -7478,8 +7475,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             latest_at=latest_at,
             expand_hint=self._extract_expand_hint(summary_text),
         )
-        with storing("condense") as record:
-            record(self._dag.add_node(condensed_node))
+        self._dag.add_node(condensed_node)
         self._invalidate_rollups_for_published_node(condensed_node)
         return source_tokens, summary_tokens, level
 

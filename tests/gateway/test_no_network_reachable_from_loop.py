@@ -215,7 +215,7 @@ def test_compression_never_runs_on_the_loop():
     """No gateway coroutine may call ``AIAgent._compress_context`` on the loop.
 
     ``_compress_context`` reaches ``requests.get`` through
-    ``resolve_compression_fallback_routes > _select_main_fallback_entry >
+    ``resolve_compression_fallback_route > _select_main_fallback_entry >
     _candidate_context_window > get_model_context_length >
     fetch_model_metadata`` (plus the summary LLM call itself). Both gateway
     call sites -- /compress and session hygiene -- hop to a worker thread;

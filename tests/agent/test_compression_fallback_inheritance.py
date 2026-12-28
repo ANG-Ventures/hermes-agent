@@ -9,7 +9,7 @@ from agent import auxiliary_client as aux
 from agent.context_compressor import take_pinned_summary_route
 from agent.conversation_compression import (
     CompressionCommitFence,
-    resolve_compression_fallback_routes,
+    resolve_compression_fallback_route,
     run_compress_context_with_progress_timeout,
 )
 
@@ -34,7 +34,8 @@ def routes(monkeypatch):
 
 def test_auto_inherits_main_fallback(routes):
     _, entry = routes
-    [route] = resolve_compression_fallback_routes()
+    route = resolve_compression_fallback_route()
+    assert route is not None
     for key, value in entry.items():
         assert route[key] == value
 
@@ -47,7 +48,8 @@ def test_inherited_route_pins_inferred_transport(routes, monkeypatch):
         "hermes_cli.runtime_provider.resolve_runtime_provider",
         lambda **kw: {"api_mode": "chat_completions"},
     )
-    [route] = resolve_compression_fallback_routes()
+    route = resolve_compression_fallback_route()
+    assert route is not None
     assert route["api_mode"] == "chat_completions"
 
 
@@ -59,21 +61,23 @@ def test_inherited_route_preserves_resolved_credentials(routes, monkeypatch):
         aux, "_resolve_fallback_entry",
         lambda candidate: (SimpleNamespace(api_key="resolved-backup-key"), candidate["model"]),
     )
-    [route] = resolve_compression_fallback_routes()
+    route = resolve_compression_fallback_route()
+    assert route is not None
     assert route["api_key"] == "resolved-backup-key"
 
 
 def test_explicit_chain_precedes_main(routes):
     config, _ = routes
     config["fallback_chain"] = [{"provider": "other", "model": "task-backup"}]
-    [route] = resolve_compression_fallback_routes()
+    route = resolve_compression_fallback_route()
+    assert route is not None
     assert route["model"] == "task-backup"
 
 
 def test_explicit_provider_does_not_inherit(routes):
     config, _ = routes
     config["provider"] = "explicit"
-    assert resolve_compression_fallback_routes() == []
+    assert resolve_compression_fallback_route() is None
 
 
 @pytest.mark.parametrize("ineligible", ["context", "unhealthy", "unavailable", "excluded"])
@@ -87,7 +91,7 @@ def test_no_eligible_inherited_route(routes, monkeypatch, ineligible):
         monkeypatch.setattr(aux, "_resolve_fallback_entry", lambda entry: (None, None))
     else:
         entry["provider"] = "auto"
-    assert resolve_compression_fallback_routes() == []
+    assert resolve_compression_fallback_route() is None
 
 
 @pytest.mark.parametrize("stopped", [False, True])
