@@ -629,15 +629,19 @@ def _stands_for(conn: sqlite3.Connection, card: str, records: dict) -> list:
     return [records[digest] for digest in lo._rows(conn, card).get("body", ()) if digest in records]
 
 
-def keep(conn: sqlite3.Connection, card: str, texts: dict) -> None:
+def keep(conn: sqlite3.Connection, card: str, texts: dict, whole: bool = False) -> None:
     """The operator's release makes ``texts``, read from Linear, the baseline: a record under the body's own hash says
-    what a mark there stands for until the next confirm. Before the baseline is written, in its transaction."""
+    what a mark there stands for until the next confirm. ``whole``: the body is the card's in full and has no mark, so one that
+    an earlier release left for it goes. Before the baseline is written, in its transaction."""
     from hermes_cli import kanban_linear_out as lo
     if "body" not in texts:
         return
     records, text = _records(conn, "card", card, "body"), texts["body"] or ""
     held = list(dict.fromkeys(hidden for _, hidden in _stands_for(conn, card, records)))
-    if held and lo.text_hash(text) not in records:
+    if whole and records:
+        conn.execute(f"DELETE FROM {TABLE} WHERE kind = 'card' AND key = ? AND field = 'body' AND hash = ?",
+                     (card, lo.text_hash(text)))
+    elif held and lo.text_hash(text) not in records:
         conn.execute(f"INSERT INTO {TABLE} (kind, key, field, hash, sent, hidden) VALUES ('card', ?, 'body', ?, ?, ?)",
                      (card, lo.text_hash(text), text, json.dumps(held[0] if len(held) == 1 else None)))
 

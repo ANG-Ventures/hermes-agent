@@ -881,9 +881,10 @@ class LCMConfig:
 
     # -- Storage ---
     database_path: str = ""       # empty = HERMES_HOME/lcm.db; LCM_DATABASE_PATH may override
-    # How a replayed row is matched to its stored copy: content (compare text) | shadow | uid (the host's
-    # message_uid). Fork-only; nothing reads it yet. lcm.replay_identity / LCM_REPLAY_IDENTITY.
-    replay_identity: str = "content"
+    # How a replayed row is matched to its stored copy: content (compare text) | shadow (compare text, log where the
+    # ids disagree as record_mismatch) | uid (the host's message_uid). Fork-only. lcm.replay_identity /
+    # LCM_REPLAY_IDENTITY.
+    replay_identity: str = "shadow"
     # Optional per-row AEAD for raw message columns. When enabled, cryptography
     # must be installed and the profile-local key file is created with 0600.
     encryption_enabled: bool = False

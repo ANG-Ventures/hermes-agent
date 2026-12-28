@@ -111,6 +111,9 @@ gateway:
     active_ago: " · attivo {seconds}s fa"
   approve:
     no_pending: "Nessun comando in attesa di approvazione."
+    restart_other_target: "⛔ Non approvato: questo riavvia solo questo gateway e il tuo messaggio indica altro. Invia solo /approve per riavviare questo."
+    restart_already_used: "⛔ Non approvato: quel messaggio /approve è già stato usato. Un'approvazione vale per un riavvio. Invia un nuovo /approve per riavviare ancora."
+    restart_unrecorded: "⛔ Non approvato: non è stato possibile registrare l'approvazione, che potrebbe valere due volte. Controlla il disco del gateway, poi invia di nuovo /approve."
     once_singular: "✅ Comando approvato. L'agente sta riprendendo..."
     once_plural: "✅ Comandi approvati ({count} comandi). L'agente sta riprendendo..."
     session_singular: "✅ Comando approvato (modello approvato per questa sessione). L'agente sta riprendendo..."

@@ -9,6 +9,7 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.secret_scope import get_secret, get_secret_str
+from agent.only_model_endpoint import admit_model_client
 from agent.image_gen_provider import (
     DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, save_b64_image, save_url_image, success_response)
 from plugins.image_gen._common import (
@@ -95,7 +96,7 @@ class MetaImageGenProvider(StaticImageGenProvider):
         model_id, _meta = _resolve_model(kwargs.get("model"))
         size = size_for(aspect)
         fail = error_factory("meta-ai", aspect, model=model_id, prompt=prompt)
-        client = openai.OpenAI(api_key=api_key, base_url=_resolve_base_url())
+        client = admit_model_client(openai.OpenAI(api_key=api_key, base_url=_resolve_base_url()))
         try:
             response = client.images.generate(model=model_id, prompt=prompt, size=size, n=1)
         except Exception as exc:

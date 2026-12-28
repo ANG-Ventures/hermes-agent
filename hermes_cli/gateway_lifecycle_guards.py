@@ -18,11 +18,23 @@ Two rules, one per failure that took a production gateway down:
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Optional
 
 INTERRUPT_FLAG = "--yes"
+
+
+def refuse_model_test_rig() -> None:
+    """Exit EX_CONFIG (supervisors park on it) when a test rig's model switch leaked into a starting gateway:
+    every turn would fail, and ``--replace`` must not stop a healthy gateway for it."""
+    from agent.only_model_endpoint import real_start_refusal
+    if refusal := real_start_refusal("gateway"):
+        from gateway.restart import GATEWAY_FATAL_CONFIG_EXIT_CODE
+        logging.getLogger(__name__).error("%s", refusal)
+        print(refusal, file=sys.stderr, flush=True)
+        raise SystemExit(GATEWAY_FATAL_CONFIG_EXIT_CODE)
 
 
 def _live_work_from_state(home: Path) -> Optional[dict[str, Any]]:

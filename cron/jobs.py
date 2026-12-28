@@ -40,7 +40,7 @@ from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECOND
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import _validate_job_mode_invariants, validate_pause_options, validate_schedule_knobs
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
-from cron.jobs_model_pin import _main_model_pin
+from cron.jobs_model_pin import _apply_pin_update, _main_model_pin, resolve_model_update
 from cron.jobs_normalize import (
     _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
@@ -5054,22 +5054,6 @@ def _reject_terminal_activation(job: dict[str, Any], updated: dict[str, Any], jo
             "through update_job; use cron resume --run-now or --at.")
 
 
-def _apply_pin_update(job: dict[str, Any], updates: dict[str, Any]) -> None:
-    """``pinned`` is not stored; it rewrites the per-job pin. ``True`` with no explicit model locks
-    the main agent's current provider+model onto the job, ``False`` releases both so the job follows
-    the main model again (an explicit ``model`` in the same update wins over either)."""
-    if "pinned" not in updates:
-        return
-    pinned = bool(updates.pop("pinned"))
-    if "model" in updates:
-        return
-    if pinned:
-        if not _normalize_job_optional_text(job.get("model")):
-            updates["provider"], updates["model"] = _main_model_pin()
-    else:
-        updates["provider"], updates["model"] = None, None
-
-
 def _normalize_job_updates(job: dict[str, Any], updates: dict[str, Any]) -> None:
     """Normalize updates in place like create_job; invalid values raise BEFORE the merge. ``repeat``
     accepts the stored dict or a bare value (coerced, completed counter preserved)."""
@@ -5199,40 +5183,18 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
 
         # Resolve a config `model.aliases` key / `provider/model` pair the same way
         # create_job does, so `cron edit --model grok` cannot re-introduce a raw alias
-        # the create path just eliminated. The explicit-provider slot takes a provider
-        # THIS update asserts, never the stored one (the PREVIOUS model's provider);
-        # the resolved provider is written unconditionally when the model changes at
-        # all, so a new model never inherits the old model's backend. No "only if the
-        # model string changed" narrowing: a self-named alias resolves the PROVIDER
-        # while leaving the model byte-identical. `--model ""` clears the pin and is
-        # untouched here. The "auto" sentinel is resolved (LLM job) or dropped (script
-        # job) against the EFFECTIVE no_agent of this update — never stored.
+        # the create path just eliminated.
         _pre_resolution_provider = (
             updates["provider"] if "provider" in updates else job.get("provider")
         )
-        if "model" in updates and _is_auto_model_sentinel(updates["model"]):
-            _eff_no_agent = updates["no_agent"] if "no_agent" in updates else job.get("no_agent")
-            _am, _ap, _pinned = _resolve_auto_model_sentinel(
-                updates["model"], updates.get("provider"), _eff_no_agent
-            )
-            updates["model"] = _am
-            updates["provider"] = _ap
-            if _pinned and not str(updates.get("allow_flagship_reason") or "").strip():
-                updates["allow_flagship_reason"] = _AUTO_PIN_FLAGSHIP_REASON
-        if "model" in updates and isinstance(updates["model"], str):
-            _raw_model = updates["model"].strip()
-            if _raw_model:
-                _m, _p = _resolve_stored_model_pair(
-                    _raw_model,
-                    _normalize_job_optional_text(updates.get("provider")),
-                )
-                updates["model"] = _m
-                updates["provider"] = _p
-                from hermes_cli.model_policy import validate_worker_model
+        if resolve_model_update(job, updates) and not str(updates.get("allow_flagship_reason") or "").strip():
+            updates["allow_flagship_reason"] = _AUTO_PIN_FLAGSHIP_REASON
+        if isinstance(updates.get("model"), str) and updates["model"].strip():
+            from hermes_cli.model_policy import validate_worker_model
 
-                updates["allow_flagship_reason"] = validate_worker_model(
-                    _m, allow_flagship_reason=updates.get("allow_flagship_reason")
-                )
+            updates["allow_flagship_reason"] = validate_worker_model(
+                updates["model"], allow_flagship_reason=updates.get("allow_flagship_reason")
+            )
 
         updated = _apply_skill_fields({**job, **updates})
         # A legacy row persisted before this guard may still hold "auto"; any update of

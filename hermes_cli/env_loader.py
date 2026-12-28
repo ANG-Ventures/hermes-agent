@@ -713,6 +713,13 @@ def _capture_launch_environ() -> None:
             _LAUNCH_ENVIRON = dict(os.environ)
 
 
+def launch_environ() -> dict[str, str]:
+    """A copy of the environment this process was started with, for a process that starts itself again: the
+    ``.env`` files and ``agent.process_env_files`` must not find their own output there."""
+    with _DOTENV_LOCK:
+        return dict(os.environ if _LAUNCH_ENVIRON is None else _LAUNCH_ENVIRON)
+
+
 def _reload_published_names(env: dict[str, str]) -> frozenset[str]:
     """For launch capture under the publication lock: keep provenance, not previous grants."""
     return frozenset(name for name, digest in _RELOAD_RECEIPTS.items()

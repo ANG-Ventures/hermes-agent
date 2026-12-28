@@ -363,6 +363,16 @@ class TestInsightsPopulated:
                 assert self._INDEX in plan, f"{attr} did not use the index:\n{plan}"
 
 
+    def test_call_queries_read_the_windows_sessions_first(self, populated_db):
+        """Driven from messages, the plan scanned every message of the store, so 7 days cost as much as 30."""
+        names = (("_GET_TOOL_NAMES_ALL", (0.0,)), ("_GET_TOOL_NAMES_WITH_SOURCE", (0.0, "cli", "cli")))
+        with raw_holder(populated_db)._read_ctx() as conn:
+            for attr, params in self._PINNED_QUERIES + names:
+                plan = [row["detail"] for row in conn.execute(
+                    "EXPLAIN QUERY PLAN " + getattr(_InsightQueries, attr), params).fetchall()]
+                tables = [step.split()[1] for step in plan if step.startswith(("SEARCH ", "SCAN "))]
+                assert tables[0] == "s" and tables[-1] == "m" and "SCAN m" not in " ".join(plan), f"{attr}: {plan}"
+
     def test_missing_index_falls_back_to_unpinned_queries(self, populated_db):
         """INDEXED BY would be a hard error if the index is missing — which
         happens on read-only opens of a state.db written by an older version

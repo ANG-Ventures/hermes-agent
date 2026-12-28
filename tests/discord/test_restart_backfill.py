@@ -257,6 +257,94 @@ async def test_backfill_skips_message_already_in_transcript(_tmp_home):
     assert adapter._dispatched == []
 
 
+@pytest.mark.parametrize("channel_has_a_session", [True, False])
+@pytest.mark.asyncio
+async def test_a_mention_answered_in_its_own_thread_is_not_run_again(_tmp_home, channel_has_a_session):
+    """The mention was read in the channel and answered in a new thread, so its row is in the thread's session.
+    A second mention, which no session holds, is still recovered."""
+    adapter, store, db = _build_adapter_with_store(_tmp_home)
+    author = _FakeAuthor(11111)
+    channel = _FakeChannel(987020, [])
+    channel._messages = [_make_msg(70020, author, channel), _make_msg(70021, author, channel)]
+    if channel_has_a_session:
+        _seed_session_for_channel(adapter, store, db, channel, author)
+    seed_session(db, "sess-thread-70020", "discord")
+    append_row(db, session_id="sess-thread-70020", role="user", content="hi", platform_message_id="70020")
+
+    adapter._restart_recovery.mark_channel_active(str(channel.id))
+    adapter._client = SimpleNamespace(
+        user=_FakeAuthor(99999, "bot", bot=True),
+        get_channel=lambda _id: channel,
+        fetch_channel=AsyncMock(return_value=channel),
+    )
+
+    await adapter._backfill_missed_messages()
+    assert [m.id for m in adapter._dispatched] == [70021]
+
+
+def _one_gateway_several_bots(tmp_path, *, bot, routes=()):
+    """``bot``'s adapter in a multiplexed gateway, its session store and the profile store."""
+    from gateway.profile_routing import ProfileRoute
+
+    adapter, store, db = _build_adapter_with_store(tmp_path)
+    runner = adapter.gateway_runner = adapter._message_handler.__self__
+    if bot != "default":
+        runner._profile_adapters = {bot: runner.adapters}
+        runner.adapters = {}
+        adapter.set_owner_profile(bot)
+    for config in (runner.config, store.config):
+        config.multiplex_profiles = True
+        config.profile_routes = [ProfileRoute(name=str(n), platform="discord", **route) for n, route in enumerate(routes)]
+    return adapter, store, db
+
+
+async def _sweep(adapter, channel):
+    adapter._restart_recovery.mark_channel_active(str(channel.id))
+    adapter._client = SimpleNamespace(
+        user=_FakeAuthor(99999, "bot", bot=True),
+        get_channel=lambda _id: channel,
+        fetch_channel=AsyncMock(return_value=channel),
+    )
+    await adapter._backfill_missed_messages()
+    return [m.id for m in adapter._dispatched]
+
+
+@pytest.mark.parametrize("routes", [
+    [],
+    # The channel's own route is valid; the catch-all leads to a profile this gateway does not serve.
+    [{"profile": "default", "chat_id": "987030"}, {"profile": "paused"}],
+])
+@pytest.mark.asyncio
+async def test_only_a_session_that_names_this_bot_answers_its_mention(_tmp_home, routes):
+    """One gateway, several bots: a message that names two runs once for each, so another bot's row is no answer.
+    Neither is a row that names no bot. Which bot sweeps does not depend on where a route leads."""
+    adapter, _store, db = _one_gateway_several_bots(_tmp_home, bot="default", routes=routes)
+    author = _FakeAuthor(11111)
+    channel = _FakeChannel(987030, [])
+    channel._messages = [_make_msg(id_, author, channel) for id_ in (70030, 70031, 70032)]
+    for message_id, bot in (("70030", "work"), ("70031", "default"), ("70032", None)):
+        seed_session(db, f"sess-{bot}", "discord", transport_profile=bot)
+        append_row(db, session_id=f"sess-{bot}", role="user", content="hi", platform_message_id=message_id)
+
+    assert await _sweep(adapter, channel) == [70030, 70032]
+
+
+@pytest.mark.asyncio
+async def test_a_route_of_the_default_bot_does_not_stop_another_bots_recovery(_tmp_home):
+    """``ops`` is reached by the default bot only, and its store cannot open: no reason to skip ``work``'s channels."""
+    adapter, store, db = _one_gateway_several_bots(_tmp_home, bot="work", routes=[{"profile": "ops", "chat_id": "1"}])
+    store._profile_home_cache.update(ops=_tmp_home / "ops", work=_tmp_home)
+    opened = store._persistence_for_key
+    store._persistence_for_key = lambda key: None if (key or "").startswith("agent:ops:") else opened(key)
+    author = _FakeAuthor(11111)
+    channel = _FakeChannel(987031, [])
+    channel._messages = [_make_msg(70040, author, channel), _make_msg(70041, author, channel)]
+    seed_session(db, "sess-work", "discord", transport_profile="work")
+    append_row(db, session_id="sess-work", role="user", content="hi", platform_message_id="70040")
+
+    assert await _sweep(adapter, channel) == [70041]
+
+
 @pytest.mark.asyncio
 async def test_backfill_when_transcript_authority_unavailable_does_not_double_inject(_tmp_home, monkeypatch):
     """AC-15 / INV-9: when the authority cannot answer (lookup raises), the
