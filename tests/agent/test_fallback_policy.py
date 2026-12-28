@@ -16,7 +16,7 @@ from agent import fallback_policy as fp
 from agent import fallback_sticky_store as fss
 from agent.fallback_sticky_store import StickyKey, StickyState, StickyStore, StoreUnreadable
 
-pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes", "claude_lane_table")  # AIAgent init probes its lane-door base_url (t_cb24c786)
 
 UTC = dt.timezone.utc
 T0 = 1_790_000_000.0

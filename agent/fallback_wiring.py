@@ -35,7 +35,6 @@ from agent.fallback_sticky_store import StickyKey, StickyState
 
 logger = logging.getLogger(__name__)
 
-RELAY_PROVIDERS = fp.RELAY_PROVIDERS
 PRIMARY_NOTE_MIN_INTERVAL_S = 30.0
 
 _purge_lock = threading.Lock()
@@ -270,7 +269,7 @@ def _eligibility_route(agent: Any):
     """Live ``(provider, model, base_url, sid)`` for the primary's ``/eligibility``
     query, or None when the primary is not a relay lane / has no base_url."""
     provider, model = primary_route(agent)
-    if provider.strip().lower() not in RELAY_PROVIDERS:
+    if not fp.pool_can(provider, "eligibility"):
         return None
     rt = getattr(agent, "_primary_runtime", None) or {}
     base_url = str(rt.get("base_url") or "")
@@ -295,7 +294,7 @@ def _eligibility_fn(agent: Any):
         if route is None:
             return None
         provider, model, base_url, sid = route
-        if provider.strip().lower() in ("claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf"):
+        if fp.pool_can(provider, "session_affinity"):   # the relay knows the session by our header
             return fp.fetch_eligibility(base_url, model=model, session=sid or None)
         return fp.fetch_eligibility(base_url, model=model,
                                     user=f"hermes-sess:{sid}" if sid else None)
