@@ -6,14 +6,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.notice_text import NoticeKind, NoticeText
 from gateway import route_notice_outbox as rno
 from gateway.config import Platform
 from gateway.run import TurnRunner
 from gateway.turn_context import TurnContext
 
-ROUTE_MESSAGE = (
+ROUTE_MESSAGE = NoticeText(
     "🔄 Model fallback (connection dropped): "
-    "openrouter/moonshotai/kimi-k3 → claude-bpr/claude-opus-5-5"
+    "openrouter/moonshotai/kimi-k3 → claude-bpr/claude-opus-5-5",
+    NoticeKind.ROUTE_CHANGE,
 )
 CHAT = "1536471262346477598"
 

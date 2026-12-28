@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.notice_text import NoticeKind, NoticeText
 from gateway import route_notice_outbox as rno
 from gateway.config import Platform
 from gateway.response_filters import route_notice_muted
@@ -22,9 +23,10 @@ from gateway.turn_context import TurnContext
 ALERTS = "1480528231286181948"
 LOGS = "1480525090331561984"
 OTHER = "1536471262346477598"
-ROUTE_MESSAGE = (
+ROUTE_MESSAGE = NoticeText(
     "🔄 Model fallback (relay busy): claude-dtlr/claude-fable-5-1 → claude-btpr/claude-fable-5-1"
-    " — relay busy: all subs at capacity (at the relay), 21:08:57"
+    " — relay busy: all subs at capacity (at the relay), 21:08:57",
+    NoticeKind.ROUTE_CHANGE,
 )
 
 
