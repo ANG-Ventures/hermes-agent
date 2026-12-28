@@ -93,7 +93,7 @@ def _refusal(client, error, *, keyed=True):
     return ""
 
 
-def _keyed(provider, client, doc, body, until):
+def _keyed(provider, client, doc, body, until, *, batch):
     # Reserve part of the remaining wait for receipt reads even if the reply stalls.
     while True:
         if why := _guard(provider, client, doc, until):
@@ -111,6 +111,9 @@ def _keyed(provider, client, doc, body, until):
                 continue
             if e.code == 409 and body.get("linked") and client._answer(e).get("reason") == "live":
                 return {"results": [{"id": body["id"], "outcome": "kept_live"}], "deleted": 0}
+            if batch and body["action"] == "hide" and e.code == 409 and client._answer(e).get("reason") == "nothing":
+                return {"results": [{"id": body["id"], "outcome": "already_forgotten"}], "forgotten": 0,
+                        "already_forgotten": 1}
             if why := _refusal(client, e):
                 return _no(why)
         except Exception:
@@ -200,7 +203,13 @@ def _request_body(bank, entry, generation, args, version):
     return body
 
 
-def change_one(provider, client, tool, args, *, version=None, linked_to=None, forced=False, mode="id", deadline=None):
+def _outcome(result):
+    if error := result.get("error"):
+        return "unconfirmed" if "unconfirmed" in error else "fail"
+    return "already_forgotten" if result.get("already_forgotten") else "ok"
+
+
+def change_one(provider, client, tool, args, *, version=None, linked_to=None, forced=False, mode="id", deadline=None, batch=False):
     delete = tool == "memory_delete"
     mid, restore = args.get("memory_id"), args.get("restore", False)
     if refusal := _validate(provider, args, mid, delete, restore, forced):
@@ -244,9 +253,9 @@ def change_one(provider, client, tool, args, *, version=None, linked_to=None, fo
         why = _guard(provider, client, doc, until)
         result = _no(why) if why else _restore(client, doc, until)
     else:
-        result = _keyed(provider, client, doc, body, until)
+        result = _keyed(provider, client, doc, body, until, batch=batch)
     error = result.get("error", "")
-    outcome = "ok" if not error else "unconfirmed" if "unconfirmed" in error else "fail"
+    outcome = _outcome(result)
     if outcome == "unconfirmed":
         provider._record_failure()
     elif not error:

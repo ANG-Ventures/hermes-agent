@@ -179,15 +179,20 @@ On `backend: hindsight` (`hindsight_backend.py`):
   Earlier changes stand; see `results` for each receipt, unconfirmed key or skipped ID. Each change has at most
   30 seconds within a 300-second batch deadline. Never repeat the whole list to resolve an unknown result.
 - **By filter.** Instead of IDs, pass `filter` (literal substring, 3–500 characters). One `/ext/fleet/select`
-  per call searches facts in this bank, including archived facts. The dry-run shows up to 25 fact IDs, not text.
+  per call searches facts in this bank, including archived facts. `all` and `everything` are literal, not aliases.
+  The client counts spaces as supplied but rejects blank text. Older stores also require three characters after
+  trimming. The dry-run shows up to 25 fact IDs, not text. The selector does not return liveness. In a forget batch,
+  the store's `nothing` refusal counts as `already_forgotten`, not a new change. The attempt counts toward the
+  hourly cap and the batch continues. A single forget still reports this as not applied.
   It refuses a mass match (at least 90% of the bank or 200 facts); no token for zero matches. No filter restore.
 - **Linked delete.** `memory_delete(memory_id=..., delete_linked=true)` previews every ID, even when only the root
-  was found. `/ext/fleet/linked` supplies the agent's chain, oldest first. Inferred links still live at deletion
-  are kept and counted as `linked_kept`. Don't combine this with a filter. Neither selection needs `hindsight_curate`.
+  was found. The store's oldest-first order includes predecessors you named explicitly, regardless of argument
+  order. A live inferred link is kept (`linked_kept`). If any ID is not erased, including a kept link, the rest
+  are skipped. Don't combine this with a filter. Neither selection needs `hindsight_curate`.
 - **Confirm** either preview by repeating with its single-use `confirm_token` within 300 seconds. A new selection
   must match the operation, target, agent, IDs, roles and versions. Each write also sends the confirmed version.
   Review/absolute limits are 25/100 deletes and 100/500 forgets or restores, counting links. `force=true` lifts only
-  the review limit. A refused execution may consume its token; preview again. Hourly limits below still apply.
+  the review limit. Hourly limits apply at confirmation, not preview. A refusal may consume its token; preview again.
 - **Receipts.** Inspection, hide, erase and receipt reads use only `/ext/fleet/memory-change`. With an older store a
   missing route refuses the call; even inspection must never reach the legacy delete handler. If an invalid Hindsight
   configuration falls back to mem0 for reads, these tools are disabled, not redirected to mem0. On either backend,

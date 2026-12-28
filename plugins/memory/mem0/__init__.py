@@ -3207,17 +3207,17 @@ class Mem0MemoryProvider(MemoryProvider):
         except (ValueError, OSError):
             return {}
 
-    def _mint_token(self, op: str, ids, versions: Optional[dict] = None) -> str:
+    def _mint_token(self, op: str, ids, versions: Optional[dict] = None, *, deadline=None) -> str:
         import secrets
         token = secrets.token_urlsafe(32)
-        with confirmation.locked(self._mint_store_path(), atomic=self._atomic_delete()):
+        with confirmation.locked(self._mint_store_path(), deadline=deadline):
             store = self._load_mint_store()
             store[token] = {"set_hash": confirmation.set_hash(op, ids, versions),
                             "issued_at": time.time(), "consumed": False}
             confirmation.save(self._mint_store_path(), store, self._destructive_cfg["token_ttl_seconds"])
         return token
 
-    def _consume_token(self, token: str, op: str, ids, versions: Optional[dict] = None):
+    def _consume_token(self, token: str, op: str, ids, versions: Optional[dict] = None, *, deadline=None):
         """Validate exist+unexpired+unconsumed+set-hash, then mark consumed.
 
         Returns (ok: bool, reason: str). Single-use: success marks consumed.
@@ -3225,7 +3225,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if not token:
             return False, "no confirm_token supplied"
         ttl = self._destructive_cfg["token_ttl_seconds"]
-        with confirmation.locked(self._mint_store_path(), atomic=self._atomic_delete()):
+        with confirmation.locked(self._mint_store_path(), deadline=deadline):
             store = self._load_mint_store()
             rec = store.get(token)
             if not rec:
@@ -3316,8 +3316,9 @@ class Mem0MemoryProvider(MemoryProvider):
         refused anyway. Otherwise the whole store is read; that raises ScopeTruncated."""
         select = getattr(client, "select", None)
         text = filter_arg or ""   # as written: a space at its end is a word's end
-        got = select("" if text.strip().lower() in ("", "*", "all", "everything") else text,
-                     int(self._destructive_cfg["absolute_mass_floor"])) if select else None
+        if not self._atomic_delete() and text.strip().lower() in ("", "*", "all", "everything"):
+            text = ""
+        got = select(text, int(self._destructive_cfg["absolute_mass_floor"])) if select else None
         if got is not None:
             return [{"id": i, "version": got["versions"][i]} for i in got["ids"]], got["count"], got["total"]
         if self._atomic_delete():
@@ -3728,6 +3729,9 @@ class Mem0MemoryProvider(MemoryProvider):
         if untagged := sum(c.get("untagged", 0) for _, c in chains):
             note["note"] = " ".join(filter(None, (note.get("note"), f"{untagged} linked memory(ies) with no agent tag (untagged) "
                                                                     "were left alone, and what those replaced too.")))
+        if deadline is not None:
+            from . import atomic_batch
+            return atomic_batch.oldest_first(chains), linked_to, note, about
         return list(out), linked_to, note, about
 
     # --- shared bulk by-filter path (C3 dry-run/token + C8 floor/cap) --------
@@ -3820,7 +3824,7 @@ class Mem0MemoryProvider(MemoryProvider):
             cap_note = self._cap_check(op, len(ids), force=False)
             preview = [{"id": self._mem_id(m), **self._was(m.get("memory", ""), "memory")}
                        for m in matches[:25]]
-            minted = self._mint_token(scope, ids, versions) if ids else None
+            minted = self._mint_token(scope, ids, versions, deadline=atomic_until) if ids else None
             resp = {
                 "tool": f"memory_{op}", "dry_run": True, "count": len(ids),
                 "total_in_scope": total, "preview": preview, "confirm_token": minted,
@@ -3833,8 +3837,12 @@ class Mem0MemoryProvider(MemoryProvider):
                 resp["hint"] = "Re-call with confirm_token to execute the forget."
             return json.dumps(resp)
 
-        # Execute path: validate token (exist+unexpired+unconsumed+set-hash).
-        ok, reason = self._consume_token(token, scope, ids, versions)
+        # A keyed confirmation refused for velocity does not spend its token.
+        if atomic_until is not None:
+            from . import atomic_batch
+            if why := atomic_batch.velocity_error(self, op, ids):
+                return tool_error(why)
+        ok, reason = self._consume_token(token, scope, ids, versions, deadline=atomic_until)
         if not ok:
             return tool_error(reason)
         # Re-check mass + cap at execute time (defence in depth).
@@ -3844,18 +3852,14 @@ class Mem0MemoryProvider(MemoryProvider):
         cap_err = self._cap_check(op, len(ids), force=force)
         if cap_err:
             return tool_error(cap_err)
-        # velocity
-        used = self._velocity_count(op, strict=True) if atomic_until is not None else self._velocity_count(op)
-        vcap = self._destructive_cfg["max_delete_per_hour" if op == "delete" else "max_forget_per_hour"]
-        if used + len(ids) > vcap:
-            return tool_error(f"{op} velocity exceeded: {used}/{vcap} in the last hour; cooldown.")
-
         forced = {"force": True} if self._cap_check(op, len(ids), force=False) else {}   # it was needed
         shown = {self._mem_id(m): m["version"] for m in matches if m.get("version")}
         if atomic_until is not None:
-            from . import atomic_batch
             return json.dumps(atomic_batch.run(self, client, f"memory_{op}", args, ids, shown, atomic_until,
                                                forced=bool(forced)))
+        used, vcap = self._velocity_count(op), self._destructive_cfg[f"max_{op}_per_hour"]
+        if used + len(ids) > vcap:
+            return tool_error(f"{op} velocity exceeded: {used}/{vcap} in the last hour; cooldown.")
         if op == "forget":
             return self._forget_ids(client, ids, args.get("reason", "bulk forget"), forced, shown)
         return self._delete_ids_bulk(client, ids, shown, forced)

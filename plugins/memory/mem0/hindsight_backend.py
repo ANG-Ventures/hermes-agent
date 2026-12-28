@@ -394,7 +394,8 @@ class HindsightClient(_DirectRestMem0Client):
         if not text:
             raise Mem0MemoryProvider.FilterRefused("refused: this filter names every memory. Whole-store/mass deletion is an "
                                                    "operator-CLI action, not an agent tool.")
-        if len(text.strip()) < _SELECT_CHARS[0] or len(text) > _SELECT_CHARS[1] or "\0" in text:
+        length = len(text) if self._atomic else len(text.strip())
+        if not text.strip() or length < _SELECT_CHARS[0] or len(text) > _SELECT_CHARS[1] or "\0" in text:
             raise Mem0MemoryProvider.FilterRefused("refused: a filter is a text of {} to {} characters.".format(*_SELECT_CHARS))
         deadline = time.monotonic() + _SELECT_TIMEOUT_S if self._atomic else None
         return self._request("POST", "/ext/fleet/select", timeout=_SELECT_TIMEOUT_S, deadline=deadline,

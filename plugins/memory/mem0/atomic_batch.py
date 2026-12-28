@@ -1,7 +1,10 @@
 """Resolve a bounded set of targets, then make independent single-memory calls."""
+from graphlib import TopologicalSorter
+from itertools import pairwise
 import json
 import logging
 import time
+import uuid
 
 from . import atomic_delete as single
 from . import hindsight_backend as hs
@@ -48,17 +51,37 @@ def change(provider, client, tool, args):
         return single._no("cannot read or confirm the target set")
 
 
+def oldest_first(chains):
+    # Each store walk orders predecessors before the root. Merge overlapping
+    # walks without moving explicit predecessors to their caller positions.
+    order = TopologicalSorter()
+    for root, chain in chains:
+        order.add(root)
+        for older, newer in pairwise([*chain["ids"], root]):
+            order.add(newer, older)
+    return list(order.static_order())  # contradictory walks refuse before any write
+
+
+def velocity_error(provider, op, ids):
+    cap = provider._destructive_cfg[f"max_{op}_per_hour"]
+    if provider._velocity_count(op, strict=True) + len(ids) > cap:
+        return f"{op} velocity exceeded: requested {len(ids)} with hourly limit {cap}"
+    return ""
+
+
 def _by_id(provider, client, tool, args, op, until):
     ids = provider._collect_ids(args)
     linked, note, versions = {}, {}, {}
+    scope = None
     if args.get("delete_linked"):
+        # /linked returns canonical UUIDs, including for explicitly named facts.
+        ids = list(dict.fromkeys("fact:" + str(uuid.UUID(i[5:])) if i.startswith("fact:") else i for i in ids))
+        if why := provider._cap_check(op, len(ids), force=True):
+            return single._no(why)
         ids, linked, note, about = provider._with_linked(client, ids, deadline=until)
         versions = {i: about[i]["version"] for i in ids}
         if not all(isinstance(v, str) and v for v in versions.values()):
             return single._no("missing linked memory version")
-    cap = provider._destructive_cfg[f"max_{op}_per_hour"]
-    if provider._velocity_count(op, strict=True) + len(ids) > cap:
-        return single._no(f"{op} velocity exceeded: requested {len(ids)} with hourly limit {cap}")
     force = args.get("force", False)
     over = provider._cap_check(op, len(ids), force=force)
     if args.get("delete_linked"):
@@ -70,16 +93,31 @@ def _by_id(provider, client, tool, args, op, until):
                     "note": " ".join(filter(None, (over, note.get("note")))),
                     "preview": [{"id": i, **{k: about[i][k] for k in ("saved", "live")},
                                  **({"linked_to": linked[i]} if i in linked else {})} for i in ids],
-                    "confirm_token": provider._mint_token(scope, ids, versions),
-                    "hint": "IRREVERSIBLE. Nothing deleted. Repeat with confirm_token. Live linked memories are kept."}
-        if not over:
-            ok, why = provider._consume_token(args["confirm_token"], scope, ids, versions)
-            if not ok:
-                return single._no(why)
+                    "confirm_token": provider._mint_token(scope, ids, versions, deadline=until),
+                    "hint": "IRREVERSIBLE. Nothing deleted. Repeat with confirm_token. A live inferred link stops the chain."}
     if over:
         return single._no(over)
+    if why := velocity_error(provider, op, ids):
+        return single._no(why)
+    if scope is not None:
+        ok, why = provider._consume_token(args["confirm_token"], scope, ids, versions, deadline=until)
+        if not ok:
+            return single._no(why)
     forced = bool(provider._cap_check(op, len(ids), force=False))
     return {**note, **run(provider, client, tool, args, ids, versions, until, linked=linked, forced=forced)}
+
+
+def _record(row, result, count):
+    if error := result.get("error"):
+        row.update(outcome="unconfirmed" if "unconfirmed" in error else "fail", error=error)
+        return error
+    if count == "restored":
+        row.update(outcome=result["result"], facts=result["facts"])
+    else:
+        row.update(result["results"][0])
+    if row["outcome"] == "kept_live":
+        return "linked memory is live and was not deleted"
+    return ""
 
 
 def run(provider, client, tool, args, ids, versions, until, *, linked=None, forced=False):
@@ -95,23 +133,21 @@ def run(provider, client, tool, args, ids, versions, until, *, linked=None, forc
         try:
             result: dict = single.change_one(
                 provider, client, tool, {"memory_id": mid, **options}, version=versions.get(mid),
-                linked_to=parent, forced=forced, mode="filter" if "filter" in args else "id", deadline=until)
+                linked_to=parent, forced=forced, mode="filter" if "filter" in args else "id", deadline=until, batch=True)
         except Exception:
             logging.getLogger(__name__).exception("Stopped after an unexpected memory change error")
             result = {"error": "unconfirmed, nothing more will be sent; check this memory"}
         row: dict = {"id": mid, **({"linked_to": parent} if parent else {})}
         row.update({k: result[k] for k in ("receipt", "operation_key", "warning") if k in result})
         results.append(row)
-        if error := result.get("error"):
-            row.update(outcome="unconfirmed" if "unconfirmed" in error else "fail", error=error)
+        error = _record(row, result, count)
+        if error:
             reply["error"] = f"Stopped at {mid}: {error}. Earlier changes stand; see results."
             results.extend({"id": i, "outcome": "skipped"} for i in ids[index + 1:])
             break
-        if count == "restored":
-            row.update(outcome=result["result"], facts=result["facts"])
-        else:
-            row.update(result["results"][0])
         reply[count] += int(row["outcome"] == count)
+    if count == "forgotten":
+        reply["already_forgotten"] = sum(r["outcome"] == "already_forgotten" for r in results)
     if args.get("delete_linked"):
         reply["linked_deleted"] = sum(r["outcome"] == "deleted" and "linked_to" in r for r in results)
         reply["linked_kept"] = sum(r["outcome"] == "kept_live" for r in results)

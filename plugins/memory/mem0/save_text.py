@@ -145,5 +145,5 @@ def destructive_schemas(by_fact: bool, *, atomic: bool = False) -> list[dict[str
         return [keyed(_FORGET_SCHEMA, "Hide obsolete memories from recall without erasing them. Prefer this to deletion. "
                       "Restore takes document IDs only and restores ALL eligible forgotten facts, not scrubbed facts."),
                 keyed(_DELETE_SCHEMA, "IRREVERSIBLE: erase memories including archives. Prefer memory_forget for obsolete information. "
-                      "Always preview delete_linked and repeat with confirm_token. Live linked memories stay.")]
+                      "Always preview delete_linked and repeat with confirm_token. A live inferred link stops the chain.")]
     return [{**s, "description": s["description"] + note} for s in (_FORGET_SCHEMA, _DELETE_SCHEMA)]

@@ -51,7 +51,12 @@ def batch(stores, make, monkeypatch):
             if code != 200:
                 return code, result
         elif action == "hide":
-            backend._replace(hs, doc)
+            live = [f for f in hs.facts.values() if f["state"] == "valid" and
+                    mid == ("fact:" + f["id"] if mid.startswith("fact:") else f["document_id"])]
+            if not live:
+                return 409, {"reason": "nothing"}
+            for fact in live:
+                fact.update(state="invalidated", invalidation_reason="[FORGOTTEN]")
         else:
             return 400, {}
         hs.receipts[key] = dict(action=action, generation=generation, operation_key=key,
@@ -77,6 +82,7 @@ def writes(hs):
 @pytest.mark.parametrize("tool,count", [(FORGET, "forgotten"), (DELETE, "deleted")])
 def test_each_id_owns_its_attempt_and_stops_at_the_first_failure(batch, tool, count):
     p, hs, home = batch
+    hs.retain({"document_id": "old-0", "content": "live again"})
     hs.refuse["old-1"] = 409, {"reason": "changed"}
     out = _call(p, tool, memory_ids=["old-0", "old-0", "old-1", "new"])
     assert out[count] == 1 and "old-1" in out["error"]
@@ -129,13 +135,16 @@ def test_a_live_link_is_never_erased(batch):
     p, hs, _ = batch
     hs.retain({"document_id": "old-0", "content": "live again"})
     _, out = backend._linked(p)
-    assert out["linked_kept"] == 1 and out["deleted"] == 2 and set(hs.docs) == {"old-0"}
-    assert out["results"][0]["outcome"] == "kept_live"
+    assert out["linked_kept"] == 1 and out["deleted"] == 0 and len(hs.docs) == 3
+    assert [r["outcome"] for r in out["results"]] == ["kept_live", "skipped", "skipped"]
+    assert "old-0" in out["error"] and len(writes(hs)) == 1
 
 
 @pytest.mark.parametrize("tool", [FORGET, DELETE])
 def test_filter_is_one_search_per_step_and_binds_the_final_write(batch, tool, monkeypatch):
     p, hs, home = batch
+    for fact in hs.facts.values():
+        fact.update(state="valid", invalidation_reason=None)
     dry = _call(p, tool, filter="of old")
     assert [c[1] for c in hs.calls] == [SELECT] and dry["count"] == 2 and dry["total_in_scope"] == 3
     assert "text of" not in json.dumps(dry) and not p._ledger_path().exists()
@@ -158,12 +167,133 @@ def test_filter_is_one_search_per_step_and_binds_the_final_write(batch, tool, mo
     assert len(writes(hs)) == 2
 
 
+def test_linked_explicit_predecessor_blocks_every_successor(batch):
+    p, hs, _ = batch
+    hs.links["old-1"] = {"ids": ["old-0"]}
+    args = dict(memory_ids=["new", "old-1", "old-0"], delete_linked=True)
+    hs.refuse["old-0"] = 409, {"reason": "changed"}
+    dry = _call(p, DELETE, **args)
+    out = _call(p, DELETE, **args, confirm_token=dry["confirm_token"])
+    assert out["deleted"] == 0 and set(hs.docs) == {"old-0", "old-1", "new"}
+    assert [r["id"] for r in dry["preview"]] == ["old-0", "old-1", "new"] and dry["linked"] == 0
+    assert [(r["id"], r["outcome"]) for r in out["results"]] == [
+        ("old-0", "fail"), ("old-1", "skipped"), ("new", "skipped")]
+    assert [(b["id"], b.get("linked")) for b in writes(hs)] == [("old-0", None)]
+
+
+def test_explicit_fact_is_not_also_an_inferred_predecessor(batch):
+    p, hs, _ = batch
+    fact = next(f["id"] for f in hs.facts.values() if f["document_id"] == "old-0")
+    hs.links["new"] = {"ids": ["fact:" + fact, "old-1"]}
+    args = dict(memory_ids=["new", "fact:" + fact.upper()], delete_linked=True)
+    dry = _call(p, DELETE, **args)
+    assert [r["id"] for r in dry["preview"]] == ["fact:" + fact, "old-1", "new"]
+    assert dry["linked"] == 1 and "linked_to" not in dry["preview"][0]
+    out = _call(p, DELETE, **args, confirm_token=dry["confirm_token"])
+    assert out["deleted"] == 3 and [b.get("linked", False) for b in writes(hs)] == [False, True, False]
+
+
+def test_linked_rejects_too_many_roots_before_lookups(batch):
+    p, hs, _ = batch
+    p._destructive_cfg["max_bulk_hard_force"] = 1
+    assert "ceiling" in _call(p, DELETE, memory_ids=["new", "old-0"], delete_linked=True)["error"]
+    assert not hs.calls
+
+
+@pytest.mark.parametrize("selection", [{"memory_id": "new", "delete_linked": True}, {"filter": "of old"}])
+def test_hourly_limit_allows_preview_and_leaves_token_unspent(batch, selection):
+    p, hs, _ = batch
+    p._destructive_cfg["max_delete_per_hour"] = 1
+    dry = _call(p, DELETE, **selection)
+    assert dry["dry_run"] and not writes(hs)
+    confirmed = {**selection, "confirm_token": dry["confirm_token"]}
+    assert "velocity" in _call(p, DELETE, **confirmed)["error"] and not writes(hs)
+    p._destructive_cfg["max_delete_per_hour"] = 3
+    assert _call(p, DELETE, **confirmed)["deleted"] == dry["count"]
+
+
+@pytest.mark.parametrize("selection", [{"memory_id": "new", "delete_linked": True}, {"filter": "of old"}])
+@pytest.mark.parametrize("confirm", [False, True])
+def test_token_lock_respects_time_spent_selecting(batch, monkeypatch, selection, confirm):
+    from types import SimpleNamespace
+    from plugins.memory.mem0 import atomic_batch, confirmation
+
+    p, hs, _ = batch
+    if confirm:
+        selection = {**selection, "confirm_token": _call(p, DELETE, **selection)["confirm_token"]}
+    start = atomic_batch.time.monotonic()
+    now = start + hindsight_backend._DELETE_CALL_S - 1
+    observed = []
+
+    def contended(lock, stop):
+        nonlocal now
+        observed.append(stop())
+        now += 1
+        observed.append(stop())
+        raise TimeoutError
+
+    monkeypatch.setattr(atomic_batch, "time", SimpleNamespace(monotonic=lambda: start))
+    monkeypatch.setattr(confirmation, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(confirmation, "lock_file", contended)
+    assert "error" in _call(p, DELETE, **selection) and not writes(hs)
+    assert observed == [False, True]
+
+
+@pytest.mark.parametrize("text", ["all", "everything", " x ", "a" * 500])
+def test_keyed_filter_is_literal_and_fact_scoped(batch, text):
+    p, hs, _ = batch
+    hs.retain({"document_id": "new", "content": f"before{text}after\nsibling"})
+    dry = _call(p, FORGET, filter=text)
+    assert dry["count"] == 1 and hs.calls[0][2]["text"] == text
+    out = _call(p, FORGET, filter=text, confirm_token=dry["confirm_token"])
+    assert out["forgotten"] == 1 and hs.live("new") == ["sibling"]
+    assert writes(hs)[0]["id"] == dry["preview"][0]["id"]
+
+
+def test_literal_still_checks_mass_and_refuses_blank_or_invalid_length(batch):
+    p, hs, _ = batch
+    for text in ("", "   ", "ab", "x" * 501):
+        assert "refused" in _call(p, DELETE, filter=text)["error"]
+    assert not hs.calls
+    for doc in list(hs.docs):
+        hs.retain({"document_id": doc, "content": "everything"})
+    assert "mass" in _call(p, DELETE, filter="everything")["error"]
+    assert [path for _, path, *_ in hs.calls] == [SELECT]
+
+
+def test_filter_forget_counts_archived_match_and_reaches_live_match(batch):
+    p, hs, home = batch
+    ids = sorted(i for i, f in hs.facts.items() if "of old" in f["text"])
+    hs.facts[ids[1]].update(state="valid", invalidation_reason=None)
+    for expected in (["already_forgotten", "forgotten"], ["already_forgotten"] * 2):
+        dry = _call(p, FORGET, filter="of old")
+        out = _call(p, FORGET, filter="of old", confirm_token=dry["confirm_token"])
+        assert "error" not in out and [r["outcome"] for r in out["results"]] == expected
+        assert out["already_forgotten"] == expected.count("already_forgotten")
+        assert out["forgotten"] == expected.count("forgotten")
+        assert not any(hs.live(doc) for doc in ("old-0", "old-1"))
+    assert p._velocity_count("forget") == 4 and len(hs.receipts) == 1
+    assert [r["outcome"] for r in _ledger(home) if r["rows"] == 0] == ["already_forgotten", "ok"] + ["already_forgotten"] * 2
+
+
+def test_only_hide_nothing_continues_an_id_batch(batch):
+    p, hs, _ = batch
+    hs.refuse["old-1"] = 409, {"reason": "hard"}
+    out = _call(p, FORGET, memory_ids=["old-0", "old-1", "new"])
+    assert [r["outcome"] for r in out["results"]] == ["already_forgotten", "fail", "skipped"]
+    assert "scrubbed" in out["error"] and out["forgotten"] == 0
+    hs.refuse["old-0"] = 409, {"reason": "nothing"}
+    out = _call(p, DELETE, memory_ids=["old-0", "new"])
+    assert [r["outcome"] for r in out["results"]] == ["fail", "skipped"]
+
+
 @pytest.mark.parametrize("cfg", [{"max_bulk_hard_force": 1}, {"max_delete_per_hour": 1}])
 def test_whole_request_caps_apply_before_any_attempt(batch, cfg):
     p, hs, _ = batch
     p._destructive_cfg.update(cfg)
     assert "error" in _call(p, DELETE, memory_ids=["old-0", "old-1"], force=True)
-    assert "error" in _call(p, DELETE, memory_id="new", delete_linked=True, force=True)
+    if "max_bulk_hard_force" in cfg:
+        assert "error" in _call(p, DELETE, memory_id="new", delete_linked=True, force=True)
     assert not writes(hs) and not p._ledger_path().exists()
 
 
@@ -183,7 +313,11 @@ def test_filter_floor_soft_cap_force_and_token(batch):
 def test_restore_list_only_calls_typed_restore(batch):
     p, hs, _ = batch
     out = _call(p, FORGET, restore=True, memory_ids=["old-0", "old-1"])
-    assert out["restored"] == 2 and [b["document_id"] for _, path, b, *_ in hs.calls if path == RETIRE] == ["old-0", "old-1"]
+    assert out["restored"] == 2
+    assert [(path, b) for _, path, b, *_ in hs.calls] == [
+        call for mid in ("old-0", "old-1") for call in (
+            (ROUTE, {"bank_id": "ace", "id": mid, "action": "inspect"}),
+            (RETIRE, {"bank_id": "ace", "document_id": mid, "restore": True}))]
     assert not writes(hs) and p._velocity_count("forget") == 2
 
 
@@ -251,6 +385,8 @@ def test_confirmations_are_single_use_across_providers(batch, make, monkeypatch)
     from plugins.memory.mem0 import capture_queue, confirmation
 
     p, hs, _ = batch
+    for fact in hs.facts.values():
+        fact.update(state="valid", invalidation_reason=None)
     second = make("hindsight", hindsight_atomic_delete=True)
     token = _call(p, FORGET, filter="of old")["confirm_token"]
     saving, release, contended = Event(), Event(), Event()

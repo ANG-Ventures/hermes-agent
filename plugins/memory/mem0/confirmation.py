@@ -15,13 +15,19 @@ def set_hash(op: str, ids, versions: dict | None = None) -> str:
 
 
 @contextmanager
-def locked(path, *, atomic):
+def locked(path, *, deadline):
     sidecar = f"{path}.lock"
     with open(sidecar, "a+b") as lock:
-        if atomic:
+        if deadline is not None:
             from . import hindsight_backend as hs
-            until = time.monotonic() + hs._DELETE_WAIT_S
-            lock_file(lock, lambda: hs.is_interrupted() or time.monotonic() >= until)
+            until = min(deadline, time.monotonic() + hs._DELETE_WAIT_S)
+
+            def stopped():
+                return hs.is_interrupted() or time.monotonic() >= until
+
+            lock_file(lock, stopped)
+            if stopped():  # the last nonblocking attempt may have succeeded late
+                raise TimeoutError("confirmation deadline expired")
         else:
             lock_file(lock)
         yield
