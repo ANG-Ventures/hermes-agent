@@ -844,6 +844,22 @@ async def test_the_link_is_the_chat_when_the_message_may_not_hold_the_question(f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("platform,chat,message,link", [
+    (Platform.TELEGRAM, "-1001234567890", "42", "https://t.me/c/1234567890/42"),
+    (Platform.TELEGRAM, "-1001234567890", None, ""),
+    (Platform.TELEGRAM, "12345", "42", ""),  # a private chat: Telegram has no web link to it
+    (Platform.TELEGRAM, "-12345", "42", ""),  # a basic group: neither
+    (Platform.MATRIX, "!r:h.io", "$e", "https://matrix.to/#/%21r%3Ah.io/%24e?via=h.io"),
+    (Platform.MATRIX, "!r", None, "https://matrix.to/#/%21r")])
+async def test_a_telegram_or_matrix_message_is_linked_where_the_platform_has_a_web_link(fleet, platform, chat, message, link):
+    reach = fleet.start()
+    reach.owner_ids = {platform.value: frozenset({"1"})}
+    source = SimpleNamespace(platform=platform, user_id="1", chat_name="Ops", chat_id=chat)
+    await reach.arm("k", "Ship?", source, since=fleet.clock(), message_id=message, asks=[], session_key="s")
+    assert (reach.questions["k"].link, reach.questions["k"].where) == (link, f"Chat Ops on {platform.value.title()}")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("held,blocking,exact", [
     (None, (True, True), True),  # the adapter posts one message
     ((0,), (True, True), False), ((0,), (True, False), True), ((1,), (True, False), False), ((0, 1), (True, True), True)])

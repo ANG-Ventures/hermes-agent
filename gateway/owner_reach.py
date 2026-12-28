@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote
 
 from gateway import owner_reach_texts
 from gateway.owner_reach_requests import direct_path, is_automatic, is_automatic_message, is_automatic_path
@@ -101,6 +102,18 @@ class _Question:
 def _one_line(text: str, limit: int) -> str:
     text = " ".join(text.replace('"', "'").split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _other_link(platform: str, chat_id: str, message_id: Optional[str]) -> str:
+    """The web link to a Telegram or Matrix message, ``""`` where there is none: Telegram has one only for a message in
+    a supergroup or channel (``-100...``), not in a private chat."""
+    if platform == "telegram" and message_id and chat_id.startswith("-100"):
+        return f"https://t.me/c/{chat_id[4:]}/{message_id}"
+    if platform == "matrix":
+        event = f"/{quote(message_id, safe='')}" if message_id else ""
+        via = f"?via={chat_id.split(':', 1)[1]}" if ":" in chat_id else ""
+        return f"https://matrix.to/#/{quote(chat_id, safe='')}{event}{via}"
+    return ""
 
 
 def _rows(path: Path) -> list[dict]:
@@ -196,7 +209,9 @@ class OwnerReach:
             return
         name = source.chat_name or source.chat_id
         where, link = f"Chat {name} on {platform.title()}", ""
-        if chat_link:
+        if platform != "discord":
+            link = _other_link(platform, source.chat_id, message_id)
+        elif chat_link:
             link = f"{chat_link}/{message_id}" if message_id else chat_link
             if message_id:  # get_attention.py takes "Discord, ..." only with a link to a message
                 where = f"Discord, {name}"
