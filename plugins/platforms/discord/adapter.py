@@ -416,7 +416,7 @@ except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
 from plugins.platforms.discord.restart_backfill_window import (
-    ConnectionOutageState, DiscordOutageMixin, anchor_epoch, read_missed_window, warn_uncovered_span)
+    ConnectionOutageState, DiscordOutageMixin, already_taken, anchor_epoch, read_missed_window, warn_uncovered_span)
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -1199,6 +1199,7 @@ from plugins.platforms.discord.adapter_voice_info import DiscordVoiceInfoMixin
 from plugins.platforms.discord.voice.grok_voice import DiscordVoiceCallTransport
 from plugins.platforms.discord.adapter_owner_intake import DiscordOwnerIntakeMixin
 from plugins.platforms.discord.adapter_reactions import DiscordReactionsMixin
+from plugins.platforms.discord.split_send import DiscordSplitSendMixin
 from plugins.platforms.discord.adapter_vault_code import DiscordVaultCodeMixin, build_vault_code_view
 
 
@@ -1262,7 +1263,7 @@ def _unwrap_backticked_urls(content: str) -> str:
 
 class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
                      DiscordSlashAuthMixin, DiscordSkillCatalogMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, DiscordOwnerIntakeMixin, DiscordOutageMixin,
-                     BasePlatformAdapter):
+                     DiscordSplitSendMixin, BasePlatformAdapter):
     """Discord bot adapter: guild/DM messages, threads, slash commands, button approvals, reactions."""
 
     MAX_MESSAGE_LENGTH = 2000
@@ -3501,7 +3502,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             thread_id = None
             if metadata and metadata.get("thread_id"):
                 thread_id = metadata["thread_id"]
-            nonconversational = _metadata_marks_nonconversational(metadata)
             final_delivery = bool(metadata and metadata.get("notify"))
 
             _target = thread_id or chat_id
@@ -3527,69 +3527,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
             formatted = self.format_message(content)
             chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
-            message_ids = []
-            reference = self._reply_reference_for_send(reply_to, channel)
-            for i, chunk in enumerate(chunks):
-                if self._reply_to_mode == "all":
-                    chunk_reference = reference
-                else:  # "first" (default) or "off"
-                    chunk_reference = reference if i == 0 else None
-                try:
-                    msg = await channel.send(content=chunk, reference=chunk_reference)
-                except Exception as e:
-                    if chunk_reference is not None and self._is_reply_reference_rejected(e):
-                        logger.warning(
-                            "[%s] Reply target %s rejected the reply reference; retrying send without reply reference",
-                            self.name, reply_to,
-                        )
-                        reference = None
-                        msg = await channel.send(content=chunk, reference=None)
-                    else:
-                        raise
-                message_ids.append(str(msg.id))
-            # Track the last sent message for history backfill (skips the full history scan).
-            if message_ids:
-                _target_id = thread_id or chat_id
-                if nonconversational:
-                    self._nonconversational_messages.mark_many(message_ids)
-                elif not _looks_like_nonconversational_history_message(content):
-                    self._last_self_message_id[_target_id] = message_ids[-1]
-                    # Drain-window recovery (D-4): a conversational outbound send
-                    # marks this channel active, so bot-post-only surfaces like
-                    # #logs/#alerts — where the bot posts but a user only
-                    # occasionally replies — are covered by the reconnect
-                    # backfill even when the drain-window message arrives after
-                    # the websocket has already closed (sub-window-2, where no
-                    # inbound mark can fire). Keyed by the effective channel
-                    # (thread id or channel id), matching D-6.
-                    try:
-                        self._restart_recovery.mark_channel_active(_target_id)
-                    except Exception:
-                        logger.debug(
-                            "[%s] restart-recovery outbound mark failed",
-                            self.name,
-                            exc_info=True,
-                        )
-
-            result = SendResult(
-                success=True,
-                message_id=message_ids[0] if message_ids else None,
-                raw_response={"message_ids": message_ids}
-            )
+            result = await self._send_chunks(
+                channel, str(_target), chunks, [], reply_to=reply_to, metadata=metadata, content=content)
             return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
-        except Exception as e:  # pragma: no cover - defensive logging
-            if _is_unknown_channel_error(e):
-                await self._mark_channel_dead(
-                    (metadata or {}).get("thread_id") or chat_id, e
-                )
-                result = SendResult(success=False, error=str(e), error_kind="not_found")
-            elif _is_discord_transport_error(e):
-                logger.error("[%s] Failed to send Discord message: %s", self.name, e, exc_info=True)
-                # Connection-shaped failure: runtime-retryable marker so the reconnect sweep can replay it.
-                result = SendResult(success=False, error="send_path_degraded", retryable=True)
-            else:
-                logger.error("[%s] Failed to send Discord message: %s", self.name, e, exc_info=True)
-                result = SendResult(success=False, error=str(e))
+        except Exception as e:  # health: allow BLE001 -- _failed_send logs the traceback and types the result
+            result = await self._failed_send(e, (metadata or {}).get("thread_id") or chat_id)
             return await self._record_response_async(reply_to, result, content, bool(metadata and metadata.get("notify")), metadata)
 
     @staticmethod
@@ -3657,7 +3599,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 "[%s] Failed to create forum thread with file in %s: %s", self.name,
                 getattr(forum_channel, "id", "?"), e,
             )
-            return SendResult(success=False, error=f"Forum thread creation failed: {e}")
+            return SendResult(success=False, error=f"Forum thread creation failed: {'timed out' if isinstance(e, TimeoutError) and not request_never_left(e) else e}")
         _thread_channel, thread_id, starter_msg, message_id = self._forum_thread_parts(thread)
         if file is not None or files:
             attachments = getattr(starter_msg, "attachments", None) or []
@@ -6107,8 +6049,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             unread_channels = 0
             scanned_channels = 0
 
-            store = getattr(self, "_session_store", None)
-
             for channel_id in channel_ids:
                 # Per-channel fail-open: one bad channel never aborts the sweep
                 # or startup (INV-3 / ops).
@@ -6150,23 +6090,16 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
                         # Transcript authority check with the INV-9 answerability
                         # gate: recover ONLY on a positive "absent" answer.
-                        if session_id is not None and store is not None:
-                            answered, present = store.has_platform_message_id_answerable(
-                                session_id, msg_id
-                            )
-                            if not answered:
-                                # Unanswerable authority: fail toward no-dup —
-                                # skip THIS channel's recovery for the sweep
-                                # (INV-9). Do not recover anything we cannot
-                                # confirm is absent.
-                                channel_unanswerable = True
-                                break
-                            if present:
-                                skipped_in_transcript += 1
-                                continue
-                        # session_id is None ⇒ no session ever for this channel ⇒
-                        # nothing persisted ⇒ vacuously absent ⇒ recover through
-                        # the normal auth path (D-7).
+                        answered, present = already_taken(self, session_id, msg_id)
+                        if not answered:
+                            # Unanswerable authority: fail toward no-dup — skip THIS channel's recovery
+                            # for the sweep (INV-9). Do not recover anything we cannot confirm is absent.
+                            channel_unanswerable = True
+                            break
+                        if present:
+                            skipped_in_transcript += 1
+                            continue
+                        # Absent from every session ⇒ recover through the normal auth path (D-7).
 
                         # Re-inject through the FULL normal handler (INV-4): same
                         # dedup / self / system / bot / allowlist / mention gates

@@ -26,6 +26,7 @@ import pytest
 from tests.tools import test_async_delegation_terminal_receipts as helpers
 from agent.subagents import background as ad
 from tools import async_delegation_store as store
+from tools.delegation_store import records
 from tests._delegation_ledger import ledger_path, ledger_transaction
 
 SQLITE_INT_MAX = 2 ** 63 - 1
@@ -291,7 +292,7 @@ def test_bindable_timestamp_still_restores_both_records(monkeypatch, tmp_path, g
     SQLITE_INT_MAX, SQLITE_INT_MIN,
 ])
 def test_validator_accepts_bindable(value):
-    assert store._is_optional_number(value) is True
+    assert records._is_optional_number(value) is True
 
 
 @pytest.mark.parametrize("value", [
@@ -301,7 +302,7 @@ def test_validator_accepts_bindable(value):
     "1234.5", [1234.5], {"completed_at": 1}, b"1234",
 ])
 def test_validator_rejects_unbindable_and_non_numbers(value):
-    assert store._is_optional_number(value) is False
+    assert records._is_optional_number(value) is False
 
 
 @pytest.mark.parametrize("value", [SQLITE_INT_MAX, SQLITE_INT_MIN, float(2 ** 100)])

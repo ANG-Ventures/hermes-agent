@@ -55,10 +55,12 @@ class _InsightQueries:
         alias="",
     )
 
+    # CROSS JOIN fixes the join order: the window's sessions first (idx_sessions_started), then their messages. The
+    # planner's own order scans the whole message index, so 7 days cost as much as 30 (t_d0295a8e).
     _MESSAGES_ASSISTANT_CALLS_INDEX = "idx_messages_assistant_calls_by_session"
     _ASSISTANT_CALLS = (
-        f" FROM messages m INDEXED BY {_MESSAGES_ASSISTANT_CALLS_INDEX}"
-        " JOIN sessions s ON s.id = m.session_id"
+        f" FROM sessions s CROSS JOIN messages m INDEXED BY {_MESSAGES_ASSISTANT_CALLS_INDEX}"
+        " ON m.session_id = s.id"
         " WHERE s.started_at >= ?"
     )
     _GET_TOOL_CALLS_ALL, _GET_TOOL_CALLS_WITH_SOURCE = _scoped(
@@ -73,8 +75,8 @@ class _InsightQueries:
     )
     _GET_TOOL_NAMES_ALL, _GET_TOOL_NAMES_WITH_SOURCE = _scoped(
         """SELECT m.session_id, m.tool_name, COUNT(*) as count
-                   FROM messages m
-                   JOIN sessions s ON s.id = m.session_id
+                   FROM sessions s
+                   CROSS JOIN messages m ON m.session_id = s.id
                    WHERE s.started_at >= ?""",
         """
                      AND m.role = 'tool' AND m.tool_name IS NOT NULL

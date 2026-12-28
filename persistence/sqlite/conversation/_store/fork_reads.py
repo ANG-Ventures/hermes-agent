@@ -217,3 +217,21 @@ def search_sessions_by_title(
         d["preview"] = preview[:200] if preview else ""
         out.append(d)
     return out
+
+
+def knows_platform_message_id(
+        holder: ReadHolder, platform_message_id: str, unless_flag: str, transport_profile: Optional[str] = None) -> bool:
+    """``has_platform_message_id`` over every session of the store, or only over those that name the given
+    ``transport_profile``: a session that names none does not count then.
+
+    The partial index holds only the rows with a platform message id and starts with ``session_id``, so this reads
+    that index from end to end (1-2 ms over the 30,000 entries of an 8,000,000-row store). Without the hint SQLite
+    may read the whole table instead.
+    """
+    return holder._read_one(
+        "SELECT 1 FROM messages INDEXED BY idx_messages_platform_msg_id WHERE platform_message_id = ?1 "
+        "AND NOT COALESCE(CASE WHEN json_valid(display_metadata) "
+        "THEN json_extract(display_metadata, '$.' || ?2) END, 0) "
+        "AND (?3 IS NULL OR "
+        "(SELECT s.transport_profile FROM sessions s WHERE s.id = messages.session_id) = ?3) LIMIT 1",
+        (platform_message_id, unless_flag, transport_profile)) is not None

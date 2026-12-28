@@ -30,6 +30,7 @@ from hermes_cli.process_identity import (
     own_process_groups, register_child, release_process_group_once_empty, spawn_env, spawned_by_this_process)
 from hermes_constants import get_hermes_home, hermes_home_key
 from pm.environments import site_import_paths
+from terminal_backends.loop_oom_order import command_prefix
 from tools import browser_harness_lease as harness_lease
 from tools.browser_harness_dirs import (
     daemon_env, daemon_identity, harness_current_target, harness_owner, harness_pid_file,
@@ -795,7 +796,7 @@ def _run_cli_killing_process_group(cmd, code, env, timeout):
     blocks on pipe EOF forever — so the tool call, plus its activity heartbeat, wedges (#106244).
     """
     proc = subprocess.Popen(
-        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        [*command_prefix(), *cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", env=env, **_group_popen_kwargs(),
     )
     try:

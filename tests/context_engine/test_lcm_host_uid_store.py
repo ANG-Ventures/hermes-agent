@@ -142,7 +142,7 @@ def test_a_moved_session_keeps_its_ids(tmp_path):
 
 
 @pytest.mark.parametrize("env, yaml, want", [
-    (None, None, "content"), (None, "shadow", "shadow"), ("uid", "shadow", "uid"), (" Shadow ", None, "shadow"),
+    (None, None, "shadow"), (None, "shadow", "shadow"), ("uid", "shadow", "uid"), (" Shadow ", None, "shadow"),
     ("bogus", "uid", "content"), (None, True, "content"), ("", "uid", "content"),
 ])
 def test_replay_identity_setting(monkeypatch, env, yaml, want):

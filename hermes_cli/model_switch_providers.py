@@ -1621,8 +1621,8 @@ def list_picker_providers(
         probe_current_custom_provider=probe_current_custom_provider)
     providers = _with_local_runtime_row(providers, current_provider, current_base_url, current_model,
                                         max_models=max_models, excluded_providers=excluded_providers)
-    from hermes_cli.model_switch import (
-        _PICKER_HIDDEN_FAILOVER_LANE_RE, _apply_picker_preferences, provider_row_is_excluded)
+    from hermes_cli.model_policy import is_sub_pin_route
+    from hermes_cli.model_switch import _apply_picker_preferences, provider_row_is_excluded
     if include_moa:
         providers = _prepend_moa_picker_provider(providers, current_provider=current_provider)
         # ``list_authenticated_providers`` filtered ``excluded_providers`` over its OWN rows; the
@@ -1636,11 +1636,11 @@ def list_picker_providers(
     _cur = str(current_provider or "").strip().lower()
     for p in providers:
         slug = str(p.get("slug", "")).lower()
-        # Hide numbered Claude failover lanes (claude-{apx,bpx}-N) from the interactive picker:
-        # internal auto-failover targets, not hand-selectable providers, and 20+ of them crowd
+        # Hide every lane that pins one seat (claude-alx-7) from the interactive picker:
+        # not hand-selectable providers, and 20+ per kind of them crowd
         # real providers past the dropdown's 25-option cap. Visible only while CURRENTLY active.
         # Typed `/model <lane>/...` and failover routing are unaffected (fork adf3b840499).
-        if _PICKER_HIDDEN_FAILOVER_LANE_RE.match(slug) and slug != _cur:
+        if slug != _cur and is_sub_pin_route(None, slug):
             continue
         is_custom_endpoint = bool(p.get("is_user_defined")) and bool(p.get("api_url"))
         if p.get("models") or is_custom_endpoint:

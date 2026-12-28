@@ -15,6 +15,11 @@
     "kind": "bare_which"
   },
   {
+    "path": "agent/lsp/client.py",
+    "symbol": "LSPClient._spawn",
+    "kind": "bare_which"
+  },
+  {
     "path": "agent/lsp/install.py",
     "symbol": "_do_install",
     "kind": "bare_which"

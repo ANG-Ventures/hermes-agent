@@ -28,7 +28,7 @@ from agent.fork_ext.relay_headers import (
 )
 from tests.run_agent.test_pool_capacity_503_retry import _make_agent, _response, _run
 
-pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes", "claude_lane_table")  # AIAgent init probes its lane-door base_url (t_cb24c786)
 
 
 class RelayError(Exception):

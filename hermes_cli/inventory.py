@@ -128,8 +128,8 @@ def build_models_payload(
     cannot stall the response (GUI picker opens). ``fast_custom_probe`` overrides the
     custom-endpoint discovery budget ``for_picker`` otherwise implies (1.5s vs 5s) — ``None`` keeps
     the coupling, ``False`` retains the full 5s budget (#103843). ``apply_picker_prefs``: apply the user's
-    ``model.picker`` config (``hide`` + ``order``) and auto-hide the internal Claude failover lanes
-    (``claude-{apx,bpx}-N``) exactly as the interactive CLI/Discord picker does — off by default so
+    ``model.picker`` config (``hide`` + ``order``) and auto-hide the Claude lanes that pin one
+    seat (``claude-alx-7``) exactly as the interactive CLI/Discord picker does — off by default so
     non-picker consumers see the full set; cosmetic only, the active provider is never hidden."""
     from hermes_cli.model_switch import list_authenticated_providers
 
@@ -285,9 +285,8 @@ def _apply_desktop_picker_prefs(
     Brings the desktop/TUI ``build_models_payload`` picker in line with the
     CLI/Discord ``list_picker_providers`` picker, which already:
 
-    1. Hides the internal Claude failover lanes (``claude-{apx,bpx}-N``) —
-       auto-failover targets, not hand-selectable providers, and 20+ of them
-       crowd the dropdown.
+    1. Hides every Claude lane that pins one seat (``claude-alx-7``) —
+       not hand-selectable providers, and 20+ per kind crowd the dropdown.
     2. Applies the user's ``model.picker`` ``hide`` + ``order`` config.
 
     Both are cosmetic: the currently-active provider is never hidden, and
@@ -296,10 +295,8 @@ def _apply_desktop_picker_prefs(
     can never drift. Best-effort: any failure returns ``rows`` unchanged.
     """
     try:
-        from hermes_cli.model_switch import (
-            _PICKER_HIDDEN_FAILOVER_LANE_RE,
-            _apply_picker_preferences,
-        )
+        from hermes_cli.model_policy import is_sub_pin_route
+        from hermes_cli.model_switch import _apply_picker_preferences
     except Exception:
         return rows
 
@@ -307,10 +304,8 @@ def _apply_desktop_picker_prefs(
     kept = [
         r
         for r in rows
-        if not _PICKER_HIDDEN_FAILOVER_LANE_RE.match(
-            str(r.get("slug", "")).strip().lower()
-        )
-        or str(r.get("slug", "")).strip().lower() == _cur
+        if str(r.get("slug", "")).strip().lower() == _cur
+        or not is_sub_pin_route(None, r.get("slug"))
     ]
     try:
         return _apply_picker_preferences(kept, current_provider=_cur)

@@ -22,11 +22,13 @@ import time
 import urllib.error
 import urllib.parse
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from tools.context import is_interrupted
 
-from . import _FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only
+from . import (_FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only,
+               register_credential_redaction_value)
 from .capture_pipeline import default_queue_path
 from .capture_queue import KIND_CONCLUDE, conclude_idem_key, held_by_delete
 
@@ -178,7 +180,8 @@ def _is_joined(text: str, facts: List[dict]) -> bool:
 class HindsightClient(_DirectRestMem0Client):
     _LABEL = "Hindsight"
 
-    def __init__(self, config: Dict[str, Any], *, user_id: str, agent_id: str):
+    def __init__(self, config: Dict[str, Any], *, user_id: str, agent_id: str, key_file: Optional[Path] = None):
+        """``key_file``: the profile's mem0.json, read again on a 401 while ``hindsight_key_refresh`` is on."""
         super().__init__(str(config.get("hindsight_host") or ""), "", agent_id, user_id,
                          ca_bundle=str(config.get("ca_bundle") or ""))
         self.read_only = is_read_only(config)
@@ -187,16 +190,40 @@ class HindsightClient(_DirectRestMem0Client):
         self._target = target(config, user_id)
         self._bank_path = f"/v1/default/banks/{urllib.parse.quote(self.bank, safe='')}"
         self._curate = curates(config)
+        self._key_file = key_file if Mem0MemoryProvider._truthy(config.get("hindsight_key_refresh", False)) else None
+
+    def _rotated_key(self, sent: str) -> str:
+        """The key mem0.json has now, "" when it is the one just refused, or belongs to another host or bank than this
+        client's: a key never goes to an address it was not written for."""
+        try:
+            now = json.loads(self._key_file.read_text(encoding="utf-8-sig"))
+            key = str(now.get("hindsight_api_key") or "").strip()
+            if not key or key == sent or target(now, self._user_id) != self._target:
+                return ""
+        except Exception:   # not there, or half written: the 401 stands, and the next one reads again
+            return ""
+        register_credential_redaction_value("mem0.hindsight_api_key", key)
+        return key
 
     # ---- transport ---------------------------------------------------------
     def _request(self, method, path, *, body=None, params=None, headers=None, missing_ok=False, busy_ok=False,
                  doc="", **extra):
         headers = {"X-Fleet-Caller": self._agent_id, **(headers or {})}
-        if self._key:
-            headers["Authorization"] = f"Bearer {self._key}"
+
+        def send(key):
+            return self._request_once(method, path, body=body, params=params, follow_redirects=False,
+                                      headers={**headers, **({"Authorization": f"Bearer {key}"} if key else {})}, **extra)
         try:
-            return self._request_once(method, path, body=body, params=params, headers=headers,
-                                      follow_redirects=False, **extra)
+            sent = self._key
+            try:
+                return send(sent)
+            except urllib.error.HTTPError as e:
+                # Refused before anything was done, so sending it again saves nothing twice. Once: a second 401 is the answer.
+                if e.code != 401 or self._key_file is None or not (key := self._rotated_key(sent)):
+                    raise
+                logger.warning("hindsight: HTTP 401 and mem0.json has another key; retrying once with it")
+                self._key = key
+            return send(key)
         except urllib.error.HTTPError as e:
             if e.code == 404 and missing_ok and self._object_missing(e):
                 return None
@@ -267,14 +294,16 @@ class HindsightClient(_DirectRestMem0Client):
     # ---- reads -------------------------------------------------------------
     def search(self, query=None, filters=None, rerank=None, top_k=None, keyword_search=None,
                reference_date=None, rerank_deadline_ms=None, no_recall_log=False, deadline=None,
-               temporal_window=None, rerank_off=False, keyword_off=False, answer_by=None, **kwargs):
+               temporal_window=None, rerank_off=False, keyword_off=False, answer_by=None, shown=None, **kwargs):
         """``POST /ext/fleet/recall``. ``rerank`` and ``keyword_search`` are mem0's flags and are not
         sent: the provider clears ``rerank`` for a literal query, which this route handles itself.
         ``rerank_off`` / ``keyword_off`` leave that leg out of this one search.
         ``filters``: agent_id and write_kind; any other key raises, a dropped filter would widen the answer.
         ``rerank_deadline_ms`` bounds the whole exchange, since it cannot bound the rerank alone.
         ``answer_by`` (time.monotonic()): when the caller stops waiting. The store is told, and may then answer
-        from keywords in time (its ``fleet_late_keywords_ms``); such an answer has ``late``."""
+        from keywords in time (its ``fleet_late_keywords_ms``); such an answer has ``late``.
+        ``shown``: how many of the documents an agent will see (None = ``top_k``, 0 = no recall: the duplicate lookup of a save). The store's
+        recall log can then hold those alone (its ``FLEET_LOG_SHOWN``), and not every fact it returned."""
         body: Dict[str, Any] = {"bank_id": self.bank, "query": query or "",
                                 "types": ["world", "experience"], "budget": "mid",
                                 "max_tokens": _MAX_TOKENS, "include": {"entities": None}}
@@ -298,6 +327,8 @@ class HindsightClient(_DirectRestMem0Client):
             own = time.monotonic() + float(rerank_deadline_ms) / 1000.0
             deadline = own if deadline is None else min(deadline, own)
         headers = {"X-Mem0-No-Recall-Log": "1"} if no_recall_log else {}
+        if top_k or shown is not None:
+            headers["X-Fleet-Shown"] = f"{int(top_k if shown is None else shown)},{_FACTS_PER_ROW}"
         if answer_by is not None:
             headers["X-Fleet-Answer-Within-Ms"] = str(max(0, int((answer_by - time.monotonic()) * 1000)))
         response = self._request("POST", "/ext/fleet/recall", body=body, deadline=deadline, headers=headers)
@@ -774,9 +805,9 @@ class RecallClient(_DirectRestMem0Client):
     _ONLY = "hindsight:"
 
     def __init__(self, config: Dict[str, Any], *, user_id: str, agent_id: str,
-                 mem0_client: Callable[[], Any], turn_wait_s: float):
+                 mem0_client: Callable[[], Any], turn_wait_s: float, key_file: Optional[Path] = None):
         # its ids are mem0's, so it never names single facts
-        self.hindsight = HindsightClient({**config, "hindsight_curate": False}, user_id=user_id, agent_id=agent_id)
+        self.hindsight = HindsightClient({**config, "hindsight_curate": False}, user_id=user_id, agent_id=agent_id, key_file=key_file)
         self._mem0_client = mem0_client
         self._turn_try_s = min(_RECALL_TRY_S, 0.6 * turn_wait_s)
         self._breaker = RecallBreaker()

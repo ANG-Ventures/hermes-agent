@@ -111,6 +111,9 @@ gateway:
     active_ago: " · gníomhach {seconds}s ó shin"
   approve:
     no_pending: "Níl aon ordú ag fanacht le ceadú."
+    restart_other_target: "⛔ Níor ceadaíodh é: ní atosaíonn sé seo ach an geata seo, agus luann do theachtaireacht rud eile. Seol /approve leis féin chun an ceann seo a atosú."
+    restart_already_used: "⛔ Níor ceadaíodh é: úsáideadh an teachtaireacht /approve sin cheana. Clúdaíonn cead amháin atosú amháin. Seol /approve nua chun atosú arís."
+    restart_unrecorded: "⛔ Níor ceadaíodh é: níorbh fhéidir an cead a thaifeadadh, agus d'fhéadfaí é a chomhaireamh faoi dhó. Seiceáil diosca an gheata, ansin seol /approve arís."
     once_singular: "✅ Ordú ceadaithe. Tá an gníomhaire ag atosú..."
     once_plural: "✅ Orduithe ceadaithe ({count} ordú). Tá an gníomhaire ag atosú..."
     session_singular: "✅ Ordú ceadaithe (patrún ceadaithe don seisiún seo). Tá an gníomhaire ag atosú..."

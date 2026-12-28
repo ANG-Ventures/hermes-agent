@@ -31,6 +31,17 @@ rows are named classes in the S7 §7 reconciliation
 tokens.ace figure disagrees with a Blackbox sum, check which recorder is
 primary for that lane before treating it as a Blackbox bug.
 
+## Seat history of a conversation
+
+`/cost seats [N]` lists the newest N calls (default 40, at most 200) of the
+current channel and its delegated children, turn by turn: provider, lane,
+serving seat, failed attempt or response, and a line at each seat switch, which
+compares the last two proven seats among the calls shown. The header counts the
+calls with a proven seat and gives the reason for each blank one. A seat comes
+from the serving relay's receipt or, for CLIProxyAPI, from the usage row that
+hermes-home's `subs-cpa-links.py` matched by request id. It is never inferred.
+Turns with a multi-model (MoA) call are counted, not listed. See `seats.py`.
+
 References:
 
 - Obsidian: `AI/Infrastructure/Token Tracking — System Overview`, §4a.

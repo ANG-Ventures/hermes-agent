@@ -19,6 +19,8 @@ import pytest
 from hermes_cli import model_registry
 from hermes_cli.model_registry import slot_canonicalise, slot_store_note
 
+pytestmark = pytest.mark.usefixtures("lane_names")
+
 SONNET = "claude-sonnet-5-5"
 NOTE = f"stored as slot sonnet, currently id {SONNET}"
 # Cron and kanban writers also name the way to keep the literal (t_54244e72), in the terms of the

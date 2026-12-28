@@ -529,8 +529,6 @@ class SessionHosts:
         commit = runtime_commit() or ""
         env, secret_names = session_env(home)
         masks = masks_for_loop(hermes_home_key(home))     # digests only: this adds no value to what is sent
-        logger.info("fabric session process on %s: credential digests sent: %s", host,
-                    sum(map(len, masks["sizes"].values())) if masks else "none, masking is off")
         registry = _usage_registry_path()
         fabric = config.get("fabric") or {}
         start = {"commit": commit, "profile": profile, "env": env, "secret_names": secret_names, "masks": masks,
@@ -544,6 +542,8 @@ class SessionHosts:
             process.send(start)
         except OSError as error:
             raise HostUnavailable(f"The session process on {host} could not be started. Nothing ran.") from error
+        logger.info("fabric session process on %s: credential digests sent: %s", host,
+                    sum(map(len, masks["sizes"].values())) if masks else "none, masking is off")
         return process
 
     async def _process(self, home: Path, profile: str, host: str, config: Mapping[str, Any], token: str) -> _Process:

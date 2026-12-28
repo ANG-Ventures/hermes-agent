@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, Optional
 
 from agent.subagents.auth_lock_retry import with_auth_lock_retry
 from tools.delegation_store import spill
+from hermes_cli.env_loader import launch_environ
 
 logger = logging.getLogger("tools.delegation_unit_worker")
 
@@ -511,7 +512,7 @@ def cmd_delegation_unit(args) -> int:
     """``hermes -p <profile> delegation-unit`` (hidden)."""
     from tools.delegation_code_pin import pin_code
 
-    code_moved = pin_code()
+    code_moved = pin_code(restart_env=launch_environ())  # the next start applies the profile's env files itself
     if code_moved:
         _log(code_moved)  # also the card log's tail, should the mixed code fail to write the result
     return main(code_moved=code_moved)

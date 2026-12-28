@@ -35,12 +35,13 @@ from datetime import datetime, timedelta, UTC
 from functools import lru_cache
 from pathlib import Path
 from agent.deadline import poll_until
+from agent.lane_facts import lane_of
 from hermes_constants import get_hermes_home
 from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECONDS, FIRE_CLAIM_TTL_SECONDS
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import _validate_job_mode_invariants, validate_pause_options, validate_schedule_knobs
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
-from cron.jobs_model_pin import _main_model_pin
+from cron.jobs_model_pin import _apply_pin_update, _main_model_pin, resolve_model_update
 from cron.jobs_normalize import (
     _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
@@ -4694,12 +4695,11 @@ def _next_run_or_reject_past_oneshot(
     return next_run_at
 
 
-# A-lane ruling (Ace 2026-10-02, sharpened 2026-10-20): an A-family Claude lane (proxy bytes,
-# ``claude-a<mode?><p|l><x|r>...``: claude-alr, claude-apr, claude-alrf, ...) falls back to the
+# A-lane ruling (Ace 2026-10-02, sharpened 2026-10-20): an A-family Claude lane (proxy bytes:
+# claude-alr, claude-apr, claude-alrf, ...) falls back to the
 # D-lane first, then a B-lane. A job pinned to an A-lane with no chain of its own is otherwise
 # pin-filtered by the scheduler (``_filter_fallback_chain_for_pinned_job``) down to alr->alr,
 # which lane-fallback-census pages (t_6c0138c7; hand fixes t_a23f5558, t_edf30aab, t_c10eb59a).
-_A_LANE_RE = re.compile(r"claude-a[thsa]?[pl][xr][fs]?(?:-\d+)?")
 _A_LANE_DEFAULT_FALLBACK_PROVIDERS = ("claude-dtlr", "claude-btpr")
 
 
@@ -4709,11 +4709,11 @@ def _apply_a_lane_default_fallback(job: dict[str, Any]) -> None:
     carries a ``fallback`` or the opt-in is left alone. A rung whose lane list refuses the model
     is dropped (never a route the job cannot fire on); an unreadable list is admitted, as
     ``_require_known_job_route`` does."""
-    provider = str(job.get("provider") or "").strip().lower()
+    lane = lane_of(job.get("provider"))
     model = job.get("model")
     from cron.lanes import job_lane
 
-    if (job_lane(job) == "script" or not model or not _A_LANE_RE.fullmatch(provider)
+    if (job_lane(job) == "script" or not model or lane is None or lane.family != "a"
             or job.get("fallback") or "allow_cross_provider_fallback" in job):
         return
     from hermes_cli.model_registry import resolve, slot_resolve
@@ -4722,15 +4722,15 @@ def _apply_a_lane_default_fallback(job: dict[str, Any]) -> None:
     # ids, so each rung is checked with the slot's current id (Prism 07e86974b011).
     check = slot_resolve(model)[0] or model
     chain = []
-    for lane in _A_LANE_DEFAULT_FALLBACK_PROVIDERS:
+    for rung in _A_LANE_DEFAULT_FALLBACK_PROVIDERS:
         try:
-            ok = resolve(lane, check, resolve_aliases=False).ok
+            ok = resolve(rung, check, resolve_aliases=False).ok
         except Exception:
             ok = True
         if ok:
-            chain.append({"provider": lane, "model": model})
+            chain.append({"provider": rung, "model": model})
         else:
-            logger.warning("cron create: A-lane default fallback skips %s (does not serve %s)", lane, model)
+            logger.warning("cron create: A-lane default fallback skips %s (does not serve %s)", rung, model)
     if chain:
         job["fallback"] = chain
         job["allow_cross_provider_fallback"] = True
@@ -4767,6 +4767,7 @@ def create_job(
     timezone: Optional[str] = None,
     grace_minutes: Optional[int] = None,
     force_model_reason: Optional[str] = None,
+    pin_sub_reason: Optional[str] = None,
     jitter_seconds: Optional[int] = None,
     wrap_response: Optional[bool] = None,
     _paused_draft: Optional[dict[str, str]] = None,
@@ -4905,7 +4906,10 @@ def create_job(
         job["reasoning_effort"] = normalized_reasoning_effort
     if flagship_reason:
         job["allow_flagship_reason"] = flagship_reason
+    if pin_sub_reason and pin_sub_reason.strip():
+        job["model_repin_reason"] = pin_sub_reason.strip()  # the reason key that travels with a job's route
     _apply_a_lane_default_fallback(job)
+    _require_pin_reason(job, pin_sub_reason)
     if job["enabled"]:
         _run_cron_write_guard(job, "create")
 
@@ -5011,6 +5015,15 @@ def _require_known_job_route(
                     flag="--force-model")
 
 
+def _require_pin_reason(job: dict[str, Any], reason: Any, before: Optional[dict[str, Any]] = None) -> None:
+    """Refuse a route this write adds that pins one Claude seat with no stated reason."""
+    from hermes_cli.model_policy import pinned_job_route_error
+
+    error = pinned_job_route_error(job, reason, before)
+    if error:
+        raise ValueError(error)
+
+
 def _pin_fallback_reasoning_effort(chain: Any, effort: str) -> Any:
     """Copy of a job ``fallback`` chain with every EXPLICIT per-entry
     ``reasoning_effort`` set to ``effort``; ``None`` when nothing changes.
@@ -5052,22 +5065,6 @@ def _reject_terminal_activation(job: dict[str, Any], updated: dict[str, Any], jo
         raise ValueError(
             f"Cannot activate terminal cron job '{job.get('name', job_id)}' "
             "through update_job; use cron resume --run-now or --at.")
-
-
-def _apply_pin_update(job: dict[str, Any], updates: dict[str, Any]) -> None:
-    """``pinned`` is not stored; it rewrites the per-job pin. ``True`` with no explicit model locks
-    the main agent's current provider+model onto the job, ``False`` releases both so the job follows
-    the main model again (an explicit ``model`` in the same update wins over either)."""
-    if "pinned" not in updates:
-        return
-    pinned = bool(updates.pop("pinned"))
-    if "model" in updates:
-        return
-    if pinned:
-        if not _normalize_job_optional_text(job.get("model")):
-            updates["provider"], updates["model"] = _main_model_pin()
-    else:
-        updates["provider"], updates["model"] = None, None
 
 
 def _normalize_job_updates(job: dict[str, Any], updates: dict[str, Any]) -> None:
@@ -5199,40 +5196,18 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
 
         # Resolve a config `model.aliases` key / `provider/model` pair the same way
         # create_job does, so `cron edit --model grok` cannot re-introduce a raw alias
-        # the create path just eliminated. The explicit-provider slot takes a provider
-        # THIS update asserts, never the stored one (the PREVIOUS model's provider);
-        # the resolved provider is written unconditionally when the model changes at
-        # all, so a new model never inherits the old model's backend. No "only if the
-        # model string changed" narrowing: a self-named alias resolves the PROVIDER
-        # while leaving the model byte-identical. `--model ""` clears the pin and is
-        # untouched here. The "auto" sentinel is resolved (LLM job) or dropped (script
-        # job) against the EFFECTIVE no_agent of this update — never stored.
+        # the create path just eliminated.
         _pre_resolution_provider = (
             updates["provider"] if "provider" in updates else job.get("provider")
         )
-        if "model" in updates and _is_auto_model_sentinel(updates["model"]):
-            _eff_no_agent = updates["no_agent"] if "no_agent" in updates else job.get("no_agent")
-            _am, _ap, _pinned = _resolve_auto_model_sentinel(
-                updates["model"], updates.get("provider"), _eff_no_agent
-            )
-            updates["model"] = _am
-            updates["provider"] = _ap
-            if _pinned and not str(updates.get("allow_flagship_reason") or "").strip():
-                updates["allow_flagship_reason"] = _AUTO_PIN_FLAGSHIP_REASON
-        if "model" in updates and isinstance(updates["model"], str):
-            _raw_model = updates["model"].strip()
-            if _raw_model:
-                _m, _p = _resolve_stored_model_pair(
-                    _raw_model,
-                    _normalize_job_optional_text(updates.get("provider")),
-                )
-                updates["model"] = _m
-                updates["provider"] = _p
-                from hermes_cli.model_policy import validate_worker_model
+        if resolve_model_update(job, updates) and not str(updates.get("allow_flagship_reason") or "").strip():
+            updates["allow_flagship_reason"] = _AUTO_PIN_FLAGSHIP_REASON
+        if isinstance(updates.get("model"), str) and updates["model"].strip():
+            from hermes_cli.model_policy import validate_worker_model
 
-                updates["allow_flagship_reason"] = validate_worker_model(
-                    _m, allow_flagship_reason=updates.get("allow_flagship_reason")
-                )
+            updates["allow_flagship_reason"] = validate_worker_model(
+                updates["model"], allow_flagship_reason=updates.get("allow_flagship_reason")
+            )
 
         updated = _apply_skill_fields({**job, **updates})
         # A legacy row persisted before this guard may still hold "auto"; any update of
@@ -5278,6 +5253,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             updated.pop("force_model_reason", None)
             if "model" in updates and not str(_force or "").strip():  # --force-model keeps the literal
                 updated["model"] = _slot_for_current_id(updated.get("model"), updated.get("provider"))
+        _require_pin_reason(updated, updates.get("model_repin_reason"), job)
         _reject_terminal_activation(job, updated, job_id)
         # Re-check on the MERGED record; scoped to changed fields so legacy records keep loading.
         if {"monitor_script", "monitor_url", "no_agent", "script"}.intersection(updates):

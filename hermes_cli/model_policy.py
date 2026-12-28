@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
+
+from agent.lane_facts import _current_seats, lane_of
+from agent.relay_lanes import box_pin
 
 
 # Mythos carries Fable's worker and cron restrictions (Ace M1 A, 2026-12-16, t_0b70dfb6).
@@ -92,20 +95,26 @@ def profile_flagship_allowance(
 def flagship_model_match(
     model: Optional[str],
     config: Optional[Mapping[str, Any]] = None,
+    provider: Optional[str] = None,
 ) -> Optional[str]:
-    """Return the banned substring matched by ``model``, if any.
+    """Return the banned substring matched by ``model``, else ``"tier: flagship"`` when its registry
+    row says so, else ``None``.
 
     A slot name (``opus``) is also matched as the id it resolves to, so a slot pin cannot step
-    around the ban."""
+    around the ban. A list the operator configured is the whole ban: the tier then adds nothing.
+    The tier is read for the id ``provider`` would send; without one, for what any provider would."""
     folded = (model or "").casefold()
     if not folded:
         return None
-    from hermes_cli.model_registry import slot_resolve
-    names = (folded, str(slot_resolve(model)[0] or "").casefold())
-    return next(
-        (part for part in banned_worker_model_substrings(config) if any(part in n for n in names)),
-        None,
-    )
+    from hermes_cli.model_registry import registry_tier, slot_resolve
+    resolved = slot_resolve(model)[0]
+    names = (folded, str(resolved or "").casefold())
+    banned = banned_worker_model_substrings(config)
+    word = next((part for part in banned if any(part in n for n in names)), None)
+    # Identity, not equality: the constant itself comes back only when no list is configured.
+    if word or banned is not FLAGSHIP_MODEL_SUBSTRINGS:
+        return word
+    return "tier: flagship" if registry_tier(resolved, provider) == "flagship" else None
 
 
 def flagship_model_error(model: str) -> str:
@@ -553,7 +562,7 @@ def validate_assignee_route(
 # with --pin-sub "<reason>" (supported operator capability) for a sub the usage
 # registry admits -- sub 0 included, as a last resort; its protection is that
 # the registry reserves it out of every pool.  The aliases stay refused even
-# with the flag (name the real provider).  Do not re-ban pins wholesale.  ``claude-apx-N`` / ``claude-bpx-N`` pin one sub, and the
+# with the flag (name the real provider).  Do not re-ban pins wholesale.  Which lanes pin one sub is the lane record's answer; the
 # pre-rename aliases (``claude-api-proxy`` = claude-apx-0 = Ace's personal Mac
 # sub, ``claude-bridge`` = claude-bpx-0, ``-fN`` = sub N) are the same pins
 # under a name that hides it.  Same patterns as the home fleet-config-lint
@@ -565,16 +574,68 @@ PRE_RENAME_PROVIDER_ALIAS_RE = re.compile(
     r"|claude-subscription-proxy|claude-bridge(?:-f\d+|-failover\d+|-fallback\d+)?"
     r"|claude-cli-bridge)$"
 )
-SINGLE_SUB_PIN_RE = re.compile(r"^claude-(?:apx|bpx)-\d+$")
 
 
 def _route_provider_names(model: Optional[str], provider: Optional[str]) -> list[str]:
     names = []
-    for value in (provider, (model or "").split("/", 1)[0] if "/" in (model or "") else None):
+    head, *rest = re.split("[/:]", model or "", maxsplit=1)
+    for value in (provider, head if rest else None):
         name = str(value or "").strip().casefold()
         if name:
             names.append(name)
     return names
+
+
+def model_names_claude_route(model: Optional[str]) -> bool:
+    """True for ``claude-dtlx-7/claude-opus-5-5`` (or ``:``): the caller named the lane, so no default
+    provider may be put beside it (an explicit provider beats the prefix when the pair is stored).
+    Claude names only: ``anthropic/...`` is a model id on an aggregator."""
+    name = str(model or "").strip().lower()
+    if not name.startswith("claude") or "/" in name:
+        return name.startswith("claude")
+    head, colon, _ = name.partition(":")
+    if not colon:
+        return False
+    if lane_of(head):
+        return True
+    from hermes_cli.model_switch import resolve_startup_model_arg
+
+    return bool(resolve_startup_model_arg(name, "")[0])  # what the store will make of it
+
+
+# A one-seat lane by its spelling: a seat number, or the letter name of a usage-registry row.
+_SEAT_SPELLING_RE = re.compile(r"(claude-([a-e])[thsa]?[pl]x[fs]?)-(?:(\d+)|[a-z]+)")
+
+
+class _SeatPin(NamedTuple):
+    name: str
+    family: str
+    seat: str             # usage-registry key; "" when no row has the letter name
+    pool: Optional[str]
+
+
+def _seat_pin(name: Optional[str]) -> Optional[_SeatPin]:
+    """What ``name`` pins when it names one seat, else None (a pool, or no lane).
+
+    The lane record answers. It has none for a home with no readable lane-names.json, whose
+    ``providers:`` can still serve a seat, nor for a letter name the registry does not hold.
+    There the spelling keeps the guard closed.
+    """
+    lane = lane_of(name)
+    if lane is not None:
+        return _SeatPin(lane.name, lane.family, lane.seat or "", lane.pool) if lane.face == "pin" else None
+    text = str(name or "").strip().lower()
+    m = _SEAT_SPELLING_RE.fullmatch(text)
+    if m is None:
+        return None
+    stem, family, n = m.groups()
+    if n:
+        seat = f"sub-vps-{int(n)}" if int(n) else "local"
+    else:
+        seat = _current_seats().get(text.rsplit("-", 1)[1], "")
+    if seat:
+        text = f"{stem}-{0 if seat == 'local' else seat.removeprefix('sub-vps-')}"
+    return _SeatPin(text, family, seat, f"claude-{family}pr" if family in "ab" and box_pin(text) else None)
 
 
 def pinned_sub_provider_error(
@@ -582,57 +643,88 @@ def pinned_sub_provider_error(
     provider: Optional[str] = None,
     *,
     pin_sub_reason: Optional[str] = None,
+    reason_arg: str = '--pin-sub "<reason>"',
 ) -> Optional[str]:
     """Refusal text when a route pins one Claude sub (or a pre-rename alias of one).
 
     Checks the explicit provider and a ``provider/`` prefix on the model.
     Returns ``None`` for pool / non-Claude routes.
 
-    ``pin_sub_reason`` is the deliberate opt-in (``--pin-sub "<reason>"``,
-    t_957ca870, Ace 2026-09-27): with a non-empty reason a ``claude-apx-N`` /
-    ``claude-bpx-N`` route (any N, sub 0 included) is allowed when
+    Every one-seat lane needs a reason, for a card and a scheduled job alike; a
+    person's own ``/model`` choice never comes here (Ace, Discord 1586254259731697754).
+    ``pin_sub_reason`` is that opt-in (t_957ca870, Ace 2026-09-27): with a non-empty
+    reason the pin (any N, sub 0 included) is allowed when
     :func:`sub_pin_admission_error` admits it. Every pre-rename alias stays
-    refused even with the flag -- name the real provider.
+    refused even with the flag -- name the real provider. ``reason_arg`` is how
+    this caller's user states the reason.
     """
     reason = (pin_sub_reason or "").strip()
     for name in _route_provider_names(model, provider):
-        lane = "bpr" if "bpx" in name or "bridge" in name else "apr"
         if PRE_RENAME_PROVIDER_ALIAS_RE.match(name):
+            pool = "claude-bpr" if "bridge" in name else "claude-apr"
             text = (
                 f"provider '{name}' is a pre-rename alias of a single-sub pin "
                 "(claude-api-proxy = claude-apx-0 = Ace's personal Mac sub). "
-                f"Workers ride the pool (claude-{lane}) by default; to pin one sub "
-                "name it as claude-bpx-N / claude-apx-N with --pin-sub \"<reason>\"."
+                f"Workers ride the pool ({pool}) by default; to pin one sub "
+                f"name it as claude-bpx-N / claude-apx-N with {reason_arg}."
             )
             if reason:
-                text += (" --pin-sub never accepts a pre-rename alias; name the "
+                text += (" A reason never admits a pre-rename alias; name the "
                          "sub as claude-bpx-N / claude-apx-N.")
             return text
-        if SINGLE_SUB_PIN_RE.match(name):
-            if not reason:
-                return (
-                    f"provider '{name}' pins one Claude subscription. Workers ride "
-                    f"the pool provider claude-{lane} by default; a deliberate pin "
-                    "needs --pin-sub \"<reason>\" (the sub must be enabled in the "
-                    "usage registry; sub 0 is a last-resort pin)."
-                )
-            admission = sub_pin_admission_error(name)
-            if admission:
-                return admission
+        lane = _seat_pin(name)
+        if lane is None:
+            continue
+        if not reason:
+            return (
+                f"provider '{name}' pins one Claude subscription. Workers ride "
+                f"{f'the pool provider {lane.pool}' if lane.pool else 'a pool provider'} by default; "
+                f"a deliberate pin needs {reason_arg} (the sub must be enabled in the "
+                "usage registry; sub 0 is a last-resort pin)."
+            )
+        admission = sub_pin_admission_error(name)
+        if admission:
+            return admission
+    return None
+
+
+def pinned_job_route_error(
+    job: Mapping[str, Any], reason: Optional[str], before: Optional[Mapping[str, Any]] = None,
+) -> Optional[str]:
+    """Why a scheduled job may not be stored on its routes (its own and its ``fallback`` chain).
+
+    Only a route this write adds is judged, so a stored job keeps the one it has. A
+    fallback seat made the job's own route is an added one: every run then tries it.
+    A script job runs on no route.
+    """
+    def routes(record: Mapping[str, Any]) -> list[tuple[Any, Any]]:
+        if record.get("no_agent"):
+            return []
+        chain = record.get("fallback") or []
+        entries = [record, *(chain if isinstance(chain, list) else [chain])]
+        return [(e.get("model"), e.get("provider")) for e in entries if isinstance(e, Mapping)]
+
+    stored = [_route_provider_names(*route) for route in routes(before or {})]
+    own, held = set(stored[0] if stored else ()), {n for names in stored for n in names}
+    for i, (model, provider) in enumerate(routes(job)):
+        if (held if i else own).issuperset(_route_provider_names(model, provider)):
+            continue
+        error = pinned_sub_provider_error(
+            model, provider, pin_sub_reason=reason, reason_arg='pin_sub_reason="<why>" on the cronjob_manage call')
+        if error:
+            return error
     return None
 
 
 def is_sub_pin_route(model: Optional[str], provider: Optional[str] = None) -> bool:
-    """True when the route names one ``claude-apx-N`` / ``claude-bpx-N`` sub."""
-    return any(SINGLE_SUB_PIN_RE.match(n) for n in _route_provider_names(model, provider))
+    """True when the route names one seat of any Claude lane (``claude-alx-7``)."""
+    return any(_seat_pin(n) for n in _route_provider_names(model, provider))
 
 
 def sub_pin_family_pool(provider: Optional[str]) -> Optional[str]:
-    """The pool a pinned sub belongs to: bpx-N -> claude-bpr, apx-N -> claude-apr."""
-    name = str(provider or "").strip().casefold()
-    if not SINGLE_SUB_PIN_RE.match(name):
-        return None
-    return "claude-bpr" if "-bpx-" in name else "claude-apr"
+    """The pool a pinned sub belongs to: alx-N -> claude-alr. None for a pin of no pool (cpx-N)."""
+    lane = _seat_pin(provider)
+    return lane.pool if lane else None
 
 
 def _usage_registry_subs() -> Optional[list]:
@@ -654,16 +746,19 @@ def _usage_registry_subs() -> Optional[list]:
 
 
 def sub_pin_admission_error(provider: str) -> Optional[str]:
-    """Why ``provider`` (``claude-apx-N`` / ``claude-bpx-N``) may NOT be pinned.
+    """Why ``provider`` (a one-seat lane) may NOT be pinned.
 
-    The sub must be a row in the usage registry (the same file the relay pool
-    loads, never a hand list; N=0 is key ``local``, else ``sub-vps-N``) with
-    ``enabled: true``, and must be serving the lane being pinned:
+    Its seat must be a row in the usage registry (the same file the relay pool
+    loads, never a hand list) with ``enabled: true``, and must be serving the
+    lane being pinned:
 
-    * ``claude-bpx-N`` -- the bridge serves every enabled sub, including one in
-      burn-in or not (yet) admitted to claude-bpr: an enabled row is admitted.
-    * ``claude-apx-N`` -- apx is OFF during burn-in (the sub-vps-21 ban), so a
-      row whose ``burn_in_until`` is still in the future is refused.
+    * family ``a`` (``claude-apx-N``, ``claude-alx-N``, ``claude-alxf-N``) -- the
+      direct lane is OFF during burn-in (the sub-vps-21 ban), whichever host
+      runs the proxy, so a row whose ``burn_in_until`` is still in the future is
+      refused.
+    * every other family -- an enabled row is admitted, burn-in or not: the
+      bridge, CLI and TUI lanes serve a sub from its first day, and the credit
+      lane (``claude-elx-N``) spends API credit, not the subscription.
 
     Sub 0 (Ace's own Max 20x, ``local``) IS pinnable with the same --pin-sub
     (Ace 2026-09-27 08:45): its protection lives on the POOL side (the registry
@@ -675,26 +770,25 @@ def sub_pin_admission_error(provider: str) -> Optional[str]:
     this is a write-time gate an operator can retry, not the dispatch loop).
     """
     name = str(provider or "").strip().casefold()
-    match = re.match(r"^claude-(apx|bpx)-(\d+)$", name)
-    if not match:
-        return f"--pin-sub needs a claude-bpx-N / claude-apx-N provider, not '{provider}'"
-    lane, n = match.group(1), int(match.group(2))
+    lane = _seat_pin(name)
+    if lane is None:
+        return f"a pin needs a one-seat provider (claude-bpx-N, claude-apx-N, claude-alx-N, ...), not '{provider}'"
     subs = _usage_registry_subs()
     if subs is None:
         return (
-            f"--pin-sub {name}: cannot read the usage registry to check the sub is "
+            f"cannot pin {name}: cannot read the usage registry to check the sub is "
             "admitted for worker traffic; refusing (fail closed)."
         )
-    key = "local" if n == 0 else f"sub-vps-{n}"
+    key = lane.seat or f"seat name '{name.rsplit('-', 1)[1]}'"
     row = next((r for r in subs if isinstance(r, dict) and r.get("key") == key), None)
     if row is None:
         return (
-            f"--pin-sub {name}: {key} is not in the usage registry; only registered, "
+            f"cannot pin {name}: {key} is not in the usage registry; only registered, "
             "enabled subs are pinnable."
         )
     if row.get("enabled") is not True:
-        return f"--pin-sub {name}: {key} is disabled in the usage registry (enabled != true)."
-    if lane == "apx":
+        return f"cannot pin {name}: {key} is disabled in the usage registry (enabled != true)."
+    if lane.family == "a":
         from datetime import datetime, timezone
 
         until = row.get("burn_in_until")
@@ -704,8 +798,8 @@ def sub_pin_admission_error(provider: str) -> Optional[str]:
             ends = None
         if ends is not None and ends > datetime.now(timezone.utc):
             return (
-                f"--pin-sub {name}: {key} is in burn-in until {until}; apx is off "
-                f"during burn-in. Pin claude-bpx-{n} instead."
+                f"cannot pin {name}: {key} is in burn-in until {until}; the direct (a) lane is off "
+                f"during burn-in. Pin claude-bpx-{lane.name.rsplit('-', 1)[1]} instead."
             )
     return None
 
@@ -724,8 +818,8 @@ def pin_sub_arg_error(
         return None  # pinned_sub_provider_error names the alias and the fix
     if (pin_sub_reason or "").strip() and not is_sub_pin_route(model, provider):
         return (
-            "--pin-sub needs a single-sub route (--provider claude-bpx-N / "
-            "claude-apx-N); pool and non-Claude routes are not pins"
+            "--pin-sub needs a single-sub route (--provider claude-bpx-N, "
+            "claude-apx-N, claude-alx-N, ...); pool and non-Claude routes are not pins"
         )
     return None
 
@@ -785,7 +879,7 @@ SUB_PIN_COMMENT_PREFIX = "sub pin:"
 
 def sub_pin_comment(provider: Optional[str], reason: str, *, fallback: bool = False) -> str:
     """Audit comment written with every deliberate pin (card or lane)."""
-    tail = f"; fallback={sub_pin_family_pool(provider)}" if fallback else "; fallback=wait"
+    tail = f"; fallback={(sub_pin_family_pool(provider) if fallback else None) or 'wait'}"
     return f"{SUB_PIN_COMMENT_PREFIX} {provider}{tail}; reason={reason.strip()}"
 
 
@@ -829,8 +923,8 @@ def is_firepower_model(
         return False
     if flagship_model_match(model, config):
         return True
-    canonical_model, _ = canonical_model_pair(model)
-    return bool(flagship_model_match(canonical_model, config))
+    canonical_model, provider = canonical_model_pair(model)
+    return bool(flagship_model_match(canonical_model, config, provider))
 
 
 def route_kind(route: Optional[str]) -> str:

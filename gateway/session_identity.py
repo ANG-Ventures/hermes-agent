@@ -135,6 +135,27 @@ def transport_profile_of(source: Any) -> Optional[str]:
     return identity.transport_profile
 
 
+@dataclass(frozen=True)
+class ReceivingBot:
+    """The bot behind a live adapter: ``profile`` as its sessions name it (``transport_profile``), ``route_owner`` as
+    ``ProfileRoute.bot_profile`` names it (None = the primary bot)."""
+
+    profile: str
+    route_owner: Optional[str]
+
+
+def receiving_bot(adapter: Any) -> Optional[ReceivingBot]:
+    """The bot of *adapter*, read from the adapter and the registry, never by routing a chat: a route may be refused,
+    and that says nothing about which bot listens. None when no runner owns the adapter."""
+    runner = getattr(adapter, "gateway_runner", None)
+    if runner is None:
+        return None
+    primary = _primary_profile(runner)
+    owner = _name(getattr(adapter, "_owner_profile", None)) or _name(runner._owning_profile(adapter, adapter.platform)[1])
+    profile = owner or primary
+    return ReceivingBot(profile, None if profile == primary else profile)
+
+
 def replace_source(source: SessionSource, **changes: Any) -> SessionSource:
     """:func:`dataclasses.replace` that keeps the wire-invisible provenance (transport ref,
     authorization home, identity). A plain ``replace`` silently produces a source the runner
@@ -150,6 +171,14 @@ def replace_source(source: SessionSource, **changes: Any) -> SessionSource:
 def _name(value: Any) -> Optional[str]:
     text = value.strip() if isinstance(value, str) else ""
     return text or None
+
+
+def _primary_profile(runner: Any) -> str:
+    primary = _name(getattr(runner, "_primary_profile_name", None))
+    if primary is None:
+        active = getattr(runner, "_active_profile_name", None)
+        primary = _name(active()) if callable(active) else None
+    return primary or "default"
 
 
 def canonical_identity(
@@ -242,10 +271,7 @@ def resolve_identity(
     from hermes_constants import get_hermes_home, get_process_hermes_home
 
     multiplexed = bool(getattr(getattr(runner, "config", None), "multiplex_profiles", False))
-    primary_profile = _name(getattr(runner, "_primary_profile_name", None))
-    if primary_profile is None:
-        active = getattr(runner, "_active_profile_name", None)
-        primary_profile = (_name(active()) if callable(active) else None) or "default"
+    primary_profile = _primary_profile(runner)
     platform = getattr(source, "platform", None)
 
     owner_profile: Optional[str] = None
