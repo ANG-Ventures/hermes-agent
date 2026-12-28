@@ -257,13 +257,34 @@ def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:
     return True
 
 
-def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport) -> None:
+def _judged(conn, transport: Any, it: RemoteIssue, task, given: dict, why: str, report: PollReport,
+            barred: bool = False) -> dict:
+    """On a ``person_edits`` board, for an edit that :func:`_apply_text` cannot take: ``kanban_linear_person.judge`` holds the
+    card (nothing is taken: {}), or says what of ``given`` goes into it."""
+    if _pending(conn, task.id):
+        raise _Pending()
+    from hermes_cli import kanban_linear_person as person
+    take = person.inbound(conn, transport, it, barred)
+    if take is None or barred:
+        report.rejected.append((task.id, why))
+        return {}
+    return {f: take.get(f, v) for f, v in given.items() if f in take or f == "priority"}
+
+
+def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport, transport: Any = None) -> None:
     given = {k: v for k, v in (("title", it.title), ("body", it.description), ("priority", it.priority))
              if v is not None and it.updated_at > _watermark(conn, iid, k)}
     if not given:
         return
     from hermes_cli import kanban_linear_out as lo
-    if "body" in given and lo.origin_in_linear(given["body"], task.body):
+    merges = getattr(transport, "person_edits", False)
+    origin = "body" in given and lo.origin_in_linear(given["body"], task.body)
+    restored = None if origin else km.imported(conn, task.id, given, task.body)
+    if merges and restored is None:
+        restored = _judged(conn, transport, it, task, given, lo.ORIGIN_LINE if origin else km.CHANGED, report)
+        if not restored:
+            return
+    elif origin:
         # H1: a Linear description led by ``origin:`` is an unsupported record: never imported, the card is held
         # (unless an agent release already chose the local text, which the next flush sends over it)
         with kb.write_txn(conn):
@@ -273,7 +294,6 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
                 lo.hold_rejected_text(conn, task.id, lo.ORIGIN_LINE)
         report.rejected.append((task.id, lo.ORIGIN_LINE))
         return
-    restored = km.imported(conn, task.id, given, task.body)
     if restored is None:   # t_1e895c38: what the mark hides cannot be put back: nothing is imported
         with kb.write_txn(conn):
             if _pending(conn, task.id):
@@ -295,7 +315,10 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
             ok, rev = _guarded(conn, task.id, iid, given, it.updated_at,
                                lambda: kb.edit_task(conn, task.id, **changes), metadata_only=metadata_only)
     except ValueError as exc:  # a local rule refused the person's text: report, consume (any other error propagates)
-        report.rejected.append((task.id, f"edit_refused:{type(exc).__name__}"))
+        if merges:
+            _judged(conn, transport, it, task, given, f"edit_refused:{type(exc).__name__}", report, barred=True)
+        else:
+            report.rejected.append((task.id, f"edit_refused:{type(exc).__name__}"))
         _advance(conn, task.id, iid, given, it.updated_at)
         return
     if not ok or rev is None:
@@ -489,7 +512,7 @@ def _apply_seen(conn, it: RemoteIssue, task) -> None:
         person.put_back(conn, task.id, it.comment_changes.ours)
 
 
-def _apply_card(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport) -> None:
+def _apply_card(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport, transport: Any) -> None:
     """The delivered fields and comments of a bound card. :class:`_Pending` when a local edit is still on its way out;
     an issue that only carries comments has nothing that edit could lose."""
     if not it.comments_only:
@@ -497,11 +520,11 @@ def _apply_card(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
             raise _Pending()
         from hermes_cli.kanban_linear_out import included
         if included(conn, task.id):   # P2: an excluded card's fields are the local ones (its edits never go out)
-            _apply_text(conn, enr, it, iid, task, report)
+            _apply_text(conn, enr, it, iid, task, report, transport)
     _apply_comments(conn, enr, it, task.id, report)   # a person's comment is imported on any card
 
 
-def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -> bool:
+def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport, transport: Any = None) -> bool:
     """Handle one delivered issue. True = skipped because its card is pending (retry on a later poll)."""
     if it.workspace_id != enr.intake.workspace_id or it.team_id != enr.intake.team_id:
         # Prism 6a521e0306a0: scope first, before any lookup or write; a mapped card stays untouched
@@ -522,9 +545,14 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
             # Bound native records return before _apply_text. Persist the same refusal
             # before workflow reconciliation can retire a previous status-only hold.
             from hermes_cli import kanban_linear_out as lo
-            reason = lo.ORIGIN_LINE if it.hold == lo.ORIGIN_LINE_EGRESS else "native_text_rejected"
-            with kb.write_txn(conn):
-                lo.hold_rejected_text(conn, task.id, reason)
+            if getattr(transport, "person_edits", False):
+                if not _pending(conn, task.id):   # else its flush judges it
+                    from hermes_cli import kanban_linear_person as person
+                    person.inbound(conn, transport, it)
+            else:
+                reason = lo.ORIGIN_LINE if it.hold == lo.ORIGIN_LINE_EGRESS else "native_text_rejected"
+                with kb.write_txn(conn):
+                    lo.hold_rejected_text(conn, task.id, reason)
             report.intake_held.append((iid, it.hold, task.id))
             return True
         if enr.intake_creators is not None and not enr.intake_scope_hold and it.creator in enr.intake_creators:
@@ -554,7 +582,7 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
         return False
     _apply_seen(conn, it, task)
     try:
-        _apply_card(conn, enr, it, iid, task, report)
+        _apply_card(conn, enr, it, iid, task, report, transport)
     except _Pending:
         if task.id not in report.skipped_pending:
             report.skipped_pending.append(task.id)
@@ -574,7 +602,7 @@ def _run(conn, enrollment: InEnrollment, transport: Transport, rebuild: bool) ->
         page = transport.list_issues(cursor)
         for it in page.issues:
             try:
-                held = _apply_issue(conn, enrollment, it, report) or held
+                held = _apply_issue(conn, enrollment, it, report, transport) or held
             except sqlite3.Error:
                 raise          # the board itself failed: stop, the page replays
             except ValueError as exc:   # a local rule refused this card: report it, keep going

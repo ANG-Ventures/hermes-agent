@@ -35,7 +35,8 @@ NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   
          "waits", "attrs", "actors", "landing",                                 # D2
          "run_workers", "conversations")                                        # D3
 PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
-                 "executions")         # D3, agent/delegation_context.py
+                 "executions",         # D3, agent/delegation_context.py
+                 "turn_facts")         # G1, gateway/session_results.py
 
 _log = logging.getLogger(__name__)
 _OFF: Mapping[str, Mode] = {name: "off" for name in NAMES + PROFILE_NAMES}

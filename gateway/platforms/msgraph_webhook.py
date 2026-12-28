@@ -356,6 +356,7 @@ class MSGraphWebhookAdapter(BasePlatformAdapter):
         from gateway.session_authority import admission_row
         from gateway.session_ingress_context import capture_provenance
         from gateway.session_persistence import authority_persistence
+        from gateway.session_results import admission_facts
         from persistence.core.errors import AuthorityRefusal
 
         async with producer_scope(self, event) as authority:
@@ -375,10 +376,11 @@ class MSGraphWebhookAdapter(BasePlatformAdapter):
             store = authority_persistence(authority)
 
             def admit():
+                payload, principal = {'text': event.text, 'native_text_v1': envelope}, 'msgraph:' + route
                 row, _created = store.admissions.admit(
-                    epoch=authority.epoch, principal_id='msgraph:' + route, session_id=ref.session_id,
-                    request_id=event.message_id, payload={'text': event.text, 'native_text_v1': envelope},
-                    gate=authority.gate_refusal())
+                    epoch=authority.epoch, principal_id=principal, session_id=ref.session_id,
+                    request_id=event.message_id, payload=payload, gate=authority.gate_refusal(),
+                    facts=admission_facts(store, payload, principal_id=principal, request_id=event.message_id))
                 return admission_row(row)
             # Off the owner loop and in admission order (``tracked_write``), committed before the
             # 202: a held SQLite writer must not freeze every session while Graph waits.

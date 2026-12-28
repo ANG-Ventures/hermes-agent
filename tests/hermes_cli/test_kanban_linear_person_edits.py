@@ -8,7 +8,8 @@ import sys
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_out as lo
+from hermes_cli import kanban_backend_setting as settings, kanban_db as kb
+from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo
 from hermes_cli import kanban_linear_mask as km, kanban_linear_person as person, kanban_linear_transport as lt
 from tests.hermes_cli.linear_fake import ME, OTHER_TEAM, PERSON, TOO_MANY, Clock
 from tests.hermes_cli.test_kanban_linear_b2 import _id, _linear_home
@@ -27,12 +28,19 @@ OLD, AGENT, HUMAN = "alpha card", "alpha card two", "bravo card"
 HOLD = "On hold: "
 
 
+def lift(monkeypatch):
+    """``person_edits`` is refused beside the split index and beside masked texts (t_9ff7880c). The code for both is still
+    there, and so are its tests: this is what turning them on together again would do."""
+    monkeypatch.setattr(settings, "person_edits", lambda entry: settings._switch(entry, settings.PERSON_EDITS_KEY))
+
+
 class Board:
-    """One card, confirmed in Linear at priority 75 (bucket 2). ``split``: the profile the real boards have."""
+    """One card, confirmed in Linear at priority 75 (bucket 2). ``split``: the profile the default board has."""
 
     def __init__(self, tmp_path, monkeypatch, *, split=False, on=True, send="deferred", comments=1, extra=""):
         self.tmp_path, self.monkeypatch, self.split = tmp_path, monkeypatch, split
         if split:
+            lift(monkeypatch)
             self.fake = _split_board(tmp_path, monkeypatch, [comments], extra=(KEY if on else "") + extra,
                                      authors=("lane-a",))
             self.card = "t_00000000"
@@ -555,7 +563,7 @@ def test_a_person_who_undoes_our_write_exactly_is_held_not_overwritten(b, stands
         return reply
     b.monkeypatch.setattr(b.fake, "_write_batch", then_undo)
     for _ in range(2):
-        assert b.sync()["exit"] == 3 and b.held == ["readback_mismatch"]
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
         assert (b.local[0], b.issue[0]) == (AGENT, OLD) and len(b.said()) == 1
     assert b.run("linear-release", b.card, "--stands", stands)["exit"] == 0 and b.sync()["exit"] == 0
     assert b.local[0] == b.issue[0] == title and b.held == [] and b.state == lo.CONFIRMED
@@ -569,7 +577,8 @@ def test_a_stale_read_back_loses_neither_text(b):
         b.monkeypatch.setattr(b.fake, "_Issue", lambda v: ({"issue": before}, None))
         return write(query, v)
     b.monkeypatch.setattr(b.fake, "_write_batch", then_stale)
-    assert b.sync()["exit"] == 3 and b.held == ["readback_mismatch"] and b.local == (AGENT, "alpha note", 40)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title priority local=40 linear=2"] \
+        and b.local == (AGENT, "alpha note", 40)
     b.monkeypatch.setattr(b.fake, "_write_batch", write)
     b.monkeypatch.setattr(b.fake, "_Issue", read)
     assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
@@ -1291,7 +1300,8 @@ def test_an_untaken_hold_stays_while_the_secret_stores_cannot_be_read(tmp_path, 
 
 
 def test_a_true_collision_does_not_end_by_itself(b):
-    """Both changed the title, so a later edit of the person's settles nothing, also when the first one was too long."""
+    """Both changed the title, so a later edit of the person's settles nothing, also when the first one was too long. One read
+    of all held cards looks whether both sides have the same by now."""
     b.edit("--title", AGENT, "--body", "alpha step")
     b.fake.person_edit(b.iid, title=LONG)
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
@@ -1299,7 +1309,8 @@ def test_a_true_collision_does_not_end_by_itself(b):
     assert step["exit"] == 2 and "Correct the title in Linear" in step["stderr"], step
     b.fake.person_edit(b.iid, title=HUMAN)
     n = len(b.fake.http)
-    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and b.fake.http[n:] == ["Viewer", "Issues"]
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and b.fake.http[n:] == [
+        "Viewer", "Issues", "ReadBatch"]
     assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0
     assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step") and b.state == lo.CONFIRMED
 
