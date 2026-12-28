@@ -1007,7 +1007,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                     if live is not None and live.session_id == sid and live.origin is None:
                         live.origin = origin
             self._promote_held_routes_locked()
-            if merged and self._routing_data_locked() != durable_rows:
+            if merged and self._owes_save_after_merge_locked(durable_rows):
                 save = self._routing_save_locked()
         if save is not None:
             # Local changes kept over the recovered rows (a /stop during the outage) reached only the
@@ -1333,11 +1333,11 @@ class SessionPersistenceMixin(SessionStoreHost):
         file = self._routing_file
         store = self._routing_persistence
         if (not db_saved or store is None or getattr(self, "_write_sessions_json", False)
-                or file.on_disk in (None, file.finished)):
+                or (version := file.on_disk) in (None, file.finished)):
             return
         try:
-            store.state_meta.set(self._routing_file_key(), file.on_disk)
-            file.finished = file.on_disk
+            store.state_meta.set(self._routing_file_key(), version)
+            file.finished = version  # not ``on_disk`` again: a queued write may have moved it on
         except Exception as exc:
             logger.warning("gateway.session: could not record sessions.json as finished: %s", exc, exc_info=True)
 
@@ -1483,8 +1483,8 @@ class SessionPersistenceMixin(SessionStoreHost):
         self._persist_routing_data(*self._snapshot_routing_locked())
 
     def _reconcile_recovered_routing_locked(self) -> bool:
-        """Merge authoritative rows after a fallback-only startup load. True when the merged index
-        differs from those rows: a full save owes state.db the local changes kept over them."""
+        """Merge authoritative rows after a fallback-only startup load. True when a full save is owed
+        (``_owes_save_after_merge_locked``)."""
         if not self._state.awaits_db_reconcile:
             return False
         store = self._routing_persistence
@@ -1499,7 +1499,13 @@ class SessionPersistenceMixin(SessionStoreHost):
         if not self._merge_recovered_routing_locked(parsed, finished_file=self._loaded_a_finished_file()):
             return False
         self._heal_missing_origins(self._entries.values())
-        return self._routing_data_locked() != self._parsed_routing_rows(durable)
+        return self._owes_save_after_merge_locked(self._parsed_routing_rows(durable))
+
+    def _owes_save_after_merge_locked(self, durable_rows: dict[str, Any]) -> bool:
+        """Whether a merge of *durable_rows* leaves state.db owing a full save: the index differs from them, or
+        sessions.json was written since the load, and only a save records that version as finished. Lock held."""
+        file = self._routing_file
+        return file.on_disk != file.loaded or self._routing_data_locked() != durable_rows
 
     def _snapshot_routing_locked(self) -> tuple[dict[str, Any], int]:
         """Capture immutable routing data and a monotonic generation."""

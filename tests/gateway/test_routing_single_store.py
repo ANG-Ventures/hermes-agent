@@ -196,3 +196,39 @@ def test_old_aliases_leave_the_file_off_the_loop(open_store, monkeypatch):
     assert store.drain_sessions_json_writes()
     assert threads and threading.main_thread() not in threads
     assert [k for k in json.loads(_file(store).read_text()) if k[0] != "_"] == ["agent:main:discord:group:9"]
+
+
+@pytest.fixture
+def unread(monkeypatch):
+    """Make a store's routing reads fail; the returned context ends the outage."""
+    def _unread(store: SessionStore):
+        def unreadable(**_kwargs):
+            raise OSError("state.db cannot be read")
+
+        outage = monkeypatch.context()
+        outage.__enter__().setattr(store._routing_persistence.routing, "load_routing_entries", unreadable)
+        return lambda: outage.__exit__(None, None, None)
+
+    return _unread
+
+
+def test_a_stale_file_rewritten_during_an_outage_stays_finished(open_store, unread):
+    """The outage save makes a new version of the file, from routes state.db had already dropped."""
+    (gone,) = _mirrored_store(open_store, "1")
+    store = open_store()
+    old = json.loads(_file(store).read_text())
+    _file(store).write_text(json.dumps({**old, "_README": "an older release's text"}))
+    _routes(store)
+    _expire(store, gone)
+    store.close_all_db_handles()
+
+    broken = open_store()
+    before = _file(broken).read_bytes()
+    recover = unread(broken)
+    assert gone in _routes(broken)
+    broken.flush()
+    assert _file(broken).read_bytes() != before
+    recover()
+    assert _routes(broken) == {}
+    broken.close_all_db_handles()
+    assert _routes(open_store()) == {}
