@@ -1392,7 +1392,8 @@ def _single_status(result: dict[str, Any]) -> str:
     # No == on runner data (__eq__ is user-defined); the store guards hostile values. Default only when absent.
     status = _output._safe_get(result, "status")
     if status is None or (type(status) is str and not status):
-        return "completed"
+        error = _output._safe_get(result, "error")  # a refused build answers an error and no status (t_e3b71296)
+        return "error" if type(error) is str and error else "completed"
     return status
 
 
@@ -3020,12 +3021,11 @@ def recover_async_delegations(
                 result = value if isinstance(value, dict) else {}
                 child_results = result.get("results") or []
                 if child_results and all(
-                    item.get("status") not in {"completed", "success"}
-                    for item in child_results
+                    item.get("status") not in {"completed", "success"} for item in child_results
                 ):
                     status = "error"
                 else:
-                    status = result.get("status") or "completed"
+                    status = _single_status(result)
             except dd.HandedOff:
                 handed_off = True  # shutdown handed the re-dispatched child to the next boot
             except Exception as exc:
