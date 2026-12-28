@@ -40,7 +40,7 @@ from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
-from . import conclude_gate
+from . import conclude_gate, config_schema
 from . import gbrain_recall
 from . import history_hint, learned_date, owner_rule, save_text, tool_names
 from .rerank_guard import (
@@ -433,10 +433,20 @@ def _load_config() -> dict:
     # Only an absent override authorizes env-only destructive tools. Do not
     # use exists(): it can also return False when the path is inaccessible.
     try:
-        file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        # Python accepts non-JSON constants. Preserve read/save routing but
+        # never authorize a destructive call from such a file.
+        def nonstandard(value):
+            config["_destructive_problem"] = "the memory config cannot be read"
+            return float(value)
+
+        file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"), parse_constant=nonstandard)
         if not isinstance(file_cfg, dict):
             raise ValueError("mem0.json must be an object")
-        file_cfg.pop("_config_unreadable", None)  # internal load result, never a profile setting
+        file_cfg.pop("_destructive_problem", None)  # internal load results, never profile settings
+        file_cfg.pop("_config_unreadable", None)
+        for key in ("backend", "hindsight_atomic_delete"):
+            if key in file_cfg and config_schema.invalid_route(key, file_cfg[key]):
+                config.setdefault("_destructive_problem", f"invalid {key} in the memory config")
         config.update({k: v for k, v in file_cfg.items() if v is not None and v != ""})
     except FileNotFoundError:
         if config_path.is_symlink():  # dangling override
@@ -1690,8 +1700,9 @@ class Mem0MemoryProvider(MemoryProvider):
         self._destructive_enabled = not self._read_only and self._truthy(flag)
         # Imported IDs can exist in both stores. Read fallback must not authorize a mem0 mutation.
         if self._config.get("_config_unreadable") or (
-                problem and self._truthy(self._config.get("hindsight_atomic_delete"))
-                and str(self._config.get("backend") or "mem0").strip().lower() != "mem0"):
+                problem and str(self._config.get("backend", "mem0")).strip().lower() == "hindsight"):
+            self._config.setdefault("_destructive_problem", problem)
+        if self._config.get("_destructive_problem"):
             self._destructive_enabled = False
         # Per-key config overrides (all caps/limits tunable via mem0.json)
         self._destructive_cfg = dict(_DEFAULT_DESTRUCTIVE)
@@ -2887,8 +2898,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         tool_name = tool_names.current_name(tool_name)
-        if tool_name in ("memory_forget", "memory_delete") and (self._config or {}).get("_config_unreadable"):
-            return tool_error("not applied: the memory config cannot be read")
+        if tool_name in ("memory_forget", "memory_delete") and (why := (self._config or {}).get("_destructive_problem")):
+            return tool_error(f"not applied: {why}")
         # Not offered, but still routable (the manager indexes the tools before initialize() too).
         if self._read_only and tool_name not in ("memory_profile", "memory_search"):
             return tool_error(f"{tool_name}: memory is read-only for this profile. Nothing was changed.")

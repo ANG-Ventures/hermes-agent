@@ -752,7 +752,10 @@ class HindsightClient(_DirectRestMem0Client):
         return bool(self._on_queue(doc, "DELETE " + self._QUEUED + "status='pending' AND kind=:save RETURNING 1"))
 
     def _on_queue(self, doc: str, sql: str, **values) -> list:
-        if not os.path.exists(path := default_queue_path()):
+        path = default_queue_path()
+        try:
+            os.stat(path)
+        except FileNotFoundError:
             return []
         conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
         try:

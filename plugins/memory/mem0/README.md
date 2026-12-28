@@ -177,6 +177,8 @@ On `backend: hindsight` (`hindsight_backend.py`):
   missing route refuses the call; even inspection must never reach the legacy delete handler. If an invalid Hindsight
   configuration falls back to mem0 for reads, these tools are disabled, not redirected to mem0. On either backend,
   an unreadable or malformed `mem0.json` disables forget, restore and delete even with the environment override.
+  This includes non-JSON constants, an invalid explicit backend and an invalid atomic switch. Use JSON booleans
+  or the strings `true`/`false`, `yes`/`no`, `on`/`off`, `1`/`0`. Omission means off; null or blank is not off.
   Search and save retain their usual fallback. Repair the file and start a new session.
   Hide and erase inspect once. Only an explicit Busy can repeat the same key and generation. After a lost
   answer only receipt reads are sent, within the same 30 seconds. If unconfirmed, do not repeat the mutation: check
@@ -190,7 +192,9 @@ On `backend: hindsight` (`hindsight_backend.py`):
   append can consume a slot even if no request arrived. No stored text or reason goes in either row.
 - **Enable in order.** First deploy the store with keyed receipts **and** the metadata scrub exclusion in typed restore.
   Enable `HINDSIGHT_API_FLEET_CURATE=on` and, after record backfill and zero missing records,
-  `HINDSIGHT_API_OPERATION_VALIDATOR_FLEET_RECORDS=read`. Close and drain any legacy window first. In Aegis's `mem0.json`
+  `HINDSIGHT_API_OPERATION_VALIDATOR_FLEET_RECORDS=read`. Close and drain any legacy window first. Before upgrading
+  or rolling back the plugin, stop all agents and capture reapers that write the same ledger. Never overlap versions:
+  older writers do not take the `.lock` sidecar. Restart on one version with destructive tools off. In Aegis's `mem0.json`
   set `backend: hindsight`, `hindsight_atomic_delete: true` and `destructive_tools_enabled: true` together. Reload the
   profile. On a disposable document, verify forget gives a receipt and no live facts, restore brings back only eligible
   facts, delete gives a receipt and no document or archived facts. Then repeat per authorized agent. Undo in reverse:

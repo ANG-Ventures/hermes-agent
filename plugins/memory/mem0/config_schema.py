@@ -198,6 +198,16 @@ def _truthy(v: Any) -> bool:
     return str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
+def invalid_route(key: str, value: Any) -> bool:
+    """Validate explicit settings before the loader discards null/empty values."""
+    if key == "backend":
+        return not isinstance(value, str) or value.strip().lower() not in BACKEND_VALUES
+    if key == "hindsight_atomic_delete":
+        return not (isinstance(value, (bool, str)) and (
+            _truthy(value) or str(value).strip().lower() in ("0", "false", "no", "off")))
+    return False
+
+
 def _tname(t: Tuple[type, ...]) -> str:
     return "|".join(sorted({x.__name__ for x in t}))
 
@@ -218,6 +228,9 @@ def validate(cfg: Any, *, env_keys: Optional[set] = None) -> List[Tuple[str, str
     if not isinstance(cfg, dict):
         return [("error", "", "mem0.json is not a JSON object")]
     for k, v in cfg.items():
+        if invalid_route(k, v) and (k == "hindsight_atomic_delete" or v is None or v == ""):
+            out.append(("error", k, "invalid destructive routing setting"))
+            continue
         if k in RETIRED:
             out.append(("warn", k, "retired key (qmd leg removed); delete it"))
             continue

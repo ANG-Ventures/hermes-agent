@@ -1,5 +1,6 @@
 """Single-memory tools over HTTP. Only the two store routes below can change anything."""
 import contextlib
+import json
 import os
 import stat
 import time
@@ -109,7 +110,7 @@ def test_invalid_hindsight_can_fall_back_for_reads_but_not_changes(make, stores)
     assert not mem0.rows and hs.live("turn") == ["keep me"]
 
 
-@pytest.mark.parametrize("failure", ["unreadable", "invalid", "non_object"])
+@pytest.mark.parametrize("failure", ["unreadable", "invalid", "non_object", "NaN", "Infinity", "-Infinity"])
 def test_unreadable_config_never_authorizes_changes(stores, monkeypatch, failure):
     mem0, hs, home = stores
     backend._import(mem0, hs, "turn", "keep me")
@@ -128,7 +129,7 @@ def test_unreadable_config_never_authorizes_changes(stores, monkeypatch, failure
 
         monkeypatch.setattr(type(path), "read_text", denied)
     else:
-        path.write_text('{' if failure == "invalid" else '[]')
+        path.write_text({"invalid": "{", "non_object": "[]"}.get(failure, '{"extra":' + failure + '}'))
     p = backend.Mem0MemoryProvider()
     p.initialize("session")
     for tool, options in [(DELETE, {}), (FORGET, {}), (FORGET, {"restore": True})]:
@@ -139,6 +140,33 @@ def test_unreadable_config_never_authorizes_changes(stores, monkeypatch, failure
     assert _call(p, "memory_search", query="keep")["results"][0]["id"] == "turn"
     assert _call(p, "memory_conclude", conclusion="the office opens at nine")["result"] == "Fact stored."
     assert len(mem0.rows) == 2 and not hs.calls
+
+
+@pytest.mark.parametrize("value", [False, 0, [], {}, None, ""])
+def test_explicit_invalid_backend_never_deletes_imported_copy(make, stores, value):
+    mem0, hs, home = stores
+    backend._import(mem0, hs, "turn", "keep me")
+    p = make(hindsight_atomic_delete=True)
+    path = home / "mem0.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "backend": value}))
+    p.initialize("session")
+    out = _call(p, DELETE, memory_id="turn")
+    assert "turn" in mem0.rows and hs.live("turn") == ["keep me"], out
+    assert "error" in out and not mem0.calls and not hs.calls
+    assert _call(make(hindsight_atomic_delete=True), DELETE, memory_id="turn")["deleted"] == 1
+
+
+@pytest.mark.parametrize("value", ["treu", "", None, 1])
+def test_invalid_atomic_switch_cannot_cancel_waiting_save(make, stores, value):
+    p = make("hindsight", hindsight_atomic_delete=value)
+    q = CaptureQueue(capture_pipeline.default_queue_path())
+    assert q.enqueue("turn", {"text": "keep me"}, kind="conclude", target=p._get_client()._target)
+    out = _call(p, FORGET, memory_id="turn")
+    assert q.counts().get("pending") == 1, out
+    assert "error" in out and not stores[0].calls and not stores[1].calls
+    assert not {FORGET, DELETE} & {s["name"] for s in p.get_tool_schemas()}
+    key = "hindsight_atomic_delete"
+    assert any(level == "error" and k == key for level, k, _ in config_schema.validate({key: value}))
 
 
 def test_fact_target_survives_document_resolution_and_receipt_lookup(make, store, stores, clock):
@@ -270,6 +298,24 @@ def test_refuse_the_document_queue_without_changing_any_row(agent, store, verb, 
         assert "queued on this machine" in result["error"]
         assert conn.execute("SELECT * FROM capture_queue ORDER BY idem_key").fetchall() == before
     assert set(store.verbs()) <= {"inspect"} and not agent._ledger_path().exists()
+
+
+@pytest.mark.platforms("posix")
+def test_inaccessible_queue_is_not_empty(agent, store):
+    path = capture_pipeline.default_queue_path()
+    q = CaptureQueue(path)
+    assert q.enqueue("turn", {"text": "untouched"}, kind="conclude", target=agent._get_client()._target)
+    directory = os.path.dirname(path)
+    mode = os.stat(directory).st_mode
+    try:
+        os.chmod(directory, 0)
+        if os.access(directory, os.X_OK):
+            pytest.skip("process bypasses directory permissions")
+        out = _call(agent, DELETE, memory_id="turn")
+        assert not store.actions and "cannot check" in out["error"], out
+    finally:
+        os.chmod(directory, mode)
+    assert q.counts()["pending"] == 1
 
 
 @pytest.mark.parametrize("during", ["before", "inspect", "erase"])
