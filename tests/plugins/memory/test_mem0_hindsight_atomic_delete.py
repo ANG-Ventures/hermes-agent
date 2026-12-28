@@ -3,10 +3,11 @@ import contextlib
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
-from plugins.memory.mem0 import capture_pipeline, config_schema, hindsight_backend, hindsight_hold, window
+from plugins.memory.mem0 import atomic_delete, capture_pipeline, config_schema, hindsight_backend, hindsight_hold, window
 from plugins.memory.mem0.capture_queue import CaptureQueue
 from tests.plugins.memory import test_mem0_hindsight_backend as backend
 from tests.plugins.memory.test_mem0_hindsight_backend import _call, _ledger
@@ -216,12 +217,24 @@ def test_busy_never_refreshes_key_or_generation(agent, store, stores):
     assert agent._velocity_count("delete") == 1
 
 
-def test_busy_stops_within_one_wait(agent, store, monkeypatch):
-    monkeypatch.setattr(hindsight_backend, "_DELETE_WAIT_S", .25)
-    store.replies["hide"] = BUSY
+@pytest.fixture
+def clock(monkeypatch):
+    # Advance the retry clock, not the socket clock: a loaded runner must not turn
+    # the last definite Busy into a lost HTTP reply (a different outcome).
+    now = [time.monotonic()]
+
+    def advance(seconds):
+        now[0] += seconds
+    monkeypatch.setattr(atomic_delete, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=advance))
+    monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", 5)
+
+
+@pytest.mark.parametrize("busy", [BUSY, (409, {"reason": "queue", "detail": "not applied: the save queue is busy, run it again"})])
+def test_busy_stops_within_one_wait(agent, store, clock, busy):
+    store.replies["hide"] = busy
     result = _call(agent, FORGET, memory_id="turn")
     assert "not applied" in result["error"] and "busy" in result["error"]
-    assert store.verbs().count("hide") > 1 and len({b.get("operation_key") for b in store.actions[1:]}) == 1
+    assert store.verbs().count("hide") == 6 and len({b.get("operation_key") for b in store.actions[1:]}) == 1
     assert agent._velocity_count("forget") == 1
 
 
@@ -234,8 +247,7 @@ def test_refusal_never_escalates_or_falls_back(agent, store, refusal):
 
 
 @pytest.mark.parametrize("commit", [True, False])
-def test_lost_answer_only_polls_matching_receipt(agent, store, stores, monkeypatch, commit):
-    monkeypatch.setattr(hindsight_backend, "_DELETE_WAIT_S", .4)
+def test_lost_answer_only_polls_matching_receipt(agent, store, stores, clock, commit):
     if not commit:
         store.replies["erase"] = (504, {})
 
@@ -263,9 +275,7 @@ def test_lost_answer_only_polls_matching_receipt(agent, store, stores, monkeypat
 
 def test_budget_covers_inspection_and_each_read(agent, monkeypatch):
     now = [100.0]
-    from plugins.memory.mem0 import atomic_delete
-    from types import SimpleNamespace
-    monkeypatch.setattr(atomic_delete, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda n: now.__setitem__(0, now[0]+n)))
+    monkeypatch.setattr(atomic_delete, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda n: now.__setitem__(0, now[0] + n)))
     monkeypatch.setattr(hindsight_backend, "_DELETE_WAIT_S", 10)
     calls = []
 

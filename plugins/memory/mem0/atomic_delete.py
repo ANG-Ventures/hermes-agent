@@ -94,7 +94,7 @@ def _keyed(provider, client, doc, body, until):
             if _receipt(answer, body):
                 break
         except urllib.error.HTTPError as e:
-            if e.code == 409 and client._detail(e).startswith(_BUSY) and not client._answer(e).get("reason"):
+            if e.code == 409 and client._detail(e).startswith(_BUSY) and client._answer(e).get("reason") in (None, "queue"):
                 if time.monotonic() + hs._DELETE_POLL_S >= until:
                     return _no("store busy; try again later")
                 time.sleep(hs._DELETE_POLL_S)
