@@ -101,3 +101,16 @@ def test_round_robin_rotation_is_left_alone(home):
            rows=[_env_row("sh1", SHARED_VAR, 0), _env_row("ow1", OWN_VAR, 1)])
 
     assert {load_pool(PROVIDER).select().runtime_api_key for _ in range(2)} == {OWN_KEY, SHARED_KEY}
+
+
+def test_first_seed_of_the_own_key_leaves_the_fallback_behind_a_manual_row(home):
+    from agent.credential_pool import load_pool
+
+    manual = {"id": "man", "label": "mine", "auth_type": "api_key", "priority": 1, "source": "manual",
+              "access_token": "syn-manual-" + "c" * 24}
+    _write(home, env={SHARED_VAR: SHARED_KEY, OWN_VAR: OWN_KEY}, rows=[_env_row("sh1", SHARED_VAR, 0), manual])
+
+    load_pool(PROVIDER)
+    assert _disk_sources(home) == [f"env:{OWN_VAR}", "manual", f"env:{SHARED_VAR}"]
+    load_pool(PROVIDER)
+    assert _disk_sources(home) == [f"env:{OWN_VAR}", "manual", f"env:{SHARED_VAR}"]

@@ -858,8 +858,12 @@ def load_pool(provider: str) -> CredentialPool:
         active_entries = active_pool.get(provider) if isinstance(active_pool, dict) else None
         changed |= bool(active_entries)
 
+    stored_priority = {entry.id: entry.priority for entry in entries}
     seeded, owns_provider = hydrate_pool_rows(provider, entries, disk_ids)
     changed |= seeded
+    # A key variable first seen on this load can take a stored row's place (declared order): that order is
+    # this load's to write, or the store's old priority for the moved row comes back and ties with the new one.
+    reordered |= provider != "anthropic" and any(stored_priority.get(e.id, e.priority) != e.priority for e in entries)
 
     pool = CredentialPool(provider, entries)
     pool._persisted_token_pairs = auth_mod._token_pairs_by_id(raw_entries)
