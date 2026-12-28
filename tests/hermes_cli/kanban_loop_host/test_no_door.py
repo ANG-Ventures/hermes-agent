@@ -78,5 +78,21 @@ def test_a_provider_this_process_has_no_address_for_is_unreadable_never_port_1(r
         code, stayed = loop_host.stays(conn, kb.get_task(conn, tid), "ci-box")
     assert spawned == [] and code == "no_door"
     assert res.placement_waits[tid] == ("no_loop_host (the door of its provider rig is unreadable: "
-                                        "this process has no address for it (http://127.0.0.1:1/unrouted-rig))")
+                                        "this process has no address for it)")
     assert "unreadable" in stayed and "port 1" not in stayed
+
+
+@pytest.mark.parametrize("path", ["v1", "unrouted-rig"])
+def test_a_reason_never_quotes_a_password_in_the_provider_url(root, load1, monkeypatch, path):
+    """The reason goes to the model (``kanban_create``'s ``placement``) and into board events."""
+    _switch(root, monkeypatch, "ci-box")
+    _profile(root, config=_provider(key_env="RIG_KEY", base_url=f"http://relay:fixture-password@127.0.0.1:1/{path}"))
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        res, _ = _held_dispatch(conn)
+        code, stayed = loop_host.stays(conn, kb.get_task(conn, tid), "ci-box")
+    assert code == "no_door" and "no_loop_host" in res.placement_waits[tid]
+    assert "fixture-password" not in res.placement_waits[tid] + stayed
+    # Only the plugin's own address means "no address": a configured port 1 is a port.
+    assert ("unreadable" in stayed) == (path == "unrouted-rig")

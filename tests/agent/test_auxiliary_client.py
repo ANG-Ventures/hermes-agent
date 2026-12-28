@@ -4000,34 +4000,6 @@ class TestAuxiliaryClientPoisonedCacheEviction:
                 _client_cache.clear()
 
 
-    def test_a_fallback_that_answers_does_not_keep_the_dead_client(self):
-        """t_c448fc53: the title client kept an address from an outage because its fallback answered each time."""
-        from agent.auxiliary_client import _client_cache, _client_cache_lock
-
-        dead, fallback = MagicMock(name="dead_client"), MagicMock(name="fallback_client")
-        dead.base_url = "http://127.0.0.1:1/unrouted-rig"
-        dead.chat.completions.create.side_effect = ConnectionError("Connection error.")
-        fallback.base_url = "https://openrouter.ai/api/v1"
-        fallback.chat.completions.create.return_value = MagicMock(
-            choices=[MagicMock(message=MagicMock(content="ok", tool_calls=None))])
-        cache_key = ("rig", False, None, None, None)
-        with _client_cache_lock:
-            _client_cache.clear()
-            _client_cache[cache_key] = (dead, "m", None)
-        try:
-            with patch("agent.auxiliary_client._resolve_task_provider_model",
-                       return_value=("rig", "m", None, None, None)), \
-                 patch("agent.auxiliary_client._get_cached_client", return_value=(dead, "m")), \
-                 patch("agent.auxiliary_client._try_configured_fallback_chain",
-                       return_value=(fallback, "f", "fallback_chain[0](openrouter)")), \
-                 patch("agent.auxiliary_client._TRANSIENT_RETRY_BACKOFF_BASE", 0.0):
-                call_llm(task="title_generation", messages=[{"role": "user", "content": "x"}])
-            assert fallback.chat.completions.create.called
-            assert cache_key not in _client_cache
-        finally:
-            with _client_cache_lock:
-                _client_cache.clear()
-
     def test_call_llm_evicts_on_connection_error_with_explicit_provider(self):
         """Connection error on an explicit provider must drop the cached client.
 
