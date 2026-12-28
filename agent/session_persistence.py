@@ -206,6 +206,15 @@ def repair_message_sequence_with_origins(agent, messages: list[dict]) -> int:
     return repairs
 
 
+def _origin_parts_with_override(agent, msg: dict) -> Optional[List[OriginPart]]:
+    """``msg``'s parts with the persist override in place of the current turn's own; ``None`` when no one part is it."""
+    turn_uid, override = getattr(agent, "_current_turn_message_uid", None), getattr(agent, "_persist_user_message_override", None)
+    parts = origin_parts(msg) or []
+    if [uid for _origin, uid, _text in parts].count(turn_uid) != 1 or not isinstance(override, str):
+        return None
+    return [(origin, uid, override if uid == turn_uid else text) for origin, uid, text in parts]
+
+
 def _fit_origin_spans(agent, msg: dict, row: dict) -> None:
     """Make the layout on a row about to be written describe the text it stores: the persist override replaces the
     current turn's own part."""
@@ -216,11 +225,7 @@ def _fit_origin_spans(agent, msg: dict, row: dict) -> None:
         if spans_of(row) is None:
             record_origin_parts(row, None)
         return
-    turn_uid, override = getattr(agent, "_current_turn_message_uid", None), getattr(agent, "_persist_user_message_override", None)
-    parts = origin_parts(msg) or []
-    if [uid for _origin, uid, _text in parts].count(turn_uid) != 1 or not isinstance(override, str):
-        parts = []
-    record_origin_parts(row, [(origin, uid, override if uid == turn_uid else text) for origin, uid, text in parts])
+    record_origin_parts(row, _origin_parts_with_override(agent, msg))
 
 
 @contextmanager
@@ -1133,12 +1138,16 @@ class SessionPersistenceMixin:
         if not (isinstance(msg, dict) and msg.get("role") == "user"):
             return
         if _override_replaces_content(msg, msg.get("content"), override):
+            joined = ORIGIN_SPANS in (msg.get("display_metadata") or {})
+            parts = _origin_parts_with_override(self, msg) if joined else None
             msg["content"], spans = _turn_override(
                 msg, msg.get("content"), override, getattr(self, "_current_turn_message_uid", None))  # sidecar-exempt: user row (checked above)
             if spans:
                 msg[MERGED_TURN_SPANS] = spans
             else:
                 msg.pop(MERGED_TURN_SPANS, None)
+            if joined and spans_of(msg) is None:  # a flush before this already fitted the layout to the stored text
+                record_origin_parts(msg, parts)
         if timestamp is not None:
             msg["timestamp"] = timestamp
         if platform_id is not None:  # load-bearing for restart drain-window recovery dedup (has_platform_message_id)
