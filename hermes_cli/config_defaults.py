@@ -2258,6 +2258,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # rerouted; one-shots, finite repeat.times jobs and failure-lane=local jobs keep their own lane.
         "interrupt_deliver": "",
         "fallback_alert_deliver": "",  # where "ran on a fallback model" alerts go; "" = built-in; a job's own wins
+        # Fallback lanes, in order, stored on a NEW job pinned to a claude-a* lane that names no
+        # fallback of its own. [] = none: the job stays on its own lane.
+        "a_lane_fallback_providers": ["claude-dtlr", "claude-btpr"],
         "media_send_timeout_seconds": 300,
         # Managed systemd gateway with no user session (containers, no linger): false runs
         # cron jobs as a direct external subprocess (warns once; no cgroup isolation), true
