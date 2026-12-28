@@ -192,7 +192,8 @@ def test_admit_refuses_on_the_canonical_fwa_verdict_naming_axis_and_number(board
     """FWA is the floor: 3 GB available - 8 GB reserve - 3 GB card refuses on mem_gb with the number; an
     unmeasured axis refuses. load1 49 on 32 threads (the removed private bar) admits."""
     tid = _card()
-    with pytest.raises(ka.AdmitRefused, match=r"ace-ai: FWA refused: saturated:mem_gb -8\.00 \(binding mem_gb\)"):
+    with pytest.raises(ka.AdmitRefused, match=r"ace-ai: FWA refused: saturated:mem_gb -8\.00 \(binding mem_gb\)"
+                                               r"; -5 GB room, this card books 3 GB"):
         ka.admit(tid, "ace-ai", "ruling", spawn_fn=_spawn, measure_remote_fn=_remote(mem=3.0))
     with pytest.raises(ka.AdmitRefused, match="FWA refused: unmeasured:mem_available_gb"):
         ka.admit(tid, "ace-ai", "ruling", spawn_fn=_spawn, measure_remote_fn=_remote(mem=None))

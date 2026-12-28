@@ -131,7 +131,10 @@ def floor_refusal(m: Measure) -> Optional[str]:
     m.extra["fwa_binding"], m.extra["fwa_free"] = v.binding, {k: round(float(x), 3) for k, x in v.free.items()}
     if v.ok:
         return None
-    return f"{m.host}: FWA refused: {v.reason} (binding {v.binding})"
+    # The reason's number is what is left after this card; the operator also sees the room before it (t_81402f5c).
+    room = f"; {round(v.free['mem_gb'] + m.need.ram_gb, 2):g} GB room, this card books {m.need.ram_gb:g} GB" \
+        if v.binding == "mem_gb" and "mem_gb" in v.free else ""
+    return f"{m.host}: FWA refused: {v.reason} (binding {v.binding}){room}"
 
 
 # -- host names ---------------------------------------------------------------
