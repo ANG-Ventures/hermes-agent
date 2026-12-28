@@ -30,8 +30,8 @@ from .store import MessageStore
 if TYPE_CHECKING:
     from .engine import LCMEngine
 
-__all__ = ["MODES", "HostUidMixin", "Known", "Seen", "bind", "extend_chain", "first_time", "has_unbound_rows", "known",
-           "new_rows", "proven_pairs", "record_emitted", "same_ids", "stored_ids", "uids_of"]
+__all__ = ["MODES", "HostUidMixin", "Known", "RowMap", "Seen", "bind", "extend_chain", "first_time", "has_unbound_rows",
+           "known", "new_rows", "proven_pairs", "record_emitted", "same_ids", "stored_ids", "uids_of"]
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +61,22 @@ class Seen:
     sessions: list[str] = field(default_factory=list)  # the session, then the ones it was compacted from
     merged: dict[str, tuple[int, dict[str, int]]] = field(default_factory=dict)  # newest row read, merged id -> row
     unbound: bool = False  # a stored row without an id was found
+
+
+@dataclass(frozen=True)
+class RowMap:
+    """What the ids say about which stored row each live row is. Live rows go by ``id()``."""
+    by_id: dict[int, int]
+    undecided: dict[int, str | None]  # rows whose text has to be compared, with their own host id
+    owner: dict[int, str]  # stored row -> its host id
+
+    def with_text(self, by_text: Mapping[int, int]) -> dict[int, int]:
+        """``by_id``, and for the undecided rows what their text says. A stored row that is taken, or that has another
+        id than the live row, is not that row."""
+        taken = set(self.by_id.values())
+        return {**{at: store_id for at, store_id in by_text.items()
+                   if at in self.undecided and store_id not in taken
+                   and self.undecided[at] in (None, self.owner.get(store_id, self.undecided[at]))}, **self.by_id}
 
 
 def uids_of(msg: Mapping[str, Any]) -> tuple[str, ...]:
@@ -178,16 +194,19 @@ def new_rows(messages: Sequence[Mapping[str, Any]], known: Mapping[str, Known]) 
 
 def has_unbound_rows(store: MessageStore, session_id: str, seen: Seen | None = None, *, after: int = 0) -> bool:
     """Whether a visible row of the session or its ancestors, newer than row ``after``, has no host id, so an unknown
-    id may still be stored. Counts, each answered from an index alone. The bound rows are counted first: a row another
-    process stores between the two reads can then only make this true, which is today's answer."""
+    id may still be stored. Counts, each answered from indexes alone; hidden rows (``superseded_by``) are in
+    neither. The bound rows are counted first: a row another process stores between the two reads can then only make
+    this true, which is today's answer. ``+`` keeps SQLite off an index that has to read each row for its host id."""
     if seen and seen.unbound:
         return True
     sessions = _chain(store, session_id, seen)
-    counted = f"SELECT COUNT(*) FROM messages WHERE session_id IN ({_marks(sessions)}) AND"
-    bound, = _connection(store).execute(f"{counted} host_uid IS NOT NULL AND store_id > ?",
-                                        (*sessions, after)).fetchone()
-    visible, = _connection(store).execute(f"{counted} superseded_by IS NULL AND store_id > ?",
-                                          (*sessions, after)).fetchone()
+    where = f"FROM messages WHERE session_id IN ({_marks(sessions)}) AND"
+    visible_rows = f"{where} superseded_by IS NULL AND store_id > ?"
+    bound, = _connection(store).execute(
+        f"SELECT COUNT(*) {where} host_uid IS NOT NULL AND +store_id > ? "
+        f"AND +store_id IN (SELECT store_id {visible_rows})",
+        (*sessions, after, *sessions, after)).fetchone()
+    visible, = _connection(store).execute(f"SELECT COUNT(*) {visible_rows}", (*sessions, after)).fetchone()
     unbound = visible > bound
     if seen:
         seen.unbound = unbound
@@ -242,11 +261,26 @@ def extend_chain(store: MessageStore, parent: str, child: str) -> None:
         store.write_metadata_json([_chain_key(child)], json.dumps(ancestors), skip_unchanged=True)
 
 
-def stored_ids(store: MessageStore, session_id: str, after: int = 0) -> dict[str, int]:
-    """The first row of each host id among the session's own rows newer than row ``after``; read from an index alone."""
+def stored_ids(store: MessageStore, session_id: str, after: int = 0) -> dict[int, str]:
+    """The host id of each of the session's own visible rows newer than row ``after``, the first copy of an id first;
+    read from two indexes alone."""
+    rows = "SELECT store_id FROM messages WHERE session_id = ? AND store_id > ? AND superseded_by IS NULL"
     return dict(_connection(store).execute(
-        "SELECT host_uid, MIN(store_id) FROM messages WHERE session_id = ? AND host_uid IS NOT NULL AND store_id > ? "
-        "GROUP BY host_uid", (session_id, after)).fetchall())
+        "SELECT store_id, host_uid FROM messages WHERE session_id = ? AND host_uid IS NOT NULL AND +store_id > ? "
+        f"AND +store_id IN ({rows}) ORDER BY host_uid, store_id", (session_id, after, session_id, after)).fetchall())
+
+
+def _same_row(store: MessageStore, uids: Sequence[str], copies: Sequence[int]) -> int | None:
+    """The first of ``copies``, stored rows with the live row's own id, that holds the same merged rows. A row can be
+    stored alone and again with a later message merged into it, and its own id does not tell the two apart."""
+    if len(uids) == len(copies) == 1:
+        return copies[0]
+    for store_id, raw in _connection(store).execute(
+            f"SELECT store_id, host_absorbed_uids FROM messages WHERE store_id IN ({_marks(copies)}) ORDER BY store_id",
+            tuple(copies)).fetchall():
+        if {uids[0], *(_merged_ids(store, store_id, raw) if raw is not None else ())} == set(uids):
+            return store_id
+    return None
 
 
 def bind(store: MessageStore, session_id: str, pairs: Iterable[tuple[int, str]]) -> int:
@@ -322,6 +356,11 @@ def proven_pairs(host: Sequence[Hashable], stored: Sequence[Hashable], fixed: Ma
     return pairs
 
 
+def _was_reported(store: MessageStore, *key: str) -> bool:
+    with _reported_lock:
+        return (str(store.db_path), *key) in _reported
+
+
 def first_time(store: MessageStore, *key: str) -> bool:
     """True once per process for *key* on this store: the gateway builds a new engine on many turns, and each would
     log the same difference again."""
@@ -393,7 +432,8 @@ class HostUidMixin:
     ) -> None:
         """A resume, in every mode: stored rows from before the ids get theirs. Text says that ``messages`` up to
         ``text_start`` are stored; ``proven_pairs`` says which row each one is. ``compared`` are the same rows as the
-        text matcher read them. A row that is not proven keeps no id. Each unknown id is tried once per process."""
+        text matcher read them. A row that is not proven keeps no id. Each unknown id is tried once per process; a
+        try that failed does not count."""
         with self._comparison_guard("binding"):
             if not text_start or not has_unbound_rows(self._store, self._session_id):
                 return
@@ -403,11 +443,15 @@ class HostUidMixin:
             # A merged row has several ids and its stored copy could take only one.
             wanted = {idx: uids[idx][0] for idx in rows
                       if idx < text_start and len(uids.get(idx, ())) == 1 and uids[idx][0] not in found}
-            if not [uid for uid in wanted.values()
-                    if first_time(self._store, "unproven", self._session_id, uid)]:
+            if all(_was_reported(self._store, "unproven", self._session_id, uid) for uid in wanted.values()):
                 return
             stored = self._store.get_session_tail(self._session_id, limit=max(len(messages) * 4, 64))
             place = {row["store_id"]: at for at, row in enumerate(stored)}
+            kept = {idx: place[hit.store_id] for idx in rows
+                    if (own := uids.get(idx)) and (hit := found.get(own[0])) and hit.store_id in place}
+            # From ``text_start`` on, only a row known by id is stored. Another one may repeat an older row's text, and
+            # would then prove a wrong place for the rows before it.
+            rows = [idx for idx in rows if idx < text_start or idx in kept]
             strip = self._strip_inline_persisted_output_metadata
             with self._replay_identity_memo_scope():
                 host_texts = [strip(self._message_replay_identity(compared[idx])) for idx in rows]
@@ -420,35 +464,43 @@ class HostUidMixin:
                     and not self._user_row_stamps_differ(host[1], kept[1])
                 )
 
-            fixed = {at: place[hit.store_id] for at, idx in enumerate(rows)
-                     if (own := uids.get(idx)) and (hit := found.get(own[0])) and hit.store_id in place}
+            fixed = {at: kept[idx] for at, idx in enumerate(rows) if idx in kept}
             pairs = proven_pairs(host_texts, stored_texts, fixed, alike)
             bound = bind(self._store, self._session_id, [
                 (stored[pos]["store_id"], wanted[rows[at]]) for at, pos in sorted(pairs.items()) if rows[at] in wanted
             ])
+            for uid in wanted.values():
+                first_time(self._store, "unproven", self._session_id, uid)
             logger.info("LCM bound stored rows to host ids: session=%s bound=%d unproven=%d",
                         self._session_id, bound, len(wanted) - bound)
 
-    def _store_id_map_by_host_uid(self: LCMEngine, messages: List[Dict[str, Any]]) -> tuple[dict[int, int], bool]:
-        """The rows found by id, and whether another row of the list may be stored without one. An id on two rows of
-        the list names neither."""
-        stored = stored_ids(self._store, self._session_id, self._last_compacted_store_id)
+    def _store_id_map_by_host_uid(self: LCMEngine, messages: List[Dict[str, Any]]) -> RowMap:
+        """The rows found by id, and the rows the ids cannot decide: without an id, with an id that is on two rows of
+        the list, stored only with other rows merged in, or unknown while old rows without an id may hold it."""
+        owner = stored_ids(self._store, self._session_id, self._last_compacted_store_id)
+        copies: dict[str, list[int]] = {}
+        for store_id, uid in owner.items():
+            copies.setdefault(uid, []).append(store_id)
         uids = {id(msg): uids_of(msg) for msg in messages}
         uses = Counter(own[0] for own in uids.values() if own)
-        by_id = {at: stored[own[0]] for at, own in uids.items() if own and own[0] in stored and uses[own[0]] == 1}
-        rest = [msg for msg in messages if id(msg) not in by_id and not self._is_emitted_row(msg)]
-        undecided = any(not (own := uids[id(msg)]) or uses[own[0]] > 1 for msg in rest) or (
+        by_id = {at: row for at, own in uids.items() if own and own[0] in copies and uses[own[0]] == 1
+                 and (row := _same_row(self._store, own, copies[own[0]])) is not None}
+        rest = {id(msg): uids[id(msg)] for msg in messages if id(msg) not in by_id and not self._is_emitted_row(msg)}
+        unknown_may_be_old = (
             bool(rest) and has_unbound_rows(self._store, self._session_id)
             and self._may_hold_unbound_rows([by_id.get(id(msg)) for msg in messages]))
-        return by_id, undecided
+        undecided = {at: own[0] if own else None for at, own in rest.items()
+                     if not own or uses[own[0]] > 1 or own[0] in copies or unknown_may_be_old}
+        return RowMap(by_id, undecided, owner)
 
     def _log_row_map_differences(self: LCMEngine, messages: List[Dict[str, Any]], by_text: dict[int, int]) -> None:
         """``shadow``: log once each message the ids map to another stored row than its text does."""
-        by_id, undecided = self._store_id_map_by_host_uid(messages)
+        rows = self._store_id_map_by_host_uid(messages)
+        by_id = rows.with_text(by_text)
         for msg in messages:
             today, found = by_text.get(id(msg)), by_id.get(id(msg))
             uids = uids_of(msg)
-            if today == found or not uids or (found is None and undecided):
+            if today == found or not uids:
                 continue
             if first_time(self._store, "map", self._session_id, uids[0]):
                 logger.info("record_mismatch name=lcm_store_id_map key=%s session=%s today=%s by_id=%s role=%s",

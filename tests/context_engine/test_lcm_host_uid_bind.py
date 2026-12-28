@@ -234,6 +234,53 @@ def test_proven_pairs(host, stored, fixed, want):
     assert reconcile.host_uid.proven_pairs(host, stored, fixed, lambda i, p: host[i] == stored[p]) == want
 
 
+def test_a_new_row_with_an_old_text_proves_nothing_about_the_rows_before_it(rig):
+    """The two live "ok" are the last two stored rows, and "pivot" is new although an older row has its text."""
+    texts = ["ok", "ok", "pivot", "ok", "ok"]
+    r = rig().start("content").send([row(None, text) for text in texts]).start()
+    live = [row("u4", "ok"), row("u5", "ok"), row("n1", "pivot")]
+    r.engine._bind_stored_rows(live, live, 2)
+    assert r.ids() == [None] * 5
+
+
+def test_a_row_known_by_id_still_bounds_the_rows_before_it(rig):
+    r = rig().start().send([row(None, "ok"), row(None, "ok"), row("k", "known"), row(None, "ok")]).start()
+    live = [row("u1", "ok"), row("u2", "ok"), row("k", "known")]
+    r.engine._bind_stored_rows(live, live, 2)
+    assert r.ids() == ["u1", "u2", "k", None]
+
+
+def test_a_binding_that_failed_is_tried_again(rig, monkeypatch):
+    live = turns(6)
+    r = rig().start("content").send(without_ids(live)).start()
+
+    def fail(*_, **__):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(reconcile.host_uid, "bind", fail)
+        r.send(live)
+    assert r.ids() == [None] * 6
+    r.start().send(live)  # the same process: a gateway builds a new engine on many turns
+    assert r.ids() == [m[MESSAGE_UID] for m in live]
+
+
+def hide(r, store_id, by):
+    with sqlite3.connect(r.home / "lcm.db") as conn:
+        conn.execute("UPDATE messages SET superseded_by = ? WHERE store_id = ?", (str(by), store_id))
+
+
+def test_a_hidden_row_does_not_hide_an_unbound_one(rig):
+    """The hidden row has an id and must not make up for the visible row without one."""
+    known = worked()
+    r = rig().start().send([row(None, "gone"), *known, row(None, "c", "assistant"), row("h", "hidden")])
+    hide(r, 8, 7)
+    unbound = reconcile.host_uid.has_unbound_rows
+    assert unbound(r.engine._store, SID, after=6) and not unbound(r.engine._store, SID, after=7)
+    r.start().send([*known, row("u7", "c", "assistant")])
+    assert r.ids() == [None, *(m[MESSAGE_UID] for m in known), "u7", "h"]
+
+
 # -- The engine's own rows ----------------------------------------------------------------------------------
 
 LONG = " blah" * 160
@@ -330,6 +377,45 @@ def test_a_row_without_an_id_is_still_mapped_by_text(rig):
     live = [row("u3", "one"), row(None, "two", "assistant")]
     ids = r.engine._get_store_id_map_for_messages(live)
     assert [ids.get(id(m)) for m in live] == [3, 2]
+
+
+def mapped(r, live):
+    ids = r.engine._get_store_id_map_for_messages(live)
+    return [ids.get(id(m)) for m in live]
+
+
+def test_a_new_row_next_to_a_row_without_an_id_is_not_mapped_by_text(rig):
+    r = rig().start().send([row("old", "ok")])
+    assert mapped(r, [row("new", "ok"), row(None, "unrelated", "assistant")]) == [None, None]
+
+
+def test_an_unknown_id_is_not_mapped_to_the_row_of_another_id(rig):
+    """The session has a row without an id, so an unknown one is compared by text, but never with a bound row."""
+    r = rig().start().send([row(None, "first"), row("old", "ok", "assistant")])
+    assert mapped(r, [row("u1", "first"), row("new", "ok", "assistant")]) == [1, None]
+
+
+def test_the_row_map_skips_a_hidden_row(rig):
+    r = rig().start().send([row("u1", "one"), row("u2", "copy", "assistant"), row(None, "copy", "assistant")])
+    hide(r, 2, 3)
+    assert mapped(r, [row("u1", "one"), row("u2", "copy", "assistant")]) == [1, 3]
+
+
+def test_the_row_map_takes_the_stored_copy_with_the_same_merged_rows(rig):
+    one, merged = row("u1", "one"), row("u1", "one")
+    record_absorbed_message(merged, row("u2", "two"))
+    merged["content"] += "\n\ntwo"
+    r = rig().start().send([one]).start().send([merged])
+    assert r.ids() == ["u1", "u1"]
+    assert mapped(r, [merged]) == [2] and mapped(r, [one]) == [1]
+
+
+def test_a_merged_row_stored_only_in_parts_is_not_mapped_to_one_of_them(rig):
+    merged = row("u1", "one")
+    record_absorbed_message(merged, row("u2", "two"))
+    merged["content"] += "\n\ntwo"
+    r = rig().start().send([row("u1", "one"), row("u2", "two")])
+    assert mapped(r, [merged]) == [None]
 
 
 def test_shadow_maps_by_text_and_logs_a_difference_once(rig, caplog):

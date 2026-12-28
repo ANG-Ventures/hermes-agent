@@ -22,7 +22,6 @@ import contextlib
 import json
 import re
 import sqlite3
-from collections import Counter
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
@@ -1719,21 +1718,20 @@ class ReconcileMixin(host_uid.HostUidMixin):
         """Map live rows (by ``id()``) to their stored rows after the compaction frontier. ``uid`` takes the row with
         the message's id, and compares text only for rows the ids cannot decide; ``shadow`` logs the differences."""
         mode = self._config.replay_identity
-        by_id: dict[int, int] = {}
+        rows = None
         if mode == "uid":
             with self._comparison_guard("row map"):
-                by_id, undecided = self._store_id_map_by_host_uid(messages)
-                if not undecided:
+                rows = self._store_id_map_by_host_uid(messages)
+                if not rows.undecided:
                     self._count_placeholder_identities(messages)
-                    return by_id
+                    return rows.by_id
         # Each active message's identity is needed up to three times per call.
         with self._replay_identity_memo_scope():
             by_text = self._compute_store_id_map_for_messages(messages)
         if mode == "shadow":
             with self._comparison_guard("row map"):
                 self._log_row_map_differences(messages, by_text)
-        taken = set(by_id.values())
-        return {**{at: store_id for at, store_id in by_text.items() if store_id not in taken}, **by_id}
+        return rows.with_text(by_text) if rows else by_text
 
     def _count_placeholder_identities(self: LCMEngine, messages: List[Dict[str, Any]]) -> dict[tuple[str, str, str, str], int]:
         counts: dict[tuple[str, str, str, str], int] = {}
