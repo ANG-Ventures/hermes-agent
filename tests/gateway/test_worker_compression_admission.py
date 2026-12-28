@@ -3,6 +3,7 @@ import asyncio
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -12,6 +13,45 @@ import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
 from tests.waiting import async_wait_until
+
+
+# Agent init refuses ``compression.in_place: false``, so every process of the test's gateway sets the rotating
+# mode on the agent it builds. Loaded as ``sitecustomize``: a managed worker is a process of its own.
+_ROTATING_SITE = '''
+import importlib.machinery
+import sys
+
+
+class _RotatingAgents:
+    @staticmethod
+    def find_spec(name, path, target=None):
+        if name != "run_agent":
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name, path)
+        run_module = spec.loader.exec_module
+
+        def exec_module(module):
+            run_module(module)
+            init = module.AIAgent.__init__
+
+            def rotating_init(self, *args, **kwargs):
+                init(self, *args, **kwargs)
+                self.compression_in_place = False
+            module.AIAgent.__init__ = rotating_init
+        spec.loader.exec_module = exec_module
+        return spec
+
+
+sys.meta_path.insert(0, _RotatingAgents)
+'''
+
+
+def rotating_pythonpath(tmp_path, root):
+    """``PYTHONPATH`` for a gateway on checkout *root* whose agents compact by rotating the session."""
+    site = tmp_path / 'rotating_site'
+    site.mkdir()
+    (site / 'sitecustomize.py').write_text(_ROTATING_SITE, encoding='utf-8')
+    return os.pathsep.join((str(site), str(root)))
 
 
 class OverflowModel(BaseHTTPRequestHandler):
@@ -90,14 +130,14 @@ def test_automatic_worker_rotation_retains_retry_identity_and_fifo(tmp_path, end
         'auxiliary': {'title_generation': {'enabled': False},
                       'compression': {'provider': 'custom', 'model': 'summary', 'base_url': url}},
         # 14000: the fork's rebuilt request is ~12.5K tokens, and this case pins exactly ONE rotation.
-        'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'threshold_tokens': 14000, 'threshold': 0.5, 'in_place': False},
+        'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'threshold_tokens': 14000, 'threshold': 0.5},
         'platform_toolsets': {'cli': []}}))
     (home / 'models_dev_cache.json').write_text(json.dumps({'custom': {'id': 'custom', 'models': {
         name: {'id': name, 'name': name, 'limit': {'context': 64000 if name == 'original' else 1000000,
                                                  'output': 1000}}
         for name in ('original', 'summary')}}}))
     env = child_env()
-    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
+    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=rotating_pythonpath(tmp_path, root),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url)
 
     def rows(sql, args=()):
