@@ -405,14 +405,45 @@ def test_a_board_with_parts_is_warned_while_the_team_closes_parents(tmp_path, mo
     assert "warning" not in cli("linear-sync")["stdout"]
 
 
-def test_a_team_setting_that_cannot_be_read_makes_no_part(tmp_path, monkeypatch, all_assignees_spawnable, small):
+@pytest.mark.parametrize("value", [None, False])
+def test_a_team_that_does_not_close_parents_gets_a_part(tmp_path, monkeypatch, all_assignees_spawnable, small, value):
+    """t_bc772a9a: null, as Linear answers for a team in which nobody ever set it, is off."""
+    fake = _board(tmp_path, monkeypatch, [8])
+    fake.auto_close_parents = value
+    assert fake._TeamSettings({"id": lf.TEAM}) == ({"team": {"id": lf.TEAM, "autoCloseParentIssues": value}}, None)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "past the cap" not in step["stdout"], step
+    _complete(fake, {1: 5, 2: 3})
+
+
+NO_FIELD = "Cannot query field 'autoCloseParentIssues' on type 'Team'."
+
+
+@pytest.mark.parametrize("reply, why", [
+    (({"team": {"id": lf.TEAM}}, None), "the reply does not have it"),
+    (({"team": {"id": lf.TEAM, "autoCloseParentIssues": "no"}}, None), "the reply does not have it"),
+    (({"team": None}, None), "the reply has no team"),
+    (({"team": None}, "Entity not found: Team"), "entity not found: team"),
+    (({"team": {"id": lf.TEAM, "autoCloseParentIssues": None}}, NO_FIELD), NO_FIELD.lower()),
+    (({"team": {"id": lf.TEAM, "autoCloseParentIssues": None}},
+      {"message": "Forbidden", "extensions": {"code": "FORBIDDEN"}}), "TeamSettings: auth failed")])
+def test_a_team_setting_that_cannot_be_read_makes_no_part_and_says_why(
+        tmp_path, monkeypatch, all_assignees_spawnable, small, reply, why):
     fake = _board(tmp_path, monkeypatch, [8])
     with monkeypatch.context() as m:
-        m.setattr(fake, "_TeamSettings", lambda v: ({"team": {"id": lf.TEAM}}, None))
+        m.setattr(fake, "_TeamSettings", lambda v: reply)
         step = cli("linear-sync")
-    assert step["exit"] == 0 and "could not be read" in step["stdout"] and len(fake.issues) == 1, step
+    assert step["exit"] == 0 and len(fake.issues) == 1, step
+    assert f"; no new part for them: {pw.UNREADABLE}: {why}\n" in step["stdout"], step
     assert cli("linear-sync")["exit"] == 0
     _complete(fake, {1: 5, 2: 3})
+
+
+def test_a_board_with_parts_is_not_warned_when_the_setting_cannot_be_read(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [7])
+    assert cli("linear-sync")["exit"] == 0
+    monkeypatch.setattr(fake, "_TeamSettings", lambda v: ({"team": None}, None))
+    assert "warning" not in cli("linear-sync")["stdout"]
 
 
 def test_switched_off_existing_parts_go_on_and_no_new_one_is_made(tmp_path, monkeypatch, all_assignees_spawnable, small):

@@ -15,6 +15,7 @@ import logging
 import os
 from typing import Dict, List, Any, Set, Optional, Tuple
 
+from agent import execution
 from hermes_cli.config import get_env_value
 from hermes_cli.platforms import PLATFORMS as _PLATFORMS_REGISTRY
 from hermes_cli.toolset_scope import (
@@ -729,7 +730,7 @@ def _select_tool_names(enabled_toolsets: Optional[list[str]], disabled_toolsets:
         enabled = list(enabled_toolsets)
         # Dispatcher-spawned kanban workers always get the lifecycle handoff
         # tools, even when the assignee profile restricts its chat toolsets.
-        if (os.environ.get("HERMES_KANBAN_TASK") and not _is_delegated_child_context()
+        if (execution.current().owns_card and not _is_delegated_child_context()
                 and _is_dispatcher_owned_worker() and "kanban" not in enabled):
             enabled.append("kanban")
         _apply_toolset_selection(tools, enabled, quiet_mode, disable=False)

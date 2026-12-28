@@ -256,13 +256,15 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
 
     # cron incidents — durable failure incidents (list/ack)
     cron_incidents = cron_subparsers.add_parser(
-        "incidents", help="List or acknowledge durable cron failure incidents")
+        "incidents", help="List, acknowledge or clean up durable cron failure incidents")
     cron_incidents.add_argument("--state", choices=["detected", "alerted", "resolved", "closed"],
         help="Filter incidents by lifecycle state")
     cron_incidents.add_argument(
-        "incident_action", nargs="?", default="list", choices=["list", "ack"],
-        help="Action (default: list)")
+        "incident_action", nargs="?", default="list", choices=["list", "ack", "close-removed"],
+        help="Action (default: list). close-removed: end the open incidents of jobs that no longer exist "
+             "(prints them; changes nothing without --apply)")
     cron_incidents.add_argument("incident_id", nargs="?", help="Incident ID to acknowledge (ack)")
+    cron_incidents.add_argument("--apply", action="store_true", help="With close-removed: write the change")
 
     # notepad: per-job durable KV, injected into the job prompt each run.
     cron_notepad = cron_subparsers.add_parser(

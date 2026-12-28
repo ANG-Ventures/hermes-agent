@@ -16,6 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Iterable
 
+from agent import execution
 from hermes_constants import socket_safe_tmpdir
 from terminal_backends.environment import BaseEnvironment, EnvironmentConnectionError
 from terminal_backends.environment_output import _popen_bash
@@ -54,7 +55,7 @@ def _placed_kanban_exports() -> str:
     WORKSPACE is the HOST path (the placement's TERMINAL_CWD). The owner marker is not a pid, so a
     ``hermes`` started on the host never resolves itself as the worker (``owns_kanban_worker_authority``
     refuses a non-pid). Not secrets: a card id and a path. None for a delegate_task child."""
-    raw, task = os.environ.get("KANBAN_WORKER_PLACEMENT"), os.environ.get("HERMES_KANBAN_TASK")
+    raw, task = os.environ.get("KANBAN_WORKER_PLACEMENT"), execution.current().task_id
     if not raw or not task:
         return ""
     try:

@@ -821,7 +821,7 @@ hermes cron <list|create|edit|pause|resume|run|cancel|remove|status|runs|inciden
 | `remove` | Delete a scheduled job. |
 | `status` | Check whether the cron scheduler is running. |
 | `runs [job_id]` | Show durable execution attempts, optionally for one job. `--limit N` (1–500). |
-| `incidents [list\|ack <id>]` | List or acknowledge durable cron failure incidents. `--state` filters by lifecycle state. |
+| `incidents [list\|ack <id>\|close-removed]` | List or acknowledge durable cron failure incidents. `--state` filters by lifecycle state. `close-removed` lists the open incidents of jobs that no longer exist; `--apply` marks them resolved. |
 | `notepad <job_id> [list\|get\|set\|delete] [key] [value]` | Read or write a job's durable notepad: key/value notes that persist across runs and are shown to the job's later runs (for example a cursor or last-seen ID). Do not store secrets there. |
 | `doctor` | Read-only fleet health check: failed runs, failed deliveries, overdue/missing `next_run_at`, missing scripts or workdirs. Exits non-zero when issues are found. |
 | `tick` | Run due jobs once and exit. |

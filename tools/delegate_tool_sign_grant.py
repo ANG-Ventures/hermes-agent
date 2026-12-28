@@ -23,6 +23,8 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
+from agent import execution
+
 logger = logging.getLogger(__name__)
 
 
@@ -59,7 +61,7 @@ def _caller_may_grant(by: str) -> None:
 
     if is_delegated_child_process_context():
         raise SignGrantError("a delegate child cannot pass on a signing grant")
-    if os.environ.get("HERMES_KANBAN_TASK") or worker_ancestor_profile():
+    if execution.current().task_id or worker_ancestor_profile():
         raise SignGrantError("a dispatched kanban worker cannot mint a signing grant")
     if not is_operator_label(by):
         raise SignGrantError(f"sign_grant.by {by!r} is not an operator identity")

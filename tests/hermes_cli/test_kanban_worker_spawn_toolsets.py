@@ -3,6 +3,8 @@ from __future__ import annotations
 import pytest
 import subprocess
 
+from agent import execution
+
 
 def _make_task(kb, *, assignee: str):
     return kb.Task(
@@ -287,6 +289,7 @@ toolsets:
     # worker gets lifecycle tools at schema assembly, independently of the
     # assignee's saved chat selection.
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_spawn_tools")
+    monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())  # as every entry point does at start
     from tools.schemas import get_tool_definitions
     names = {t["function"]["name"] for t in get_tool_definitions(resolved, quiet_mode=True, skip_tool_search_assembly=True)}
     assert "kanban_complete" in names
