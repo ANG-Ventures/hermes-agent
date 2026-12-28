@@ -124,6 +124,17 @@ def test_busy_does_not_retarget_a_new_save(stores, make, monkeypatch, tool):
     assert "changed" in out["error"] and hs.live("d") == [NEW]
 
 
+def test_restore_is_not_a_capture_scrub(stores, make):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    hs.retain({"document_id": "d", "content": OLD, "metadata": {"capture_scrubbed": "true"}})
+    next(iter(hs.facts.values())).update(state="invalidated", invalidation_reason="[FORGOTTEN] test")
+    out = _call(p, "memory_forget", memory_id="d", restore=True)
+    assert "cannot restore a scrubbed secret" in out["error"]
+    assert "d" in hs.docs and len(hs.facts) == 1 and not hs.live("d")
+    assert all(method == "GET" for method, *_ in hs.calls)
+
+
 @pytest.mark.parametrize("curate", [False, True])
 def test_capture_scrub_uses_the_original_document_delete(stores, make, curate):
     _, hs, _ = stores

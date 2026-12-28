@@ -699,6 +699,8 @@ class HindsightClient(_DirectRestMem0Client):
         if self._atomic_delete and meta.get("forgotten") is True and not meta.get("capture_scrubbed"):
             raise NotApplied("not applied: change_all does this")
         if meta.get("capture_scrubbed"):
+            if self._atomic_delete and meta.get("forgotten") is False:
+                raise NotApplied("not applied: cannot restore a scrubbed secret")
             # Invalidating would keep the secret in the archive and in the document's own text.
             if self._is_fact(memory_id):
                 return self._delete_unkeyed(memory_id)
