@@ -652,7 +652,7 @@ def add_notify_sub(
             conn.execute(
                 """
                 UPDATE kanban_notify_subs
-                   SET notifier_profile = ?
+                   SET notifier_profile = ?, conversation_id = NULL
                  WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
                    AND (notifier_profile IS NULL OR notifier_profile = '')
                 """,
@@ -676,7 +676,7 @@ def add_notify_sub(
             conn.execute(
                 """
                 UPDATE kanban_notify_subs
-                   SET user_id = ?
+                   SET user_id = ?, conversation_id = NULL
                  WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
                    AND (user_id IS NULL OR user_id = '')
                 """,
@@ -697,7 +697,7 @@ def add_notify_sub(
             conn.execute(
                 """
                 UPDATE kanban_notify_subs
-                   SET user_id_alt = ?
+                   SET user_id_alt = ?, conversation_id = NULL
                  WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
                    AND (user_id_alt IS NULL OR user_id_alt = '')
                    AND (user_id IS NULL OR user_id = '' OR user_id = ?)
@@ -715,7 +715,7 @@ def add_notify_sub(
             conn.execute(
                 """
                 UPDATE kanban_notify_subs
-                   SET scope_id = ?
+                   SET scope_id = ?, conversation_id = NULL
                  WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
                    AND (scope_id IS NULL OR scope_id = '')
                 """,
@@ -1382,10 +1382,11 @@ def rehome_card(
 # --- the home of a card (ontology D3, slice D3-09; switch ``records.card_homes``) -----------------------------------
 # ``tasks.session_id`` names the session that owned the card last, and a session ends at the next ``/new``. The home
 # columns name the chat. A write of ``session_id`` empties them in its own transaction, whatever the switch says, and
-# the conversations of the card's subscriptions with them (:func:`home_changed`), so none describes an earlier home.
+# the conversations of the card's subscriptions with them (:func:`home_changed`), so none describes an earlier home. A
+# write that fills in who a subscription names empties its conversation too, for the same reason.
 # :func:`record_home` fills them after the commit: no other writer waits for the conversation store, and a store that
 # cannot be read costs the card nothing but the columns. A home that is recorded stays: a session that another chat
-# resumes later does not take its cards along.
+# resumes later does not take its cards along, and a child that inherits the session inherits the recorded chat.
 #
 # ``home_kind`` NULL: not recorded (the switch was off, or a store could not be read). ``conversation`` with no id:
 # the stores were read, and the session belongs to no conversation they know. ``backfill-homes`` fills in both.
@@ -1413,6 +1414,16 @@ def creator_columns() -> dict[str, Optional[str]]:
     if homes_mode() == "off":
         return {}
     return {"creator_session_id": _kb._event_actor()[1], "creator_class": _kb.classify_create_origin()}
+
+
+def inherited_home(conn: sqlite3.Connection, card_id: Optional[str]) -> dict[str, Optional[str]]:
+    """The home columns of a new card that takes its session from *card_id*: the chat recorded there. Its session may
+    run in another chat by now. Empty when no chat is recorded there: then the session decides."""
+    if not card_id or homes_mode() == "off":
+        return {}
+    row = conn.execute("SELECT home_conversation_id FROM tasks WHERE id = ? AND home_kind = 'conversation'",
+                       (card_id,)).fetchone()
+    return {"home_kind": "conversation", "home_conversation_id": row[0]} if row and row[0] else {}
 
 
 class SessionsUnreadable(RuntimeError):

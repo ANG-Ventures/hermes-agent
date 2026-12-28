@@ -290,6 +290,15 @@ def _door_hosts(url: Optional[str]) -> Optional[frozenset[str]]:
     return _also_answers().get(parts.port or 0, frozenset())
 
 
+def _unreadable(url: str) -> bool:
+    """Whether ``url`` is what a provider plugin answers for a lane it has no address for
+    (``http://127.0.0.1:1/unrouted-<lane>``, where nothing listens, so that no client falls back to the
+    vendor's). It says nothing about a door (t_c448fc53). A reason never quotes the URL: a
+    configured one can carry a password, and a reason goes to the model and the board."""
+    parts = urlsplit(url)
+    return parts.hostname == "127.0.0.1" and parts.port == 1 and parts.path.startswith("/unrouted-")
+
+
 def loops_on_host(conn: sqlite3.Connection, task: Any, host: Any) -> bool:
     """Whether ``task``, on the route it carries, runs its agent loop on ``host`` (see :func:`wanted`): no reason in
     :func:`stays` keeps it here."""
@@ -328,6 +337,8 @@ def stays(conn: sqlite3.Connection, task: Any, host: Any) -> Optional[tuple[str,
     served = _door_hosts(url)
     if served is None or among(left & served):
         return None
+    if _unreadable(url):
+        return "no_door", "its provider's door is unreadable: this process has no address for it"
     return "no_door", f"its provider's door, port {urlsplit(url).port}, answers on {', '.join(sorted(served)) or 'no pool host'}"
 
 
@@ -371,6 +382,8 @@ def no_door(task: Any, lane: Any) -> Optional[str]:
     name = effective_provider(task)
     if not url:
         return f"its provider {name} has no login that can be sent to any pool host"
+    if _unreadable(url):
+        return f"the door of its provider {name} is unreadable: this process has no address for it"
     return f"its provider {name} has no door on any pool host: port {urlsplit(url).port} answers on none of {', '.join(sorted(hosts))}"
 
 
