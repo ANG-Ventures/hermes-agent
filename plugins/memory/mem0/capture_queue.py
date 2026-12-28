@@ -157,7 +157,9 @@ def append_ledger(path: Any, record: Dict[str, Any]) -> None:
                 os.fchmod(fd, 0o600)
             except OSError:
                 pass
-        os.write(fd, (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+        data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        if os.write(fd, data) != len(data):
+            raise OSError("short destructive ledger write")
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -321,14 +323,14 @@ class CaptureQueue:
         finally:
             conn.close()
 
-    def mark_scrub_only(self, key: str, leased_until: float) -> bool:
+    def mark_scrub_only(self, key: str, leased_until: float, mark: Optional[dict] = None) -> bool:
         """Before erasing a turn, make its next lease a scrub, never another add."""
         conn = self._connect()
         try:
             changed = conn.execute(
-                "UPDATE capture_queue SET payload=json_set(payload, '$.scrub_only', 1) "
+                "UPDATE capture_queue SET payload=json_set(payload, '$.scrub_only', 1, '$.scrub_operation', json(?)) "
                 "WHERE idem_key=? AND kind='turn' AND status='inflight' AND leased_until=?",
-                (key, leased_until),
+                (json.dumps(mark), key, leased_until),
             )
             return bool(changed.rowcount)
         finally:

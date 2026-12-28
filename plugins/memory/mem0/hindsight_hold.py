@@ -199,6 +199,13 @@ def _provider(entry: Dict[str, Any]):
     return p
 
 
+def _narrow(args, left):
+    args["memory_ids"] = left
+    for field in ("versions", "linked_to"):
+        if field in args:
+            args[field] = {k: v for k, v in args[field].items() if k in left}
+
+
 def _apply(entry: Dict[str, Any], save: Callable[[Dict[str, Any]], None]) -> str:
     """"", or why a stored correction left the old fact live for good. Raises when the row must stay or be set aside.
     ``save``: rewrites the row. An atomic delete counts as unknown on disk from before it is sent until its reply says
@@ -213,20 +220,38 @@ def _apply(entry: Dict[str, Any], save: Callable[[Dict[str, Any]], None]) -> str
                 if not p._queued_conclude_landed(args):
                     p._land_queued_conclude(args)
                 return ""
-            # A forget can discover capture_scrubbed on any ID and become a hard delete.
-            if once := tool in ("mem0_delete", "mem0_forget") and not args.get("restore") and p._deletes_atomically():
-                save({**entry, "delete_unknown": True})
+            once = tool in ("mem0_delete", "mem0_forget") and not args.get("restore") and p._deletes_atomically()
+            if entry.get("delete_unknown"):
+                if not once or not (pending := entry.get("pending")):
+                    raise DeleteUnknown
+                client = p._get_client()
+                mark = {k: pending[k] for k in ("operation_key", "action", "generation")}
+                try:
+                    receipt = client.lookup(pending["id"], mark)
+                except Exception:
+                    raise DeleteUnknown from None
+                result = client.finish(receipt, pending["document_id"], pending["lease"])
+                client.record(p, pending, client.outcome(pending["id"], "deleted" if tool == "mem0_delete" else "forgotten", result))
+                args["memory_ids"] = args["memory_ids"][1:]
+                if not args["memory_ids"]:
+                    return ""
+                entry.pop("delete_unknown")
+                entry.pop("pending")
+                _narrow(args, args["memory_ids"])
+                save(entry)
+            if once:
+                def checkpoint(record, left):
+                    _narrow(args, left)
+                    entry.update(delete_unknown=True, pending=record)
+                    save(entry)
+                p._mark_operation = checkpoint
             out = p.remember(**args) if tool == "mem0_remember" else json.loads(p.handle_tool_call(tool, args))
-        if out.get("delete_unknown"):
+        if out.get("delete_unknown") or (entry.get("delete_unknown") and "results" not in out):
             raise DeleteUnknown
-        if once and out.get("error"):   # the next run sends what is left only: a later save may have the id of one that is gone
-            left = [r["id"] for r in out["results"] if r["outcome"] in (
-                "fail", "skipped", "partial")] if "results" in out else args["memory_ids"]
-            retry = {**args, "memory_ids": left}
-            for field in ("versions", "linked_to"):
-                if field in args:
-                    retry[field] = {k: v for k, v in args[field].items() if k in left}
-            entry["args"] = retry
+        if once and out.get("error") and "results" in out:
+            _narrow(args, [r["id"] for r in out["results"] if r["outcome"] in ("fail", "skipped")])
+            entry.pop("delete_unknown", None)
+            entry.pop("pending", None)
             save(entry)
         if (why := str(out.get("not_retired") or "")).startswith("hiding it failed"):
             raise StoreError(why)  # the correction is stored, the old fact still live: the next run hides it
@@ -281,8 +306,6 @@ def replay() -> Tuple[int, int, int, str, Counter]:
                 entry = None
                 try:
                     entry = _parse(line)
-                    if entry.get("delete_unknown"):
-                        return applied, rejected, len(held()), DELETE_UNKNOWN, kept
                     if why := _apply(entry, partial(_save, rows[i + 1:])):
                         kept[why] += 1
                     applied += 1

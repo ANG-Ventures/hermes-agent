@@ -158,7 +158,8 @@ class CaptureDrainWorker:
         recall_idem_fn: Callable[[str], int],    # -> count of existing rows with this capture_idem
         scrub_fn: Callable[[List[str]], "tuple[List[str], List[dict]]"],
         forget_fn: Optional[Callable[[str], None]] = None,   # forget a secret-bearing memory by id
-        get_written_fn: Optional[Callable[..., List[Dict[str, Any]]]] = None,  # rows for a capture_idem
+        atomic_scrub_fn: Optional[Callable] = None,
+        get_written_fn: Optional[Callable[[str], List[Dict[str, Any]]]] = None,  # rows for a capture_idem
         gate: str = "",
         write_filters: Optional[Dict[str, Any]] = None,
         poll_interval_s: float = 2.0,
@@ -191,6 +192,7 @@ class CaptureDrainWorker:
         self._queue_key = (os.path.realpath(os.path.abspath(queue.db_path)), target or "")
         self._add = add_fn
         self._recall_idem = recall_idem_fn
+        self._atomic_scrub = atomic_scrub_fn
         self._scrub = scrub_fn
         self._forget = forget_fn
         self._get_written = get_written_fn
@@ -698,7 +700,13 @@ class CaptureDrainWorker:
         if not (self._get_written and self._forget):
             return False
         try:
-            written = self._get_written(key, scrub_only=True) if row["payload"].get("scrub_only") else self._get_written(key)
+            if self._atomic_scrub:
+                if self._atomic_scrub(self._q, row):
+                    self.stats["scrubbed"] += 1
+                return False
+            if row["payload"].get("scrub_only"):
+                raise RuntimeError("unfinished atomic scrub: enable hindsight_atomic_delete on this worker")
+            written = self._get_written(key)
             if require_rows and not written:
                 raise RuntimeError(
                     "post-add scrub read returned 0 rows for a just-written add (metadata search "
@@ -707,18 +715,10 @@ class CaptureDrainWorker:
                 txt = r.get("memory", "") or ""
                 _, dropped = self._scrub([txt])
                 if dropped:
-                    if r.get("erase_turn"):
-                        if r["id"] != key:
-                            raise RuntimeError("capture scrub returned another document")
-                        if not self._q.mark_scrub_only(key, row["leased_until"]):
-                            return True  # a different lease owns the row now
-                        row["payload"]["scrub_only"] = True
                     self._forget(r.get("id", ""))   # may raise; requeue below if so
                     self.stats["scrubbed"] += 1
                     logger.warning("capture scrubbed a secret-bearing memory (reason=%s)",
                                    dropped[0].get("reason"))
-                    if r.get("erase_turn"):  # every fact in the snapshot belonged to that document
-                        break
             return False
         except Exception as e:
             # A scrub that can't be PROVEN clean must NOT be abandoned: a dead-letter here would

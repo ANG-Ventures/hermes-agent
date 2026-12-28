@@ -477,17 +477,11 @@ def _url_origin(url: str) -> str:
         return "<unparsed>"
 
 
-_DELETE_UNKNOWN_TEXT = ("The delete may NOT have been applied. Check what is stored before retrying: "
-                        "a new save can reuse the same ID.")
-
-
 def _write_failure_text(exc: Exception) -> str:
     """Whether a failed write was applied, for the tool reply. Names no memory id."""
     from .capture_drain import _classify_add_error, _status_from_msg
     if (getattr(exc, "facts", None) or {}).get("changed"):   # Hindsight: some facts of one memory
         return "The change was applied to a PART of the memory. Re-issue it to finish, or do the opposite (forget, restore) to undo it."
-    if getattr(exc, "delete_unknown", False):
-        return _DELETE_UNKNOWN_TEXT
     if getattr(exc, "not_applied", False):
         return "The change was NOT applied. Re-issue it in a few minutes."
     if getattr(exc, "which_facts", {}).get("facts_unknown"):   # a restore that names them; a status guessed from the text may be wrong
@@ -2696,6 +2690,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 return 1   # unknown/opaque success shape -> assume a write happened (require_rows)
 
             def _recall_idem(key: str) -> int:
+                if self._deletes_atomically():
+                    return int(self._get_client().inspect(key)["stored"])
                 # NOTE: must RAISE on transient failure (do NOT swallow to 0). The drain worker
                 # treats an idem-check error as "unknown" and requeues fail-closed, so a transient
                 # search fault never causes a duplicate re-add (Greptile P1).
@@ -2704,7 +2700,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 rows = self._unwrap_results(resp)
                 return len(rows)
 
-            def _get_written(key: str, *, scrub_only: bool = False):
+            def _get_written(key: str):
                 # Must RAISE on transient failure: the drainer's post-write scrub fails CLOSED
                 # (requeues) if it cannot read the rows it just wrote, so a secret is never left
                 # recallable behind a completed queue row (Greptile P1). Fetch a HIGH ceiling of
@@ -2718,24 +2714,17 @@ class Mem0MemoryProvider(MemoryProvider):
                 resp = self._get_client().search_meta_filtered(
                     "", {"capture_idem": key}, top_k=_CAPTURE_SCRUB_MAX_ROWS)
                 rows = self._unwrap_results(resp)
-                erase_turn = self._deletes_atomically()
                 if len(rows) >= _CAPTURE_SCRUB_MAX_ROWS:
                     raise RuntimeError(
                         f"capture scrub read hit the {_CAPTURE_SCRUB_MAX_ROWS}-row cap for "
                         f"capture_idem={key!r}; cannot prove the page is complete — failing closed")
-                if scrub_only:
-                    if not erase_turn:
-                        raise RuntimeError("unfinished atomic scrub: enable hindsight_atomic_delete on this worker")
-                    rows.extend(self._get_client().scrub_remainder(key))  # paged independently of the live search
-                return [{"id": r.get("id", ""), "memory": r.get("memory", ""), "erase_turn": erase_turn}
+                return [{"id": r.get("id", ""), "memory": r.get("memory", "")}
                         for r in rows]
 
             def _forget(mid: str):
                 # Must RAISE on failure (Greptile P1): the drain worker's scrub fails CLOSED and
                 # requeues if a forget of a secret-bearing memory doesn't land. Swallowing here would
                 # let the row be marked done with the secret still recallable.
-                if self._deletes_atomically():
-                    return self._get_client().scrub_turn(mid)  # the worker owns the lease already
                 self._get_client().update(mid, text=f"{_FORGOTTEN_PREFIX} [secret-scrubbed]",
                                           metadata={"forgotten": True, "capture_scrubbed": True})
 
@@ -2749,6 +2738,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 scrub_fn=lambda facts: capture_scrub.filter_facts(facts),
                 forget_fn=_forget,
                 get_written_fn=_get_written,
+                atomic_scrub_fn=self._get_client().atomic_scrub if self._deletes_atomically() else None,
                 write_filters=self._write_filters(write_kind="auto"),
                 breaker_open_fn=self._is_breaker_open,
                 alert_fn=lambda m: logger.warning("MEM0-CAPTURE-ALERT %s", m),
@@ -3148,15 +3138,8 @@ class Mem0MemoryProvider(MemoryProvider):
         """
         record = {"ts": time.time(), "agent_id": self._agent_id, **record}
         from .capture_queue import append_ledger
-        try:
-            with self._ledger_lock:
-                append_ledger(self._ledger_path(), record)
-        except OSError as e:
-            if record["op"] not in ("forget", "delete") or record["outcome"] == "pending" or not self._deletes_atomically():
-                raise
-            # The change was sent and its pending line is written: the reply, and the replay of a held delete, must still say
-            # what came of it, or it is sent again.
-            logger.error("mem0: no ledger line for the outcome of a %s: %s", record["op"], e)
+        with self._ledger_lock:
+            append_ledger(self._ledger_path(), record)
 
     def _velocity_count(self, op: str) -> int:
         """C8d: count trailing-hour terminal `ok` records of an op-type from the
@@ -3169,6 +3152,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if not path.exists():
             return n
         cutoff = time.time() - 3600.0
+        charged = set()
         try:
             with open(path, "r", encoding="utf-8-sig") as fh:
                 for line in fh:
@@ -3179,14 +3163,19 @@ class Mem0MemoryProvider(MemoryProvider):
                         rec = json.loads(line)
                     except ValueError:
                         continue
-                    if (rec.get("op") == op and (rec.get("outcome") in ("ok", "partial") or
-                                                 (rec.get("delete_unknown") and rec.get("queued_save_dropped")))
-                            and rec.get("agent_id") == self._agent_id
-                            and float(rec.get("ts", 0)) >= cutoff):
+                    if rec.get("op") != op or rec.get("agent_id") != self._agent_id or float(rec.get("ts", 0)) < cutoff:
+                        continue
+                    if key := rec.get("operation_key"):
+                        if rec.get("refused"):
+                            charged.discard(key)
+                        elif rec.get("outcome") == "pending":
+                            charged.add(key)
+                    elif rec.get("outcome") in ("ok", "partial"):
                         n += int(rec.get("rows", 1))
         except OSError:
-            return n
-        return n
+            if self._deletes_atomically():
+                raise
+        return n + len(charged)
 
     # --- C3 confirm-token mint-store: random, single-use, TTL, set-hash ------
 
@@ -3382,17 +3371,9 @@ class Mem0MemoryProvider(MemoryProvider):
         if failure is None:
             return {}
         n = sum(1 for r in results if r["outcome"] in ("fail", "skipped", "partial"))
-        unknown = any(r.get("delete_unknown") for r in results)   # of any id, not only of the last that failed
         if part := sum(1 for r in results if r["outcome"] == "partial"):
-            why = f", {part} of them in part: their results say which facts are hidden." + (f" {_DELETE_UNKNOWN_TEXT}" if unknown else "")
-        else:
-            why = f". {_DELETE_UNKNOWN_TEXT if unknown else _write_failure_text(failure)}"
-        return {"error": f"{n} of {len(results)} ids failed{why}", **({"delete_unknown": True} if unknown else {})}
-
-    @staticmethod
-    def _unknown(e: Exception) -> dict:
-        """For the result of one id and its ledger line."""
-        return {"delete_unknown": True} if getattr(e, "delete_unknown", False) else {}
+            return {"error": f"{n} of {len(results)} ids failed, {part} of them in part: their results say which facts are hidden."}
+        return {"error": f"{n} of {len(results)} ids failed. {_write_failure_text(failure)}"}
 
     def _was(self, text: str, key: str = "was") -> dict:
         """The stored text for a tool reply or the ledger. On hindsight, none: a row there is a whole
@@ -3430,12 +3411,15 @@ class Mem0MemoryProvider(MemoryProvider):
         keep = {"memory_ids": ids, "reason": reason, **({"versions": versions} if versions else {}), **forced}
         if (held := self._hold("mem0_forget", keep)) is not None:
             return json.dumps(held)
+        if self._deletes_atomically():
+            return client.atomic_batch(self, "forget", ids, versions or {}, {}, forced, reason=reason)
         results, failure = [], None
         for mid in ids:
             waited, m = {}, None
             try:
-                # Only legacy forget drops a save before the read. Atomic forget may need a delete hold instead.
-                if self._backend == "hindsight" and not self._deletes_atomically() and client.save_waits(mid):
+                # Hindsight: a save of it that still waits would bring it to life later. Dropped before the store is asked: in
+                # an outage the change below fails, and the save would land first when the store is back.
+                if self._backend == "hindsight" and client.save_waits(mid):
                     self._ledger_append({"op": "forget", "mode": "id", "id": mid, "queued_save": True, "outcome": "pending"})
                     waited = {"queued_save_dropped": True} if client.drop_waiting_save(mid) else {}
                 m = self._read_before(client, mid)
@@ -3481,10 +3465,7 @@ class Mem0MemoryProvider(MemoryProvider):
                                          "outcome": "partial", "error": why})
                     results.append({"id": mid, "outcome": "partial", "error": why, **waited, **which})
                     continue
-                if waited and self._unknown(e):
-                    why = lost + _DELETE_UNKNOWN_TEXT
-                    which.update(waited)
-                elif waited:
+                if waited:
                     self._ledger_append({"op": "forget", "mode": "id", "id": mid, "rows": 1, **waited, "outcome": "ok"})
                     why = (f"{lost}whether the stored copy was forgotten is NOT KNOWN, re-issue: {why}" if facts.get("unknown")
                            else f"{lost}the stored copy was NOT forgotten, re-issue: {why}")
@@ -3493,8 +3474,8 @@ class Mem0MemoryProvider(MemoryProvider):
                     continue
                 failure = e
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid,
-                                     "outcome": "fail", "error": why, **which, **self._unknown(e)})
-                results.append({"id": mid, "outcome": "fail", "error": why, **waited, **which, **self._unknown(e)})
+                                     "outcome": "fail", "error": why, **which})
+                results.append({"id": mid, "outcome": "fail", "error": why, **waited, **which})
         if failure is None or self._backend != "hindsight":
             self._record_success()
         return json.dumps({"tool": "mem0_forget", "results": results, **self._failed_ids(results, failure),
@@ -3639,6 +3620,8 @@ class Mem0MemoryProvider(MemoryProvider):
             keep = {"memory_ids": ids, **({"versions": versions} if versions else {}), **({"linked_to": linked_to} if linked_to else {})}
             if (answer := self._hold("mem0_delete", {**keep, **forced})) is not None:
                 return json.dumps({**note, **answer})
+        if self._deletes_atomically():
+            return client.atomic_batch(self, "delete", ids, confirmed, linked_to, forced, note=note)
         results, failure, stored = [], None, None
         limits = self._delete_limits(client)
         for mid in ids:
@@ -3679,14 +3662,12 @@ class Mem0MemoryProvider(MemoryProvider):
                 failure = e
                 # abort-on-first-error for irreversible delete (ladder the rest)
                 lost, why = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}, str(e)[:getattr(e, "shown", 120)]
-                if lost and not self._unknown(e):   # an unknown counts on the failure line itself
+                if lost:   # a change, so it counts against the hourly cap
                     self._ledger_append({"op": "delete", "mode": "id", "id": mid, **lost, "rows": 1, "outcome": "ok"})
                 # not for a linked or a confirmed one: the save that waits may not be what was shown
-                if (stored is None and mid not in linked_to and not confirmed.get(mid)
-                        and not self._deletes_atomically() and self._drop_unread(client, mid)):
+                if stored is None and mid not in linked_to and not confirmed.get(mid) and self._drop_unread(client, mid):
                     lost = {"queued_save_dropped": True}
                     why = f"queued save dropped; a stored copy, if there is one, was NOT deleted, re-issue: {why}"
-                lost = {**lost, **self._unknown(e)}
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid, **lost,
                                      "outcome": "fail", "error": why})
                 results.append({"id": mid, "outcome": "fail", "error": why, **lost})
@@ -3882,6 +3863,8 @@ class Mem0MemoryProvider(MemoryProvider):
         ``versions``: as the store named them, {} when it did not; ``forced``: for the ledger."""
         if (held := self._hold("mem0_delete", {"memory_ids": ids, **({"versions": versions} if versions else {}), **forced})) is not None:
             return json.dumps(held)
+        if self._deletes_atomically():
+            return client.atomic_batch(self, "delete", ids, versions, {}, forced, mode="filter")
         results, failure = [], None
         limits = self._delete_limits(client)
         for mid in ids:
@@ -3902,7 +3885,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     results.append(row)
                     continue
                 failure = e
-                lost = {**({"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}), **self._unknown(e)}
+                lost = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid, **lost,
                                      "outcome": "fail", "error": str(e)[:getattr(e, "shown", 120)]})
                 results.append({"id": mid, "outcome": "fail", "error": str(e)[:getattr(e, "shown", 120)], **lost})
