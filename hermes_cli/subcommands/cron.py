@@ -157,6 +157,10 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     cron_edit.add_argument("--failure-deliver", dest="failure_deliver",
         help="Override target for failure notices (same grammar as --deliver; "
             "'local' suppresses; '' clears the override)")
+    cron_edit.add_argument("--fallback-alert-deliver", dest="fallback_alert_deliver",
+        help="Target for the alert sent when this job ran on a fallback model (same grammar as "
+            "--deliver, except 'inbox'; 'local' suppresses; '' clears, back to "
+            "cron.fallback_alert_deliver)")
     cron_edit.add_argument("--repeat", type=int, help="New repeat count")
     _add_catch_up(cron_edit)
     _add_wrap_response(cron_edit, allow_inherit=True)

@@ -218,6 +218,7 @@ from cron.job_args import (
     _repeat_display,
     _resolve_cron_context_deliver,
     _split_monitor_arg,
+    _update_deliver_overrides,
     _validate_bot_chat_deliver,
     _validate_context_from_refs,
     _validate_cron_base_url,
@@ -1442,17 +1443,9 @@ def _update_core_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[st
         if bot_chat_error:
             return bot_chat_error
         updates["deliver"] = _resolve_cron_context_deliver(_normalize_deliver_param(deliver))
-    if a["failure_deliver"] is not None:
-        # '' clears the override (failures fall back to deliver); non-empty values share
-        # deliver's validation AND its cron-context origin resolution (a job created from
-        # inside a cron run must never store literal 'origin').
-        _norm_fd = _normalize_deliver_param(a["failure_deliver"])
-        if _norm_fd:
-            bot_chat_error = _validate_bot_chat_deliver(_norm_fd)
-            if bot_chat_error:
-                return bot_chat_error
-            _norm_fd = _resolve_cron_context_deliver(_norm_fd)
-        updates["failure_deliver"] = _norm_fd
+    lane_error = _update_deliver_overrides(a, updates)
+    if lane_error:
+        return lane_error
     if a["catch_up"] is not None:
         updates["catch_up"] = a["catch_up"]
     if a["wrap_response"] is not None:
@@ -1704,6 +1697,7 @@ def cronjob(
     reasoning_effort: Optional[str] = None,
     model_spec_warning: Optional[str] = None,
     failure_deliver: Optional[str | list[str]] = None,
+    fallback_alert_deliver: Optional[str] = None,  # update only; the CLI's lane, not in the tool schema
     catch_up: Optional[bool] = None,
     wrap_response: Optional[bool | str] = None,  # bool, or the tool's on / off / inherit
     session_id: Optional[str] = None,
