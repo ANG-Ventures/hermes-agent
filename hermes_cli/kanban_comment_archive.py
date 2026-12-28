@@ -1,0 +1,399 @@
+"""Move the comments of old closed cards that Linear does not hold off an enrolled board, to ``kanban-archive.db``.
+
+``hermes kanban comment-archive`` (t_9e527912). A board under the Linear recovery checkpoint refuses a raw writer's change
+to a comment, so the fleet retention job (hermes-home ``scripts/kanban-events-retention.py``, rule R8) cannot move them
+there. It calls this instead. A board that is not under the checkpoint is refused: there the job moves them itself.
+
+Which cards (:func:`eligible`): closed before the cutoff, no open child, in ``kanban_linear_out_excluded`` and outside the
+live cohort, and no id in Linear for the card or any comment of it. Every other card keeps every comment.
+
+The move of a batch is ONE write transaction of the board. Inside it the cards are chosen, their rows are committed to the
+archive and read back equal, and only then deleted. A crash leaves a spare copy, never a loss. No trigger is bypassed: the
+deletes run on a runtime connection, so the checkpoint's own triggers judge each of them. A ``checkpoint_as_of`` witness
+speaks only of cards in scope and stays clean; any other goes pending and the next ``linear-sync`` certifies the board
+again. Capture keeps a deleted comment in ``kanban_capture_retained`` and its queue entry for the sender. This card is
+never sent, so both go too: the text would otherwise stay in the file, and the entry would read as an unsent deletion.
+
+:data:`TABLE` on the board names, per card, the moved ids and one digest over their rows. What enters Linear's scope must
+be whole, so the runtime writes the comments back (:func:`bring_back`) in the transaction that reopens the card or links an
+open one below it, and refuses that by name when the archive does not hold them.
+
+A backup, a snapshot or an export of a board is whole: :func:`make_whole` writes the moved comments back into the copy, so
+no restore or import needs a second file. :func:`restore_refusal` is for the files that are not, a raw copy or one made
+while the archive could not be read: a board is not restored beside an archive without its comments, nor an archive over
+the one the board here needs.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import logging
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Optional
+
+from hermes_cli.kanban_archive_read import ARCHIVE_NAME, MOVED_TABLE as TABLE
+from hermes_cli.sqlite_safe_read import connect_tracked
+
+_log = logging.getLogger(__name__)
+BOARD_NAME = "kanban.db"
+MIN_DAYS = 14
+BATCH = 100              # cards in one write transaction
+ARCHIVE_WAIT_S = 5       # the board's write lock is held meanwhile
+
+
+class CommentsNotMoved(ValueError):
+    """Refused; the message says why and what to do."""
+
+
+def _has(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
+
+
+def _path(conn: sqlite3.Connection) -> Path:
+    return Path(next(r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"))
+
+
+# --- exact rows -------------------------------------------------------------------------------------------------------
+def _exact(raw: bytes) -> Any:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+
+
+def _rows(conn: sqlite3.Connection, sql: str, params: Iterable = ()) -> list[dict]:
+    """The rows as stored. A board connection reads undecodable text with U+FFFD in it; here such a cell is ``bytes``."""
+    was, conn.text_factory = conn.text_factory, _exact
+    try:
+        cur = conn.execute(sql, tuple(params))
+        names = [d[0] for d in cur.description]
+        return [dict(zip(names, tuple(row))) for row in cur.fetchall()]
+    finally:
+        conn.text_factory = was
+
+
+def _known(row: dict) -> dict:
+    """Without its NULLs: a column added to either file later changes nothing."""
+    return {k: v for k, v in row.items() if v is not None}
+
+
+def _digest(rows: Iterable[dict]) -> str:
+    return hashlib.sha256(json.dumps([_known(r) for r in sorted(rows, key=lambda r: r["id"])], sort_keys=True,
+                                     default=bytes.hex).encode("ascii")).hexdigest()
+
+
+# --- the archive file -------------------------------------------------------------------------------------------------
+@contextlib.contextmanager
+def _archive(path: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    if not write and not path.is_file():
+        raise CommentsNotMoved(f"{path} is missing")
+    conn = connect_tracked(f"{path.resolve().as_uri()}?mode={'rwc' if write else 'ro'}", tracking_path=path.resolve(),
+                           uri=True, timeout=ARCHIVE_WAIT_S, isolation_level=None)
+    try:
+        if write:
+            conn.execute("PRAGMA synchronous=FULL")   # on disk before the board lets go of its own
+        yield conn
+    finally:
+        conn.close()
+
+
+def _archived(arch: sqlite3.Connection, ids: list[int]) -> dict[int, dict]:
+    rows = _rows(arch, "SELECT * FROM task_comments WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)) \
+        if ids and _has(arch, "task_comments") else []
+    for row in rows:
+        row.pop("moved_at", None)
+    return {row["id"]: row for row in rows}
+
+
+def _store(arch: sqlite3.Connection, columns: list[str], rows: list[dict], now: int) -> None:
+    """Commit the rows in the layout of the retention job's own move, so its readers see them."""
+    arch.execute("BEGIN IMMEDIATE")
+    try:
+        arch.execute("CREATE TABLE IF NOT EXISTS task_comments (id INTEGER PRIMARY KEY, "
+                     f"{', '.join(c for c in columns if c != 'id')}, moved_at INTEGER NOT NULL)")
+        arch.execute("CREATE INDEX IF NOT EXISTS idx_task_comments_task ON task_comments(task_id)")
+        have = {r[1] for r in arch.execute("PRAGMA table_info(task_comments)")}
+        for column in columns:
+            if column not in have:
+                arch.execute(f"ALTER TABLE task_comments ADD COLUMN {column}")
+        arch.executemany(f"INSERT OR REPLACE INTO task_comments ({', '.join(columns)}, moved_at) "
+                         f"VALUES ({', '.join('?' * len(columns))}, ?)", [(*(r[c] for c in columns), now) for r in rows])
+        arch.execute("COMMIT")
+    except BaseException:
+        if arch.in_transaction:
+            arch.execute("ROLLBACK")
+        raise
+
+
+# --- what the board says it moved ---------------------------------------------------------------------------------------
+def moved(conn: sqlite3.Connection, cards: Optional[Iterable[str]] = None) -> dict[str, tuple[list[int], str]]:
+    """``{card: (comment ids, digest)}`` of the stored ``cards`` (None: of all) with moved comments."""
+    if not _has(conn, TABLE):
+        return {}
+    only, params = ("", ()) if cards is None else (" AND m.task_id IN (SELECT value FROM json_each(?))",
+                                                   (json.dumps(list(cards)),))
+    return {r[0]: (json.loads(r[1]), r[2]) for r in conn.execute(
+        f"SELECT m.task_id, m.ids, m.sha256 FROM {TABLE} m JOIN tasks t ON t.id = m.task_id WHERE 1{only}", params)}
+
+
+def _lost(arch: sqlite3.Connection, marks: dict[str, tuple[list[int], str]]) -> list[str]:
+    """The cards of ``marks`` whose comments the archive does not hold exactly."""
+    return sorted(card for card, (ids, sha256) in marks.items() if _digest(_archived(arch, ids).values()) != sha256)
+
+
+def unheld(board: Path, archive: Path) -> list[str]:
+    """The cards of the board file ``board`` with moved comments that the file ``archive`` does not hold exactly."""
+    with contextlib.closing(connect_tracked(f"{board.resolve().as_uri()}?mode=ro", tracking_path=board.resolve(),
+                                            uri=True)) as conn:
+        marks = moved(conn)
+    if not marks:
+        return []
+    try:
+        with _archive(archive) as arch:
+            return _lost(arch, marks)
+    except (CommentsNotMoved, sqlite3.Error):
+        return sorted(marks)
+
+
+def boards_first(names: Iterable[str]) -> list[str]:
+    """The order to restore files in: an archive is judged against the board that is beside it by then."""
+    return sorted(names, key=lambda name: Path(name).name == ARCHIVE_NAME)
+
+
+def bring_back_parents(conn: sqlite3.Connection, parents: Iterable[str], kind: str) -> None:
+    """:func:`bring_back` before a link of ``kind`` to ``parents``: one that waits on them takes them into the scope."""
+    from hermes_cli.kanban_db import GATING_LINK_KINDS
+
+    if kind in GATING_LINK_KINDS:
+        bring_back(conn, parents)
+
+
+def bring_back(conn: sqlite3.Connection, cards: Optional[Iterable[str]], *, archive: Optional[Path] = None) -> list[str]:
+    """Write the moved comments of ``cards`` and of every card they require (None: of all) back, exactly, inside the
+    caller's write transaction and before its own statement. Nothing is written when one of them cannot be."""
+    if not _has(conn, TABLE):
+        return []
+    if cards is not None:
+        from hermes_cli.kanban_db_capture import linear_required_by
+
+        marks = moved(conn, {c for card in cards for c in linear_required_by(conn, card)})
+    else:
+        marks = moved(conn)
+    if not marks:
+        return []
+    path = archive or _path(conn).with_name(ARCHIVE_NAME)
+    try:
+        with _archive(path) as arch:
+            lost, rows = _lost(arch, marks), [r for ids, _ in marks.values() for r in _archived(arch, ids).values()]
+    except (CommentsNotMoved, sqlite3.Error) as exc:
+        raise CommentsNotMoved(f"the comments of {_names(marks)} were moved to {ARCHIVE_NAME}, which cannot be read "
+                               f"({exc}): put that file back beside the board, then try again") from exc
+    if lost:
+        raise CommentsNotMoved(f"the comments of {_names(lost)} were moved to {path}, which no longer holds them as they "
+                               "were: put the right file back from a backup, then try again")
+    here = dict(conn.execute("SELECT id, task_id FROM task_comments WHERE id IN (SELECT value FROM json_each(?))",
+                             (json.dumps([r["id"] for r in rows]),)).fetchall())
+    if used := sorted({r["task_id"] for r in rows if here.get(r["id"], r["task_id"]) != r["task_id"]}):
+        raise CommentsNotMoved(f"a moved comment of {_names(used)} has the id of another card's comment on this board")
+    known = [r[1] for r in conn.execute("PRAGMA main.table_info(task_comments)")]
+    for row in rows:
+        if row["id"] not in here:   # one that is on the board already is the newer
+            cells = {k: v for k, v in _known(row).items() if k in known}
+            conn.execute(f"INSERT INTO task_comments ({', '.join(cells)}) VALUES ({', '.join('?' * len(cells))})",
+                         tuple(cells.values()))
+    conn.executemany(f"DELETE FROM {TABLE} WHERE task_id = ?", [(card,) for card in marks])
+    return sorted(marks)
+
+
+def make_whole(copy: Path, archive: Path) -> None:
+    """Write the moved comments back into ``copy``, a board file nobody uses yet. It keeps the revision it was copied at:
+    the checkpoint knows a restored older file by it."""
+    with contextlib.closing(connect_tracked(copy, isolation_level=None)) as conn:
+        if not moved(conn):
+            return
+        conn.create_function("hermes_linear_checkpoint_dirty", 2, lambda *_: 1)   # no witness speaks of a copy
+        conn.execute("BEGIN IMMEDIATE")
+        captured = _has(conn, "kanban_capture_meta")
+        revision = conn.execute("SELECT MAX(revision) FROM kanban_capture_meta").fetchone()[0] if captured else None
+        bring_back(conn, None, archive=archive)   # on a refusal the close rolls back
+        if revision is not None:
+            conn.execute("UPDATE kanban_capture_meta SET revision = ?", (revision,))
+            conn.execute("UPDATE kanban_capture_dirty SET generation = ? WHERE generation > ?", (revision, revision))
+        conn.execute("COMMIT")
+
+
+def whole_copy(source: Path, copy: Path) -> bool:
+    """:func:`make_whole` for a backup of any database. One whose archive cannot be read is kept as it is, and said."""
+    if source.name == BOARD_NAME:
+        try:
+            make_whole(copy, source.with_name(ARCHIVE_NAME))
+        except (CommentsNotMoved, sqlite3.Error) as exc:
+            print(f"  ⚠ Backup: {source} was copied WITHOUT its moved comments: {exc}")
+            _log.error("backup of %s lacks its moved comments: %s", source, exc)
+    return True
+
+
+def restore_refusal(src: Path, dst: Path) -> str:
+    """Why the file ``src`` may not be restored as ``dst``; '' when it may."""
+    try:
+        if dst.name == BOARD_NAME and (lost := unheld(src, dst.with_name(ARCHIVE_NAME))):
+            return (f"it lacks the comments of {_names(lost)}, which were moved to {ARCHIVE_NAME}, and the one in "
+                    f"{dst.parent} does not hold them: put the right {ARCHIVE_NAME} there first")
+        board = dst.with_name(BOARD_NAME)
+        if dst.name == ARCHIVE_NAME and dst.is_file() and board.is_file() and (
+                lost := sorted(set(unheld(board, src)) - set(unheld(board, dst)))):
+            return f"it lacks the comments of {_names(lost)}, which the {ARCHIVE_NAME} here holds for the board beside it"
+    except sqlite3.Error as exc:
+        return f"cannot tell which of its comments were moved: {exc}"
+    return ""
+
+
+def _names(cards: Iterable[str]) -> str:
+    cards = sorted(cards)
+    return ", ".join(cards[:5]) + (f" and {len(cards) - 5} more" if len(cards) > 5 else "")
+
+
+# --- which cards --------------------------------------------------------------------------------------------------------
+_IN_LINEAR = ("kanban_linear_out_sent", "kanban_linear_out_confirmed")
+_NEEDED = (*_IN_LINEAR, "kanban_linear_out_excluded", "kanban_capture_dirty", "kanban_capture_retained")
+
+
+def eligible(conn: sqlite3.Connection, before: int, cards: Optional[list[str]] = None) -> list[str]:
+    """The cards of ``cards`` (None: of the board) whose comments may move, on the caller's snapshot."""
+    from hermes_cli import kanban_db_capture as cap
+
+    if missing := [name for name in _NEEDED if not _has(conn, name)]:
+        raise CommentsNotMoved(f"the board has no {', '.join(missing)}: cannot tell which cards Linear holds")
+    closed = ", ".join(repr(s) for s in cap._LINEAR_INACTIVE)
+    held = [f"SELECT 1 FROM {t} s WHERE s.kind = 'card' AND s.key = t.id" for t in _IN_LINEAR]
+    held += [f"SELECT 1 FROM task_comments c JOIN {t} s ON s.kind = 'comment' AND s.key = CAST(c.id AS TEXT) "
+             "WHERE c.task_id = t.id" for t in _IN_LINEAR]
+    if _has(conn, "linear_in_comments"):
+        held.append("SELECT 1 FROM linear_in_comments i WHERE i.task_id = t.id")
+    sql = (f"SELECT t.id FROM tasks t JOIN kanban_linear_out_excluded x ON x.card = t.id WHERE t.status IN ({closed}) "
+           "AND typeof(t.completed_at) = 'integer' AND t.completed_at < ? "
+           "AND EXISTS (SELECT 1 FROM task_comments c WHERE c.task_id = t.id) "
+           "AND NOT EXISTS (SELECT 1 FROM task_links l JOIN tasks o ON o.id = l.child_id "
+           f"WHERE l.parent_id = t.id AND o.status NOT IN ({closed}))"
+           + "".join(f" AND NOT EXISTS ({one})" for one in held))
+    if cards is None:
+        out = cap.linear_excluded_cards(conn)
+        return [r[0] for r in conn.execute(sql + " ORDER BY t.id", (before,)) if r[0] in out]
+    found = [r[0] for r in conn.execute(sql + " AND t.id IN (SELECT value FROM json_each(?)) ORDER BY t.id",
+                                        (before, json.dumps(cards)))]
+    return [card for card in found if not cap.linear_card_included(conn, card)]
+
+
+# --- the move ----------------------------------------------------------------------------------------------------------
+def _checked(conn: sqlite3.Connection, before: int, now: int) -> None:
+    from hermes_cli import kanban_linear_checkpoint as cp
+
+    if before > now - MIN_DAYS * 86400:
+        raise CommentsNotMoved(f"only cards closed at least {MIN_DAYS} days ago")
+    if not cp._present(conn):
+        raise CommentsNotMoved("this board is not under the Linear recovery checkpoint; the retention job moves its comments")
+    try:
+        cp._guard_intact(conn)
+    except cp.CheckpointError as exc:
+        raise CommentsNotMoved(str(exc)) from exc
+
+
+def _move_batch(conn: sqlite3.Connection, arch: sqlite3.Connection, cards: list[str], before: int, now: int) -> dict:
+    """Inside the board's write transaction."""
+    by_card: dict[str, list[dict]] = {}
+    for row in _rows(conn, "SELECT * FROM task_comments WHERE task_id IN (SELECT value FROM json_each(?)) ORDER BY id",
+                     (json.dumps(eligible(conn, before, cards)),)):
+        by_card.setdefault(str(row["task_id"]), []).append(row)
+    marks = moved(conn, by_card)
+    there = _archived(arch, [r["id"] for rows in by_card.values() for r in rows])
+    skipped = dict.fromkeys(_lost(arch, marks), "the archive no longer holds its earlier comments as they were")
+    for card, rows in by_card.items():
+        counted = set(marks.get(card, ([], ""))[0])
+        if any(isinstance(v, bytes) for r in rows for v in r.values()):
+            skipped[card] = "a comment is not exact text"
+        elif any((old := there.get(r["id"])) and (old["task_id"] != card or (
+                r["id"] in counted and _known(old) != _known(r))) for r in rows):
+            skipped[card] = "the archive has another comment under one of its ids"   # maybe the only copy of that one
+    rows = [r for card, mine in by_card.items() if card not in skipped for r in mine]
+    if rows:
+        _store(arch, list(rows[0]), rows, now)
+        if {k: _known(v) for k, v in _archived(arch, [r["id"] for r in rows]).items()} != {r["id"]: _known(r) for r in rows}:
+            raise CommentsNotMoved("the archive did not read back what was written to it; nothing of this batch was moved")
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {TABLE} (task_id TEXT PRIMARY KEY, ids TEXT NOT NULL, "
+                     "sha256 TEXT NOT NULL, moved_at INTEGER NOT NULL)")
+        gone = json.dumps([r["id"] for r in rows])
+        conn.execute("DELETE FROM task_comments WHERE id IN (SELECT value FROM json_each(?))", (gone,))
+        conn.execute("DELETE FROM kanban_capture_retained WHERE comment_id IN (SELECT value FROM json_each(?))", (gone,))
+        conn.execute("DELETE FROM kanban_capture_dirty WHERE kind = 'comment' AND key IN "
+                     "(SELECT CAST(value AS TEXT) FROM json_each(?))", (gone,))
+        for card in by_card.keys() - skipped.keys():
+            ids = sorted({*marks.get(card, ([], ""))[0], *(r["id"] for r in by_card[card])})
+            conn.execute(f"INSERT OR REPLACE INTO {TABLE} VALUES (?, ?, ?, ?)",
+                         (card, json.dumps(ids, separators=(",", ":")), _digest(_archived(arch, ids).values()), now))
+    return {"cards": len(by_card) - len(skipped), "comments": len(rows), "skipped": skipped,
+            "bytes": sum(len(str(r["body"]).encode()) for r in rows)}
+
+
+def move(conn: sqlite3.Connection, before: int, *, batch: int = BATCH, now: Optional[int] = None) -> dict[str, Any]:
+    """Move the comments of every eligible card closed before ``before``, ``batch`` cards in one write transaction."""
+    from hermes_cli import kanban_db as kb
+
+    now = int(time.time()) if now is None else now
+    _checked(conn, before, now)
+    todo = eligible(conn, before)
+    out: dict[str, Any] = {"eligible": len(todo), "cards": 0, "comments": 0, "bytes": 0, "skipped": {}}
+    if todo:
+        with _archive(_path(conn).with_name(ARCHIVE_NAME), write=True) as arch:
+            for i in range(0, len(todo), batch):
+                with kb.write_txn(conn):
+                    done = _move_batch(conn, arch, todo[i:i + batch], before, now)
+                out["skipped"].update(done.pop("skipped"))
+                for key, n in done.items():
+                    out[key] += n
+    return out
+
+
+# --- the verb ----------------------------------------------------------------------------------------------------------
+def setup_parser(p) -> None:
+    sub = p.add_subparsers(dest="ca_action", required=True)
+    run = sub.add_parser("run", help="Move them, and print the counts as JSON")
+    run.add_argument("--closed-before", type=int, required=True, metavar="EPOCH",
+                     help=f"Only cards closed before this time, at least {MIN_DAYS} days ago")
+    run.add_argument("--dry-run", action="store_true", help="Only count them")
+    back = sub.add_parser("restore", help="Write moved comments back to the board, exactly as they were")
+    back.add_argument("task_ids", nargs="*", metavar="CARD")
+    back.add_argument("--all", action="store_true", help="Of every card")
+    for q in (run, back):
+        q.add_argument("--db", metavar="PATH", help="Refuse unless this is the board's file")
+
+
+def verb(args) -> int:
+    from hermes_cli import kanban as kc, kanban_db as kb, kanban_db_connect as kbc
+
+    if refusal := kc._web_chat_child_refusal("comment-archive"):
+        return kc._err(refusal)
+    try:
+        with kbc.connect_closing() as conn:
+            path = _path(conn)
+            if args.db and Path(args.db).resolve() != path.resolve():
+                raise CommentsNotMoved(f"the board here is {path}, not {args.db}")
+            if args.ca_action == "restore":
+                if bool(args.task_ids) == args.all:
+                    return kc._err("kanban: comment-archive restore: name cards, or --all", 2)
+                with kb.write_txn(conn):
+                    got: Any = {"restored": bring_back(conn, args.task_ids or None)}
+            elif args.dry_run:
+                _checked(conn, args.closed_before, int(time.time()))
+                cards = eligible(conn, args.closed_before)
+                got = {"eligible": len(cards), "comments": conn.execute(
+                    "SELECT COUNT(*) FROM task_comments WHERE task_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(cards),)).fetchone()[0]}
+            else:
+                got = move(conn, args.closed_before)
+    except (CommentsNotMoved, OSError, sqlite3.Error) as exc:
+        return kc._err(f"kanban: comment-archive: {exc}", 2)
+    print(json.dumps({"db": str(path), **got}))
+    return 0

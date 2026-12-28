@@ -715,7 +715,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "archive", "dispatch", "admit", "studio-override", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review", "sendback",
-    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret", "records",
+    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret", "records", "comment-archive",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -6307,7 +6307,7 @@ _HANDLERS = {
     "linear-unenrol": _cmd_linear_unenrol, "linear-release": _cmd_linear_release,
     "linear-watch": _lazy_handler("hermes_cli.kanban_linear_watch", "verb"),
     "linear-secrets": _cmd_linear_secrets, "linear-release-secret": _cmd_linear_release_secret,
-    "records": _cmd_records,
+    "records": _cmd_records, "comment-archive": _lazy_handler("hermes_cli.kanban_comment_archive", "verb"),
 }
 
 
@@ -6341,7 +6341,7 @@ Read-only commands are safe while an agent is running.\
 # Verbs a chat surface may not run (Apollo ruling, t_af2197c9): the board-wide dispatch pause and the board-wide
 # Linear operator verbs (t_87c7b92b) run from a shell, or from chat only by a sender on the gateway's admin list.
 _CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume", "linear-sync", "linear-watch", "records",
-                                      "linear-unenrol", "linear-release", "linear-secrets", "linear-release-secret"})
+                                      "linear-unenrol", "linear-release", "linear-secrets", "linear-release-secret", "comment-archive"})
 
 
 def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from") -> str:

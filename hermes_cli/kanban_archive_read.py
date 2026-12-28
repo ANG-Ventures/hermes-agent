@@ -10,14 +10,24 @@ live first (t_589fb988).
 """
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 
 ARCHIVE_NAME = "kanban-archive.db"
+MOVED_TABLE = "kanban_comments_moved"   # on the board: what kanban_comment_archive moved here, per card
 _COMMENT_COLS = ("id", "author", "body", "created_at", "run_id")
 _RUN_COLS = ("id", "profile", "status", "outcome", "summary", "error", "started_at", "ended_at")
+
+
+def _moved_ids(conn: sqlite3.Connection, task_id: str) -> set[int]:
+    """The comments of the card that ``kanban_comment_archive`` moved: the archive must have each of them."""
+    if not conn.execute("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?", (MOVED_TABLE,)).fetchone():
+        return set()
+    row = conn.execute(f"SELECT ids FROM main.{MOVED_TABLE} WHERE task_id = ?", (task_id,)).fetchone()
+    return set(json.loads(row[0])) if row else set()
 
 
 def _archive_path(conn: sqlite3.Connection) -> Path | None:
@@ -56,16 +66,18 @@ def archived_rows(conn: sqlite3.Connection, task_id: str, *, state_type: str | N
         raise ValueError("state_type and state_name must both be set or both omitted")
     if state_type is not None and state_type not in ("status", "outcome"):
         raise ValueError("state_type must be 'status' or 'outcome'")
-    path = _archive_path(conn)
+    path, moved = _archive_path(conn), _moved_ids(conn, task_id)
     if path is None or not path.exists():   # only MISSING is absent; a dir/non-file must fail (t_78dbef10)
-        return {"comments": [], "runs": []}
+        return {"comments": [], "runs": [], **({"error": _missing(moved)} if moved else {})}
     run_where, run_params = ("", ()) if state_type is None else (" AND %s = ?" % state_type, (state_name,))
     arch = None
     try:
         arch = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=_TIMEOUT_S)
         live_c, live_r = set(live_comment_ids), set(live_run_ids)
-        return {"comments": [c for c in _rows(arch, "task_comments", _COMMENT_COLS, task_id, "created_at, id")
-                             if c["id"] not in live_c],
+        comments = _rows(arch, "task_comments", _COMMENT_COLS, task_id, "created_at, id")
+        gone = moved - live_c - {c["id"] for c in comments}
+        return {"comments": [c for c in comments if c["id"] not in live_c],
+                **({"error": _missing(gone)} if gone else {}),
                 "runs": [r for r in _rows(arch, "task_runs", _RUN_COLS, task_id, "started_at, id", run_where,
                                           run_params) if r["id"] not in live_r]}
     except sqlite3.Error as exc:
@@ -73,6 +85,10 @@ def archived_rows(conn: sqlite3.Connection, task_id: str, *, state_type: str | N
     finally:
         if arch is not None:
             arch.close()
+
+
+def _missing(ids: set[int]) -> str:
+    return "%d moved comment(s) are not in %s" % (len(ids), ARCHIVE_NAME)
 
 
 class ArchiveUnreadable(RuntimeError):
@@ -95,19 +111,24 @@ def full_rows(conn: sqlite3.Connection, table: str, task_id: str, *, live_ids=()
     For readers that build ``Run``/``Comment`` objects from archived rows (worker context, t_589fb988). Read
     live first and pass the live ids: an archived row whose id is still live is dropped, so the live copy
     always wins. No archive file / no such table = ``[]``; an unreadable archive raises ``ArchiveUnreadable``."""
+    live = set(live_ids)
+    moved = _moved_ids(conn, task_id) - live if table == "task_comments" else set()
     arch = _connect_ro(conn)
     if arch is None:
+        if moved:
+            raise ArchiveUnreadable(_missing(moved))
         return []
     try:
         have = {r[1] for r in arch.execute("PRAGMA table_info(%s)" % table)}
-        if not have:
+        if not have and not moved:
             return []
         cols = [r[1] for r in conn.execute("PRAGMA main.table_info(%s)" % table)]
         sel = ", ".join(c if c in have else "NULL AS %s" % c for c in cols)
-        live = set(live_ids)
-        return [row for row in (dict(zip(cols, r)) for r in arch.execute(
-            "SELECT %s FROM %s WHERE task_id = ? ORDER BY id" % (sel, table), (task_id,)))
-            if row.get("id") not in live]
+        rows = [dict(zip(cols, r)) for r in arch.execute(
+            "SELECT %s FROM %s WHERE task_id = ? ORDER BY id" % (sel, table), (task_id,))]
+        if gone := moved - {row.get("id") for row in rows}:
+            raise ArchiveUnreadable(_missing(gone))
+        return [row for row in rows if row.get("id") not in live]
     except sqlite3.Error as exc:
         raise ArchiveUnreadable("%s: %s: %s" % (ARCHIVE_NAME, type(exc).__name__, exc)) from exc
     finally:

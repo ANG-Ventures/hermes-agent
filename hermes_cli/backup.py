@@ -40,6 +40,7 @@ from hermes_cli.import_record import protected_destination, record_plain_restore
 from hermes_cli.home_data_layout import (
     BRIDGE_LOG_PARTS, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, PROFILE_HISTORY_STORES, PROVIDER_PLUGIN_SNAPSHOT_PARTS,
     SECRET_CACHE_FILES, external_lands_on_proxy_token, is_proxy_token_path, profile_root_entry)
+from hermes_cli.kanban_comment_archive import boards_first, whole_copy
 from hermes_cli.sizefmt import format_bytes as _format_size
 
 from hermes_cli.backup_restore import (
@@ -778,10 +779,9 @@ def _checkout_clean_tracked(checkout: Path, rel_parts: tuple) -> Optional[frozen
 # --- SQLite safe copy ---
 
 def _snapshot_db(src: Path, dst: Path) -> bool:
-    """WAL-safe snapshot of the database *src* into *dst*: a store file through its store admin, any other database
-    with ``_safe_copy_db``; False, with *dst* removed, when none can be made."""
+    """WAL-safe snapshot of *src* into *dst*, a board with its moved comments; False, *dst* removed, when none can be made."""
     if not _is_store_file(src):
-        return _safe_copy_db(src, dst)
+        return _safe_copy_db(src, dst) and whole_copy(src, dst)
     admin = open_store_admin(src)
     return not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
 
@@ -1571,7 +1571,7 @@ def _import_members_exclusive(
     new_file_mode = _default_new_file_mode()
     live_here = set(unchecked_records) | _records_of_live_profiles(members, prefix, hermes_root)  # pre-flight's stay skipped
 
-    for member in members:
+    for member in boards_first(members):
         # ``_external/`` provider state restores home-relative (e.g. ~/.honcho/config.json), NOT under HERMES_HOME.
         if member.startswith(_EXTERNAL_PREFIX):
             if not member[len(_EXTERNAL_PREFIX):]:
@@ -2339,7 +2339,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                                                    root=snap_dir))
             except (store_pair.PairRefused, OSError, RuntimeError) as exc:
                 logger.error("Failed to restore the cron store pair from %s: %s", snapshot_id, exc)
-        for rel in files:
+        for rel in boards_first(files):
             if rel in (_CRON_JOBS_REL, _CRON_RUNTIME_REL) or is_session_file(rel):
                 continue  # session files: after state.db, below
             entry = _entry_paths(rel)
