@@ -131,13 +131,16 @@ NAMES = (lambda ids: (503, {"detail": "not answered: X", "changed": ids[:1], "un
 SILENT = (lambda ids: (None, None))
 
 
-@pytest.mark.parametrize("answer, hidden, unknown", [(NAMES, 1, 1), (SILENT, 0, 3), (lambda ids: (502, {}), 0, 3), (lambda ids: (503, {}), 0, 3)])
+@pytest.mark.parametrize("answer, hidden, unknown", [(NAMES, 1, 1), (SILENT, 0, 3), (lambda ids: (502, {}), 0, 3), (lambda ids: (503, {}), 0, 3),
+                                                     (lambda ids: (200, {}), 0, 3), (lambda ids: (503, {"changed": [], "unknown": ids[:2]}), 0, 2)])
 def test_a_forget_that_fails_in_the_route_is_reported_and_not_undone(stores, make, monkeypatch, answer, hidden, unknown):
     _, hs, _ = stores
     hs.retain({"document_id": "d", "content": "one\ntwo\nthree"})
     p, ids = make("hindsight"), [f"fact:{k}" for k in hs.facts]
     mend = _breaks(hs, monkeypatch, answer)
-    row, = _call(p, "memory_forget", memory_id="d")["results"]
+    out = _call(p, "memory_forget", memory_id="d")
+    row, = out["results"]
+    assert hidden or "may NOT have been applied" in out["error"]   # two are hidden
     assert row["outcome"] == ("partial" if hidden else "fail") and row.get("facts_hidden", []) == ids[:hidden]
     assert row["facts_unknown"] == ids[hidden:hidden + unknown] and row.get("facts_not_hidden", []) == ids[hidden + unknown:]
     assert hs.live("d") == ["three"] and "PATCH" not in _asked(hs)
@@ -167,7 +170,41 @@ def test_a_restore_that_fails_in_the_route_names_what_is_back(stores, make, monk
     assert _call(p, "memory_forget", memory_id="d", restore=True)["facts_restored"] == ids[2:] and len(hs.live("d")) == 3
 
 
-@pytest.mark.parametrize("answer", [NAMES, SILENT, lambda ids: (502, {})])
+@pytest.mark.parametrize("answer, said", [(SILENT, "may NOT have been"), (lambda ids: (503, {}), "may NOT have been"), (lambda ids: (200, {}), "may NOT have been"),
+                                          (lambda ids: (503, {"changed": [], "unknown": ids[:1]}), "may NOT have been"),
+                                          (lambda ids: (503, {"changed": [], "unknown": []}), "was NOT applied"), (NAMES, "a PART")])
+def test_a_restore_that_fails_in_the_route_does_not_say_that_nothing_was_done(stores, make, monkeypatch, answer, said):
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "one\ntwo\nthree"})
+    p = make("hindsight")
+    _call(p, "memory_forget", memory_id="d")
+    _breaks(hs, monkeypatch, answer)
+    assert said in _call(p, "memory_forget", memory_id="d", restore=True)["error"]
+
+
+def test_a_route_without_the_note_field_forgets_as_before(stores, make, monkeypatch):
+    """mem0-selfhost-deploy a1583b2d. A forget without a reason has words too: the tool's own."""
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "one\ntwo"})
+    real = hs.retire
+    monkeypatch.setattr(hs, "retire", lambda body: (400, {"detail": "1 fields that this route does not read"}) if "note" in body else real(body))
+    row, = _call(make("hindsight"), "memory_forget", memory_id="d")["results"]
+    assert (row["outcome"], row["facts"], hs.live("d")) == ("forgotten", 2, []) and _reasons(hs) == {"[FORGOTTEN] superseded"}
+    assert _asked(hs)[1:] == ["PATCH"] * 2
+
+
+def test_a_correction_is_not_taken_back_fact_by_fact_from_a_store_that_is_down(stores, make, monkeypatch, caplog):
+    _, hs, _ = stores
+    _save(hs, "old", "a one", "b two", "c three", text="what was typed")
+    p, ids = make("hindsight", supersedes_retires=True), list(hs.facts)
+    _breaks(hs, monkeypatch, SILENT)
+    real = hs.handle
+    monkeypatch.setattr(hs, "handle", lambda method, *a: (None, None) if method == "PATCH" else real(method, *a))
+    assert "hiding it failed" in p.remember(NEW, supersedes="what was typed")["not_retired"]
+    assert _asked(hs)[1:] == ["PATCH"] and all(i in caplog.text for i in ids)
+
+
+@pytest.mark.parametrize("answer", [NAMES, SILENT, lambda ids: (502, {}), lambda ids: (200, {})])
 def test_a_correction_that_fails_in_the_route_is_taken_back(stores, make, monkeypatch, answer):
     """Fact by fact: the route's restore would also bring back what was forgotten before."""
     _, hs, _ = stores

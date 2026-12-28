@@ -248,6 +248,8 @@ class HindsightClient(_DirectRestMem0Client):
                 error = RuntimeError(f"Hindsight {method} failed: HTTP {e.code} {e.reason}")
                 if e.code == 503 and all(isinstance(self._answer(e).get(k), list) for k in ("changed", "unknown")):   # /ext/fleet/retire
                     error.moved = {k: self._answer(e)[k] for k in ("changed", "unknown")}   # ty: ignore[unresolved-attribute]
+                # A version of the route from before ``note``: it did nothing.
+                error.no_route = e.code == 400 and self._detail(e).endswith(" that this route does not read")   # ty: ignore[unresolved-attribute]
             error.rejected = 300 <= e.code < 500 and e.code != 408   # answered, and nothing was done
             raise error from None
 
@@ -550,22 +552,32 @@ class HindsightClient(_DirectRestMem0Client):
 
     def _retire_route(self, doc: str, facts: List[dict], answer: str, **body) -> Optional[List[str]]:
         """``POST /ext/fleet/retire`` (hindsight/ext/fleet_ops.py): the ids it moved. None when it moved nothing and the facts are
-        to be changed one by one: the store has no such route now (its switch can turn at any time, so every call asks), or
-        the document or one of the facts is gone. An error has ``facts``, as ``_split`` gives them."""
+        to be changed one by one: the store has no such route now, or one that takes no ``note`` (either can change at any
+        time, so every call asks), or the document or one of the facts is gone. An error has ``facts``, as ``_split`` gives them."""
         try:
             done = self._request("POST", "/ext/fleet/retire", body={"bank_id": self.bank, "document_id": doc, **body},
                                  missing_ok=True, timeout=_RETIRE_TIMEOUT_S)
+            return None if done is None else list(done[answer])
         except Exception as e:
             if getattr(e, "no_route", False):
                 return None
             moved = getattr(e, "moved", None)
             if moved is None:
-                e.facts = self._split(facts, [], 0, e, restore=True, asked=len(facts))   # ty: ignore[unresolved-attribute]
+                split = self._split(facts, [], 0, e, restore=True, asked=len(facts))
             else:
                 rest = [f["id"] for f in facts if f["id"] not in moved["changed"] + moved["unknown"]]
-                e.facts = {k: [f"{_FACT}{i}" for i in ids] for k, ids in {**moved, "unchanged": rest}.items()}   # ty: ignore[unresolved-attribute]
-            raise
-        return None if done is None else done[answer]
+                split = {k: [f"{_FACT}{i}" for i in ids] for k, ids in {**moved, "unchanged": rest}.items()}
+            if moved["unknown"] if moved else not self._never_done(e):
+                # Without the store's words: "503" or "connection reset" would be told to the caller as "was NOT applied".
+                logger.warning("hindsight: no clear answer from the retire route: %s", e)
+                e = RuntimeError("Hindsight POST failed: no clear answer")
+            e.facts = split   # ty: ignore[unresolved-attribute]
+            raise e
+
+    @staticmethod
+    def _never_done(e: Exception) -> bool:
+        """The store refused it, or the connection was never made."""
+        return getattr(e, "rejected", False) or isinstance(getattr(e.__cause__, "reason", None), (ConnectionRefusedError, socket.gaierror))
 
     @staticmethod
     def _split(facts: List[dict], changed: List[dict], at: int, e: Exception, *, restore: bool, asked: int = 1) -> Dict[str, List[str]]:
@@ -574,10 +586,8 @@ class HindsightClient(_DirectRestMem0Client):
         named several). For a ``restore`` only a refusal by the store or a connection that was never made proves that it did
         not: a live fact called not restored stays live."""
         from .capture_drain import _classify_add_error, _status_from_msg
-        refused = getattr(e, "rejected", False)
-        if restore:
-            refused = refused or isinstance(getattr(e.__cause__, "reason", None), (ConnectionRefusedError, socket.gaierror))
-        else:
+        refused = HindsightClient._never_done(e)
+        if not restore:
             refused = refused or _classify_add_error(e) == "not_sent" or _status_from_msg(str(e).lower()) == 503
 
         def ids(fs):
@@ -805,12 +815,13 @@ class HindsightClient(_DirectRestMem0Client):
             hidden = self._hide(facts, successor=by)
         except Exception as e:
             # Not the route's own restore: that brings back whatever a forget ever hid in this document.
-            split = e.facts   # ty: ignore[unresolved-attribute]
-            for i in split["changed"] + split["unknown"]:
-                try:
-                    self._set_state({"id": i.removeprefix(_FACT)}, {"state": "valid"})
-                except Exception:
-                    logger.exception("hindsight: a fact may stay hidden after a failed correction")
+            back = e.facts["changed"] + e.facts["unknown"]   # ty: ignore[unresolved-attribute]
+            try:
+                while back:
+                    self._set_state({"id": back[0].removeprefix(_FACT)}, {"state": "valid"})
+                    back.pop(0)
+            except Exception:   # the store is down: hundreds of facts would each wait for their own timeout
+                logger.exception("hindsight: these facts may stay hidden after a failed correction: %s", ", ".join(back))
             raise
         if hidden is not None:
             return len(hidden)
