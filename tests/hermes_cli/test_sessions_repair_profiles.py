@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from argparse import Namespace
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -728,6 +729,40 @@ def test_a_child_in_a_file_of_its_own_keeps_its_parent_in_the_source(homes, monk
         assert session_row(acme, "kid")["parent_session_id"] == "par"
     finally:
         acme.close()
+
+
+def test_a_child_in_a_file_given_another_parent_during_the_copy_keeps_that_parent(homes, monkeypatch):
+    """Prism 6808dfac0924: the refused child's parent was read once, before the copy. Given another parent while
+    the rows were copied, the child lost its link when that parent's source row was deleted."""
+    from persistence_assembly import open_profile_repair
+    from hermes_cli import sessions_repair_profiles as repair
+
+    monkeypatch.setattr("hermes_cli.sessions_cmd_repair_profiles.default_snapshot", lambda store: "snap")
+    root = _store(homes["default"])
+    try:
+        for sid in ("par1", "par2"):
+            _session(root, sid, f"agent:acme:telegram:dm:{sid}", profile="acme")
+        _session(root, "kid", "agent:acme:telegram:dm:par1", profile="acme", parent="par1")
+    finally:
+        root.close()
+    door = open_profile_repair(profile_scope(home=homes["default"]), read_only=False)
+    door.prepare_session_files()
+    door.heat_session("kid")
+    ordered = repair._parents_first
+
+    def reparent_then(payloads):
+        with closing(sqlite3.connect(homes["default"] / "state.db")) as conn:
+            conn.execute("UPDATE sessions SET parent_session_id = 'par2' WHERE id = 'kid'")
+            conn.commit()
+        return ordered(payloads)
+
+    monkeypatch.setattr(repair, "_parents_first", reparent_then)
+    _run(apply=True)
+    root = _store(homes["default"])
+    try:
+        assert session_row(root, "kid")["parent_session_id"] == "par2" and session_row(root, "par2") is not None
+    finally:
+        root.close()
 
 
 def _admit(path: Path, sid: str, status: str) -> None:

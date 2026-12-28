@@ -206,6 +206,26 @@ def test_a_never_active_prune_leaves_a_session_whose_rows_are_in_its_file(real, 
     assert _shards(home) == ["fresh.db"] and door.fold_session("fresh").status == "folded"
 
 
+def test_a_never_active_prune_leaves_a_parent_whose_delegate_child_is_in_its_file(real, tmp_path):
+    """Prism a10d7aaa3326: the prune looked at the keyed session alone, and its delete takes the delegate children
+    along: a child in a file of its own was given up and its transcript trashed."""
+    home, store, door = real
+    seed_session(store, "parent", "telegram", session_key="agent:main:telegram:dm:101")
+    seed_session(store, "child", "telegram")
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        conn.execute("UPDATE sessions SET started_at = 1.0 WHERE id = 'parent'")
+        conn.execute("UPDATE sessions SET parent_session_id = 'parent', model_config = ? WHERE id = 'child'",
+                     ('{"_delegate_from": "parent"}',))
+        conn.commit()
+    assert [row.session_id for row in store.routing.never_active_keyed_sessions(older_than_days=30)] == ["parent"]
+    door.heat_session("child")
+    with closing(sqlite3.connect(session_file.path_for(home, "child"))) as conn:
+        conn.execute(INSERT.replace("'one'", "'child'"), ("only in the file", "u1"))
+        conn.commit()
+    assert store.routing.prune_never_active(older_than_days=30, media_root=str(tmp_path)).sessions_deleted == 0
+    assert _shards(home) == ["child.db"] and door.fold_session("child").status == "folded"
+
+
 def test_a_delete_from_a_dashboard_with_no_gateway_moves_the_file_too(real, monkeypatch):
     """Prism 3db06dba837c: the standalone dashboard runs the same ``session.mutate`` and only fired the hook."""
     from gateway.owner_identity import host_owner_subject
