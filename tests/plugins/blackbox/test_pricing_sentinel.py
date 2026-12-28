@@ -526,5 +526,20 @@ def test_alert_message_carries_model_provider_and_card():
     assert "rate ingestion needed" in text.lower()
 
 
+def test_alert_names_the_host_and_store_that_hold_the_turn(monkeypatch):
+    # A pool worker's turn is in its own run home: without this the reader looks in the Studio's db.
+    monkeypatch.setattr(sentinel.socket, "gethostname", lambda: "pool-host-7")
+    text = sentinel.render_alert("fable", "claude-alr")
+    assert f"Recorded on: pool-host-7 {store._db_path()}" in text
+
+
+def test_alert_still_renders_when_the_store_path_fails(monkeypatch):
+    def boom():
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(store, "_db_path", boom)
+    assert "Recorded on: unknown" in sentinel.render_alert("fable", "claude-alr")
+
+
 def test_alerts_channel_is_pinned():
     assert sentinel.ALERTS_CHANNEL_ID == "1480528231286181948"

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -100,12 +101,23 @@ def _notify_script() -> Optional[Path]:
     return None
 
 
+def _recorded_on() -> str:
+    """``<host> <turns.db path>``: a worker's store lives on its pool host, not the Studio."""
+    try:
+        from plugins.blackbox import store
+
+        return f"{socket.gethostname()} {store._db_path()}"
+    except Exception:
+        return "unknown"
+
+
 def render_alert(model: str, provider: str) -> str:
-    """The #alerts message body. Pure, so it is directly assertable."""
+    """The #alerts message body, naming the host and store that hold the turn."""
     return (
         "🆕💵 Unpriced model detected\n"
         f"• Model: {model or '(empty)'}\n"
         f"• Provider: {provider or '(empty)'}\n"
+        f"• Recorded on: {_recorded_on()}\n"
         "• First unpriced turn recorded — rate ingestion needed.\n"
         f"• Fix: {FIX_HINT}"
     )
