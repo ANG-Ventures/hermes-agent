@@ -7,14 +7,16 @@ import asyncio
 import contextlib
 import errno
 import os
+import sqlite3
 import threading
 
 import pytest
 
 from fabric.session import stub
 from fabric.sync import pull
-from gateway import fabric_turn, host_pin, mirror, slash_host
+from gateway import fabric_turn, host_pin, mirror, slash_host, turn_error_pager
 from persistence import PermanentStoreError
+from persistence.core.admin import SessionCopyIncomplete
 from persistence.core.errors import CorruptStoreError
 from tests.fabric.handoff_rig import Computer
 from tests.fabric.test_session_handoff_unsaid import (
@@ -487,20 +489,100 @@ def test_a_line_owed_while_another_note_is_between_its_read_and_its_write_is_kep
 # ---- the hunks of #1876 whose revert left every test green
 
 
-def test_the_place_of_a_turn_is_written_on_the_loop(tmp_path, monkeypatch):
-    """A write on another thread can be overtaken by the owner's stop, which is then answered while the file
-    still names a computer that is sent nothing."""
-    async def steps(stack):
-        Computer(stack, "host-a")
-        note, wrote = stub.note_placed, []
+def _paused_under_the_mirror_lock(stack, monkeypatch, after_the_write=False):
+    """The worker that writes a turn's place stops while it holds the mirror lock, until ``go``: before its
+    write (in its look for a marker), or after it."""
+    inside, go = threading.Event(), threading.Event()
 
-        def noted(home, session_id, host, name=stub.PLACED_FILE):
-            if host == "host-a":
-                wrote.append(threading.get_ident())
-            return note(home, session_id, host, name)
-        monkeypatch.setattr(stub, "note_placed", noted)
-        await stack.say("host-a", "m1", has_history=False)
-        assert wrote == [threading.get_ident()]
+    def stop_here():
+        inside.set()
+        go.wait(20)
+    if after_the_write:
+        lock = host_pin.mirror_lock
+
+        @contextlib.contextmanager
+        def held(home):
+            with lock(home):
+                yield
+                if threading.current_thread() is not threading.main_thread():
+                    stop_here()
+        monkeypatch.setattr(host_pin, "mirror_lock", held)
+    else:
+        monkeypatch.setattr(stack.hosts, "_mirrored", lambda *_found: stop_here() or False)
+    return inside, go
+
+
+def _take_the_mirror_lock(home):
+    with host_pin.mirror_lock(home):
+        pass
+
+
+@pytest.mark.platforms("posix")
+def test_the_place_is_written_and_the_mirror_lock_let_go_without_the_loop(tmp_path, monkeypatch):
+    """Prism f7dee6a3efef. The worker took the mirror lock and gave it to the loop to write under and let go: a
+    delivery that waited for the lock on the loop then stopped the gateway for good. The loop is busy here from
+    the moment the worker goes on, and the place is written and the lock is free all the same."""
+    async def steps(stack):
+        a_chat_with_no_placed_file(stack, monkeypatch)
+        Computer(stack, "host-a")
+        inside, go = _paused_under_the_mirror_lock(stack, monkeypatch)
+        turn = asyncio.ensure_future(stack.say("host-a", "m1", has_history=False))
+        assert await asyncio.to_thread(inside.wait, 20)
+        go.set()                                                                # no await from here: the loop is busy
+        waiter = threading.Thread(target=_take_the_mirror_lock, args=(stack.home,), daemon=True)
+        waiter.start()
+        waiter.join(5)
+        assert not waiter.is_alive()
+        assert stub.was_placed(stack.home).get(SID) == "host-a"
+        assert (await turn)["final_response"]
+    go(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.platforms("posix")
+def test_the_mirror_lock_is_not_waited_for_on_an_event_loop(tmp_path):
+    """The other half of f7dee6a3efef: on a thread that runs an event loop the lock is taken at once or the
+    caller hears that it is held; off it, it is waited for."""
+    held, let_go = threading.Event(), threading.Event()
+
+    def hold():
+        with host_pin.mirror_lock(tmp_path):
+            held.set()
+            let_go.wait(5)
+
+    async def on_the_loop():
+        with host_pin.mirror_lock(tmp_path):
+            return "taken"
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert held.wait(20)
+    try:
+        with pytest.raises(BlockingIOError):
+            asyncio.run(on_the_loop())
+    finally:
+        let_go.set()
+        holder.join(20)
+    assert asyncio.run(on_the_loop()) == "taken"
+
+
+@pytest.mark.parametrize("after_the_write", [False, True], ids=["before the write", "after the write"])
+def test_a_stop_while_the_place_is_written_leaves_no_computer_named(tmp_path, monkeypatch, after_the_write):
+    """The write is on a worker thread, which the owner's stop can overtake: a write that has not begun is
+    never made, and one that was made is put back before the stop is answered. The file never names a computer
+    that is sent nothing."""
+    async def steps(stack):
+        a_chat_with_no_placed_file(stack, monkeypatch)
+        a = Computer(stack, "host-a")
+        inside, go = _paused_under_the_mirror_lock(stack, monkeypatch, after_the_write)
+        turn = asyncio.ensure_future(stack.say("host-a", "m1", has_history=False))
+        assert await asyncio.to_thread(inside.wait, 20)
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+        assert stub.was_placed(stack.home).get(SID) != "host-a"                # as the stop is answered
+        go.set()
+        await asyncio.to_thread(_take_the_mirror_lock, stack.home)             # the worker is through
+        assert stub.was_placed(stack.home).get(SID) != "host-a" and sent_turns(a) == []
+        assert stack.hosts._where == {} and not stack.hosts._turns
     go(tmp_path, monkeypatch, steps)
 
 
@@ -576,4 +658,92 @@ def test_what_the_receiver_filed_is_for_the_pull_and_not_for_the_store(tmp_path,
         monkeypatch.setattr(pull, "open_profile_repair", recording)
         back = await stack.say("host-a", "what is the code word?")
         assert back["final_response"] and given and not given[-1] & {"filed", "position", "lcm"}
+    go(tmp_path, monkeypatch, steps)
+
+
+# ---- Prism round 1 on hermes-agent#1955 (operator ruling 12-27 22:16): the owed-lines files are read before
+# ---- anything runs; after a turn ran, no bookkeeping failure replaces or withholds its reply
+
+
+def _pages(monkeypatch):
+    """What the gateway pages, instead of the pager's subprocess."""
+    paged = []
+    monkeypatch.setattr(turn_error_pager, "_owed_paged", set())
+    monkeypatch.setattr(turn_error_pager, "_dispatch", lambda args, _key: paged.append(args))
+    return paged
+
+
+def test_an_owed_lines_file_that_cannot_be_opened_refuses_a_pinned_turn_before_it_is_sent(tmp_path, monkeypatch):
+    """Prism 64692bbc96c5, 98a3bc761691. A turn pinned to the computer the chat is on read the owed lines only
+    after the turn: host-a ran it, tools and all, and the gateway said "Nothing ran" in place of its reply."""
+    async def steps(stack):
+        a = Computer(stack, "host-a")
+        await stack.say("host-a", "m1", has_history=False)
+        (stack.home / stub.SILENT_FILE).mkdir()
+        _runner, message = the_gateway(stack, monkeypatch)
+        held = await message("host-a", "m2")
+        assert "cannot be read" in held["final_response"] and "Nothing ran" in held["final_response"]
+        assert [turn["message"] for turn in sent_turns(a)] == ["m1"]
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_an_owed_lines_file_that_cannot_be_opened_after_the_turn_ran_does_not_take_its_reply(
+        tmp_path, monkeypatch, caplog):
+    """98a3bc761691, the other half. The file went bad while host-a ran the turn: the reply is the turn's, "Nothing
+    ran" is not said, and the failure is logged and paged."""
+    async def steps(stack):
+        Computer(stack, "host-a")
+        await stack.say("host-a", "m1", has_history=False)
+        done, paged = stack.hosts._done, _pages(monkeypatch)
+
+        def done_and_the_file_is_a_folder(found):
+            (stack.home / stub.SILENT_FILE).mkdir(exist_ok=True)
+            done(found)
+        stack.hosts._done = done_and_the_file_is_a_folder
+        _runner, message = the_gateway(stack, monkeypatch)
+        with caplog.at_level("ERROR"):
+            reply = await message("host-a", "m2")
+        assert reply["final_response"] == "host-a answers: m2" and not reply.get("failed")
+        assert "could not be read" in caplog.text and len(paged) == 1
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_line_that_was_delivered_and_cannot_be_recorded_does_not_take_the_reply(tmp_path, monkeypatch, caplog):
+    """Prism 6bdd893f7def. The owner got the line and its record could not be written (a folder this gateway may
+    not write): the error escaped and the reply of a turn that ran was never returned, on every such message.
+    The reply goes out, the line is said again next time, and the operator is paged once."""
+    async def steps(stack):
+        await owed_a_line_on_host_b(stack)
+        runner, message = the_gateway(stack, monkeypatch)
+        paged = _pages(monkeypatch)
+
+        def read_only(*_found):
+            raise PermissionError(errno.EACCES, "Permission denied")
+        monkeypatch.setattr(stub, "said", read_only)
+        with caplog.at_level("ERROR"):
+            for text in ("m4", "m5"):
+                assert (await message("host-b", text))["final_response"] == f"host-b answers: {text}"
+        assert len(runner.sent) == 2 and all("host-a did not answer" in line for _chat, line in runner.sent)
+        assert stub.left_silent(stack.home, SID) == ["host-a"]
+        assert "could not be recorded as said" in caplog.text and len(paged) == 1
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_prepared_store_that_lost_a_trigger_keeps_its_rows_at_the_pull(tmp_path, monkeypatch):
+    """Prism 01ed72fbba08. A store that was prepared and then lost a trigger (an interrupted rebuild of a table,
+    ``test_sync_loop``) answered like one that never stamped a version, which reads as "nothing unsent": the
+    pull replaced host-a's last two messages, which were in no other store. Only a store that holds nothing of
+    the session copy gives that answer."""
+    async def steps(stack):
+        a, b, _there = await moved_without_the_last_messages(stack)
+        b.copy_now()
+        a.up = True                                                             # back, its last rows not sent
+        with contextlib.closing(sqlite3.connect(a.home / "state.db")) as conn, conn:
+            conn.execute("DROP TRIGGER session_copy_message_update")
+        back = await stack.say("host-a", "what is the code word?")
+        assert back["failed"] and not back["final_response"]
+        assert "the code word is BANANA" in a.rows()
+        with pytest.raises(SessionCopyIncomplete):
+            with pull.open_profile_repair(pull.profile_scope(home=a.home), read_only=True).session_copy_reader(()):
+                pass
     go(tmp_path, monkeypatch, steps)

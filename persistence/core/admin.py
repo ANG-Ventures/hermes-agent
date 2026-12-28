@@ -35,7 +35,12 @@ SESSION_ID_BLOCK = 16_777_216
 
 
 class SessionCopyUnprepared(PermanentStoreError):
-    """The store was not prepared for the session copy: it stamps no versions, and no loop copies it."""
+    """The store holds nothing of the session copy: it never stamped a version, and no loop copies it."""
+
+
+class SessionCopyIncomplete(PermanentStoreError):
+    """The store was prepared for the session copy and a trigger of it is missing or changed: writes may have gone
+    unstamped, so what it holds beyond the copy cannot be told."""
 
 
 class MoveSourceUnreadable(PermanentStoreError):

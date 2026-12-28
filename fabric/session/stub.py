@@ -42,7 +42,8 @@ computer, which never sees it (``UNSEEN``). ``run`` uses nothing up: its caller 
 only a send that succeeded ends it (``said``). So a reply the gateway discards, a send that fails and a gateway
 that dies before it sent leave the line owed; the message that takes the chat to the gateway runs, and what is
 owed goes out before its reply. A file of the hand-over that cannot be opened holds the chat that asked where it
-is, with a line (``NotesUnreadable``), and no other chat.
+is, with a line (``NotesUnreadable``), and no other chat: it is read before anything of a turn, so "nothing ran" is
+true. Once a turn ran, no such failure withholds its reply: it is logged and paged, and the line stays owed.
 **The placed file says where the session may be.** A computer that said the session left is taken out of it at
 once, also in a move whose new computer then never starts. A computer is written as the session's place when a turn
 is sent to it: from then on it may run the session. That is confirmed when this holder takes its hold for the
@@ -305,6 +306,16 @@ def to_say(home: Path, session_id: str, host: str) -> list[str]:
         if owed_now and not say:
             note_placed(home, session_id, None, SILENT_FILE)
     return say
+
+
+async def _owed_after(home: Path, session_id: str, host: str) -> list[str]:
+    """``to_say`` once the turn on *host* ran: a file that cannot be read now takes nothing from its reply, and
+    what is owed stays owed."""
+    try:
+        return await asyncio.to_thread(to_say, home, session_id, host)
+    except OSError as error:
+        logger.error("fabric session %s: what it is owed could not be read after its turn: %s", session_id, error)
+        return []
 
 
 def owed_line(owed: list[str]) -> str:
@@ -870,39 +881,43 @@ class SessionHosts:
         ``new-hides-mirrored``). A delivery after this finds the computer's name, and is owed a line
         (``host_pin.writing_outside_a_turn``).
 
-        The lock and the two reads are taken on a thread; the decision and the write are on the loop, with no
-        wait between them: a stop that lands in a write on another thread would be answered while that write
-        still names the computer. The next place a stop can land is the send, which it can withdraw."""
-        def look() -> tuple[Any, bool]:
-            held = contextlib.ExitStack()
-            try:
-                held.enter_context(host_pin.mirror_lock(home))
-                never_placed = was_placed(home).get(session_id) in (None, FRESH)
-                return held, never_placed and (self._mirrored(home, session_id) or grew())
-            except BaseException:
-                held.close()
-                raise
+        One worker thread takes the lock, looks, writes and lets the lock go: the loop is never needed to free
+        it, so a delivery that waits for it cannot stop the gateway. A stop that lands meanwhile withdraws a
+        write that has not begun and puts back one that was made, before it is answered: the file then never
+        names a computer that is sent nothing. The next place a stop can land is the send, which it can
+        withdraw."""
+        gate, wrote = threading.Lock(), []      # ``wrote``: [withdrawn] or [what the file said before *host*]
 
-        looking = self._loop.run_in_executor(None, look)
+        def place() -> bool:
+            with host_pin.mirror_lock(home):
+                before = was_placed(home).get(session_id)
+                history = before in (None, FRESH) and (self._mirrored(home, session_id) or grew())
+                with gate:
+                    if not wrote:
+                        note_placed(home, session_id, None if history else host)
+                        wrote.append((history, before))
+                return history
+
+        placing = self._loop.run_in_executor(None, place)
         try:
-            held, history = await asyncio.shield(looking)
-        except asyncio.CancelledError:      # stopped while the lock was waited for: it is let go when it comes
-            looking.add_done_callback(lambda found: found.exception() is None and found.result()[0].close())
+            history = await asyncio.shield(placing)
+        except asyncio.CancelledError:
+            with gate:      # held by the worker for one small write at most, never while it waits for the lock
+                made = wrote[0] if wrote else None
+                wrote.append(None)
+            if made is not None and not made[0]:
+                try:
+                    note_placed(home, session_id, made[1])
+                except OSError as error:
+                    logger.error("fabric session %s: %s stays noted as its place after a stop: %s", session_id,
+                                 host, error)
             raise
         except NotesUnreadable:
             raise
         except OSError as error:
             raise _unwritten(error) from error
-        with held:
-            try:
-                if history:
-                    note_placed(home, session_id, None)     # it has history and was never placed
-                    raise HostUnavailable(_ran_here_line("before it was pinned"))
-                note_placed(home, session_id, host)
-            except NotesUnreadable:
-                raise
-            except OSError as error:
-                raise _unwritten(error) from error
+        if history:     # it has history and was never placed
+            raise HostUnavailable(_ran_here_line("before it was pinned"))
 
     async def run(self, config: Mapping[str, Any], store: Any, session_key: str, *, home: Path, profile: str,
                   session_id: str, message: Any, context_prompt: str = "", platform: str = "",
@@ -923,6 +938,10 @@ class SessionHosts:
             await self._here(session_key, session_id, home)
             return None
         self._forced.pop(session_key, None)     # a force is for the handoff it was given for: a placed turn ends it
+        # Before anything of the turn, also one pinned to the computer the chat is on: an owed-lines file that
+        # cannot be opened holds the chat while nothing ran (``NotesUnreadable``). After the turn it is too late
+        # to refuse.
+        await asyncio.to_thread(left_silent, home, session_id)
         before = was_placed(home).get(session_id)
         if session_id not in self._where and (before == RAN_HERE or (before is None and has_history)):
             raise HostUnavailable(_ran_here_line(
@@ -1032,7 +1051,7 @@ class SessionHosts:
         frame = result.get("frame") or {}
         if frame and not frame.get("success"):
             logger.warning("fabric session %s: the reply from %s was refused: %s", session_id, host, frame.get("error"))
-        owed = await asyncio.to_thread(to_say, home, session_id, host)
+        owed = await _owed_after(home, session_id, host)
         return {**result, "host": host, "epoch": grant["epoch"], "final_response": turn["reply"],
                 "left_silent": silent_hosts(owed), "owed_line": owed_line(owed), "owed": owed}
 

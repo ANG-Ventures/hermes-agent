@@ -19,6 +19,7 @@ Nothing in the turn path calls this module yet; the session placement cards do.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -99,12 +100,18 @@ def mirror_lock(home: Path) -> Iterator[None]:
     """Held by one process at a time for *home*: around the marker and the message of a delivery, and around the
     gateway's last look for a marker and its note of the computer a turn is sent to. With it one of the two is
     first: the look finds the marker, or the delivery finds the computer. Raises ``OSError`` when the lock cannot
-    be taken."""
+    be taken. On a thread that runs an event loop it is taken at once or not at all (``BlockingIOError``): a wait
+    there would stop every chat of the gateway."""
     if fcntl is None:
         yield
         return
+    try:
+        asyncio.get_running_loop()
+        wait = fcntl.LOCK_NB
+    except RuntimeError:
+        wait = 0
     with open(home / MIRROR_LOCK, "a+b") as held:
-        fcntl.flock(held, fcntl.LOCK_EX)
+        fcntl.flock(held, fcntl.LOCK_EX | wait)
         yield
 
 

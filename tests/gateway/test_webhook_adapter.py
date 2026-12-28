@@ -920,6 +920,19 @@ class TestCrossPlatformDeliveryMirror:
         assert self._transcript(default_home, "dm-default") == []
 
     @pytest.mark.asyncio
+    async def test_the_mirror_of_a_delivery_runs_off_the_event_loop(self, homes, monkeypatch):
+        """The mirror waits for a lock of the profile home; on the loop that wait would stop every chat."""
+        import threading
+        import gateway.mirror
+        ran_on = []
+        monkeypatch.setattr(gateway.mirror, "mirror_to_session",
+                            lambda *_a, **_k: ran_on.append(threading.get_ident()) or True)
+        adapter = self._attach_target(_make_adapter())
+        delivery = {"deliver": "telegram", "route": "r", "mirror": True, "deliver_extra": {"chat_id": self._CHAT}}
+        assert (await adapter._deliver_cross_platform("telegram", "hi", delivery)).success is True
+        assert ran_on and ran_on[0] != threading.get_ident()
+
+    @pytest.mark.asyncio
     async def test_route_without_opt_in_never_touches_the_target_transcript(self, homes):
         default_home, _ = homes
         routes = {"plain": {"secret": _INSECURE_NO_AUTH, "prompt": "p", "deliver": "telegram",

@@ -1305,7 +1305,8 @@ class WebhookAdapter(BasePlatformAdapter):
                 return SendResult(success=False, error=f"{platform_name}:{chat_id} is not routed to profile {profile}")
             result = await adapter.send(chat_id, content, metadata={"thread_id": thread_id} if thread_id else None)
             if result.success:
-                self._mirror_delivery(platform_name, str(chat_id), content, delivery, thread_id)
+                # Off the loop: the mirror waits for a lock of the profile home (``host_pin.mirror_lock``).
+                await asyncio.to_thread(self._mirror_delivery, platform_name, str(chat_id), content, delivery, thread_id)
             return result
 
     def _delivery_config(self, profile: Optional[str]):

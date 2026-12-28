@@ -33,7 +33,8 @@ from contextlib import contextmanager
 from typing import Any, Iterator, Optional
 
 from persistence import StoreReplaced
-from persistence.core.admin import SessionCopyDelta, SessionCopyMarks, SessionCopyUnprepared, SessionCopyWentBack
+from persistence.core.admin import (
+    SessionCopyDelta, SessionCopyIncomplete, SessionCopyMarks, SessionCopyUnprepared, SessionCopyWentBack)
 
 from .._backend import translated
 from .._holder import StoreHolder
@@ -147,6 +148,17 @@ def prepared(conn: sqlite3.Connection) -> bool:
     return _found(conn) == _TRIGGERS and _intact(conn)
 
 
+def _refuse_unprepared(conn: sqlite3.Connection, db_path: Any) -> None:
+    """Raise for a store that is not ``prepared``: ``SessionCopyUnprepared`` only when nothing of the session copy
+    is in it. One that was prepared and lost a trigger (an interrupted rebuild of a table) may hold unstamped rows."""
+    if prepared(conn):
+        return
+    line = f"{db_path} is not prepared for the session copy"
+    if conn.execute("SELECT 1 FROM sqlite_schema WHERE name GLOB 'session_copy_*'").fetchone() is None:
+        raise SessionCopyUnprepared(line)
+    raise SessionCopyIncomplete(f"{line}: its triggers are not the ones that were put in")
+
+
 def _drop_triggers(conn: sqlite3.Connection) -> None:
     for name in _found(conn):       # of whichever release
         conn.execute('DROP TRIGGER "{}"'.format(name.replace('"', '""')))
@@ -202,8 +214,7 @@ class SQLiteSessionCopyReader:
     def __init__(self, holder: StoreHolder, marks: SessionCopyMarks) -> None:
         self._holder, self.marks = holder, marks
         self._file = _file(holder)
-        if not holder._read_retrying_ioerr(prepared):
-            raise SessionCopyUnprepared(f"{holder.db_path} is not prepared for the session copy")
+        holder._read_retrying_ioerr(lambda conn: _refuse_unprepared(conn, holder.db_path))
 
     @contextmanager
     def _snapshot(self) -> Iterator[sqlite3.Connection]:
@@ -214,8 +225,7 @@ class SQLiteSessionCopyReader:
         with translated(), self._holder._read_ctx() as conn:
             conn.execute("BEGIN")
             try:
-                if not prepared(conn):
-                    raise SessionCopyUnprepared(f"{self._holder.db_path} is not prepared for the session copy")
+                _refuse_unprepared(conn, self._holder.db_path)
                 self._look(conn)
                 yield conn
             finally:
