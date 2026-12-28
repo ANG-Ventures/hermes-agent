@@ -40,7 +40,7 @@ from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
-from . import conclude_gate, config_schema
+from . import conclude_gate, config_schema, confirmation
 from . import gbrain_recall
 from .turn_search import _TurnSearch
 from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, tool_names
@@ -256,12 +256,12 @@ class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
 
 
 def _read_by_deadline(req: urllib.request.Request, *, deadline: float, context=None,
-                      extra_handlers: tuple = ()) -> bytes:
+                      extra_handlers: tuple = (), timeout: float = 30) -> bytes:
     """Open ``req`` and read its whole body, or raise TimeoutError at ``deadline`` (monotonic).
     HTTPError/URLError propagate as from urlopen."""
     watch = _RequestDeadline(deadline)
     try:
-        timeout = min(30.0, max(0.05, deadline - time.monotonic()))
+        timeout = min(timeout, max(0.05, deadline - time.monotonic()))
         opener = urllib.request.build_opener(
             _DeadlineHTTPHandler(watch), _DeadlineHTTPSHandler(watch, context=context), *extra_handlers)
         try:
@@ -610,7 +610,7 @@ class _DirectRestMem0Client:
         try:
             if deadline is not None:  # current-turn search: the whole exchange ends by the deadline
                 raw = _read_by_deadline(
-                    req, deadline=deadline, context=self._ssl_context,
+                    req, deadline=deadline, timeout=timeout, context=self._ssl_context,
                     extra_handlers=() if follow_redirects else (_NoRedirectHandler(),))
             else:
                 if follow_redirects:
@@ -917,7 +917,6 @@ class Mem0MemoryProvider(MemoryProvider):
         self._destructive_enabled = False
         self._destructive_cfg = dict(_DEFAULT_DESTRUCTIVE)
         self._ledger_lock = threading.Lock()
-        self._mint_lock = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -3043,8 +3042,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 return tool_error(f"{tool_name}: {', '.join(only)} came from Hindsight and has no mem0 id, so it "
                                   "cannot be changed here. Nothing was changed. Tell the user.")
             if self._atomic_delete():
-                from . import atomic_delete
-                return json.dumps(atomic_delete.change_one(self, client, tool_name, args))
+                from . import atomic_batch
+                return json.dumps(atomic_batch.change(self, client, tool_name, args))
             try:
                 if tool_name == "memory_forget":
                     return self._handle_forget(client, args)
@@ -3180,14 +3179,6 @@ class Mem0MemoryProvider(MemoryProvider):
 
     # --- C3 confirm-token mint-store: random, single-use, TTL, set-hash ------
 
-    @staticmethod
-    def _set_hash(op: str, ids, versions: Optional[dict] = None) -> str:
-        """What a token is good for: this operation on these memories, as they were shown. ``versions``: id -> anything
-        that changes when the memory is written anew under the same id."""
-        import hashlib
-        joined = json.dumps([op, *sorted([str(i), str((versions or {}).get(i, ""))] for i in ids)])
-        return hashlib.sha256(joined.encode("utf-8")).hexdigest()
-
     def _load_mint_store(self) -> dict:
         path = self._mint_store_path()
         if not path.exists():
@@ -3197,36 +3188,19 @@ class Mem0MemoryProvider(MemoryProvider):
         except (ValueError, OSError):
             return {}
 
-    def _save_mint_store(self, store: dict) -> None:
-        path = self._mint_store_path()
-        ttl = self._destructive_cfg["token_ttl_seconds"]
-        now = time.time()
-        pruned = {t: r for t, r in store.items()
-                  if not r.get("consumed") and (now - r.get("issued_at", 0)) < ttl}
-        tmp = str(path) + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, json.dumps(pruned).encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, str(path))
-        try:
-            os.chmod(str(path), 0o600)
-        except OSError:
-            pass
-
-    def _mint_token(self, op: str, ids, versions: Optional[dict] = None) -> str:
+    def _mint_token(self, op: str, ids, versions: Optional[dict] = None, *, deadline=None, roots=None) -> str:
         import secrets
         token = secrets.token_urlsafe(32)
-        with self._mint_lock:
+        with confirmation.locked(self._mint_store_path(), deadline=deadline):
             store = self._load_mint_store()
-            store[token] = {"set_hash": self._set_hash(op, ids, versions),
+            store[token] = {"set_hash": confirmation.set_hash(op, ids, versions, ordered=deadline is not None),
                             "issued_at": time.time(), "consumed": False}
-            self._save_mint_store(store)
+            if roots is not None:
+                store[token]["roots"] = roots
+            confirmation.save(self._mint_store_path(), store, self._destructive_cfg["token_ttl_seconds"])
         return token
 
-    def _consume_token(self, token: str, op: str, ids, versions: Optional[dict] = None):
+    def _consume_token(self, token: str, op: str, ids, versions: Optional[dict] = None, *, deadline=None):
         """Validate exist+unexpired+unconsumed+set-hash, then mark consumed.
 
         Returns (ok: bool, reason: str). Single-use: success marks consumed.
@@ -3234,7 +3208,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if not token:
             return False, "no confirm_token supplied"
         ttl = self._destructive_cfg["token_ttl_seconds"]
-        with self._mint_lock:
+        with confirmation.locked(self._mint_store_path(), deadline=deadline):
             store = self._load_mint_store()
             rec = store.get(token)
             if not rec:
@@ -3243,12 +3217,12 @@ class Mem0MemoryProvider(MemoryProvider):
                 return False, "token already used"
             if (time.time() - rec.get("issued_at", 0)) >= ttl:
                 return False, "token expired — re-run the dry-run"
-            if rec.get("set_hash") != self._set_hash(op, ids, versions):
+            if rec.get("set_hash") != confirmation.set_hash(op, ids, versions, ordered=deadline is not None):
                 return False, ("matched set or one of its memories changed since dry-run (TOCTOU), or the token is another "
                                "operation's — re-run the dry-run")
             rec["consumed"] = True
             store[token] = rec
-            self._save_mint_store(store)
+            confirmation.save(self._mint_store_path(), store, self._destructive_cfg["token_ttl_seconds"])
         return True, "ok"
 
     # --- scope + filter resolution (C7) -------------------------------------
@@ -3325,10 +3299,16 @@ class Mem0MemoryProvider(MemoryProvider):
         refused anyway. Otherwise the whole store is read; that raises ScopeTruncated."""
         select = getattr(client, "select", None)
         text = filter_arg or ""   # as written: a space at its end is a word's end
-        got = select("" if text.strip().lower() in ("", "*", "all", "everything") else text,
-                     int(self._destructive_cfg["absolute_mass_floor"])) if select else None
+        if not self._atomic_delete() and text.strip().lower() in ("", "*", "all", "everything"):
+            text = ""
+        got = select(text, int(self._destructive_cfg["absolute_mass_floor"])) if select else None
         if got is not None:
+            if self._atomic_delete():
+                from . import atomic_batch
+                return atomic_batch.filter_rows(got)
             return [{"id": i, "version": got["versions"][i]} for i in got["ids"]], got["count"], got["total"]
+        if self._atomic_delete():
+            raise self.FilterRefused("not applied: no filter selection from the store")
         allm = self._read_scope(client)
         matches = self._resolve_filter(client, filter_arg, allm)
         return matches, sum(1 for m in matches if self._mem_id(m)), len(allm)
@@ -3704,26 +3684,31 @@ class Mem0MemoryProvider(MemoryProvider):
         return out
 
     @staticmethod
-    def _with_linked(client, ids: list) -> tuple:
+    def _with_linked(client, ids: list, *, deadline=None) -> tuple:
         """(every id to delete, {linked id: the given id it belongs to}, what the reply says about them, {id: when it
         was saved, whether it is live, its version}). A
         chain is deleted from its oldest end and the given id last: after a failure the rest is still linked,
         so the same call finishes it."""
         lookup = getattr(client, "linked", None)
-        chains = [(mid, lookup(mid) if lookup else None) for mid in ids]
+        options = {"deadline": deadline} if deadline is not None else {}
+        chains = [(mid, lookup(mid, **options) if lookup else None) for mid in ids]
         if any(chain is None for _, chain in chains):
             ours = isinstance(client, _DirectRestMem0Client)   # the hosted client's SDK passes the flag on to its server
             return ids, {}, {"note": "delete_linked is not available on this store: only the given ids are deleted"} if ours else {}, {}
-        out, linked_to, about = {}, {}, {}
-        for mid, chain in chains:
-            told = chain.get("about", {})
-            about.update(told)
-            about[mid] = told.get(mid) or told.get(mid.lower(), {})   # the store writes a fact's id in lower case
-            for i in chain["ids"]:
-                if i not in ids and i not in out:
-                    linked_to[i] = mid
-                    out[i] = None
-            out[mid] = None
+        if deadline is not None:
+            from . import atomic_batch
+            out, linked_to, about = atomic_batch.ordered_walks(chains, ids)
+        else:
+            out, linked_to, about = {}, {}, {}
+            for mid, chain in chains:
+                told = chain.get("about", {})
+                about.update(told)
+                about[mid] = told.get(mid) or told.get(mid.lower(), {})   # the store writes a fact's id in lower case
+                for i in chain["ids"]:
+                    if i not in ids and i not in out:
+                        linked_to[i] = mid
+                        out[i] = None
+                out[mid] = None
         note = {"linked": len(linked_to)}
         if left := sum(c.get("ambiguous", 0) + c.get("unattributed", 0) for _, c in chains):
             note["note"] = (f"{left} more link(s) could not be attributed to exactly one memory and were left alone. For a "
@@ -3780,7 +3765,7 @@ class Mem0MemoryProvider(MemoryProvider):
                         "Re-run with force=true to proceed.")
         return ""
 
-    def _bulk(self, op: str, client, args: dict) -> str:
+    def _bulk(self, op: str, client, args: dict, *, atomic_until=None) -> str:
         token = args.get("confirm_token")
         force = bool(args.get("force", False))
         try:
@@ -3814,11 +3799,19 @@ class Mem0MemoryProvider(MemoryProvider):
         # Dry-run: no token supplied → preview + mint token, delete nothing.
         # Where the store gave no version, a row's text is it: the token keeps a hash only.
         versions = {self._mem_id(m): m.get("version") or m.get("memory", "") for m in matches}
+        scope = op
+        if atomic_until is not None:
+            if (type(count) is not int or type(total) is not int or not 0 <= count <= total
+                    or count != len(ids) or len(versions) != count
+                    or not all(isinstance(i, str) and i.startswith("fact:") and isinstance(v, str) and v
+                               for i, v in versions.items())):
+                return tool_error("not applied: incomplete filter selection")
+            scope = json.dumps([client._target, self._agent_id, "filter", op])
         if not token:
             cap_note = self._cap_check(op, len(ids), force=False)
             preview = [{"id": self._mem_id(m), **self._was(m.get("memory", ""), "memory")}
                        for m in matches[:25]]
-            minted = self._mint_token(op, ids, versions) if ids else None
+            minted = self._mint_token(scope, ids, versions, deadline=atomic_until) if ids else None
             resp = {
                 "tool": f"memory_{op}", "dry_run": True, "count": len(ids),
                 "total_in_scope": total, "preview": preview, "confirm_token": minted,
@@ -3831,8 +3824,12 @@ class Mem0MemoryProvider(MemoryProvider):
                 resp["hint"] = "Re-call with confirm_token to execute the forget."
             return json.dumps(resp)
 
-        # Execute path: validate token (exist+unexpired+unconsumed+set-hash).
-        ok, reason = self._consume_token(token, op, ids, versions)
+        # A keyed confirmation refused for velocity does not spend its token.
+        if atomic_until is not None:
+            from . import atomic_batch
+            if why := atomic_batch.velocity_error(self, op, ids):
+                return tool_error(why)
+        ok, reason = self._consume_token(token, scope, ids, versions, deadline=atomic_until)
         if not ok:
             return tool_error(reason)
         # Re-check mass + cap at execute time (defence in depth).
@@ -3842,14 +3839,14 @@ class Mem0MemoryProvider(MemoryProvider):
         cap_err = self._cap_check(op, len(ids), force=force)
         if cap_err:
             return tool_error(cap_err)
-        # velocity
-        used = self._velocity_count(op)
-        vcap = self._destructive_cfg["max_delete_per_hour" if op == "delete" else "max_forget_per_hour"]
-        if used + len(ids) > vcap:
-            return tool_error(f"{op} velocity exceeded: {used}/{vcap} in the last hour; cooldown.")
-
         forced = {"force": True} if self._cap_check(op, len(ids), force=False) else {}   # it was needed
         shown = {self._mem_id(m): m["version"] for m in matches if m.get("version")}
+        if atomic_until is not None:
+            return json.dumps(atomic_batch.run(self, client, f"memory_{op}", args, ids, shown, atomic_until,
+                                               forced=bool(forced)))
+        used, vcap = self._velocity_count(op), self._destructive_cfg[f"max_{op}_per_hour"]
+        if used + len(ids) > vcap:
+            return tool_error(f"{op} velocity exceeded: {used}/{vcap} in the last hour; cooldown.")
         if op == "forget":
             return self._forget_ids(client, ids, args.get("reason", "bulk forget"), forced, shown)
         return self._delete_ids_bulk(client, ids, shown, forced)
