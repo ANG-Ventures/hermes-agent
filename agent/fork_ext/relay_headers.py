@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import secrets
@@ -208,6 +209,7 @@ def _provider_base_url(name):
 
 
 def reset_affinity_relay_origins() -> None:
+    """Forget the memoized registry origins. Never the admitted lane addresses: see ``_loopback_lane_origins``."""
     _origins_cache.clear()
 
 
@@ -311,6 +313,8 @@ def _relay_origin(url) -> str:
         host = (u.hostname or "").lower()
         host = host[:-1] if host.endswith(".") else host   # root dot: same host (t_c503c92a)
         host = "127.0.0.1" if host in ("localhost", "::1") else host
+        if host.startswith("::ffff:"):   # ::ffff:127.0.0.1 is 127.0.0.1
+            host = str(ipaddress.IPv6Address(host).ipv4_mapped or host)
         port = u.port or (443 if u.scheme == "https" else 80)
         return f"{u.scheme}://{host}:{port}" if host else ""
     except Exception:
@@ -350,6 +354,21 @@ def reset_relay_streaming() -> None:
 # effort: any failure, a non-loopback relay, or a 404 is None.
 RELAY_STAGE_TIMEOUT_S = 0.3
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_literal(host) -> bool:
+    """``host`` is this machine by its spelling alone, never by a DNS lookup: ``localhost``, 127.0.0.0/8,
+    ``::1``, or an IPv4-mapped 127.0.0.0/8. A root dot makes it a NAME: ``localhost.`` skips /etc/hosts, so a DNS
+    server would choose the host (glibc), and so would ``127.0.0.1.``."""
+    host = str(host or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+    return (mapped or ip).is_loopback   # Python 3.11: a mapped address is not "loopback" itself
 
 
 def fetch_relay_stage(base_url, key, *, timeout: float = RELAY_STAGE_TIMEOUT_S,
@@ -715,6 +734,142 @@ _ELR_SEAT_RES = {
     "gemini-elr": re.compile(rf"^gemini-credit:{_ELR_KEY}$"),
 }
 ELR_ROUTE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+# t_8a7e6c81: every lane whose relay each host reaches on its own loopback door (hermes-home fleet/ports.json), while an
+# environment variable can move its base URL to any host: OPENAI_ELR_BASE_URL, CLAUDE_DUET_BASE_URL, and the
+# ``env_url_var`` of each pooled face in hermes-home's lane-names.json. A PINNED face (claude-apx-N, claude-dtlx-N) is
+# not here: it dials the box or relay its registry row names, which may be another machine. Neither is a provider entry
+# the user gave a name of its own.
+_LOOPBACK_ONLY_LANES = (_POOL_AFFINITY_PROVIDERS | _POOL_CAPABILITY_PROVIDERS | _POOL_LANE_PROVIDERS
+                        | frozenset({DUET_PROVIDER, "claude-bhpr", "claude-btprf", "claude-epr", *_ELR_SEAT_RES}))
+# Loopback origins admitted for a lane, so a client built with only the URL still finds the lane when its relay is not on
+# the registered port. This is lane identity, not affinity state: nothing clears it, so an admission ends with the
+# process. One that outlives its route is harmless: it holds only loopback addresses, is read only for a route with no
+# name, and means "dial directly, no redirects".
+_loopback_lane_origins: dict[str, str] = {}
+
+
+class LoopbackLaneRefused(ValueError):
+    """A loopback-only lane whose base URL is not on this machine. ``ValueError``, not ``AuthError``: a misconfigured
+    endpoint, which no resolution fallback should paper over."""
+
+
+def _own_name(name) -> str:
+    """The lane or entry ``name`` spells (``custom:claude-bpr`` is claude-bpr), ``""`` for a label that names none."""
+    if not isinstance(name, str):
+        return ""
+    name = name.strip().lower().removeprefix("custom:").strip().replace(" ", "-")   # as custom_provider_slug spells it
+    return "" if name in ("custom", "auto", "main", "local") else name
+
+
+def _guarded_lane(name) -> str:
+    """``name`` as the loopback-only lane it is, through an old alias (claude-bpp) too, else ``""``."""
+    if name and name not in _LOOPBACK_ONLY_LANES:
+        from providers import get_provider_profile
+        name = getattr(get_provider_profile(name), "name", "")
+    return name if name in _LOOPBACK_ONLY_LANES else ""
+
+
+def _named_route(name) -> tuple[str, str]:
+    """``(lane, entry origin)`` of the route ``name`` selects. The lane is ``""`` unless it is loopback-only; the
+    origin is ``""`` unless config.yaml has an entry of that name. An entry is its ``providers:`` key, also when it
+    was picked by its display ``name``."""
+    own = _own_name(name)
+    if not own:
+        return "", ""
+    from agent.fork_ext.lane_settings import entry_named
+    key, origin = entry_named(name)
+    return _guarded_lane(own) or _guarded_lane(_own_name(key)), origin
+
+
+def _lane_at(origin) -> str:
+    """The loopback-only lane that lives at ``origin``, for a route with no name."""
+    if not origin:
+        return ""
+    if origin in _loopback_lane_origins:
+        return _loopback_lane_origins[origin]
+    if origin in _relay_origins_of(_LOOPBACK_ONLY_LANES):
+        return next((n for n in sorted(_LOOPBACK_ONLY_LANES) if origin in _relay_origins_of(frozenset({n}))), "")
+    from agent.fork_ext.lane_settings import lane_set_to   # the registry holds what the plugins read at import
+    return lane_set_to(origin)
+
+
+def _loopback_lane(base_url, provider, requested_provider, just_resolved) -> str:
+    """The loopback-only lane this route names; for a route with no name, the one whose endpoint ``base_url`` is.
+
+    A route with a name of its own (a pinned lane, ``codex-studio``, a user's entry) is never judged by its address: a
+    lane whose variable points at the same machine must not take it down. ``requested_provider`` is what was asked for
+    first, and an unnamed fallback still carries it. So it names an unnamed (``custom``) route only while the route
+    dials that entry's own address, or when the resolver answered that very request (``just_resolved``)."""
+    if _own_name(provider):
+        return _named_route(provider)[0]
+    origin = _relay_origin(base_url) if base_url else ""
+    lane, entry_origin = _named_route(requested_provider)
+    if (lane and (just_resolved or not origin)) or (entry_origin and entry_origin == origin):
+        return lane
+    return _lane_at(origin)
+
+
+def require_loopback_lane(base_url, provider=None, requested_provider=None, *, just_resolved=False) -> str:
+    """THE guard of the loopback-only lanes. Call it before a client or an ``Authorization`` header is built.
+
+    Returns the lane the route belongs to (its client comes from :func:`refuse_redirects` and ignores the
+    environment's proxies) or ``""`` for any other route. Raises when the lane's ``base_url`` is not on this
+    machine (:class:`LoopbackLaneRefused`), so the caller key and the prompt never leave it."""
+    lane = _loopback_lane(base_url, provider, requested_provider, just_resolved)
+    if not lane:
+        return ""
+    try:
+        parts = urlsplit(str(base_url or "").strip())
+        scheme, host = parts.scheme, parts.hostname or ""
+    except ValueError:
+        scheme, host = "", ""
+    if scheme in ("http", "https") and _is_loopback_literal(host):
+        _loopback_lane_origins[_relay_origin(base_url)] = lane
+        return lane
+    from agent.fork_ext.lane_settings import where_set
+    raise LoopbackLaneRefused(
+        f"{lane} serves only a relay on this machine, but its base URL points at {host or 'no readable host'!r}. "
+        f"Nothing was sent. Change {where_set(lane, base_url)}: remove it, or set it to a 127.0.0.1 address (an SSH "
+        "tunnel to the other machine works). To use that machine directly, add a provider entry under its own name.")
+
+
+def refuse_redirects(lane, sdk, client):
+    """``client`` (httpx) made ``lane``'s own: it connects to this machine only (:mod:`loopback_transport`), and every
+    3xx answer is an error, because a redirect target would receive the prompt.
+
+    The error is ``sdk``'s own type; the SDK would wrap any other as a retryable connection error."""
+    import httpx
+
+    from agent.anthropic_adapter import _redirect_refused_type
+    from agent.fork_ext.loopback_transport import pin_to_loopback
+
+    def refuse(response):
+        if 300 <= response.status_code < 400:
+            raise _redirect_refused_type(sdk)(
+                f"{lane}: the relay on this machine answered HTTP {response.status_code}, a redirect. It was not "
+                "followed: this lane talks only to its own relay.", response.request, body=None)
+
+    async def refuse_async(response):
+        refuse(response)
+
+    pin_to_loopback(client).follow_redirects = False
+    hooks = client.event_hooks
+    hook = refuse_async if isinstance(client, httpx.AsyncClient) else refuse
+    client.event_hooks = {**hooks, "response": [*hooks["response"], hook]}
+    return client
+
+
+def loopback_openai_http_client(lane, base_url, **kwargs):
+    """The keepalive client every OpenAI-wire route uses, dialing ``lane``'s relay directly and refusing redirects."""
+    import openai
+
+    from agent.process_bootstrap import build_keepalive_http_client
+
+    client = build_keepalive_http_client(str(base_url), direct=True, **kwargs)
+    if client is None:   # never the SDK default client: it honours the environment's proxies
+        raise RuntimeError(f"{lane}: could not build a direct HTTP client for its relay")
+    return refuse_redirects(lane, openai, client)
 
 
 def _registered_origin(name) -> str:
