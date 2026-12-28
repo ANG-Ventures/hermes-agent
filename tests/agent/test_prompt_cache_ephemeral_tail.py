@@ -127,6 +127,7 @@ def _sent_system(sender, provider, native, history):
     agent = SimpleNamespace(
         provider=provider, model="claude-test", base_url="http://127.0.0.1:9/anthropic", tools=[],
         _cache_ttl="5m", _cache_ttl_auto=False, _use_prompt_caching=True, _use_native_cache_layout=native,
+        _fork_cut_row=None,
         _cached_system_prompt=SESSION, _cached_system_prompt_static=STATIC,
         _direct_native_anthropic_tool_cache_capability=lambda: False)
     messages = [{"role": "system", "content": SYSTEM}] + [dict(m) for m in history]
