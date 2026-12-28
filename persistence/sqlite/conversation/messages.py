@@ -33,6 +33,7 @@ from ._store.compression import (
 )
 from ._store.detached_results import append_completion_note, append_delegation_delivery
 from ._store.display_writes import merge_message_display_metadata
+from ._store.fork_reads import knows_platform_message_id
 from ._store.identity import _restore_row_identity, _uid_map
 from ._store.messages import (
     _append_messages_in_transaction, _check_transcript_write_guards, _ensure_display_order, _execute_transcript_write,
@@ -822,6 +823,11 @@ class SQLiteMessageRepository:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return has_platform_message_id(holder, session_id, platform_message_id, unless_flag)
+
+    def knows_platform_message_id(self, platform_message_id: str, *, unless_flag: str, transport_profile: Optional[str] = None) -> bool:
+        holder = self._store.holder()
+        with _refusals(holder):
+            return knows_platform_message_id(holder, platform_message_id, unless_flag, transport_profile)
 
     def active_user_row_by_message_uid(self, session_id: SessionId, message_uid: str) -> Optional[tuple[MessageId, JsonValue, Optional[str]]]:
         holder = self._store.holder()

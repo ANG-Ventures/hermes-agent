@@ -111,6 +111,9 @@ gateway:
     active_ago: " · {seconds} sn önce aktifti"
   approve:
     no_pending: "Onaylanacak bekleyen komut yok."
+    restart_other_target: "⛔ Onaylanmadı: bu yalnızca bu ağ geçidini yeniden başlatır, mesajınız ise başka bir şey belirtiyor. Bunu yeniden başlatmak için yalnızca /approve gönderin."
+    restart_already_used: "⛔ Onaylanmadı: bu /approve mesajı zaten kullanıldı. Bir onay bir yeniden başlatmayı kapsar. Tekrar başlatmak için yeni bir /approve gönderin."
+    restart_unrecorded: "⛔ Onaylanmadı: onay kaydedilemedi ve iki kez sayılabilir. Ağ geçidinin diskini kontrol edin, ardından tekrar /approve gönderin."
     once_singular: "✅ Komut onaylandı. Ajan devam ediyor..."
     once_plural: "✅ Komutlar onaylandı ({count} komut). Ajan devam ediyor..."
     session_singular: "✅ Komut onaylandı (desen bu oturum için onaylandı). Ajan devam ediyor..."

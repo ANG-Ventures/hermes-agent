@@ -10,6 +10,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+from agent.lane_facts import lane_of
 
 _log = logging.getLogger(__name__)
 
@@ -26,6 +27,7 @@ _RELAY_ALIAS = {p: "claude-apr" for p in (
 # fallback rung of every claude worker profile. Unmapped, it was never judged on
 # any pool: a capped bpr still "admitted" it and the worker died at 429.
 _RELAY_ALIAS["claude-btpr"] = "claude-bpr"
+# The pins known without a lane record (``lane_of``): a home with no lane-names.json still judges these.
 _PINNED_RE = re.compile(r"^claude-(apx|bpx)-(\d+)$", re.IGNORECASE)
 
 # Each family has its OWN relay and its own eligible_count (Argus r1, PR #953:
@@ -53,13 +55,32 @@ _BOX_LIMIT_WINDOWS = ("five_hour", "seven_day")
 _PROBE_STATE: dict[tuple, str] = {}
 
 
+def _pinned_route(provider: str) -> tuple[str, str] | None:
+    """``(relay_family, sub)`` of a lane that serves one subscription seat, else None.
+
+    The lane record names the lanes. Every relay lists the same seats, so a family without a
+    relay here (c, d) is judged on the bpr relay. An API-credit pin (claude-elx-N) spends no
+    subscription quota: its seat's quota says nothing about it.
+    """
+    lane = lane_of(provider)
+    if lane is not None:
+        if lane.seat is None or lane.billing != "subscription":
+            return None
+        return ("claude-apr" if lane.family == "a" else "claude-bpr"), lane.seat
+    m = _PINNED_RE.match(provider)
+    if m is None:
+        return None
+    n = int(m.group(2))
+    return _PINNED_FAMILY_RELAY[m.group(1).lower()], ("local" if n == 0 else f"sub-vps-{n}")
+
+
 def pool_route(provider) -> tuple[str, str | None] | None:
     """Which capacity signal serves ``provider``: ``(relay_family, sub)``.
 
     ``claude-apr``/``claude-bpr`` -> ``(family, None)``: the relay aggregate.
-    ``claude-apx-N``/``claude-bpx-N`` talk DIRECTLY to one sub box, so the
-    relay aggregate says nothing about them -> ``(apx->claude-apr |
-    bpx->claude-bpr, "local" if N == 0 else "sub-vps-N")``; the sub key mirrors
+    A pin (``claude-apx-N``, ``claude-bpx-N``, ``claude-alx-N``, ...) spends ONE
+    sub, so the relay aggregate says nothing about it -> ``(family a->claude-apr |
+    others->claude-bpr, "local" if N == 0 else "sub-vps-N")``; the sub key mirrors
     ``plugins/model-providers/_registry_route.py`` ``registry_key_for`` (INV-5).
     Anything else -> None (not pool-bound).
     """
@@ -71,11 +92,7 @@ def pool_route(provider) -> tuple[str, str | None] | None:
     m = _RELAY_RE.match(p)
     if m:
         return f"claude-{m.group(1).lower()}", None
-    m = _PINNED_RE.match(p)
-    if m:
-        n = int(m.group(2))
-        return _PINNED_FAMILY_RELAY[m.group(1).lower()], ("local" if n == 0 else f"sub-vps-{n}")
-    return None
+    return _pinned_route(p)
 
 
 def pool_key(provider) -> str | None:
@@ -109,7 +126,7 @@ def configured_pool_health_urls() -> dict[str, str]:
 
 
 def configured_box_health() -> bool:
-    """``kanban.pool_box_health`` (default True): judge pinned claude-apx/bpx-N
+    """``kanban.pool_box_health`` (default True): judge pinned one-seat
     lanes on their own sub box's bridge ``/health``. Non-bool -> default."""
     from hermes_cli.config import load_config
     try:
@@ -204,6 +221,12 @@ def model_override(task) -> tuple[str | None, str | None]:
     if separator and model and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", provider):
         return model, provider
     return task.model_override, None
+
+
+def names_seat(task) -> bool:
+    """Whether the task's own route (not its profile's default) names one subscription seat."""
+    route = pool_route(model_override(task)[1])
+    return route is not None and route[1] is not None
 
 
 def configured_probes() -> dict:
