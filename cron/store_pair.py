@@ -460,7 +460,7 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                         # Before invalidating this cache, preserve history the old store can recover
                         # only from it. Never import mirror definitions or overwrite a database row.
                         _save_missing_history(cj, live)
-                    if has_db and (old_jobs is not None or db_file.exists()):
+                    if has_db:
                         db_src, gen = _stage_restore(cj, db_src, rollback, data, live)
                         doc = data if isinstance(data, dict) else {"jobs": data}
                         raw = json.dumps(dict(doc, runtime_gen=gen), indent=2, ensure_ascii=False).encode()

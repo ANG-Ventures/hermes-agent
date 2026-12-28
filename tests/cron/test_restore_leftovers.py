@@ -87,6 +87,40 @@ def test_kill_in_a_full_restore_shows_one_store(tmp_path, monkeypatch, mode, def
     assert seen == sorted(seen, reverse=True) and seen.count("old") >= 2 and seen.count("new") >= 2
 
 
+@pytest.mark.parametrize("mode", ["0", "only"])
+@pytest.mark.parametrize("live", [True, False])
+def test_kill_in_a_restore_of_records_shows_all_or_none(tmp_path, monkeypatch, mode, live):
+    """0fb9ddcc37cf: onto no store at all, the restored database alone showed its local jobs. cd9204ebbe1d: with records
+    off, the first load after a kill behind the rename ran the backup's paused job and missed its local one."""
+    monkeypatch.setattr("cron.env_settings.launch_only_settings", lambda *_: [])
+    old, new = ({J: ("live", True)} if live else {}), {J: ("snapshot", False), K: ("do it", True)}
+
+    def seed(home):
+        monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
+        path = _open(monkeypatch, home / "src")
+        path.parent.mkdir(parents=True)
+        _write(path, _definition(J, prompt="snapshot"))
+        cj.pause_job(J)
+        cj.save_jobs([*cj.load_jobs(), _definition(K)])
+        store_pair.capture(home / "src", home / "backup")
+        with rs.connect(home / "backup") as conn:
+            assert set(rs.read_records(conn).local) == {K}
+        monkeypatch.setenv("HERMES_CRON_OVERRIDES", mode)
+        if live:
+            path = _open(monkeypatch, home)
+            path.parent.mkdir()
+            _write(path, _definition(J, prompt="live"))
+
+    def observe(home):
+        _open(monkeypatch, home)
+        shown = {j["id"]: (j["prompt"], j["enabled"]) for j in cj.load_jobs()}
+        assert shown in (old, new)
+        return shown == new
+
+    seen = _kill_at_every_step(tmp_path, mode, "1", "full", [], [], seed, observe)
+    assert seen == sorted(seen) and seen.count(False) >= 1 and seen.count(True) >= 2
+
+
 @pytest.mark.parametrize("launch_only", [(), ("HERMES_CRON_OVERRIDES",), ("HERMES_CRON_DEFINITIONS_ONLY",)])
 @pytest.mark.parametrize("mode", ["both", "only"])
 def test_no_foreign_load_folds_a_record_its_owner_accepted(tmp_path, monkeypatch, mode, launch_only):

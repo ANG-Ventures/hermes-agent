@@ -2122,10 +2122,9 @@ def _effective_view(jobs, stamp, repair, data):
 def _leftover_view(jobs, stamp, repair, locked: bool):
     """``_effective_view`` in mode ``0``: what another mode left behind still counts until jobs.json shows it. The
     file is judged as it always was in this mode; a damaged one is repaired first and shows the records after that."""
+    if locked:
+        _recover_pending_now()  # a replacement or restore jobs.json already names brings its records first
     records = _stored_records("0")
-    if records is not None and locked:
-        _recover_pending_now()  # a replacement jobs.json already names finishes its records first
-        records = _stored_records("0")
     if records is None:
         return jobs, stamp, repair, None
     damaged = bool(repair)
