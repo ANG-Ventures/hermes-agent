@@ -140,6 +140,51 @@ async def test_his_message_after_the_restart_cancels(fleet):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("contact,why", [
+    ("a hand call", "hand call since the question"),
+    ("his message", "owner event: discord message on default"),
+    ("his message before the restart", "owner event: discord message on default"),
+    ("his message on another gateway", "owner event: telegram message on aegis")])
+async def test_a_contact_between_the_filing_and_the_new_window_cancels(fleet, contact, why):
+    """While no process times the ask, nothing else records that he was reached or was there."""
+    reach, peer = await _listening(fleet), fleet.start("aegis")
+    await fleet.run(60)
+    fleet.file("A47")
+    await fleet.run(60)
+    reach.gap("reconnected")  # drops the ask as "unknown"
+    await fleet.run(60)
+    if contact == "his message before the restart":
+        reach.saw("discord", "message")
+        await fleet.run(60)
+    reach = fleet.start()
+    fleet.clock.now += TICK_S
+    await reach.tick("discord is retrying")
+    if contact == "a hand call":
+        fleet.door_row("call", "Something else?")
+    elif contact == "his message":
+        reach.saw("discord", "message")
+    elif contact == "his message on another gateway":
+        peer.saw("telegram", "message")
+    await fleet.settle()
+    fleet.clock.now += TICK_S
+    await reach.tick("discord is retrying")
+    await fleet.run(3600)
+    assert fleet.sent == [] and fleet.why()[1:] == [why]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("beat", ["", "{}", '{"owner": {"at": 9e9, "platform": "discord", "kind": "message"}}'])
+async def test_a_last_beat_that_cannot_be_used_does_not_stop_the_start(fleet, beat):
+    path = fleet.root / "state/owner-reach/gateways/default.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(beat)
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert fleet.sent == [("text", "A47")]
+
+
+@pytest.mark.asyncio
 async def test_every_restart_starts_the_window_again(fleet):
     """Also for an ask that an "unknown" had dropped."""
     reach = await _listening(fleet)

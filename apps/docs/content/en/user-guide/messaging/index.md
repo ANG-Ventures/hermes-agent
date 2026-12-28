@@ -447,8 +447,8 @@ has cancelled, or that an earlier call read out, is left out: the call then give
 ask. Asks that do not block never text or call. The same rules apply: any activity from him cancels for good, at most 8 texts a day, the `OFF` file, and
 nothing for an ask that is being timed when a gateway on the host reconnects or another gateway restarts. Only the
 gateway of the default profile does this. When it restarts itself, the 15 minutes of each open blocking ask start again
-once it listens, unless that ask was already texted, or was cancelled by him, a text or call by hand, the daily limit or
-the `OFF` file. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
+once it listens, unless that ask was already texted, or was cancelled by any activity from him or a text or call by hand
+since the filing, the daily limit or the `OFF` file. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
 about filed asks. `reach` is read from the root `config.yaml` when the gateway starts, and needs `owner_ids`.
 
 ### Session continuity

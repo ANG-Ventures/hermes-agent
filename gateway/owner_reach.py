@@ -24,7 +24,8 @@ Off as well while ``gateway.owner_reach.owner_ids`` in the root config is empty 
 
 With ``gateway.owner_inbox.reach`` the default profile's gateway also times the blocking asks filed in the approvals
 ledger (``<root>/scripts/approvals/approve.py``), each from its filing or, when it was filed before
-this process listened, from the moment it did: after a restart an open ask gets a new silent window. One that was texted
+this process listened, from the moment it did: after a restart an open ask gets a new silent window. Whatever he did, and
+any text or call by hand, since the filing still cancels it. One that was texted
 or that something other than an "unknown" ended (his event, a hand call) stays ended. The ledger is read on every tick
 and says which are open; ``approve.py text`` words and sends the text, and one call reads out every open blocking ask
 that is still timed.
@@ -95,9 +96,11 @@ class _Question:
     busy: bool = False
     ask_id: str = ""  # an ask filed in the approvals ledger, not a ``clarify`` question
     called: bool = False  # a call that read out the open asks was placed before this one's text
+    heard_from: float = 0.0  # every gateway must have listened from here on: ``since``, or later after a restart
     hold_until: float = field(init=False)
 
     def __post_init__(self) -> None:
+        self.heard_from = self.heard_from or self.since
         self.hold_until = self.due + HOLD_S
 
 
@@ -148,7 +151,7 @@ class OwnerReach:
         self.listening_since: Optional[float] = None
         self.deaf = "just started"  # why it last was not listening
         self.serves = False  # a platform with an owner id has run in this process, or should have
-        self.last_event: Optional[dict] = None
+        self.last_event: Optional[dict] = self._event_before_the_start()
         self._clock_offset = clock() - monotonic()
         self._read_until = 0.0
         self._heard_until = 0.0
@@ -161,6 +164,17 @@ class OwnerReach:
         self._inbox_seen: set[str] = set()
         self._inbox_down = False  # the last read of the asks failed
         self._inbox_calling = False
+
+    def _event_before_the_start(self) -> Optional[dict]:
+        """His last event in the beat of the process before this one, which the first beat of this one replaces."""
+        try:
+            event = json.loads(self._beat_path(self.profile).read_text(encoding="utf-8-sig"))["owner"]
+            return event if event and event["at"] <= self.clock() else None  # later: the clock was set back
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.warning("owner reach: the last beat before the start could not be read", exc_info=True)
+            return None
 
     # ── what happened ───────────────────────────────────────────────────────────────────────────
 
@@ -327,16 +341,16 @@ class OwnerReach:
             if state is None:
                 if path.exists():
                     return f"unknown: {name} has an unreadable state file"
-                reported = beat and beat["at"] > q.since - BEAT_STALE_S
+                reported = beat and beat["at"] > q.heard_from - BEAT_STALE_S
                 alive = reported or live_gateway_pid_for_home(home)
                 return f"unknown: {name} runs without a state file" if alive else None
             if not runtime_status_pid_is_live(state):
                 stamp = normalize_updated_at(state.get("updated_at"))
-                down_before = stamp and datetime.fromisoformat(stamp).timestamp() < q.since - BEAT_STALE_S
+                down_before = stamp and datetime.fromisoformat(stamp).timestamp() < q.heard_from - BEAT_STALE_S
                 return None if down_before else f"unknown: {name} stopped after the question"
         if beat is None or beat["pid"] != (state["pid"] if state and not own else os.getpid()) or abs(self.clock() - beat["at"]) > BEAT_STALE_S:
             return _NotYet(f"unknown: {name} does not report")
-        if beat["listening_since"] is None or beat["listening_since"] > q.since:
+        if beat["listening_since"] is None or beat["listening_since"] > q.heard_from:
             return f"unknown: {name} was not listening the whole time ({beat['deaf']})"
         # After a stall the platform's next answer still brings what he sent meanwhile, also when the last read before
         # it had reached the due time.
@@ -412,10 +426,11 @@ class OwnerReach:
         return ended.union(sends)
 
     async def _time_ask(self, ask: dict, listening: float) -> None:
-        since = max(float(ask["at"]), listening)
+        since = float(ask["at"])
+        heard_from = max(since, listening)
         key, link = f"inbox-{ask['id']}", (ask["surfaces"].get("forum") or {}).get("url") or ""
-        q = _Question(key, ask["problem"], "the owner's inbox", link, since, since + TEXT_AFTER_S,
-                      session_key=key, ask_id=ask["id"])  # a key of its own: ``close`` is for a chat's questions
+        q = _Question(key, ask["problem"], "the owner's inbox", link, since, heard_from + TEXT_AFTER_S,
+                      session_key=key, ask_id=ask["id"], heard_from=heard_from)  # a key of its own: ``close`` is for a chat's questions
         self.questions[key] = q
         await self._log("asked", key, where=q.where, link=link)
 
