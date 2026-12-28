@@ -1021,6 +1021,20 @@ def test_anchor_memo_builds_a_ca_set_once_and_balances_every_reference():
     assert memo(bundle) != first
 
     assert memo([b"leaf", b"intermediate"]) != memo([b"leaf", b"intermediate"])
+    peer = ssl_verify._PeerChain(bundle)
+    assert len({memo(bundle), memo(peer), memo(peer)}) == 3  # nor a long one, even with a kept set's members
+
+
+def test_the_anchor_warm_up_does_not_install_truststore(monkeypatch):
+    """Injecting this late would miss HTTPS libraries that are already loaded."""
+    import ssl
+
+    from agent import ssl_verify
+
+    monkeypatch.setattr(ssl_verify, "_installed", None)
+    before = ssl.SSLContext
+    ssl_verify.warm_platform_anchors()
+    assert ssl_verify._installed is None and ssl.SSLContext is before
 
 
 @pytest.mark.platforms("macos")  # Security.framework is the backend that converts the bundle
@@ -1048,7 +1062,8 @@ def recording(certs):
     return build(certs)
 
 _macos._der_certs_to_cf_cert_array = recording
-from agent.ssl_verify import warm_platform_anchors
+from agent.ssl_verify import install_truststore, warm_platform_anchors
+install_truststore()
 
 async def handshake(port, ctx):
     _, writer = await asyncio.open_connection("127.0.0.1", port, ssl=ctx)
@@ -1077,4 +1092,67 @@ asyncio.run(main())
             [sys.executable, "-c", script, str(known.server_port), str(unknown.server_port)],
             env=env, capture_output=True, text=True, timeout=60, check=False,
         )
+        assert child.returncode == 0, child.stdout + child.stderr
+
+
+@pytest.mark.platforms("macos")
+def test_a_long_server_chain_is_judged_by_its_own_leaf(tmp_path):
+    """Two servers send the same 16 certificates, each with its own leaf first. The one whose leaf is
+    not trusted is refused, also right after the trusted one was accepted."""
+    import subprocess
+    import sys
+
+    import certifi
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    with _private_https_server(tmp_path / "a") as (_, trusted), \
+            _private_https_server(tmp_path / "b") as (_, untrusted):
+        end = "-----END CERTIFICATE-----\n"
+        filler = end.join(Path(certifi.where()).read_text(encoding="utf-8").split(end)[:14]) + end
+        for own, other in ((trusted, untrusted), (untrusted, trusted)):
+            (own.parent / "chain.pem").write_text(
+                own.read_text(encoding="utf-8") + other.read_text(encoding="utf-8") + filler, encoding="utf-8")
+        script = """
+import asyncio, ssl, sys
+from pathlib import Path
+
+def server_context(folder):  # built before truststore replaces ssl.SSLContext
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(folder / "chain.pem", folder / "provider.key")
+    return ctx
+
+root = Path(sys.argv[1])
+servers = [server_context(root / name) for name in ("a", "b")]
+from truststore import _macos
+chains, build = [], _macos._der_certs_to_cf_cert_array
+
+def recording(certs):
+    chains.append(len(certs))
+    return build(certs)
+
+_macos._der_certs_to_cf_cert_array = recording
+from agent.ssl_verify import install_truststore
+assert install_truststore()
+
+async def main():
+    ports = []
+    for ctx in servers:
+        server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0, ssl=ctx)
+        ports.append(server.sockets[0].getsockname()[1])
+    client = ssl.create_default_context(cafile=str(root / "a" / "provider-ca.pem"))
+    _, writer = await asyncio.open_connection("127.0.0.1", ports[0], ssl=client)
+    writer.close()
+    try:
+        await asyncio.open_connection("127.0.0.1", ports[1], ssl=client)
+    except ssl.SSLCertVerificationError:
+        pass
+    else:
+        raise AssertionError("an untrusted leaf was accepted")
+    assert chains.count(16) == 2, chains
+
+asyncio.run(main())
+"""
+        child = subprocess.run([sys.executable, "-c", script, str(tmp_path)], env=_child_env(tmp_path),
+                               capture_output=True, text=True, timeout=60, check=False)
         assert child.returncode == 0, child.stdout + child.stderr

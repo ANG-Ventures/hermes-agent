@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import functools
 import logging
 import os
 import ssl
@@ -139,9 +140,13 @@ def _memoize_openssl_bundle_reload() -> None:
         logger.debug("truststore OpenSSL bundle memo not installed", exc_info=True)
 
 
-# Server chains are a handful of certificates; only a CA bundle is worth keeping.
+# Below this a conversion is too cheap to keep.
 _ANCHOR_MEMO_MIN_CERTS = 16
 _ANCHOR_MEMO_MAX_SETS = 8
+
+
+class _PeerChain(list):
+    """A server's chain. Its order says which certificate is the leaf, so it is never memoized."""
 
 
 def _anchor_array_memo(build: Callable[[list[bytes]], Any], retain: Callable[[Any], Any],
@@ -151,7 +156,7 @@ def _anchor_array_memo(build: Callable[[list[bytes]], Any], retain: Callable[[An
     lock = threading.Lock()
 
     def cert_array(certs: list[bytes]) -> Any:
-        if len(certs) < _ANCHOR_MEMO_MIN_CERTS:
+        if isinstance(certs, _PeerChain) or len(certs) < _ANCHOR_MEMO_MIN_CERTS:
             return build(certs)
         key = frozenset(certs)  # the first handshake re-orders the list
         with lock:
@@ -190,14 +195,24 @@ def _memoize_macos_anchor_array() -> None:
     SecCertificate through five ctypes calls, and every call drops the GIL. Alone that is 3 ms; with
     busy agent threads each call waits its turn for the GIL again, and an async client's handshake
     runs on the event loop: 10 s holds in the shared gateway. The array is keyed by the certificates
-    themselves, so a changed bundle builds a new one. Trust evaluation is untouched.
+    themselves, so a changed bundle builds a new one. The same converter also takes the server's
+    chain, which is marked and always converted anew. Trust evaluation is untouched.
     """
     try:
         macos = _macos_backend()
         if macos is None:
             return
+        from truststore import _api
+
+        verify = _api._verify_peercerts_impl
+
+        @functools.wraps(verify)
+        def verify_peer(ssl_context: ssl.SSLContext, cert_chain: list[bytes], *args: Any, **kwargs: Any) -> None:
+            verify(ssl_context, _PeerChain(cert_chain), *args, **kwargs)
+
         cf = macos.CoreFoundation
         cf.CFRetain.argtypes, cf.CFRetain.restype = [ctypes.c_void_p], ctypes.c_void_p
+        _api._verify_peercerts_impl = verify_peer  # first: the memo is only safe with chains marked
         macos._der_certs_to_cf_cert_array = _anchor_array_memo(
             macos._der_certs_to_cf_cert_array, cf.CFRetain, cf.CFRelease)
     except Exception:
@@ -209,9 +224,10 @@ def warm_platform_anchors() -> None:
     """Build the CA arrays of the default aiohttp and httpx contexts now (macOS; a no-op elsewhere).
 
     The gateway runs this in a worker thread before its adapters connect, so that not even the first
-    handshake converts a bundle on the event loop.
+    handshake converts a bundle on the event loop. It never installs truststore itself: that belongs
+    to process start, before any HTTPS library loads.
     """
-    macos = _macos_backend() if install_truststore() else None
+    macos = _macos_backend() if _installed else None
     if macos is None:
         return
     import httpx
