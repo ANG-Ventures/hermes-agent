@@ -49,6 +49,11 @@ def _default_pool_snapshot() -> str:
         return "-"
 
 
+# How long /stop keeps the event loop waiting for an agent that cannot take the interrupt at once
+# (``agent.interrupt_control.interrupt_must_wait``: a compaction commit is in flight).
+_STOP_INTERRUPT_WAIT_S = 0.25
+
+
 class _StopStageClock:
     """Per-stage wall clock for the /stop path, rendered as one ``PHASE=stop_stages`` line."""
 
@@ -790,12 +795,16 @@ class GatewayAgentCacheMixin:
 
     def _interrupt_running_turn(
         self, session_key: str, *, interrupt_reason: str, invalidation_reason: str, tool_reason: str | None = None,
+        wait_s: float | None = None,
     ) -> int:
         """Sync core shared by /stop, /new and eviction: request a hard interrupt on the in-flight
         agent, invalidate its run generation, and reap the tool processes that turn spawned.
         ``tool_reason`` names a system issuer (eviction); ``None`` keeps the user attribution of /stop and /new.
+        ``wait_s`` bounds the wait for an agent that cannot take the interrupt at once: past it the interrupt is
+        delivered from its own thread when the agent can take it, and the caller goes on (``None`` waits it out).
         Returns the post-bump generation."""
         from contextvars import copy_context
+        from agent.interrupt_control import interrupt_must_wait
         from gateway.run import _AGENT_PENDING_SENTINEL, _reap_gateway_turn_processes, request_hard_interrupt
         state = self._peek_session_state(session_key)
         running_agent = state.turn.agent if state else None
@@ -803,9 +812,21 @@ class GatewayAgentCacheMixin:
         if running_agent and running_agent is not _AGENT_PENDING_SENTINEL:
             # A raising interrupt implementation must not leave the slot unroutable: the generation
             # bump and release below are the cleanup that matters.
-            with _log_suppressed(logging.WARNING, "Failed to interrupt running agent for %s; continuing",
-                                 session_key, exc_info=True):
-                request_hard_interrupt(running_agent, interrupt_reason, tool_reason=tool_reason)
+            def _request() -> None:
+                with _log_suppressed(logging.WARNING, "Failed to interrupt running agent for %s; continuing",
+                                     session_key, exc_info=True):
+                    request_hard_interrupt(running_agent, interrupt_reason, tool_reason=tool_reason)
+
+            if wait_s is None or not interrupt_must_wait(running_agent):
+                _request()
+            else:
+                requester = threading.Thread(
+                    target=copy_context().run, args=(_request,), name="gateway-stop-interrupt", daemon=True)
+                requester.start()
+                requester.join(wait_s)
+                if requester.is_alive():
+                    logger.warning("PHASE=stop_interrupt_deferred key=%s waited=%.1fs: the agent is committing a "
+                                   "compaction; it is interrupted when that ends", session_key, wait_s)
             _process_task_id = getattr(running_agent, "_gateway_turn_process_task_id", "")
             _process_baseline = getattr(running_agent, "_gateway_turn_process_baseline", None)
         # Bump the generation BEFORE scheduling the reap thread and capture the post-bump value:
@@ -929,6 +950,9 @@ class GatewayAgentCacheMixin:
         try:
             _generation_at_interrupt = self._interrupt_running_turn(
                 session_key, interrupt_reason=interrupt_reason, invalidation_reason=invalidation_reason,
+                # The turn lease keeps the next message behind the stopped turn, so /stop need not see the
+                # interrupt land. /new and /queue run go on to replace the session or its turn: they wait.
+                wait_s=_STOP_INTERRUPT_WAIT_S if _take_reason.startswith("stop_command") else None,
             )
             _stop_clock.mark("bump")
             _persistent = self._session_state(session_key).persistent   # every caller is a person's command

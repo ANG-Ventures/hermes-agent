@@ -17,6 +17,8 @@ from tools.context import set_interrupt as _set_interrupt
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
 
+_LOCK_TYPE = type(threading.Lock())
+
 # ``interrupt()`` categories that mean a human stopped the turn. Any other ``_tool_interrupt_reason`` was
 # supplied by a system producer via ``tool_reason`` (watchdogs, lease loss, lifecycle cancellation) and is
 # attributed to it in the turn exit reason instead of being booked as a user stop (#112647).
@@ -212,6 +214,21 @@ def _fence_cancel_before_commit(fence, *, when_in_flight: bool, failure_log: str
             cancel_before_commit(fence)
         except Exception:
             logger.debug(failure_log, exc_info=True)
+
+
+def interrupt_must_wait(agent) -> bool:
+    """True when a hard interrupt of *agent* would block its caller now: a compaction commit is in flight
+    (the interrupt waits it out), or another interrupt is waiting for one with the redirect lock held.
+    The interrupt also reaches the agent's children, so theirs count. A hint for a caller that must not
+    block (the gateway's event loop): the answer can change before the interrupt is requested."""
+    state = vars(agent)
+    lock = state.get("_pending_redirect_lock")
+    if isinstance(lock, _LOCK_TYPE) and lock.locked():
+        return True
+    fence = state.get("_active_compression_commit_fence")
+    if fence is not None and fence.commit_in_flight:
+        return True
+    return any(interrupt_must_wait(child) for child in list(state.get("_active_children") or ()))
 
 
 def _ic_lock(agent, attr: str):
