@@ -7,8 +7,7 @@
  *  - switching between the branch and its parent (3 round trips, then a
  *    reload) never renders the other session's turns or duplicates a part.
  *
- * Compaction lineages live in lineage-rotation.spec.ts (#121148) and
- * lineage-compaction-prompt.spec.ts (#121088). The #121096 mechanism
+ * Compaction is covered by lineage-compaction-prompt.spec.ts (#121088). The #121096 mechanism
  * (index-keyed response-group children) is NOT reached by this switching
  * scenario — see the PR's NOT COVERED list.
  */

@@ -52,11 +52,7 @@ A small, deterministic Electron suite that guards three issue classes end to end
 - **Session lineage** — `lineage-sidebar.spec.ts`: a branch child is born
   titled (#121062) and is its own sidebar row; switching branch ↔ parent (3
   round trips + reload) never renders the other session's turn or a duplicate
-  part (in-page sampler). `lineage-rotation.spec.ts`: REAL rotated
-  compression rows (`hermes chat -q` with `compression.in_place: false` on the
-  same `HERMES_HOME`, compacting against the fake provider), then the Desktop
-  shows one row per lineage live, after rotations, after reload and after a
-  cold relaunch (#121148). `lineage-compaction-prompt.spec.ts`: a redirect
+  part (in-page sampler). `lineage-compaction-prompt.spec.ts`: a redirect
   prompt acknowledged mid-turn whose turn then compacts; the refresh passes
   through `preserveLocalPendingTurnMessages` (#121088).
 - **Remote topology** — `remote-topology.spec.ts`: the whole app on a remote
