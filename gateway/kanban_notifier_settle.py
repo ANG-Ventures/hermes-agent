@@ -1,7 +1,9 @@
 """How the kanban notifier ends a claimed batch: settled, put back, or given up (t_5aae3059).
 
-The collector moves a subscription's cursor before anything is sent, so whatever goes wrong afterwards has to end
-here or the batch is lost. A put-back rewinds the whole claim and remembers which lines were posted
+The collector moves a subscription's cursor before anything is sent and records the batch beside it
+(``open_claim``), so whatever goes wrong afterwards ends here, or, when the process is killed, at the next gateway: it
+delivers a batch nobody settled again, and a wake that has its boomerang claim by then is not run twice
+(:func:`withhold_claimed`). A put-back rewinds the whole claim and remembers which lines were posted
 (``Unfinished``): the next tick skips those lines and still builds the wake from every event of the batch. That
 memory is the process's, like the held lines of the lifecycle digest: after a restart a line may post twice, and
 none is missing.
@@ -9,11 +11,12 @@ none is missing.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
-from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES
+from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES, unwritten_settles
 
 
 @dataclass
@@ -89,14 +92,35 @@ async def delivery_failed(runner: Any, d: dict, what: str, exc: Exception, *, no
 
 
 async def settle(runner: Any, d: dict) -> None:
-    """Delivered. The claim already moved the cursor, so a failed advance repeats and loses nothing."""
+    """Delivered: the batch's ``open_claim`` ends. The cursor has moved already; a failed write is made up by the next
+    tick, and until then this process knows not to deliver the batch again."""
     d["settled"] = True
     _batches(runner).pop(_batch_key(d), None)
     try:
         await _to_thread_process_service(runner._kanban_advance, d["sub"], d["cursor"], d.get("board"))
+        unwritten_settles(runner).pop(_batch_key(d), None)
     except Exception as exc:  # health: allow BLE001 -- see above
+        unwritten_settles(runner)[_batch_key(d)] = d["cursor"]
         logger.warning("kanban notifier: cursor of %s not written again after its delivery: %s",
                        d["sub"]["task_id"], exc)
+
+
+async def withhold_claimed(d: dict) -> None:
+    """Before the batch's wake is built: an event whose wake a boomerang claim owns already wakes nobody here, however
+    the card reads now. It has one when the batch was claimed, dispatched and then not settled (a kill, a put-back).
+    An event whose dispatch failed is the session's own wake."""
+    from gateway import kanban_wake_queue as wake_queue
+
+    try:
+        outcomes = await asyncio.to_thread(wake_queue.claim_outcomes, d.get("board"), d["sub"]["task_id"], _event_ids(d))
+    except OSError as exc:   # as for a claim that cannot be written: the wake goes out
+        logger.warning("kanban notifier: wake claims of %s not read: %s", d["sub"]["task_id"], exc)
+        return
+    for event_id, outcome in outcomes.items():
+        if outcome == "dispatch_failed":
+            (d.get("auto") or {}).pop(event_id, None)
+        else:
+            d.setdefault("suppressed", {})[event_id] = "boomerang-claimed"
 
 
 async def _broke(runner: Any, d: dict, exc: Exception) -> None:

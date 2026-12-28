@@ -2996,6 +2996,7 @@ class GatewayKanbanWatchersMixin:
                         # never land in _sent_event_ids, so their wake (the
                         # sole delivery) stays.
                         _self_ids = (set(d.get("self_event_ids") or ()) & _sent_event_ids) | _alerts_own_ids
+                        await _settle.withhold_claimed(d)
                         # t_4c7da648: a suppressed event never wakes, sent or not.
                         _suppressed_ids = set(d.get("suppressed") or ())
                         # S5 (t_4f6afb67): an event whose wake is no decision for the
@@ -3347,11 +3348,21 @@ class GatewayKanbanWatchersMixin:
                                 )
                                 continue
 
-                        # Delivery complete (text ping for push adapters, wake
-                        # self-post for non-push, wake injection for wake-only
-                        # push subs): advance cursor. The cursor is the dedup
-                        # mechanism — it prevents re-delivery of the same
-                        # event on subsequent ticks.
+                        if _is_push_adapter and send_passive and _alerts_entry is None and _wake_kinds:
+                            # notify+wake: the text ping above was the
+                            # delivery; the wake injection stays best-effort.
+                            # Before the batch is settled: a gateway killed in
+                            # between delivers it again, wake included.
+                            try:
+                                await _push_wake()
+                            # A wake that keeps failing must show in normal logs: WARNING, with its traceback.
+                            except Exception as _wk_err:  # health: allow BLE001 -- must not wedge the tick
+                                logger.warning(
+                                    "kanban notifier: wakeup injection failed for %s: %s",
+                                    sub["task_id"], _wk_err, exc_info=True,
+                                )
+                        # Delivery complete: the batch is settled and not
+                        # delivered again.
                         await _settle.settle(self, d)
                         if not _is_push_adapter:
                             # Nothing left to deliver on this path (the wake,
@@ -3362,23 +3373,6 @@ class GatewayKanbanWatchersMixin:
                         # before reaching here). A reopened ``done`` card is
                         # re-subscribed explicitly by its controller; leaving
                         # the row would keep waking the origin session.
-                        if _is_push_adapter and send_passive and _alerts_entry is None and _wake_kinds:
-                            # notify+wake: the text ping above was the
-                            # delivery and the cursor has advanced; the wake
-                            # injection stays best-effort.
-                            try:
-                                await _push_wake()
-                            except Exception as _wk_err:
-                                # Best-effort: the notification itself already
-                                # delivered and the cursor has advanced, so a
-                                # broken wake path must not wedge the tick — but
-                                # log at WARNING with a traceback rather than
-                                # DEBUG so a persistently-failing wake is visible
-                                # in normal logs instead of silently no-op'ing.
-                                logger.warning(
-                                    "kanban notifier: wakeup injection failed for %s: %s",
-                                    sub["task_id"], _wk_err, exc_info=True,
-                                )
                         if task_terminal:
                             await _to_thread_process_service(
                                 self._kanban_unsub, sub, board_slug,

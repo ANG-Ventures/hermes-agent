@@ -955,7 +955,9 @@ def retarget_notify_subs(
             chunk = ids[start:start + 500]
             where = f"LOWER(platform) = LOWER(?) AND chat_id IN ({','.join('?' * len(chunk))})"
             moved += conn.execute(
-                f"UPDATE OR IGNORE kanban_notify_subs SET chat_id = ? WHERE {where}", (to_chat_id, platform, *chunk),
+                # A batch in delivery is settled under the old key: with its claim kept it would go out again.
+                f"UPDATE OR IGNORE kanban_notify_subs SET chat_id = ?, open_claim = NULL WHERE {where}",
+                (to_chat_id, platform, *chunk),
             ).rowcount
             conn.execute(f"DELETE FROM kanban_notify_subs WHERE {where}", (platform, *chunk))
     return moved
@@ -1087,6 +1089,28 @@ def board_events_after(cursor: Optional[int], *, board: Optional[str] = None,
     return [rows[-1]["id"] if rows else cursor, events]
 
 
+@dataclass(frozen=True)
+class OpenClaim:
+    """``kanban_notify_subs.open_claim``: the batch a claimant took and has not settled. It is written with the cursor
+    move, and gone with the advance or the rewind that ends the batch, so a claimant killed in between leaves it."""
+
+    old_cursor: int
+    new_cursor: int
+    at: int
+    claimant: str
+
+    def __str__(self) -> str:
+        return f"{self.old_cursor}:{self.new_cursor}:{self.at}:{self.claimant}"
+
+    @classmethod
+    def parse(cls, raw: Optional[str]) -> Optional[OpenClaim]:
+        try:
+            old, new, at, claimant = str(raw or "").split(":", 3)
+            return cls(int(old), int(new), int(at), claimant)
+        except ValueError:
+            return None
+
+
 def claim_unseen_events_for_sub(
     conn: sqlite3.Connection,
     *,
@@ -1095,6 +1119,8 @@ def claim_unseen_events_for_sub(
     chat_id: str,
     thread_id: Optional[str] = None,
     kinds: Optional[Iterable[str]] = None,
+    claimant: Optional[str] = None,
+    abandoned: Optional[str] = None,
 ) -> tuple[int, int, list[Event]]:
     """Atomically claim unseen events for one subscription.
 
@@ -1104,8 +1130,18 @@ def claim_unseen_events_for_sub(
     writer lock and only the first claims a given event range. Callers send the
     events, then leave the cursor or call :func:`rewind_notify_cursor` on
     delivery failure.
+
+    ``claimant``: recorded with the cursor move as the row's :class:`OpenClaim`, until the caller advances or
+    rewinds. ``abandoned``: the row's ``open_claim`` as the caller read it, when its claimant is gone; if the row
+    still has it, that batch is claimed again with whatever is new.
     """
+    key = _sub_key(task_id, platform, chat_id, thread_id)
     with _kb.write_txn(conn):
+        left = OpenClaim.parse(abandoned)
+        if left is not None:
+            conn.execute("UPDATE kanban_notify_subs SET last_event_id = ?, open_claim = NULL " + _SUB_KEY_WHERE
+                         + " AND open_claim = ? AND last_event_id = ?",
+                         (left.old_cursor, *key, abandoned, left.new_cursor))
         old_cursor = _notify_cursor(conn, task_id, platform, chat_id, thread_id)
         if old_cursor is None:
             return 0, 0, []
@@ -1115,15 +1151,17 @@ def claim_unseen_events_for_sub(
         )
         if not events:
             return old_cursor, old_cursor, []
-        _cas_cursor(conn, _sub_key(task_id, platform, chat_id, thread_id), new_cursor, old_cursor)
+        claim = OpenClaim(old_cursor, new_cursor, int(time.time()), claimant) if claimant else None
+        _cas_cursor(conn, key, new_cursor, old_cursor, claim)
         return old_cursor, new_cursor, events
 
 
-def _cas_cursor(conn: sqlite3.Connection, key: tuple, new_cursor: int, expected: int) -> sqlite3.Cursor:
-    """Move ``last_event_id`` only if it still equals ``expected``."""
+def _cas_cursor(conn: sqlite3.Connection, key: tuple, new_cursor: int, expected: int,
+                claim: Optional[OpenClaim] = None) -> sqlite3.Cursor:
+    """Move ``last_event_id`` (and set ``open_claim``) only if it still equals ``expected``."""
     return conn.execute(
-        "UPDATE kanban_notify_subs SET last_event_id = ? " + _SUB_KEY_WHERE + " AND last_event_id = ?",
-        (int(new_cursor), *key, int(expected)),
+        "UPDATE kanban_notify_subs SET last_event_id = ?, open_claim = ? " + _SUB_KEY_WHERE + " AND last_event_id = ?",
+        (int(new_cursor), str(claim) if claim else None, *key, int(expected)),
     )
 
 
@@ -1138,7 +1176,7 @@ def advance_notify_cursor(
 ) -> None:
     with _kb.write_txn(conn):
         conn.execute(
-            "UPDATE kanban_notify_subs SET last_event_id = ? " + _SUB_KEY_WHERE,
+            "UPDATE kanban_notify_subs SET last_event_id = ?, open_claim = NULL " + _SUB_KEY_WHERE,
             (int(new_cursor), *_sub_key(task_id, platform, chat_id, thread_id)),
         )
 

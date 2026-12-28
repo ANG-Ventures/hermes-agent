@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -625,6 +626,73 @@ def test_the_route_of_a_waiting_wake_is_one_the_card_still_has(children):
     with kb.connect_closing() as conn:
         kb.set_task_session(conn, card, "operator:apollo")
     assert route(here) == there
+    with kb.connect_closing() as conn:   # the wake moves back: ``there`` keeps a notify-only subscription
+        kbn.add_notify_sub(conn, task_id=card, platform="discord", chat_id=here, thread_id="", delivery_mode="notify+wake",
+                           also=True, takeover=True)
+        assert {s["chat_id"]: s["delivery_mode"] for s in kbn.list_notify_subs(conn, card)} == {
+            here: "notify+wake", there: "notify"}
+    assert route(there) == here
+
+
+@pytest.mark.parametrize("path, stop, outcome", [
+    ("owner-wake", False, "dropped"), ("owner-wake", True, "dropped"), ("notifier", False, "acknowledge")])
+def test_an_owner_wake_whose_card_moved_to_a_worker_profile_reaches_nobody_there(executor, monkeypatch, path, stop, outcome):
+    """``kanban.wake_owner_profiles`` holds for the home the card has when its wake's turn comes."""
+    card, turns = _card(executor, title="card"), []
+    moved = executor["runner"].session_store.get_or_create_session(SessionSource(
+        platform=Platform.DISCORD, chat_id="1553876718639390764", chat_type="group", user_id=HUMAN, profile="worker"))
+    executor["action"] = "acknowledge"
+
+    async def deliver_turn(_runner, home, text, _cards):
+        turns.append(home.session_key)
+        return True
+
+    monkeypatch.setattr("gateway.kanban_owner_wake.deliver_turn", deliver_turn)
+
+    async def go():
+        await _wake(executor, executor["busy"], 100)
+        assert await ah.dispatch(
+            executor["runner"], board=None, task={"id": card, "title": "t"}, event_id=101, kind="mechanical_wake",
+            event_ts=0, disposition=Disposition(AUTO, "fork", 0, "mechanical_wake"), wake_text="job 7 failed",
+            home_sid=executor["group"].session_id, route={}, path=path)
+        with kb.connect_closing() as conn:
+            kb.set_task_session(conn, card, moved.session_key)
+        if stop:
+            _config(False)
+        await _drain(executor)
+
+    asyncio.run(go())
+    assert _claims()[ah.claim_key(None, card, 101)]["outcome"] == outcome
+    assert turns == [] and len(executor["children_run"]) == (outcome == "acknowledge")
+    if outcome == "dropped":
+        [body] = _comments(card)
+        assert "'worker' is not an operator profile" in body and "job 7 failed" in body
+
+
+@pytest.mark.parametrize("row, kind", [("blocked_assess", "blocked"), ("crash_first_occurrence", "crashed")])
+def test_a_wake_the_stop_surfaced_reaches_its_owner_past_a_newer_assignee_comment(executor, row, kind):
+    """No child ran, so there is no finding that could be stale: the owner has seen nothing of this wake yet."""
+    card = _card(executor, title="card")
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, card, "review_requested", {"summary": "handed back"})
+        kb._append_event(conn, card, kind, {})
+        conn.execute("UPDATE task_events SET created_at = created_at - 60 WHERE task_id = ?", (card,))
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", ("blocked" if kind == "blocked" else "ready", card))
+        event_id = conn.execute("SELECT MAX(id) FROM task_events").fetchone()[0]
+
+    async def go():
+        await _wake(executor, executor["busy"], 100)
+        await _wake(executor, card, event_id, row=row, kind=kind, text="which region?")
+        _config(False)
+        with kb.connect_closing() as conn:
+            kb.add_comment(conn, card, "worker", "still waiting for the region")
+        await _drain(executor)
+
+    asyncio.run(go())
+    [turn] = executor["adapter"].handled
+    assert "which region?" in turn.text and executor["children_run"] == []
+    assert fresh.filter_event(turn) is False
+    assert _claims()[ah.claim_key(None, card, event_id)]["outcome"] == "owner_review"
 
 
 def _comments(tid):
@@ -897,6 +965,49 @@ def test_a_damaged_state_file_that_cannot_be_moved_is_not_overwritten(children, 
     with pytest.raises(PermissionError):
         state.bump_retry("t_1")
     assert state.path.read_bytes() == b"{"
+
+
+def test_a_state_file_that_cannot_be_read_is_not_taken_for_an_empty_one(children, monkeypatch):
+    state = ah.BoomerangWakeState()
+    state.claim("k", {"key": "k", "task_id": "t_1", "state": ah.STATE_CLAIMED, "queued_at": 1.0})
+    before, read = state.path.read_bytes(), Path.read_bytes
+
+    def unreadable(path):
+        if path == state.path:
+            raise OSError(5, "Input/output error")
+        return read(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", unreadable)
+        with pytest.raises(OSError):
+            state.bump_retry("t_2")
+    assert state.path.read_bytes() == before
+
+
+def test_a_first_tick_reads_the_state_file_a_few_times_however_many_wait(children, monkeypatch):
+    """A read of the whole file per waiting wake made it 126 s with 2,000 of them. The gateway was down for hours: a
+    slot of the process before does not make its wake overdue."""
+    state, read, calls = ah.BoomerangWakeState(), wq.read_state, []
+    monkeypatch.setattr(wq, "read_state", lambda path: calls.append(1) or read(path))
+    monkeypatch.setattr(wq, "QUEUE", wq.WakeQueue())
+    monkeypatch.setattr(wq, "_start", lambda *_a: asyncio.Event().wait())
+    with ah._LOCK:
+        state._read()
+        state._write({"claims": {f"k{i}": {
+            "key": f"k{i}", "board": None, "task_id": f"t_{i}", "event_id": i, "row": "crash_first_occurrence",
+            "delegation_id": f"del-{i}", "state": ah.STATE_CLAIMED, "queued_at": 1000.0 + i,
+            "slot_at": 1000.0 if i < 3 else None} for i in range(60)}})
+    calls.clear()
+
+    async def boot():
+        await wq.reconcile_tick(children["runner"])
+        cost = len(calls)
+        assert [t.entry["key"] for t in wq.QUEUE._waiting] == [f"k{i}" for i in range(1, 60)]
+        assert {c["state"] for c in _claims().values()} == {ah.STATE_CLAIMED}
+        assert not any(c["slot_at"] for c in _claims().values())
+        return cost
+
+    assert asyncio.run(boot()) < 20
 
 
 @pytest.mark.parametrize("failures, ran, outcome", [(1, ["mechanical_wake"], "acknowledge"), (9, [], "owner_review")])

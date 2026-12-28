@@ -783,7 +783,9 @@ def test_the_notifier_claims_and_settles_on_the_boards_home(hosts, monkeypatch):
     assert len(away) == 1 and away[0][5][-1][1] == "completed" and away[0][6].title == "lives on b"
     # read from the board on its home, not from the copy here: the card the close made ready rides the wake
     assert [kid["id"] for kid in away[0][7]["ready_state"][away[0][5][-1][0]]] == [waiting]
-    assert _notifier_deliveries(monkeypatch) == []                      # claimed on the home: not claimed twice
+    assert _notifier_deliveries(monkeypatch) == away                    # claimed on the home and not settled: again
+    kwn.sub_op("default", "advance_notify_cursor", sub, new_cursor=away[0][4])
+    assert _notifier_deliveries(monkeypatch) == []                      # settled on the home: not claimed twice
     kwn.sub_op("default", "rewind_notify_cursor", sub, claimed_cursor=away[0][4], old_cursor=away[0][3])
     hosts("b")
     assert _notifier_deliveries(monkeypatch) == away                    # the home's own tick reads the same

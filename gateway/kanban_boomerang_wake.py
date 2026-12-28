@@ -4292,7 +4292,7 @@ async def notifier_dispatch(runner: Any, d: dict, sub: dict, board: Optional[str
     owned: dict = {}
     for ev in d["events"]:
         disp = (d.get("auto") or {}).get(ev.id)
-        if ev.kind not in wake_kinds:
+        if ev.kind not in wake_kinds or ev.id in (d.get("suppressed") or ()):
             continue
         ok = disp is not None and await dispatch_or_warn(
             runner, route, board=board, task=task, event_id=ev.id, kind=ev.kind, event_ts=ev.created_at,
@@ -4478,12 +4478,16 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
     await _maybe_prune_claims(state, now)
     handled = 0
     claims = await asyncio.to_thread(state.claims)
+    successors = _restart_successors(claims)
+    requeued = await wake_queue.back_in_line(runner, state, {k: e for k, e in claims.items() if k not in successors},
+                                             run_entry)
+    handled += len(requeued)
     # A restart keeps the queue's order, a merged wake's inherited place included.
     for key, entry in sorted(claims.items(), key=lambda kv: float(kv[1].get("queued_at") or _claimed_at(kv[1]))):
         st = entry.get("state")
-        if st not in OPEN_STATES or entry.get("resurfaced"):
-            continue
-        successor = _restart_successor(key, claims)
+        if st not in OPEN_STATES or entry.get("resurfaced") or key in requeued:
+            continue   # requeued: ``entry`` still has the slot of the process before, and its age
+        successor = successors.get(key)
         if successor:
             # The gateway stopped between persisting the restart redispatch and closing this claim
             # (Prism P1 4623a20b225a): the successor owns the wake, so close this one quietly.
@@ -4503,11 +4507,7 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
             handled += 1
             continue
         if wake_queue.never_started(entry):
-            live = await wake_queue.unstarted_claim(state, key)   # the same claim, back in line: no retry is spent
-            if live and not _alive(key):
-                _INFLIGHT[key] = asyncio.ensure_future(wake_queue.run_queued(runner, live, state, run_entry))
-                handled += 1
-            continue
+            continue   # it changed since ``claims`` was read; the next tick has it
         if st == STATE_EXECUTING and await asyncio.to_thread(
                 board_has_receipt, entry.get("board"), entry["task_id"], entry["delegation_id"]):
             # The write landed before the exit: its handback is owed too, in the same state write.
@@ -4653,11 +4653,10 @@ def _restart_refusal(entry: dict, state: BoomerangWakeState, now: float) -> Opti
     return None
 
 
-def _restart_successor(key: str, claims: dict) -> Optional[str]:
-    """The ``<key>#restartN`` claim a restart redispatch created for ``key``, if any (newest N)."""
-    prefix = f"{key}#restart"
-    found = [k for k in claims if k.startswith(prefix) and k[len(prefix):].isdigit()]
-    return max(found, key=lambda k: int(k[len(prefix):])) if found else None
+def _restart_successors(claims: dict) -> dict:
+    """``key`` -> the ``<key>#restartN`` claim a restart redispatch created for it (newest N)."""
+    found = sorted((int(n), k) for k in claims for n in [k.rpartition("#restart")[2]] if "#restart" in k and n.isdigit())
+    return {k.rpartition("#restart")[0]: k for _n, k in found}
 
 
 async def _restart_redispatch_or_lost(runner: Any, entry: dict, state: BoomerangWakeState, now: float) -> None:
