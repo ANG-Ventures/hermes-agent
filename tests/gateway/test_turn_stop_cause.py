@@ -112,6 +112,23 @@ async def test_a_drain_that_runs_out_stores_restart_and_its_id(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_a_turn_that_ends_while_the_routes_are_marked_was_not_cut(tmp_path, monkeypatch):
+    from gateway.run import GatewayRunner
+    turn = Running(tmp_path, monkeypatch)
+    stored = []
+    monkeypatch.setattr('gateway.run_runtime._store_stops', lambda _authority, turns, cause, *_: stored.append((turns, cause)))
+
+    async def ends_meanwhile(_runner, *_args, **_kwargs):
+        await turn.end()
+        return []
+    with turn.db:
+        await turn.start()
+        monkeypatch.setattr(GatewayRunner, '_mark_running_sessions_resume_pending', ends_meanwhile)
+        await turn.drain()
+    assert not stored
+
+
+@pytest.mark.asyncio
 async def test_a_stop_before_the_drain_runs_out_stays_the_persons(tmp_path, monkeypatch):
     turn = Running(tmp_path, monkeypatch)
     _asked_restart(tmp_path, monkeypatch, 'restart-1')
@@ -255,6 +272,27 @@ async def _by_chat_message(turn, _execution):
         steered=False, redirected=False, effective_mode='interrupt'))
     with patch('gateway.run_inbound.time.time', return_value=105.0):
         assert await chat._hm_busy_preempt(event, source, key) is False
+
+
+@pytest.mark.asyncio
+async def test_a_takeover_is_not_noted_on_the_turn_that_came_after(tmp_path, monkeypatch):
+    """The turn the message meant to end is over once the FIFO answered; the chat now runs the next one."""
+    from tests.gateway.test_telegram_fifo_grace import _busy_telegram_turn
+    turn = Running(tmp_path, monkeypatch)
+    chat, event, source, key = _busy_telegram_turn()
+    chat._resolve_busy_steer_or_redirect = AsyncMock(return_value=SimpleNamespace(
+        steered=False, redirected=False, effective_mode='interrupt'))
+
+    def next_turn_starts(_source):
+        chat._peek_session_state(key).turn.agent = turn.agent
+    chat._retry_authority_refusal = next_turn_starts
+    with turn.db:
+        await turn.start()
+        chat.session_authority, turn.authority.sessions['s'].route = turn.authority, key
+        with patch('gateway.run_inbound.time.time', return_value=105.0):
+            assert await chat._hm_busy_preempt(event, source, key) is False
+        assert turn.authority.sessions['s'].stop_cause is None
+        await turn.end()
 
 
 async def _by_absence(turn, execution):

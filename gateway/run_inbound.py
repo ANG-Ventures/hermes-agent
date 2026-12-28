@@ -1000,7 +1000,7 @@ class GatewayInboundMixin(
         taken = bool(outcome.steered or outcome.redirected)
         if not taken and await asyncio.to_thread(self._retry_authority_refusal, source) is not None:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return False  # a full or closing FIFO turns it away: nothing to end the turn for, or to ack
-        if not taken and outcome.effective_mode == "interrupt":
+        if not taken and outcome.effective_mode == "interrupt" and self._busy_steer_turn_still_live(_quick_key, running_agent):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             note_running_stop(self, 'superseded', lambda live: live.route == _quick_key)
         await self._busy_interrupt_and_ack(event, _quick_key, adapter, state, running_agent, outcome)
         return taken
