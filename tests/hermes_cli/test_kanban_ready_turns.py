@@ -9,6 +9,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_ready_turns
 from hermes_cli import model_policy
 
 
@@ -52,6 +53,15 @@ def in_the_gap(monkeypatch):
     return arm
 
 
+@pytest.fixture
+def claims_tried(monkeypatch):
+    """The cards the tick tried to claim. A host slot is booked before that, so the claim's own check comes too late."""
+    tried = []
+    real = kb.gated_claim
+    monkeypatch.setattr(kb, "gated_claim", lambda conn, task_id, *a, **k: tried.append(task_id) or real(conn, task_id, *a, **k))
+    return tried
+
+
 def _tick(conn, **kw):
     started = []
     kbd.dispatch_once(conn, spawn_fn=lambda task, workspace: started.append(task), **kw)
@@ -76,17 +86,13 @@ def _set(column, value):
     pytest.param(_set("body", "host: ci-box\n"), id="pinned_to_another_host"),
 ])
 def test_a_card_that_moved_while_it_was_decided_is_not_started(
-        kanban_home, all_assignees_spawnable, in_the_gap, monkeypatch, change):
-    """Not even tried: a host slot is booked before the claim, so the claim's own check comes too late."""
-    tried = []
-    real = kb.gated_claim
-    monkeypatch.setattr(kb, "gated_claim", lambda conn, task_id, *a, **k: tried.append(task_id) or real(conn, task_id, *a, **k))
+        kanban_home, all_assignees_spawnable, in_the_gap, claims_tried, change):
     with kbc.connect() as conn:
         task_id = kb.create_task(conn, title="A", assignee="alpha")
         decided = in_the_gap(change)
         assert _tick(conn) == []
         assert decided == [(task_id, True)], "the card was not decided with the board lock handed back"
-        assert tried == []
+        assert claims_tried == []
 
 
 def test_a_rehomed_card_is_decided_again_under_the_lock_and_starts_as_it_is_now(
@@ -97,6 +103,45 @@ def test_a_rehomed_card_is_decided_again_under_the_lock_and_starts_as_it_is_now(
         started = _tick(conn)
         assert decided == [(task_id, True), (task_id, False)]
         assert [t.session_id for t in started] == ["new-home"]
+
+
+def test_a_card_reassigned_before_its_turn_is_not_tried_for_the_old_assignee(
+        kanban_home, all_assignees_spawnable, claims_tried, monkeypatch):
+    """The write lands after routing and before the turn's first read, so both of the turn's reads agree on it."""
+    real, pending = kanban_ready_turns.card_facts, [_set("assignee", "beta")]
+
+    def read(conn, task_id):
+        if pending:
+            with kbc.connect() as other:
+                pending.pop()(other, task_id)
+        return real(conn, task_id)
+
+    monkeypatch.setattr(kanban_ready_turns, "card_facts", read)
+    with kbc.connect() as conn:
+        kb.create_task(conn, title="A", assignee="alpha")
+        assert _tick(conn) == []
+        assert claims_tried == []
+        assert [t.assignee for t in _tick(conn)] == ["beta"]
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_a_refused_cards_files_are_cleaned_up_under_the_lock_and_only_while_it_is_unclaimed(
+        kanban_home, all_assignees_spawnable, monkeypatch, tmp_path, claimed):
+    dropped = []
+
+    def refused(conn, task_id, *a, **k):
+        if claimed and _lock_free():        # in the card's turn, not in the sweep before routing
+            with kbc.connect() as other:
+                _claim(other, task_id)
+        return True
+
+    monkeypatch.setattr(kb, "_workspace_admission_refused", refused)
+    monkeypatch.setattr(kbd, "_drop_refused_carry", lambda conn, row, *a: dropped.append((row["id"], _lock_free())))
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="A", assignee="alpha")
+        _set("workspace_path", str(tmp_path / "ws"))(conn, task_id)
+        assert _tick(conn) == []
+        assert dropped == ([] if claimed else [(task_id, False)])
 
 
 def test_a_card_claimed_elsewhere_in_the_gap_counts_against_the_cap(
@@ -140,3 +185,20 @@ def test_a_tick_resolves_a_profiles_route_once_and_the_next_tick_again(
         assert len(reads) == 2
         assert len(_tick(conn)) == 1
         assert len(reads) == 3
+
+
+@pytest.mark.parametrize("edited", ["config.yaml", ".env"])
+def test_a_profile_edited_to_a_flagship_during_the_tick_starts_no_card_after_the_edit(
+        kanban_home, all_assignees_spawnable, in_the_gap, edited):
+    """An unpinned worker reads its model at startup, so the gate must not answer from before the edit."""
+    alpha = kanban_home / "profiles" / "alpha"
+    alpha.mkdir(parents=True)
+    texts = {"config.yaml": "model:\n  default: {}\n", ".env": "ALPHA_MODEL={}\n"}
+    (alpha / ".env").write_text(texts[".env"].format("claude-opus-5-5"), encoding="utf-8")
+    (alpha / "config.yaml").write_text(
+        texts["config.yaml"].format("claude-opus-5-5" if edited == "config.yaml" else "${ALPHA_MODEL}"), encoding="utf-8")
+    with kbc.connect() as conn:
+        first, second = (kb.create_task(conn, title=t, assignee="alpha") for t in "AB")
+        in_the_gap(lambda c, t: (alpha / edited).write_text(texts[edited].format("claude-fable-5"), encoding="utf-8"))
+        assert [t.id for t in _tick(conn)] == [first]
+        assert kb.get_task(conn, second).status != "running"

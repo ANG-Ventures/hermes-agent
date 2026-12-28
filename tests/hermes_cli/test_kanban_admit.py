@@ -725,7 +725,7 @@ def _decision_sites() -> set:
 
     fn = ast.parse(textwrap.dedent(inspect.getsource(kbd._dispatch_once_locked))).body[0]
     loop = next(n for n in ast.walk(fn) if isinstance(n, ast.For)
-                and ast.unparse(n.iter) == "_turns")
+                and ast.unparse(n.iter) == "enumerate(ready_rows)")
     parents = {c: p for p in ast.walk(fn) for c in ast.iter_child_nodes(p)}
 
     def owner(n):
@@ -1343,7 +1343,7 @@ def _site_triggers():
         "continue: guard_reason is not None": respawn_guard,
         "continue: deferred": provider_admission,
         "continue: _kb._card_skills_refused(conn, row['id'], row_assignee, result, dry_run=dry_run)": card_skills,
-        "continue: _ws_refused or not _turns.settle(row)":
+        "continue: _ws_refused or not ready_rows.settle(row)":
             workspace_admission,
         "continue: _forced is not None": forced_host,
         "continue: _start_held is not None": start_line,

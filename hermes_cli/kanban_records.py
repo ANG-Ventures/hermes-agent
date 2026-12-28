@@ -20,7 +20,7 @@ import re
 import shutil
 import sqlite3
 import sys
-from typing import Callable, Iterator, Optional, TypeVar
+from typing import Any, Callable, Iterator, Optional, TypeVar
 
 from hermes_cli import record_switch
 
@@ -348,6 +348,17 @@ def _layout() -> list:
     if pinned == kb.PINNED_SLUG:
         boards.append((kb.PINNED_SLUG, kb.Path(pin).expanduser()))
     return [(slug, path) for slug, path in boards if slug == kb.DEFAULT_BOARD or path.exists()]
+
+
+def card_facts(conn: sqlite3.Connection, task_id: str) -> Optional[dict[str, Any]]:
+    """What a dispatcher turn is decided on: the card's row, its newest comment that is not the dispatcher's own (the turn
+    itself may have written one) and the board's newest run. None for a card that is gone."""
+    row = conn.execute(
+        "SELECT t.*, (SELECT MAX(id) FROM task_runs) AS _board_run, "
+        "(SELECT MAX(id) FROM task_comments WHERE task_id = t.id "
+        "AND author NOT IN ('dispatcher', 'kanban-dispatcher')) AS _comment "
+        "FROM tasks t WHERE t.id = ?", (task_id,)).fetchone()
+    return dict(row) if row is not None else None
 
 
 def read_everywhere(cls: type[T], table: str, tail: str, args: tuple) -> list[T]:

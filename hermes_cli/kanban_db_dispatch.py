@@ -8206,10 +8206,10 @@ def _dispatch_once_locked(
     _lw.mark("route")
     _cap_excl_on = _kce.enabled(_root_kanban_cfg())  # kanban.placement.capability_block_excludes_host (t_ab345afe)
     # A tick decides each row with the board lock handed back and starts it under the lock (t_64d384ee).
-    _turns = ReadyTurns(conn, ready_rows, active=_lw.active and not (_admit or dry_run), release=_release_lock, hold=_hold_lock,
-                        budget=lambda: (spawn_budget, local_budget, {a for a, n in _per_profile_running.items()
-                                                                     if n >= (_cap_for(a) or n + 1)}))
-    for row_index, row in _turns:
+    ready_rows = ReadyTurns(conn, ready_rows, active=_lw.active and not (_admit or dry_run), release=_release_lock,
+                            hold=_hold_lock, budget=lambda: (spawn_budget, local_budget, {
+                                a for a, n in _per_profile_running.items() if n >= (_cap_for(a) or n + 1)}))
+    for row_index, row in enumerate(ready_rows):
         route, route_arg = row_route.get(row["id"], ("local", None))
         if record_only is not None:
             result.placement_waits[row["id"]] = (
@@ -8395,8 +8395,8 @@ def _dispatch_once_locked(
         if _kb._card_skills_refused(conn, row["id"], row_assignee, result, dry_run=dry_run):
             continue
         _ws_refused = _kb._workspace_admission_refused(conn, row["id"], result, board=board, dry_run=dry_run)
-        if _ws_refused or not _turns.settle(row):      # settle takes the board lock, held from here to the claim
-            if _ws_refused and not dry_run and row["workspace_path"]:
+        if _ws_refused or not ready_rows.settle(row):      # settle takes the board lock, held from here to the claim
+            if _ws_refused and not dry_run and row["workspace_path"] and ready_rows.unclaimed(row):
                 # t_681a9c5e: a carry started before the refusal leaves nothing on the pool host
                 _drop_refused_carry(conn, row, spillover, board,
                                     next((r for t, r in result.workspace_refused if t == row["id"]), "refused"))
@@ -9004,6 +9004,7 @@ def _dispatch_once_locked(
                 if auto:
                     result.auto_blocked.append(claimed.id)
 
+    ready_rows = ready_rows.routed
     _lw.mark("decide")
     if not _admit:
         _hold_lock()        # admit returns below: nothing after its one start needs the board lock

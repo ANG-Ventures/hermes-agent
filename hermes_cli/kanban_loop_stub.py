@@ -130,7 +130,7 @@ def login_url(task: Any) -> Optional[str]:
     from hermes_cli.config_providers import find_provider_entry
     from hermes_cli.kanban_db_dispatch import _worker_profile_scope
     from hermes_cli.kanban_provider_health import effective_provider, model_override
-    from hermes_cli.kanban_tick_steps import tick_memo
+    from hermes_cli.kanban_tick_steps import route_memo
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     from hermes_cli.runtime_provider import resolve_runtime_provider
     provider = (effective_provider(task) or "").strip().lower()
@@ -155,7 +155,7 @@ def login_url(task: Any) -> Optional[str]:
                     return None
             return url
         # Asked for every card on every host: once per route and dispatcher tick (t_64d384ee). An error is not kept.
-        return tick_memo(("login_url", str(home), provider, model), resolve)
+        return route_memo("login_url", home, resolve, provider, model)
     except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- a provider plugin can raise anything; it must not end the tick
         logger.info("%s: no login for %s to send to a pool host: %s", task.id, provider, exc)
         return None

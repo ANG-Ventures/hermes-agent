@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agent.lane_facts import lane_of
-from hermes_cli.kanban_tick_steps import tick_memo
+from hermes_cli.kanban_tick_steps import route_memo
 
 _log = logging.getLogger(__name__)
 
@@ -470,7 +470,7 @@ def effective_provider(task) -> str | None:
         token = set_hermes_home_override(home)
         try:
             # Once per profile and dispatcher tick (t_64d384ee). A read that raised is not kept.
-            model = tick_memo(("profile_model_section", str(home)), lambda: load_config().get("model", {}))
+            model = route_memo("profile_model_section", home, lambda: load_config().get("model", {}))
             return model.get("provider") if isinstance(model, dict) else None
         finally:
             reset_hermes_home_override(token)
@@ -647,7 +647,7 @@ def available_profile_fallback(
     try:
         token = set_hermes_home_override(resolve_profile_env(task.assignee))
         try:
-            chain = tick_memo(("profile_fallback_chain", str(get_hermes_home())), lambda: get_fallback_chain(load_config()))
+            chain = route_memo("profile_fallback_chain", get_hermes_home(), lambda: get_fallback_chain(load_config()))
         finally:
             reset_hermes_home_override(token)
     except (Exception, ConfigBackendUnavailable):  # the latter is a SystemExit: it would end the tick

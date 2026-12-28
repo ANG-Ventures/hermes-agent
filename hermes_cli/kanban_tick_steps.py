@@ -19,7 +19,12 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
-from typing import Any, Callable, Hashable, Iterator
+from pathlib import Path
+from typing import Any, Callable, Hashable, Iterator, Optional, Union
+
+from hermes_cli.config_backend import config_cache_version_or_none
+from hermes_cli.managed_scope import get_managed_dir
+from utils import file_cache_version
 
 _LOCAL = threading.local()
 
@@ -94,6 +99,25 @@ def tick_memo(key: Hashable, compute: Callable[[], Any], *, inner: bool = False)
     except KeyError:
         value = memo[key] = compute()
         return value
+
+
+def route_memo(kind: str, home: Union[str, Path], compute: Callable[[], Any], *key: Hashable) -> Any:
+    """:func:`tick_memo` for part of a profile's model route, read from ``home``'s config and ``.env`` and the managed
+    scope: read again once one of those files changed, so a tick of minutes never judges a card (the flagship gate) on
+    a model its worker will no longer start with (t_64d384ee)."""
+    if not _memos():
+        return compute()
+    managed = get_managed_dir()
+    stamp = tuple(None if d is None else (config_cache_version_or_none(d / "config.yaml"), _env_version(d / ".env"))
+                  for d in (Path(home), managed))
+    return tick_memo((kind, str(home), stamp, *key), compute)
+
+
+def _env_version(path: Path) -> Optional[tuple]:
+    try:
+        return file_cache_version(path)
+    except OSError:
+        return None
 
 
 def record(steps: dict, wall_ms: float) -> dict:
