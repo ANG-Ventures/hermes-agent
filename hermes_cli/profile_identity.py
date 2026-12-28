@@ -276,6 +276,7 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool, *,
 
     from hermes_cli.profiles import get_profile_dir
     from hermes_constants import get_default_hermes_root
+    from gateway.chat_model_pins import ChatModelPins
     from persistence_assembly import open_persistence, profile_scope, store_exists, store_location
     root = get_default_hermes_root()
     migrated = True
@@ -286,6 +287,7 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool, *,
         try:
             store = open_persistence(scope)
             store.profile_identity.rekey_profile(old_canon, new_canon)
+            ChatModelPins(Path(scope.profile_dir) / "sessions").rename_namespace(old_canon, new_canon)
         except Exception as exc:
             migrated = False
             print(

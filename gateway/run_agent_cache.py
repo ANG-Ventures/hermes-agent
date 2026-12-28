@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.interrupt_compat import _accepts_keyword
+from gateway.channel_pin import pin_drops
 from gateway.config import Platform
 from gateway.run_shutdown import _log_suppressed
 from gateway.run_turn_setup_guard import (
@@ -403,6 +404,8 @@ class GatewayAgentCacheMixin:
         provider = primary.get("provider", getattr(agent, "provider", "")) or ""
         # An override whose provider was unavailable this turn ran on the default route instead.
         override = self._session_model_override(session_key) or {}
+        if override and source is not None and pin_drops(self._channel_override_for(source), override):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            override = {}  # a pinned channel's turn never ran the chat's stored pick
         if override.get("model") and override.get("provider") in (None, "", provider):
             model = override["model"]
         elif policy_model:

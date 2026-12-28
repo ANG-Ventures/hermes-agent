@@ -53,8 +53,9 @@ class ChatModelPins:
             conn.execute(sql, (namespace, platform, str(chat_id), json.dumps(clean) if clean else None))
 
     def rename_namespace(self, old: str, new: str) -> None:
-        """Move a renamed profile's pins; one already made under the new name stays."""
-        if not self.path.exists():
+        """Move a renamed profile's pins; one already made under the new name stays, and none stays under *old*."""
+        if old == new or not self.path.exists():
             return
         with closing(sqlite3.connect(self.path, timeout=10)) as conn, conn:
             conn.execute("UPDATE OR IGNORE chat_model_pins SET namespace=? WHERE namespace=?", (new, old))
+            conn.execute("DELETE FROM chat_model_pins WHERE namespace=?", (old,))

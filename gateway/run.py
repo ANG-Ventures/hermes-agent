@@ -7146,6 +7146,7 @@ class GatewayRunner(
 
         Kept when the pin alone does not rebuild this route: the store holds no endpoint and no key, so a
         model alias's own endpoint, or a credential that no longer resolves, is known only to this process.
+        So is a wire or request setting the pick got from the live catalog, which a rebuild does not ask.
         A turn still drops it as soon as the pin names something else."""
         try:
             rebuilt = self._reresolve_model_override_credentials(override)
@@ -7154,6 +7155,9 @@ class GatewayRunner(
             rebuilt = None
         if rebuilt is None or any(
             str(rebuilt.get(k) or "").rstrip("/") != str(override.get(k) or "").rstrip("/") for k in ("provider", "base_url")
+        ) or any(
+            (rebuilt.get(k) or None) != (override[k] or None)
+            for k in ("api_mode", "request_overrides", "capabilities") if k in override
         ):
             return
         if override.get("owns_credentials") and rebuilt.get("api_key") != override.get("api_key"):

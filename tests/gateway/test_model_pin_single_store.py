@@ -130,6 +130,19 @@ class TestPickThePinCannotRebuild:
         assert _pin(tmp_path)[1]["model"] == "adhoc-model"
         assert runner._held_model_override(KEY) == (self.PICK if held else None)
 
+    @pytest.mark.parametrize("field, picked, rebuilt", [
+        ("api_mode", "anthropic_messages", "chat_completions"),
+        ("request_overrides", {"temperature": 0}, {}),
+        ("capabilities", {"native_compaction": True}, {}),
+    ])
+    def test_a_wire_or_request_setting_the_rebuild_misses_is_held(self, tmp_path, field, picked, rebuilt):
+        """The pick asks the live catalog, a rebuild never does (``probe_catalog=False``)."""
+        runner, pick = _boot(tmp_path), {**self.PICK, field: picked}
+        with patch.object(gateway_run.GatewayRunner, "_reresolve_model_override_credentials",
+                          return_value={**self.PICK, field: rebuilt}):
+            runner._set_session_model_override(KEY, pick)
+        assert runner._held_model_override(KEY) == pick
+
     def test_an_alias_with_its_own_key_at_the_providers_url_is_held(self, tmp_path):
         runner, pick = _boot(tmp_path), {**self.PICK, "owns_credentials": True}
         rebuilt = {**self.PICK, "api_key": "provider-key"}
@@ -192,3 +205,28 @@ def test_a_renamed_profile_keeps_its_chats_choices(tmp_path):
     new_key, = store._entries
     assert new_key != key
     assert store.lookup_persisted_route_identity(new_key).identity["model"] == "chosen"
+
+
+def test_a_profile_renamed_with_no_gateway_running_keeps_its_choices():
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+    from hermes_cli.profile_identity import _migrate_profile_identity
+    from hermes_constants import get_hermes_home
+    db = open_persistence(profile_scope(home=get_hermes_home()))
+    seed_session(db, "s1", "telegram")
+    db.close()
+    pins = ChatModelPins(get_hermes_home() / "sessions")
+    pins.set("old", "telegram", "7", CHOSEN)
+    assert _migrate_profile_identity("old", "new", False)
+    assert pins.get("new", "telegram", "7") == (True, CHOSEN)
+
+
+def test_a_rename_leaves_no_pin_under_the_old_name(tmp_path):
+    pins = ChatModelPins(tmp_path)
+    pins.set("old", "discord", "c1", OLDER)
+    pins.set("new", "discord", "c1", CHOSEN)
+    pins.rename_namespace("old", "new")
+    assert pins.get("new", "discord", "c1") == (True, CHOSEN)
+    pins.rename_namespace("new", "new")
+    pins.rename_namespace("new", "old")
+    assert pins.get("old", "discord", "c1") == (True, CHOSEN)
