@@ -308,11 +308,13 @@ def extend_chain(store: MessageStore, parent: str, child: str) -> None:
 
 def stored_ids(store: MessageStore, session_id: str, after: int = 0) -> dict[int, str]:
     """The host id of each of the session's own visible rows newer than row ``after``, the first copy of an id first;
-    read from two indexes alone."""
+    read from two indexes alone, as one value (see ``match_rows``)."""
     rows = "SELECT store_id FROM messages WHERE session_id = ? AND store_id > ? AND superseded_by IS NULL"
-    return dict(_connection(store).execute(
-        "SELECT store_id, host_uid FROM messages WHERE session_id = ? AND host_uid IS NOT NULL AND +store_id > ? "
-        f"AND +store_id IN ({rows}) ORDER BY host_uid, store_id", (session_id, after, session_id, after)).fetchall())
+    found, = _connection(store).execute(
+        "SELECT json_group_array(json_array(host_uid, store_id)) FROM messages WHERE session_id = ? "
+        f"AND host_uid IS NOT NULL AND +store_id > ? AND +store_id IN ({rows})",
+        (session_id, after, session_id, after)).fetchone()
+    return {store_id: uid for uid, store_id in sorted(json.loads(found))}
 
 
 def _own_and_merged(uids: Iterable[str]) -> tuple[str | None, frozenset[str]]:
