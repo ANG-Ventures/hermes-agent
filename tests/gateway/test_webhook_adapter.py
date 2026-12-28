@@ -861,6 +861,21 @@ class TestRawTemplateToken:
 # ===================================================================
 
 
+class TestWhoIsShownASend:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("deliver, extra, nobody", [
+        ("log", {}, True), ("telegram", {"chat_id": "1"}, False)])
+    async def test_a_route_that_only_logs_says_that_it_shows_nobody_the_text(self, deliver, extra, nobody):
+        """The independent read of hermes-agent#1955, N4: ``deliver: log`` answers success to every send and
+        puts the text before nobody, so a line a chat is owed was taken as said (``gateway.fabric_turn``)."""
+        adapter, chat_id = _make_adapter(), "webhook:test:d-owed"
+        adapter._delivery_info[chat_id] = {"deliver": deliver, "deliver_extra": extra}
+        if deliver == "log":
+            assert (await adapter.send(chat_id, "a line the chat is owed")).success is True
+        assert adapter.shows_nobody(chat_id) is nobody
+
+
 class TestCrossPlatformDeliveryMirror:
     """An opted-in route's delivered response is appended to the TARGET chat's session (real state.db),
     so a follow-up reply there has context; without the opt-in the target transcript is untouched."""
@@ -919,18 +934,94 @@ class TestCrossPlatformDeliveryMirror:
             ("user", "[Webhook delivery: ambush-nfl]\nHenderson OUT Wednesday")]
         assert self._transcript(default_home, "dm-default") == []
 
-    @pytest.mark.asyncio
-    async def test_the_mirror_of_a_delivery_runs_off_the_event_loop(self, homes, monkeypatch):
-        """The mirror waits for a lock of the profile home; on the loop that wait would stop every chat."""
-        import threading
+    # The independent read of hermes-agent#1955 (card t_985ae043; O1 to O3): with the mirror on a thread of the
+    # shared pool, a delivery could be answered as failed after the chat had it, two deliveries could swap in
+    # the transcript, and every delivery waited for a free thread. ``placed``: the profile placed a chat on a
+    # pool computer once, so its mirror waits for a lock of the profile home and must not run on the loop.
+    _PLACED = pytest.mark.parametrize("placed", [False, True], ids=["never placed a chat", "placed a chat once"])
+
+    def _delivering(self, homes, monkeypatch, placed, mirror):
         import gateway.mirror
-        ran_on = []
-        monkeypatch.setattr(gateway.mirror, "mirror_to_session",
-                            lambda *_a, **_k: ran_on.append(threading.get_ident()) or True)
-        adapter = self._attach_target(_make_adapter())
+        from gateway import host_pin
+        if placed:
+            (homes[0] / host_pin.PLACED_FILE).write_text("{}")
+        monkeypatch.setattr(gateway.mirror, "mirror_to_session", mirror)
+        return self._attach_target(_make_adapter())
+
+    @_PLACED
+    @pytest.mark.asyncio
+    async def test_a_delivery_cancelled_while_its_mirror_runs_is_answered_as_delivered(self, homes, monkeypatch, placed):
+        """O1. The platform has the message and the delivery's task is cancelled while the mirror runs on a
+        thread (a reconnect cancels the adapter's background tasks): it answered 502, and the sender's retry
+        posted the message a second time."""
+        import threading
+        loop_thread, release = threading.get_ident(), threading.Event()
+        # A mirror on the loop cannot be interrupted; one on a thread is still running when the cancel lands.
+        adapter = self._delivering(homes, monkeypatch, placed, lambda *_a, **_k: (
+            threading.get_ident() == loop_thread or release.wait(10)) and True)
+        target = adapter.gateway_runner._authorization_adapter("telegram")
+        route = {"deliver": "telegram", "deliver_extra": {"chat_id": self._CHAT}, "mirror_to_session": True}
+        answers = []
+        for request in (1, 2):
+            handler = asyncio.ensure_future(adapter._handle_deliver_only("shipped", {}, route, "r", "push", "d-1"))
+            if request == 1:
+                await async_wait_until(lambda: target.send.await_count == 1, timeout=5)
+                for task in list(adapter._background_tasks):
+                    task.cancel()
+            answers.append(json.loads((await handler).text)["status"])
+            release.set()
+        assert answers == ["delivered", "duplicate"] and target.send.await_count == 1
+        await adapter.disconnect()
+
+    @_PLACED
+    @pytest.mark.asyncio
+    async def test_two_deliveries_at_once_are_mirrored_in_the_order_of_their_sends(self, homes, monkeypatch, placed):
+        """O2. Each mirror ran on a thread of its own, so the slower one of two landed second in the transcript."""
+        import threading
+        loop_thread, second_began, rows = threading.get_ident(), threading.Event(), []
+
+        def mirror(_platform, _chat, text, **_more):
+            first = text.endswith("first")
+            if not first:
+                second_began.set()
+            elif threading.get_ident() != loop_thread:
+                second_began.wait(1)        # the slower one: the second mirror overtakes it when it can run beside it
+            rows.append(text.splitlines()[1])
+            return True
+        adapter = self._delivering(homes, monkeypatch, placed, mirror)
         delivery = {"deliver": "telegram", "route": "r", "mirror": True, "deliver_extra": {"chat_id": self._CHAT}}
-        assert (await adapter._deliver_cross_platform("telegram", "hi", delivery)).success is True
-        assert ran_on and ran_on[0] != threading.get_ident()
+        await asyncio.gather(*(adapter._deliver_cross_platform("telegram", text, delivery)
+                               for text in ("first", "second")))
+        await async_wait_until(lambda: len(rows) == 2, timeout=5)
+        assert rows == ["first", "second"]
+        await adapter.disconnect()
+
+    @_PLACED
+    @pytest.mark.asyncio
+    async def test_a_delivery_takes_no_thread_of_the_shared_pool(self, homes, monkeypatch, placed):
+        """O3 and N8. With every thread of the gateway's shared pool busy, a delivery waited for one, and
+        deliveries that waited for the lock held the pool against every other chat. A profile that never
+        placed a chat mirrors on the loop, as before placement; one that did, on the adapter's own thread."""
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        ran_on = []
+        adapter = self._delivering(homes, monkeypatch, placed,
+                                   lambda *_a, **_k: ran_on.append(threading.get_ident()) or True)
+        loop, free, shared = asyncio.get_running_loop(), threading.Event(), ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(shared)
+        busy = loop.run_in_executor(None, free.wait)
+        try:
+            for mirror in (False, True):
+                delivery = {"deliver": "telegram", "route": "r", "mirror": mirror,
+                            "deliver_extra": {"chat_id": self._CHAT}}
+                answered = await asyncio.wait_for(adapter._deliver_cross_platform("telegram", "hi", delivery), 5)
+                assert answered.success is True
+            await async_wait_until(lambda: ran_on, timeout=5)
+        finally:
+            free.set()
+            await busy
+        assert len(ran_on) == 1 and (ran_on[0] != threading.get_ident()) is placed
+        await adapter.disconnect()
 
     @pytest.mark.asyncio
     async def test_route_without_opt_in_never_touches_the_target_transcript(self, homes):

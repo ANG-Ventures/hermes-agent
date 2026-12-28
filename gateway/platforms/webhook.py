@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextvars
 import hashlib
 import hmac
 import json
@@ -24,6 +25,7 @@ import subprocess
 import time
 import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, UTC
 from contextlib import suppress
 from dataclasses import dataclass
@@ -40,6 +42,7 @@ except ImportError:
     AIOHTTP_AVAILABLE = False
     web = None  # type: ignore[assignment]
 
+from gateway import host_pin
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms._shared import secrets_match, timestamp_fresh
 from gateway.platforms.base import BasePlatformAdapter, SendResult
@@ -274,6 +277,7 @@ class WebhookAdapter(BasePlatformAdapter):
         from hermes_constants import get_routing_process_hermes_home
 
         super().__init__(config, Platform.WEBHOOK)
+        self._mirror_thread: Optional[ThreadPoolExecutor] = None    # ``_mirror_after_send``
         extra = config.extra
         # Empty string / null host normalises to None ("bind all families").
         self._host: Optional[str] = extra.get("host", DEFAULT_HOST) or None
@@ -394,6 +398,9 @@ class WebhookAdapter(BasePlatformAdapter):
             if runner:
                 await runner.cleanup()
         finally:
+            if self._mirror_thread is not None:     # the mirrors it was given still run
+                self._mirror_thread.shutdown(wait=False)
+                self._mirror_thread = None
             await self._coalescer.flush()  # buffered events are dispatched, not dropped, on shutdown/reconnect
             await self._batcher.flush_all()
             self._mark_disconnected()
@@ -416,6 +423,17 @@ class WebhookAdapter(BasePlatformAdapter):
             logger.warning("[webhook] Destination unavailable for %s", chat_id, exc_info=True)
             return SendResult(success=False, error="Webhook destination unavailable or unauthorized")
         return await self._deliver_to(delivery, chat_id, content)
+
+    def shows_nobody(self, chat_id: str) -> bool:
+        """Whether nothing this adapter is given for *chat_id* is put before a person: its route only logs
+        (``deliver: log``), in a send and in a turn's reply alike. A line the chat is owed is then not taken as
+        said (``gateway.fabric_turn``). A destination that cannot be read shows nobody anything either."""
+        from gateway.platforms.webhook_delivery import retained_destination
+        try:
+            return retained_destination(self, chat_id)["deliver"] == "log"
+        except Exception:
+            logger.debug("[webhook] Destination unavailable for %s", chat_id, exc_info=True)
+            return True
 
     async def _deliver_to(self, delivery: dict[str, Any], chat_id: str, content: str) -> SendResult:
         deliver_type = delivery["deliver"]
@@ -1304,10 +1322,29 @@ class WebhookAdapter(BasePlatformAdapter):
             if not self.gateway_runner._shared_bot_target_allowed(target_platform, profile, chat_id, thread_id):
                 return SendResult(success=False, error=f"{platform_name}:{chat_id} is not routed to profile {profile}")
             result = await adapter.send(chat_id, content, metadata={"thread_id": thread_id} if thread_id else None)
-            if result.success:
-                # Off the loop: the mirror waits for a lock of the profile home (``host_pin.mirror_lock``).
-                await asyncio.to_thread(self._mirror_delivery, platform_name, str(chat_id), content, delivery, thread_id)
+            if result.success and delivery.get("mirror") is True:
+                self._mirror_after_send(platform_name, str(chat_id), content, delivery, thread_id)
             return result
+
+    def _mirror_after_send(self, *mirror: Any) -> None:
+        """The mirror of a message the platform has, with no await between the send and the delivery's answer:
+        a cancel there answers failure for a message the chat got, and the sender's retry posts it twice. Call
+        inside the routed profile's scope.
+
+        A profile that never placed a chat on a pool computer mirrors here, as before placement: no lock is
+        taken, and the rows are in the order of the sends. One that did waits for ``host_pin.mirror_lock`` of
+        its home, which must not be on the loop: its mirrors run on this adapter's one mirror thread, in the
+        order of the sends, and never on the pool every other chat's thread hops share."""
+        try:
+            placed = host_pin.placed_once(get_hermes_home())
+        except OSError:     # it cannot be looked at: not "never placed"
+            placed = True
+        if not placed:
+            self._mirror_delivery(*mirror)
+            return
+        if self._mirror_thread is None:
+            self._mirror_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="webhook-mirror")
+        self._mirror_thread.submit(contextvars.copy_context().run, self._mirror_delivery, *mirror)
 
     def _delivery_config(self, profile: Optional[str]):
         """Gateway config of the profile a delivery is bound to (call inside ``_profile_scope``)."""

@@ -913,8 +913,8 @@ def test_a_failed_return_to_the_computer_a_line_names_keeps_the_line(tmp_path, m
 
 def test_a_send_that_shows_nobody_the_line_does_not_acknowledge_it(tmp_path, monkeypatch):
     """Prism 6bdd893f7def. ``LocalSessionAdapter.send`` publishes nothing and answers success: in a local
-    session every owed line was taken as said with nobody told. The adapter declares it, and the line stays
-    owed until a surface that shows it delivers it."""
+    session every owed line was taken as said with nobody told. The adapter declares it, and no send of the
+    line is made or counted: it goes into the turn's reply (``test_session_handoff_second_reader``)."""
     from gateway.session_local import LocalSessionAdapter
     assert LocalSessionAdapter.send_shows_text is False
 
@@ -922,11 +922,8 @@ def test_a_send_that_shows_nobody_the_line_does_not_acknowledge_it(tmp_path, mon
         await owed_a_line_on_host_b(stack)
         runner, message = the_gateway(stack, monkeypatch)
         runner.shows = False
-        assert (await message("host-b", "m4"))["final_response"] == "host-b answers: m4"
-        assert runner.sent == [] and stub.left_silent(stack.home, SID) == ["host-a"]
-        runner.shows = True
-        await message("host-b", "m5")
-        assert "host-a did not answer" in runner.sent[0][1] and stub.left_silent(stack.home, SID) == []
+        assert "host-a did not answer" in (await message("host-b", "m4"))["final_response"]
+        assert runner.sent == [] and stub.left_silent(stack.home, SID) == []
     go(tmp_path, monkeypatch, steps)
 
 

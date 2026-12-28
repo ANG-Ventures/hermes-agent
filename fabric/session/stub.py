@@ -279,7 +279,7 @@ def all_owed(home: Path, session_id: str) -> list[Owed]:
     no id: no acknowledgement ends it."""
     try:
         unseen = host_pin.unseen(home, session_id)
-    except OSError as error:
+    except (OSError, ValueError) as error:      # ValueError: a byte in it that is no text
         logger.error("fabric: the messages session %s was sent outside a turn cannot be read: %s", session_id, error)
         unseen = [("", "")]
     return [*(Owed(entry, what) for entry, what in _ledger(home, session_id).items()),
@@ -342,12 +342,12 @@ def to_say(home: Path, session_id: str, host: str) -> list[Owed]:
 
 
 async def _owed_after(home: Path, session_id: str, host: str) -> list[Owed]:
-    """``to_say`` once the turn on *host* ran: a file that cannot be read now takes nothing from its reply, and
-    what is owed stays owed."""
+    """``to_say`` once the turn on *host* ran: a file that cannot be read now, or holds a value of another shape,
+    takes nothing from its reply, and what is owed stays owed."""
     try:
         return await asyncio.to_thread(to_say, home, session_id, host)
-    except OSError as error:
-        logger.error("fabric session %s: what it is owed could not be read after its turn: %s", session_id, error)
+    except Exception:
+        logger.exception("fabric session %s: what it is owed could not be read after its turn", session_id)
         return []
 
 

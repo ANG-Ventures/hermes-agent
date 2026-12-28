@@ -92,24 +92,46 @@ def owed_text(owed: list, host: str = "") -> str:
         owed_line(owed)) if part)
 
 
-async def _say_owed(runner: Any, source: Any, home: Any, session_id: str, still_current: Any, host: str = "") -> None:
-    """Send the chat what it is owed, and only when that message was delivered where a person reads it is it
-    owed no more: what this message held is acknowledged by its ids. A turn that was stopped or superseded says
-    nothing, and neither does a chat with no adapter to send through or one whose send shows nobody the text
-    (``send_shows_text``): the line stays for the next reply. Nothing here holds the turn's reply back: the hand-over's files were read before
-    the turn ran (``SessionHosts.run``), and one that cannot be read or written now is logged and paged, with
-    the line still owed."""
+#: How long the reply of a turn that ran waits for the line the chat is owed: the read of what is owed, the
+#: line's own send and its acknowledgement (which waits for ``host_pin.mirror_lock``) together. After it the reply
+#: goes out, what was begun goes on by itself, and a line that was not acknowledged stays owed.
+OWED_WAIT_S = 2.0
+_notices: set = set()       # the tasks of ``_within``, kept from the collector until they are done
+
+
+async def _within(deadline: float, work: Any, session_id: str) -> Any:
+    """*work*'s result, or None when it is not done at *deadline* (the loop's clock): it is not cancelled, so a
+    send that reaches the chat late is still acknowledged. *work* raises nothing."""
+    task = asyncio.ensure_future(work)
+    _notices.add(task)
+    task.add_done_callback(_notices.discard)
+    done, _ = await asyncio.wait({task}, timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+    if done:
+        return task.result()
+    logger.warning("fabric: the reply of session %s does not wait longer for the line the chat is owed", session_id)
+    return None
+
+
+async def _read_owed(home: Any, session_id: str, host: str) -> list:
     from fabric.session import stub
     try:
-        owed = await asyncio.to_thread(stub.to_say, home, session_id, host)
-    except OSError as error:
-        _notes_failed(home, session_id, "read", error)
-        return
-    adapter = runner._delivery_adapter_for(source) if owed and still_current() else None
-    # ``send_shows_text = False`` is an adapter's own word that its send puts the text before nobody
-    # (``LocalSessionAdapter``: viewers read the event stream). Its success acknowledges nothing.
-    if adapter is None or not getattr(adapter, "send_shows_text", True):
-        return
+        return await asyncio.to_thread(stub.to_say, home, session_id, host)
+    except Exception as error:      # whatever the files hold (a byte that is no text, a value of another shape)
+        logger.exception("fabric: what session %s is owed could not be read", session_id)
+        _page_notes(home, "read", error)
+        return []
+
+
+async def _acknowledge(home: Any, session_id: str, owed: list) -> None:
+    from fabric.session import stub
+    try:
+        await asyncio.to_thread(stub.said, home, session_id, owed)
+    except Exception as error:      # the owner has the line; it is said again rather than the reply withheld
+        logger.exception("fabric: what session %s is owed could not be recorded as said", session_id)
+        _page_notes(home, "recorded as said", error)
+
+
+async def _send_owed(runner: Any, adapter: Any, source: Any, home: Any, session_id: str, owed: list, host: str) -> None:
     from gateway.run import _interim_metadata
     try:
         sent = await adapter.send(source.chat_id, owed_text(owed, host),
@@ -118,21 +140,49 @@ async def _say_owed(runner: Any, source: Any, home: Any, session_id: str, still_
         logger.warning("fabric: the line owed to session %s was not sent", session_id, exc_info=True)
         return
     if getattr(sent, "success", False):
-        try:
-            await asyncio.to_thread(stub.said, home, session_id, owed)
-        except OSError as error:    # the owner has the line; it is said again rather than the reply withheld
-            _notes_failed(home, session_id, "recorded as said", error)
+        await _acknowledge(home, session_id, owed)
     else:
         logger.warning("fabric: the line owed to session %s was not delivered: %s", session_id,
                        getattr(sent, "error", None))
 
 
-def _notes_failed(home: Any, session_id: str, what: str, error: OSError) -> None:
+async def _say_owed(runner: Any, source: Any, home: Any, session_id: str, still_current: Any, host: str = "", *,
+                    with_reply: bool = False) -> str:
+    """Tell the chat what it is owed, and only when a person can read it is it owed no more: what was told is
+    acknowledged by its ids. The answer is text to put before the turn's reply, "" for none.
+
+    An adapter whose send shows the text gets the line in a message of its own, acknowledged when that send
+    succeeded. One whose send shows nobody the text (``send_shows_text = False``: only a turn's reply is shown)
+    gets it in the reply of a turn that ran on a pool computer (*with_reply*), which counts as shown. A turn that
+    was stopped or superseded says nothing, and neither does a chat with no adapter, one whose route shows nobody
+    anything (``shows_nobody``), or a turn that runs in the gateway on an adapter that shows only replies: the
+    line stays for the next reply.
+
+    Nothing here replaces the turn's reply or holds it longer than ``OWED_WAIT_S``: the hand-over's files were
+    read before the turn ran (``SessionHosts.run``), and whatever fails now is logged and paged, with the line
+    still owed."""
+    deadline = asyncio.get_running_loop().time() + OWED_WAIT_S
+    owed = await _within(deadline, _read_owed(home, session_id, host), session_id)
+    adapter = runner._delivery_adapter_for(source) if owed and still_current() else None
+    if adapter is None:
+        return ""
+    nobody = getattr(adapter, "shows_nobody", None)
+    if callable(nobody) and nobody(source.chat_id) is True:
+        return ""
+    if getattr(adapter, "send_shows_text", True):
+        await _within(deadline, _send_owed(runner, adapter, source, home, session_id, owed, host), session_id)
+        return ""
+    if not with_reply:
+        return ""
+    await _within(deadline, _acknowledge(home, session_id, owed), session_id)
+    return owed_text(owed, host)
+
+
+def _page_notes(home: Any, what: str, error: Exception) -> None:
     from gateway.turn_error_pager import page_owed_bookkeeping
     from hermes_constants import profile_name_for_home
-    logger.error("fabric: what session %s is owed could not be %s: %s", session_id, what, error)
     page_owed_bookkeeping(profile_name_for_home(home) or "default",
-                          f"what a chat is owed could not be {what}: {error.strerror or error}")
+                          f"what a chat is owed could not be {what}: {getattr(error, 'strerror', None) or error}")
 
 
 def _refused(runner: Any, line: str) -> dict[str, Any]:
@@ -216,8 +266,11 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             "this chat runs."),
             "failed": True, "completed": False, "error": result.get("error") or "no reply"}
     # In a message of its own, before the reply: its send result says whether the owner has the line, and only
-    # then is it owed no more. A reply the gateway discards (the run is no longer current) says nothing.
-    await _say_owed(runner, source, home, session_id, still_current, host=result["host"])
+    # then is it owed no more. A reply the gateway discards (the run is no longer current) says nothing. In the
+    # reply itself where the chat's adapter shows nothing else.
+    line = await _say_owed(runner, source, home, session_id, still_current, host=result["host"], with_reply=True)
+    if line:
+        reply = f"{line}\n\n{reply}"
     # The conversation's rows are on the host and in the central copy; these two are this gateway's own record. What
     # the far agent said of the turn (failed, not completed) stays with it: a failure's text is not a normal answer,
     # and a turn the provider refused is not written here as a message the model is sent again.
