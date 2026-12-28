@@ -59,6 +59,7 @@ def parse_choice(reply_text: Optional[str], replied_to: Optional[str]) -> Option
 def apply_choice(choice: MenuChoice, *, actor: str = "") -> str:
     """Blocking: re-home the card. Returns the one-line reply for the chat."""
     from gateway.kanban_home_route import SessionLookupError, home_from_row, read_session_row
+    from hermes_cli import conversations, kanban_db_notify
     from hermes_cli import kanban as kc
     from hermes_cli import kanban_db as kb
 
@@ -66,7 +67,13 @@ def apply_choice(choice: MenuChoice, *, actor: str = "") -> str:
         return f"\u26a0 No option {choice.number} in that menu."
     try:
         row = read_session_row(choice.session)
-    except SessionLookupError as exc:
+        if kanban_db_notify.homes_mode() == "on":
+            from gateway.kanban_home_route import chat_row, recorded_chat
+
+            cid = conversations.of_session(choice.session)
+            if cid and (chat := recorded_chat(cid)):
+                row = chat_row(chat)
+    except (SessionLookupError, conversations.ConversationConflict, conversations.ConversationStoreUnavailable) as exc:
         return f"\u26a0 {choice.card} not re-homed: {exc}"
     target = home_from_row(choice.session, row).target
     if target is None:
@@ -75,6 +82,8 @@ def apply_choice(choice: MenuChoice, *, actor: str = "") -> str:
         task = kb.get_task(conn, choice.card)
         if task is None:
             return f"\u26a0 No card {choice.card} on board {choice.board}."
+        if kanban_db_notify.homes_mode() == "on" and kanban_db_notify.inherited_home(conn, choice.card):
+            return f"{choice.card} already has a home ({task.session_id}); rehomes are final, nothing changed."
         current = None
         if task.session_id and not kb.is_operator_home(task.session_id):
             try:

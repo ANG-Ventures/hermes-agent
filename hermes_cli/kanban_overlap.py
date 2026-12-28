@@ -126,6 +126,10 @@ def origin_session(body: Optional[str], session_id: Optional[str]) -> Optional[s
     name no minting session, so they count as unknown (Prism P1
     ead8d09886c1), never as one session's deliberate fan-out.
     """
+    from .kanban_db_notify import homes_mode
+
+    if homes_mode() == "on":
+        body = None  # use the typed creator, never a claim in the body
     for line in (body or "").splitlines():
         line = line.strip()
         if line.lower().startswith("origin:"):
@@ -263,13 +267,23 @@ def find_overlaps(
     threshold: int = OVERLAP_THRESHOLD,
 ) -> list[dict]:
     """Cards from another origin session in the window that share the incident."""
+    from .kanban_db_notify import homes_mode
+    from .kanban_db import conversation_ids
+
+    typed = homes_mode() == "on"
+    if typed and task_id:
+        creator = conn.execute("SELECT creator_session_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if creator and creator[0]:
+            session_id = creator[0]
     mine = origin_session(body, session_id)
+    chats = conversation_ids([mine]) if typed and mine else None
     feats = features(title, body)
     if not any(feats.values()):
         return []
     linked = _linked_ids(conn, task_id or "", parents)
     rows = conn.execute(
-        "SELECT id, title, body, session_id, created_at FROM tasks "
+        "SELECT id, title, body, " + ("COALESCE(creator_session_id, session_id)" if typed else "session_id") +
+        " AS session_id, created_at FROM tasks "
         "WHERE created_at >= ? AND status != 'archived' AND tenant IS ? AND id != ?",
         (int(now) - int(window_seconds), tenant, task_id or ""),
     ).fetchall()
@@ -278,6 +292,8 @@ def find_overlaps(
         if row["id"] in linked:
             continue
         theirs = origin_session(row["body"], row["session_id"])
+        if chats and theirs and chats.intersection(conversation_ids([theirs]) or ()):
+            continue
         if mine and theirs and mine == theirs:
             continue  # a session's own fan-out is a deliberate split
         score, reasons = score_pair(

@@ -231,7 +231,11 @@ def test_I2_grep_gate_single_query_filters_on_session_id(mod):
     idx = (REPO / "hermes_cli" / "kanban_home_index.py").read_text()
     body = idx[idx.index("def open_cards"):]
     selects = re.findall(r"FROM cards WHERE[^\n]*", body)
-    assert len(selects) == 1 and "session_id IN" in selects[0]
+    assert len(selects) == 1 and "WHERE {clause}" in selects[0]
+    assert "clause, ids = kanban_db.home_filter(session_ids," in body
+    from hermes_cli import kanban_db
+    clause, params = kanban_db.home_filter([SID])
+    assert "session_id IN" in clause and params == [SID]
 
 
 def test_I8_read_only_uri_never_immutable(mod, home):

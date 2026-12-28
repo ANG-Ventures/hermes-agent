@@ -4974,6 +4974,8 @@ def home_ruling_msg_id(
 
 
 def _origin_channel(conn: sqlite3.Connection, task_id: str) -> str:
+    if _kbn.homes_mode() == "on":
+        return "the home chat"
     row = conn.execute("SELECT body FROM tasks WHERE id = ?", (task_id,)).fetchone()
     for line in ((row["body"] if row else "") or "").splitlines():
         if line.startswith("origin:"):
@@ -5704,7 +5706,22 @@ def needs_input_page_candidates(
     out: list[dict] = []
     for row in rows:
         priority = int(row["priority"] or 0)
-        channel = origin_discord_channel(row["body"])
+        sid = row["session_id"]
+        if _kbn.homes_mode() == "on":
+            from gateway.kanban_watchers_home import session_home_target
+            from hermes_cli import conversations
+
+            cid = _kbn.inherited_home(conn, row["id"]).get("home_conversation_id")
+            if cid:
+                try:
+                    chat = conversations.get(cid)
+                except conversations.ConversationStoreUnavailable:
+                    continue  # retry the page rather than send to a resumed session elsewhere
+                sid = chat.current_session_id if chat else None
+            target = session_home_target(sid)
+            channel = target[0] if target else None
+        else:
+            channel = origin_discord_channel(row["body"])
         if priority < int(min_priority) and channel is None:
             continue
         if not needs_input_page_enabled(conn, row["id"]):
@@ -5737,8 +5754,8 @@ def needs_input_page_candidates(
             "priority": priority,
             "kind": row["block_kind"],
             "reason": reason or "(no reason given)",
-            "channel": channel,
-            "session_id": row["session_id"],
+            "channel": None if _kbn.homes_mode() == "on" else channel,
+            "session_id": sid,
         })
     return out
 

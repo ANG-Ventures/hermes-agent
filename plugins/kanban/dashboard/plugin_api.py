@@ -486,12 +486,13 @@ def get_board(
     q = (q or "").strip()
     with _board_conn(board) as (board, conn):
         viewer_home = _viewer_home_ids(session)
+        viewer_filter = kanban_db.home_filter(viewer_home, callers=[session.strip()] if session else [])
         worker_created = _worker_created_ids(conn)
         tasks, done_total = kbr.board_tasks(
             conn, equals={"tenant": tenant, "assignee": assignee, "workflow_template_id": workflow_template_id,
                           "current_step_key": current_step_key},
             include_archived=include_archived, q=q, home=home, viewer_home=viewer_home,
-            worker_created=worker_created, done_limit=done_limit)
+            worker_created=worker_created, done_limit=done_limit, viewer_filter=viewer_filter)
         card_ids = [t.id for t in tasks]
         # Link / comment / progress rollups are each one aggregate query rather than N per-task lookups.
         link_counts: dict[str, dict[str, int]] = {}
@@ -520,17 +521,40 @@ def get_board(
         # One query for the active run's start per card (avoids N+1); the run
         # clock ticks from this, not the task's first-ever start.
         run_start_map = kanban_db.current_run_started_ats(conn, [t.id for t in tasks])
-        origins = _session_channel_origins({t.session_id for t in tasks if t.session_id})
-        channel_names = _channel_display_names() if origins else {}
+        recorded = {}
+        matches = set()
+        if kbn.homes_mode() == "on":
+            from hermes_cli import conversations
+
+            clause, params = viewer_filter
+            chats = {}
+            for tid, cid, mine in conn.execute(
+                f"SELECT id, home_conversation_id, {clause} FROM tasks WHERE id IN ({kbr._placeholders(card_ids)})",
+                [*params, *card_ids],
+            ):
+                if mine:
+                    matches.add(tid)
+                if cid:
+                    if cid not in chats:
+                        try:
+                            chats[cid] = conversations.get(cid)
+                        except conversations.ConversationStoreUnavailable:
+                            chats[cid] = None
+                    chat = chats[cid]
+                    recorded[tid] = (chat.platform, chat.chat_id) if chat else None
+        else:
+            matches = {t.id for t in tasks if t.session_id and t.session_id in viewer_home}
+        origins = _session_channel_origins({t.session_id for t in tasks if t.session_id and t.id not in recorded})
+        channel_names = _channel_display_names() if origins or recorded else {}
         for t in tasks:
             full = summary_map.get(t.id)
             d = _task_dict(t, latest_summary=(full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None),
                            current_run_started_at=run_start_map.get(t.id))
             for field in _DETAIL_ONLY_FIELDS:
                 d.pop(field, None)
-            origin = origins.get(t.session_id) if t.session_id else None
+            origin = recorded.get(t.id, origins.get(t.session_id))
             d["home_channel"] = channel_names.get(origin, origin[1]) if origin else None
-            d["in_viewer_home"] = bool(t.session_id) and t.session_id in viewer_home
+            d["in_viewer_home"] = t.id in matches
             d["worker_created"] = t.id in worker_created
             d["link_counts"] = link_counts.get(t.id, {"parents": 0, "children": 0})
             d["comment_count"] = comment_counts.get(t.id, 0)
