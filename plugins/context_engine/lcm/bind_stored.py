@@ -115,7 +115,9 @@ class _OfflineEngine(LCMEngine):
     def _bind_resumed(self, messages: list[dict[str, Any]], compared: list[dict[str, Any]], start: int, why: str,
                       rows: int, *, apply: bool) -> Outcome:
         live = self._live_rows(messages, start)
-        pairs = self._proven_rows(live, compared, start) if live.wanted else []
+        # ``bind`` leaves a row alone that has merged ids and no own id, so the dry run must not count it either.
+        pairs = [(store_id, own) for store_id, own in self._proven_rows(live, compared, start)
+                 if not host_uid.has_merged_ids(self._store, store_id)] if live.wanted else []
         bound = self._write_binding(live, pairs) if apply and live.wanted else len(pairs)
         known = live.found.keys() | {uid for _, own in pairs for uid in own}
         unknown = [idx for idx in live.rows if not (own := live.uids.get(idx)) or not known >= set(own)]
