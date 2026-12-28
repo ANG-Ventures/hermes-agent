@@ -16,6 +16,8 @@ from tui_gateway import server
 from hermes_cli.observability import shared_metrics_contract as contract
 from hermes_platform.host import facts
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 @pytest.fixture
 def marks(monkeypatch):

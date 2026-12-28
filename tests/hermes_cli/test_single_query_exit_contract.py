@@ -15,6 +15,8 @@ import pytest
 import cli
 from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE, KANBAN_TERMINAL_PROVIDER_EXIT_CODE
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 @pytest.fixture(autouse=True)
 def _no_inherited_kanban_env(monkeypatch):

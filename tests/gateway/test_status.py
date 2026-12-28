@@ -21,6 +21,9 @@ def test_boot_identity_liveness_uses_gateway_boot_id_contract():
     assert status.is_boot_id_alive(current) is True
     assert status.is_boot_id_alive("not-a-boot-id") is False
     assert status.is_boot_id_alive(f"{os.getpid()}:") is False
+    pid, started = current.split(":")
+    assert status.is_boot_id_alive(f"{pid}:{float(started) - 1}") is True   # the clock was stepped in between
+    assert status.is_boot_id_alive(f"{pid}:{float(started) - 60}") is False   # another process had the pid
 
 
 @pytest.fixture(autouse=True)

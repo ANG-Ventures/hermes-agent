@@ -8,6 +8,8 @@ import pytest
 from agent.agent_init_session import stand_in_interface
 from cli import HermesCLI
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 @pytest.fixture
 def worker(monkeypatch):

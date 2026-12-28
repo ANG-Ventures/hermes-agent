@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from agent import execution
 from hermes_cli import kanban_db as kb
 
 # --- vocabulary ---------------------------------------------------------------------------------
@@ -963,7 +964,7 @@ def _dispatch(conn: sqlite3.Connection, action: str, args, t: int, board: Option
         if operator_refusal(actor) is not None:
             from hermes_cli.kanban_identity import _owns_dispatcher_run
 
-            own_card = (os.environ.get("HERMES_KANBAN_TASK") or "").strip() == ob.task_id
+            own_card = execution.current().task_id == ob.task_id
             if not (own_card and _owns_dispatcher_run(None)):
                 return _refuse("progress refused: needs operator authority, or the worker of "
                                f"{ob.task_id} itself")

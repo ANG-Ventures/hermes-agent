@@ -28,6 +28,8 @@ from agent.error_classifier import (
     is_safeguard_refusal,
 )
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 SDK_BODY = {"error": {
     "message": "[safeguard_refusal: the request content was flagged; nothing was sent to another model. "
                "Rephrase it, or switch model on purpose; model=claude-opus-5-5 category=cyber] Claude Code "

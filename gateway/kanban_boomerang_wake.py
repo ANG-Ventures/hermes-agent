@@ -2270,7 +2270,7 @@ def handback_row(entry: dict, result: dict, *, turn_text: Optional[str] = None) 
         "home_sid": entry.get("home_sid") or "", "title": entry.get("title"), "kind": entry.get("kind"),
         "event_ts": entry.get("event_ts"), "event_id": entry.get("event_id"),
         "assignee": entry.get("assignee"), "pr": entry.get("pr"),
-        "claim_key": entry.get("key"), "parts": parts, "action": result.get("action"),
+        "claim_key": entry.get("key"), "path": entry.get("path"), "parts": parts, "action": result.get("action"),
         "merged_open": bool(result.get("merged")),   # t_c9540659: the deliver-stage guard re-reads with surfaced=True
         "line": f"{HANDLED_PREFIX}{entry['task_id']} ({row}): {summary}", "turn": turn_text,
         "attempts": 0, "created_at": _time.time()}
@@ -2529,20 +2529,11 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                 await asyncio.to_thread(state.update_handback, delegation_id, parts=left)
                 delivery_parts.append(PART_LINE)
             continue
-        token = _SEND_FAILURE.set(fail)
-        try:
-            if part == PART_TURN:
-                ok = await resurface(runner, entry, row.get("turn"))
-            elif handled:
-                ok = await _deliver_handled_line(runner, entry, row,
-                                                 turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
-            else:
-                # ``delivered_line`` says the wake arrived: only on the turn part's receipt, never for a turn
-                # that is still owed or was dead-lettered.
-                line = (row.get("delivered_line") if PART_TURN in done else None) or row.get("line")
-                ok = await post_line(runner, entry, str(line or ""))
-        finally:
-            _SEND_FAILURE.reset(token)
+        ok = await wake_queue.send_part(runner, entry, part, fail, handled=handled, arrived=PART_TURN in done,
+                                        turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
+        if fail.get("not_allowed"):   # the card's home is a worker's now
+            await wake_queue.drop_handback(state, entry, fail["not_allowed"])
+            return sent
         if not ok:
             failures[part] = fail
             if part == PART_TURN and row.get("warn_on_failure") and PART_LINE not in done and PART_LINE not in left:
@@ -3144,6 +3135,9 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None, *,
             failure["error"] = "no live home session"
             # An operator home has no session to come back: settle the part now (t_1637dd3e).
             failure["permanent"] = _operator_home(home_sid)
+            return False
+        if why := await asyncio.to_thread(wake_queue.not_allowed, runner, batch or [entry], home):
+            failure["not_allowed"] = why
             return False
         cards = []
         for e in batch or [entry]:
@@ -4292,7 +4286,7 @@ async def notifier_dispatch(runner: Any, d: dict, sub: dict, board: Optional[str
     owned: dict = {}
     for ev in d["events"]:
         disp = (d.get("auto") or {}).get(ev.id)
-        if ev.kind not in wake_kinds:
+        if ev.kind not in wake_kinds or ev.id in (d.get("suppressed") or ()):
             continue
         ok = disp is not None and await dispatch_or_warn(
             runner, route, board=board, task=task, event_id=ev.id, kind=ev.kind, event_ts=ev.created_at,
@@ -4356,16 +4350,18 @@ def _owner_all_answered(kb: Any, conn: Any, task: Any, item: dict, memo: dict) -
 
 
 async def owner_wake_filter(runner: Any, card: dict, items: list, entry: Any, *, dispatch_on: bool) -> list:
-    """Owner-wake: items minus the ones a claim owns (already claimed by the notifier: the
-    second path finds the claim and does nothing; or dispatched here when ``dispatch_on``)."""
-    state = BoomerangWakeState()
-    if state.path.exists():
-        keys = {int(i["event_id"]): claim_key(card["board"], card["task_id"], i["event_id"]) for i in items}
-        claimed = {eid for eid, k in keys.items() if await asyncio.to_thread(state.has_claim, k)}
-        items = [i for i in items if int(i["event_id"]) not in claimed]
+    """Owner-wake: items minus those a claim owns (the notifier's, or one dispatched here when ``dispatch_on``)."""
+    try:
+        claims = await asyncio.to_thread(wake_queue.claim_outcomes, card["board"], card["task_id"],
+                                         [int(i["event_id"]) for i in items])
+    except OSError as exc:   # ``read_state`` paged it; a wake too many, never none for every card
+        logger.warning("kanban boomerang-wake: claims of %s not read, its owner is woken: %s", card["task_id"], exc)
+        return items
+    items = [i for i in items if claims.get(int(i["event_id"]), "dispatch_failed") == "dispatch_failed"]
     if not items or not dispatch_on:
         return items
-    cands = await asyncio.to_thread(_owner_candidates, card["board"], card["task_id"], items)
+    cands = await asyncio.to_thread(_owner_candidates, card["board"], card["task_id"], [
+        i for i in items if int(i["event_id"]) not in claims])   # no second child after a failed dispatch
     task = cands.pop("task", None)
     if not cands:
         return items
@@ -4478,12 +4474,16 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
     await _maybe_prune_claims(state, now)
     handled = 0
     claims = await asyncio.to_thread(state.claims)
+    successors = wake_queue.restart_successors(claims)
+    requeued = await wake_queue.back_in_line(runner, state, {k: e for k, e in claims.items() if k not in successors},
+                                             run_entry)
+    handled += len(requeued)
     # A restart keeps the queue's order, a merged wake's inherited place included.
     for key, entry in sorted(claims.items(), key=lambda kv: float(kv[1].get("queued_at") or _claimed_at(kv[1]))):
         st = entry.get("state")
-        if st not in OPEN_STATES or entry.get("resurfaced"):
-            continue
-        successor = _restart_successor(key, claims)
+        if st not in OPEN_STATES or entry.get("resurfaced") or key in requeued:
+            continue   # requeued: ``entry`` still has the slot of the process before, and its age
+        successor = successors.get(key)
         if successor:
             # The gateway stopped between persisting the restart redispatch and closing this claim
             # (Prism P1 4623a20b225a): the successor owns the wake, so close this one quietly.
@@ -4503,11 +4503,7 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
             handled += 1
             continue
         if wake_queue.never_started(entry):
-            live = await wake_queue.unstarted_claim(state, key)   # the same claim, back in line: no retry is spent
-            if live and not _alive(key):
-                _INFLIGHT[key] = asyncio.ensure_future(wake_queue.run_queued(runner, live, state, run_entry))
-                handled += 1
-            continue
+            continue   # it changed since ``claims`` was read; the next tick has it
         if st == STATE_EXECUTING and await asyncio.to_thread(
                 board_has_receipt, entry.get("board"), entry["task_id"], entry["delegation_id"]):
             # The write landed before the exit: its handback is owed too, in the same state write.
@@ -4651,13 +4647,6 @@ def _restart_refusal(entry: dict, state: BoomerangWakeState, now: float) -> Opti
     if not entry.get("status") or card_snapshot(entry.get("board"), entry["task_id"])["status"] != entry["status"]:
         return "card moved"
     return None
-
-
-def _restart_successor(key: str, claims: dict) -> Optional[str]:
-    """The ``<key>#restartN`` claim a restart redispatch created for ``key``, if any (newest N)."""
-    prefix = f"{key}#restart"
-    found = [k for k in claims if k.startswith(prefix) and k[len(prefix):].isdigit()]
-    return max(found, key=lambda k: int(k[len(prefix):])) if found else None
 
 
 async def _restart_redispatch_or_lost(runner: Any, entry: dict, state: BoomerangWakeState, now: float) -> None:

@@ -950,6 +950,18 @@ def resolve_settings() -> tuple[bool, tuple[str, ...]]:
     return bool(enabled), tuple(str(p).strip() for p in profiles if str(p).strip())
 
 
+def _active_profile(runner: Any) -> str:
+    try:
+        return runner._active_profile_name() or "default"  # noqa: SLF001
+    except Exception:  # health: allow BLE001 -- a runner that cannot name its profile runs the default one
+        return "default"
+
+
+def owner_profile_of(runner: Any, entry: Any) -> str:
+    """The profile the ``kanban.wake_owner_profiles`` gate judges a home session by: its own, else the gateway's."""
+    return str(getattr(getattr(entry, "origin", None), "profile", None) or _active_profile(runner))
+
+
 # --- scan (worker thread) ---------------------------------------------------
 
 
@@ -1433,11 +1445,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     if not enabled:
         return 0
     suppress_cfgs: dict[str, _ns.SuppressConfig] = {}
-    try:
-        active = runner._active_profile_name()  # noqa: SLF001
-    except Exception:
-        active = "default"
-    hosted = {active} | {str(p) for p in (getattr(runner, "_profile_adapters", None) or {})}
+    hosted = {_active_profile(runner)} | {str(p) for p in (getattr(runner, "_profile_adapters", None) or {})}
     if not hosted & set(profiles):
         return 0  # a worker-only gateway hosts no operator session: skip the scan
     if getattr(runner, "_draining", False):
@@ -1504,8 +1512,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             continue
         # The operator gate applies to the OWNER's profile: one multiplexing
         # gateway serves several profiles from one store (Prism P1).
-        owner_profile = str(getattr(getattr(entry, "origin", None), "profile", None)
-                            or active or "default")
+        owner_profile = owner_profile_of(runner, entry)
         if entry is None or not is_chat_origin(entry) or owner_profile not in profiles:
             why = ("no live session-store entry for home " + repr(card["home_sid"]) if entry is None
                    else "home is not a chat origin" if not is_chat_origin(entry)

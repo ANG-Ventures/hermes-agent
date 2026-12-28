@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -349,6 +350,13 @@ class _FakeAgent:
         return True
 
 
+def _enter_execution() -> None:
+    """A step's ``env`` says which process it runs in, and a real one enters that at boot. The frozen pre-slice tree has
+    no execution value: its readers ask the environment."""
+    if importlib.util.find_spec("agent.execution") is not None:
+        importlib.import_module("agent.execution").enter_process_from_env()
+
+
 class Runner:
     def __init__(self, home: Path, scenario: dict) -> None:
         self.home = home
@@ -457,6 +465,7 @@ class Runner:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        _enter_execution()
         try:
             self.trace.take()
             surface = step["surface"]

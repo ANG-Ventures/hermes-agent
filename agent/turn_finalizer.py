@@ -7,12 +7,12 @@ imported lazily from ``agent.conversation_loop`` (no cycle, same logger name).""
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import time
 from contextlib import suppress
 from typing import Any, Callable, List, Optional, Tuple
 
+from agent import execution
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.delegation_context import is_dispatcher_owned_worker_context
 from agent.interrupt_control import interrupt_result_fields, interrupted_during_api_call_reason
@@ -286,7 +286,7 @@ def _resolve_budget_fallback(
     # not record ``timed_out`` against the parent's card (fork, parity card t_c348a9f0).
     _is_review_fork = getattr(agent, "_memory_write_origin", None) == "background_review"
     _kanban_task = (
-        os.environ.get("HERMES_KANBAN_TASK")
+        execution.current().task_id
         if budget_exhausted and not _is_review_fork and is_dispatcher_owned_worker_context() else None
     )
     # If running as a kanban worker, signal the dispatcher that the worker could not complete (rather than

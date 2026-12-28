@@ -899,7 +899,8 @@ class Records:
         self.local: Dict[str, Dict[str, Any]] = {}  # without the retired ones
         self.local_at: Dict[str, str] = {}  # when each of those was last written
         self.standing: set = set()  # ids with a retirement that is not cleared
-        self.retired: set = set()  # those, and the ids a read hides because their override is unreadable
+        self.removed: set = set()  # those of them someone removed: not only a one-shot the scheduler finished
+        self.retired: set = set()  # the standing ones, and the ids a read hides because their override is unreadable
         self.unreadable: set = set()  # not retired, but a record of theirs cannot be read
         self.torn: set = set()  # every (job_id, group) whose override cannot be read, retired or not
         self.retirements: set = set()  # every (job_id, at), cleared or not
@@ -955,10 +956,12 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
                     " ('job_override', 'job_local', 'job_retired')").fetchone()[0] == 0:
         return out
     out.live = bool(_state(conn, "overrides_live"))
-    for jid, at, cleared in conn.execute("SELECT job_id, at, cleared_at FROM job_retired"):
+    for jid, at, cleared, reason in conn.execute("SELECT job_id, at, cleared_at, reason FROM job_retired"):
         out.retirements.add((jid, at))
         if cleared is None:
             out.standing.add(jid)
+            if reason != "finished":
+                out.removed.add(jid)
             out.retired.add(jid)
         else:
             out.cleared[jid] = max(cleared, out.cleared.get(jid, ""))
@@ -1340,10 +1343,39 @@ def fold_records(conn: sqlite3.Connection, ids: Iterable[str], records: Records)
             conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
 
 
-def has_records(conn):
-    return any(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
-               for table in _RECORD_TABLES if conn.execute(
-                   "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone())
+def record_rows(conn: sqlite3.Connection) -> Dict[str, List[tuple]]:
+    """Every record as stored: the compare token for ``delete_records_if_unchanged``."""
+    return {table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in _RECORD_TABLES}
+
+
+def delete_records_if_unchanged(conn: sqlite3.Connection, read: Dict[str, List[tuple]],
+                                shown: Optional[Collection[str]] = None) -> List[str]:
+    """Compare-and-delete, as ``delete_rows_if_unchanged`` (caller owns the transaction): the overrides and local
+    definitions of the jobs *shown*, or with None every record, retirements too. A job with a record that is not as
+    in *read* (``record_rows`` of the export's snapshot) keeps all of them; returns those ids."""
+    now = record_rows(conn)
+    changed = {row[0] for table in _RECORD_TABLES for row in set(read[table]) ^ set(now[table])}
+    for table in _RECORD_TABLES if shown is None else ("job_override", "job_local"):
+        for jid in {row[0] for row in read[table]} - changed:
+            if shown is None or jid in shown:
+                conn.execute(f"DELETE FROM {table} WHERE job_id=?", (jid,))
+    return sorted(changed)
+
+
+class RetiredJobsNotPortable(ValueError):
+    """A portable copy has no place for what a retirement keeps to bring its job back."""
+
+
+def _portable_records(conn: sqlite3.Connection) -> Records:
+    """The records of a copy that will be jobs.json alone. Raises when one cannot be read, and
+    ``RetiredJobsNotPortable`` when a removed job still has a definition or override here."""
+    records = read_records(conn)
+    if records.removed:
+        kept = {r[0] for r in conn.execute("SELECT job_id FROM job_local UNION SELECT job_id FROM job_override")}
+        if lost := sorted(kept & records.removed):
+            raise RetiredJobsNotPortable(f"the definition or overrides kept for {len(lost)} removed job(s) would be "
+                                         f"lost ({', '.join(lost)})")
+    return records
 
 
 def merged_jobs(jobs_file: Path, *, strict: bool = False,
@@ -1358,8 +1390,11 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
     error returns the raw file view for monitors (best effort) and RAISES when *strict* (callers
     that delete the database afterwards must never treat the raw view as merged). With *complete*
     (implies strict) it also raises when a row would be left out of the view: a row that is not a
-    JSON object, or a row whose job is not in the file (Prism 93002a296759)."""
+    JSON object, or a row whose job is not in the file (Prism 93002a296759). *complete* is also the
+    only view with the definition records applied: exactly the jobs the store would run, and it
+    raises for a record that has no place in it (``_portable_records``)."""
     strict = strict or complete
+    records = Records()
     jobs_file = Path(jobs_file)
     with open(jobs_file, encoding="utf-8-sig") as fh:
         data = json.load(fh)
@@ -1378,8 +1413,8 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
                                isolation_level=None)
         try:
             conn.execute("BEGIN")
-            if complete and has_records(conn):
-                raise ValueError("cannot retire cron definition records")
+            if complete:
+                records = _portable_records(conn)
             for job_id, fields in conn.execute(
                     "SELECT job_id, fields FROM job_runtime").fetchall():
                 try:
@@ -1407,10 +1442,12 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
             raise
         return jobs
     if complete:
+        jobs = [{k: v for k, v in j.items() if k != STALE_KEY} if isinstance(j, dict) else j
+                for j in effective_jobs(jobs, records)[0]]
         ids = {str(j.get("id")) for j in jobs if isinstance(j, dict)}
-        missing = sorted(jid for jid in rows if jid not in ids)
+        missing = sorted((rows.keys() | records.overrides.keys()) - records.standing - ids)
         if missing:
-            raise ValueError(f"runtime rows with no definition in {jobs_file}: {missing}")
+            raise ValueError(f"runtime rows or overrides with no definition in {jobs_file}: {missing}")
     return [overlay_row(job, rows[str(job.get("id"))])
             if isinstance(job, dict) and str(job.get("id")) in rows else job for job in jobs]
 
@@ -1431,7 +1468,10 @@ def fold_staged_copy(cron_dir: Path) -> bool:
     All or nothing (Prism 93002a296759): returns False (database kept, nothing written) when it
     cannot fold EVERY row: no definitions, the database cannot be read in full, a row is not a
     JSON object, or a row's job is not in jobs.json (dropping the db would lose it, and keeping it
-    would ship it unscrubbed). jobs.json is replaced atomically before the database is removed."""
+    would ship it unscrubbed). jobs.json is replaced atomically before the database is removed.
+    The copy holds the jobs this store would run, with their overrides. A retirement does not follow a
+    job to another home, cleared or not; raises ``RetiredJobsNotPortable``, nothing written, when
+    dropping one would lose the definition or overrides it keeps."""
     cron_dir = Path(cron_dir)
     jobs_file = cron_dir / "jobs.json"
     if not db_path(cron_dir).exists():
@@ -1452,6 +1492,8 @@ def fold_staged_copy(cron_dir: Path) -> bool:
         # complete=True: resolves a pending generation the file names, raises on any row it
         # cannot place.
         merged = merged_jobs(jobs_file, complete=True)
+    except RetiredJobsNotPortable:
+        raise
     except (OSError, ValueError, sqlite3.Error):
         return False
     payload = dict(data) if isinstance(data, dict) else {}

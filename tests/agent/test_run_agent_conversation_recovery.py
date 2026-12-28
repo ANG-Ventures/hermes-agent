@@ -20,6 +20,8 @@ from tests.agent.test_run_agent import (
     _mock_tool_call,
 )
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 agent = _base.agent
 _mock_plugin_discovery = _base._mock_plugin_discovery
 

@@ -9,9 +9,10 @@ stderr so it is never dropped without a trace.
 
 from __future__ import annotations
 
-import os
 import sys
 from typing import Callable, Optional
+
+from agent import execution
 
 # One steer per follow-up; a steer handed back by a follow-up runs too, up to this many turns.
 LEFTOVER_STEER_TURN_LIMIT = 3
@@ -35,7 +36,7 @@ def drain_buffered_steer(agent, into: list) -> None:
 def may_run_steer_turns(result) -> bool:
     """Follow-up turns run only after a settled turn, and never in a Kanban worker: its claim may
     already be closed by the turn that just ended, so the worker log carries the steer instead."""
-    if os.environ.get("HERMES_KANBAN_TASK", "").strip():
+    if execution.current().task_id:
         return False
     return isinstance(result, dict) and not result.get("failed")
 

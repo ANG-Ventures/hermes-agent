@@ -15,6 +15,8 @@ from tools import kanban_tools as kt
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 LIMIT = 3.0     # the watchdog's 600 s, shortened
 
 

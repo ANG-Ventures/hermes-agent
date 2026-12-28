@@ -12,6 +12,8 @@ import pytest
 from hermes_cli.model_switch import ModelSwitchResult
 from tests.hermes_cli.test_cli_gateway_model_route import RecordingConnection, _agent, _model_routes
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 _CONFIRM_MESSAGE = "Large context: this switch re-reads the whole session."
 
 
