@@ -286,6 +286,7 @@ The following destructive-tool behavior applies with `hindsight_atomic_delete` *
   `write_kind` filter scores at most 60 facts, so there documents with several facts can leave fewer than 50. Other
   filters raise an error. Reranking and keyword matching are always on, whatever `rerank` and `keyword_search` say;
   `"hindsight_kill": {"rerank": true}` (or `"keyword"`) turns one off, from the next search on, without a restart.
+  Every other leg still answers. The store must know `skip_legs` (mem0-selfhost-deploy, t_55ae0ffc); an older one ignores it.
   `retrieval_kill` does not act here: the canary sets it from mem0's results. Hindsight returns no comparable `rerank_score`, so `prefetch_rerank_gate` and
   `prefetch_rerank_gap` fail open until they are calibrated for it. This bullet holds for the read flip too.
 - **Corrections** (`memory_remember` with `supersedes`, the background reviewer's tool). By default the new fact is stored
