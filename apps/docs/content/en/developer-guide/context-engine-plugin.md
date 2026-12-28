@@ -36,6 +36,7 @@ Each context engine lives in `plugins/context_engine/<name>/`:
 plugins/context_engine/lcm/
 ├── __init__.py      # exports the ContextEngine subclass
 ├── plugin.yaml      # metadata (name, description, version)
+├── cli.py           # optional, bundled engines only: register_cli(parser) and <name>_command(args) add `hermes <name>`
 └── ...              # any other modules your engine needs
 ```
 
