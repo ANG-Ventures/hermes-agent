@@ -47,6 +47,18 @@ def _json(path, doc):
     path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
 
 
+def _ledger(fleet):
+    return fleet / "state" / "secret-served" / f"{SID}.jsonl"
+
+
+def _serve(fleet, value):
+    """What a command that prints a recovery code leaves behind."""
+    name = value.encode().hex().ljust(64, "0") + ".json"
+    _json(fleet / "secrets" / "op-cache" / name, {"ref": "op://v/i/code", "value": value, "fetched_at": 1})
+    with open(_ledger(fleet), "a", encoding="utf-8") as ledger:
+        ledger.write(json.dumps({"cache_file": name, "class": "recovery"}) + "\n")
+
+
 def _transcript(strings):
     values = list(MASKS)
     return [{"role": "tool", "content": f"row {i}: {values[i % 3]} seen" if i % 50 < 3 else f"row {i}: the build ended"}
@@ -81,6 +93,7 @@ def test_a_hand_off_asks_the_files_once_not_once_per_string(fleet, file_calls, m
         file_calls.clear()
         memory_manager._redact_messages_for_egress(_transcript(strings))
         counts.append(len(file_calls))
+        assert file_calls.count(("stat", str(_ledger(fleet)))) == 2  # the reading, and the look at its end
     assert max(counts) < 100, counts
 
 
@@ -98,11 +111,29 @@ def test_a_hand_off_masks_what_a_string_by_string_scrub_masks(fleet):
 def test_a_value_served_after_one_hand_off_is_masked_in_the_next(fleet):
     memory_manager._redact_messages_for_egress(_transcript(4))
     late = "m3Vt9LzB7late"
-    _json(fleet / "secrets" / "op-cache" / ("c" * 64 + ".json"), {"ref": "op://v/i/code", "value": late, "fetched_at": 1})
-    with open(fleet / "state" / "secret-served" / f"{SID}.jsonl", "a", encoding="utf-8") as ledger:
-        ledger.write(json.dumps({"cache_file": "c" * 64 + ".json", "class": "recovery"}) + "\n")
+    _serve(fleet, late)
     out = memory_manager._redact_messages_for_egress([{"role": "tool", "content": f"code {late}"}])
     assert late not in out[0]["content"]
+
+
+@pytest.mark.parametrize("changes", [1, 2, 3])
+def test_a_value_served_while_a_hand_off_runs_is_masked_in_it(fleet, monkeypatch, changes):
+    """One value is served after the first string of each of the first ``changes`` walks. The third walk asks the
+    lists at every string, so it also masks what is served during it."""
+    late, real, walks = ["m3Vt9LzB7one", "p8Kd2WqX5two", "r6Hj4TnC1three"], memory_manager._scrub, []
+
+    def scrub(text, **kwargs):
+        out = real(text, **kwargs)
+        if text.startswith("first"):
+            walks.append(text)
+            if len(walks) <= changes:
+                _serve(fleet, late[len(walks) - 1])
+        return out
+    monkeypatch.setattr(memory_manager, "_scrub", scrub)
+    first, second = memory_manager._redact_for_provider(f"first {late[0]} {late[1]}", "second " + " ".join(late))
+    assert len(walks) == min(changes + 1, 3)
+    assert not any(value in first + second for value in late[:changes])
+    assert all(value in second for value in late[changes:])
 
 
 def test_an_answer_that_met_an_unreadable_file_is_asked_again_in_the_same_hand_off(fleet, monkeypatch):

@@ -200,18 +200,44 @@ _LOGGED: set = set()
 @contextlib.contextmanager
 def one_reading():
     """Inside the block this thread looks once at the files that every masking call looks at: the served lists and
-    the off switch. For one walk over many strings that all existed before it: a value is in its served list before
-    its command returns, so no string of the walk holds one served later. Anything with a recheck deadline (the home
-    files, the whole-vault mask) keeps it: a walk can run for minutes. Only a complete answer is kept, one that met
-    an unreadable file is asked for again."""
-    if getattr(_LOCAL, "reading", None) is not None:
-        yield
-        return
-    _LOCAL.reading = {}
+    the off switch. Yields what it holds. A value registered while the block runs is not in a list it already holds,
+    so a hand-off runs under :func:`on_one_reading`, which looks at the lists again at the end. Anything with a recheck
+    deadline (the home files, the whole-vault mask) keeps it: a walk can run for minutes. Only a complete answer is
+    kept, one that met an unreadable file is asked for again."""
+    outer, _LOCAL.reading = getattr(_LOCAL, "reading", None), {}
     try:
-        yield
+        yield _LOCAL.reading
     finally:
-        _LOCAL.reading = None
+        _LOCAL.reading = outer
+
+
+def on_one_reading(scrub):
+    """``scrub()``, a walk over many strings, on :func:`one_reading`. When a served list it used changed before it
+    ended, its strings may hold a value registered meanwhile: it runs again on a fresh reading, and after a second
+    change once more asking the lists at every string. ``scrub`` must start from the unmasked strings each time."""
+    for _ in range(2):
+        with one_reading() as held:
+            out = scrub()
+        if not _lists_moved(held):
+            return out
+    return scrub()
+
+
+def _lists_moved(held: dict) -> bool:
+    """Whether a served list differs from its first look in this reading; one that cannot be told counts as moved."""
+    try:
+        return any(_list_sig(asked[1]) != sig for asked, sig in held.items() if asked[0] == "list")
+    except OSError:
+        return True
+
+
+def _list_sig(path):
+    """The signature of a served list, None when there is none."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
 
 
 def reading() -> dict:
@@ -497,14 +523,12 @@ def _collect(kind: str, raw_ids=None, root=None) -> tuple:
         for sid in sids:
             path = root / "state" / "secret-served" / f"{sid}.jsonl"
             try:
-                st = os.stat(path)
-                sig = (st.st_mtime_ns, st.st_size)
-            except FileNotFoundError:
-                sig = None
+                sig = _list_sig(path)
             except OSError:
                 _count("list_unreadable")
                 sig, complete = None, False
             key = str(path)
+            held.setdefault(("list", key), sig)  # the first look: an earlier string was masked with that one
             with _LOCK:
                 entry = _SESSIONS.get(key)
                 if entry is None or entry["sig"] != sig:

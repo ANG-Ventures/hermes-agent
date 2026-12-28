@@ -29,7 +29,7 @@ from agent.memory_manager_tools import (inject_memory_provider_tools, memory_pro
                                         memory_provider_tools_exposed, normalize_tool_schema, resolve_memory_tool_alias)
 from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, SessionMemory, ctx_bound, spawn_context_thread
 from agent.redact import redact_for_egress
-from agent.secret_served import one_reading
+from agent.secret_served import on_one_reading
 from session_rules.turns import extract_user_instruction_from_skill_message
 from hermes_constants import hermes_home_key
 from agent.hook_output_spill import get_spill_config, spill_if_oversized
@@ -119,7 +119,6 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")
 _SENT_SEARCH_MAX = 32_000
 
 
-@one_reading()
 def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) -> Any:
     """Copies of ``values`` with every string scrubbed before it reaches a memory provider.
 
@@ -130,7 +129,8 @@ def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) ->
     hand-off is then masked everywhere in it, so a key detected in a tool result is also caught where the
     model repeats it bare in prose. Never mutates the caller's objects: unchanged values come back as-is,
     changed containers as shallow copies. One value in → one value out; several → a tuple. The files that name
-    the exact values to mask are asked once per hand-off (``one_reading``), not once per string.
+    the exact values to mask are asked once per hand-off, not once per string, and the hand-off is scrubbed again when one of them
+    changed meanwhile (``on_one_reading``).
 
     ``unsent`` is part of the same turn but goes to no provider (the transcript, when none takes it). It is
     not returned; it only teaches: a key detected there is still masked in ``values``. Only a token that
@@ -159,16 +159,20 @@ def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) ->
             learned.update(set(_TOKEN_RE.findall(text)) - set(_TOKEN_RE.findall(out)))
         return out
 
-    scrubbed = [walk(v, scrub) for v in values]
-    if unsent is not None:
-        # The scrubbed text, not the original: the second pass below runs on it, and a mask can form a new token.
-        runs: list = []
-        walk(scrubbed, lambda t: runs.extend(_TOKEN_RE.findall(t)) or t)  # text parts in lists and dicts too
-        sent = "\n".join(runs)
-        if len(sent) > _SENT_SEARCH_MAX:
-            walk(unsent, scrub)
-        elif sent:
-            walk(unsent, lambda t: scrub(t) if any(token in sent for token in set(_TOKEN_RE.findall(t))) else t)
+    def scrub_all() -> list:
+        scrubbed = [walk(v, scrub) for v in values]
+        if unsent is not None:
+            # The scrubbed text, not the original: the second pass below runs on it, and a mask can form a new token.
+            runs: list = []
+            walk(scrubbed, lambda t: runs.extend(_TOKEN_RE.findall(t)) or t)  # text parts in lists and dicts too
+            sent = "\n".join(runs)
+            if len(sent) > _SENT_SEARCH_MAX:
+                walk(unsent, scrub)
+            elif sent:
+                walk(unsent, lambda t: scrub(t) if any(token in sent for token in set(_TOKEN_RE.findall(t))) else t)
+        return scrubbed
+
+    scrubbed = on_one_reading(scrub_all)
     if learned:
         pattern = re.compile("|".join(re.escape(t) for t in sorted(learned, key=len, reverse=True)))
         scrubbed = [walk(v, lambda t: pattern.sub("[redacted]", t) if pattern.search(t) else t) for v in scrubbed]
