@@ -93,6 +93,17 @@ def test_backup_key_goes_to_the_backups_own_endpoint(wire, path, before, key):
     assert sent == [*before, (OPENROUTER, "KEY-B", "backup/model")]
 
 
+@pytest.mark.parametrize("provider, own", [("openrouter", OPENROUTER), ("anthropic", "https://api.anthropic.com")])
+@pytest.mark.parametrize("path, before", PATHS)
+def test_backup_key_does_not_follow_a_pool_credential_to_its_proxy(wire, monkeypatch, path, before, provider, own):
+    """A pool row's URL belongs to the row's key, not to the backup's (Prism 02c9f824f23c)."""
+    row = SimpleNamespace(runtime_api_key="KEY-POOL", runtime_base_url="https://proxy-b.example/v1")
+    monkeypatch.setattr(aux, "_select_pool_entry", lambda *_a, **_kw: (True, row))
+    sent = wire({"provider": provider, "model": "backup-model", "api_key": "KEY-B"})
+    path()
+    assert sent == [*before, (own, "KEY-B", "backup-model")]
+
+
 @pytest.mark.parametrize("path, before", PATHS)
 def test_url_without_a_key_on_a_builtin_provider_is_skipped(wire, caplog, path, before):
     """The provider's stored key never goes to the entry's URL; the next entry is used instead."""

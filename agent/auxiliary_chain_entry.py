@@ -15,6 +15,8 @@ def own_route_entry(entry: dict[str, Any], label: str) -> Optional[dict[str, Any
     ``base_url`` but no key would send that provider's stored credential to the entry's URL, so the
     entry is skipped with one log line. Keyless ``custom`` and local-server entries send no stored
     provider credential and are kept, as is a ``providers:`` entry, whose key the user configured.
+    A keyed OpenRouter or Anthropic entry without a URL gets the provider's own: their resolvers would
+    otherwise pair the key with the URL of a pool credential or of the main model.
     """
     from agent import auxiliary_client as aux
 
@@ -23,10 +25,15 @@ def own_route_entry(entry: dict[str, Any], label: str) -> Optional[dict[str, Any
     except Exception:  # health: allow BLE001 -- an unreadable key is no key; the rule below still applies
         logger.debug("%s: api key resolution failed", label, exc_info=True)
         key = None
-    if key:
-        return {**entry, "api_key": key}
     provider = str(entry.get("provider") or "").strip().lower()
-    if (str(entry.get("base_url") or "").strip() and provider not in aux._LOCAL_SERVER_ALIASES
+    base_url = str(entry.get("base_url") or "").strip()
+    if key:
+        own_urls = {"openrouter": aux.OPENROUTER_BASE_URL, "anthropic": aux._ANTHROPIC_DEFAULT_BASE_URL}
+        # A ``providers:`` entry named like an alias (``claude``) is the user's own endpoint, not the built-in.
+        name = provider if aux._named_custom_provider_present(provider) else aux._normalize_aux_provider(provider)
+        own_url = base_url or own_urls.get(name)
+        return {**entry, "api_key": key, **({"base_url": own_url} if own_url else {})}
+    if (base_url and provider not in aux._LOCAL_SERVER_ALIASES
             and aux._builtin_provider_present(provider)):
         logger.warning(
             "%s (%s) skipped: it sets base_url without a usable api_key/key_env, and %s's own credential "
