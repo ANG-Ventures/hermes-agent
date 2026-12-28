@@ -54,6 +54,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from hermes_cli.managed_scope import pinned_terminal_backend
+from hermes_constants import get_real_home
 from tools.delegation_host_check import needs_this_host
 from tools.delegation_output_check import missing_output_location
 
@@ -258,7 +259,6 @@ def _refuse_misplaced(task_list: List[dict]) -> Optional[str]:
 
     Refused rather than warned (t_b6b1d3c8): the reply already said "pool (default ...)" and three briefs in one
     morning ran on the wrong host. A fork child is checked too: its goal is this call's text."""
-    from hermes_constants import get_real_home
     on_studio = _shown(socket.gethostname()) == "studio"
     found = []
     for i, task in enumerate(task_list):

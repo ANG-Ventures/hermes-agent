@@ -567,9 +567,8 @@ _MISPLACED = {"goal": "Build three packages. Card t_1.",
 def studio(by_default, monkeypatch):
     """``default`` mode on the Studio, whose user's home is /Users/op; no child may be built past the refusal."""
     import agent.subagents.spawn as dt
-    import hermes_constants
     monkeypatch.setattr(dpp.socket, "gethostname", lambda: "mac-studio-m3u")
-    monkeypatch.setattr(hermes_constants, "get_real_home", lambda env=None: "/Users/op")
+    monkeypatch.setattr(dpp, "get_real_home", lambda: "/Users/op")
     monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *_a: {})
 
     class Built(Exception):
