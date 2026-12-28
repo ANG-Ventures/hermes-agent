@@ -120,8 +120,9 @@ def archived_rows(conn: sqlite3.Connection, task_id: str, *, state_type: str | N
         arch = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=_TIMEOUT_S)
         live_c, live_r = set(live_comment_ids), set(live_run_ids)
         wrong = _not_as_moved(conn, arch, task_id, live_c)
-        return {"comments": [c for c in _rows(arch, "task_comments", _COMMENT_COLS, task_id, "created_at, id")
-                             if c["id"] not in live_c],
+        # a card whose moved comments are not as they were shows none of the archive's, like one whose file is missing
+        return {"comments": [] if wrong else [c for c in _rows(arch, "task_comments", _COMMENT_COLS, task_id,
+                                                               "created_at, id") if c["id"] not in live_c],
                 **({"error": wrong} if wrong else {}),
                 "runs": [r for r in _rows(arch, "task_runs", _RUN_COLS, task_id, "started_at, id", run_where,
                                           run_params) if r["id"] not in live_r]}

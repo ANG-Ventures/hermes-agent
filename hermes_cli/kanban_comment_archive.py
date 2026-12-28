@@ -70,8 +70,9 @@ def _archive(path: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]
 
 
 def _store(arch: sqlite3.Connection, columns: list[str], rows: list[dict], now: int) -> None:
-    """Commit the rows in the layout of the retention job's own move, so its readers see them. A row that is there already
-    is this one (the caller checked), so nothing in the archive ever changes and a later copy of it fits an older board."""
+    """Commit the rows in the layout of the retention job's own move, so its readers see them. Nothing in the archive ever
+    changes: under its own write lock a row that is there with another text refuses the batch, one that is there as it is
+    stays, and only a missing one is inserted. The board's write lock does not cover two board files that share an archive."""
     arch.execute("BEGIN IMMEDIATE")
     try:
         arch.execute("CREATE TABLE IF NOT EXISTS task_comments (id INTEGER PRIMARY KEY, "
@@ -81,8 +82,13 @@ def _store(arch: sqlite3.Connection, columns: list[str], rows: list[dict], now: 
         for column in columns:
             if column not in have:
                 arch.execute(f"ALTER TABLE task_comments ADD COLUMN {column}")
-        arch.executemany(f"INSERT OR REPLACE INTO task_comments ({', '.join(columns)}, moved_at) "
-                         f"VALUES ({', '.join('?' * len(columns))}, ?)", [(*(r[c] for c in columns), now) for r in rows])
+        there = archived_comments(arch, [r["id"] for r in rows])
+        if any(r["id"] in there and known(there[r["id"]]) != known(r) for r in rows):
+            raise CommentsNotMoved("the archive got another text under one of these comment ids meanwhile; nothing of this "
+                                   "batch was moved")
+        arch.executemany(f"INSERT INTO task_comments ({', '.join(columns)}, moved_at) "
+                         f"VALUES ({', '.join('?' * len(columns))}, ?)",
+                         [(*(r[c] for c in columns), now) for r in rows if r["id"] not in there])
         arch.execute("COMMIT")
     except BaseException:
         if arch.in_transaction:
@@ -211,12 +217,13 @@ def _served_board(archive: Path) -> Optional[Path]:
     from hermes_cli import kanban_linear_checkpoint as cp
 
     for path in sorted(p for p in archive.parent.iterdir() if p.is_file() and p != archive):
-        with path.open("rb") as f:
-            if f.read(16) != b"SQLite format 3\x00":
-                continue
-        with contextlib.closing(connect_tracked(f"{path.as_uri()}?mode=ro", tracking_path=path, uri=True)) as conn:
-            if cp._present(conn) or moved(conn):
-                return path
+        try:   # through sqlite only: closing a raw descriptor of a database drops this process's locks on it
+            with contextlib.closing(connect_tracked(f"{path.as_uri()}?mode=ro", tracking_path=path, uri=True)) as conn:
+                if cp._present(conn) or moved(conn):
+                    return path
+        except sqlite3.DatabaseError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_NOTADB:
+                return path   # a locked or damaged database may be that board: the archive stays
     return None
 
 

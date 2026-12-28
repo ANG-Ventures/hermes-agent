@@ -210,6 +210,26 @@ def test_text_in_the_archive_is_never_replaced(fake):
         assert set(conn.execute("SELECT body FROM task_comments WHERE task_id = ?", (LONE,))) == {("other",)}
 
 
+def test_a_text_that_reached_the_archive_after_the_check_refuses_the_batch(fake, monkeypatch):
+    """Another board file sharing the archive is not behind this board's write lock: the archive's own lock decides."""
+    before, store = _comments(), ca._store
+
+    def raced(arch, columns, rows, now):
+        with contextlib.closing(sqlite3.connect(_archive())) as other, other:   # commits between the check and the write
+            other.execute("CREATE TABLE IF NOT EXISTS task_comments (id INTEGER PRIMARY KEY, task_id, author, body, "
+                          "created_at, moved_at INTEGER NOT NULL)")
+            other.execute("INSERT INTO task_comments (id, task_id, author, body, created_at, moved_at) VALUES "
+                          "(?, 't_other', 'z', 'only copy', 1, 1)", (rows[0]["id"],))
+        return store(arch, columns, rows, now)
+
+    monkeypatch.setattr(ca, "_store", raced)
+    with _open() as conn, pytest.raises(ca.CommentsNotMoved, match="another text"):
+        ca.move(conn, CUT)
+    assert _comments() == before and not _moved()
+    with contextlib.closing(sqlite3.connect(_archive())) as conn:
+        assert conn.execute("SELECT body FROM task_comments").fetchall() == [("only copy",)]
+
+
 def test_the_archive_commit_is_on_disk_before_the_board_lets_go(tmp_path):
     with ca._archive(tmp_path / kar.ARCHIVE_NAME, write=True) as arch:   # its journal mode is DELETE
         assert arch.execute("PRAGMA synchronous").fetchone()[0] == 3     # EXTRA: the unlink of the journal too
@@ -263,7 +283,8 @@ def test_every_reader_still_has_them_and_says_when_it_has_not(fake):
         assert [c.body for c in kar.comments_with_archive(conn, OLD)] == [f"comment {n} ✓\n\x00 of {OLD}" for n in (0, 1)]
     for lose in (_spoil, _archive().unlink):
         lose()
-        assert "2 moved comment(s) of" in cli("show", OLD, "--json")["stdout"]
+        shown = cli("show", OLD, "--json")["stdout"]
+        assert "2 moved comment(s) of" in shown and "other" not in json.loads(shown).get("comments", shown) and '"other"' not in shown
         with _open() as conn, pytest.raises(kar.ArchiveUnreadable):
             kar.comments_with_archive(conn, OLD)
 
@@ -399,6 +420,31 @@ def test_an_archive_that_serves_a_board_is_not_replaced(fake, tmp_path, capsys, 
             backup._import_db_member(zf, "a.db", there, 0o600)
     assert not backup._safe_restore_db(tmp_path / "older.db", there) and there.read_bytes() == was
     assert str(real) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("state", ["locked", "damaged"])
+def test_a_board_that_cannot_be_read_still_keeps_its_archive(tmp_path, state):
+    """Only a file that is no database is passed over: a locked or damaged one may be the board the archive serves."""
+    archive, board = tmp_path / kar.ARCHIVE_NAME, tmp_path / "kanban.db"
+    (tmp_path / "notes.txt").write_text("not a database " * 20)
+    with contextlib.closing(sqlite3.connect(archive)) as conn, conn:
+        conn.execute("CREATE TABLE here (x)")
+    assert ca._served_board(archive) is None
+    with contextlib.closing(sqlite3.connect(board)) as conn, conn:
+        conn.execute("CREATE TABLE t (a)")
+        conn.executemany("INSERT INTO t VALUES (?)", [("x" * 500,)] * 200)
+    assert ca._served_board(archive) is None   # a plain database: no checkpoint, nothing moved
+    if state == "damaged":
+        raw = bytearray(board.read_bytes())
+        raw[100:4096] = b"\xff" * 3996
+        board.write_bytes(raw)
+        assert ca._served_board(archive) == board
+    else:
+        with contextlib.closing(sqlite3.connect(board, isolation_level=None)) as holder:
+            holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+            holder.execute("BEGIN EXCLUSIVE")
+            assert ca._served_board(archive) == board
+    assert "move" in ca.restore_refusal(tmp_path / "older.db", archive) or state == "locked"
 
 
 def test_a_copy_made_elsewhere_is_made_whole_by_the_verb(fake, tmp_path):
