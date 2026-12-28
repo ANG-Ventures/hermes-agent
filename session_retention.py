@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from hermes_startup_watchdog import report_startup_progress
-from persistence.core.admin import AdminUnsupported, StoreAdmin
+from persistence.core.admin import SESSION_RESTORE_RECORD, AdminUnsupported, StoreAdmin
 from persistence.core.artifacts import SessionArtifacts
 from persistence.core.identity import SessionId
 from persistence.housekeeping.maintenance import AUTO_PRUNE_STALE_OPEN_SOURCES, PruneCriteria
@@ -101,8 +101,14 @@ def session_gone(store, gone, *, primary: Optional[str] = None) -> None:
 def sweep_session_stores(store) -> None:
     """The one caller of the session-file sweep: each automatic maintenance pass trashes the files no session names and deletes what has been in the trash for a day."""
     try:
-        if (door := _session_file_door(store)) is not None and any((done := door.sweep_session_files()).values()):
-            logger.info("state.db auto-maintenance: session files: %d moved to the trash, %d deleted", done["trashed"], done["deleted"])
+        if (door := _session_file_door(store)) is None:
+            return
+        if any((done := door.sweep_session_files()).values()):
+            logger.info("state.db auto-maintenance: session files: %d moved to the trash, %d deleted, %d kept (they hold messages state.db lacks)", done["trashed"], done["deleted"], done["kept"])
+        if (held := door.kept_session_files())["unfinished"]:
+            logger.error("state.db auto-maintenance: this home is HALF-CHANGED: a restore or import began to replace state.db and its session files and did not end (%s); run the same restore or import again", SESSION_RESTORE_RECORD)
+        if held["kept"] or held["files"]:  # what no sweep deletes: nothing else measures it
+            logger.log(logging.WARNING if held["kept"] else logging.INFO, "state.db auto-maintenance: session files: %d kept in the shards hold messages state.db lacks; sessions/.trash holds %d file(s), %.1f MB (a damaged, released or replaced file stays until it is removed by hand)", held["kept"], held["files"], held["bytes"] / 1e6)
     except Exception as exc:  # health: allow BLE001 -- a failing sweep never blocks the pass
         logger.warning("the session-file sweep failed: %s", exc)
 

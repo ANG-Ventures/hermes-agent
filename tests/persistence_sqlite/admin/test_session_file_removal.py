@@ -160,7 +160,7 @@ def test_the_file_at_the_name_of_a_deleted_id_is_kept_while_an_id_of_another_cas
     alias = path.with_name(f"{lower.upper()}.db")
     os.link(path, alias)
     assert admin.remove_session_files([lower.upper()]) == 0
-    assert admin.sweep_session_files(now=time.time() + 10 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0}
+    assert admin.sweep_session_files(now=time.time() + 10 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0, "kept": 0}
     assert alias.exists() and admin.fold_session(lower).status == "folded"
 
 
@@ -186,7 +186,7 @@ def test_a_sweep_takes_only_a_file_at_the_path_of_a_session(real):
         path.write_bytes(b"not a session")
     for days in (10, 20):
         done = door.sweep_session_files(now=time.time() + days * session_file.TRASH_KEEP_S)
-        assert done == {"trashed": 0, "deleted": 0} and all(path.exists() for path in kept)
+        assert done == {"trashed": 0, "deleted": 0, "kept": 0} and all(path.exists() for path in kept)
 
 
 def test_a_never_active_prune_leaves_a_session_whose_rows_are_in_its_file(real, tmp_path):
@@ -256,9 +256,9 @@ def test_a_sweep_goes_on_past_a_file_it_cannot_move(real, monkeypatch):
     first = sorted((home / "sessions").glob("??/*.db"))[0]
     monkeypatch.setattr(session_file, "has_live_connection", lambda path: str(path) == str(first))
     done = door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_GRACE_S)
-    assert done == {"trashed": 1, "deleted": 0} and _shards(home) == [first.name]
+    assert done == {"trashed": 1, "deleted": 0, "kept": 0} and _shards(home) == [first.name]
     done = door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)
-    assert done == {"trashed": 0, "deleted": 1} and _trash(home) == []
+    assert done == {"trashed": 0, "deleted": 1, "kept": 0} and _trash(home) == []
 
 
 # ── G: a cross-profile move does not take the stale rows of a session in a file ──

@@ -152,7 +152,10 @@ def _give_up_files(conn, session_ids):
     """A session that is being deleted gives up its own file FIRST, in the deleting transaction: the store then
     takes the deletes of its rows (the guard triggers refuse them for a session in a file), and nothing names the
     file, which ``after_sessions_removed`` moves to the trash after the commit."""
+    from persistence.sqlite.admin.session_move import gave_up  # it imports this package's session writes
+
     for session_id in _in_files(conn, session_ids):
+        gave_up(conn, session_id)
         conn.execute("UPDATE sessions SET file_state = NULL WHERE id = ?", (session_id,))
         conn.execute("DELETE FROM session_file_positions WHERE session_id = ?", (session_id,))
 

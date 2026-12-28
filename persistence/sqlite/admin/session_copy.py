@@ -77,6 +77,8 @@ _NOW = "(SELECT version FROM session_copy_clock)"
 _TICK = f"""UPDATE session_copy_clock SET version = version + 1;
     INSERT INTO session_copy_marks VALUES ({_NOW}, random());
     DELETE FROM session_copy_marks WHERE version = {_NOW} - {_RECENT} AND version % {_EVERY} <> 0;"""
+#: For a trigger of a session's own file on a table the triggers here do not follow (``session_file``).
+TICK = _TICK
 # ON CONFLICT DO UPDATE and not OR REPLACE: a trigger's OR clause gives way to the one of the statement that fired it.
 _STAMP_SESSION = (f"INSERT INTO session_copy_sessions VALUES (%s, {_NOW}) "
                   "ON CONFLICT (session_id) DO UPDATE SET version = excluded.version;")

@@ -405,11 +405,20 @@ class SQLiteProfileRepairAdmin(AdminFile):
     def session_file_registry(self) -> list[SessionFileRecord]:
         return [] if self._absent() else session_move.registry(self)
 
-    def session_file_record(self, path: Path) -> Optional[SessionFileRecord]:
-        return session_move.record_of(Path(path))
+    def session_file_record(self, path: Path, session_id: Optional[str] = None) -> Optional[SessionFileRecord]:
+        return session_move.record_of(Path(path), session_id)
 
-    def set_session_file_aside(self, session_id: str) -> Optional[Path]:
-        return session_move.set_aside(self.db_path.parent, session_id)
+    def set_session_file_aside(self, session_id: str, to: Optional[Path] = None) -> Optional[Path]:
+        return session_move.set_aside(self.db_path.parent, session_id, to)
+
+    def session_file_aside_name(self, session_id: str, *, kept: bool = True) -> Path:
+        return session_move.aside_name(self.db_path.parent, session_id, kept=kept)
+
+    def session_file_path(self, session_id: str) -> Path:
+        return session_file.path_for(self.db_path.parent, session_id)
+
+    def session_file_continues(self, path: Path, earlier: Path, session_id: Optional[str] = None) -> bool:
+        return session_move.continues(Path(path), Path(earlier), session_id)
 
     def heat_session(self, session_id: str, *, source: Optional[str] = None,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
@@ -427,6 +436,9 @@ class SQLiteProfileRepairAdmin(AdminFile):
 
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
         return session_move.sweep(self, now=now)
+
+    def kept_session_files(self) -> dict[str, int]:
+        return {"kept": 0, "files": 0, "bytes": 0, "unfinished": 0} if self._absent() else session_move.kept_files(self)
 
     def remove_session_files(self, session_ids: Iterable[str]) -> int:
         return 0 if self._absent() else session_move.trash_removed(self, session_ids)

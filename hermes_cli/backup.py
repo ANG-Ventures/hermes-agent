@@ -53,8 +53,8 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file, _snapshot_epochs_restorable, seal_session_unit, is_session_file, quick_snapshot_entries,
-    restore_session_files, session_files_restorable,
+    _is_store_file, _snapshot_epochs_restorable, seal_session_unit, is_session_file, quick_snapshot_entries, ZipSessionUnit,
+    restore_snapshot_file, sessions_left_without_state, session_files_restorable, SessionUnits,
     _print_replaced_data_warnings,
     _restore_auth_json,
     _restore_snapshot_entry,
@@ -469,10 +469,10 @@ _SQLITE_SIDECAR_SUFFIXES = (".db-wal", ".db-shm", ".db-journal")
 # ``sub-vps-backup-pull.py`` attaches to stage rsync from the sub-VPS boxes (backed up by restic),
 # drove the Sunday full-tier bundle from ~15.8 GB to ~30 GB per agent and wedged the offsite lane.
 _DISK_IMAGE_SUFFIXES = (".sparseimage", ".sparsebundle", ".dmg")
-_EXCLUDED_SUFFIXES = (".pyc", ".pyo", *_SQLITE_SIDECAR_SUFFIXES, *_DISK_IMAGE_SUFFIXES)
+_EXCLUDED_SUFFIXES = (".pyc", ".pyo", *_SQLITE_SIDECAR_SUFFIXES, *_DISK_IMAGE_SUFFIXES, ".restoring")  # the last: a restore's staged session file
 
 # File names to skip (runtime state that's meaningless on another machine)
-_EXCLUDED_NAMES = {".backup.lock", "gateway.pid", "cron.pid"}
+_EXCLUDED_NAMES = {".backup.lock", "gateway.pid", "cron.pid", ".restore-unfinished.json"}  # the last: a restore's record of its own run
 
 # The desktop updater's pre-flight drops ``state.db.pre-update-emergency-<ts>.bak`` at the root
 # — a backup artifact like ``backups/``. Prefix-matched because the name carries a timestamp;
@@ -492,7 +492,7 @@ _EXCLUDED_PREFIXES = (
 # disconnected from the Nous portal); PID/lock/registry files reference source PIDs. Mirrors
 # ``container_boot._STALE_RUNTIME_FILES``; import filters too because older backups predate the
 # backup-side exclusions.
-_IMPORT_SKIP_NAMES = {"gateway_state.json", "gateway.pid", "cron.pid", "gateway.lock", "processes.json"}
+_IMPORT_SKIP_NAMES = {"gateway_state.json", "gateway.pid", "cron.pid", "gateway.lock", "processes.json", ".restore-unfinished.json"}
 
 try:  # zipfile already imports lzma (free); it is absent only from Pythons built without liblzma
     import lzma
@@ -838,10 +838,11 @@ def _write_zip_file(zf: zipfile.ZipFile, path: Path, arcname: str) -> None:
 
 
 def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, out_path: Path,
-                         on_db_failure=lambda _rel: None) -> Optional[int]:
+                         on_db_failure=lambda _rel: None, unit: Optional[ZipSessionUnit] = None) -> Optional[int]:
     """Add a WAL-safe snapshot of *abs_path* to *zf*; return its byte size, or None when there is none to add.
 
-    Staged beside the output zip: /tmp may be a small tmpfs that cannot hold large databases.
+    Staged beside the output zip: /tmp may be a small tmpfs that cannot hold large databases. ``unit`` is told the
+    copy while it is staged.
     """
     with staged_backup_file(out_path.parent, "snapshot.db") as tmp_db:
         warn_legacy_backup_file(abs_path)
@@ -849,13 +850,15 @@ def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, ou
             on_db_failure(rel_path)
             if not tmp_db.exists():
                 return None
+        if unit is not None:
+            unit.copied(rel_path.as_posix(), tmp_db)
         _write_zip_file(zf, tmp_db, str(rel_path))
         return tmp_db.stat().st_size
 
 
 def _write_zip_entries(
     zf: zipfile.ZipFile, files_to_add: list[tuple[Path, Path]], out_path: Path,
-    *, on_db_failure, on_error, on_progress, track_bytes: bool, on_vanished=None) -> int:
+    *, on_db_failure, on_error, on_progress, track_bytes: bool, on_vanished=None, unit: Optional[ZipSessionUnit] = None) -> int:
     """Add every ``(abs_path, rel_path)`` to *zf*, WAL-safe for ``*.db``; return bytes archived.
 
     ``on_db_failure(rel_path)`` runs when a SQLite snapshot fails (may raise to abort);
@@ -865,10 +868,10 @@ def _write_zip_entries(
     ``on_error``: nothing is missing from the archive that still exists on disk.
     """
     total_bytes = 0
-    for i, (abs_path, rel_path) in enumerate(files_to_add, 1):
+    for i, (abs_path, rel_path) in enumerate(files_to_add if unit is None else unit.ordered(files_to_add), 1):
         try:
             if abs_path.suffix == ".db":
-                size = _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path, on_db_failure)
+                size = _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path, on_db_failure, unit)
                 if size is None:
                     continue
                 total_bytes += size
@@ -1161,7 +1164,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
             zf, files_to_add, out_path, on_progress=_progress, track_bytes=True,
             on_db_failure=lambda rel: errors.append(f"{rel}: SQLite safe copy failed"),
             on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"),
-            on_vanished=lambda rel: vanished.append(str(rel)))
+            on_vanished=lambda rel: vanished.append(str(rel)), unit=(unit := ZipSessionUnit()))
         captured: dict = {}  # store identity -> home it was archived from (Prism dafc6732ca54)
         total_bytes += _zip_cron_pairs(zf, hermes_root, cron_homes, out_path,
                                        lambda rel, exc: errors.append(f"{rel}: {exc}"), captured, paused_names)
@@ -1179,7 +1182,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
                 zf, late, out_path, on_progress=_progress, track_bytes=True,
                 on_db_failure=lambda rel: errors.append(f"{rel}: SQLite safe copy failed"),
                 on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"),
-                on_vanished=lambda rel: vanished.append(str(rel)))
+                on_vanished=lambda rel: vanished.append(str(rel)), unit=unit)
             # Prism 3c9a7b0dc534: a store renamed with its profile is a pair the first pass never
             # saw; archive it as one unit too, never drop it with the rescan's homes.
             # Prism dafc6732ca54: a store renamed AFTER pass 1 archived it is skipped by identity
@@ -1188,6 +1191,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
                                            [h for h in late_homes if h not in cron_homes],
                                            out_path, lambda rel, exc: errors.append(f"{rel}: {exc}"),
                                            captured, paused_names)
+        errors.extend(unit.why(print))  # state.db and the session files it names: said, never published as whole
         # External memory-provider state never includes ``.db`` files in practice, so no
         # SQLite snapshot is needed; _write_zip_file still drops a failed partial member.
         for abs_path, arcname in external_to_add:
@@ -1564,9 +1568,8 @@ def _import_members_exclusive(
     import replaced with one holding fewer rows — allowed, but never silently (#100960).
     ``kanban_shrunk`` is the same for a Kanban board with fewer tasks or events (#137157).
     """
-    errors = []
-    restored = 0
-    restored_external = 0
+    units = SessionUnits(zf, members, prefix, hermes_root)  # each state.db with the session files it names
+    errors, restored, restored_external = units.unfinished, 0, 0
     skipped_runtime: list[str] = []
     db_shrunk: _ShrunkDbs = []
     kanban_shrunk: _ShrunkDbs = []
@@ -1578,7 +1581,7 @@ def _import_members_exclusive(
     new_file_mode = _default_new_file_mode()
     live_here = set(unchecked_records) | _records_of_live_profiles(members, prefix, hermes_root)  # pre-flight's stay skipped
 
-    for member in members:
+    for member in units.ordered():
         # ``_external/`` provider state restores home-relative (e.g. ~/.honcho/config.json), NOT under HERMES_HOME.
         if member.startswith(_EXTERNAL_PREFIX):
             if not member[len(_EXTERNAL_PREFIX):]:
@@ -1634,7 +1637,7 @@ def _import_members_exclusive(
                 kanban_before = None if before else _count_kanban_rows(target)
                 # Count the staged bytes, not the live file a writer may refill after the restore.
                 count = _count_session_rows if before else _count_kanban_rows if kanban_before else None
-                after = _import_db_member(zf, member, target, new_file_mode, count_staged=count)
+                after = _import_db_member(zf, member, target, new_file_mode, count_staged=count, units=units)
                 if before and after and after[1] < before[1]:
                     db_shrunk.append((rel, before, after))
                 if kanban_before and after and (after[0] < kanban_before[0] or after[1] < kanban_before[1]):
@@ -1656,6 +1659,7 @@ def _import_members_exclusive(
         if restored % 500 == 0:
             print(f"  {restored}/{file_count} files ...")
 
+    restored -= units.say_left_out()  # said by name, and not counted as restored
     for store_home, pair_members in cron_pairs.items():
         label = "/".join((*store_home, store_pair.CRON_DIR))
         # Same destination containment as the per-file path, BEFORE anything is written
@@ -2356,13 +2360,12 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                 continue
 
             dst.parent.mkdir(parents=True, exist_ok=True)
-            if _restore_snapshot_entry(rel, src, dst):
-                restored += 1
-                state_restored = state_restored or rel == "state.db"
-            elif rel == "auth.json" or Path(rel).name in ("kanban.db", "kanban-archive.db"):
-                auth_restore_failed = True   # a board or its comment archive that was not put back is an incomplete restore
-        session_files, sessions_failed = restore_session_files(meta, _entry_paths, home, state_restored=state_restored)
-        restored += session_files
+            done = restore_snapshot_file(rel, src, dst, meta, _entry_paths, home)  # state.db: with its session files
+            restored += done
+            state_restored = state_restored or done > 0 and rel == "state.db"
+            auth_restore_failed = auth_restore_failed or not done and (
+                rel == "auth.json" or Path(rel).name in ("kanban.db", "kanban-archive.db"))  # a board not put back too
+        sessions_failed = sessions_left_without_state(files, state_restored)
 
     logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
     return restored > 0 and not auth_restore_failed and not sessions_failed
@@ -2882,7 +2885,8 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
                 zf, plain_files, out_path, on_db_failure=_db_failure, track_bytes=False,
                 on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"),
                 on_progress=lambda i: logger.info(
-                    "automatic backup phase=archive status=progress completed=%d total=%d", i, len(files_to_add)))
+                    "automatic backup phase=archive status=progress completed=%d total=%d", i, len(files_to_add)), unit=(unit := ZipSessionUnit()))
+            errors.extend(unit.why(logger.info))  # published as incomplete, with what is not whole in the log
             _zip_cron_pairs(zf, hermes_root, cron_homes, out_path,
                             lambda rel, exc: errors.append(f"{rel}: {exc}"))
     except (OSError, _SQLiteSnapshotError) as exc:

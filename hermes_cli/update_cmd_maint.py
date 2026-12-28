@@ -535,9 +535,22 @@ def _tables_missing_after_restore(state_path: Path, snap_state: Path) -> list[st
 
 def _keep_and_restore_state_db(state_path: Path, snap_state: Path) -> bool:
     from hermes_cli.backup import verify_sqlite_integrity
-    from hermes_cli.backup_restore import _safe_restore_db, before_store_publish
+    from hermes_cli.backup_restore import (
+        _safe_restore_db, before_store_publish, change_unit, quick_snapshot_unit, session_files_restorable,
+        snapshot_unit_files, unlisted_session_files)
     from hermes_cli.sqlite_safe_read import has_live_connection
 
+    # state.db and the session files it names are one unit: checked before state.db is replaced, restored after.
+    meta, entry_paths = quick_snapshot_unit(snap_state.parent, state_path.parent)
+    # A manifest that cannot be read lists nothing, and this restore puts ``snap_state`` back all the same: what
+    # that state.db itself names is then asked of it.
+    if (unlisted := unlisted_session_files(snap_state.parent, meta)):
+        logger.error("Refusing to restore %s: the snapshot's manifest does not list it and %s", snap_state,
+                     "; ".join(unlisted))
+    if unlisted or not session_files_restorable(meta, entry_paths, state_path.parent):
+        print(f"  ✗ Snapshot {snap_state.parent.name}: its state.db and session files are not one unit (see the log).")
+        _print_restore_refused()
+        return False
     if has_live_connection(state_path):
         # The failure check and the restore's fallback both refuse raw access under it, so a
         # restore that stopped part-way could not be told apart from one that never started.
@@ -555,8 +568,21 @@ def _keep_and_restore_state_db(state_path: Path, snap_state: Path) -> bool:
             copy_failures.append(exc)
             raise
 
-    with before_store_publish(keep_aside):
-        published = _safe_restore_db(snap_state, state_path)
+    def publish() -> bool:
+        with before_store_publish(keep_aside):
+            return _safe_restore_db(snap_state, state_path)
+
+    # One unit, one order (``change_unit``): the snapshot's session files first (a live file that is the
+    # snapshot's copy or a later version of it is left as it is, any other is moved aside), state.db last. When
+    # state.db turns out not to be replaced, the session files are put back and that is checked.
+    published, unit_error = True, ""
+    try:
+        for note in change_unit(state_path.parent, snap_state, snapshot_unit_files(meta, entry_paths), publish,
+                                keep_live=True, what="update restore").notes:
+            print(f"  ⚠ Restore: {note}")
+    except OSError as exc:
+        published, unit_error = False, str(exc)
+        logger.error("%s", exc)
     if copy_failures:
         print(f"  ✗ Auto-restore file copy failed: {copy_failures[-1]}")
         print("    state.db was not restored.")
@@ -570,6 +596,7 @@ def _keep_and_restore_state_db(state_path: Path, snap_state: Path) -> bool:
             print(f"    Salvage it with `hermes sessions recover --source {kept} --output <new-path> --allow-partial`")
             return False
         _discard_kept_state_db(kept)
+        print(f"  ✗ {unit_error}")
         _print_restore_refused()
         return False
     print(f"  ⚠ Replaced state.db kept at {kept}")
