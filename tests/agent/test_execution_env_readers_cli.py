@@ -6,6 +6,7 @@ where each reader read ``HERMES_KANBAN_TASK`` itself.
 """
 from __future__ import annotations
 
+import ast
 import importlib.util
 import logging
 import os
@@ -37,7 +38,9 @@ _LISTED = {str(_REPO / name) for name in (
     "hermes_cli/kanban_work_obligations.py", "hermes_cli/kanban_worker_exit.py", "hermes_cli/kanban_worker_route.py",
     "hermes_cli/observability/shared_metrics_startup.py", "hermes_cli/plugins_context.py",
     "hermes_cli/quiet_single_query.py", "hermes_cli/single_query_steer.py",
-    "plugins/kanban-home-cards/__init__.py")}
+    "plugins/kanban-home-cards/__init__.py", "agent/fork_ext/bridge_envelope.py", "gateway/session_context.py",
+    "gateway/session_local_inventory.py", "hermes_cli/doctor_tools.py", "hermes_cli/kanban_branch_base.py",
+    "hermes_cli/kanban_coordinator.py", "hermes_cli/kanban_survivor.py", "hermes_cli/kanban_worker_hosts.py")}
 _PLACES = ("worker", "nested", "delegate", "cron", "chat")
 
 
@@ -490,6 +493,71 @@ def _no_home_cards(rig):
     return home_cards._excluded("cli")
 
 
+def _detached_work_reaches_the_session(rig):
+    from gateway.session_context import async_delivery_supported
+
+    return async_delivery_supported()
+
+
+def _inventory_of_a_worker(rig):
+    from gateway import session_local_inventory as inventory
+
+    for part in ("_policy_inventory_key", "_agent_inventory_key", "_config_file_fingerprint", "_mcp_runtime_signature"):
+        rig.mp.setattr(inventory, part, lambda *_a: None)
+    return any(part is True for part in inventory._inventory_cache_key(None, None, None, "/"))
+
+
+def _bridge_purpose(rig):
+    from agent.fork_ext.bridge_envelope import _purpose
+
+    return _purpose(SimpleNamespace(), "main") == "kanban"
+
+
+def _doctor_excuses_the_kanban_tools(rig):
+    from hermes_cli.doctor_tools import _is_kanban_worker_env_gate
+
+    return _is_kanban_worker_env_gate({"name": "kanban", "tools": ["kanban_show"]})
+
+
+def _doctor_explains_the_kanban_tools(rig):
+    from hermes_cli.doctor_tools import _doctor_tool_availability_detail
+
+    return bool(_doctor_tool_availability_detail("kanban"))
+
+
+def _write_is_forwarded(rig):
+    from hermes_cli import kanban_coordinator as kco
+
+    return not kco._not_forwarded(kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd="hermes", epoch=1), reads=False)
+
+
+def _shows_the_override(rig):
+    from hermes_cli.kanban_survivor import SurvivorUnavailable, render_override_hint
+
+    rig.mp.delenv("HERMES_KANBAN_RUN_ID", raising=False)  # it hides the hint too, by itself
+    refusal = SurvivorUnavailable("x")
+    refusal.override_hint = "the way round"
+    return "the way round" in render_override_hint(refusal)
+
+
+def _failed_placement_on_the_run(rig):
+    from hermes_cli import kanban_worker_hosts as hosts
+
+    hosts._record_reapply_failure(3)
+    with closing(connect()) as conn:
+        return (kb.latest_run(conn, rig.card.id).metadata or {}).get(hosts.REAPPLY_FAILED_KEY) == 3
+
+
+def _base_check_reads_the_card(rig):
+    import argparse
+
+    from hermes_cli.kanban_branch_base import add_arguments
+
+    parser = argparse.ArgumentParser()
+    add_arguments(parser)
+    return parser.parse_args([]).task == rig.card.id
+
+
 _OWNER = (True, False, False, False, False)  # what only the worker itself does
 _BELOW = (True, True, True, True, False)  # what everything that runs under a card does
 _NOT_BELOW = (False, False, False, False, True)
@@ -539,6 +607,15 @@ _ANSWERS = {
     _process_role: ("worker", "worker", "worker", "worker", "cli"),
     _steer_turns: _NOT_BELOW,
     _no_home_cards: ("kanban-worker", "kanban-worker", "kanban-worker", "kanban-worker", None),
+    _detached_work_reaches_the_session: _NOT_BELOW,
+    _inventory_of_a_worker: _BELOW,
+    _bridge_purpose: _BELOW,
+    _doctor_excuses_the_kanban_tools: _NOT_BELOW,
+    _doctor_explains_the_kanban_tools: _NOT_BELOW,
+    _write_is_forwarded: _NOT_BELOW,
+    _shows_the_override: _NOT_BELOW,
+    _failed_placement_on_the_run: (True, True, False, True, False),  # the board takes no write from a delegate child
+    _base_check_reads_the_card: _BELOW,
 }
 
 
@@ -605,11 +682,97 @@ def test_no_listed_file_reads_the_task_variable(rig, reader):
     assert watched[0].readers == _HANDED_ON.get(reader, [])
 
 
-@pytest.mark.parametrize("guard", [_trusts_the_launch_dir, _asap_refused_at_once, _judge_fault_refuses_the_handoff],
+# Every other place under agent, cli.py, cron, gateway, hermes_cli and plugins that names the task variable, itself or
+# through a constant that holds it. A new one asks ``execution.current()``, or comes in here with its reason.
+_BOOT = "an entry point (D3-15), reading what it was started with"
+_STARTS = "what a child process is started with, or not"
+_OTHER = "another process's variables, not this one's"
+_LATER = "left out by D3-17; no slice of the design note names it yet"
+_MAY_NAME_IT = {
+    "agent/execution.py": ("the one reader", {"from_process_env"}),
+    "agent/delegation_context.py": (
+        "the predicates' old answers, until records.executions is on everywhere; and " + _STARTS,
+        {"<module>", "_env_grant_is_ours", "explicit_board_intent_is_pinned", "owned_kanban_task",
+         "delegated_child_subprocess_env", "scrub_kanban_env"}),
+    "agent/transports/codex_app_server.py": (_STARTS, {"CodexAppServerClient.__init__"}),
+    "agent/turn_lineage.py": ("the lineage tag guards against a nested process: it stays", {"<module>", "_carries_marker"}),
+    "gateway/kanban_boomerang_yes.py": (_STARTS, {"_default_stamp"}),
+    "gateway/session_kanban.py": ("sets it for the managed worker, which enters right after", {"bind_worker_context"}),
+    "hermes_cli/gateway_runtime_start.py": (_STARTS, {"<module>", "spawn_unmanaged_gateway"}),
+    "hermes_cli/kanban.py": (_LATER, {
+        "_agent_resume_refusal", "_cmd_create", "_cmd_link", "_cmd_unblock", "_non_owner_lifecycle_refusal",
+        "_worker_run_id_for"}),
+    "hermes_cli/kanban_coordinator.py": ("drops it, then enters again as the caller", {"_as_caller"}),
+    "hermes_cli/kanban_db.py": (_LATER + "; and " + _OTHER, {
+        "_caller_holds_grant_for", "_caller_inside_task_worker", "_env_names_run", "_minted_by",
+        "_resolve_birth_session", "check_home_session", "classify_create_origin", "sweep_terminal_workspace_orphans"}),
+    "hermes_cli/kanban_db_dispatch.py": (_STARTS, {"_default_spawn"}),
+    "hermes_cli/kanban_identity.py": (_OTHER, {"resolve_comment_provenance", "resolve_kanban_worker_chat_identity"}),
+    "hermes_cli/kanban_loop_stub.py": (_BOOT + "; and " + _STARTS, {"<module>", "Stub.__init__", "loop_env"}),
+    "hermes_cli/kanban_native_worker.py": (_BOOT, {"_keep_message", "run"}),
+    "hermes_cli/kanban_proc_bounds.py": (_OTHER, {"census_worker_trees"}),
+    "hermes_cli/kanban_resume_guard.py": (_LATER, {"_dispatcher_owned_run"}),
+    "hermes_cli/kanban_work_obligations.py": (
+        "refuses on any worker variable, also in a script that entered no execution", {"<module>", "current_actor"}),
+    "hermes_cli/kanban_worker_client.py": (_BOOT, {"_submit"}),
+    "hermes_cli/kanban_worker_policy.py": (_LATER, {
+        "<module>", "find_ruled_parent", "is_dispatched_worker", "park_event_payload", "resolve_worker_assignee",
+        "ruled_mint_event_payload"}),
+    "hermes_cli/main.py": (_BOOT, {"_chat_runs_at_gateway", "_set_process_title"}),
+}
+
+
+def _names_it(texts: dict[str, str]) -> dict[str, set[str]]:
+    """File -> the functions that name the task variable, or a module constant whose value holds it."""
+    trees = {name: ast.parse(text) for name, text in texts.items() if _TASK in text}
+    constants = {
+        target.id for tree in trees.values() for node in tree.body
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value
+        and any(isinstance(part, ast.Constant) and part.value == _TASK for part in ast.walk(node.value))
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target]) if isinstance(target, ast.Name)}
+    found: dict[str, set[str]] = {}
+
+    def walk(node: ast.AST, name: str, where: str) -> None:
+        for part in ast.iter_child_nodes(node):
+            if (isinstance(part, ast.Constant) and part.value == _TASK
+                    or getattr(part, "id", None) in constants or getattr(part, "attr", None) in constants):
+                found.setdefault(name, set()).add(where or "<module>")
+            scope = isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            walk(part, name, f"{where}.{part.name}".lstrip(".") if scope else where)
+
+    for name, text in texts.items():
+        if name in trees or any(constant in text for constant in constants):
+            walk(trees.get(name) or ast.parse(text), name, "")
+    return found
+
+
+def test_only_the_named_places_name_the_task_variable():
+    files = [_REPO / "cli.py", *(path for root in ("agent", "cron", "gateway", "hermes_cli", "plugins")
+                                 for path in (_REPO / root).rglob("*.py"))]
+    texts = {path.relative_to(_REPO).as_posix(): path.read_text(encoding="utf-8") for path in files}
+    assert _names_it(texts) == {name: places for name, (_reason, places) in _MAY_NAME_IT.items()}
+
+
+@pytest.mark.parametrize("reader", [
+    "import os\ndef f(): return os.environ.get('HERMES_KANBAN_TASK')",
+    "from os import getenv\nclass C:\n    async def f(self): return getenv('HERMES_KANBAN_TASK')",
+    "from hermes_cli.x import MARK\ndef f(env): return MARK in env", "import x\ndef f(env): return env[x.KEYS[1]]"])
+def test_a_new_reader_is_found(reader):
+    marks = "MARK = 'HERMES_KANBAN_TASK'\nKEYS: tuple = ('A', 'HERMES_KANBAN_TASK')"
+    [found] = _names_it({"hermes_cli/x.py": marks, "gateway/new.py": reader})["gateway/new.py"]
+    assert found in ("f", "C.f")
+
+
+def test_a_text_that_only_mentions_it_is_no_reader():
+    assert _names_it({"a.py": "'Reads HERMES_KANBAN_TASK.'  # HERMES_KANBAN_TASK\nx = 'unset HERMES_KANBAN_TASK'"}) == {}
+
+
+@pytest.mark.parametrize("guard", [_trusts_the_launch_dir, _asap_refused_at_once, _judge_fault_refuses_the_handoff,
+                                   _detached_work_reaches_the_session, _write_is_forwarded, _shows_the_override,
+                                   _base_check_reads_the_card],
                          ids=lambda guard: guard.__name__.strip("_"))
 def test_a_guard_refuses_a_process_that_entered_no_execution(rig, guard):
-    """``hermes-acp``, or a script that imports our modules, under a worker: its variables still refuse it, also in a
-    cron job it starts."""
+    """A script that imports our modules, under a worker: its variables still refuse it, also in a cron job it starts."""
     rig.mp.setenv(_TASK, rig.card.id)
     assert ex.current().kind == "unknown"
     refused = _ANSWERS[guard][_PLACES.index("nested")]

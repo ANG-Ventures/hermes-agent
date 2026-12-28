@@ -54,6 +54,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Optional, Sequence
 
+from hermes_cli.kanban_identity import inherited_card
+
 _log = logging.getLogger(__name__)
 
 MAX_BEHIND = 20  # the retired lander's FLEET_MERGE_STALE_BASE_MAX (fleet-merge.sh is deleted)
@@ -461,7 +463,7 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--base", default=None, help="trunk ref to compare against (default: fetched remote trunk)")
     ap.add_argument("--scope", action="append", default=[],
                     help="declared scope path/glob (repeatable); default: paths named in --task's body")
-    ap.add_argument("--task", default=os.environ.get("HERMES_KANBAN_TASK"),
+    ap.add_argument("--task", default=inherited_card(),
                     help="card id: scope from its body, foreign-commit cutoff from its creation time")
     ap.add_argument("--max-behind", type=int, default=MAX_BEHIND)
     ap.add_argument("--no-fetch", action="store_true")

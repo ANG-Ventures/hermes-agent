@@ -34,7 +34,7 @@ external_server: bool = False
 
 def inherited_card() -> Optional[str]:
     """The card this process runs under, for a guard that refuses on it. A process no entry point of ours described
-    (``hermes-acp``, a script that imports our modules) is described from its variables here, so it is refused too.
+    (a script that imports our modules) is described from its variables here, so it is refused too.
     Never a grant: only ``owns_card`` is one."""
     undescribed = any(asker.kind == "unknown" for asker in execution.lineage())  # a job started in one names no card
     return execution.current().task_id or (execution.from_process_env().task_id if undescribed else None)

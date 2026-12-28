@@ -32,6 +32,8 @@ from rich.console import Console
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeRemainingColumn
 
 from agent.conversation_compression_checkpoint import checkpoint_required_from_config
+from agent.delegation_context import claim_kanban_worker_authority
+from agent.execution import enter_process_from_env
 from agent.trajectory import redact_trajectory_value
 from tools.schemas import get_all_tool_names
 from run_agent import AIAgent
@@ -656,7 +658,8 @@ class BatchRunner:
         """Process all batches in a worker pool, checkpointing after each result."""
         print(f"\n🔧 Initializing {self.num_workers} worker processes...")
 
-        with Pool(processes=self.num_workers) as pool:
+        # The agents run in the pool, whose processes may start from nothing (spawn, forkserver): each enters its own.
+        with Pool(processes=self.num_workers, initializer=enter_process_from_env) as pool:
             # output_dir as str for pickling
             tasks = [
                 (batch_num, batch_data, str(self.output_dir), completed_prompts_set, config)
@@ -1028,4 +1031,6 @@ def main(
 
 
 if __name__ == "__main__":
+    claim_kanban_worker_authority()
+    enter_process_from_env()  # ``hermes`` does this in hermes_cli.main, which this start bypasses
     fire.Fire(main)
