@@ -806,12 +806,13 @@ platforms the gateway would start, and scheduled jobs. No key values are printed
 ## `hermes cron`
 
 ```bash
-hermes cron <list|create|edit|pause|resume|run|cancel|remove|status|runs|incidents|notepad|doctor|tick>
+hermes cron <list|view|create|edit|pause|resume|run|cancel|remove|status|runs|incidents|notepad|doctor|runtime-export|tick|runner>
 ```
 
 | Subcommand | Description |
 |------------|-------------|
 | `list` | Show scheduled jobs. |
+| `view --json` | Print every job with its run state and open occurrences as JSON, for scripts. Read-only. `--job ID` prints only that job; an unknown ID gives an empty list. Exit 3 with nothing on stdout means the store could not be read. |
 | `create` / `add` | Create a scheduled job from a prompt, optionally attaching one or more skills via repeated `--skill`. Supports a per-job reasoning pin via `--reasoning-effort <none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra>`. |
 | `edit` | Update a job's schedule, prompt, name, delivery, repeat count, or attached skills. Supports `--clear-skills`, `--add-skill`, and `--remove-skill`, plus `--reasoning-effort` (empty string clears the pin). |
 | `pause` | Pause a job without deleting it. |
@@ -824,7 +825,9 @@ hermes cron <list|create|edit|pause|resume|run|cancel|remove|status|runs|inciden
 | `incidents [list\|ack <id>\|close-removed]` | List or acknowledge durable cron failure incidents. `--state` filters by lifecycle state. `close-removed` lists the open incidents of jobs that no longer exist; `--apply` marks them resolved. |
 | `notepad <job_id> [list\|get\|set\|delete] [key] [value]` | Read or write a job's durable notepad: key/value notes that persist across runs and are shown to the job's later runs (for example a cursor or last-seen ID). Do not store secrets there. |
 | `doctor` | Read-only fleet health check: failed runs, failed deliveries, overdue/missing `next_run_at`, missing scripts or workdirs. Exits non-zero when issues are found. |
+| `runtime-export --to-json` | Fold `cron/runtime_state.db` back into `jobs.json`. `--retire` also removes the database and refuses while it holds rows without a definition; add `--drop-orphans` to discard those rows. Run it with `--retire` before setting `HERMES_CRON_RUNTIME_STATE=json`. |
 | `tick` | Run due jobs once and exit. |
+| `runner [rearm\|install\|uninstall\|lint]` | Run the cron script runner (plain-script jobs outside the gateway). `rearm` clears a watchdog trip so the runner ticks again; `install` / `uninstall` manage the `ai.hermes.cron-script-runner` LaunchAgent (`install --dry-run` prints the plist and writes nothing); `lint` compares its environment with the gateway plist. |
 
 The cron **trigger** is pluggable via the `cron.provider` config key. Empty
 (the default) uses the built-in in-process ticker. Set it to `chronos` (the

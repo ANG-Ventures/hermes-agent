@@ -810,10 +810,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Absolute server compaction trigger (input tokens). None follows the local trigger with a
         # safety margin; explicit values only clamp downward so the server goes first.
         "codex_responses_compact_threshold": None,
-        # in_place: compaction rewrites the message list and system prompt WITHOUT rotating the
-        # session id (no parent_session_id chain, no `name #N` renumbering), avoiding the session-rotation
-        # bug cluster. Pre-compaction turns are soft-archived under the same id (active=0, compacted=1) —
-        # still session_search-able. False = legacy rotating-compaction path.
+        # in_place: compaction rewrites the message list and system prompt on the SAME session id; older
+        # turns are soft-archived under it (active=0, compacted=1), still session_search-able. False
+        # (a new session id per compaction) is refused on this fork: cards, wakes and processes would
+        # hold a dead session id. One ERROR per profile and process, then compaction runs in place.
         "in_place": True,
         # Per-model threshold overrides: keys substring-match the model name (longest wins), values
         # replace the global `threshold`, e.g. {"glm-5.2": 0.40}. Prefix a key with "<provider>:" to

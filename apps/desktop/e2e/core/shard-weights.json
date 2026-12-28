@@ -7,7 +7,6 @@
  "e2e/core/interactive-prompts.spec.ts": 18.2,
  "e2e/core/interrupted-reply.spec.ts": 15.4,
  "e2e/core/lineage-compaction-prompt.spec.ts": 23.8,
- "e2e/core/lineage-rotation.spec.ts": 30.1,
  "e2e/core/lineage-sidebar.spec.ts": 21.2,
  "e2e/core/local-gateway-attach.spec.ts": 25.7,
  "e2e/core/no-idle-reap.spec.ts": 198.0,
