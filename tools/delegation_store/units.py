@@ -8,11 +8,19 @@ The caller holds the registry lock and writes the JSON file FIRST, then the rows
 one revision (``Stamp``), which grows with every write that reaches the rows. A process with the switch ``off``, also one
 older than this module, leaves the file's stamp as it is, so the stamp says which rows the file was made from:
 
-- same id, revision not below the rows': the file includes the rows' last write. What differs is newer in the file, and
-  a unit it lacks was pruned (a crash or a failed commit between the two writes, an ``off`` process).
+- same id, revision not below the rows': the file includes the rows' last write, except the units that the stamp names
+  as lacking (``lacks``, written by ``shadow``). What differs is newer in the file, and any other unit it lacks was pruned
+  (a crash or a failed commit between the two writes, an ``off`` process).
 - anything else: an older copy, or a file started anew after the old one was lost. It replaces no row and removes none.
   ``on`` puts what only the rows have back into the file; ``shadow`` leaves the file alone and keeps those rows
   (``in_file = 0``) for ``on``.
+
+A record that is damaged in the file is never newer than a healthy row. A new database gets an id of its own, also when
+it is imported from a stamped file: the revisions after a restored copy are not those a process has read before.
+
+Only a holder of the registry lock lets SQLite open the database (``_open``). Everyone else reads a copy in memory
+(``_copy``): SQLite takes locks also to read, to open and to close, and a process stopped with one of them would keep the
+next writer waiting inside the registry lock.
 
 ``off`` must not raise the revision. It does not write the rows, so a higher number would claim that the file includes
 rows it has never seen: an older copy that ``off`` processes write on from would overtake the rows, and the next ``on``
@@ -35,7 +43,7 @@ import os
 import sqlite3
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterator, NamedTuple
 
@@ -86,8 +94,12 @@ PRAGMA user_version = {DB_VERSION};
 #: state change opens it twice and each open can wait twice: four waits, 0.2 s in all.
 SHORT_WAIT_MS = 50
 LOCKED_WAIT_MS = 5000
+#: No write takes this long: the log beside the database is that of a killed process.
+LOG_OF_A_KILLED_WRITER_S = 60.0
 #: The registry key of the JSON file's ``Stamp``: ``{"id": ..., "rev": ...}``.
 STAMP = "rows_revision"
+#: The stamps the file had before each import into a new database, the last one first.
+STAMPS_BEFORE = "rows_revisions_before"
 _NOT_HEAD = frozenset({"records", "_invalid_record_ids"})
 #: Stands for a body that is not the one written. Equal to no record a JSON file can hold.
 _UNREADABLE = object()
@@ -116,6 +128,8 @@ class Rules(NamedTuple):
     #: (the row's record, the JSON file's or None), when the file is not newer: the record to go on with; None when the
     #: unit was finished with.
     choose: Callable[[dict[str, Any], Any], dict[str, Any] | None]
+    #: (the row's record, the file's damaged one), when the file is as new as the rows: the record to go on with.
+    rescue: Callable[[dict[str, Any], Any], dict[str, Any]]
     #: How long after its last change a dropped row stays in ``delegation_units_pruned``.
     keep_pruned_seconds: float
 
@@ -129,9 +143,7 @@ class JsonFile(NamedTuple):
 class Stamp(NamedTuple):
     id: str
     rev: int
-
-    def next(self) -> dict[str, Any]:
-        return {"id": self.id, "rev": self.rev + 1}
+    lacks: tuple[str, ...] = ()  # units of the rows that the file does not have, or has only damaged or older
 
 
 @dataclass
@@ -141,9 +153,9 @@ class Turn:
     writes: bool = False
     #: The highest revision either store has had; None while the rows have not been read: the file keeps its stamp then.
     stamp: Stamp | None = None
-    #: What the write at the end of this turn does for the rows: see ``_replace``, and the word for the log.
-    lost: Collection[str] | None = None
-    news: str = ""
+    #: The units whose rows stay as they are, beside the file: whether the file has a record of them, older or damaged.
+    lost: dict[str, bool] = field(default_factory=dict)
+    news: str = ""  # the word for the log
 
 
 class _Meta(NamedTuple):
@@ -184,12 +196,21 @@ def _first_time(path: Path, what: str) -> bool:
     return True
 
 
-def _stamp(registry: dict[str, Any]) -> Stamp:
-    value = registry.get(STAMP)
+def _parse_stamp(value: Any) -> Stamp:
     if isinstance(value, dict) and type(value.get("id")) is str and type(value.get("rev")) is int:
         if 0 <= value["rev"] < 2 ** 62:
-            return Stamp(value["id"], value["rev"])
+            lacks = value.get("lacks")
+            return Stamp(value["id"], value["rev"], tuple(map(str, lacks)) if isinstance(lacks, list) else ())
     return Stamp("", 0)
+
+
+def _stamp(registry: dict[str, Any]) -> Stamp:
+    return _parse_stamp(registry.get(STAMP))
+
+
+def _stamps_before(registry: dict[str, Any]) -> list[Any]:
+    value = registry.get(STAMPS_BEFORE)
+    return value if isinstance(value, list) else []
 
 
 def _create(conn: sqlite3.Connection) -> None:
@@ -212,8 +233,10 @@ def _is_damage(exc: Exception) -> bool:
 
 @contextlib.contextmanager
 def _open(path: Path, wait_ms: int) -> Iterator[sqlite3.Connection]:
+    """The database itself, for a holder of the registry lock."""
     db = db_path(path)
-    try:
+    with _named_errors(db):
+        _left_marker(path).unlink(missing_ok=True)
         with contextlib.suppress(FileExistsError):  # SQLite would create it with the umask's mode
             os.close(os.open(db, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         with contextlib.closing(open_db(db, db_label=db.name, row_factory=None, busy_timeout_ms=wait_ms,
@@ -221,7 +244,42 @@ def _open(path: Path, wait_ms: int) -> Iterator[sqlite3.Connection]:
                                         initialize=_create)) as conn:
             conn.isolation_level = None  # explicit transactions only
             yield conn
-    except RegistryError:  # already named, or the JSON file's own
+
+
+def _settled_bytes(db: Path) -> bytearray | None:
+    """The database file while nobody is writing it, else None. Every connection of ours is closed after use, so the last
+    commit is in this one file unless a log beside it has content: a writer is at work, or was killed."""
+    raw = db.read_bytes()
+    for suffix in ("-wal", "-journal"):
+        with contextlib.suppress(FileNotFoundError):
+            if db.with_name(db.name + suffix).stat().st_size:
+                return None
+    return bytearray(raw) if raw == db.read_bytes() else None
+
+
+@contextlib.contextmanager
+def _copy(path: Path, wait_ms: int) -> Iterator[sqlite3.Connection]:
+    """The rows as last committed, in memory, for a caller without the registry lock: it takes no lock of the database."""
+    db, deadline = db_path(path), time.monotonic() + wait_ms / 1000
+    with _named_errors(db):
+        while (raw := _settled_bytes(db)) is None:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{db} is being written")
+            time.sleep(0.005)
+        with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as conn:
+            if raw[18:20] == b"\2\2":  # its header says WAL, which a database in memory cannot be
+                raw[18:20] = b"\1\1"
+            if raw:
+                conn.deserialize(raw)
+            _create(conn)
+            yield conn
+
+
+@contextlib.contextmanager
+def _named_errors(db: Path) -> Iterator[None]:
+    try:
+        yield
+    except (RegistryError, TimeoutError):  # already named, or the JSON file's own
         raise
     except Exception as exc:  # health: allow BLE001 -- a hand-edited row can raise anything; all of it is "unreadable"
         if is_busy_error(exc):
@@ -328,23 +386,30 @@ def _newer_rows(path: Path, rows: _Rows, meta: _Meta | None, registry: dict[str,
     """The records that ``registry``, read from the JSON file, must take from the rows."""
     if meta is None:
         return {}
-    stamp, candidates = _stamp(registry), rows.lost
+    stamp, rescued = _stamp(registry), {}
+    known, damaged = {**rows.registry["records"], **rows.lost}, set(registry.get("_invalid_record_ids", ()))
     if stamp.id != meta.store_id or stamp.rev < meta.rev:
         _check(rows, meta)
-        candidates = {**rows.registry["records"], **rows.lost}
+        candidates = known
+    else:
+        candidates = {rid: rows.lost[rid] for rid in stamp.lacks if rid in rows.lost}
+        rescued = {rid: known[rid] for rid in damaged if rid in known and rid not in candidates}
     newer = {}
     for rid, record in candidates.items():
         in_file = registry["records"].get(rid)
         if not _differs(in_file, record):
             continue
-        if record is not _UNREADABLE and rules.validate({rid: record})[0] and rid in registry["records"]:
-            if not rules.validate({rid: in_file})[0]:
-                continue  # the damage came with an import, and the file has been repaired
         if record is _UNREADABLE or rules.validate({rid: record})[0]:
+            if record is not _UNREADABLE and rid in registry["records"] and rid not in damaged:
+                continue  # the damage came with an import, and the file has been repaired
             raise ValueError(f"the row of {rid} is damaged and the JSON file has no newer record")
-        chosen = rules.choose(record, in_file)
+        chosen = rules.choose(record, {} if rid in damaged else in_file)
         if chosen is not None and chosen is not in_file:
             newer[rid] = chosen
+    for rid, record in rescued.items():
+        in_file = registry["records"][rid]
+        if record is not _UNREADABLE and _differs(in_file, record) and not rules.validate({rid: record})[0]:
+            newer[rid] = rules.rescue(record, in_file)
     if newer and not stamp.id and path.exists():
         raise UnitsUnavailable(
             f"{path} has no {STAMP}: code older than the rows started it anew, or it is a copy from before them. Set "
@@ -359,14 +424,24 @@ def stamp_new_file(path: Path, registry: dict[str, Any]) -> None:
         registry[STAMP] = {"id": uuid.uuid4().hex, "rev": 0}
 
 
-def _replace(conn: sqlite3.Connection, path: Path, registry: dict[str, Any], rules: Rules,
-             lost: Collection[str] | None = None) -> list[str]:
+def stamp_file(path: Path, registry: dict[str, Any], turn: Turn) -> None:
+    """Say in ``registry``, which is about to be written to the JSON file, which rows it was made from."""
+    if turn.stamp is None:
+        return stamp_new_file(path, registry)
+    if turn.news == "imported" and _stamp(registry).id:
+        registry[STAMPS_BEFORE] = [registry[STAMP], *_stamps_before(registry)][:5]
+    registry[STAMP] = {"id": turn.stamp.id, "rev": turn.stamp.rev + 1}
+    if lacks := sorted(rid for rid, has_record in turn.lost.items() if has_record or rid not in registry["records"]):
+        registry[STAMP]["lacks"] = lacks
+
+
+def _replace(conn: sqlite3.Connection, path: Path, registry: dict[str, Any], rules: Rules) -> list[str]:
     """Make the rows equal ``registry``, which the JSON file already holds; returns the ids written or deleted.
-    ``lost``: the ids whose rows stay as they are, beside the file. None: the same ones as before."""
+    The rows of the units that its stamp names as lacking stay as they are, beside the file."""
     with write_txn(conn):
         rows, stamp = _rows(conn, path, rules.validate), _stamp(registry)
         old, records = rows.registry["records"], registry["records"]
-        lost = rows.lost.keys() if lost is None else {rid for rid in lost if rid in old or rid in rows.lost}
+        lost = {rid for rid in stamp.lacks if rid in old or rid in rows.lost}
         changed = [rid for rid, record in records.items()
                    if rid not in lost and (rid not in old or _differs(old[rid], record))]
         for rid in changed:
@@ -385,7 +460,7 @@ def _replace(conn: sqlite3.Connection, path: Path, registry: dict[str, Any], rul
         conn.execute("DELETE FROM delegation_units_pruned WHERE updated_at < ?", (time.time() - rules.keep_pruned_seconds,))
         head = {key: value for key, value in registry.items() if key not in _NOT_HEAD}
         conn.execute("INSERT OR REPLACE INTO delegation_units_meta VALUES (1, ?, ?, ?, "
-                     "(SELECT COUNT(*) FROM delegation_units), ?)", (*stamp, _file_hash(path), json.dumps(head)))
+                     "(SELECT COUNT(*) FROM delegation_units), ?)", (stamp.id, stamp.rev, _file_hash(path), json.dumps(head)))
     return changed + gone
 
 
@@ -395,7 +470,7 @@ def _mark_lost(conn: sqlite3.Connection, lost: Collection[str]) -> None:
     with write_txn(conn):
         for rid in lost:
             conn.execute("UPDATE delegation_units SET in_file = 0 WHERE delegation_id = ?", (rid,))
-            logger.warning("delegation_unit_kept delegation_id=%s: the JSON file lost it or has an older record", rid)
+            logger.warning("delegation_unit_kept delegation_id=%s: the JSON file lost it or has an older or damaged record", rid)
         conn.execute("UPDATE delegation_units_meta SET rev = rev + 1, json_sha256 = ''")
 
 
@@ -423,15 +498,17 @@ def _bring_together(conn: sqlite3.Connection, path: Path, file: JsonFile, rules:
         _mark_lost(conn, newly_lost)
     if meta is not None:
         stamp = Stamp(meta.store_id, max(meta.rev, stamp.rev if stamp.id == meta.store_id else 0) + bool(newly_lost))
-    elif not stamp.id:
-        stamp = Stamp(uuid.uuid4().hex, 0)
-    news = "repaired" if meta else "imported"
+    else:  # never the file's id: a process may have read other rows under it at the revisions to come
+        stamp = Stamp(uuid.uuid4().hex, stamp.rev)
+    turn.stamp, turn.lost = stamp, {rid: rid in registry["records"] for rid in lost}
+    turn.news = "repaired" if meta else "imported"
     if turn.writes:
-        turn.stamp, turn.lost, turn.news = stamp, lost, news
         return loaded
-    loaded = file.write({**registry, STAMP: stamp.next()}), loaded[1]
-    count = len(_replace(conn, path, loaded[0], rules, lost))
-    logger.info("delegation_units_%s rows=%d path=%s", news, count, path)
+    registry = dict(registry)
+    stamp_file(path, registry, turn)
+    loaded = file.write(registry), loaded[1]
+    count = len(_replace(conn, path, loaded[0], rules))
+    logger.info("delegation_units_%s rows=%d path=%s", turn.news, count, path)
     turn.stamp = _stamp(loaded[0])
     after = _meta(conn)
     if after is not None and not lost:
@@ -445,7 +522,7 @@ def load(path: Path, file: JsonFile, rules: Rules, turn: Turn | None) -> Loaded:
     if turn is None and not db_path(path).exists():
         return file.read()
     try:
-        with _open(path, LOCKED_WAIT_MS if turn else SHORT_WAIT_MS) as conn:
+        with _open(path, LOCKED_WAIT_MS) if turn else _copy(path, SHORT_WAIT_MS) as conn:
             return _load(conn, path, file, rules, turn)
     except TimeoutError as exc:
         if turn:
@@ -464,11 +541,16 @@ def _load(conn: sqlite3.Connection, path: Path, file: JsonFile, rules: Rules, tu
         return rows.registry, rows.error
     registry, error = file.read()
     newer = _newer_rows(path, rows, meta, registry, rules)
+    healthy = set(newer)
     if meta is not None and not on_disk:  # the rows are all there is, settled units included
         newer = {**rows.registry["records"], **newer}
         registry = {**rows.registry, **registry}
     if newer:
         registry = {**registry, "records": {**newer, **registry["records"], **newer}}
+        suspects = registry.pop("_invalid_record_ids", ())
+        invalid, error = rules.validate({rid: registry["records"][rid] for rid in suspects if rid not in healthy})
+        if invalid:
+            registry["_invalid_record_ids"] = invalid
     if turn is None:
         return registry, error
     loaded = _bring_together(conn, path, file, rules, turn, meta, rows, (registry, error), ())
@@ -477,7 +559,7 @@ def _load(conn: sqlite3.Connection, path: Path, file: JsonFile, rules: Rules, tu
         for rid, record in newer.items():
             state = {**rows.registry["records"], **rows.lost}[rid].get("state")
             if record.get("state") != state:
-                logger.warning("delegation_unit_set_aside delegation_id=%s state=%s: the JSON file had lost it long ago; "
+                logger.warning("delegation_unit_set_aside delegation_id=%s state=%s: it may have ended since; "
                                "not run again, a late result is still delivered", rid, state)
     return loaded
 
@@ -497,7 +579,7 @@ def save(path: Path, registry: dict[str, Any], rules: Rules, turn: Turn) -> None
         return
 
     def work(conn: sqlite3.Connection) -> None:
-        count = len(_replace(conn, path, registry, rules, turn.lost))
+        count = len(_replace(conn, path, registry, rules))
         if turn.news:
             logger.info("delegation_units_%s rows=%d path=%s", turn.news, count, path)
     try:
@@ -557,7 +639,7 @@ def compare(path: Path, file: JsonFile, rules: Rules, turn: Turn) -> None:
                 logger.warning("record_mismatch name=delegation_units key=%s", rid)
         lost = _newer_rows(path, rows, meta, registry, rules)
         if meta is not None and on_disk == meta.json_sha256 and not wrong and lost.keys() == rows.lost.keys():
-            turn.stamp = Stamp(meta.store_id, meta.rev)
+            turn.stamp, turn.lost = Stamp(meta.store_id, meta.rev), {rid: rid in registry["records"] for rid in lost}
             return
         _bring_together(conn, path, file, rules, turn, meta, rows, loaded, lost)
 
@@ -573,32 +655,66 @@ def lost_unit(path: Path, delegation_id: str, registry: dict[str, Any], rules: R
     Raises while the database cannot tell."""
     if delegation_id in registry["records"] or not db_path(path).exists():
         return None
-    with _open(path, SHORT_WAIT_MS) as conn:
-        conn.execute("BEGIN")
+    with _copy(path, SHORT_WAIT_MS) as conn:
         meta = _meta(conn)
         row = conn.execute("SELECT body, sha256, in_file FROM delegation_units WHERE delegation_id = ?",
                            (delegation_id,)).fetchone()
-        conn.execute("ROLLBACK")
         if meta is None or row is None:
             return None
-        stamp, rev = _stamp(registry), meta.rev
-        if row[2] == 0:  # the file of this very revision is known to lack it: only a later one can have had it
-            rev = max(rev, stamp.rev if stamp.id == meta.store_id else 0) + 1
-        lost = {"record": _record(delegation_id, *row[:2]), "id": meta.store_id, "rev": rev}
-        if still_lost(registry, lost) is None:
+        # in_file = 0: the file of this very revision is known to lack it, only a later one can have had it.
+        lost = {"record": _record(delegation_id, *row[:2]), "id": meta.store_id, "rev": meta.rev + (row[2] == 0)}
+        if _had(registry, delegation_id, lost):
             return None
         if lost["record"] is _UNREADABLE or rules.validate({delegation_id: lost["record"]})[0]:
             raise ValueError(f"the row of {delegation_id} is damaged")
     return lost
 
 
+def _had(registry: dict[str, Any], delegation_id: str, lost: dict[str, Any]) -> bool:
+    """Whether ``registry`` comes from a file that had the unit of ``lost``."""
+    stamps = [_stamp(registry), *map(_parse_stamp, _stamps_before(registry))]
+    return any(stamp.id == lost["id"] and stamp.rev >= lost["rev"] and delegation_id not in stamp.lacks for stamp in stamps)
+
+
 def still_lost(registry: dict[str, Any], lost: dict[str, Any] | None) -> dict[str, Any] | None:
     """The record of ``lost`` (:func:`lost_unit`) for a ``registry`` without the unit; None when that registry comes
     from a file that had the unit: it was cancelled or delivered there, and dropped."""
-    if lost is None:
+    if lost is None or _had(registry, lost["record"]["delegation_id"], lost):
         return None
-    stamp = _stamp(registry)
-    return None if stamp.id == lost["id"] and stamp.rev >= lost["rev"] else lost["record"]
+    return lost["record"]
+
+
+def _left_marker(path: Path) -> Path:
+    """Exists once :func:`left_behind` has answered; the next process with ``shadow`` or ``on`` removes it."""
+    return db_path(path).with_name(f"{db_path(path).name}.off")
+
+
+def left_behind(path: Path, registry: dict[str, Any], ended: Collection[str]) -> dict[str, dict[str, Any]] | None:
+    """The first time the switch is ``off`` after ``shadow`` or ``on``: the records of the units that only the rows know
+    and that are not in an ``ended`` state. None when that was asked before, by any process, or there is no database.
+    The one read of the database in ``off``, of a copy. Raises when it cannot tell, once unless that can pass."""
+    if not db_path(path).exists() or _left_marker(path).exists():
+        return None
+    try:
+        with _copy(path, SHORT_WAIT_MS) as conn:
+            meta, rows = _meta(conn), conn.execute("SELECT delegation_id, body, sha256, in_file FROM delegation_units").fetchall()
+    except (OSError, RegistryError) as exc:
+        log = db_path(path).with_name(f"{db_path(path).name}-wal")
+        if not isinstance(exc, TimeoutError) or (log.exists() and time.time() - log.stat().st_mtime > LOG_OF_A_KILLED_WRITER_S):
+            _left_marker(path).touch(mode=0o600)
+        raise
+    found = {}
+    for rid, body, sha256, in_file in rows:
+        record = _record(rid, body, sha256)
+        if meta is None or rid in registry["records"] or not isinstance(record, dict) or record.get("state") in ended:
+            continue
+        if not _had(registry, rid, {"id": meta.store_id, "rev": meta.rev + (in_file == 0)}):
+            found[rid] = record
+    try:
+        os.close(os.open(_left_marker(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:  # another process answers
+        return None
+    return found
 
 
 def full_record(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
@@ -606,7 +722,7 @@ def full_record(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
     full, marker = read_offloaded_record(path, record), record.get("offloaded")
     if full is not None or not isinstance(marker, dict) or mode(path) != "on":
         return full
-    with _open(path, LOCKED_WAIT_MS) as conn:
+    with _copy(path, LOCKED_WAIT_MS) as conn:
         row = conn.execute("SELECT body FROM delegation_unit_bodies WHERE delegation_id = ? AND sha256 = ?",
                            (record.get("delegation_id"), marker.get("sha256"))).fetchone()
     intact = row and type(row[0]) is bytes and hashlib.sha256(row[0]).hexdigest() == marker.get("sha256")

@@ -245,7 +245,7 @@ records:
 | `"shadow"` | Rows are written too. Hermes still reads the file, and logs `record_mismatch` once for each unit whose row differs. A damaged database is renamed and rebuilt, unless it has units the file lost |
 | `"on"` | Rows are written and read. An unreadable database stops new background tasks. Finished results are kept until it is readable again, and the refused `delegate_task` call says how many |
 
-The JSON file is written in every mode, so you can switch back to `"off"` at any time.
+The JSON file is written in every mode, so you can switch back to `"off"` at any time. If the file had lost an unfinished unit that only the rows know, its result is no longer delivered: the gateway log names each such unit once (`delegation_unit_left_behind`) and says where the result will be.
 
 `records.turn_facts` is per profile too. It keeps one row for each turn that runs through the durable queue, in that profile's `state.db`: who caused the turn, its question and reply, when it started and ended, and the id its agent ran under. Chats that use the in-process queue (`gateway.chat_queue_in_process: true`, the default) write no rows yet:
 

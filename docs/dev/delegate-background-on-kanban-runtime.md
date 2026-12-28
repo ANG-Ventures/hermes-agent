@@ -278,7 +278,7 @@ ontology D3, slices D3-19 to D3-21):
 
 | Value | Rows | Readers use |
 |---|---|---|
-| `off` (shipped) | not written, not read: the database is never opened | the file |
+| `off` (shipped) | not written, not read (one look after `shadow` or `on`, below) | the file |
 | `shadow` | written | the file; a locked read compares the two and logs `record_mismatch name=delegation_units key=<id>` |
 | `on` | written | the rows |
 
@@ -290,7 +290,7 @@ ontology D3, slices D3-19 to D3-21):
   different switches:
   - Same `id`, `rev` not below the rows': the file includes the rows' last write. What differs is newer in the file (a
     crash or a failed commit between the two writes, an `off` process), and a unit it lacks was pruned: it is not run or
-    delivered again.
+    delivered again. Except the units in `lacks`, a list that `shadow` adds to the value: their rows are newer.
   - Anything else: an older copy, or a file started anew after the old one was lost. It replaces no row and removes none,
     except that an end only the file has is taken. With `on`, what only the rows have goes back into the file
     (`delegation_units_file_rebuilt`). With `shadow`, those rows stay beside the file (`in_file = 0`,
@@ -301,6 +301,14 @@ ontology D3, slices D3-19 to D3-21):
     Current code marks every file it starts beside a database, also with the switch `off`.
   - `off` does not raise the value: it writes no rows, and a higher number would claim rows the file has never seen. An
     older copy that `off` processes write on from would overtake the rows, and `on` would then delete their results.
+  - A new database gets an `id` of its own, also when it is imported from a file with a value: a running process may have
+    read other rows under the old `id`. The file's earlier values stay in `rows_revisions_before` (five at most).
+- **A record that is damaged in the file never replaces a healthy row.** The row goes on, and `on` writes it back to the
+  file. An unfinished unit whose damaged record does not read as the same unfinished attempt may have ended with the
+  switch `off`: it comes back as `set_aside`, below.
+- **Only a holder of the registry lock opens the database.** SQLite locks it to read, to open and to close, and a process
+  stopped there kept a writer waiting for 10 to 30 s inside the registry lock (t_ff9a1bc4). A read without the lock works
+  on a copy in memory; while a write is half done it takes the JSON file, which has that write already.
 
   The next locked load brings the two together under a new revision (`delegation_units_repaired`, the first time
   `delegation_units_imported`); a snapshot read only shows the result.
@@ -324,7 +332,7 @@ ontology D3, slices D3-19 to D3-21):
   record is also in `delegation_unit_bodies`, which answers when the side file is gone.
 - With `on`, a database that cannot be read raises `RegistryError`. A finished result then waits in
   `async-delegations.json.undelivered/` (step 8 above). The gateway tries again every 5 s and logs
-  `async_delegation_results_held count=N` as an ERROR, repeated every 10 minutes; a `delegate_task` call that is refused
+  `async_delegation_results_held count=N need_database=M` as an ERROR, repeated every 10 minutes and when M changes; a `delegate_task` call that is refused
   with `registry_error` gets the reason and the count in its result.
 - With `shadow` or `on`, a waiting result whose unit the file **lost** takes its record from the rows (`units.lost_unit`),
   and the record is kept in the waiting file (`lost_unit`). If the unit's row is damaged, the result waits for the repair
@@ -333,12 +341,23 @@ ontology D3, slices D3-19 to D3-21):
 - With `off`, the rows are never asked: nobody writes them, so they may be out of date. Only a record that is already in
   the waiting file counts. Any other result of a unit the file lacks goes to `unclaimed/`, as without a database.
 
-**Ways out of a refusal.** Each delivers the results that the ERROR line has counted: by then their records are in the
-waiting files. They differ in which units go on:
+**Going back to `off`.** A unit that only the rows know (the file was lost, or started anew by older code) is not run or
+delivered any more. If it finishes later, its result is in `async-delegations.json.undelivered/unclaimed/` for 14 days and
+nobody is told. So the gateway's first tick with `off` after `shadow` or `on` reads one copy of the rows and logs one
+WARNING `delegation_unit_left_behind` for each such unit that has not ended, with its session and the path its result will
+have. Move that result to its session by hand, or set the switch to `on` again before the unit finishes. Which units these
+are cannot be told without that one read. `delegation_units.db.off` marks that it was done; the next process with `shadow`
+or `on` removes the mark. Rows that cannot be read give one `delegation_units_left_behind` line instead.
+
+**Ways out of a refusal.** Wait for `need_database=0` in the ERROR line, then take one. The process that finishes a unit puts
+the unit's record from the rows into the waiting file at the moment of the refusal, and the gateway tries again every 5 s,
+so the order matters only for the results the line names: their records could not be saved (a full disk), or the row is
+damaged. Moving the database away or setting `off` before that sends them to `unclaimed/`. The ways differ in which units
+go on:
 
 - Unstamped file beside rows. Move the JSON file away: the rows' units go on, and those only the file had are lost. Or set
   the switch to `off`, or move the database away: the file's units go on, and a unit only the rows have that finishes
-  after that has its result in `unclaimed/`.
+  after that has its result in `unclaimed/` (the WARNING above names it when the switch was set to `off`).
 - Damaged database. Set the switch to `off`, repair the row, or move the database away (the file is imported again).
 - With `off`, a result that was already in the rows but not yet delivered stays there. Keep the database until it has been
   `on` again.
