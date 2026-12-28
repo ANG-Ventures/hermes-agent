@@ -41,6 +41,7 @@ from gateway.response_filters import (
 )
 from gateway.wake_kind import STEER, wake_display_metadata
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
+from gateway.run_runtime import note_turn_timeout
 from gateway.session import (
     SessionSource, _session_key_namespace, build_channel_continuity_note, build_session_context,
 )
@@ -1480,7 +1481,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
         *Inactivity* timeout (agent.gateway_timeout / HERMES_AGENT_TIMEOUT, env wins; 0 = unlimited),
         not wall-clock. The daemon watchdog is independent of asyncio: cgroup memory reclaim can
-        starve the loop that runs the normal timeout poll."""
+        starve the loop that runs the normal timeout poll (#76115)."""
         from gateway.run import _float_env, _watch_gateway_turn_inactivity
         from terminal_backends.process_registry import process_registry
         agent_holder, session_key, run_generation = turn_ctx.agent_holder, turn_ctx.session_key, turn_ctx.run_generation
@@ -1491,9 +1492,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
         # background=true processes survive a turn: reap only children created by THIS turn on timeout.
         _turn_task_id = turn_ctx.session_id or ""
-        # The daemon watchdog is independent of asyncio: cgroup memory reclaim may starve the event loop
-        # that runs the normal timeout poll, but it need not also postpone cleanup until the loop recovers
-        # (#76115).
         _turn_process_baseline = process_registry.snapshot_running_ids(_turn_task_id)
         turn_ctx.process_task_id = _turn_task_id
         turn_ctx.process_baseline = _turn_process_baseline
@@ -1598,6 +1596,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             _secs_ago, worker.agent_timeout, session_key, _last_desc, _iter_n, _iter_max,
             _cur_tool or "none",
         )
+        note_turn_timeout(self)
         if _timed_out_agent:
             request_hard_interrupt(_timed_out_agent, _INTERRUPT_REASON_TIMEOUT, tool_reason=_INTERRUPT_TOOL_REASON_TIMEOUT)
         _timeout_mins = int(worker.agent_timeout // 60) or 1
@@ -1641,6 +1640,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     # The watchdog's interrupt freed the agent: its reply is the loop's placeholder, which
                     # shaping blanks, so the person is told instead (_hmwa_shape_agent_response).
                     result["watchdog_timeout_minutes"] = int((worker.agent_timeout or 0) // 60) or 1
+                    note_turn_timeout(self)
                 return result
             if worker.agent_timeout is not None:
                 if worker.timeout_fired.is_set():

@@ -40,6 +40,7 @@ from gateway.run_inbound_transcription import (
     _STT_CLIPS, _STT_LOG_CHAT, _STT_STOP_CELL, GatewayInboundTranscriptionMixin, _stt_log_failed, _voice_diag,
 )
 from gateway.run_plugin_injection import GatewayPluginInjectionMixin
+from gateway.run_runtime import note_running_stop
 from gateway.run_inbound_unauthorized import (
     UnauthorizedOwnerNotifier, pairing_code_reply, pairing_profile_arg, pairing_rate_limited_reply,
     unauthorized_owner_hint,
@@ -707,7 +708,8 @@ class GatewayInboundMixin(
                 self._revoke_slash_confirm_for_stop(event, _quick_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             if _cmd_def_inner.name in ("stop", "new"):
                 self._hm_drop_held_input(event)  # before the fence: a burst flushing later would pass it
-                await self._hm_stop_owner_turn(_quick_key, arrival=getattr(event, '_relay_arrival', None))
+                await self._hm_stop_owner_turn(_quick_key, arrival=getattr(event, '_relay_arrival', None),
+                                               cause='user_reset' if _cmd_def_inner.name == "new" else 'user_stop')
             # Any recognized slash command dispatches per its declared busy_policy (dispatch /
             # interrupt_then_dispatch / reject). Unrecognized commands and plain text fall through.
             return True, await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source)
@@ -730,7 +732,7 @@ class GatewayInboundMixin(
         if (adapter := self._intake_adapter_for(event.source)) is not None:
             adapter._discard_text_debounce(adapter._event_session_key(event))
 
-    async def _hm_stop_owner_turn(self, _quick_key: str, *, arrival: Optional[int] = None) -> None:
+    async def _hm_stop_owner_turn(self, _quick_key: str, *, arrival: Optional[int] = None, cause: str = 'user_stop') -> None:
         """Messaging /stop and /new (busy, idle or confirmed) act on the authority's turn, as main
         cancelled the adapter task that ran it and dropped its pending slot. Cancels the still-queued
         ``messaging:*`` rows and their goal reminders first (other automation, LOCAL/API input
@@ -780,7 +782,7 @@ class GatewayInboundMixin(
         if handle.execution_state == 'running':
             # Settled meanwhile (stale_generation): there is no claimed turn left to stop.
             with suppress(AuthorityRefusal):
-                await authority.interrupt(actor, ref, handle.execution_generation)
+                await authority.interrupt(actor, ref, handle.execution_generation, cause=cause)
 
     def _hm_in_telegram_grace(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> bool:
         """A Telegram text or voice follow-up inside the post-start grace window (it waits, never interrupts).
@@ -998,6 +1000,8 @@ class GatewayInboundMixin(
         taken = bool(outcome.steered or outcome.redirected)
         if not taken and await asyncio.to_thread(self._retry_authority_refusal, source) is not None:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return False  # a full or closing FIFO turns it away: nothing to end the turn for, or to ack
+        if not taken and outcome.effective_mode == "interrupt":
+            note_running_stop(self, 'superseded', lambda live: live.route == _quick_key)
         await self._busy_interrupt_and_ack(event, _quick_key, adapter, state, running_agent, outcome)
         return taken
 
@@ -1509,13 +1513,8 @@ class GatewayInboundMixin(
         oldest orphan runs as THIS turn and the incoming event is parked behind the chain. Skipped
         for control commands and internal events."""
         try:
-            # ── FIFO orphan rescue (#99882) ──────────────────────────────── If this session went idle with
-            # a populated overflow (queued during a busy window whose post-turn drain never promoted — e.g.
-            # a compression-demoted follow-up after the compression window ended through an exit that
-            # skipped the promotion site), those events were silently orphaned. We are starting the next
-            # turn for this session NOW: re-stage the orphans in FIFO order and enqueue the incoming event
-            # behind them, so arrival order (#28503) holds: oldest orphan runs as this turn, the rest drain
-            # in order, the new message last.
+            # Re-stage the orphans in FIFO order and enqueue the incoming event behind them, so arrival
+            # order (#28503) holds: oldest orphan runs as this turn, the new message last (#99882).
             _orphan_adapter = self._delivery_adapter_for(source)
             if _orphan_adapter is None or getattr(event, "internal", False) or event.get_command():
                 return event, source, is_internal

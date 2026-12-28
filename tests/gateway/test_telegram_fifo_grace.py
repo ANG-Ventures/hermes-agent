@@ -65,7 +65,7 @@ async def test_telegram_followup_after_grace_can_still_preempt(monkeypatch):
     monkeypatch.setenv("HERMES_TELEGRAM_FOLLOWUP_GRACE_SECONDS", "3")
     runner, event, source, key = _busy_telegram_turn()
     runner._resolve_busy_steer_or_redirect = AsyncMock(
-        return_value=SimpleNamespace(steered=False, redirected=False)
+        return_value=SimpleNamespace(steered=False, redirected=False, effective_mode="interrupt")
     )
 
     with patch("gateway.run_inbound.time.time", return_value=105.0):
