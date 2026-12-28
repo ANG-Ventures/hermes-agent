@@ -107,8 +107,8 @@ def heartbeat_txn(conn: sqlite3.Connection):
                 yield conn
         finally:
             if relaxed:
-                if conn.in_transaction:     # a KeyboardInterrupt passes write_txn's rollback; SQLite refuses the
-                    conn.rollback()         # change of synchronous while a transaction is open
+                if conn.in_transaction:     # a KeyboardInterrupt can come before write_txn's rollback; SQLite refuses
+                    conn.rollback()         # the change of synchronous while a transaction is open
                 for name, value in own.items():
                     conn.execute(f"PRAGMA {name}={value}")
                 restored = True

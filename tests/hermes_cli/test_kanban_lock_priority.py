@@ -63,12 +63,13 @@ def test_the_lift_covers_the_lock_and_nothing_after_it(conn, lifts):
     assert lifts == [("start", False), ("end", False), ("post-commit", False)]
 
 
-@pytest.mark.parametrize("exc, still_open", [(KeyError, False), (KeyboardInterrupt, True)])
-def test_the_lift_ends_when_the_write_fails(conn, lifts, exc, still_open):
+@pytest.mark.parametrize("exc", [KeyError, KeyboardInterrupt, SystemExit])
+def test_the_lift_ends_and_nothing_stays_open_when_the_write_fails(conn, lifts, exc):
     with pytest.raises(exc):
         with kbc.write_txn(conn):
             raise exc()
-    assert lifts == [("start", False), ("end", still_open)]
+    assert lifts == [("start", False), ("end", False)]
+    assert not conn.in_transaction and id(conn) not in kbc._POST_COMMIT
 
 
 def test_the_lift_ends_when_the_lock_is_not_granted(conn, lifts, monkeypatch):
@@ -168,8 +169,7 @@ def test_an_interrupt_while_the_write_is_set_up_ends_the_lift(conn, kernel, monk
         with pytest.raises(KeyboardInterrupt):
             with kbc.write_txn(conn):
                 pass
-    assert kernel.policy == 1
-    conn.rollback()
+    assert kernel.policy == 1 and not conn.in_transaction
     with kbc.write_txn(conn):       # the next write has its own lift, and ends it
         assert kernel.policy == 2
     assert kernel.policy == 1
@@ -232,8 +232,7 @@ def test_ctrl_c_in_a_long_statement_reaches_the_caller_and_nothing_is_written(co
             with contextlib.suppress(sqlite3.Error):        # best-effort SQL must not swallow it
                 conn.execute(f"INSERT INTO t {LONGER}")
             conn.execute("INSERT INTO t VALUES (2)")
-    assert kernel.policy == 1
-    conn.rollback()
+    assert kernel.policy == 1 and not conn.in_transaction
     assert conn.execute("SELECT count(*) FROM t").fetchone() == (0,)
 
 
@@ -250,10 +249,7 @@ def test_ctrl_c_while_rows_are_fetched_stops_the_write(conn, kernel, ctrl_c_soon
             elif then == "an error":
                 raise KeyError
     assert kernel.policy == 1
-    assert conn.in_transaction == (then != "an error")
-    # Not even the next statement ran: with an older SQLite it can be the COMMIT.
-    assert conn.execute("SELECT count(*) FROM t").fetchone() == (0 if then == "an error" else 1,)
-    conn.rollback()
+    assert not conn.in_transaction
     assert conn.execute("SELECT count(*) FROM t").fetchone() == (0,)
 
 
@@ -306,7 +302,7 @@ def interrupted(_conn): raise KeyboardInterrupt
 kbc._post_commit_open = interrupted
 try:
     with kbc.write_txn(a): pass
-except KeyboardInterrupt: a.rollback()
+except KeyboardInterrupt: pass
 kbc._post_commit_open = opened
 out["after an interrupt during setup"] = now()
 with kbc.write_txn(a):
