@@ -41,6 +41,12 @@ EVENT_OVERFLOW_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 
+# A loopback owner issued this dial's ticket moments ago, so it is alive; one busy process serving
+# many profiles can take longer than 10 s to answer the upgrade. A dead owner still refuses at once.
+# As long as the ticket itself lives (``TicketStore.TTL_SECONDS``): waiting longer cannot succeed.
+OWNER_OPEN_TIMEOUT_S = 30
+
+
 def gateway_ws_target(endpoint, ticket):
     """``(url, subprotocols)`` for dialing the owner's canonical WebSocket with a session ticket.
 
@@ -437,7 +443,8 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
         # The gateway is a loopback (or explicitly named) peer, never something to route through the
         # user's HTTP(S) proxy; websockets>=14 reads HTTP_PROXY/HTTPS_PROXY by default and a proxy that
         # cannot reach 127.0.0.1 turns every launch into a 10 s open timeout.
-        async with connect(url, subprotocols=protocols, open_timeout=10, max_size=max_size,
+        async with connect(url, subprotocols=protocols, max_size=max_size,
+                           open_timeout=OWNER_OPEN_TIMEOUT_S if keepalive else 10,
                            proxy=None, **keepalive) as ws:
             if protocols and ws.subprotocol != GATEWAY_WS_PROTOCOL:
                 raise GatewayClientError("Gateway protocol mismatch; update/restart required")
