@@ -219,6 +219,10 @@ def _store_setting(name: str) -> str:
     env = foreign_store_env(_current_cron_store().cron_dir.parent)
     if env is None:
         return cron_env_setting(name)
+    # Foreign settings are literal. Treating a template as 0 would fold away the owner's records.
+    for key in (ENV_OVERRIDES, ENV_DEFINITIONS_ONLY, ENV_MODE):
+        if "${" in (env.get(key) or ""):
+            raise OverridesModeRefused(f"Foreign cron store needs a literal {key}; nothing changed")
     owners = name == ENV_OVERRIDES or (env.get(ENV_OVERRIDES) or "").strip().lower() in ("both", "only")
     return (env.get(name) or "") if owners else cron_env_setting(name)
 
@@ -858,9 +862,10 @@ def apply_pending(conn: sqlite3.Connection, gen: str) -> int:
                if row is not None}
     plan = _apply_entries(current, entries)
     written = upsert_rows(conn, plan["upsert"], delete_ids=plan["delete"])  # dirty=True
-    for text, in conn.execute("SELECT fields FROM pending_runtime WHERE gen=? AND job_id=?",
-                              (gen, _RECORDS_ENTRY)).fetchall():
-        _apply_replacement(conn, json.loads(text))
+    for text, staged_at in conn.execute("SELECT fields, staged_at FROM pending_runtime WHERE gen=? AND job_id=?",
+                                        (gen, _RECORDS_ENTRY)).fetchall():
+        # A capture and the original can replay independently. Both must name the same retirement.
+        _apply_replacement(conn, json.loads(text), datetime.fromtimestamp(staged_at, timezone.utc).isoformat())
     conn.execute("DELETE FROM pending_runtime WHERE gen=?", (gen,))
     return written
 
@@ -1214,7 +1219,7 @@ def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str,
     }
 
 
-def _apply_replacement(conn: sqlite3.Connection, plan: Dict[str, Any]) -> None:
+def _apply_replacement(conn: sqlite3.Connection, plan: Dict[str, Any], now: str) -> None:
     """Write ``plan_replacement`` (caller owns the transaction; the new jobs.json is in place)."""
     if plan.get("json_restore"):
         # Read-only decisions replay in memory. Live recovery must still hold the jobs lock.
@@ -1223,13 +1228,12 @@ def _apply_replacement(conn: sqlite3.Connection, plan: Dict[str, Any]) -> None:
             raise RuntimeError("cron restore recovery requires the jobs lock")
         conn.execute("DELETE FROM job_runtime")
         conn.execute("DELETE FROM pending_runtime")
-        conn.execute("DELETE FROM mirror_state")
+        conn.execute("DELETE FROM mirror_state WHERE k != 'overrides_live'")
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='occurrences'").fetchone():
             conn.execute("DELETE FROM occurrences")
         for table in ("job_override", "job_local"):
             conn.execute(f"DELETE FROM {table} WHERE job_id NOT IN {STANDING}")
         return
-    now = datetime.now(timezone.utc).isoformat()
     keep_definitions(conn, {jid: d for jid, d in plan["retire"].items() if d}, plan["actor"])
     for jid, definition in plan["retire"].items():
         conn.execute("INSERT INTO job_retired(job_id, name, actor, at, reason) VALUES (?,?,?,?,'cron store replaced')",
@@ -1385,17 +1389,14 @@ def fold_records(conn: sqlite3.Connection, ids: Iterable[str], records: Records)
             conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
 
 
-def retirement_rows(db_file: Path) -> Dict[str, List[tuple]]:
-    """Every retirement in the database copy *db_file*, and what the standing ones keep."""
-    conn = sqlite3.connect(f"{Path(db_file).resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
-    try:
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='job_retired'").fetchone():
-            return {}
+def retirement_rows(db_file: Path, file_gen: Optional[str]) -> Dict[str, List[tuple]]:
+    """Include the live file's committed replacement, replayed only in memory (not into rollback)."""
+    with reading(db_file.parent, settle=True, file_gen=file_gen) as conn:
+        if conn is None:
+            raise sqlite3.OperationalError("missing cron database")
         return {"job_retired": conn.execute("SELECT * FROM job_retired").fetchall(),
                 **{t: conn.execute(f"SELECT * FROM {t} WHERE job_id IN {STANDING}").fetchall()
                    for t in ("job_override", "job_local")}}
-    finally:
-        conn.close()
 
 
 def put_retirement_rows(conn: sqlite3.Connection, rows: Dict[str, List[tuple]]) -> None:

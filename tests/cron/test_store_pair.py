@@ -1311,3 +1311,24 @@ def test_remove_refuses_locked_database(home, journal):
     db.write_bytes(b"not a database")
     store_pair.remove(home)
     assert not db.exists() and not jobs.exists()
+
+
+def test_restore_without_db_ignores_old_mirror(home, tmp_path, monkeypatch):
+    from cron import jobs as cj, runtime_state as rs, store_pair
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    live = home / "cron"
+    j, k = (_job(cj, n, 1) for n in "jk")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
+    cj.maybe_flush_runtime_mirror(force=True)
+    mirror = live / rs.RUNTIME_MIRROR_NAME
+    assert {job["id"] for job in json.loads(mirror.read_bytes())["jobs"]} == {j, k}
+    store_pair._unlink_created_db(rs.db_path(live))
+    snap = tmp_path / "backup"
+    snap.mkdir()
+    kept = [job for job in json.loads((live / "jobs.json").read_bytes())["jobs"] if job["id"] == k]
+    (snap / "jobs.json").write_text(json.dumps({"jobs": kept}))
+    store_pair.restore(snap, home)
+    assert [(job["id"], job.get("last_run_at")) for job in cj.load_jobs()] == [(k, None)]
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert [job["id"] for job in json.loads(mirror.read_bytes())["jobs"]] == [k]

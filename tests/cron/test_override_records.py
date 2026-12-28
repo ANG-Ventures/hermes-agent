@@ -1930,3 +1930,67 @@ def test_interrupt_after_each_remove_write_keeps_history(live, monkeypatch, mode
             assert job is None
             return
     pytest.fail("remove never finished")
+
+@pytest.mark.parametrize("leg", ["full", "json", "remove", "cleared", "off"])
+def test_restore_pending_retirement(live, tmp_path, monkeypatch, leg):
+    from cron import store_pair
+
+    snap = tmp_path / "backup"
+    _write(live, _definition(J), _definition(K))
+    cj.mark_job_run(K, True)
+    if leg != "cleared":
+        store_pair.capture(tmp_path, snap)
+    with monkeypatch.context() as m:
+        def stop(*args):
+            raise KeyboardInterrupt
+        m.setattr(rs, "apply_pending", stop)
+        with pytest.raises(KeyboardInterrupt):
+            cj.save_jobs([_definition(K)], replace=True, removed_ids=[J])
+    assert list(_file(live)) == [K] and not _table(live, "job_retired")
+    if leg == "cleared":
+        store_pair.capture(tmp_path, snap)
+        assert cj.clear_retired_job(J, by="operator", why="restore service") and cj.get_job(J)
+    if leg == "remove":
+        store_pair.remove(tmp_path)
+    if leg in ("json", "off"):
+        (snap / rs.DB_NAME).unlink()
+        if leg == "off":
+            assert not cj.get_job(J)
+            _mode(monkeypatch, "0")
+    store_pair.restore(snap, tmp_path)
+    assert bool(cj.get_job(J)) == (leg == "cleared")
+    assert len(_table(live, "job_retired")) == 1
+
+
+def test_restore_kill_preserves_mirror_history(live, tmp_path, monkeypatch):
+    def seed(home):
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        (home / "cron").mkdir(parents=True)
+        _write(home / "cron/jobs.json", _definition(J))
+        cj.mark_job_run(J, True)
+        cj.maybe_flush_runtime_mirror(force=True)
+        with rs.transaction(home / "cron") as conn:
+            conn.execute("DELETE FROM job_runtime")
+        (home / "backup").mkdir()
+        _write(home / "backup/jobs.json", _definition(K))
+
+    def observe(home):
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        job, = cj.load_jobs()
+        assert job["id"] == K or job["last_run_at"]
+        return job["id"]
+
+    assert _kill_at_every_step(tmp_path, "only", "1", "json", [], [], seed, observe)[-1] == K
+
+
+def test_foreign_template_cannot_fold_records(live, tmp_path, monkeypatch):
+    monkeypatch.delenv("CRON_RECORD_MODE", raising=False)
+    (tmp_path / ".env").write_text("HERMES_CRON_OVERRIDES=${CRON_RECORD_MODE:-only}\n"
+                                   "HERMES_CRON_DEFINITIONS_ONLY=1\n")
+    cj.pause_job(J)
+    before = live.read_bytes(), _table(live, "job_override")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "other"))
+    monkeypatch.delenv("HERMES_CRON_OVERRIDES")
+    with cj.use_cron_store(tmp_path), pytest.raises(rs.OverridesModeRefused):
+        cj.load_jobs()
+    assert (live.read_bytes(), _table(live, "job_override")) == before

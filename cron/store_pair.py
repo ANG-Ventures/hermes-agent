@@ -334,7 +334,7 @@ def _discard(dest: Path) -> None:
 # --- restore -------------------------------------------------------------------------------
 
 def _stage_restore(cj, db_src: Path, rollback: Path, data) -> Path:
-    kept = _rs.retirement_rows(rollback)
+    kept = _rs.retirement_rows(rollback, cj._file_runtime_gen())
     if not any(kept.values()):
         return db_src
     stage = rollback.parent / "incoming"
@@ -355,6 +355,16 @@ def _stage_restore(cj, db_src: Path, rollback: Path, data) -> Path:
     finally:
         _rs.release_anchor(stage)
     return stage / DB_NAME
+
+
+def _save_missing_history(cj, live: Path) -> None:
+    with _rs.reading(live, settle=True, file_gen=cj._file_runtime_gen()) as conn:
+        records = _rs.read_records(conn, isolate=True) if conn else _rs.Records()
+        rows = _rs._rows_of(conn) if conn else {}
+    jobs, _ = _rs.effective_jobs(cj._peek_jobs_unlocked() or [], records)
+    missing = cj._runtime_from_mirror([j for j in jobs if isinstance(j, dict)], rows)
+    if missing:
+        cj._adopt_file_runtime(missing, rows)
 
 
 def _restore_json(cj, jobs_file: Path, data) -> None:
@@ -417,7 +427,10 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
             with tempfile.TemporaryDirectory(prefix="hermes-cron-pair-") as tmp:
                 rollback = Path(tmp) / DB_NAME
                 had_db = _regular_member(db_file, "restore")
-                touches_db = has_db or (had_db and not db_failed)
+                mirror = live / _rs.RUNTIME_MIRROR_NAME
+                invalidate = has_db or not db_failed
+                old_mirror = mirror.read_bytes() if invalidate and _regular_member(mirror, "restore") else None
+                touches_db = has_db or (not db_failed and (had_db or old_mirror is not None))
                 if had_db and touches_db and not _copy_db(db_file, rollback):
                     raise PairRefused(f"could not copy the live {db_file} aside before the "
                                       "restore; nothing restored")
@@ -426,11 +439,14 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                 # Prism 21c9d75bea4a: BOTH halves are set aside before either is touched, and an
                 # interrupt anywhere after the first write puts BOTH back, never the db alone.
                 old_jobs = jobs_file.read_bytes() if _regular_member(jobs_file, "restore") else None
-                mirror = live / _rs.RUNTIME_MIRROR_NAME
-                old_mirror = mirror.read_bytes() if touches_db and _regular_member(mirror, "restore") else None
                 try:
-                    # The old mirror would re-adopt lost rows or make an intentional removal look lossy.
+                    if not has_db and touches_db:
+                        # Don't let the new generation displace a retirement the old file committed.
+                        cj._recover_pending_now()
                     if old_mirror is not None:
+                        # Before invalidating this cache, preserve history the old store can recover
+                        # only from it. Never import mirror definitions or overwrite a database row.
+                        _save_missing_history(cj, live)
                         mirror.unlink()
                     if has_db:
                         restored_db = (_restore_db(db_src, db_file) if had_db
@@ -444,7 +460,7 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                         _publish_jobs(cj, jobs_file, raw)
                 except BaseException:
                     _roll_back(cj, jobs_file, old_jobs, db_file, rollback if had_db and touches_db
-                               else None, created_db=has_db and not had_db)
+                               else None, created_db=touches_db and not had_db)
                     if old_mirror is not None and not mirror.exists():
                         _private_write(mirror, old_mirror)
                     raise
@@ -508,7 +524,7 @@ def remove(home: Path) -> None:
 
     live = Path(home) / CRON_DIR
     _refuse_linked_live_store(home)
-    with lock(home):
+    with lock(home), cj.use_cron_store(home):
         _refuse_linked_live_store(home)
         if not cj._destructive_ok():
             raise PairRefused("remove requires the cross-process cron lock")
@@ -518,7 +534,7 @@ def remove(home: Path) -> None:
                 with contextlib.closing(sqlite3.connect(
                         f"{(live / DB_NAME).resolve().as_uri()}?mode=rw", uri=True, timeout=1)) as check:
                     check.execute("BEGIN IMMEDIATE")
-                    kept = _rs.retirement_rows(live / DB_NAME)
+                    kept = _rs.retirement_rows(live / DB_NAME, cj._file_runtime_gen())
             except sqlite3.Error as exc:
                 if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB:
                     raise PairRefused(f"cannot check cron retirements: {exc}") from exc
