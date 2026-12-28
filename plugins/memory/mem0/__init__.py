@@ -256,12 +256,12 @@ class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
 
 
 def _read_by_deadline(req: urllib.request.Request, *, deadline: float, context=None,
-                      extra_handlers: tuple = ()) -> bytes:
+                      extra_handlers: tuple = (), timeout: float = 30) -> bytes:
     """Open ``req`` and read its whole body, or raise TimeoutError at ``deadline`` (monotonic).
     HTTPError/URLError propagate as from urlopen."""
     watch = _RequestDeadline(deadline)
     try:
-        timeout = min(30.0, max(0.05, deadline - time.monotonic()))
+        timeout = min(timeout, max(0.05, deadline - time.monotonic()))
         opener = urllib.request.build_opener(
             _DeadlineHTTPHandler(watch), _DeadlineHTTPSHandler(watch, context=context), *extra_handlers)
         try:
@@ -610,7 +610,7 @@ class _DirectRestMem0Client:
         try:
             if deadline is not None:  # current-turn search: the whole exchange ends by the deadline
                 raw = _read_by_deadline(
-                    req, deadline=deadline, context=self._ssl_context,
+                    req, deadline=deadline, timeout=timeout, context=self._ssl_context,
                     extra_handlers=() if follow_redirects else (_NoRedirectHandler(),))
             else:
                 if follow_redirects:
@@ -3207,13 +3207,15 @@ class Mem0MemoryProvider(MemoryProvider):
         except (ValueError, OSError):
             return {}
 
-    def _mint_token(self, op: str, ids, versions: Optional[dict] = None, *, deadline=None) -> str:
+    def _mint_token(self, op: str, ids, versions: Optional[dict] = None, *, deadline=None, roots=None) -> str:
         import secrets
         token = secrets.token_urlsafe(32)
         with confirmation.locked(self._mint_store_path(), deadline=deadline):
             store = self._load_mint_store()
-            store[token] = {"set_hash": confirmation.set_hash(op, ids, versions),
+            store[token] = {"set_hash": confirmation.set_hash(op, ids, versions, ordered=deadline is not None),
                             "issued_at": time.time(), "consumed": False}
+            if roots is not None:
+                store[token]["roots"] = roots
             confirmation.save(self._mint_store_path(), store, self._destructive_cfg["token_ttl_seconds"])
         return token
 
@@ -3234,7 +3236,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 return False, "token already used"
             if (time.time() - rec.get("issued_at", 0)) >= ttl:
                 return False, "token expired — re-run the dry-run"
-            if rec.get("set_hash") != confirmation.set_hash(op, ids, versions):
+            if rec.get("set_hash") != confirmation.set_hash(op, ids, versions, ordered=deadline is not None):
                 return False, ("matched set or one of its memories changed since dry-run (TOCTOU), or the token is another "
                                "operation's — re-run the dry-run")
             rec["consumed"] = True
@@ -3717,6 +3719,7 @@ class Mem0MemoryProvider(MemoryProvider):
             for i in chain["ids"]:
                 if i not in ids and i not in out:
                     linked_to[i] = mid
+                if deadline is not None or i not in ids:
                     out[i] = None
             out[mid] = None
         note = {"linked": len(linked_to)}
@@ -3729,9 +3732,6 @@ class Mem0MemoryProvider(MemoryProvider):
         if untagged := sum(c.get("untagged", 0) for _, c in chains):
             note["note"] = " ".join(filter(None, (note.get("note"), f"{untagged} linked memory(ies) with no agent tag (untagged) "
                                                                     "were left alone, and what those replaced too.")))
-        if deadline is not None:
-            from . import atomic_batch
-            return atomic_batch.oldest_first(chains), linked_to, note, about
         return list(out), linked_to, note, about
 
     # --- shared bulk by-filter path (C3 dry-run/token + C8 floor/cap) --------

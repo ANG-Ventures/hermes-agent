@@ -206,6 +206,8 @@ def _request_body(bank, entry, generation, args, version):
 def _outcome(result):
     if error := result.get("error"):
         return "unconfirmed" if "unconfirmed" in error else "fail"
+    if result.get("results") and result["results"][0]["outcome"] == "kept_live":
+        return "kept_live"
     return "already_forgotten" if result.get("already_forgotten") else "ok"
 
 

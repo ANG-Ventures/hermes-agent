@@ -33,15 +33,15 @@ def batch(stores, make, monkeypatch):
         if path != ROUTE:
             return 405, {}
         mid, action, key = body["id"], body["action"], body.get("operation_key")
+        if action != "inspect" and not key:
+            return 400, {}
+        if action == "receipt":
+            return 200, hs.receipts.get(key, {"pending": True})
         doc = hs.facts[mid[5:]]["document_id"] if mid.startswith("fact:") else mid
         generation = "present:" + mid
         if action == "inspect":
             return 200, dict(document_id=doc, generation=generation, stored=doc in hs.docs,
                              queued=0, hard=False, live=len(hs.live(doc)), facts=1)
-        if not key:
-            return 400, {}
-        if action == "receipt":
-            return 200, hs.receipts.get(key, {"pending": True})
         if mid in hs.refuse:
             return hs.refuse[mid]
         if body.get("generation") != generation or body.get("version", "v") != hs.version.get(mid, "v"):
@@ -137,7 +137,104 @@ def test_a_live_link_is_never_erased(batch):
     _, out = backend._linked(p)
     assert out["linked_kept"] == 1 and out["deleted"] == 0 and len(hs.docs) == 3
     assert [r["outcome"] for r in out["results"]] == ["kept_live", "skipped", "skipped"]
-    assert "old-0" in out["error"] and len(writes(hs)) == 1
+    assert "error" not in out and len(writes(hs)) == 1
+
+@pytest.mark.parametrize("blocked", ["old-0", "new"])
+def test_finish_first_chain_before_next_root(batch, blocked):
+    p, hs, _ = batch
+    hs.links["new"] = {"ids": ["old-0"]}
+    hs.refuse[blocked] = 409, {"reason": "changed"}
+    args = dict(memory_ids=["new", "old-1"], delete_linked=True)
+    dry = _call(p, DELETE, **args)
+    out = _call(p, DELETE, **args, confirm_token=dry["confirm_token"])
+    assert out["deleted"] == int(blocked == "new") and "old-1" in hs.docs
+    assert [r["id"] for r in dry["preview"]] == ["old-0", "new", "old-1"]
+    assert out["results"][-1] == {"id": "old-1", "outcome": "skipped"}
+    assert [b["id"] for b in writes(hs)] == (["old-0"] if blocked == "old-0" else ["old-0", "new"])
+
+
+def test_reversed_roots_cannot_move_a_delete_before_a_live_link(batch):
+    p, hs, home = batch
+    hs.retain({"document_id": "old-0", "content": "live again"})
+    hs.links["new"] = {"ids": ["old-0"]}
+    dry = _call(p, DELETE, memory_ids=["new", "old-1"], delete_linked=True)
+    out = _call(p, DELETE, memory_ids=["old-1", "new"], delete_linked=True, confirm_token=dry["confirm_token"])
+    assert out["deleted"] == 0 and len(hs.docs) == 3
+    assert [r["id"] for r in out["results"]] == [r["id"] for r in dry["preview"]] == ["old-0", "new", "old-1"]
+    assert [r["outcome"] for r in out["results"]] == ["kept_live", "skipped", "skipped"]
+    assert [r["outcome"] for r in _ledger(home)] == ["sent", "kept_live"]
+    assert "error" not in out and [b["id"] for b in writes(hs)] == ["old-0"]
+
+
+def test_linked_store_order_drift_refuses_before_mutation(batch):
+    p, hs, _ = batch
+    dry = _call(p, DELETE, memory_id="new", delete_linked=True)
+    hs.links["new"]["ids"].reverse()
+    out = _call(p, DELETE, memory_id="new", delete_linked=True, confirm_token=dry["confirm_token"])
+    assert "changed" in out["error"] and not writes(hs) and len(hs.docs) == 3
+
+
+def test_shared_predecessor_runs_once_for_its_preview_parent(batch):
+    p, hs, _ = batch
+    hs.links["new"] = hs.links["old-1"] = {"ids": ["old-0"]}
+    dry = _call(p, DELETE, memory_ids=["new", "old-1"], delete_linked=True)
+    out = _call(p, DELETE, memory_ids=["old-1", "new"], delete_linked=True, confirm_token=dry["confirm_token"])
+    assert [b["id"] for b in writes(hs)] == ["old-0", "new", "old-1"]
+    assert out["results"][0]["linked_to"] == dry["preview"][0]["linked_to"] == "new"
+
+
+def test_default_flags_keep_single_replies(batch):
+    p, hs, _ = batch
+    out = _call(p, FORGET, memory_id="old-0", force=False, restore=False)
+    assert out == _call(p, FORGET, memory_id="old-0") and "no live fact" in out["error"]
+    assert _call(p, FORGET, memory_id="old-0", restore=True, force=False)["result"] == "restored"
+    out = _call(p, DELETE, memory_id="new", delete_linked=False, force=False)
+    assert out["receipt"] == hs.receipts[writes(hs)[-1]["operation_key"]]
+
+
+@pytest.mark.parametrize("tool", [FORGET, DELETE])
+def test_explicit_fact_aliases_count_once_before_caps(batch, tool):
+    p, hs, _ = batch
+    fid = next(f for f in hs.facts if hs.facts[f]["document_id"] == "new")
+    p._destructive_cfg.update(max_bulk_hard_force=2, max_delete_per_hour=2, max_forget_per_hour=2)
+    out = _call(p, tool, memory_id="fact:" + fid.upper(), memory_ids=["old-0", "fact:" + fid])
+    assert [b["id"] for b in writes(hs)] == ["fact:" + fid, "old-0"]
+    assert "error" not in out and len(out["results"]) == 2
+
+
+def test_lost_fact_erase_reads_receipt_after_target_is_gone(batch, monkeypatch):
+    p, hs, _ = batch
+    handle = hs.handle
+    mid = "fact:" + next(iter(hs.facts))
+
+    def lost(method, path, body, params):
+        answer = handle(method, path, body, params)
+        return (504, {}) if body["action"] == "erase" else answer
+
+    monkeypatch.setattr(hs, "handle", lost)
+    monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: len(hs.calls) > 3)
+    out = _call(p, DELETE, memory_ids=[mid])
+    assert mid[5:] not in hs.facts and out["deleted"] == 1
+    assert out["results"][0]["receipt"] == hs.receipts[writes(hs)[0]["operation_key"]]
+    assert [b["action"] for _, _, b, *_ in hs.calls] == ["inspect", "erase", "receipt"]
+
+
+def test_selection_socket_uses_lookup_deadline_not_mutation_limit(batch, monkeypatch):
+    from urllib.request import OpenerDirector
+
+    p, hs, _ = batch
+    opened, observed = OpenerDirector.open, []
+
+    def record(self, req, *, timeout):
+        observed.append((req.selector, timeout))
+        return opened(self, req, timeout=timeout)
+
+    monkeypatch.setattr(OpenerDirector, "open", record)
+    assert _call(p, DELETE, filter="of old")["dry_run"]
+    assert _call(p, DELETE, memory_id="new", delete_linked=True)["dry_run"]
+    assert [path for path, _ in observed] == [SELECT, LINKED]
+    assert all(110 < timeout <= 120 for _, timeout in observed), observed
+
 
 
 @pytest.mark.parametrize("tool", [FORGET, DELETE])

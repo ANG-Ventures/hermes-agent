@@ -1,6 +1,4 @@
 """Resolve a bounded set of targets, then make independent single-memory calls."""
-from graphlib import TopologicalSorter
-from itertools import pairwise
 import json
 import logging
 import time
@@ -34,10 +32,15 @@ def _valid(tool, args):
 
 
 def change(provider, client, tool, args):
-    if not set(args) - {"memory_id", "reason", "restore"}:
-        return single.change_one(provider, client, tool, args)
     if not _valid(tool, args):
         return single._no("supply valid ids or a filter; restore takes document ids only; confirm only a filter or linked delete")
+    if "memory_id" in args and not args.get("memory_ids") and not args.get("delete_linked"):
+        one = {k: args[k] for k in ("memory_id", "reason", "restore") if k in args}
+        try:
+            one["memory_id"] = canonical(one["memory_id"])
+        except ValueError:
+            return single._no("invalid fact id")
+        return single.change_one(provider, client, tool, one)
     until = time.monotonic() + hs._DELETE_CALL_S
     if why := single._guard(provider, client, None, until):
         return single._no(why)
@@ -51,15 +54,19 @@ def change(provider, client, tool, args):
         return single._no("cannot read or confirm the target set")
 
 
-def oldest_first(chains):
-    # Each store walk orders predecessors before the root. Merge overlapping
-    # walks without moving explicit predecessors to their caller positions.
-    order = TopologicalSorter()
-    for root, chain in chains:
-        order.add(root)
-        for older, newer in pairwise([*chain["ids"], root]):
-            order.add(newer, older)
-    return list(order.static_order())  # contradictory walks refuse before any write
+def canonical(mid):
+    return "fact:" + str(uuid.UUID(mid[5:])) if mid.startswith("fact:") else mid
+
+
+def _roots(provider, ids, token):
+    # Read only the caller's original traversal order here. Consumption under
+    # the token lock below checks the complete ordered preview and its expiry.
+    if not token:
+        return ids
+    roots = provider._load_mint_store().get(token, {}).get("roots", [])
+    if len(roots) != len(ids) or set(roots) != set(ids):
+        raise ValueError("linked roots changed or token expired")
+    return roots
 
 
 def velocity_error(provider, op, ids):
@@ -70,15 +77,14 @@ def velocity_error(provider, op, ids):
 
 
 def _by_id(provider, client, tool, args, op, until):
-    ids = provider._collect_ids(args)
+    ids = list(dict.fromkeys(map(canonical, provider._collect_ids(args))))
     linked, note, versions = {}, {}, {}
     scope = None
     if args.get("delete_linked"):
-        # /linked returns canonical UUIDs, including for explicitly named facts.
-        ids = list(dict.fromkeys("fact:" + str(uuid.UUID(i[5:])) if i.startswith("fact:") else i for i in ids))
         if why := provider._cap_check(op, len(ids), force=True):
             return single._no(why)
-        ids, linked, note, about = provider._with_linked(client, ids, deadline=until)
+        roots = _roots(provider, ids, args.get("confirm_token"))
+        ids, linked, note, about = provider._with_linked(client, roots, deadline=until)
         versions = {i: about[i]["version"] for i in ids}
         if not all(isinstance(v, str) and v for v in versions.values()):
             return single._no("missing linked memory version")
@@ -87,13 +93,13 @@ def _by_id(provider, client, tool, args, op, until):
     if args.get("delete_linked"):
         # A listed root may be deleted live, an inferred predecessor never may.
         # Don't let a second request present the same set with different roles.
-        scope = json.dumps([client._target, provider._agent_id, "linked", sorted(linked.items())])
+        scope = json.dumps([client._target, provider._agent_id, "linked", roots, list(linked.items())])
         if not args.get("confirm_token") and not provider._cap_check(op, len(ids), force=True):
             return {"tool": tool, "dry_run": True, "count": len(ids), **note,
                     "note": " ".join(filter(None, (over, note.get("note")))),
                     "preview": [{"id": i, **{k: about[i][k] for k in ("saved", "live")},
                                  **({"linked_to": linked[i]} if i in linked else {})} for i in ids],
-                    "confirm_token": provider._mint_token(scope, ids, versions, deadline=until),
+                    "confirm_token": provider._mint_token(scope, ids, versions, deadline=until, roots=roots),
                     "hint": "IRREVERSIBLE. Nothing deleted. Repeat with confirm_token. A live inferred link stops the chain."}
     if over:
         return single._no(over)
@@ -115,8 +121,6 @@ def _record(row, result, count):
         row.update(outcome=result["result"], facts=result["facts"])
     else:
         row.update(result["results"][0])
-    if row["outcome"] == "kept_live":
-        return "linked memory is live and was not deleted"
     return ""
 
 
@@ -143,6 +147,7 @@ def run(provider, client, tool, args, ids, versions, until, *, linked=None, forc
         error = _record(row, result, count)
         if error:
             reply["error"] = f"Stopped at {mid}: {error}. Earlier changes stand; see results."
+        if error or row["outcome"] == "kept_live":
             results.extend({"id": i, "outcome": "skipped"} for i in ids[index + 1:])
             break
         reply[count] += int(row["outcome"] == count)

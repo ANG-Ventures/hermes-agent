@@ -8,9 +8,10 @@ import time
 from .capture_queue import lock_file
 
 
-def set_hash(op: str, ids, versions: dict | None = None) -> str:
-    """Bind the operation to the memories and versions shown in its preview."""
-    joined = json.dumps([op, *sorted([str(i), str((versions or {}).get(i, ""))] for i in ids)])
+def set_hash(op: str, ids, versions: dict | None = None, *, ordered=False) -> str:
+    """Only legacy tokens allow the same rows in a different order."""
+    rows = [[str(i), str((versions or {}).get(i, ""))] for i in ids]
+    joined = json.dumps([op, *rows] if ordered else [op, *sorted(rows)])
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
