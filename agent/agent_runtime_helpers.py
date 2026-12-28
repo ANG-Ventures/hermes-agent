@@ -403,16 +403,14 @@ def note_turn_persisted(agent):
 
 
 def repair_message_sequence_with_cursor(agent, messages: list[dict]) -> int:
-    """Run :func:`repair_message_sequence` and keep ``_last_flushed_db_idx`` consistent. Repair
-    shrinks the list in place; counting identity-preserved survivors of the flushed prefix gives
-    the exact new cursor, whereas a ``min()`` clamp would skip unflushed rows (used only without a snapshot)."""
+    """Run :func:`repair_message_sequence` and keep ``_last_flushed_db_idx`` consistent. Repair shrinks the list in place; counting
+    identity-preserved survivors of the flushed prefix gives the exact new cursor (a ``min()`` clamp skips unflushed rows)."""
     from agent.context_compressor import _DB_PERSISTED_MARKER
+    from agent.session_persistence import repair_message_sequence_with_origins
 
     flush_cursor = getattr(agent, "_last_flushed_db_idx", None)
     flushed_ids = {id(m) for m in messages[:flush_cursor]} if isinstance(flush_cursor, int) and flush_cursor > 0 else None
     stamped_ids = {id(m) for m in messages if isinstance(m, dict) and m.get(_DB_PERSISTED_MARKER)}
-    from agent.session_persistence import repair_message_sequence_with_origins
-
     repairs = repair_message_sequence_with_origins(agent, messages)
     if repairs > 0:
         # A stamped survivor that lost its marker was mutated in place by a merge/prune pass; the

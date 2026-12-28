@@ -6,9 +6,11 @@ import hashlib
 import logging
 import re
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from agent.compaction_stats import _LCM_SUMMARY_TAG
 from agent.context_compressor import (
     COMPRESSED_SUMMARY_METADATA_KEY, _DB_PERSISTED_MARKER, ContextCompressor,
     _strip_persistence_markers, drop_shadowed_checkpoints,
@@ -25,9 +27,9 @@ from agent.message_metadata import (
     REPAIR_BOOKKEEPING_FIELDS,
     RESTORED_FROM_STORE, TOOL_CALL_UID, TOOL_CALL_UIDS, TOOL_WRITE_RETRY, TURN_TOKEN, copy_identity_fields, message_identity, tool_call_uid_from_history,
 )
-from session_rules.origin import ORIGIN_SPANS, known_origin, spans_of
+from session_rules.origin import ORIGIN_SPANS, known_origin, spans_of, stamp as stamp_origin
 from session_rules.tool_call_uids import tool_call_uid_map
-from session_rules.turn_spans import splice_turn_constituent
+from session_rules.turn_spans import rewrite_user_content, splice_turn_constituent
 from session_rules.turns import (
     MERGED_TURN_SPANS, message_uid_or_none, repair_message_sequence, uid_list, _durable_content, _is_ephemeral_scaffolding,
 )
@@ -164,15 +166,88 @@ def record_origin_parts(row: dict, parts: Optional[List[OriginPart]]) -> None:
         row["display_metadata"] = {**metadata, ORIGIN_SPANS: None}  # the flush removes the stored layout too
 
 
-def settle_origin_spans(row: dict) -> None:
-    """Before a live user row is written as a new row: a layout that does not tile its text goes, and the row's
+def settle_origin_spans(rows: List[Any]) -> None:
+    """Before compacted rows are written as new rows: a layout that does not tile its row's text goes, and the row's
     origin with it."""
-    metadata = row.get("display_metadata")
-    if not isinstance(metadata, dict) or ORIGIN_SPANS not in metadata or spans_of(row) is not None:
-        return
-    if metadata[ORIGIN_SPANS] is not None:
-        row.pop(ORIGIN, None)
-    _set_origin_spans(row, None)
+    for row in rows:
+        metadata = row.get("display_metadata") if isinstance(row, dict) else None
+        if not isinstance(metadata, dict) or ORIGIN_SPANS not in metadata or spans_of(row) is not None:
+            continue
+        if metadata[ORIGIN_SPANS] is not None:
+            row.pop(ORIGIN, None)
+        _set_origin_spans(row, None)
+
+
+def record_merged_summary(row: dict, before: Optional[List[OriginPart]], leading: str) -> None:
+    """``row`` had a compaction summary merged into it: *leading* is the text now ahead of its old parts. ``""`` is the
+    layout that wraps the old text in a header instead: no parts, so no origin either."""
+    if row.get("role") == "user":
+        record_origin_parts(row, [("summary", None, leading.removesuffix("\n\n")), *before] if leading and before else None)
+
+
+def without_summary_part(row: dict, strip: Callable[[dict], Optional[dict]]) -> Optional[dict]:
+    """``strip(row)``, the row without its compaction summary; a joined row keeps who wrote the rest."""
+    stripped = strip(row)
+    if stripped is not None and ORIGIN_SPANS in (row.get("display_metadata") or {}) and stripped["content"] != row["content"]:
+        record_origin_parts(stripped, origin_parts_without(row, stripped["content"], "summary"))
+    return stripped
+
+
+def record_restatement(row: dict, request: dict, text: str, before: Optional[List[OriginPart]]) -> None:
+    """``row`` now ends in *text*, the restatement of *request* after the parts *before*. Whoever wrote the request
+    wrote its restatement; on a summary carrier that is what follows the summary."""
+    asked_by = common_origin([part for part in origin_parts(request) or () if part[0] != "summary"])
+    if row.get("role") == "user":
+        record_origin_parts(row, None if before is None else [*before, (asked_by, message_uid_or_none(request), text)])
+
+
+def replace_context_note(row: dict, kept: Any, content: Any, note: Optional[str] = None) -> None:
+    """Rewrite ``row`` to *content*: *kept*, which is the row without its old task list, and then the new *note*."""
+    parts = origin_parts_without(row, kept, "context_note")
+    rewrite_user_content(row, content)
+    if note:
+        parts = parts and [*parts, ("context_note", None, note)]
+    if note or parts is not None:
+        record_origin_parts(row, parts)
+
+
+def stamp_engine_summaries(rows: List[Any]) -> None:
+    """The summary rows a context engine marks as its own (``_lcm_summary``), by that mark. A marked row other text
+    was joined to since is left alone: its spans, or the wording check, say who wrote what."""
+    for row in rows:
+        if (isinstance(row, dict) and row.get("role") == "user" and row.get(_LCM_SUMMARY_TAG) is True
+                and not row.get(ABSORBED_MESSAGE_UIDS) and MERGED_TURN_PREFIX not in row
+                and ORIGIN_SPANS not in (row.get("display_metadata") or {})):
+            stamp_origin(row, "summary")
+
+
+# The agent whose turn runs in this context.
+_TURN_AGENT: ContextVar[Any] = ContextVar("hermes_origin_turn_agent", default=None)
+
+
+@contextmanager
+def turn_row_scope(agent) -> Iterator[None]:
+    """For one turn, ``turn_row_origin`` reads the turn's own row off *agent*."""
+    token = _TURN_AGENT.set(agent)
+    try:
+        yield
+    finally:
+        _TURN_AGENT.reset(token)
+
+
+def turn_row_origin(user_message: Any) -> Dict[str, str]:
+    """``{"origin": ...}`` of the running turn's own user row when it holds exactly *user_message*, else ``{}``: a row
+    of unknown origin is restored as unknown, which counts as a person's."""
+    row = getattr(_TURN_AGENT.get(), "_current_turn_staged", None)
+    origin = known_origin(row.get(ORIGIN)) if isinstance(row, dict) and row.get("content") == user_message else None
+    return {ORIGIN: origin} if origin else {}
+
+
+def stamp_review_prompt(agent) -> None:
+    """The row that opens a background review's turn is the review prompt, whoever started the review."""
+    row = getattr(agent, "_current_turn_staged", None)
+    if getattr(agent, "_memory_write_origin", None) == "background_review" and isinstance(row, dict):
+        stamp_origin(row, "review")
 
 
 def _set_origin_spans(row: dict, spans: Optional[list]) -> None:

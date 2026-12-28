@@ -12,7 +12,6 @@ import json
 import logging
 import re
 import time
-from contextvars import ContextVar
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
@@ -34,6 +33,7 @@ from agent.prompt_caching import (
 )
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
 from agent.runtime_cwd import resolve_agent_cwd
+from agent.session_persistence import stamp_review_prompt, turn_row_origin, turn_row_scope
 from agent.surface_switch import (
     identity_line_value, note_inert_pinned_tools, rewrite_identity_line, runtime_host_value,
     stage_surface_switch_note,
@@ -78,7 +78,6 @@ from agent.turn_tool_round import run_tool_round
 from hermes_logging import set_session_context
 from tools.skill_provenance import set_current_write_origin
 from utils import base_url_host_matches
-from session_rules.origin import known_origin, stamp as stamp_origin
 from session_rules.turns import (
     FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES,
     _CODEX_ACK_CONTINUATION_NUDGE, _CODEX_INCOMPLETE_NUDGE,
@@ -191,20 +190,6 @@ def _maybe_inject_run_budget_wrapup(
     return True
 
 
-# The agent whose turn runs in this context: a restored ask is written by whoever wrote the turn's own row.
-_TURN_AGENT: ContextVar[Any] = ContextVar("hermes_turn_agent", default=None)
-
-
-def _turn_row_origin(user_message: Any) -> dict[str, str]:
-    """``{"origin": ...}`` of the running turn's own user row when it holds exactly *user_message*, else ``{}``: a row
-    of unknown origin is restored as unknown, which counts as a person's."""
-    row = getattr(_TURN_AGENT.get(), "_current_turn_staged", None)
-    if not isinstance(row, dict) or row.get("content") != user_message:
-        return {}
-    origin = known_origin(row.get("origin"))
-    return {"origin": origin} if origin else {}
-
-
 def _restore_user_after_reference_handoff(
     messages: list[dict[str, Any]], user_message: Any
 ) -> bool:
@@ -219,7 +204,7 @@ def _restore_user_after_reference_handoff(
     last = messages[-1] if messages else None
     if isinstance(last, dict) and last.get("role") == "user" and last.get("content") == user_message:
         return False
-    append_message(messages, {"role": "user", "content": user_message, **_turn_row_origin(user_message)})
+    append_message(messages, {"role": "user", "content": user_message, **turn_row_origin(user_message)})
     return True
 
 
@@ -235,8 +220,7 @@ def _should_skip_model_call_for_reference_handoff(
     )
 
 
-# Fallback final_response for the sole-handoff skip (#80622); finalize_turn appends it as a
-# fresh assistant row, so it must not replay the last assistant text.
+# Fallback final_response for the sole-handoff skip (#80622).
 # Deliberately NOT a replay of the last assistant text: finalize_turn's non-assistant-tail chokepoint
 # (#43849) appends final_response as a fresh assistant row, so recovering the previous turn's prose here
 # would duplicate it in the durable transcript AND re-deliver it to the user as if it were this turn's
@@ -245,7 +229,6 @@ _HANDOFF_SKIP_FINAL_RESPONSE = (
     "Context was compacted. The previous response is complete — awaiting your next message."
 )
 
-# Terminal final_response when compression timed out while the request was still oversized (#98722).
 # Terminal final_response for a turn ended because context compression hit its host progress-aware timeout
 # while the request was still oversized (#98722, salvaged from #98741). Sending the unchanged request would
 # only bounce off the provider's overflow error and re-enter compression in the same turn.
@@ -2544,9 +2527,7 @@ def _run_conversation_turn(
         )
     except PreflightCompressionTimedOut as _preflight_timeout_exc:
         return _preflight_timeout_result(agent, _preflight_timeout_exc, conversation_history)
-    _staged_row = getattr(agent, "_current_turn_staged", None)
-    if getattr(agent, "_memory_write_origin", None) == "background_review" and isinstance(_staged_row, dict):
-        stamp_origin(_staged_row, "review")
+    stamp_review_prompt(agent)
     # Voice turns may run on auxiliary.voice_chat: bound after the prompt/row/compaction were settled
     # against the main model, undone in finalize_turn (and run_conversation's finally on early exits).
     from agent.voice_turn_route import begin_voice_turn_route
@@ -2703,9 +2684,8 @@ def run_conversation(
     agent._voice_review_reasoning = None
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
-    turn_agent = _TURN_AGENT.set(agent)
     try:   # t_b83a6cf7: the export is the anchor's last reader; the anchor never outlives the turn, raised or not
-        with native_turn_images(user_message), observe_turn_completion(agent) as observation, turn_token_scope():
+        with native_turn_images(user_message), observe_turn_completion(agent) as observation, turn_token_scope(), turn_row_scope(agent):
             try:
                 result = _run_conversation_turn(
                     agent,
@@ -2750,7 +2730,6 @@ def run_conversation(
         result = export_current_turn_boundary(agent, result, user_message)
     finally:
         agent._turn_user_row = None
-        _TURN_AGENT.reset(turn_agent)
     export_intervention(agent, result)
     turn_tool_tally.export(agent, result)
     turn_retry_receipt.export(agent, result)

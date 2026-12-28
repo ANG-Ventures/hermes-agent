@@ -177,16 +177,14 @@ def test_a_review_prompt_is_a_review(rig):
 def test_a_restored_ask_keeps_the_origin_of_the_turns_row(rig, monkeypatch, origin):
     """After a compaction that left only a handoff, the loop appends the turn's request again."""
     from agent import conversation_loop as loop
+    from agent.session_persistence import turn_row_scope
 
     _db, agent, _seen = rig
     agent._current_turn_staged = {"role": "user", "content": ASK, **({ORIGIN: origin} if origin else {})}
-    token = loop._TURN_AGENT.set(agent)
-    try:
-        messages = [{"role": "assistant", "content": "handoff"}]
+    messages = [{"role": "assistant", "content": "handoff"}]
+    with turn_row_scope(agent):
         assert loop._restore_user_after_reference_handoff(messages, ASK)
-        assert messages[-1].get(ORIGIN) == origin
-    finally:
-        loop._TURN_AGENT.reset(token)
+    assert messages[-1].get(ORIGIN) == origin
 
 
 def test_a_route_note_row_is_a_context_note():
@@ -307,12 +305,12 @@ def test_the_row_kept_when_nothing_a_person_wrote_is_left():
 
 def test_the_context_engines_own_summary_row_is_a_summary():
     """By the mark the engine puts on it (``_lcm_summary``), never by its words."""
-    from agent.conversation_compression import _stamp_engine_summaries
+    from agent.session_persistence import stamp_engine_summaries
 
     rows = [{"role": "user", "content": "[Recent Summary (d0, node 1)]\nx", "_lcm_summary": True},
             {"role": "user", "content": "[Recent Summary (d0, node 1)]\npasted by a person"},
             {"role": "user", "content": "s\n\nand a question", "_lcm_summary": True, ABSORBED_MESSAGE_UIDS: ["a" * 32]}]
-    _stamp_engine_summaries(rows)
+    stamp_engine_summaries(rows)
     assert [row.get(ORIGIN) for row in rows] == ["summary", None, None]
 
 
@@ -365,12 +363,12 @@ def test_parts_that_do_not_add_up_leave_neither():
 
     row = {"role": "user", "content": "one\n\ntwo", ORIGIN: "wake", "display_metadata": {"keep": 1}}
     record_origin_parts(row, [("wake", None, "one"), ("human", None, "2")])
-    settle_origin_spans(row)
+    settle_origin_spans([row])
     assert row == {"role": "user", "content": "one\n\ntwo", "display_metadata": {"keep": 1}} and is_human(row)
 
     record_origin_parts(row, [("wake", None, "one"), ("human", None, "two")])
     row["content"] = "one, rewritten\n\ntwo"  # by code that knows nothing of the layout
-    settle_origin_spans(row)
+    settle_origin_spans([row])
     assert row == {"role": "user", "content": "one, rewritten\n\ntwo", "display_metadata": {"keep": 1}}
 
 

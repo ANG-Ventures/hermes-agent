@@ -312,9 +312,8 @@ def finish_text_response(
             interim_msg["_dropped_toolcall_nudge"] = True
             append_message(messages, interim_msg)
             append_message(messages, {
-                "role": "user",
+                "role": "user", "origin": "continuation",
                 "content": _tool_notice_nudge,
-                "origin": "continuation",
                 "_dropped_toolcall_nudge": True,
             })
             agent._session_messages = messages
@@ -434,12 +433,11 @@ def finish_text_response(
         append_message(messages, interim_msg)
         agent._emit_interim_assistant_message(interim_msg)
         append_message(messages, {
-            "role": "user",
+            "role": "user", "origin": "continuation",
             "content": (
                 _DEGENERATE_FINAL_NUDGE if _continuation_kind == "degenerate"
                 else _CODEX_ACK_CONTINUATION_NUDGE
             ),
-            "origin": "continuation",
         })
         agent._session_messages = messages
         # An acknowledgment is non-final: its text must not suppress iteration-limit
@@ -502,9 +500,8 @@ def finish_text_response(
         final_msg["_dropped_toolcall_nudge"] = True
         append_message(messages, final_msg)
         append_message(messages, {
-            "role": "user",
+            "role": "user", "origin": "continuation",
             "content": _DROPPED_TOOLCALL_NUDGE_CONTENT,
-            "origin": "continuation",
             "_dropped_toolcall_nudge": True,
         })
         agent._session_messages = messages
