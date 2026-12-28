@@ -22,13 +22,15 @@ statements about one endpoint, not an ambient guess about the machine.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import logging
 import os
 import ssl
 import threading
 import weakref
+from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +55,7 @@ def install_truststore() -> bool:
 
         truststore.inject_into_ssl()
         _memoize_openssl_bundle_reload()
+        _memoize_macos_anchor_array()
         _installed = True
         logger.debug("TLS trust: platform store (truststore)")
     except Exception as exc:
@@ -134,6 +137,89 @@ def _memoize_openssl_bundle_reload() -> None:
     except Exception:
         # Private-API drift: the reload cost returns, correctness never changes.
         logger.debug("truststore OpenSSL bundle memo not installed", exc_info=True)
+
+
+# Server chains are a handful of certificates; only a CA bundle is worth keeping.
+_ANCHOR_MEMO_MIN_CERTS = 16
+_ANCHOR_MEMO_MAX_SETS = 8
+
+
+def _anchor_array_memo(build: Callable[[list[bytes]], Any], retain: Callable[[Any], Any],
+                       release: Callable[[Any], Any]) -> Callable[[list[bytes]], Any]:
+    """*build* (DER list -> CFArray the caller releases), reusing the array of an unchanged CA set."""
+    arrays: OrderedDict[frozenset[bytes], Any] = OrderedDict()
+    lock = threading.Lock()
+
+    def cert_array(certs: list[bytes]) -> Any:
+        if len(certs) < _ANCHOR_MEMO_MIN_CERTS:
+            return build(certs)
+        key = frozenset(certs)  # the first handshake re-orders the list
+        with lock:
+            array = arrays.get(key)
+            if array is not None:
+                arrays.move_to_end(key)
+                retain(array)  # the caller's reference, taken before an eviction can drop ours
+                return array
+        array = build(certs)
+        with lock:
+            if key not in arrays:
+                retain(array)
+                arrays[key] = array
+                if len(arrays) > _ANCHOR_MEMO_MAX_SETS:
+                    release(arrays.popitem(last=False)[1])
+        return array
+
+    return cert_array
+
+
+def _macos_backend() -> Any:
+    """truststore's macOS module, or None when another backend verifies (importing it there raises)."""
+    from truststore import _api
+
+    if getattr(_api._verify_peercerts_impl, "__module__", None) != "truststore._macos":
+        return None
+    from truststore import _macos
+
+    return _macos
+
+
+def _memoize_macos_anchor_array() -> None:
+    """Stop truststore's macOS backend re-converting the CA bundle on every handshake.
+
+    ``_verify_peercerts_impl`` turns each CA on the context (186 for aiohttp's default one) into a
+    SecCertificate through five ctypes calls, and every call drops the GIL. Alone that is 3 ms; with
+    busy agent threads each call waits its turn for the GIL again, and an async client's handshake
+    runs on the event loop: 10 s holds in the shared gateway. The array is keyed by the certificates
+    themselves, so a changed bundle builds a new one. Trust evaluation is untouched.
+    """
+    try:
+        macos = _macos_backend()
+        if macos is None:
+            return
+        cf = macos.CoreFoundation
+        cf.CFRetain.argtypes, cf.CFRetain.restype = [ctypes.c_void_p], ctypes.c_void_p
+        macos._der_certs_to_cf_cert_array = _anchor_array_memo(
+            macos._der_certs_to_cf_cert_array, cf.CFRetain, cf.CFRelease)
+    except Exception:
+        # Private-API drift: the conversion cost returns, correctness never changes.
+        logger.debug("truststore macOS anchor memo not installed", exc_info=True)
+
+
+def warm_platform_anchors() -> None:
+    """Build the CA arrays of the default aiohttp and httpx contexts now (macOS; a no-op elsewhere).
+
+    The gateway runs this in a worker thread before its adapters connect, so that not even the first
+    handshake converts a bundle on the event loop.
+    """
+    macos = _macos_backend() if install_truststore() else None
+    if macos is None:
+        return
+    import httpx
+
+    for ctx in (ssl.create_default_context(), httpx.create_ssl_context()):
+        inner = getattr(ctx, "_ctx")  # noqa: B009 - truststore's wrapper; its own get_ca_certs() raises
+        certs = inner.get_ca_certs(binary_form=True)
+        macos.CoreFoundation.CFRelease(macos._der_certs_to_cf_cert_array(certs))
 
 
 def _coerce_insecure(ssl_verify: Any) -> bool:

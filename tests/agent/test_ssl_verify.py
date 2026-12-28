@@ -989,3 +989,92 @@ def test_build_client_ssl_context_preserves_stdlib_context_after_truststore(tmp_
     assert ssl_verify.build_client_ssl_context(ssl_verify=explicit_ctx) is explicit_ctx
     with pytest.raises(FileNotFoundError):
         ssl_verify.build_client_ssl_context(ssl_verify=str(tmp_path / "missing-ca.pem"))
+
+
+def test_anchor_memo_builds_a_ca_set_once_and_balances_every_reference():
+    """One build per CA set, in any order; a changed set builds anew. An evicted array has no reference
+    left but those its callers still hold, and a server's short chain is never kept."""
+    from collections import Counter
+
+    from agent import ssl_verify
+
+    refs: Counter = Counter()
+    built: list[frozenset] = []
+
+    def build(certs):
+        built.append(frozenset(certs))
+        refs[len(built)] += 1
+        return len(built)
+
+    memo = ssl_verify._anchor_array_memo(
+        build, lambda a: refs.update({a: 1}), lambda a: refs.subtract({a: 1}))
+    bundle = [b"ca-%d" % i for i in range(ssl_verify._ANCHOR_MEMO_MIN_CERTS)]
+
+    first = memo(bundle)
+    assert memo(bundle[::-1]) == first and len(built) == 1  # a context's first handshake re-orders its list
+    assert refs[first] == 3  # two callers and the memo
+    assert memo([*bundle, b"corporate root"]) != first
+
+    for n in range(ssl_verify._ANCHOR_MEMO_MAX_SETS):
+        memo([*bundle, b"rotation %d" % n])
+    assert refs[first] == 2  # evicted: only the two callers' references are left
+    assert memo(bundle) != first
+
+    assert memo([b"leaf", b"intermediate"]) != memo([b"leaf", b"intermediate"])
+
+
+@pytest.mark.platforms("macos")  # Security.framework is the backend that converts the bundle
+def test_a_warmed_process_converts_no_ca_bundle_on_the_event_loop(tmp_path):
+    """Real handshakes on an asyncio loop: after the boot warm-up only the server's own certificate is
+    converted there, a host signed by an unknown CA is still refused, and the warmed one is accepted."""
+    import subprocess
+    import sys
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    with _private_https_server(tmp_path / "a") as (known, ca), \
+            _private_https_server(tmp_path / "b") as (unknown, _):
+        import certifi
+
+        bundle = tmp_path / "bundle.pem"
+        bundle.write_bytes(Path(certifi.where()).read_bytes() + b"\n" + ca.read_bytes())
+        script = """
+import asyncio, ssl, sys, threading
+from truststore import _macos
+converted_on, build = [], _macos._der_certs_to_cf_cert_array
+
+def recording(certs):
+    converted_on.append((threading.get_ident(), len(certs)))
+    return build(certs)
+
+_macos._der_certs_to_cf_cert_array = recording
+from agent.ssl_verify import warm_platform_anchors
+
+async def handshake(port, ctx):
+    _, writer = await asyncio.open_connection("127.0.0.1", port, ssl=ctx)
+    writer.close()
+
+async def main():
+    await asyncio.to_thread(warm_platform_anchors)
+    ctx = ssl.create_default_context()
+    for _ in range(3):
+        await handshake(int(sys.argv[1]), ctx)
+    try:
+        await handshake(int(sys.argv[2]), ctx)
+    except ssl.SSLCertVerificationError:
+        pass
+    else:
+        raise AssertionError("a CA outside the bundle was trusted")
+    loop_thread = threading.get_ident()
+    assert any(size > 16 for _, size in converted_on), converted_on
+    assert [size for thread, size in converted_on if thread == loop_thread] == [1, 1, 1, 1], converted_on
+
+asyncio.run(main())
+"""
+        env = _child_env(tmp_path)
+        env["SSL_CERT_FILE"] = str(bundle)
+        child = subprocess.run(
+            [sys.executable, "-c", script, str(known.server_port), str(unknown.server_port)],
+            env=env, capture_output=True, text=True, timeout=60, check=False,
+        )
+        assert child.returncode == 0, child.stdout + child.stderr

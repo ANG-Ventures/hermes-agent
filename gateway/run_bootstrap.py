@@ -1020,6 +1020,9 @@ async def _start_gateway_listener_and_runner(
             await asyncio.get_running_loop().run_in_executor(None, run_boot_preload)
     except Exception as e:
         logger.warning("Boot preload failed, gateway starts without it: %s", e, exc_info=True)
+    # Off-loop, before any adapter dials: on macOS the first TLS handshake would do this on the loop.
+    from agent.ssl_verify import warm_platform_anchors
+    await asyncio.to_thread(_best_effort, warm_platform_anchors, "TLS anchor warm-up failed: %s")
     release_turns()  # held since the authority came up (_start_gateway_runtime)
     return await _start_gateway_run_runner(runner, _signal_initiated_shutdown), ws_preload, _unclean_exit
 
