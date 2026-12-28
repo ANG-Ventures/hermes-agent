@@ -210,14 +210,10 @@ On `backend: hindsight` (`hindsight_backend.py`):
   all, for all its ids, starts no delete after 300 s, and stops when the turn is interrupted. If the write takes longer the
   reply is "not applied, retry", and nothing was changed: a queued write that the delete had taken out is back in the queue, as
   after every answer that refuses the delete. Only when it is not known whether the store applied it does the write stay out,
-  and `queued_save_dropped` means the queue actually removed a write. An expired delete hold (5 minutes) never
-  releases a write blindly. A captured turn with `hindsight_atomic_delete` goes back as scrub-only, as does an
-  existing scrub with either setting. A deliberate save without a recorded answer is dropped on the legacy path;
-  the atomic path keeps its payload in `dead` with `delete outcome unknown: reconcile before requeue`.
-  Check the ledger and store for later writes before reissuing that save. If SQLite could not release a refused
-  delete, the reaper uses the lease-specific `delete-refused-*` marker beside the queue to restore the original row.
-  A crash before that marker or failure of both writes requires manual reconciliation, never an automatic retain.
-  **Limit:** the same text saved again to the queue in those 5 minutes is that
+  and the reply and the ledger say so (`queued_save_dropped`). With or without the switch,
+  only the delete itself puts the write back, on an answer that nothing was deleted. When the process dies before the answer,
+  the queue drops the write after 5 minutes, because the store may have deleted the memory, and the ledger gets a row with
+  `queued_save_dropped` and outcome `unknown`. **Limit:** the same text saved again to the queue in those 5 minutes is that
   same row, and goes with it. Without the switch it fails at once, and the store's own refusal is an HTTP
   500. **Limit:** a turn that another machine is sending is not seen; when one fact of it was deleted, the store refuses what
   that machine sends.
@@ -238,23 +234,35 @@ On `backend: hindsight` (`hindsight_backend.py`):
   `hindsight_curate` also from the store's own (`queued_dropped`), where a save waits some seconds after it is acknowledged. In
   an outage the legacy path drops a waiting save as a forget does, says that a stored copy was not deleted, and counts it; not for a
   memory that `delete_linked` added or that was confirmed in one version. "not_found" means that it is in none of these places.
+  A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves
+  in its archive.
   **`hindsight_atomic_delete: true`** (off by default) replaces those legacy paths. Upgrade every worker sharing
   the queue, including the window CLI, and enable the store's `HINDSIGHT_API_FLEET_CURATE` before the client.
   Explicit document IDs work without `hindsight_curate`. Fact IDs and filters require it: never infer document
   selection from two list pages. Restore and supersession are separate operations, not deletes.
 
-  After fencing local delivery the plugin inspects one snapshot, then sends one keyed hide or erase to
-  `/ext/fleet/memory-delete`. The store checks that generation under lock. A scrub checks live, archived and
-  original text there too. The ledger reserves one hourly slot at dispatch, even for a lost reply or no match.
-  Only a definite refusal refunds it. `queued_dropped` counts server operations; `queued_save_dropped` means
-  an actual local cancellation. SQL counts do not certify post-commit graph, vector or file maintenance.
+  The plugin first holds a save of the memory that is queued here, so no worker sends it meanwhile, then inspects one
+  snapshot and sends one keyed hide or erase to `/ext/fleet/memory-delete`. The store checks that snapshot under lock,
+  makes the change and writes its receipt in one transaction. The reply and the ledger are that receipt, plus
+  `queued_save_dropped` (the save held here was cancelled) or `queued_save_unresolved` (it could not be: it stays held, is
+  never sent, and becomes `dead` in the queue after 5 minutes). When that save was all there was, the outcome is `fail`,
+  not `not_found`. Only the delete of a whole document cancels a captured turn. A forget, or a delete of one fact,
+  waits for the turn to be sent and otherwise answers "not applied, retry". A call waits up to 30 s for a write that is on
+  its way, here or in the store, and asks again with the same key. One key takes one slot of the hourly cap, a lost
+  reply too; a definite refusal gives it back.
 
-  On a lost answer the plugin asks the same route for `action: receipt` with the bank, ID and `operation_key`
-  from the pending ledger record. A missing receipt is **unknown**, not permission to repeat. A crash before
-  dispatch can leave that mark too. Reconcile before issuing another command. A scrub saves its key in the
-  leased row; it retries only lookup, never the original turn. Do not disable until pending scrubs and holds
-  are resolved. This does not fence new commands, other hosts or a writer past its own lease. Switching back
-  restores the old risk: the document-only fallback makes archived facts live before deleting them.
+  On a lost answer the plugin asks the same route for `action: receipt` with that key. A missing receipt is **unknown**,
+  not permission to repeat: check the store and the ledger (`operation_key` in the `pending` line) before another
+  command. When the caller dies, or the outcome stays unknown, the held save becomes `dead` with `delete outcome unknown:
+  reconcile before requeue`; it is neither sent nor destroyed. When SQLite was locked as a refused delete gave the save
+  back, a `delete-refused-*` file beside the queue tells the reaper to do it. A captured turn whose facts carry a secret
+  has its document erased by the same keyed call, archived facts included; nothing is made live first. As without the
+  switch, a turn whose erase was cut off is sent and scrubbed again. Counts cover the store's transaction, not its later
+  graph, vector or file maintenance. This does not fence new commands, other hosts or a writer past its own lease.
+  Before switching it off let holds end and reconcile `dead` saves; the document-only path then makes archived facts live
+  again before it deletes them.
+- **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's
+  text, which this plugin does not scan: the store's own credential scan (mem0-selfhost-deploy) must cover it first.
 - **An outage**: automatic recall injects nothing and logs one line, `mem0_search` answers "store is DOWN", saves and
   turns are queued.
 - **Recall** is `POST /ext/fleet/recall`, one result per document with up to 3 of its facts joined. `rerank_deadline_ms`

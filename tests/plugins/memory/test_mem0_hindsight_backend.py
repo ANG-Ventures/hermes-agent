@@ -151,7 +151,6 @@ class _Hindsight(_Fake):
         return [f["text"] for f in self.facts.values() if f["document_id"] == doc and f["state"] == "valid"]
 
     def keyed(self, body):
-        from plugins.memory.mem0.capture_scrub import is_secret
         mid, action, key = body["id"], body["action"], body.get("operation_key")
         if action == "receipt" or key in self.receipts:
             return 200, self.receipts.get(key, {"pending": True})
@@ -162,12 +161,13 @@ class _Hindsight(_Fake):
         generation = str(hash(json.dumps([units, original, doc in self.waiting])))
         if action == "inspect":
             return 200, dict(generation=generation, document_id=doc, stored=doc in self.docs,
-                             hard=any(f["metadata"].get("capture_scrubbed") for f in units),
-                             secret=any(is_secret(t) for t in [original, *(f["text"] for f in units)]))
+                             hard=any(f["metadata"].get("capture_scrubbed") for f in units))
         if generation != body["generation"]:
             return 409, {"reason": "changed"}
         stored = doc in self.docs
         queued = int(doc in self.waiting)
+        if doc in self.writing or one and queued and action == "hide":   # that save is of the whole document
+            return 409, {"detail": "not applied: this memory is still being written; ask again when the write has ended"}
         if action == "hide":
             units = [f for f in units if f["state"] == "valid"]
             for f in units:
@@ -1871,8 +1871,8 @@ def test_a_secret_in_an_extracted_fact_erases_the_document(stores, make, monkeyp
     p = make("hindsight", hindsight_atomic_delete=atomic)
     real = hs.handle
     if atomic:
-        monkeypatch.setattr(hs, "handle", lambda method, path, *a: (409, {"detail": "busy"})
-                            if path == "/ext/fleet/memory-delete" and a[0]["action"] == "scrub" else real(method, path, *a))
+        monkeypatch.setattr(hs, "handle", lambda method, path, *a: (409, {"detail": "not applied: busy"})
+                            if path == "/ext/fleet/memory-delete" and a[0]["action"] == "erase" else real(method, path, *a))
     else:
         hs.no_route = "DELETE"  # an unknown route is not "already deleted"
     p.sync_turn(f"the token is {SECRET}", "noted", session_id="s")
@@ -1882,50 +1882,7 @@ def test_a_secret_in_an_extracted_fact_erases_the_document(stores, make, monkeyp
     monkeypatch.setattr(hs, "handle", real)
     _drain(p._get_capture_pipeline())
     assert hs.docs == {} and hs.facts == {} and p._get_capture_pipeline()._queue.counts()["done"] == 1
-
-
-@pytest.mark.parametrize("source", ["archive", "document", "live"])
-@pytest.mark.parametrize("fault", ["reset", "crash", "readback"])
-def test_atomic_scrub_retry_never_readds_the_turn(stores, make, monkeypatch, source, fault):
-    _, hs, _ = stores
-    p = make("hindsight", hindsight_atomic_delete=True)
-    p.sync_turn(f"the token is {SECRET}", "noted", session_id="s")
-    pipe, real = p._get_capture_pipeline(), hs.handle
-
-    def lost(method, path, body, params):
-        if path.endswith("/memories") and method == "POST":
-            result = real(method, path, body, params)
-            doc, = hs.docs
-            fact, = [f for f in hs.facts.values() if SECRET in f["text"]]
-            if source != "document":
-                hs.docs[doc]["content"] = "redacted"
-            if source == "archive":
-                fact.update(state="invalidated", invalidation_reason="superseded")
-            elif source == "document":
-                del hs.facts[fact["id"]]
-            return result
-        result = real(method, path, body, params)
-        if fault != "crash" and path == "/ext/fleet/memory-delete" and body["action"] != "inspect":
-            return (None, {}) if fault == "reset" else (502, {})
-        return result
-
-    with monkeypatch.context() as m:
-        m.setattr(hs, "handle", lost)
-        if fault == "crash":
-            m.setattr(pipe._queue, "mark_done", lambda key: sys.exit())
-            with pytest.raises(SystemExit):
-                pipe._worker.drain_once()
-            assert pipe._queue.reap(now=time.time() + 600)["requeued_env"] == 1
-        else:
-            pipe._worker.drain_once()
-    assert not hs.docs and not hs.facts and pipe._queue.counts()["pending"] == 1
-    _drain(make("hindsight")._get_capture_pipeline())
-    assert pipe._queue.counts()["pending"] == 1
-    _drain(make("hindsight", hindsight_atomic_delete=True)._get_capture_pipeline())
-    assert pipe._queue.counts()["done"] == 1 and not hs.docs
-    assert sum(m == "POST" and path.endswith("/memories") for m, path, *_ in hs.calls) == 1
-    assert [b["action"] for _, path, b, *_ in hs.calls if path.endswith("memory-delete")].count("scrub") == 1
-    assert not any(m == "PATCH" for m, *_ in hs.calls)
+    assert not (atomic and any(c[0] == "PATCH" for c in hs.calls))   # nothing archived is made live to be erased
 
 
 def test_a_forget_that_fails_says_so(stores, make):

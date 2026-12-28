@@ -2689,8 +2689,6 @@ class Mem0MemoryProvider(MemoryProvider):
                 return 1   # unknown/opaque success shape -> assume a write happened (require_rows)
 
             def _recall_idem(key: str) -> int:
-                if self._deletes_atomically():
-                    return int(self._get_client().inspect(key)["stored"])
                 # NOTE: must RAISE on transient failure (do NOT swallow to 0). The drain worker
                 # treats an idem-check error as "unknown" and requeues fail-closed, so a transient
                 # search fault never causes a duplicate re-add (Greptile P1).
@@ -2737,7 +2735,6 @@ class Mem0MemoryProvider(MemoryProvider):
                 scrub_fn=lambda facts: capture_scrub.filter_facts(facts),
                 forget_fn=_forget,
                 get_written_fn=_get_written,
-                atomic_scrub_fn=self._get_client().atomic_scrub if self._deletes_atomically() else None,
                 write_filters=self._write_filters(write_kind="auto"),
                 breaker_open_fn=self._is_breaker_open,
                 alert_fn=lambda m: logger.warning("MEM0-CAPTURE-ALERT %s", m),

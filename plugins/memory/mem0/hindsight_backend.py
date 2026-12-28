@@ -12,7 +12,6 @@ document with several facts.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import os
@@ -31,7 +30,7 @@ from tools.context import is_interrupted
 from . import (_FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only,
                register_credential_redaction_value)
 from .capture_pipeline import default_queue_path
-from .capture_queue import KIND_CONCLUDE, conclude_idem_key, end_delete_hold, held_by_delete
+from .capture_queue import KIND_CONCLUDE, conclude_idem_key, held_by_delete, record_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +53,8 @@ _DELETE_WAIT_S = 30.0   # one tool call waits this long for writes of the memori
 _DELETE_POLL_S = 0.5
 _DELETE_CALL_S = 300.0  # one tool call starts no delete after this; the tools are given 420 s
 _QUEUED_HERE = "queued on this machine"   # the state of a save that no worker has sent to the store yet
-_HOLD_S = 300.0         # longer than any one request; see CaptureQueue._reap_delete
+_HOLD_S = 300.0         # the queue drops the write that a delete held when no answer came in this time; longer than any one request to the store
+_DELETE_ROUTE = "/ext/fleet/memory-delete"
 _FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fleet_curate.py's own form)
 
 
@@ -133,6 +133,13 @@ class NotApplied(RuntimeError):
     """A delete that changed nothing; the message says why."""
 
     not_applied = True   # for _write_failure_text
+
+
+class Busy(NotApplied):
+    """A write of this memory is on its way, here or in the store, or its row is locked. Ends by itself."""
+
+    def __init__(self):
+        super().__init__("not applied, retry: this memory is still being written")
 
 
 class DeleteUnknown(RuntimeError):
@@ -240,7 +247,9 @@ class HindsightClient(_DirectRestMem0Client):
                 raise why(str(self._answer(e).get("saves") or ""), doc) from None
             if e.code == 409 and busy_ok:   # /ext/fleet/memory-delete: a worker is writing it, nothing was changed
                 return False
-            if e.code == 503 and (busy_ok or path == "/ext/fleet/memory-delete") and self._detail(e).startswith("not applied"):   # its own word, not a proxy's
+            if e.code == 409 and path == _DELETE_ROUTE and self._detail(e).startswith("not applied"):
+                raise Busy from None
+            if e.code == 503 and path == _DELETE_ROUTE and self._detail(e).startswith("not applied"):   # its own word, not a proxy's
                 raise NotApplied("not applied: Hindsight's database refused (503)") from None
             if e.code == 409 and _LOST_A_FACT.fullmatch(self._detail(e)):
                 raise Closed("HTTP 409") from None
@@ -446,18 +455,22 @@ class HindsightClient(_DirectRestMem0Client):
     def _saved_text(self, doc: str) -> str:
         return str((self._request("GET", self._doc_path(doc), missing_ok=True) or {}).get("original_text") or "")
 
+    # ---- hindsight_atomic_delete: one keyed change, made by the store in one transaction ----
     def _curation(self, mid, action, **fields):
-        return self._request("POST", "/ext/fleet/memory-delete", doc=mid,
-                             body={"bank_id": self.bank, "id": mid, "action": action, **fields})
+        return self._request("POST", _DELETE_ROUTE, doc=mid, body={"bank_id": self.bank, "id": mid, "action": action, **fields})
 
-    def inspect(self, mid, scrub=False):
-        if mid.startswith(_FACT) and (not self._curate or scrub):
+    def inspect(self, mid):
+        if mid.startswith(_FACT) and not self._curate:
             raise NotApplied("not applied: a document id cannot use the fact prefix")
-        snap = self._curation(mid, "inspect", scrub=scrub)
+        snap = self._curation(mid, "inspect")
         if (not snap.get("generation") or not snap.get("document_id") or type(snap.get("stored")) is not bool
-                or type(snap.get("hard")) is not bool or scrub and type(snap.get("secret")) is not bool):
+                or type(snap.get("hard")) is not bool):
             raise NotApplied("incomplete inspection")
         return snap
+
+    @staticmethod
+    def _mark(snap, action, key=""):
+        return dict(operation_key=key or str(uuid.uuid4()), generation=snap["generation"], action=action)
 
     @staticmethod
     def _checked(answer, mark):
@@ -481,21 +494,41 @@ class HindsightClient(_DirectRestMem0Client):
                 raise
             return self.lookup(mid, mark)
 
-    def atomic(self, mid, action, reserve, **terms):
-        """A fact's owner lookup is routing only. Its snapshot is taken after fencing delivery."""
+    def atomic(self, mid, action, reserve, limits, **terms):
+        """One change under one key. ``Busy`` changed nothing: wait for that write as ``delete`` does, then inspect anew and
+        send the same key. A held call (``limits["resend"]`` false) is not sent twice in one replay: the next one does."""
         self._require_writable()
-        doc = mid
-        if self._is_fact(mid):
-            fact = self._fact(mid)
-            if not fact:
+        key, pause, sent = str(uuid.uuid4()), _DELETE_POLL_S, []
+
+        def once(mark, *rest):
+            reserve(mark, *rest)
+            sent.append(mark)
+        while True:
+            began = time.monotonic()
+            try:
+                return self._atomic_now(mid, action, key, once, **terms)
+            except Busy:
+                if limits["wait"] <= 0 or sent and not limits["resend"]:
+                    raise
+            time.sleep(pause)
+            pause *= 2   # each try that is sent writes a ledger line
+            limits["wait"] -= time.monotonic() - began
+
+    def _atomic_now(self, mid, action, key, reserve, **terms):
+        """A fact's owner lookup is routing only. Its snapshot is taken after fencing delivery. Only the delete of a whole
+        document may cancel a captured turn: for a forget, or one fact of it, the turn is sent first."""
+        doc, fact = mid, self._is_fact(mid)
+        if fact:
+            if not (found := self._fact(mid)):
                 raise FactGone
-            doc = fact["document_id"]
-        held = self._hold_queued(doc, erase=True)
+            doc = found["document_id"]
+        shown = terms.get("version") or terms.get("linked")   # then a queued write is not what was shown
+        if shown and self.has_queued(doc):
+            raise (KeptLive if terms.get("linked") else Changed)(_QUEUED_HERE, doc)
+        held = 0.0 if shown else self._hold_queued(doc, erase=action == "erase" and not fact)
         if held is None:
-            raise NotApplied("not applied: this memory is still being written")
+            raise Busy
         try:
-            if held and (terms.get("version") or terms.get("linked")):
-                raise (KeptLive if terms.get("linked") else Changed)(_QUEUED_HERE, doc)
             snap = self.inspect(mid)
             if snap["document_id"] != doc:
                 raise Changed()
@@ -503,22 +536,34 @@ class HindsightClient(_DirectRestMem0Client):
                 action = "erase"
             if is_interrupted():
                 raise NotApplied("not applied: the call was stopped")
-            mark = dict(operation_key=str(uuid.uuid4()), generation=snap["generation"], action=action)
+            mark = self._mark(snap, action, key)
             reserve(mark, doc, held)
             if action != "hide":
                 terms.pop("reason", None)
             result = self.send_once(mid, mark, **terms)
         except DeleteUnknown:
-            # The reaper quarantines the only save, and preserves any outstanding scrub.
-            raise
+            raise   # the held save stays out; the reaper sets it aside
         except Exception:
-            self._end_hold(doc, held, keep=True)
+            self._release(doc, held, keep=True)
             raise
         return self.finish(result, doc, held)
 
+    def _release(self, doc: str, until: float, *, keep: bool) -> bool:
+        """Put the held save back, or cancel it. False: that could not be done, and the save stays held, never sent."""
+        try:
+            return bool(self._on_queue(doc, ("UPDATE capture_queue SET status='pending', leased_until=NULL, model_verdict=NULL" if keep
+                                             else "DELETE FROM capture_queue")
+                                       + " WHERE idem_key=:doc AND status='inflight' AND leased_until=:until RETURNING 1", until=until))
+        except sqlite3.Error as e:
+            logger.error("hindsight: the queued write that a delete held stays held until its lease ends: %s", e)
+            if keep:   # SQLite may still be locked: tell the reaper beside it, for this exact lease
+                record_refusal(default_queue_path(), doc, until)
+            return False
+
     def finish(self, result, doc, held):
-        if self._end_hold(doc, held, keep=False):
-            result["queued_save_dropped"] = True
+        """The store's receipt, and beside it what became of the save that was held here."""
+        if held:
+            result["queued_save_dropped" if self._release(doc, held, keep=False) else "queued_save_unresolved"] = True
         return result
 
     def atomic_batch(self, provider, op, ids, versions, links, forced, *, mode="id", reason="", note=None):
@@ -526,7 +571,8 @@ class HindsightClient(_DirectRestMem0Client):
         from . import _write_failure_text
         success = "deleted" if op == "delete" else "forgotten"
         rows, info = [], dict(note or {})
-        deadline = self.delete_limits()["until"]
+        held_call = provider._replay_at is not None
+        limits = {**self.delete_limits(), "resend": not held_call}
         for index, mid in enumerate(ids):
             entry = {"op": op, "mode": mode, "id": mid, **forced}
             if mid in links:
@@ -534,20 +580,27 @@ class HindsightClient(_DirectRestMem0Client):
 
             def reserve(mark, doc, held):
                 with window._journal_lock(provider._ledger_path().with_suffix(".lock")):
-                    if provider._velocity_count(op) >= provider._destructive_cfg[f"max_{op}_per_hour"]:
+                    # A held call was counted when it was held, a second try of this key at its first.
+                    if (not held_call and "operation_key" not in entry
+                            and provider._velocity_count(op) >= provider._destructive_cfg[f"max_{op}_per_hour"]):
                         raise NotApplied("velocity exceeded")
-                    if time.monotonic() >= deadline:
+                    if time.monotonic() >= limits["until"]:
                         raise NotApplied("call ran out of time")
                     entry.update(**mark, document_id=doc, lease=held)
-                    provider._ledger_append({**entry, "outcome": "pending"})
-                    if provider._replay_at is not None:
-                        provider._mark_operation(entry, ids[index:])
+                    try:
+                        provider._ledger_append({**entry, "outcome": "pending"})
+                        if held_call:
+                            provider._mark_operation(entry, ids[index:])
+                    except OSError as e:
+                        raise NotApplied("not applied: it could not be written down first") from e
 
             try:
                 terms = provider._terms(mid, versions, links)
-                result = self.atomic(mid, "erase" if op == "delete" else "hide", reserve,
+                result = self.atomic(mid, "erase" if op == "delete" else "hide", reserve, limits,
                                      reason=(reason or "superseded").replace("\n", " ")[:120], **terms)
                 row = self.outcome(mid, success, result)
+                if row["outcome"] == "fail":
+                    info["error"] = row["error"]
             except FactGone:
                 row = {"id": mid, "outcome": "not_found"}
             except KeptLive as e:
@@ -578,9 +631,12 @@ class HindsightClient(_DirectRestMem0Client):
 
     @staticmethod
     def outcome(mid, success, receipt):
-        changed = receipt["facts"] or receipt["erased"] or receipt["queued_dropped"] or receipt.get("queued_save_dropped")
-        outcome = success if changed else "nothing_changed" if receipt["stored"] else "not_found"
-        return {"id": mid, "outcome": outcome, **receipt}
+        if receipt["facts"] or receipt["erased"] or receipt["queued_dropped"] or receipt.get("queued_save_dropped"):
+            return {"id": mid, "outcome": success, **receipt}
+        if receipt.get("queued_save_unresolved"):
+            return {"id": mid, "outcome": "fail", **receipt, "error": "The store had nothing to change. A save of this memory that is "
+                    "queued on this machine could not be cancelled: it is held and will not be sent, and is set aside when the hold ends."}
+        return {"id": mid, "outcome": "nothing_changed" if receipt["stored"] else "not_found", **receipt}
 
     @staticmethod
     def record(provider, entry, row):
@@ -589,32 +645,6 @@ class HindsightClient(_DirectRestMem0Client):
             provider._ledger_append({**entry, **row, "rows": int(ok), "outcome": "ok" if ok else row["outcome"]})
         except OSError:
             logger.error("hindsight: missing terminal ledger line; reconcile the pending operation")
-
-    def atomic_scrub(self, queue, row):
-        self._require_writable()
-        mid, payload = row["idem_key"], row["payload"]
-        if mark := payload.get("scrub_operation"):
-            self.lookup(mid, mark)
-            return True
-        snap = self.inspect(mid, scrub=True)
-        if snap["document_id"] != mid:
-            raise Changed()
-        if not snap["secret"]:
-            return False
-        mark = dict(operation_key=str(uuid.uuid4()), generation=snap["generation"], action="scrub")
-        def record(value):
-            if not queue.mark_scrub_only(mid, row["leased_until"], value):
-                raise RuntimeError("lost scrub lease")
-            payload["scrub_only"] = True
-        record(mark)
-        try:
-            self.send_once(mid, mark)
-        except DeleteUnknown:
-            raise
-        except Exception:
-            record(None)  # definite refusal: inspect afresh on the next lease
-            raise
-        return True
 
     def document_exists(self, doc: str) -> bool:
         return self._request("GET", self._doc_path(doc), missing_ok=True) is not None
@@ -654,7 +684,7 @@ class HindsightClient(_DirectRestMem0Client):
                                    f"out: mem0_delete memory_id={doc}, then save it again. Without that tool, ask the operator "
                                    f"to delete memory {doc}.") from None
             # A turn sent again: what was left of it when the fact went is stored, and nothing more may be.
-        if not wait or turn and self._atomic_delete:  # atomic scrubs inspect the stored document, not a list page
+        if not wait:
             return {"results": [{"id": doc, "event": "ADD"}]}
         facts, _ = self._facts(document_id=doc)
         return {"results": [{"id": doc, "event": "ADD"} for _ in facts]}
@@ -662,18 +692,21 @@ class HindsightClient(_DirectRestMem0Client):
     def update(self, memory_id, text=None, metadata=None, timestamp=None, **kwargs):
         """Forget, restore, or erase a scrubbed secret: the only updates the plugin makes."""
         meta = metadata or {}
-        if meta.get("capture_scrubbed"):
-            if self._atomic_delete and meta.get("forgotten") is False:
+        if self._atomic_delete and meta.get("forgotten") is True and not meta.get("capture_scrubbed"):
+            raise NotApplied("use the fenced forget tool")
+        if self._atomic_delete and meta.get("capture_scrubbed"):
+            if meta.get("forgotten") is False:
                 raise NotApplied("not applied: cannot restore a scrubbed secret")
-            # Stored metadata is not proof that this caller owns a lease. A tool must take its own hold.
-            if self._atomic_delete or self._is_fact(memory_id):
+            # The capture worker, whose own lease keeps the turn from being sent: a plain erase, no hold.
+            self.send_once(memory_id, self._mark(self.inspect(memory_id), "erase"))
+            return {}
+        if meta.get("capture_scrubbed"):
+            # Invalidating would keep the secret in the archive and in the document's own text.
+            if self._is_fact(memory_id):
                 return self.delete(memory_id)
             self._delete_document(memory_id)
-            self._none_kept(memory_id)
-            return {}
+            return self._none_kept(memory_id)
         # A fact id: that fact alone, and only from the state a document's facts are read in below.
-        if self._atomic_delete and meta.get("forgotten") is True:
-            raise NotApplied("use the fenced forget tool")
         one = self._fact(memory_id) if self._is_fact(memory_id) else None
         if one is None and self._is_fact(memory_id):
             raise FactGone
@@ -772,14 +805,14 @@ class HindsightClient(_DirectRestMem0Client):
         except Exception as e:
             self._end_hold_after(e, memory_id, held)
             raise
-        dropped = self._end_hold(memory_id, held, keep=False)   # deleted, whatever the look at the archive says
+        self._end_hold(memory_id, held, keep=False)   # deleted, whatever the look at the archive says
         try:
             self._none_kept(memory_id)
         except Exception as e:
-            if dropped:
+            if held:
                 e.queued_save_dropped = True   # ty: ignore[unresolved-attribute]
             raise
-        return {"queued_save_dropped": True} if dropped else {}
+        return {"queued_save_dropped": True} if held else {}
 
     def _delete_now(self, memory_id: str, doc: str, *, erase: bool, terms: Dict[str, Any]) -> Any:
         """One try: the memory, and the writes of its document that are queued here; the store's answer. False: a write
@@ -804,13 +837,13 @@ class HindsightClient(_DirectRestMem0Client):
             # Its document was written anew since: the same words may be live under another id.
             self._end_hold(doc, held, keep=True)
             raise FactGone
-        dropped = self._end_hold(doc, held, keep=done is False)
-        return done if done is False else {**(done or {}), **({"queued_save_dropped": True} if dropped else {})}
+        self._end_hold(doc, held, keep=done is False)
+        return done if done is False else {**(done or {}), **({"queued_save_dropped": True} if held else {})}
 
     def _hold_queued(self, doc: str, *, erase: bool) -> Optional[float]:
         """Keep the queued write of ``doc`` (any with ``erase``, else a deliberate one) from the workers while the store is asked:
         leased, until the time returned. Only this delete gives it back (``_end_hold``), when nothing was deleted. If the process
-        dies first, the reaper fences it when the lease ends and reports it in this profile's ledger. 0: none is queued. None,
+        dies first, the queue's reaper drops it when the lease ends and says so in this profile's ledger. 0: none is queued. None,
         and nothing held, when it is being sent, or is a turn that may not be dropped."""
         self._require_writable()  # the queue holds other profiles' saves too
         if not os.path.exists(path := default_queue_path()):
@@ -831,32 +864,17 @@ class HindsightClient(_DirectRestMem0Client):
         finally:
             conn.close()
 
-    def _end_hold(self, doc: str, until: float, *, keep: bool) -> bool:
-        """Says whether it dropped a save."""
-        if not until:
-            return False
-        try:
-            if not keep:
-                with contextlib.closing(sqlite3.connect(default_queue_path(), timeout=30.0, isolation_level=None)) as conn:
-                    return end_delete_hold(conn, doc, until, atomic=self._atomic_delete)
-            self._on_queue(doc, "UPDATE capture_queue SET status='pending', leased_until=NULL, model_verdict=NULL"
-                                " WHERE idem_key=:doc AND status='inflight' AND leased_until=:until", until=until)
-        except sqlite3.Error as e:
-            if not self._atomic_delete:
-                raise
-            # SQLite may still be locked. Record a refusal independently so the reaper can release this exact lease.
-            logger.error("hindsight: the queued write that a delete held stays held until its lease ends: %s", e)
-            if keep:
-                from .capture_queue import record_refusal
-                record_refusal(default_queue_path(), doc, until)
-        return False
+    def _end_hold(self, doc: str, until: float, *, keep: bool) -> None:
+        if until:
+            self._on_queue(doc, ("UPDATE capture_queue SET status='pending', leased_until=NULL, model_verdict=NULL" if keep else "DELETE FROM capture_queue")
+                           + " WHERE idem_key=:doc AND status='inflight' AND leased_until=:until", until=until)
 
     def _end_hold_after(self, e: Exception, doc: str, until: float) -> None:
         """The delete failed: the write goes back when nothing was deleted, and stays out when that is not known."""
         from .capture_drain import _classify_add_error
-        keep = (
-            getattr(e, "not_applied", False) or getattr(e, "rejected", False) or _classify_add_error(e) == "not_sent")
-        if self._end_hold(doc, until, keep=keep):
+        keep = getattr(e, "not_applied", False) or getattr(e, "rejected", False) or _classify_add_error(e) == "not_sent"
+        self._end_hold(doc, until, keep=keep)
+        if until and not keep:
             e.queued_save_dropped = True   # for the reply and the ledger
             logger.error("hindsight: a delete may have been applied; the queued write of that memory stays dropped")
 
@@ -980,6 +998,8 @@ class HindsightClient(_DirectRestMem0Client):
             raise RuntimeError("Hindsight kept archived facts of a deleted document")
 
     def _delete_document(self, doc: str) -> None:
+        # Hindsight's document delete leaves forgotten and superseded facts in its archive table, and
+        # no route deletes them there: move them back first, so they go with the document.
         hidden, asked = [], False
         try:
             hidden = self._facts(document_id=doc, state="invalidated")[0]

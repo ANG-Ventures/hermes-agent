@@ -196,9 +196,6 @@ def _provider(entry: Dict[str, Any]):
     p._pin_user_id = p._truthy(config.get("pin_user_id", False))
     p._orig_lane, p._orig_sender_id = entry.get("lane"), entry.get("sender")
     p._destructive_enabled = True  # it was when the call was held
-    for name in ("max_delete_per_hour", "max_forget_per_hour"):
-        if config.get(name) is not None:
-            p._destructive_cfg[name] = int(config[name])
     return p
 
 
