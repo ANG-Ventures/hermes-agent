@@ -96,3 +96,18 @@ def reply_pointer(reply_text: str, *, own_message: bool = False, replied_to: Opt
         )
     who = " your previous message" if own_message else ""
     return f'[Replying to{who}: "{reply_text}"]'
+
+
+def with_reply_pointer(event: Any, source: Any, message_text: str) -> str:
+    """*message_text* behind the pointer to the message *event* replies to, for a turn-opening message and a
+    mid-turn steer alike; unchanged when it is no reply or the quoted text is gone (a deleted message)."""
+    if not (getattr(event, "reply_to_text", None) and event.reply_to_message_id):
+        return message_text
+    # Always inject the reply-to pointer even when the quoted text is already in history:
+    # it's disambiguation (*which* prior message), not deduplication.
+    # Adapters resolve the original message (or the user's native partial quote).
+    # A preview here silently loses later list items and code; keep that context intact.
+    pointer = reply_pointer(
+        str(event.reply_to_text), own_message=bool(getattr(event, "reply_to_is_own_message", False)),
+        replied_to=(source.platform, source.chat_id, event.reply_to_message_id))
+    return f"{pointer}\n\n{message_text}"

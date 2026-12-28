@@ -37,6 +37,8 @@ DEFAULT_ARCHIVE_DELAY_S = 60
 MAX_ARCHIVE_DELAY_S = 7 * 24 * 3600
 _DISCORD_RESPONSE_BODY_MAX_BYTES = 4 * 1024 * 1024
 _DISCORD_ERROR_BODY_MAX_BYTES = 64 * 1024
+_REPLY_TO_CONTENT_CHARS = 300
+_REFERENCE_TYPE_FORWARD = 1  # message_reference.type; a reply is 0 or absent
 
 # Application flag bits (GET /applications/@me → "flags"); the *_LIMITED bit is the
 # <100-guild variant of the same intent.
@@ -252,13 +254,34 @@ def _member_summary(m: dict[str, Any], *, full: bool) -> dict[str, Any]:
     return row if full else {k: v for k, v in row.items() if k not in ("avatar", "joined_at", "premium_since")}
 
 
-def _message_summary(msg: dict[str, Any]) -> dict[str, Any]:
+def _author_summary(msg: dict[str, Any]) -> dict[str, Any]:
     author = msg.get("author", {})
     return {
+        "id": author.get("id"), "username": author.get("username"),
+        "display_name": author.get("global_name"), "bot": author.get("bot", False)}
+
+
+def _reply_to_summary(msg: dict[str, Any]) -> dict[str, Any]:
+    """``{"reply_to": {...}}`` for a message that references another one, else ``{}``. Discord sends
+    ``referenced_message: null`` for a deleted target and omits the key when it did not look it up."""
+    ref = msg.get("message_reference")
+    if not ref:
+        return {}
+    reply_to: dict[str, Any] = {"message_id": ref.get("message_id")}
+    target = msg.get("referenced_message")
+    if target:
+        reply_to.update(author=_author_summary(target), content=target.get("content", "")[:_REPLY_TO_CONTENT_CHARS])
+    elif "referenced_message" in msg:
+        reply_to["deleted"] = True
+    if ref.get("type") == _REFERENCE_TYPE_FORWARD:
+        reply_to["forwarded"] = True
+    return {"reply_to": reply_to}
+
+
+def _message_summary(msg: dict[str, Any]) -> dict[str, Any]:
+    return {
         "id": msg["id"], "content": msg.get("content", ""),
-        "author": {
-            "id": author.get("id"), "username": author.get("username"),
-            "display_name": author.get("global_name"), "bot": author.get("bot", False)},
+        "author": _author_summary(msg), **_reply_to_summary(msg),
         "timestamp": msg.get("timestamp"), "edited_timestamp": msg.get("edited_timestamp"),
         "attachments": [
             {"filename": a.get("filename"), "url": a.get("url"), "size": a.get("size")}
@@ -357,9 +380,15 @@ def _search_members(token: str, guild_id: str, query: str, limit: int = 20, **_k
 
 def _fetch_messages(
     token: str, channel_id: str, limit: int = 50,
-    before: Optional[str] = None, after: Optional[str] = None, **_kwargs: Any) -> str:
-    """``before``/``after`` are message snowflakes for reverse/forward pagination."""
+    before: Optional[str] = None, after: Optional[str] = None, message_id: Optional[str] = None,
+    **_kwargs: Any) -> str:
+    """``before``/``after`` are message snowflakes for reverse/forward pagination; ``message_id``
+    returns that one message instead of a page."""
     _validate_snowflake(channel_id, "channel_id")
+    if message_id:
+        _validate_snowflake(message_id, "message_id")
+        msg = _discord_request("GET", f"/channels/{channel_id}/messages/{message_id}", token)
+        return _listing("messages", [_message_summary(msg)])
     if before:
         _validate_snowflake(before, "before")
     if after:
@@ -455,7 +484,7 @@ _ACTION_MANIFEST = [
     ("list_roles", _list_roles, "(guild_id)", "roles sorted by position"),
     ("member_info", _member_info, "(guild_id, user_id)", "lookup a specific member"),
     ("search_members", _search_members, "(guild_id, query)", "find members by name prefix"),
-    ("fetch_messages", _fetch_messages, "(channel_id)", "recent messages; optional before/after snowflakes"),
+    ("fetch_messages", _fetch_messages, "(channel_id)", "recent messages; optional before/after snowflakes, or message_id for that one message"),
     ("list_pins", _list_pins, "(channel_id)", "pinned messages in a channel"),
     ("pin_message", _pin_message, "(channel_id, message_id)", "pin a message"),
     ("unpin_message", _unpin_message, "(channel_id, message_id)", "unpin a message"),

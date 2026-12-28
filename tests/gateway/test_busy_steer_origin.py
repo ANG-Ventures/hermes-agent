@@ -87,3 +87,34 @@ def test_origin_is_lossless_data_not_new_prompt_lines_or_a_guessed_target():
     assert rendered.endswith("\n\nrequest")
     assert runner._steer_text_with_origin("", event) == ""
     assert runner._steer_text_with_origin("  ", event) == "  "
+
+
+def _steered(**reply):
+    source = SessionSource(platform=Platform.DISCORD, chat_id="1571", thread_id="1571", chat_type="dm", user_id="7")
+    event = MessageEvent(text="fix this", source=source, message_id="1587", **reply)
+    rendered = GatewayRunner(config=GatewayConfig())._steer_text_with_origin(event.text, event)
+    normal = GatewayRunner._prepend_inbound_reply_context(event, source, event.text)
+    return json.loads(rendered.splitlines()[1]), rendered.split("\n\n", 1)[1], normal
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_a_steered_reply_carries_the_same_reply_block_as_a_turn_opening_one(own, monkeypatch):
+    """2026-12-28: a reply steered into a running turn arrived as bare text and the agent guessed what "this" was."""
+    monkeypatch.setattr("gateway.session._discord_tools_loaded", lambda: False)   # no triggering note in *normal*
+    origin, body, normal = _steered(
+        reply_to_message_id="1586", reply_to_text="line one\nthe relay drops", reply_to_is_own_message=own)
+    assert body == normal
+    assert body == f'[Replying to{" your previous message" if own else ""}: "line one\nthe relay drops"]\n\nfix this'
+    assert (origin["message_id"], origin["reply_to_message_id"]) == ("1587", "1586")
+
+
+def test_a_steered_message_that_is_no_reply_has_no_reply_block():
+    origin, body, _ = _steered()
+    assert body == "fix this"
+    assert "reply_to_message_id" not in origin
+
+
+def test_a_steered_reply_to_a_deleted_message_keeps_the_id_alone():
+    origin, body, _ = _steered(reply_to_message_id="1586", reply_to_text=None)
+    assert body == "fix this"
+    assert origin["reply_to_message_id"] == "1586"
