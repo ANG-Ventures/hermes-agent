@@ -1601,6 +1601,8 @@ lcm:
 
 Once a day LCM checks its search index for damage. It checks a private copy, so nobody waits for the database: in memory up to 64 MB, above that a file-system clone (APFS, XFS, Btrfs), which shares its data with the original. Where the file system cannot clone (ext4), or less than a tenth of the database's size is free, a larger database is not checked: `/lcm doctor` then says `unchecked` and why. Without clones, `/lcm doctor repair` still checks it by hand, in place, which blocks writes to it meanwhile.
 
+A damaged index is rebuilt (by `/lcm doctor repair apply`, or at start when its tables are broken) as a second index beside the old one, about 0.1 seconds of write lock at a time, so saves go on. That needs free space of half the database's size and at least 1 GB; with less, the old index is kept and the repair says so. If Hermes stops during a rebuild, a later start goes on with it.
+
 Plugin engines are **never auto-activated** — you must explicitly set `context.engine` to the plugin name. Available engines can be browsed and selected via `hermes plugins` → Provider Plugins → Context Engine.
 
 See [Memory Providers](./features/memory-providers.md) for the analogous single-select system for memory plugins.
