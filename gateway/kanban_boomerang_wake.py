@@ -2532,7 +2532,7 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
         ok = await wake_queue.send_part(runner, entry, part, fail, handled=handled, arrived=PART_TURN in done,
                                         turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
         if fail.get("not_allowed"):   # the card's home is a worker's now
-            await wake_queue.drop_handback(state, entry, fail["not_allowed"])
+            await wake_queue.drop_refused_handback(state, entry, fail["not_allowed"])
             return sent
         if not ok:
             failures[part] = fail

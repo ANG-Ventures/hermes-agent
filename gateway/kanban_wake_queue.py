@@ -536,7 +536,7 @@ async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, ha
         ah._SEND_FAILURE.reset(token)
 
 
-async def drop_handback(state: Any, handback: dict, reason: str) -> None:
+async def drop_refused_handback(state: Any, handback: dict, reason: str) -> None:
     """A pending handback nobody may get any more: a comment on its card, then the row goes."""
     claim = await asyncio.to_thread(state.get_claim, handback.get("claim_key") or "") or {}
     await asyncio.to_thread(_drop_comment, {"row": handback.get("kind"), "wake_text": handback.get("turn"), **claim,
