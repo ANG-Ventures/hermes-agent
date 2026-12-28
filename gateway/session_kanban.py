@@ -213,6 +213,7 @@ def bind_worker_context(frame):
     if isinstance(expires, int) and claimed[1]:
         env['HERMES_KANBAN_CLAIM_TTL_SECONDS'] = str(max(1, expires - int(claimed[1])))
     _watch_submitter(Path(context['db']), context['run_id'])
+    env['HERMES_KANBAN_OWNER_PID'] = str(os.getpid())
     os.environ.update(env)
     os.chdir(context['workspace'])
 

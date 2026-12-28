@@ -336,7 +336,7 @@ def test_local_spawn_and_second_dispatch_do_not_bundle(board):
     assert set(_attachments(board, tid)) == before
 
 
-def test_pool_worker_reads_the_bundle_through_attachment_read(board, monkeypatch):
+def test_pool_worker_reads_the_bundle_through_attachment_read(board, monkeypatch, kanban_worker):
     """The read path a pool worker uses (kanban_attachment_read over the board connection) returns the bytes."""
     _set_policy(board, "on")
     tid, task = _card(board, f"Read {board['spec']}")

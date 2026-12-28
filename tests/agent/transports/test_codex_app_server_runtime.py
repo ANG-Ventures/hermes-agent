@@ -16,7 +16,7 @@ from hermes_cli.runtime_provider import (
     _maybe_apply_codex_app_server_runtime,
 )
 
-pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
 
 
 class TestMaybeApplyCodexAppServerRuntime:

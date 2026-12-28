@@ -5188,13 +5188,14 @@ def check_home_session(
     # Execution lane: a dispatched worker always owns the card it was spawned
     # for. The assignee match lives below, on :func:`_actor_profiles` (session
     # owner over env profile), not on the raw env profile (FleetReview #1074).
-    if (os.environ.get("HERMES_KANBAN_TASK") or "").strip() == task_id:
+    from agent.delegation_context import owned_kanban_task
+    worker_tid = owned_kanban_task()
+    if worker_tid and worker_tid == task_id:
         return None
     # ...and the cards it fanned out: item 1 stamps a worker's children with
     # the HUMAN home, so without this the guard refuses a worker on its own
     # fan-out (link/assign/promote/archive...). Unrelated cards that merely
     # share that home stay foreign.
-    worker_tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     if worker_tid and _worker_owns_card(
         conn, task_id, worker_tid, actor.session_ids
     ):

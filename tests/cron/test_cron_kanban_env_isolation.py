@@ -33,7 +33,7 @@ import threading
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
 
 
 @pytest.fixture(autouse=True)

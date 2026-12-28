@@ -805,7 +805,7 @@ def _non_owner_lifecycle_refusal(args: argparse.Namespace) -> Optional[str]:
         f"this process inherited worker env for {ambient} but does not hold "
         f"its owner grant; only the dispatcher's worker may "
         f"{args.kanban_action} that card (run it from a shell without the "
-        f"worker env to act as an operator)"
+        f"worker env to act as an operator). For a hand-started worker use hermes chat --kanban-worker."
     )
 
 

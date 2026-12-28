@@ -34,7 +34,7 @@ def home(tmp_path, monkeypatch):
     root.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_OWNER_PID"):
+    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
         monkeypatch.delenv(var, raising=False)
     kb.init_db()
     return root
@@ -64,7 +64,7 @@ def _cli(*argv) -> int:
 @pytest.mark.parametrize("verb, refused", [("complete", "cannot complete"),
                                            ("request-review", "cannot request review for")],
                          ids=["complete", "request-review"])
-def test_handoff_citing_an_old_head_is_refused_by_name(home, monkeypatch, capsys, verb, refused):
+def test_handoff_citing_an_old_head_is_refused_by_name(home, monkeypatch, capsys, verb, refused, kanban_worker):
     monkeypatch.setattr(hh, "_CACHE", {})
     monkeypatch.setattr(hh, "_default_reader", lambda: (
         lambda repo, number: {"state": "open", "head": HEAD, "commits": [OLD, HEAD]}))

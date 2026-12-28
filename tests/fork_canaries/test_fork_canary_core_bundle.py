@@ -57,11 +57,10 @@ def _model_sees(toolsets):
 
 
 @pytest.mark.parametrize("tool", FORK_CORE_TOOLS)
-def test_a_session_on_a_platform_bundle_is_offered_the_fork_tool(tool, open_gates, monkeypatch):
+def test_a_session_on_a_platform_bundle_is_offered_the_fork_tool(tool, open_gates, monkeypatch, kanban_worker):
     # RED if the merged _HERMES_CORE_TOOLS lacks the name: nothing else puts it in a bundle.
     if tool == "browser_lease_release":  # offered to a dispatched kanban worker only
         monkeypatch.setenv("HERMES_KANBAN_TASK", "t_canary01")
-        monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
     for bundle in ("hermes-cli", "hermes-discord", "hermes-telegram"):
         assert tool in _model_sees([bundle]), f"{bundle}: the model is no longer offered {tool}"
 

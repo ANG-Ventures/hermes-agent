@@ -225,7 +225,7 @@ def test_kanban_edit_updates_documented_task_fields(kanban_home):
     assert any(event.kind == "priority_set" for event in events)
 
 
-def test_worker_link_preserves_foreign_child_rules(kanban_home, monkeypatch):
+def test_worker_link_preserves_foreign_child_rules(kanban_home, monkeypatch, kanban_worker):
     with kbc.connect_closing() as conn:
         worker = kb.create_task(conn, title="worker")
         assert kb.claim_task(conn, worker, claimer="worker") is not None
