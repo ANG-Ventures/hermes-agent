@@ -248,3 +248,29 @@ def test_the_loopback_guard_does_not_depend_on_the_table(registry, home):
                  "claude-duet", "openai-elr", "gemini-elr"):
         with pytest.raises(rh.LoopbackLaneRefused):
             rh.require_loopback_lane("https://relay.example.com/v1", name)
+
+
+@pytest.mark.parametrize("url", ["https://relay.example.com/v1", "http://10.0.0.7:18899/v1"])
+def test_a_table_only_pool_may_dial_only_this_machine(registry, home, monkeypatch, url):
+    """It gets headers and a receipt by name, so it takes the guard of the pools that always had them."""
+    _add_pool(home, monkeypatch, ["session_affinity", "lane_header", "seat_receipt"])
+    with pytest.raises(rh.LoopbackLaneRefused, match=_NEW):
+        rh.require_loopback_lane(url, _NEW)
+    assert rh.require_loopback_lane(_DIALS[_NEW], _NEW) == _NEW
+    assert rh.require_loopback_lane(url, "claude-dplx-7") == ""      # a pin may dial its own box
+
+
+@pytest.mark.parametrize("name,seat", [("claude-epr", "credit:sub-vps-7"), ("claude-elr", "credit:sub-vps-7"),
+                                       ("claude-apr", "sub-vps-7"), ("openrouter", None)])
+def test_a_non_streaming_messages_call_keeps_the_receipt(registry, name, seat):
+    from agent import chat_completion_helpers as cch
+
+    def create(api_kwargs, *, client, on_response=None):
+        if on_response:
+            on_response(SimpleNamespace(headers={"x-pool-served-by": seat or "sub-vps-7"}))
+        return SimpleNamespace()
+
+    agent = SimpleNamespace(provider=name, api_mode="anthropic_messages", _anthropic_messages_create=create,
+                            _capture_anthropic_response_headers=lambda response: None)
+    reply = cch._dispatch_nonstreaming_api_request(agent, {}, make_client=lambda *a, **k: object())
+    assert (getattr(reply, "pool_headers", None) or {}).get("x-pool-served-by") == seat
