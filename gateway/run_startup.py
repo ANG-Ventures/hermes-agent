@@ -19,6 +19,7 @@ from contextvars import copy_context
 from functools import partial
 from pathlib import Path
 from agent.i18n import t
+from gateway import owner_reach
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
 from gateway.inbound_reply_context import record_replayed_cron, recording_cron_delivery
@@ -2093,10 +2094,8 @@ class GatewayStartupMixin:
         # queues until every synthetic resume turn has finished.
         self._startup_restore_in_progress = True
         with suppress(Exception):
-            logger.warning(
-                "PHASE=startup_restore_gate_flip state=armed caller=start timeout=%.3fs",
-                _startup_restore_drain_timeout_secs(),
-            )
+            logger.warning("PHASE=startup_restore_gate_flip state=armed caller=start timeout=%.3fs",
+                           _startup_restore_drain_timeout_secs())
         # Reset the queue BEFORE loading the spool: the loader claims (deletes) the spool files.
         self._startup_restore_queue = []
         self._startup_restore_tasks = []
@@ -2120,6 +2119,7 @@ class GatewayStartupMixin:
         startup_retryable_errors: list[str] = []
         self._startup_parked_platforms = False  # fresh boot: no platform has failed yet
         self._startup_ownership_conflict = self._startup_secondary_retry_queued = False
+        await owner_reach.listen()
         (
             _aborted, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
         ) = await self._start_prefilter_platforms()

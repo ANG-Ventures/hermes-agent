@@ -27,10 +27,12 @@ from urllib.parse import unquote
 
 import pytest
 
+from gateway import owner_reach
 from gateway.config import PlatformConfig
 from gateway.platforms.event import MessageType
 
 from tests.gateway.test_matrix import _make_fake_mautrix
+from tests.gateway.test_owner_reach_inbox import InboxFleet
 
 BOT = "@bot:example.org"
 ALICE = "@alice:example.org"
@@ -1025,3 +1027,54 @@ async def test_reinvite_while_down_after_deferred_startup_is_joined(server, fake
     assert GROUP not in b._joined_rooms
     assert joins == [(GROUP, ALICE)]
     await b.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("he,cancels", [
+    ("joined long ago", False), ("joined long ago, first sync fails", False),
+    ("wrote while it was down", True), ("writes after the restart", True)])
+async def test_only_what_he_did_since_the_filing_cancels_an_ask_at_a_restart(
+        server, fake_mods, tmp_path, monkeypatch, he, cancels):
+    """The first /sync repeats old state of every room, so its events count from when they were sent."""
+    import plugins.platforms.matrix.adapter_sync as sync_mod
+    monkeypatch.setattr("gateway.status.runtime_status_pid_is_live", lambda state: state.get("alive", True))
+    fleet = InboxFleet(tmp_path)
+    monkeypatch.setattr(sync_mod, "time", types.SimpleNamespace(time=fleet.clock, monotonic=fleet.clock.monotonic))
+    joined = {"type": "m.room.member", "sender": ALICE, "state_key": ALICE, "content": {"membership": "join"},
+              "origin_server_ts": int(fleet.clock() * 1000)}
+    answer = server.sync
+
+    def sync(since):
+        data = answer(since)
+        if since is None:
+            data["rooms"]["join"][DM]["state"] = {"events": [joined]}
+        return data
+
+    def writes(at):
+        server.text(DM, "hi")
+        server.events[-1][2]["origin_server_ts"] = int(at * 1000)
+
+    monkeypatch.setattr(server, "sync", sync)
+    fleet.start()
+    await fleet.run(60)
+    fleet.file("A47")
+    await fleet.run(600)
+    if he == "wrote while it was down":
+        writes(fleet.clock() - 60)
+    reach = fleet.start()
+    reach.owner_ids = {"matrix": frozenset({ALICE})}
+    monkeypatch.setattr(owner_reach, "_active", reach)
+    if he.endswith("fails"):
+        server.sync_failures = [FakeMatrixError(502)]
+    adapter = await _run(fake_mods)
+    await fleet.run(60)
+    if he == "writes after the restart":
+        writes(0)  # by the homeserver's clock before the filing: what is new in the stream counts from now
+    await _sync_once(adapter)
+    await fleet.settle()
+    await fleet.run(3600)
+    await adapter.disconnect()
+    if cancels:
+        assert fleet.sent == [] and fleet.why() == ["owner event: matrix m.room.message on default"]
+    else:
+        assert fleet.sent == [("text", "A47"), ("call", "A47: Which disk?")]

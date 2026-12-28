@@ -21,7 +21,7 @@ from typing import Callable, ClassVar, Dict, List, Optional, Any, Literal, Named
 
 from .config import Platform, GatewayConfig, HomeChannel, session_isolation_flags
 from .whatsapp_identity import canonical_whatsapp_identifier
-from utils import atomic_replace
+from utils import atomic_replace, is_unrouted_base_url
 from agent.persistent_reasoning import is_persistent_config
 from gateway.session_detached import detached_route_of
 from gateway.session_identity import BROADCAST_DM_PLATFORMS, receiving_bridge_home, transport_profile_of
@@ -570,7 +570,7 @@ def sanitize_model_override(override: Optional[dict[str, Any]]) -> Optional[dict
         return None
     cleaned = {
         k: str(v) for k, v in override.items()
-        if k in PERSISTABLE_MODEL_OVERRIDE_KEYS and v not in (None, "")
+        if k in PERSISTABLE_MODEL_OVERRIDE_KEYS and v not in (None, "") and not (k == "base_url" and is_unrouted_base_url(v))
     }
     return cleaned or None
 

@@ -79,8 +79,11 @@ def test_a_steered_message_is_found_by_the_id_in_its_origin_header(store):
     _user(store, f'{STEER_ORIGIN_HEADER}\n{{"message_id": "77", "chat": 1}}\n\nhello')
     _user(store, "the prompt", display_kind="steer", api_content=f'{STEER_ORIGIN_HEADER}\n{{"message_id": 78, "chat": 1}}')
     _user(store, 'quoted {"message_id": "79"}')
+    first, second = (f'{STEER_ORIGIN_HEADER}\n{{"message_id": "{mid}"}}\n\nsee {{"message_id": "82"}}' for mid in ("80", "81"))
+    _user(store, f"[Mon 2026-12-28 01:47:42 PST] {first}\n{second}")  # a leftover turn: two steers, dated
     has = store.messages.has_steered_platform_message_id
-    assert [has(SID, mid) for mid in ("77", "78", "79", "7")] == [True, True, False, False]
+    assert [has(SID, mid) for mid in ("77", "78", "80", "81")] == [True] * 4
+    assert [has(SID, mid) for mid in ("79", "7", "82")] == [False] * 3
 
 
 def test_metadata_patches_land_with_the_write_they_ride_on(store):

@@ -801,7 +801,7 @@ def test_matrix_reports_everyone_named_in_a_sync(monkeypatch):
     from plugins.platforms.matrix.adapter_sync import MatrixIntakeMixin
     people, gaps = [], []
     adapter = MatrixIntakeMixin()
-    adapter.note_inbound = lambda user, kind: people.append((user, kind))
+    adapter.note_inbound = lambda user, kind, idle: people.append((user, kind))
     adapter.note_intake_gap = gaps.append
     adapter.note_sync({"rooms": {
         "join": {"!a": {
@@ -813,6 +813,22 @@ def test_matrix_reports_everyone_named_in_a_sync(monkeypatch):
     assert people == [("@a", "m.room.encrypted"), ("@b", "m.typing"), ("@c", "m.receipt"), ("@d", "m.room.member")]
     assert gaps == ["a Matrix sync was cut short"]
     adapter.note_sync({"next_batch": "s2"})
+
+
+def test_a_matrix_snapshot_dates_each_person_by_the_homeserver(monkeypatch):
+    from plugins.platforms.matrix import adapter_sync
+    monkeypatch.setattr(adapter_sync, "time", SimpleNamespace(time=lambda: 1000.0))
+    people, adapter = [], adapter_sync.MatrixIntakeMixin()
+    adapter.note_inbound = lambda user, kind, idle: people.append((user, idle))
+    rooms = {"join": {"!a": {
+        "state": {"events": [{"type": "m.room.member", "sender": "@old", "origin_server_ts": 100_000},
+                             {"type": "m.room.member", "sender": "@clock-ahead", "origin_server_ts": 1_005_000}]},
+        "ephemeral": {"events": [
+            {"type": "m.typing", "content": {"user_ids": ["@types"]}},
+            {"type": "m.receipt", "content": {"$e": {"m.read": {"@read": {"ts": 400_000}, "@undated": {}}}}}]}}},
+        "invite": {"!b": {"invite_state": {"events": [{"type": "m.room.member", "sender": "@invites"}]}}}}
+    adapter.note_sync({"rooms": rooms}, True)
+    assert people == [("@old", 900.0), ("@clock-ahead", 0.0), ("@types", 0.0), ("@read", 600.0)]
 
 
 @pytest.mark.parametrize("user,message,expected", [

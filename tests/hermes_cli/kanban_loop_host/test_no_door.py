@@ -10,7 +10,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_loop_host as loop_host
 
 from tests.hermes_cli.test_agent_start_line import load  # noqa: F401  (fixture)
-from tests.hermes_cli.test_kanban_loop_host import _profile, _provider, _switch, _table
+from tests.hermes_cli.test_kanban_loop_host import _held_dispatch, _profile, _provider, _switch, _table
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa: F401  (fixtures)
 
 pytestmark = pytest.mark.platforms("linux", "macos")
@@ -65,3 +65,34 @@ def test_a_card_no_pool_host_can_serve_says_so_when_made_and_when_woken(root, lo
     _table(root, "ci-box")
     _profile(root, config=_provider(key_env="RIG_KEY", base_url="http://127.0.0.1:7002/v1"), env="")
     assert "no login that can be sent to any pool host" in made("do a sixth")
+
+
+def test_a_provider_this_process_has_no_address_for_is_unreadable_never_port_1(root, load1, monkeypatch):
+    """t_c448fc53: 45 cards were held for "port 1 answers on none of" nine hosts whose relays all answered."""
+    _switch(root, monkeypatch, "ci-box")
+    _profile(root, config=_provider(key_env="RIG_KEY", base_url="http://127.0.0.1:1/unrouted-rig"))
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        res, spawned = _held_dispatch(conn)
+        code, stayed = loop_host.stays(conn, kb.get_task(conn, tid), "ci-box")
+    assert spawned == [] and code == "no_door"
+    assert res.placement_waits[tid] == ("no_loop_host (the door of its provider rig is unreadable: "
+                                        "this process has no address for it)")
+    assert "unreadable" in stayed and "port 1" not in stayed
+
+
+@pytest.mark.parametrize("path", ["v1", "unrouted-rig"])
+def test_a_reason_never_quotes_a_password_in_the_provider_url(root, load1, monkeypatch, path):
+    """The reason goes to the model (``kanban_create``'s ``placement``) and into board events."""
+    _switch(root, monkeypatch, "ci-box")
+    _profile(root, config=_provider(key_env="RIG_KEY", base_url=f"http://relay:fixture-password@127.0.0.1:1/{path}"))
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        res, _ = _held_dispatch(conn)
+        code, stayed = loop_host.stays(conn, kb.get_task(conn, tid), "ci-box")
+    assert code == "no_door" and "no_loop_host" in res.placement_waits[tid]
+    assert "fixture-password" not in res.placement_waits[tid] + stayed
+    # Only the plugin's own address means "no address": a configured port 1 is a port.
+    assert ("unreadable" in stayed) == (path == "unrouted-rig")

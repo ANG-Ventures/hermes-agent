@@ -70,6 +70,28 @@ def test_a_refused_verbs_last_line_is_its_refusal_not_the_deferred_receipt(
     assert refused["exit"] == 1 and refused["stdout"].splitlines()[-1] == "the verb's own line", refused
     assert ok["exit"] == 0 and ok["stdout"].splitlines()[-1] == DEFERRED_LINE, ok   # a write still says so
 
+
+def test_reclaim_workspaces_json_stdout_is_only_json_when_another_writer_moved_the_board(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    """t_686b6520: ``reclaim-workspaces --json`` keeps its flag in ``as_json``, so the receipt landed in the JSON lines
+    and the daily workspace reaper failed on it."""
+    from hermes_cli import kanban_reclaim as kr
+    _linear_home(tmp_path, monkeypatch, FakeLinear(), send="deferred")
+    card = _id(cli("create", eg.synthetic_text(1, 3), "--assignee", "lane-a", "--json"))
+    sweep, rows = kr.sweep, [{"card": "t_1", "outcome": "held"}]
+
+    def moved(conn, **kw):   # another process's write lands while the sweep runs
+        with contextlib.closing(kb.connect()) as other:
+            kb.add_comment(other, card, "someone", "note")
+        return [*sweep(conn, **kw), *rows]
+    monkeypatch.setattr(kr, "sweep", moved)
+    step = cli("reclaim-workspaces", "--dry-run", "--json")
+    assert step["exit"] == 0, step
+    assert [json.loads(line) for line in step["stdout"].splitlines()] == [
+        *rows, {"applied": False, "total": {"held": {"bytes": 0, "cards": 1}}}], step
+    assert DEFERRED_LINE in step["stderr"].splitlines(), step   # still said, beside the JSON
+
+
 def test_p1_fifty_deferred_verbs_make_no_requests_then_sync_in_two_batches(
         tmp_path, monkeypatch, all_assignees_spawnable):
     fake = FakeLinear()

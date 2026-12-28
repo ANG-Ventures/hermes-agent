@@ -23,6 +23,7 @@ from agent.subagents.batch import _resolve_async_session_key
 from agent.subagents.child_run import _register_child, _signal_child_stop
 from agent.subagents.dispatch_state import FailureNotices, child_state, drop_queued_child
 from approval import notify_lease
+from tools.delegate_tool_routing import unrouted_refusal
 from tools.delegation_store.spill import retry_busy_registry
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the caller
@@ -158,8 +159,10 @@ class ChildStarter:
 
     def complete(self, unit: dict[str, Any]) -> Optional[dict[str, Any]]:
         """Add to the unit's record what was unknown before its children were built: its restart intent and its live
-        callbacks. The refusal when its session was stopped or closed meanwhile, or the intent was refused; None when
-        the dispatch may go on. A refused unit is withdrawn by ``stop``."""
+        callbacks. The refusal when its session was stopped or closed meanwhile, the intent was refused, or its own
+        process could not start it; None when the dispatch may go on. A refused unit is withdrawn by ``stop``."""
+        if self._left and (unrouted := unrouted_refusal(unit["durable_spec"])):
+            return {"status": "rejected", "reason": "route_unavailable", "error": unrouted}
         if self._submit is None:
             return None
         return retry_busy_registry(lambda: self._complete_once(unit))

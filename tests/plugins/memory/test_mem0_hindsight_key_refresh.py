@@ -2,10 +2,12 @@
 
 import json
 import logging
+import threading
 
 import pytest
 
 from agent.redact import redact_sensitive_text
+from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from tests.plugins.memory.test_mem0_hindsight_backend import _call, _drain, make, stores  # noqa: F401
 
 
@@ -60,6 +62,31 @@ def test_the_refreshed_key_is_masked_like_the_first(gate, request, monkeypatch):
     _file(gate, hindsight_api_key=second)
     assert "error" not in _call(p, "mem0_search", query="NAS")
     assert second not in redact_sensitive_text(f"the value is {second} here", force=True)
+
+
+def test_a_save_thread_masks_the_new_key_for_its_own_profile(gate, request, monkeypatch, tmp_path):
+    """One gateway, started as profile A, serves profile B. B's save thread, which has no profile bound, meets the first 401."""
+    monkeypatch.setattr("agent.redact_vault_values._CREDENTIAL_REDACTION_VALUES", {})
+    first, second = "e2e" + "5c1d" * 15 + "f", "e2e" + "2b8e" * 15 + "s"
+    b = gate["home"]                       # where ``make`` writes mem0.json
+    a = tmp_path / "profile-a"
+    a.mkdir()
+    (b / "state").mkdir()
+    (b / "state" / "secret-guard-off").touch()   # the mask that reads mem0.json itself: here the registration alone counts
+    bound = set_hermes_home_override(b)
+    try:
+        p = request.getfixturevalue("make")("hindsight", hindsight_key_refresh=True, hindsight_api_key=first)
+        monkeypatch.setenv("HERMES_HOME", str(a))
+        gate["key"] = second
+        _file(gate, hindsight_api_key=second)
+        saver = threading.Thread(target=lambda: p._get_client().add([{"role": "user", "content": "the NAS is at .10"}]))
+        saver.start()
+        saver.join(30)
+        assert gate["sent"]() == [first, second]
+        assert second not in redact_sensitive_text(f"the value is {second} here", force=True)
+    finally:
+        reset_hermes_home_override(bound)
+    assert second in redact_sensitive_text(f"the value is {second} here", force=True)   # A does not have this key
 
 
 def test_one_retry_at_most_and_none_without_a_new_key(stores, make, gate):  # noqa: F811

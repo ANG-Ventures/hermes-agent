@@ -22,14 +22,15 @@ class _Typed(backend._Hindsight):
                 self.facts[k].update(state="valid", kind=None, successor=None, note=None)
             return 200, {"document_id": body["document_id"], "restored": back}
         note = body.get("note") or ""
-        if (set(body) - {"bank_id", "document_id", "fact_ids", "kind", "successor", "note"} or not 1 <= len(body["fact_ids"]) <= 500
+        if (set(body) - {"bank_id", "document_id", "fact_ids", "kind", "successor", "retired_by", "note"} or not 1 <= len(body["fact_ids"]) <= 500
                 or note.startswith("superseded_by:") or "[SCRUBBED]" in note or "[secret-scrubbed]" in note):
             return 400, {"detail": "malformed"}
         if missing := [i for i in body["fact_ids"] if i not in mine]:
             return 404, {"detail": f"Memory unit '{missing[0]}' not found in this document", "missing": missing}
         live = [i for i in body["fact_ids"] if mine[i]["state"] == "valid"]
         for i in live:
-            self.facts[i].update(state="invalidated", kind=body["kind"], successor=body.get("successor"), note=body.get("note"))
+            self.facts[i].update(state="invalidated", kind=body["kind"], successor=body.get("successor"), note=body.get("note"),
+                                 retired_by=body.get("retired_by"))
         return 200, {"document_id": body["document_id"], "retired": live, "unchanged": [i for i in body["fact_ids"] if i not in live]}
 
     def handle(self, method, path, body, params):
@@ -64,8 +65,18 @@ def test_a_restore_goes_by_the_type_and_not_by_the_reason_text(stores, make):
     assert out == {"tool": "memory_forget", "result": "restored", "id": "old", "facts": 2}
     assert hs.live("old") == ["a one", OLD] and hs.facts[two]["state"] == "invalidated"
     where = {"bank_id": "ace", "document_id": "old"}
-    assert _asked(hs) == [{**where, "fact_ids": [nas], "kind": "forgotten", "successor": new},
-                          {**where, "fact_ids": [one], "kind": "forgotten", "note": "moved"}, {**where, "restore": True}]
+    assert _asked(hs) == [{**where, "fact_ids": [nas], "kind": "forgotten", "successor": new, "retired_by": "apollo"},
+                          {**where, "fact_ids": [one], "kind": "forgotten", "note": "moved", "retired_by": "apollo"},
+                          {**where, "restore": True}]
+
+
+@pytest.mark.parametrize("agent, sent", [("daedalus-opus", "daedalus-opus"), ("two words", None), ("a" * 101, None)])
+def test_a_forget_carries_the_agents_name(stores, make, agent, sent):
+    """The route refuses the whole request for a name it does not take: then the forget goes without one."""
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "one\ntwo"})
+    assert _call(make("hindsight", agent_id=agent), "memory_forget", memory_id="d")["forgotten"] == 1
+    assert {f["retired_by"] for f in hs.facts.values()} == {sent} and hs.live("d") == []
 
 
 def test_the_route_is_asked_on_every_call(stores, make):
@@ -200,7 +211,8 @@ def test_a_correction_is_not_taken_back_fact_by_fact_from_a_store_that_is_down(s
     _breaks(hs, monkeypatch, SILENT)
     real = hs.handle
     monkeypatch.setattr(hs, "handle", lambda method, *a: (None, None) if method == "PATCH" else real(method, *a))
-    assert "hiding it failed" in p.remember(NEW, supersedes="what was typed")["not_retired"]
+    out = p.remember(NEW, supersedes="what was typed")
+    assert out["not_retired"].startswith("hiding it failed") and "old memory old may be partly hidden" in out["result"]
     assert _asked(hs)[1:] == ["PATCH"] and all(i in caplog.text for i in ids)
 
 

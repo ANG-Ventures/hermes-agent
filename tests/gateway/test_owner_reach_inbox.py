@@ -10,9 +10,12 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import owner_reach
-from gateway.config import Platform
+from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.owner_reach import CALL_AFTER_TEXT_S, TEXT_AFTER_S, TICK_S
-from tests.gateway.test_owner_reach import OWNER, Fleet
+from gateway.platforms.base import BasePlatformAdapter
+from gateway.run import GatewayRunner
+from tests.gateway.test_owner_reach import IDS, OWNER, Fleet
+from tests.waiting import async_wait_until
 
 NOT_ANSWERED = (6, "RESULT: NOT-ANSWERED")
 
@@ -108,6 +111,181 @@ async def test_what_ends_the_silence_stops_the_text_and_the_call(fleet, after, s
         (reach.dir / "OFF").touch()
     await fleet.run(2 * 3600)
     assert fleet.sent == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deaf", ["", "discord is retrying"])
+async def test_after_a_restart_an_open_ask_gets_a_new_silent_window(fleet, deaf):
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(600)
+    reach = fleet.start()
+    for _ in range(3 if deaf else 0):  # the platform is not back yet
+        fleet.clock.now += TICK_S
+        await reach.tick(deaf)
+    await fleet.run(TEXT_AFTER_S)
+    assert fleet.sent == [] and fleet.why() == []
+    await fleet.run(4 * TICK_S)
+    assert fleet.sent == [("text", "A47")]
+    await fleet.run(3600)
+    assert fleet.sent == [("text", "A47"), ("call", "A47: Which disk?")]
+
+
+@pytest.mark.asyncio
+async def test_his_message_after_the_restart_cancels(fleet):
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(600)
+    reach = await _listening(fleet)
+    reach.saw("discord", "message")
+    await fleet.run(3600)
+    assert fleet.sent == [] and fleet.why() == ["owner event: discord message on default"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contact,why", [
+    ("a hand call", "hand call since the question"),
+    ("his message", "owner event: discord message on default"),
+    ("his message before the restart", "owner event: discord message on default"),
+    ("his message on another gateway", "owner event: telegram message on aegis")])
+async def test_a_contact_between_the_filing_and_the_new_window_cancels(fleet, contact, why):
+    """While no process times the ask, nothing else records that he was reached or was there."""
+    reach, peer = await _listening(fleet), fleet.start("aegis")
+    await fleet.run(60)
+    fleet.file("A47")
+    await fleet.run(60)
+    reach.gap("reconnected")  # drops the ask as "unknown"
+    await fleet.run(60)
+    if contact == "his message before the restart":
+        reach.saw("discord", "message")
+        await fleet.run(60)
+    reach = fleet.start()
+    fleet.clock.now += TICK_S
+    await reach.tick("discord is retrying")
+    if contact == "a hand call":
+        fleet.door_row("call", "Something else?")
+    elif contact == "his message":
+        reach.saw("discord", "message")
+    elif contact == "his message on another gateway":
+        peer.saw("telegram", "message")
+    await fleet.settle()
+    fleet.clock.now += TICK_S
+    await reach.tick("discord is retrying")
+    await fleet.run(3600)
+    assert fleet.sent == [] and fleet.why()[1:] == [why]
+
+
+class _Discord(BasePlatformAdapter):
+    """Hears ``user_id`` type while the gateway is still connecting."""
+    intake_age = 0.0
+
+    def __init__(self, user_id):
+        super().__init__(PlatformConfig(enabled=True, token="***"), Platform.DISCORD)
+        self.user_id = user_id
+
+    async def connect(self, *, is_reconnect=False):
+        self.note_inbound(self.user_id, "typing_start")
+        return True
+
+    async def disconnect(self):
+        self._mark_disconnected()
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        raise NotImplementedError
+
+    async def get_chat_info(self, chat_id):
+        return {"id": chat_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_id,sent,why", [
+    (OWNER, [], ["owner event: discord typing_start on default"]),
+    ("somebody else", [("text", "A47"), ("call", "A47: Which disk?")], [])])
+async def test_what_he_does_while_the_gateway_connects_cancels(fleet, monkeypatch, user_id, sent, why):
+    """The real ``GatewayRunner.start()`` and ``watch()`` as the new process."""
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(600)
+    monkeypatch.setenv("HERMES_HOME", str(fleet.root))
+    monkeypatch.setattr(owner_reach, "_active", None)
+    monkeypatch.setattr(owner_reach, "configured_owner_ids", lambda: IDS)
+    monkeypatch.setattr(owner_reach, "OwnerReach", lambda *args, **kwargs: fleet.start())
+    runner = GatewayRunner(GatewayConfig(platforms={Platform.DISCORD: PlatformConfig(enabled=True, token="***")},
+                                         sessions_dir=fleet.root / "sessions"))
+    monkeypatch.setattr(runner, "_create_adapter", lambda *_: _Discord(user_id))
+    monkeypatch.setattr(runner, "_start_spawn_background_watchers", lambda: None)
+    assert await runner.start()
+    fleet.clock.now += TICK_S
+    watcher = asyncio.create_task(owner_reach.watch(runner))
+    try:
+        await async_wait_until(lambda: owner_reach._active and owner_reach._active._inbox_seen, timeout=30)
+        await fleet.run(3600)
+    finally:
+        watcher.cancel()
+        await runner.stop()
+    assert fleet.sent == sent and fleet.why() == why
+
+
+@pytest.mark.asyncio
+async def test_a_peer_that_heard_him_before_its_first_tick_still_counts(fleet):
+    """Its early beat must not read as "serves no platform of his", which would let the others send without it."""
+    await _listening(fleet)
+    peer = fleet.start("aegis")
+    peer.saw("telegram", "message")
+    await fleet.settle()
+    assert json.loads(peer._beat_path("aegis").read_text())["serves"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("beat", ["", "{}", '{"owner": {"at": 9e9, "platform": "discord", "kind": "message"}}'])
+async def test_a_last_beat_that_cannot_be_used_does_not_stop_the_start(fleet, beat):
+    path = fleet.root / "state/owner-reach/gateways/default.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(beat)
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert fleet.sent == [("text", "A47")]
+
+
+@pytest.mark.asyncio
+async def test_every_restart_starts_the_window_again(fleet):
+    """Also for an ask that an "unknown" had dropped."""
+    reach = await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(60)
+    reach.gap("reconnected")
+    await fleet.run(60)
+    assert [why.split(":")[0] for why in fleet.why()] == ["unknown"]
+    for _ in range(3):
+        fleet.start()
+        await fleet.run(600)
+    assert fleet.sent == []
+    await fleet.run(600)
+    assert fleet.sent == [("text", "A47")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end,sent", [("his message", []), ("a hand call", []), ("texted", ["A47"]),
+                                      ("died in the send", []), ("held back", ["A47"])])
+async def test_a_restart_times_only_what_was_neither_texted_nor_ended(fleet, end, sent):
+    reach = await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(60)
+    if end == "his message":
+        reach.saw("discord", "typing_start")
+    elif end == "a hand call":
+        fleet.door_row("call", "Something else?")
+    elif end != "texted":
+        reach._append("would_text", "inbox-A47", send="s1")
+        if end == "held back":  # just before the send, for a gateway that went quiet
+            reach._append("text_refused", "inbox-A47")
+    await fleet.run(TEXT_AFTER_S if end == "texted" else 60)
+    fleet.start()
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert [what for kind, what in fleet.sent if kind == "text"] == sent
+    await fleet.run(3600)
+    assert len(_calls(fleet)) == (end == "held back")
 
 
 @pytest.mark.asyncio

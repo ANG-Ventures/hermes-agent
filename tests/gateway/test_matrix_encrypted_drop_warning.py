@@ -92,7 +92,7 @@ class TestMatrixEncryptedDropWarning:
         adapter._closing = False
         adapter._client = client = self._cryptoless_client()
         seen = []
-        monkeypatch.setattr(adapter, "note_inbound", lambda user, kind: seen.append((user, kind)))
+        monkeypatch.setattr(adapter, "note_inbound", lambda user, kind, idle: seen.append((user, kind)))
         await adapter._absorb_sync(client, {"next_batch": "s1", "rooms": {"join": {"!enc:example.org": {
-            "timeline": {"events": [{"type": "m.room.encrypted", "event_id": "$e1", "sender": "@owner:example.org"}]}}}}})
+            "timeline": {"events": [{"type": "m.room.encrypted", "event_id": "$e1", "sender": "@owner:example.org"}]}}}}}, since="s0")
         assert seen == [("@owner:example.org", "m.room.encrypted")]
