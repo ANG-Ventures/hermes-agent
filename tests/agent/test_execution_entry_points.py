@@ -505,16 +505,19 @@ def test_a_switch_that_cannot_be_read_is_off(worker):
 @pytest.mark.parametrize("place", ["process", "delegate", "cron", "turn"])
 def test_an_unavailable_config_backend_is_off(worker, caplog, place, log_works):
     """``ConfigBackendUnavailable`` is a SystemExit, which ``except Exception`` lets through."""
+    from hermes_cli import record_switch
+
     _switch("off")
     expected = _PLACES[place](_answers)
     _switch("on")
     ex.enter_process(ex._UNKNOWN)  # the two answers differ
     worker.setenv("HERMES_CONFIG_BACKEND", "no_such_backend")
     if not log_works:
-        worker.setattr(dc._log, "warning", _boom)
+        for log in (record_switch._log, dc._log):  # the first line's failure is itself a fault dc would log
+            worker.setattr(log, "warning", _boom)
     assert _PLACES[place](_answers) == expected
     lines = [r.getMessage() for r in caplog.records]
-    assert len(lines) == log_works and all("records.executions could not be read" in line for line in lines)
+    assert len(lines) == log_works and all("(ConfigBackendUnavailable); every record switch reads off" in line for line in lines)
 
 
 def test_a_process_reads_the_switch_once_per_profile(clean, tmp_path):
