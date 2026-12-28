@@ -39,6 +39,7 @@ from tools.kanban_tools_schemas import (
 
 logger = logging.getLogger(__name__)
 klh = Module("hermes_cli.kanban_linear_holds")
+_kbn = Module("hermes_cli.kanban_db_notify")
 
 
 def _current_session_id() -> Optional[str]:
@@ -2119,8 +2120,7 @@ def resolve_notify_target_for_source(source: dict[str, Any], *,
     message_id = _s("message_id")
     notifier_profile = _s("profile")
     if not notifier_profile and session_id:
-        from hermes_cli.kanban_db_notify import owner_profile
-        notifier_profile = owner_profile(session_id)
+        notifier_profile = _kbn.owner_profile(session_id)
     if not notifier_profile:
         from hermes_cli.profiles import current_profile_name
         notifier_profile = current_profile_name("default")
@@ -2319,7 +2319,6 @@ def subscribe_calling_session(
             target = _redirect_excluded_chat(task_id, target)
             if target is None:
                 return False
-        from hermes_cli import kanban_db_notify as _kbn
         # Inheritance and explicit subscriptions already encode the delivery policy.
         # Auto-subscribe must not turn a passive destination into an agent wake; an
         # explicit ``wake=True`` (boomerang wake implies it) does, through the same

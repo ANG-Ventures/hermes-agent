@@ -451,8 +451,7 @@ def add_notify_sub(
     takeover: bool = False,
     preserve_live_owner: bool = False,
 ) -> str:
-    """Register a gateway source that wants terminal-state notifications
-    for ``task_id``. Idempotent on (task, platform, chat, thread).
+    """Subscribe a chat to a card's terminal-state notifications. Idempotent on (task, platform, chat, thread).
 
     One WAKER per card (t_74bf5296): a wake mode is granted only when no other
     row on the card holds one, or on a takeover (``takeover=True``, the
@@ -1342,7 +1341,7 @@ _NEW_CONVERSATION = "(a new one)"   # in a dry run only
 
 @dataclass(frozen=True)
 class CardHome:
-    kind: str    # conversation | operator | none
+    kind: str    # conversation | operator | none; "" = not recorded
     conversation_id: Optional[str] = None
     actor_id: Optional[str] = None
 
@@ -1494,11 +1493,10 @@ class HomeFiller:
                                  "WHERE id = ?", (task_id,)).fetchone()
         if row is None:
             return None, []
-        have = CardHome(row[1], row[2], row[3]) if row[1] else None
-        home = have
-        if have is None or self._repair:
+        have = home = CardHome(row[1] or "", row[2], row[3])
+        if not have.kind or self._repair:
             want = self._home(row[0])
-            home = want if have is None or self._stale(have, want) else have
+            home = want if not have.kind or self._stale(have, want) else have
         found: list[tuple[dict, Optional[str]]] = []
         lost: Optional[ConversationStoreUnavailable] = None
         try:
