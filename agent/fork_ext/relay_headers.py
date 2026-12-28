@@ -872,6 +872,14 @@ def loopback_openai_http_client(lane, base_url, **kwargs):
     return refuse_redirects(lane, openai, client)
 
 
+def gemini_elr_lane(base_url, provider=None) -> str:
+    """:func:`require_loopback_lane` for the auxiliary client and the metadata probes, gemini-elr only: the other lanes'
+    side paths are not guarded yet (t_8a7e6c81). ``""`` for any other route."""
+    if _loopback_lane(base_url, provider, None, False) != "gemini-elr":
+        return ""
+    return require_loopback_lane(base_url, provider)
+
+
 def _registered_origin(name) -> str:
     """The origin the registry names for ``name``: its provider profile, else its auth registry entry."""
     origin = _profile_origin(name)

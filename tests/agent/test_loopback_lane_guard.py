@@ -30,11 +30,12 @@ LANES = {
     "claude-duet": ("chat_completions", "CLAUDE_DUET_API_KEY", "CLAUDE_DUET_BASE_URL", "http://127.0.0.1:18824", "/v1"),
     "claude-elr": ("anthropic_messages", "CLAUDE_ELR_KEY", "CLAUDE_ELR_BASE_URL",
                    "http://127.0.0.1:18821", "/face/claude-elr/anthropic"),
+    "gemini-elr": ("chat_completions", "GEMINI_ELR_KEY", "GEMINI_ELR_BASE_URL", "http://127.0.0.1:18834", "/v1"),
     "claude-bpr": ("chat_completions", "CLAUDE_BPP_KEY", "CLAUDE_BPP_BASE_URL", "http://127.0.0.1:18811", "/v1"),
 }
 # Every pooled face of hermes-home's lane-names.json, plus the lanes above.
 ALL_LANES = sorted({*LANES, "claude-apr", "claude-alr", "claude-alrf", "claude-bhpr", "claude-btpr", "claude-btprf", "claude-dtlr", "claude-dtlrf",
-                    "claude-epr", "gemini-elr"})
+                    "claude-epr"})
 
 _CHAT = {"id": "x", "object": "chat.completion", "created": 0, "model": "m",
          "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
