@@ -967,7 +967,8 @@ def test_finished_oneshot_keeps_no_definition(live, monkeypatch, local, wedged):
         assert not rs.read_row(conn, J)
     assert bool(json.loads(live.read_text())["jobs"]) != local
     monkeypatch.setattr(rs, "overrides_mode", lambda: "both")
-    assert not cj.load_jobs() and not _file(live) and not _table(live, "job_local")
+    assert not cj.load_jobs() and not _file(live)
+    assert len(_table(live, "job_local")) == (not local), "kept only when it leaves jobs.json: the last copy here"
 
 
 @pytest.mark.parametrize("staged", [True, False])
@@ -1472,6 +1473,38 @@ def test_kill_at_the_journal_line_leaves_the_step_to_be_done_again(live, monkeyp
         assert step() is not None
     lines = [json.loads(line)["event"] for line in live.with_name("lifecycle.jsonl").read_text().splitlines()]
     assert lines == ["removed", "created"] and cj.get_job(J)
+
+
+@pytest.mark.parametrize("mode,definitions_only", [("0", "0"), ("0", "1"), ("both", "0"), ("both", "1")])
+def test_finished_job_put_back_in_the_file_can_be_cleared(live, monkeypatch, mode, definitions_only):
+    """f5f07fde187d: what the refusal tells people to do works, also after a load took the job out again."""
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    with rs.transaction(live.parent) as conn:
+        conn.execute("INSERT INTO job_retired(job_id, name, actor, at, reason) VALUES (?, 'k', 'x', '1', 'finished')", (K,))
+    _mode(monkeypatch, mode)
+    with pytest.raises(RuntimeError, match="only in git"):
+        cj.clear_retired_job(K, by="ace", why="w")
+    _write(live, _definition(J), _definition(K))
+    assert _due(live) == {J} and K not in _file(live)
+    assert cj.clear_retired_job(K, by="ace", why="w") == ["1"]
+    assert _due(live) == {J, K}
+
+
+def test_file_replaced_during_the_fold_is_not_overwritten(live, monkeypatch):
+    """307dd01bc6c4: the next load folds into the new file."""
+    _write(live, _definition(J), _definition(K, prompt="old"))
+    cj.pause_job(J, reason="r")
+    _mode(monkeypatch, "0")
+    real = cj._show_records
+
+    def replaced(*args):
+        monkeypatch.setattr(cj, "_show_records", real)
+        _write(live, _definition(J), _definition(K, prompt="newer"))
+        return real(*args)
+    monkeypatch.setattr(cj, "_show_records", replaced)
+    cj.load_jobs()
+    assert _file(live)[K]["prompt"] == "newer"
+    assert _due(live) == {K} and not _file(live)[J]["enabled"] and _file(live)[K]["prompt"] == "newer"
 
 
 def test_losing_local_text_with_a_lone_surrogate_is_journalled(live, monkeypatch):

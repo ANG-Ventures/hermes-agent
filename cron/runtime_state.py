@@ -1204,16 +1204,17 @@ def restore_records(conn: sqlite3.Connection, snap: Dict[str, Dict[str, List[tup
     mark_due(conn)
 
 
-def keep_definitions(conn: sqlite3.Connection, definitions: Dict[str, Dict[str, Any]], actor: str) -> None:
+def keep_definitions(conn: sqlite3.Connection, definitions: Dict[str, Dict[str, Any]], actor: str, *,
+                     finished: bool = False) -> None:
     """Store *definitions*. What a standing retirement keeps is never overwritten: a definition of that
-    job can only come from an older file. A one-shot the scheduler finished keeps none."""
+    job can only come from an older file. A one-shot the scheduler finished keeps none, except with *finished*."""
     now = datetime.now(timezone.utc).isoformat()
     for jid, definition in definitions.items():
         conn.execute("INSERT INTO job_local(job_id, definition_json, actor, at) SELECT ?,?,?,? WHERE NOT EXISTS"
-                     " (SELECT 1 FROM job_retired WHERE job_id=? AND cleared_at IS NULL AND reason='finished')"
+                     " (SELECT 1 FROM job_retired WHERE job_id=? AND cleared_at IS NULL AND reason='finished' AND NOT ?)"
                      " ON CONFLICT(job_id) DO UPDATE SET definition_json=excluded.definition_json, at=excluded.at"
                      f" WHERE job_id NOT IN {STANDING}",
-                     (jid, json.dumps(definition), actor, now, jid))  # ASCII: SQLite cannot hold a lone surrogate
+                     (jid, json.dumps(definition), actor, now, jid, finished))  # ASCII: SQLite cannot hold a lone surrogate
 
 
 def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str) -> None:

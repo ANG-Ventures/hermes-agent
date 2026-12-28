@@ -1903,7 +1903,7 @@ def load_jobs() -> list[dict[str, Any]]:
             # dropped the database between our two reads): retry consistently under the lock.
             with _jobs_lock():
                 return load_jobs()
-        jobs, pre_read_stamp = _show_records(jobs, file_jobs, unshown, pre_read_stamp)
+        jobs, pre_read_stamp = _show_records(jobs, file_jobs, unshown, pre_read_stamp, read_stamp)
     # Persist even an empty result, or an all-junk store repeats the repair on every tick.
     if repair:
         if not locked:
@@ -2430,19 +2430,22 @@ def _mirror_definitions(ids: Collection[str]) -> dict[str, dict[str, Any]]:
 
 
 def _show_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]], records: Optional[_rs.Records],
-                  stamp: Any) -> tuple[list[dict[str, Any]], Any]:
+                  stamp: Any, read_stamp: Any) -> tuple[list[dict[str, Any]], Any]:
     """Write the effective *jobs* to jobs.json when *records* are due (caller holds ``_jobs_lock``); mode ``0``
-    then drops the records the file shows. A retired job leaves *file_jobs* here, so its definition is kept first
-    (a finished one-shot keeps none, see ``keep_definitions``). Returns load_jobs' jobs and stamp. A section that
-    may not write leaves this to the next locked load."""
+    then drops the records the file shows. A retired job leaves *file_jobs* here, so its definition is kept first,
+    also a finished one-shot's: whoever put it back in the file may want to clear it. Returns load_jobs' jobs and
+    stamp. A section that may not write leaves this to the next locked load, as does a file rewritten since
+    *read_stamp*."""
     if records is None or not _runtime_write_allowed() or not _destructive_ok():
+        return jobs, stamp
+    if _jobs_file_stamp(_current_cron_store().jobs_file) != read_stamp:
         return jobs, stamp
     dropped = {str(j["id"]): _rs.strip_runtime(j) for j in file_jobs if str(j.get("id")) in records.standing}
     payload = [{k: v for k, v in job.items() if k != _rs.STALE_KEY} for job in jobs]
     try:
         if dropped:
             with _runtime_txn(lands=False) as conn:
-                _rs.keep_definitions(conn, dropped, _current_cron_store().jobs_file.name)
+                _rs.keep_definitions(conn, dropped, _current_cron_store().jobs_file.name, finished=True)
         _write_shown_file(payload, removed_ids=records.standing)
         ids = _rs.foldable(records, payload) if _record_mode() == "0" else set()
         for job in payload:  # the file's definition wins over a local one: journal what the fold then drops
