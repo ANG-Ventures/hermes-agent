@@ -555,7 +555,7 @@ def test_a_person_who_undoes_our_write_exactly_is_held_not_overwritten(b, stands
         return reply
     b.monkeypatch.setattr(b.fake, "_write_batch", then_undo)
     for _ in range(2):
-        assert b.sync()["exit"] == 3 and b.held == ["readback_mismatch"]
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
         assert (b.local[0], b.issue[0]) == (AGENT, OLD) and len(b.said()) == 1
     assert b.run("linear-release", b.card, "--stands", stands)["exit"] == 0 and b.sync()["exit"] == 0
     assert b.local[0] == b.issue[0] == title and b.held == [] and b.state == lo.CONFIRMED
@@ -569,7 +569,8 @@ def test_a_stale_read_back_loses_neither_text(b):
         b.monkeypatch.setattr(b.fake, "_Issue", lambda v: ({"issue": before}, None))
         return write(query, v)
     b.monkeypatch.setattr(b.fake, "_write_batch", then_stale)
-    assert b.sync()["exit"] == 3 and b.held == ["readback_mismatch"] and b.local == (AGENT, "alpha note", 40)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title priority local=40 linear=2"] \
+        and b.local == (AGENT, "alpha note", 40)
     b.monkeypatch.setattr(b.fake, "_write_batch", write)
     b.monkeypatch.setattr(b.fake, "_Issue", read)
     assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
@@ -1291,7 +1292,8 @@ def test_an_untaken_hold_stays_while_the_secret_stores_cannot_be_read(tmp_path, 
 
 
 def test_a_true_collision_does_not_end_by_itself(b):
-    """Both changed the title, so a later edit of the person's settles nothing, also when the first one was too long."""
+    """Both changed the title, so a later edit of the person's settles nothing, also when the first one was too long. One read
+    of all held cards looks whether both sides have the same by now."""
     b.edit("--title", AGENT, "--body", "alpha step")
     b.fake.person_edit(b.iid, title=LONG)
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
@@ -1299,7 +1301,8 @@ def test_a_true_collision_does_not_end_by_itself(b):
     assert step["exit"] == 2 and "Correct the title in Linear" in step["stderr"], step
     b.fake.person_edit(b.iid, title=HUMAN)
     n = len(b.fake.http)
-    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and b.fake.http[n:] == ["Viewer", "Issues"]
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and b.fake.http[n:] == [
+        "Viewer", "Issues", "ReadBatch"]
     assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0
     assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step") and b.state == lo.CONFIRMED
 
