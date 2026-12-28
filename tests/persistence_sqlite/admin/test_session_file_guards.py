@@ -168,6 +168,34 @@ def test_a_faithful_copy_of_the_file_folds_and_the_file_of_an_earlier_heat_does_
     assert _registry(scope_a, "one")[0] == "file" and not session_file.retired(path, "one")
 
 
+def test_an_older_copy_of_the_file_is_not_folded_over_what_a_later_version_brought_home(backend, scope_a):
+    """Prism de228b443075: a generation names a heat, and an older copy of the file has it too. Folded after a
+    later version had come home, it deleted that version's rows from ``state.db`` and answered ``folded``."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    path = session_file.path_for(_home(scope_a), "one")
+    older = path.read_bytes()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(INSERT, ("late", "u1"))
+        conn.commit()
+
+    def dies_once_home(step: str) -> None:
+        if step == "fold:2":
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        admin.fold_session("one", on_step=dies_once_home)
+    for side in ("-wal", "-shm"):
+        path.with_name(path.name + side).unlink(missing_ok=True)
+    path.write_bytes(older)  # a restore of the file as it was before the turn
+    held = _digests(scope_a)
+    with pytest.raises(SessionFileRefused, match="release one --discard-file") as refused:
+        admin.fold_session("one")
+    assert refused.value.reason == "stale" and _registry(scope_a, "one")[0] == "file" and _digests(scope_a) == held
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE content = 'late'").fetchone()[0] == 1
+
+
 # ── D: the one way out of a fold that refuses ──
 
 
@@ -198,6 +226,63 @@ def test_a_fold_that_refuses_names_the_release_that_takes_the_session_out(backen
     admin.sweep_session_files(now=time.time() + 10 * session_file.TRASH_KEEP_S)
     assert _trash(scope_a) == kept  # the only copy of what the file held: never swept
     with closing(sqlite3.connect(_home(scope_a) / "sessions" / ".trash" / kept[0])) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE content = 'only in the file'").fetchone()[0] == 1
+
+
+def test_a_row_written_at_home_while_a_fold_runs_is_not_deleted_by_it(backend, scope_a, monkeypatch):
+    """Prism 1945e4eab04d: in a store that lost its guards a row committed to ``state.db`` after the fold's first
+    look was taken as one the file no longer had, deleted, and the fold answered ``folded``."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    with closing(sqlite3.connect(session_file.path_for(_home(scope_a), "one"))) as conn:
+        conn.execute(INSERT, ("only in the file", "u1"))
+        conn.commit()
+    _drop_guards(scope_a)
+    write, writes = session_move._Fold.write, []
+
+    def written_at_home_first(self, step, **kwargs):
+        if not writes:  # after the fold's first look, before it reads what the file no longer has
+            seed_messages(backend.open(scope_a), "one", {"role": "user", "content": "written at home"})
+        writes.append(step)
+        return write(self, step, **kwargs)
+
+    monkeypatch.setattr(session_move._Fold, "write", written_at_home_first)
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.fold_session("one")
+    assert refused.value.reason == "home_written" and _registry(scope_a, "one")[0] == "file"
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE content = 'written at home'").fetchone()[0] == 1
+
+
+def test_a_release_that_stops_halfway_has_kept_the_file_and_is_run_again(backend, scope_a, monkeypatch):
+    """Prism 5f0a380ad971, f98c0abe6e46: the registry gave the session back first, so a release that stopped before
+    the file was put aside (no ``.trash/``, a kill) left the only copy of the file's rows where the sweep deletes
+    it, and no second release could keep it."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    path = session_file.path_for(_home(scope_a), "one")
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(INSERT, ("only in the file", "u1"))
+        conn.commit()
+    trash = _home(scope_a) / "sessions" / ".trash"
+    trash.rmdir()
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.release_session_file("one", discard_file=True)
+    assert refused.value.reason == "unprepared" and _registry(scope_a, "one")[0] == "file" and path.exists()
+    trash.mkdir()
+
+    def killed(*args, **kwargs):  # after the registry's statements, before their commit
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(session_move, "SessionFileRelease", killed)
+        admin.release_session_file("one", discard_file=True)
+    kept = _trash(scope_a)
+    assert _registry(scope_a, "one")[0] == "file" and len(kept) == 1 and kept[0].endswith(".released")
+    admin.sweep_session_files(now=time.time() + 10 * session_file.TRASH_KEEP_S)
+    assert _trash(scope_a) == kept
+    assert admin.release_session_file("one").rows == 3 and _registry(scope_a, "one") == (None, None)
+    with closing(sqlite3.connect(trash / kept[0])) as conn:
         assert conn.execute("SELECT COUNT(*) FROM messages WHERE content = 'only in the file'").fetchone()[0] == 1
 
 
@@ -434,6 +519,10 @@ def test_a_recovery_reads_the_registry_whatever_else_the_store_lost_and_keeps_th
     with closing(sqlite3.connect(store_for(scope_a))) as conn:
         positions = conn.execute("SELECT * FROM session_file_positions").fetchall()
         conn.execute("DROP TABLE session_id_blocks")
+        # Prism 88119500cab5: a damaged timestamp cell of the session's stale home rows, which the recovery rewrites.
+        conn.execute("INSERT INTO session_file_pass VALUES ('one')")
+        conn.execute("UPDATE messages SET timestamp = 5.49e+246 WHERE session_id = 'one'")
+        conn.execute("DELETE FROM session_file_pass")
         conn.commit()
     report = SQLiteStoreAdmin.recover_transcripts(store_for(scope_a), tmp_path / "recovered.db")
     assert report["complete"] is False and report["verification"]["sessions_in_files"] == ["one"]
@@ -446,6 +535,10 @@ def test_a_recovery_reads_the_registry_whatever_else_the_store_lost_and_keeps_th
     for side in ("-wal", "-shm"):
         store_for(scope_a).with_name(store_for(scope_a).name + side).unlink(missing_ok=True)
     admin = backend.open_profile_repair(scope_a, read_only=False)
-    assert admin.fold_session("one").status == "folded"
+    # Prism e166fad66551: the block of the file the registry still names is not handed to the next heat.
+    admin.heat_session("two")
+    with closing(sqlite3.connect(session_file.path_for(_home(scope_a), "two"))) as conn:
+        assert session_file.block_of(conn) > positions[0][-1]
+    assert admin.fold_session("one").status == "folded" and admin.fold_session("two").status == "folded"
     with closing(sqlite3.connect(store_for(scope_a))) as conn:
         assert conn.execute("SELECT COUNT(*) FROM messages WHERE content = 'only in the file'").fetchone()[0] == 1

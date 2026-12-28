@@ -171,12 +171,21 @@ class _Fold:
     def __init__(self, holder, file: sqlite3.Connection, session_id: str, path: Path) -> None:
         self.holder, self.file, self.session_id, self.path = holder, file, session_id, path
         self.generation = session_file.block_of(file)
+        self.version = file.execute("SELECT version FROM session_copy_clock").fetchone()[0]
         self.longest_hold_s, self.writes, self.rows = 0.0, 0, min(_FOLD_FEWEST_ROWS, FOLD_BATCH_ROWS)
 
     def named(self, conn: sqlite3.Connection) -> None:
         if _registered(conn, self.session_id) != self.generation:
             raise SessionFileRefused("state", f"the registry does not name {self.path} as the file of session "
                                               f"{self.session_id!r}; " + _WAY_OUT.format(self.session_id))
+        # A generation names a heat, not a version of its file: an older copy of the file (a restore) has it too,
+        # and applied it would take away the rows a later version already brought home.
+        copied = conn.execute("SELECT version FROM session_file_positions WHERE session_id = ?",
+                              (self.session_id,)).fetchone()[0]
+        if copied > self.version:
+            raise SessionFileRefused("stale", (
+                f"{self.path} is at version {self.version} and state.db was already brought up to version {copied} "
+                f"of that file: it is an older copy; " + _WAY_OUT.format(self.session_id)))
 
     def write(self, step: Callable[[sqlite3.Connection], T], *, passed: bool = True) -> T:
         def run(conn: sqlite3.Connection) -> T:
@@ -215,11 +224,19 @@ class _Fold:
         # written, so this refusal changes nothing.
         above = self.generation + SESSION_ID_BLOCK
         in_file = {row[0] for row in file.execute("SELECT id FROM messages WHERE session_id = ?", (session_id,))}
-        if written := sorted(row[0] for row in self.read("SELECT id FROM messages WHERE session_id = ?")
-                             if row[0] not in in_file and row[0] >= above):
-            raise SessionFileRefused("home_written", (
-                f"state.db holds {len(written)} message(s) of session {session_id!r} written after the session went "
-                f"to {self.path} (the first is {written[0]}); " + _WAY_OUT.format(session_id)))
+
+        def only_at_home() -> list[int]:
+            """The rows of the session the home file holds and the file does not: the fold's to delete, and
+            refused when one was written to the home file after the heat."""
+            found = sorted(row[0] for row in self.read("SELECT id FROM messages WHERE session_id = ?")
+                           if row[0] not in in_file)
+            if written := [row_id for row_id in found if row_id >= above]:
+                raise SessionFileRefused("home_written", (
+                    f"state.db holds {len(written)} message(s) of session {session_id!r} written after the session "
+                    f"went to {self.path} (the first is {written[0]}); " + _WAY_OUT.format(session_id)))
+            return found
+
+        only_at_home()
         columns = home._read_retrying_ioerr(lambda conn: _columns(conn, "messages"))
         names = [name for name in _columns(file, "messages") if name in columns]
         rest = [name for name in names if name != "id"]
@@ -257,7 +274,9 @@ class _Fold:
         while due:
             rows, due = due[:self.rows], due[self.rows:]
             changed += self.write(lambda conn, rows=rows: put(conn, rows))
-        gone = [row[0] for row in self.read("SELECT id FROM messages WHERE session_id = ?") if row[0] not in shown]
+        # Read again, and refused again: in a store that lost its triggers a row may have been written to the home
+        # file since the first look, and it is not the file's to delete.
+        gone = only_at_home()
         while ids := gone[:self.rows]:
             del gone[:self.rows]
             changed += self.write(lambda conn, ids=ids: sum(
@@ -533,10 +552,13 @@ def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
     """Give a session back to the home file, in ONE home transaction, with what the home file holds. Without
     ``discard_file`` only a session whose file is gone, or holds 0 bytes: what the file was given after the version
     the home file was brought up to is lost with the file. With ``discard_file`` also one whose file is there (the
-    way out of a fold that refuses): the file is kept in ``.trash/`` as ``.released`` and is never swept. With
-    ``dry_run`` nothing changes: the answer is what the release would leave, after the same refusals."""
+    way out of a fold that refuses): the file is kept in ``.trash/`` as ``.released`` and is never swept. It is put
+    there BEFORE the registry gives the session back, inside that transaction: a release that stops in between
+    (no ``.trash/``, a kill) leaves the file kept and the session registered, never a file the sweep may delete,
+    and the release is run again. With ``dry_run`` nothing changes: the answer is what the release would leave,
+    after the same refusals."""
     path = session_file.path_for(admin.db_path.parent, session_id)
-    aside: list[tuple[int, int, str]] = []
+    aside: list[tuple[int, int]] = []
     in_file = _file_ids(path, session_id)
 
     def give_back(conn: sqlite3.Connection) -> SessionFileRelease:
@@ -555,9 +577,12 @@ def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
                     f"{path.parent} is not on the volume the file of session {session_id!r} was made on, so the file "
                     "may be on a volume that is not mounted; nothing was changed. If this home was copied or restored "
                     "to another volume, `--discard-file` releases the session"))
-        aside[:] = [] if found is None else [(found.st_dev, found.st_ino, ".released" if found.st_size else "")]
+        aside[:] = [] if found is None or found.st_size else [(found.st_dev, found.st_ino)]
         ids = {row[0] for row in conn.execute("SELECT id FROM messages WHERE session_id = ?", (session_id,))}
         if not dry_run:
+            if found is not None and found.st_size:
+                logger.error("the file of session %s is kept as %s", session_id,
+                             session_file.to_trash(path, suffix=".released"))
             conn.execute("UPDATE sessions SET file_state = NULL WHERE id = ?", (session_id,))
             conn.execute("DELETE FROM session_file_positions WHERE session_id = ?", (session_id,))
         return SessionFileRelease(
@@ -570,8 +595,8 @@ def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
         if dry_run:
             return holder._read_retrying_ioerr(give_back)
         released = holder._execute_write(give_back)
-        if aside:  # the registry row went first; only that file, and only while no new heat has registered one
-            _put_aside(holder, session_id, path, aside[0], suffix=aside[0][2])
+        if aside:  # a file that holds nothing: only that file, and only while no new heat has registered one
+            _put_aside(holder, session_id, path, aside[0])
     logger.error("session %s was given back to state.db without its file %s: what the file held after version %s is lost",
                  session_id, path, released.version)
     return released

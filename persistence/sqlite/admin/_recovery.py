@@ -1290,13 +1290,12 @@ def _recover_session_database_output(
                     progress_cb=progress_cb, source_rows=inspection["tables"][table].get("rows"),
                 )
             orphan_cleanup = _cleanup_partial_orphans(destination_conn) if allow_partial else None
-            if copy_report["session_id_blocks"]["status"] != "missing":
-                with _immediate_transaction(destination_conn):
-                    session_blocks.keep_counter_above(destination_conn)
+            # Before the guards: its timestamp repair rewrites rows, those of a session in a file among them.
+            derived_metadata = _finalize_derived_metadata(destination_conn)
             if "file_state" in _table_columns(destination_conn, "sessions"):
                 with _immediate_transaction(destination_conn):
+                    session_blocks.keep_counter_above(destination_conn)
                     add_session_file_home(destination_conn)
-            derived_metadata = _finalize_derived_metadata(destination_conn)
         finally:
             source_conn.close()
             if destination_conn is not None:
