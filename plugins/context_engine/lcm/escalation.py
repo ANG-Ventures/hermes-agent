@@ -768,9 +768,11 @@ def _invoke_summary_llm_chain(
     accepts_result: Callable[[str], bool] | None = None,
     segment_key: str | None = None,
     refused_routes: list[str] | None = None,
+    truncated_routes: list[str] | None = None,
 ) -> Optional[str]:
     chain = _summary_model_chain(model, fallback_models)
     refused = refused_routes if refused_routes is not None else []
+    truncated = truncated_routes if truncated_routes is not None else []
     # (configured model alias, pinned fallback_chain route or None)
     candidates: list[tuple[str, dict | None]] = [(m, None) for m in chain]
     skipped = 0
@@ -874,6 +876,7 @@ def _invoke_summary_llm_chain(
             continue
         except SummaryTruncatedError as exc:
             logger.warning("LCM summary outcome=truncated model=%s; partial summary not stored: %s", label, exc)
+            truncated.append(label)
             continue
         except SummaryRelayDrainingError as exc:
             # Not a route failure: no breaker tick. Another chain model may
@@ -1176,6 +1179,7 @@ def summarize_with_escalation(
         text, focus_topic=focus_topic, custom_instructions=custom_instructions
     )
     refused_routes: list[str] = []
+    truncated_routes: list[str] = []
     # Level 1: detailed summary
     l1_prompt = _build_l1_prompt(text, token_budget, depth,
                                  focus_topic=focus_topic,
@@ -1191,6 +1195,7 @@ def summarize_with_escalation(
         accepts_result=lambda result: count_tokens(result) < source_tokens,
         segment_key=segment_key,
         refused_routes=refused_routes,
+        truncated_routes=truncated_routes,
     )
 
     if l1_result:
@@ -1213,6 +1218,7 @@ def summarize_with_escalation(
         accepts_result=lambda result: count_tokens(result) < source_tokens,
         segment_key=segment_key,
         refused_routes=refused_routes,
+        truncated_routes=truncated_routes,
     )
 
     if l2_result:
@@ -1221,7 +1227,7 @@ def summarize_with_escalation(
 
     # Level 3: deterministic truncation — guaranteed convergence
     l3_result = _deterministic_truncate(text, l3_truncate_tokens)
-    if refused_routes:
+    if refused_routes and not truncated_routes:  # a route that was cut off did not refuse
         logger.warning(
             "LCM summary_unavailable session=%s: every route refused (%s); "
             "storing marker + deterministic excerpt",

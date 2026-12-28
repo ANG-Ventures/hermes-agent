@@ -136,7 +136,7 @@ def _build_dynamic_schema_overrides() -> dict:
     if per_turn := _get_max_subagents_per_turn():
         # The guard checks the count before it adds a call's tasks, so one call may pass the number.
         tasks["description"] += (
-            f" The limit per turn is {per_turn} spawned in total: once a turn has reached it, further spawns are refused."
+            f" Once a turn has spawned {per_turn} or more, further spawns in that turn are refused."
         )
     if independent_completions:
         tasks["items"] = {**tasks["items"], "required": ["goal", "group"]}

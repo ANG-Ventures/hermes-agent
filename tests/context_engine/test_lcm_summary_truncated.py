@@ -65,3 +65,21 @@ def test_reasoning_cut_off_before_any_summary_still_counts_against_the_route(sen
     breaker = SummaryCircuitBreaker(failure_threshold=1, cooldown_seconds=300)
     assert _run(circuit_breaker=breaker)[1] == 3
     assert not breaker.allows("m1")
+
+
+def test_a_fallback_that_was_cut_off_is_not_reported_as_a_refusal(send, monkeypatch):
+    """The marker and the page say every route refused; one that ran into the cap did not."""
+    pages = []
+    monkeypatch.setattr(escalation, "_send_summary_unavailable_page", pages.append)
+    send(lambda model, cap: _reply("", "content_filter") if model == "m1" else _reply(PARTIAL, "length"))
+    summary, level = _run(fallback_models=["m2"], session_id="s-mixed")
+    assert level == 3 and not summary.startswith(escalation.SUMMARY_UNAVAILABLE_MARKER) and not pages
+
+
+@pytest.mark.parametrize("wire", ["MAX_TOKENS", "max_tokens", "length"])
+def test_every_wire_spelling_of_the_cap_reaches_the_summarizers_as_length(wire):
+    from agent.auxiliary_client import _validate_llm_response
+
+    response = _validate_llm_response(_reply(PARTIAL, wire), "compression")
+    assert escalation._summary_cut_off(response)
+    assert _validate_llm_response(_reply("whole", "STOP"), "compression").choices[0].finish_reason == "stop"

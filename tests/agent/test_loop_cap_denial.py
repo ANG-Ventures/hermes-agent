@@ -56,7 +56,7 @@ def test_subagent_limits_in_the_description_are_the_ones_the_guard_applies(monke
             "tool_loop_guardrails": guardrails, "delegation": {"max_concurrent_children": 128}})
     tasks = _build_dynamic_schema_overrides()["parameters"]["properties"]["tasks"]
     assert tasks["maxItems"] == 128 and "up to 128 per call" in tasks["description"]
-    assert f"The limit per turn is {cap} spawned in total" in tasks["description"]
+    assert f"Once a turn has spawned {cap} or more, further spawns" in tasks["description"]
 
     ctl = ToolCallGuardrailController(ToolCallGuardrailConfig.from_mapping(guardrails))
     assert ctl.before_call("delegate_task", {"tasks": [{"goal": "g"}] * 128}).action == "allow"
@@ -69,7 +69,7 @@ def test_no_per_turn_limit_is_stated_when_the_cap_is_off(monkeypatch):
 
     monkeypatch.setattr("agent.subagents.config.load_config_readonly", lambda *a, **k: {
         "tool_loop_guardrails": {"loop_caps": {"max_subagents": 0}}})
-    assert "limit per turn" not in _build_dynamic_schema_overrides()["parameters"]["properties"]["tasks"]["description"]
+    assert "further spawns" not in _build_dynamic_schema_overrides()["parameters"]["properties"]["tasks"]["description"]
 
 
 def test_run_conversation_continues_after_first_web_search_cap_denial():

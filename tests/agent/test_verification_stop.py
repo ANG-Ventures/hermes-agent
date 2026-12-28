@@ -69,6 +69,15 @@ def test_verify_on_stop_missing_value_defaults_off(clear_verify_env):
     assert verify_on_stop_enabled({"agent": {"verify_on_stop": "bogus"}}) is False
     assert verify_on_stop_enabled({}) is False
 
+def test_nudge_names_test_files_not_a_bare_pytest(tmp_path, monkeypatch):
+    """Same rule as the coding brief's Verify line: a bare ``pytest`` is a whole-suite run (t_beec42bd)."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    project = tmp_path / "p"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+    nudge = build_verify_on_stop_nudge(session_id="s1", changed_paths=[str(project / "app.py")])
+    assert nudge is not None and "`pytest <test files>`" in nudge and "`pytest`" not in nudge
+
 def test_nudge_checks_all_edited_workspaces(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     project_a = tmp_path / "a"
