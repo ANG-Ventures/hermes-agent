@@ -18,10 +18,10 @@ from typing import Any, Iterator, Optional
 
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.messages import (
-    _fold_display_orders, _key_display_rows, _list_display_rows, _multiple_live_uids, _reconcile_display_orders,
-    _write_display_columns,
+    _fold_display_orders, _key_display_rows, _multiple_live_uids, _reconcile_display_orders, _write_display_columns,
 )
 from persistence.sqlite.conversation._store.messages_sql import _DISPLAY_FOLD_COLUMNS, _DISPLAY_FOLD_ROWS, logger
+from persistence.sqlite.conversation._store.packed_read import _list_display_rows
 from persistence.sqlite.conversation._store.sql_common import _id_chunks, _in_one_read, _placeholders
 
 

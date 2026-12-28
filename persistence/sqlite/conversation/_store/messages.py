@@ -36,6 +36,7 @@ from persistence.sqlite.conversation._store.uid_projection import UidGroups, res
 from persistence.sqlite.conversation._store.uid_carry import (
     _carry_uid_timestamps, _new_occurrence_slot, recover_legacy_carry_uids, legacy_display_copies,
     link_legacy_display_copies, snapshot_display_links)
+from persistence.sqlite.conversation._store.packed_read import PACKED_ROWS, _list_display_rows, packed_batch
 from persistence.sqlite.conversation._store.replayed_user import ReplayUserIndex
 from persistence.sqlite.conversation._store.core import REACTIONS_METADATA_KEY, _CONTENT_JSON_PREFIX, _CONVERSATION_ROW_COLUMNS, _readable_columns
 from persistence.sqlite.conversation._store.identity import (
@@ -45,7 +46,7 @@ from persistence.sqlite.conversation._store.identity import (
 from persistence.sqlite.conversation._store.messages_sql import (
     ACTIVE_CLONES_SQL, ACTIVE_USER_ROW_BY_UID_SQL, DISPLAY_VISIBLE_SQL, _ACTIVE_IDS_SQL, _ARCHIVE_ACTIVE_SQL, _BUMP_GENERATION_SQL, _DELETE_COMPRESSION_LOCK_SQL,
     _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
-    _DISPLAY_FOLD_COLUMNS, _DISPLAY_FOLD_ROWS, _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _RECONCILE_KEY_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
+    _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _PRESCAN_COLUMNS, _RECONCILE_KEY_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TIMESTAMP_EPS, _TURN_LEASE_ROW_SQL,
     _coerce_timestamp, _lineage_rows_sql, _max_active_timestamp, _min_timestamp, _parse_tool_calls, _scrub_surrogates, _stale_holder,
     _stamp_compaction_summary_timestamps, _tool_calls_count, _tool_calls_len, logger,
@@ -1362,21 +1363,30 @@ def _prescan_display_identities(holder: StoreHolder, session_id: str) -> dict[in
     Left out, so the transaction reads them whole: rows without a stored value, steer rows (keyed on
     ``api_content``, which the trigger does not watch) and rows that restate another message.
     Best-effort: a failed read returns what it has and the transaction recomputes the rest."""
+    def identities(rows) -> dict[int, tuple[bytes, bytes]]:
+        return {row["id"]: (stored, _display_identity(_display_dedupe_key(holder, row))) for row in rows
+                if (stored := row["display_identity"]) is not None and row["display_kind"] != STEER_DISPLAY_KIND
+                and not row["_compressed_summary"] and not _restated_uids(row)}
+
     found: dict[int, tuple[bytes, bytes]] = {}
     last_id = 0
+    select = f"SELECT {', '.join(_PRESCAN_COLUMNS)} FROM messages"
+    batch_sql = (f"{select} INDEXED BY idx_messages_session_id WHERE session_id = ? AND id > ? "
+                 f"AND (active = 1 OR compacted = 1) ORDER BY id LIMIT {PACKED_ROWS}")
     try:
         while True:
-            rows = holder._read_all(
-                f"SELECT {_RECONCILE_KEY_COLUMNS}, display_identity, message_uid, absorbed_message_uids, "
-                "_compressed_summary FROM messages INDEXED BY idx_messages_session_id "
-                "WHERE session_id = ? AND id > ? AND (active = 1 OR compacted = 1) ORDER BY id LIMIT 1000",
-                (session_id, last_id))
+            after = last_id
+            rows = holder._read_retrying_ioerr(
+                lambda conn: packed_batch(conn, _PRESCAN_COLUMNS, batch_sql, (session_id, after)))
             if not rows:
                 return found
-            for row in rows:
-                if (stored := row["display_identity"]) is not None and row["display_kind"] != STEER_DISPLAY_KIND \
-                        and not row["_compressed_summary"] and not _restated_uids(row):
-                    found[row["id"]] = (stored, _display_identity(_display_dedupe_key(holder, row)))
+            batch = identities(rows)
+            # A hash that matches the stored one proves the packed text exact; any other row is read again, plain.
+            drifted = [row_id for row_id, (stored, identity) in batch.items() if stored != identity]
+            found.update((row_id, batch[row_id]) for row_id in batch.keys() - set(drifted))
+            for chunk in _id_chunks(drifted):
+                found.update(identities(holder._read_all(
+                    f"{select} WHERE id IN ({_placeholders(chunk)})", tuple(chunk))))
             last_id = rows[-1]["id"]
     except sqlite3.Error as exc:
         logger.debug("display-identity prescan for %s stopped early: %s", session_id, exc)
@@ -1397,20 +1407,6 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str,
     updates = _fold_display_orders(
         listing, _key_display_rows(holder, conn, listing, prescan or {}), _multiple_live_uids(conn, session_id))
     _write_display_columns(conn, updates)
-
-
-def _list_display_rows(conn, session_id: str, after: int = 0) -> list[Any]:
-    """The rows above id *after* a re-fold reads (visible rows and removed steers), by id, without bodies."""
-    listing: list[Any] = []
-    while True:
-        batch = conn.execute(
-            f"SELECT {_DISPLAY_FOLD_COLUMNS} FROM messages INDEXED BY idx_messages_session_id "
-            f"WHERE session_id = ? AND id > ? AND {_DISPLAY_FOLD_ROWS} ORDER BY id LIMIT 1000",
-            (session_id, after)).fetchall()
-        if not batch:
-            return listing
-        listing.extend(batch)
-        after = batch[-1]["id"]
 
 
 def _key_display_rows(holder: StoreHolder, conn, listing: list[Any],
