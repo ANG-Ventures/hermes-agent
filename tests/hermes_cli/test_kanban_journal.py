@@ -35,7 +35,9 @@ def test_append_writes_one_json_line_per_mutation(journal_env):
     assert kanban_journal.append("b1", "t_a", "commented", {"author": "ace"}) is True
 
     path = jdir / "b1.jsonl"
-    lines = path.read_text(encoding="utf-8").strip().splitlines()
+    lines = path.read_text(encoding="utf-8").split("\n")
+    assert lines[::2] == ["", "", ""]       # a write starts with a newline: it ends what a torn write left
+    lines = lines[1::2]
     assert len(lines) == 2
     first = json.loads(lines[0])
     assert first["board"] == "b1"
@@ -83,9 +85,8 @@ def test_reader_skips_a_torn_trailing_line(journal_env):
     path = jdir / "b1.jsonl"
     with path.open("a", encoding="utf-8") as fh:
         fh.write('{"ts": 1.0, "kind": "trunc')  # torn, no newline
-    entries = list(kanban_journal.read_entries("b1"))
-    assert len(entries) == 1
-    assert entries[0]["payload"] == {"n": 1}
+    kanban_journal.append("b1", "t_a", "created", {"n": 2})     # it does not run into the next line
+    assert [e["payload"] for e in kanban_journal.read_entries("b1")] == [{"n": 1}, {"n": 2}]
 
 
 def test_reader_gives_the_commit_order_and_leaves_older_lines_in_place(journal_env):
@@ -133,7 +134,7 @@ def test_append_is_concurrency_safe(journal_env):
     for t in threads:
         t.join()
     assert not errors
-    lines = (jdir / "b1.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    lines = [line for line in (jdir / "b1.jsonl").read_text(encoding="utf-8").splitlines() if line]
     assert len(lines) == 100
     for line in lines:
         json.loads(line)  # every line is whole

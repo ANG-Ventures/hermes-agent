@@ -21,9 +21,11 @@ Design constraints, each learned from the incident:
   took the whole kanban directory; a journal inside it would have died with the
   data it was meant to protect.
 * **Append-only, one JSON line per mutation, fsync'd.** No rewrite path, no
-  truncation, no compaction in the write path. A partially-written trailing
-  line is expected after a crash and is skipped by the reader rather than
-  treated as corruption.
+  truncation, no compaction in the write path. A junk line is the first part of
+  a record whose write was cut short, by a crash or by a disk that took only a
+  part of it; the reader skips it. After a short write the whole record follows
+  further down. Every write starts with a newline, so the torn part never runs
+  into the next record, whichever process writes that one. Hence the blank lines.
 * **The journal carries the PAYLOAD, not just the event kind.** ``task_events``
   already records that a comment happened (author + length); it does not record
   the body. Journaling events alone would have preserved the metadata of the
@@ -143,7 +145,7 @@ class OpenJournal:
         lines, self._lines = self._lines, []
         if not lines:
             return True
-        data, done, lost = b"".join(lines), 0, 0
+        count, stuck = len(lines), False
         try:
             if self._fd is None:
                 path = journal_path(self.board)
@@ -152,19 +154,22 @@ class OpenJournal:
                 # whole lines rather than overwriting each other. The kanban CLI,
                 # the gateway and the dispatcher are all separate processes.
                 self._fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            while done < len(data):     # a write may take only a part, on a nearly full disk for one
-                taken = os.write(self._fd, data[done:])
-                if not taken:
-                    raise OSError(errno.EIO, "the journal file takes no more bytes")
-                done += taken
+            while lines:
+                # The disk may take only a part. Never write just the rest: another process's line can be behind the
+                # torn record by now. That record is written again, whole.
+                data = b"\n" + b"".join(lines)
+                taken = os.write(self._fd, data)
+                whole = data.count(b"\n", 1, taken + 1)     # + 1: the next write's newline can end the last one
+                if stuck and not whole:
+                    raise OSError(errno.EIO, "the journal file takes no whole line")
+                lines, stuck = lines[whole:], not whole
         except (OSError, ValueError) as exc:
-            lost = data.count(b"\n", done)
-            _note_failure(exc, lost)
-        if lost < len(lines):
+            _note_failure(exc, len(lines))
+        if len(lines) < count:
             with _stats_lock:
-                _stats["written"] += len(lines) - lost
+                _stats["written"] += count - len(lines)
                 _stats["last_write"] = time.time()
-        return not lost
+        return not lines
 
     def close(self) -> None:
         fd, self._fd = self._fd, None
@@ -251,9 +256,10 @@ def _note_failure(exc: BaseException, lost: int = 0) -> None:
 
 def read_entries(board: Optional[str], *, since: float = 0.0) -> Iterator[dict]:
     """Yield journal records for ``board``, oldest first: in ``seq`` order, which is the commit order. A record
-    without a ``seq`` (older code wrote it) keeps its place in the file.
+    without a ``seq`` (older code wrote it) keeps its place in the file, and so does one that got there more than
+    60 s after its commit (``_REORDER_NS``): sorting those too would mean holding the whole file.
 
-    A truncated trailing line -- the expected shape after a crash mid-write --
+    A torn line -- the expected shape after a crash mid-write or a short write --
     is skipped, not raised on. Anything else malformed is skipped too: a
     replay tool must be able to recover everything that IS readable rather
     than refusing the whole file over one bad byte.

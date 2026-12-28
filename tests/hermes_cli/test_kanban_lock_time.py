@@ -308,25 +308,33 @@ def test_a_caught_savepoint_rollback_drops_its_lines_only(board, journal_fds):
     assert [name for name, _ in journal_fds] == ["open", "fsync", "close"]      # still one per transaction
 
 
-@pytest.mark.requires_wal
-@pytest.mark.parametrize("full", [False, True])
-def test_a_short_write_loses_no_line_or_says_how_many(board, monkeypatch, caplog, full):
-    """The disk takes the first line only; then the rest, or no more (a full disk)."""
-    conn, tid = board
-    path, calls, real = kanban_journal.journal_path(kb._journal_board_slug(conn)), [], os.write
-    before, health = len(_entries(conn)), kanban_journal.journal_health()
+def _cut_first_write(monkeypatch, path, cut, then=lambda: None, full=False):
+    """The disk takes ``cut(data)`` bytes of the first write to ``path``, then ``then`` runs; ``full``: no more after."""
+    calls, real = [], os.write
 
     def write(fd, data):
         if os.fstat(fd).st_ino != path.stat().st_ino:
             return real(fd, data)
         calls.append(data)
         if len(calls) == 1:
-            return real(fd, data[:data.index(b"\n") + 1])
+            taken = real(fd, data[:cut(data)])
+            then()
+            return taken
         if full:
             raise OSError(errno.ENOSPC, "No space left on device")
         return real(fd, data)
 
     monkeypatch.setattr(os, "write", write)
+
+
+@pytest.mark.requires_wal
+@pytest.mark.parametrize("full", [False, True])
+def test_a_short_write_loses_no_line_or_says_how_many(board, monkeypatch, caplog, full):
+    """The disk takes the first line and a part of the second; then the rest, or no more (a full disk)."""
+    conn, tid = board
+    before, health = len(_entries(conn)), kanban_journal.journal_health()
+    _cut_first_write(monkeypatch, kanban_journal.journal_path(kb._journal_board_slug(conn)),
+                     lambda data: data.index(b"\n", 1) + 20, full=full)
     with kb.write_txn(conn):
         for kind in ("one", "two", "three"):
             kb._journal_append(conn, tid, kind, {})
@@ -334,6 +342,30 @@ def test_a_short_write_loses_no_line_or_says_how_many(board, monkeypatch, caplog
     assert [e["kind"] for e in _entries(conn)[before:]] == ["one", "two", "three"][:3 - lost]
     assert (now["written"] - health["written"], now["failed"] - health["failed"]) == (3 - lost, lost)
     assert ("2 line(s) lost" in caplog.text) == full
+
+
+@pytest.mark.parametrize("left", [1, 2, 60, 10**6], ids=["no-newline", "no-brace", "inside", "nothing"])
+def test_a_line_that_lands_behind_a_torn_one_is_kept_and_so_is_the_torn_one(board, monkeypatch, left):
+    """``left``: how many bytes of the record the disk did not take before another process wrote its line."""
+    conn, _ = board
+    slug = kb._journal_board_slug(conn)
+    before = len(_entries(conn))
+    other = kanban_journal.OpenJournal(slug)
+    kanban_journal.append(slug, "t_b", "theirs", {}, into=other)
+    _cut_first_write(monkeypatch, kanban_journal.journal_path(slug), lambda data: max(0, len(data) - left), other)
+    assert kanban_journal.append(slug, "t_a", "ours", {"body": "x" * 80})
+    assert sorted(e["kind"] for e in _entries(conn)[before:]) == ["ours", "theirs"]
+
+
+def test_a_disk_that_takes_no_whole_line_ends_the_write(board, monkeypatch):
+    conn, _ = board
+    slug, real = kb._journal_board_slug(conn), os.write
+    before = len(_entries(conn))
+    monkeypatch.setattr(os, "write", lambda fd, data: real(fd, data[:9]))
+    assert kanban_journal.append(slug, "t_a", "lost", {}) is False
+    monkeypatch.setattr(os, "write", real)
+    assert kanban_journal.append(slug, "t_a", "next", {})
+    assert [e["kind"] for e in _entries(conn)[before:]] == ["next"]
 
 
 @pytest.mark.requires_wal
@@ -364,8 +396,8 @@ def test_another_writer_gets_the_lock_while_the_journal_write_is_stuck(board, mo
     finally:
         go_on.set()
         thread.join(60)
-    in_file = kanban_journal.journal_path(kb._journal_board_slug(conn)).read_text().splitlines()[-2:]
-    assert [json.loads(line)["kind"] for line in in_file] == ["second", "first"]
+    in_file = kanban_journal.journal_path(kb._journal_board_slug(conn)).read_text().splitlines()
+    assert [json.loads(line)["kind"] for line in in_file if line][-2:] == ["second", "first"]
     assert [e["kind"] for e in _entries(conn)][-2:] == ["first", "second"]      # replay reads the commit order
 
 
