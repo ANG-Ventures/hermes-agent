@@ -3712,6 +3712,7 @@
       "tests/plugins/memory/test_mem0_readdress.py",
       "tests/plugins/memory/test_mem0_rerank_guard.py",
       "tests/plugins/memory/test_mem0_prefetch_current_turn.py",
+      "tests/plugins/memory/test_gbrain_note_text.py",
       "tests/plugins/memory/test_gbrain_recall_nonfinite_score.py",
       "tests/plugins/memory/test_gbrain_recall_score_scales.py",
       "tests/plugins/memory/test_mem0_capture_drain_crash_route.py",
@@ -3740,6 +3741,7 @@
       "plugins/memory/mem0/readdress.py",
       "plugins/memory/mem0/rerank_guard.py",
       "plugins/memory/mem0/temporal_parse.py",
+      "plugins/memory/mem0/turn_search.py",
       "plugins/memory/mem0/window.py"
     ],
     "why": "Upstream moved plugins/memory/mem0/__init__.py. The fork half (durable capture queue, secret scrub, recall gate, maintenance window) hangs off that file. Audit t_11272f83, id P02.",

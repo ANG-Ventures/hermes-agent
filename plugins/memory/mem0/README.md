@@ -342,6 +342,24 @@ Each prefix maps to a list of chat or thread ids; an empty list hides the pages 
 other shape (`null` too) turns the whole document leg off and logs one error per session. Absent or `{}`: no filter.
 Read when the provider is built, so a change needs a gateway restart.
 
+## Note text in recall (`mem0_gbrain.text_chars`, default 0 = names only)
+
+By default recall hands over a page's slug and title, never its text, and with `prefetch_on_current_turn` the names belong
+to the message before. An agent that does not open the page misses the answer. With `text_chars` above 0:
+
+- the turn's document block and the `docs` key of `memory_search` carry the passage gbrain matched (`text`), best hit
+  first, until `text_chars` characters are spent over all hits together. A passage that does not fit ends in `[cut]`;
+  later hits stay names only;
+- with `prefetch_on_current_turn: true` the documents are searched for this turn's own message, beside the memory
+  search and inside the same `prefetch_wait_s`. Not done by then: no document block, and one
+  `gbrain.turn_docs outcome=timeout` line. Nothing is searched after the turn. A message that starts like an order
+  ("fix ...", "send ...") still searches no documents.
+
+`private_slug_prefixes` applies first, so a hidden page gives no text either. The text goes to the model provider and stays
+in the chat's context like any recalled memory, so 3000 costs about 750 tokens per question. Measured with 16 questions
+on 12 made-up notes of about 2,300 characters per passage, answer present in the first message's block: 0 of 16 at 0,
+6 at 600, 11 at 1500, 15 at 3000 and at 4000. Read when the provider is built, so a change needs a gateway restart.
+
 ## OSS (Self-Hosted) Mode
 
 Run Mem0 locally with your own LLM, embedder, and vector store. This is the in-process SDK mode. To instead connect to a Mem0 server you run via Docker, see [Self-Hosted Dashboard (Server) Mode](#self-hosted-dashboard-server-mode) above.
@@ -488,7 +506,7 @@ its turn asks is used whatever its age. Every turn writes one `mem0.prefetch_wai
 (query hash and length, never its text). At most 4 such searches run at once per provider; a turn
 that finds them all busy starts none and injects nothing. A search worker ends 30 s after it
 started whatever the store does (its sockets are shut down then). Only the turn that waits moves
-the circuit breaker: a search nobody waited for changes nothing. The gbrain document block is
+the circuit breaker: a search nobody waited for changes nothing. Unless `mem0_gbrain.text_chars` is set, the gbrain document block is
 searched after the turn from that turn's message, kept for that (non-empty) session id only, never
 waited on, and labelled as matching an earlier message. A query over 4,000 characters is sent as
 its first and last 2,000. `prefetch_query_chars` (default 0 = off) makes the automatic lookup send only that many leading

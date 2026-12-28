@@ -42,6 +42,7 @@ from tools.registry import tool_error
 from .temporal_parse import created_at_in_window, parse_temporal_window
 from . import conclude_gate
 from . import gbrain_recall
+from .turn_search import _TurnSearch
 from . import history_hint, learned_date, owner_rule, save_text, tool_names
 from .rerank_guard import (
     RERANK_BUILTIN,
@@ -164,35 +165,6 @@ def _error_fields(exc: BaseException) -> str:
         e = e.__cause__ or e.__context__
         seen += 1
     return f"error={type(exc).__name__} status={status if status is not None else '-'}"
-
-
-class _TurnSearch:
-    """The handle on_turn_start() returns for one turn. The provider keeps no table of these:
-    the turn holds the handle and hands the SAME object to prefetch(turn_handle=...), which
-    consumes it once. A search is never found again by query, session id or turn number.
-
-    ``status`` is fixed at start: ``started`` (a worker is filling result/error/answered),
-    ``gated`` (``reason`` trivial|specificity), ``busy`` (the in-flight cap was full) or
-    ``breaker_open``. The worker never touches the breaker; only the consuming turn does."""
-
-    __slots__ = ("provider", "session_id", "query", "status", "reason", "started", "deadline",
-                 "done", "result", "error", "answered", "consumed", "late")
-
-    def __init__(self, provider: Any, session_id: str, query: str, wait_s: float,
-                 status: str = "started", reason: str = ""):
-        self.provider = provider
-        self.session_id = session_id   # read once, at turn start; never re-read at consume
-        self.query = query
-        self.status = status
-        self.reason = reason
-        self.started = time.monotonic()
-        self.deadline = self.started + wait_s
-        self.done = threading.Event()
-        self.result = ""
-        self.error: Optional[BaseException] = None
-        self.answered = False   # the store answered the /search
-        self.late = ""   # what the store answered from when its full answer would have missed the wait
-        self.consumed = False
 
 
 def _shut_socket(sock: Any) -> None:
@@ -2157,6 +2129,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._gbrain_missing_key_logged = True
                 logger.error("gbrain document leg off: %s", e)
             return []
+        text_chars = gbrain_recall.text_budget(cfg)
         try:
             rows = gbrain_recall.gbrain_search(
                 query,
@@ -2165,8 +2138,10 @@ class Mem0MemoryProvider(MemoryProvider):
                 deadline_s=float(deadline_s),
                 url=url,
                 creds_path=creds_path,
+                with_text=text_chars > 0,
             )
-            return gbrain_recall.visible(rows, self._gbrain_hidden, int(limit)) if self._gbrain_hidden else rows
+            rows = gbrain_recall.visible(rows, self._gbrain_hidden, int(limit)) if self._gbrain_hidden else rows
+            return gbrain_recall.fill_passages(rows, text_chars) if text_chars else rows
         except Exception as e:  # belt-and-suspenders; gbrain_search already swallows
             logger.debug("gbrain prefetch leg failed: %s", e)
             return []
@@ -2228,6 +2203,14 @@ class Mem0MemoryProvider(MemoryProvider):
                     handle.done.set()
         if handle.status != "started":
             self._log_turn_wait(handle, handle.status)
+        # Note text matched to an earlier message would answer the wrong question, so with text on
+        # the documents are searched for this message, inside the wait the turn already has.
+        cfg = self._gbrain_cfg
+        if (self._gbrain_prefetch_enabled and gbrain_recall.text_budget(cfg) and handle.status != "busy"
+                and gbrain_recall.is_lookup_intent(query, int(cfg.get("intent_min_tokens", 1)))):
+            handle.docs = gbrain_recall.TurnDocs(lambda: self._gbrain_pointers(
+                _cap_query(query), limit=int(cfg.get("prefetch_limit", 3)),
+                deadline_s=min(wait_s, float(cfg.get("total_deadline_s", 4.0)))), spawn_context_thread)
         return handle
 
     def _log_turn_wait(self, handle: "_TurnSearch", outcome: str, waited_s: float = 0.0,
@@ -2299,6 +2282,10 @@ class Mem0MemoryProvider(MemoryProvider):
                     if handle.answered:
                         self._recall_side()._record_success()
                     self._log_turn_wait(handle, "ok", waited, f" late={handle.late}" if handle.late else "")
+        mem0_block = f"## Mem0 Memory\n{mem0_text}" if mem0_text else ""
+        if handle.docs is not None:
+            return gbrain_recall.join_blocks(
+                mem0_block, handle.docs.block(handle.deadline) if handle.query == query else "")
         docs_block = ""
         if handle.session_id:
             with self._prefetch_lock:
@@ -2308,7 +2295,6 @@ class Mem0MemoryProvider(MemoryProvider):
         if docs_block:
             head, _, rest = docs_block.partition("\n")
             docs_block = f"{head}\n{_DOCS_PREVIOUS_LABEL}" + (f"\n{rest}" if rest else "")
-        mem0_block = f"## Mem0 Memory\n{mem0_text}" if mem0_text else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
     def prefetch(self, query: str, *, session_id: str = "", turn_handle: Any = None) -> str:
@@ -2455,8 +2441,8 @@ class Mem0MemoryProvider(MemoryProvider):
         # turn only warms the document leg from this message, for the next turn to use unwaited.
         current = self._prefetch_current_turn
         if current:
-            if not self._gbrain_prefetch_enabled:
-                return
+            if not self._gbrain_prefetch_enabled or gbrain_recall.text_budget(self._gbrain_cfg):
+                return  # off, or searched at turn start (text_chars)
             sid = str(session_id or "")
             if not sid:  # a document block is kept for a named session only, never for ''/None
                 return
