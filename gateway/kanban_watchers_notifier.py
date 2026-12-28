@@ -13,7 +13,6 @@ import contextlib
 import itertools
 import re
 import socket
-import sqlite3
 import time
 from functools import lru_cache, partial
 from pathlib import Path
@@ -427,31 +426,59 @@ def _has_news(conn: Any, sub: dict) -> bool:
     return bool(_kbn().unseen_events_for_sub(conn, **_sub_key(sub), kinds=TERMINAL_KINDS)[1])
 
 
+# What a notifier call on the board's home waits for one board's write lock, per try; ``write_txn`` tries six times.
+# The asker stops waiting at ``kanban_coordinator.NOTIFY_S``, and an answer that comes later is lost with every board's
+# part in it. The board's own limit is 120 s, and writes on the live board have waited 94 s.
+_HOME_LOCK_WAIT_MS = 5_000
+
+
+class _HomeBoards:
+    """The boards one notifier call opens on the board's home, and the one place a board's failure stops. ANY failure
+    of one board (it will not open, it is corrupt, another writer holds it past the lock wait, a row does not decode)
+    costs that board's notices in this call; the answer for the other boards is still sent. Not ``KanbanBoardAway``:
+    a home that gave the board on answers nothing, and the asker counts that as silence."""
+
+    def __init__(self, stack: contextlib.ExitStack) -> None:
+        self._stack, self._conns, self.failed = stack, {}, set()
+
+    def open(self, slug: str) -> Any:
+        if slug not in self._conns:
+            conn = self._stack.enter_context(contextlib.closing(_kbc().connect(board=slug)))
+            wait_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            conn.execute(f"PRAGMA busy_timeout={min(wait_ms, _HOME_LOCK_WAIT_MS)}")
+            self._conns[slug] = conn
+        return self._conns[slug]
+
+    @contextlib.contextmanager
+    def only(self, slug: str):
+        from hermes_cli.kanban_coordinator import KanbanBoardAway
+        try:
+            yield
+        except KanbanBoardAway:
+            raise
+        except Exception as exc:  # health: allow BLE001 -- any failure of one board costs that board only
+            self.failed.add(slug)
+            logger.warning("kanban notifier: board %s left out of this answer, the next tick asks again: %s", slug, exc)
+
+
 def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> list[dict]:
     """On the board's home: the subscriptions of ``profiles`` that have unseen events (``news``) or a claim nobody
     settled, as ``{board, sub, news}``. Nothing is claimed: the asking gateway first drops those it has no adapter for.
     ``gc_days`` runs the stale-sub sweep."""
     from hermes_cli import kanban_db as kb
     out: list[dict] = []
-    with _pin_first():
+    with _pin_first(), contextlib.ExitStack() as stack:
+        boards = _HomeBoards(stack)
         for slug in _board_slugs_once(kb):
-            try:
-                with contextlib.closing(_kbc().connect(board=slug)) as conn:
-                    if gc_days:
-                        _kbn().purge_stale_done_notify_subs(conn, max_age_days=gc_days)
-                    for sub in _kbn().list_notify_subs(conn, notifier_profiles=set(profiles), include_unowned=include_unowned):
-                        news = _has_news(conn, sub)
-                        if news or sub.get("open_claim"):
-                            out.append({"board": slug, "sub": sub, "news": news})
-            except (*_BOARD_FAULTS, _kbc().KanbanDbCorruptError) as exc:    # one board that will not open or read: the other boards still answer
-                logger.warning("kanban notifier: board %s skipped, its subscriptions are not listed: %s", slug, exc)
+            with boards.only(slug):
+                conn = boards.open(slug)
+                if gc_days:
+                    _kbn().purge_stale_done_notify_subs(conn, max_age_days=gc_days)
+                for sub in _kbn().list_notify_subs(conn, notifier_profiles=set(profiles), include_unowned=include_unowned):
+                    news = _has_news(conn, sub)
+                    if news or sub.get("open_claim"):
+                        out.append({"board": slug, "sub": sub, "news": news})
     return out
-
-
-# One board of the board's home that will not open or write. Its subscriptions wait for the next tick; the answer
-# for the other boards still goes back to the asker. Not ``KanbanBoardAway``: a home that gave the board on answers
-# nothing, and the asker counts that as silence.
-_BOARD_FAULTS = (sqlite3.Error, OSError)
 
 
 def home_claim(items: list) -> list[dict]:
@@ -461,20 +488,18 @@ def home_claim(items: list) -> list[dict]:
     from hermes_cli import kanban_db as kb
     out: list[dict] = []
     with _pin_first(), contextlib.ExitStack() as stack:
-        conns: dict = {}
+        boards = _HomeBoards(stack)
         for i, item in enumerate(items):
             board = item["board"]
+            if board in boards.failed:
+                continue
             key = {k: item[k] for k in ("task_id", "platform", "chat_id", "thread_id")}
             how = item.get("how", {})
-            try:
-                if board not in conns:
-                    conns[board] = stack.enter_context(contextlib.closing(_kbc().connect(board=board)))
+            events, task = None, None
+            with boards.only(board):        # a claim that was made still reaches the asker, with or without its card
                 old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
-                    conns[board], **key, kinds=TERMINAL_KINDS, **how)
-                task = kb.get_task(conns[board], item["task_id"]) if events else None
-            except (*_BOARD_FAULTS, _kbc().KanbanDbCorruptError) as exc:    # the claims already made must still reach the asker
-                logger.warning("kanban notifier: claim skipped for %s on board %s: %s", item["task_id"], board, exc)
-                continue
+                    boards.open(board), **key, kinds=TERMINAL_KINDS, **how)
+                task = kb.get_task(boards.open(board), item["task_id"]) if events else None
             if events:
                 out.append({"i": i, "old_cursor": old_cursor, "cursor": cursor, "events": [asdict(ev) for ev in events],
                             "claim": _kbn().claim_text(old_cursor, cursor, how.get("stamp")),

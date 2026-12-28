@@ -1117,6 +1117,70 @@ def test_one_board_that_will_not_open_does_not_stop_the_list_of_the_other_boards
     assert [(item["board"], item["sub"]["task_id"]) for item in kwn.home_pending(["default"], True)] == [("default", task)]
 
 
+def _handoff_on_board(board: str) -> str:
+    from hermes_cli import kanban_db_notify as kbn
+    kb.create_board(board, name=board)
+    with kbc.connect_closing(board=board) as conn:
+        task = kb.create_task(conn, title=f"made on {board}", assignee="alpha")
+        kbn.add_notify_sub(conn, task_id=task, platform="discord", chat_id="c1", notifier_profile="default")
+        kb.claim_task(conn, task)
+        assert kb.request_review(conn, task, summary="PR ready", expected_run_id=kb.get_task(conn, task).current_run_id)
+    return task
+
+
+def _claim_items(*placed) -> list:
+    return [{"board": board, "task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": None}
+            for board, task in placed]
+
+
+def _claims_tried(monkeypatch) -> list:
+    """Every claim the home tries, as ``(card, ms that claim waits for the board's write lock per try)``."""
+    from hermes_cli import kanban_db_notify as kbn
+    tried, claim = [], kbn.claim_unseen_events_for_sub
+
+    def recorded(conn, **kw):
+        tried.append((kw["task_id"], conn.execute("PRAGMA busy_timeout").fetchone()[0]))
+        return claim(conn, **kw)
+    monkeypatch.setattr(kbn, "claim_unseen_events_for_sub", recorded)
+    return tried
+
+
+def test_a_corrupt_a_busy_and_an_unreadable_board_each_cost_their_own_notices_only(hosts, monkeypatch):
+    from gateway import kanban_watchers_notifier as kwn
+    monkeypatch.setenv("HERMES_KANBAN_BUSY_TIMEOUT_MS", "50")
+    _board_on_b_stale_copy_on_a(hosts)
+    healthy = _review_handoff_on_b(hosts)
+    corrupt, garbled = _handoff_on_board("broken"), _handoff_on_board("garbled")
+    busy_1, busy_2 = _handoff_on_board("busy"), _handoff_on_board("busy")
+    with kbc.connect_closing(board="garbled") as conn:
+        conn.execute("UPDATE kanban_notify_subs SET last_event_id = 'bad'")
+    _one_board_will_not_open(monkeypatch, kbc.KanbanDbCorruptError(Path("broken/kanban.db"), None, "integrity check failed"))
+    monkeypatch.setattr(kwn, "_board_slugs_once", lambda _kb: iter(["broken", "garbled", "busy", "default"]))
+    tried = _claims_tried(monkeypatch)
+    with contextlib.closing(kbc.connect(board="busy")) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        listed = kwn.home_pending(["default"], True)
+        got = kwn.home_claim(_claim_items(("broken", corrupt), ("garbled", garbled), ("busy", busy_1),
+                                          ("busy", busy_2), ("default", healthy)))
+        writer.execute("ROLLBACK")
+    # a reader is not kept out by the writer: the busy board is listed, and it is its claim that waits
+    assert sorted((item["board"], item["sub"]["task_id"]) for item in listed) == sorted(
+        [("busy", busy_1), ("busy", busy_2), ("default", healthy)])
+    assert [(row["i"], [ev["kind"] for ev in row["events"]]) for row in got] == [(4, ["review_requested"])]
+    assert [task for task, _wait in tried] == [garbled, busy_1, healthy]       # the busy board is not waited for twice
+    later = kwn.home_claim(_claim_items(("busy", busy_1), ("busy", busy_2)))
+    assert [row["i"] for row in later] == [0, 1]                               # the writer is done: nothing was lost
+
+
+def test_a_claim_gives_up_on_a_boards_lock_before_the_asker_stops_waiting(hosts, monkeypatch):
+    from gateway import kanban_watchers_notifier as kwn
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    tried = _claims_tried(monkeypatch)
+    assert [row["i"] for row in kwn.home_claim(_claim_items(("default", task)))] == [0]
+    assert tried[0][1] * (kbc._BUSY_MAX_RETRIES + 1) < kco.NOTIFY_S * 1000
+
+
 @_TICKS
 @pytest.mark.parametrize("hangs", [False, True])
 def test_a_home_that_stops_answering_is_reported_once_paged_once_and_named_when_it_is_back(
