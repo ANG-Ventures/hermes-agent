@@ -1,5 +1,5 @@
 {
-  "_comment": "Shared cases for parse_ref(text, provider) -> ModelRef(lane, kind, name, window). The same bytes live in both repos that carry the parser. expect is the parts, or \"error\" for a ValueError. Slot cases say only that the name IS a slot, never which id it serves.",
+  "_comment": "Shared cases for parse_ref(text, provider) -> ModelRef(lane, kind, name, window). The same bytes live in both repos that carry the parser. expect is the parts, or \"error\" for a ValueError. Slot cases say only that the name IS a slot, never which id it serves. same_served rows bring their own slot map: a and b are [text, provider], expect is same_served(a, b).",
   "cases": [
     {"text": "sol", "provider": null, "expect": {"lane": null, "kind": "slot", "name": "sol", "window": null}},
     {"text": "grok-fast", "provider": null, "expect": {"lane": null, "kind": "slot", "name": "grok-fast", "window": null}},
@@ -14,6 +14,9 @@
     {"text": "cpa/sol", "provider": "cpa", "expect": {"lane": "cpa", "kind": "slot", "name": "sol", "window": null}},
     {"text": "CPA/Sol", "provider": " Cpa ", "expect": {"lane": "cpa", "kind": "slot", "name": "sol", "window": null}},
     {"text": "cpa/no-such-model", "provider": null, "expect": {"lane": "cpa", "kind": "unknown", "name": "no-such-model", "window": null}},
+    {"text": "gemini-bridge/orchestrator-argon", "provider": null, "expect": {"lane": "gemini-bridge", "kind": "id", "name": "orchestrator-argon", "window": null}},
+    {"text": "Orchestrator-Argon", "provider": "gemini-bridge", "expect": {"lane": "gemini-bridge", "kind": "id", "name": "orchestrator-argon", "window": null}},
+    {"text": "gemini-bridge/orchestrator-xenon", "provider": null, "expect": {"lane": "gemini-bridge", "kind": "unknown", "name": "orchestrator-xenon", "window": null}},
     {"text": "openai-codex/gpt-6.2-sol", "provider": null, "expect": {"lane": "openai-codex", "kind": "id", "name": "gpt-6.2-sol", "window": null}},
     {"text": "openai-elr/gpt-6.2-sol", "provider": null, "expect": {"lane": "openai-elr", "kind": "id", "name": "gpt-6.2-sol", "window": null}},
     {"text": "xai-oauth/gpt-6.2-sol", "provider": null, "expect": {"lane": "xai-oauth", "kind": "id", "name": "gpt-6.2-sol", "window": null}},
@@ -136,5 +139,16 @@
     {"text": "claude-bridge-failover3/opus", "provider": null, "expect": {"lane": "claude-bridge-failover3", "kind": "slot", "name": "opus", "window": null}},
     {"text": "claude-bridge-fallback3/opus", "provider": null, "expect": {"lane": "claude-bridge-fallback3", "kind": "slot", "name": "opus", "window": null}},
     {"text": "claude-apx-3-cli/opus", "provider": null, "expect": {"lane": "claude-apx-3-cli", "kind": "slot", "name": "opus", "window": null}}
+  ],
+  "same_served": [
+    {"slots": {"sol": "cpa/gpt-6.2-sol"}, "a": ["cpa/sol", null], "b": ["cpa/gpt-6.2-sol", null], "expect": true},
+    {"slots": {"sol": "cpa/gpt-6.2-sol"}, "a": ["sol", "cpa"], "b": ["gpt-6.2-sol", "cpa"], "expect": true},
+    {"slots": {"sol": "cpa/gpt-6.2-sol"}, "a": ["cpa/sol-900k", null], "b": ["cpa/gpt-6.2-sol", null], "expect": true},
+    {"slots": {"sol": "cpa/gpt-6.2-sol"}, "a": ["cpa/sol", null], "b": ["cpa/gpt-6.1-sol", null], "expect": false},
+    {"slots": {"sol": "cpa/gpt-6.2-sol"}, "a": ["openai-codex/sol", null], "b": ["openai-codex/gpt-6.2-sol", null], "expect": false},
+    {"slots": {"sol": "gpt-6.2-sol"}, "a": ["cpa/sol", null], "b": ["cpa/gpt-6.2-sol", null], "expect": true},
+    {"slots": {"gemini-pro": "google/gemini-4-argon"}, "a": ["openrouter/gemini-pro", null], "b": ["openrouter/google/gemini-4-argon", null], "expect": true},
+    {"slots": {"gemini-pro": "google/gemini-4-argon"}, "a": ["openrouter/gemini-pro", null], "b": ["openrouter/gemini-4-argon", null], "expect": false},
+    {"slots": {"argon": "orchestrator-argon"}, "a": ["gemini-bridge/argon", null], "b": ["gemini-bridge/orchestrator-argon", null], "expect": true}
   ]
 }
