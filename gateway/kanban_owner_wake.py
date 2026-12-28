@@ -1203,14 +1203,18 @@ def read_card(kb: Any, board: str, task_id: str) -> Optional[dict]:
     conn = kb.connect_readonly(board=board)
     conn.row_factory = sqlite3.Row
     try:
-        row = conn.execute("SELECT session_id, body, title, status FROM tasks WHERE id = ?",
+        from hermes_cli import kanban_db_notify
+
+        extra = ", home_conversation_id" if kanban_db_notify.homes_mode() == "on" else ""
+        row = conn.execute(f"SELECT session_id, body, title, status{extra} FROM tasks WHERE id = ?",
                            (task_id,)).fetchone()
     finally:
         conn.close()
     return dict(row) if row else None
 
 
-def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]]):
+def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]],
+                  conversation_id: Optional[str] = None):
     """The live session-store entry that owns a card, or None.
 
     ``tasks.session_id`` is either a raw session id or (gateway-created cards)
@@ -1220,6 +1224,14 @@ def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[
     sid = (home_sid or "").strip()
     if not sid or sid.startswith("operator:") or store is None:
         return None
+    if conversation_id:
+        from gateway.kanban_home_route import recorded_chat
+
+        chat = recorded_chat(conversation_id)
+        if not chat or not chat.session_key:
+            return None
+        entry = store.lookup_by_session_key(chat.session_key)
+        return entry if getattr(entry, "session_id", None) == chat.current_session_id else None
     if ":" in sid:
         return store.lookup_by_session_key(sid)
     entry = store.lookup_by_session_id(sid)
@@ -1506,7 +1518,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         card["title"] = current.get("title") or card.get("title") or ""
         try:
             entry = await asyncio.to_thread(resolve_owner, store, card["home_sid"],
-                                            _hr.read_session_row)
+                                            _hr.read_session_row,
+                                            None if card.get("recipient") else current.get("home_conversation_id"))
         except _hr.SessionLookupError as exc:
             logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)
             continue

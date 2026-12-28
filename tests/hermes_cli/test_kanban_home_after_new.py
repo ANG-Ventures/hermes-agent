@@ -35,13 +35,17 @@ def test_chat_owns_card(home, scenario):
             other = store.switch_session(other.session_key, old)
             _settled(store)
         assert old not in kb.home_ids(fresh.session_id)
-        owner = kanban_owner_wake.resolve_owner(store, old, kanban_home_route.read_session_row)
+        current = kanban_owner_wake.read_card(kb, "default", tid)
+        owner = kanban_owner_wake.resolve_owner(store, old, kanban_home_route.read_session_row,
+                                                current["home_conversation_id"])
         assert owner is fresh
         with kb.mutation_actor(session_ids=(fresh.session_id,), profile="reader"):
             assert kb.check_home_session(conn, tid, "block") is None
         with kb.mutation_actor(session_ids=(other.session_id,), profile="reader"):
             with pytest.raises(kb.ForeignSessionMutationError):
                 kb.check_home_session(conn, tid, "block")
+        assert tid in {t.id for t in kb.list_tasks(conn, session_ids=[fresh.session_id])}
+        assert tid not in {t.id for t in kb.list_tasks(conn, session_ids=[other.session_id])}
         index.resync()
         assert tid in {r["id"] for r in index.open_cards([fresh.session_id])}
         assert tid not in {r["id"] for r in index.open_cards([other.session_id])}

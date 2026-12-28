@@ -8,7 +8,7 @@ the cost moves to writers.
 
 Layout: ``<kanban_home>/kanban/home_index.db``::
 
-    cards(board, task_id, session_id, status, title, last_comment,
+    cards(board, task_id, session_id, status, title, home_kind, home_conversation_id, last_comment,
           last_activity, ev, updated_at)     -- PK (board, task_id)
     boards(board, last_event_id, db_path)    -- per-board sync watermark
     meta(key, value)                         -- 'backfilled_at'
@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS homes (
 
 # Stamped identity: what decides which session a card is shown to.
 _IDENT_SQL = (
-    "SELECT id, session_id, status, title FROM tasks "
+    "SELECT id, session_id, status, title, home_kind, home_conversation_id FROM tasks "
     "WHERE session_id IS NOT NULL AND session_id != ''"
 )
 # Persisted lineages older than this are pruned on write.
@@ -104,7 +104,7 @@ HOMES_TTL_S = 30 * 86400
 # Same projection the plugin used to run on every board (last comment,
 # last activity across events/comments), now run once per written card.
 _ROW_SQL = """
-SELECT t.id, t.session_id, t.status, t.title,
+SELECT t.id, t.session_id, t.status, t.title, t.home_kind, t.home_conversation_id,
        (SELECT c.body FROM task_comments c WHERE c.task_id = t.id
          ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS last_comment,
        MAX(t.created_at,
@@ -116,11 +116,12 @@ SELECT t.id, t.session_id, t.status, t.title,
 """
 
 _UPSERT_SQL = """
-INSERT INTO cards (board, task_id, session_id, status, title, last_comment,
+INSERT INTO cards (board, task_id, session_id, status, title, home_kind, home_conversation_id, last_comment,
                    last_activity, ev, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(board, task_id) DO UPDATE SET
     session_id = excluded.session_id,
+    home_kind = excluded.home_kind, home_conversation_id = excluded.home_conversation_id,
     status = excluded.status,
     title = excluded.title,
     last_comment = excluded.last_comment,
@@ -194,6 +195,10 @@ def _open_rw(path: Path) -> sqlite3.Connection:
     conn.execute(f"PRAGMA busy_timeout = {WRITE_BUSY_MS}")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(_SCHEMA)
+    for table, column in (("cards", "home_kind"), ("cards", "home_conversation_id"), ("homes", "conversation_id")):
+        if column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cards_chat ON cards(home_conversation_id, status)")
     return conn
 
 
@@ -215,9 +220,9 @@ def _apply_rows(idx: sqlite3.Connection, slug: str, rows: Iterable[Sequence[Any]
     n = 0
     now = time.time()
     for r in rows:
-        tid, sid, status, title, comment, act, ev = r
+        tid, sid, status, title, kind, cid, comment, act, ev = r
         if sid:
-            idx.execute(_UPSERT_SQL, (slug, tid, sid, status, title, comment,
+            idx.execute(_UPSERT_SQL, (slug, tid, sid, status, title, kind, cid, comment,
                                       act, int(ev or 0), now))
         else:
             # Unstamped (or un-stamped since): not in anyone's home.
@@ -259,7 +264,7 @@ def sync_after_commit(conn: sqlite3.Connection) -> int:
             return 0  # not installed: the backfill creates it; nothing to fingerprint for
         file = conn.execute("PRAGMA database_list").fetchone()[2]
         top = conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_events").fetchone()[0]
-        ident = {r[0]: (r[1], r[2], r[3]) for r in conn.execute(_IDENT_SQL)}
+        ident = {r[0]: tuple(r[1:6]) for r in conn.execute(_IDENT_SQL)}
         mark = (int(top), hash(frozenset(ident.items())))
         with _FLUSH_LOCK:
             if _FLUSHED.get(file) == mark:
@@ -279,8 +284,8 @@ def sync_after_commit(conn: sqlite3.Connection) -> int:
                 (wm, top))]
             # Identity diff: converge writers that left no surviving event
             # (delete_task, transfer scrub, swarm, raw dashboard UPDATEs).
-            have = {r[0]: (r[1], r[2], r[3]) for r in idx.execute(
-                "SELECT task_id, session_id, status, title FROM cards WHERE board = ?",
+            have = {r[0]: tuple(r[1:6]) for r in idx.execute(
+                "SELECT task_id, session_id, status, title, home_kind, home_conversation_id FROM cards WHERE board = ?",
                 (slug,))}
             drifted = [t for t, v in ident.items() if have.get(t) != v]
             drifted += [t for t in have if t not in ident]
@@ -360,9 +365,9 @@ def resync(*, check_only: bool = False) -> dict:
             seen_boards.add(slug)
             report["boards"] += 1
             report["rows"] += len(rows)
-            want = {r[0]: (r[1], r[2], r[3]) for r in rows}
-            have = {r[0]: (r[1], r[2], r[3]) for r in idx.execute(
-                "SELECT task_id, session_id, status, title FROM cards WHERE board = ?",
+            want = {r[0]: tuple(r[1:6]) for r in rows}
+            have = {r[0]: tuple(r[1:6]) for r in idx.execute(
+                "SELECT task_id, session_id, status, title, home_kind, home_conversation_id FROM cards WHERE board = ?",
                 (slug,))}
             for tid, v in want.items():
                 if tid not in have:
@@ -429,7 +434,15 @@ def remember_home(session_id: str, ids: Iterable[str]) -> bool:
     try:
         sid = str(session_id or "")
         members = sorted({str(x) for x in ids if x} | {sid}) if sid else []
-        if len(members) < 2:
+        from hermes_cli import conversations, kanban_db_notify
+
+        cid = None
+        if sid and kanban_db_notify.homes_mode() == "on":
+            try:
+                cid = conversations.of_session(sid)
+            except (conversations.ConversationConflict, conversations.ConversationStoreUnavailable):
+                pass
+        if len(members) < 2 and not cid:
             return False  # {sid} alone adds nothing over the exact id
         path = index_path()
         if not path.is_file():
@@ -442,10 +455,10 @@ def remember_home(session_id: str, ids: Iterable[str]) -> bool:
             idx.execute("BEGIN IMMEDIATE")
             try:
                 idx.execute(
-                    "INSERT INTO homes (session_id, ids, updated_at) VALUES (?, ?, ?) "
-                    "ON CONFLICT(session_id) DO UPDATE SET ids = excluded.ids, "
+                    "INSERT INTO homes (session_id, ids, updated_at, conversation_id) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(session_id) DO UPDATE SET ids = excluded.ids, conversation_id = excluded.conversation_id, "
                     "updated_at = excluded.updated_at",
-                    (sid, "\n".join(members), now),
+                    (sid, "\n".join(members), now, cid),
                 )
                 idx.execute("DELETE FROM homes WHERE updated_at < ?", (now - HOMES_TTL_S,))
                 idx.execute("COMMIT")
@@ -481,7 +494,7 @@ def known_home(session_id: str, *, timeout_s: float = 0.25) -> frozenset[str]:
 
 
 # ── read path (turn path) ───────────────────────────────────────────────────
-def open_cards(session_ids: Sequence[str], *, timeout_s: float = 0.25) -> list[dict]:
+def open_cards(session_ids: Sequence[str], *, caller: Optional[str] = None, timeout_s: float = 0.25) -> list[dict]:
     """Open cards homed at ``session_ids``: ONE indexed read, read-only.
 
     Raises :class:`IndexUnavailable` when the index is missing, not yet
@@ -501,10 +514,12 @@ def open_cards(session_ids: Sequence[str], *, timeout_s: float = 0.25) -> list[d
         conn.execute(f"PRAGMA busy_timeout = {int(timeout_s * 1000)}")
         if not _is_backfilled(conn):
             raise IndexUnavailable("not-backfilled")
-        ids = list(dict.fromkeys(session_ids))
+        from hermes_cli import kanban_db
+
+        clause, ids = kanban_db.home_filter(session_ids, callers=[caller] if caller else None)
         sql = (
             "SELECT board, task_id, status, title, last_comment, last_activity "
-            f"FROM cards WHERE session_id IN ({','.join('?' * len(ids))}) "
+            f"FROM cards WHERE {clause} "
             f"AND status IN ({','.join('?' * len(OPEN_STATUSES))})"
         )
         return [

@@ -548,6 +548,15 @@ def _merge(conn: sqlite3.Connection, loser: str, survivor: str) -> None:
                  (survivor, loser))
 
 
+def ids_for(conversation_id: str) -> frozenset[str]:
+    """The survivor and all its former ids. _merge flattens earlier merges."""
+    with _read() as conn:
+        live = _live_id(conn, conversation_id)
+        return frozenset(row[0] for row in conn.execute(
+            "SELECT conversation_id FROM conversations WHERE conversation_id = ? OR merged_into = ?",
+            (live, live)))
+
+
 def get(conversation_id: str) -> Optional[Conversation]:
     """The conversation *conversation_id* leads to: the survivor for a merged id."""
     with _read() as conn:

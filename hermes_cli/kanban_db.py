@@ -4420,6 +4420,61 @@ def home_ids(session_id: Optional[str], *, db_path: Any = None) -> frozenset[str
     return home_lineage(session_id, db_path=db_path)[0]
 
 
+def conversation_ids(session_ids: Iterable[str]) -> Optional[frozenset[str]]:
+    """None means legacy comparison. An ambiguous or unknown caller owns no typed chat."""
+    from hermes_cli import conversations
+
+    if _kbn.homes_mode() != "on":
+        return None
+    ids = set()
+    try:
+        for sid in session_ids:
+            try:
+                cid = conversations.of_session(sid)
+            except conversations.ConversationConflict:
+                continue
+            if cid and cid not in ids:
+                ids.update(conversations.ids_for(cid))
+    except conversations.ConversationStoreUnavailable:
+        return None
+    return frozenset(ids)
+
+
+def home_filter(lineage: Iterable[str], *, callers: Optional[Iterable[str]] = None,
+                operator: Optional[bool] = None) -> tuple[str, list[str]]:
+    """Shared WHERE for tasks and the home index. Never expand a caller's chat via a legacy ancestor."""
+    legacy = list(lineage)
+    sessions = legacy if callers is None else list(callers)
+    chats = conversation_ids(sessions)
+    stamp = f"session_id IN ({','.join('?' * len(legacy))})"
+    if chats is None:
+        return stamp, legacy
+    if operator is None:
+        operator = any(session_owner_profile(s) in OPERATOR_PROFILES for s in sessions)
+    match = f"home_conversation_id IN ({','.join('?' * len(chats))})"
+    return (f"(CASE WHEN home_kind = 'operator' THEN {int(operator)} "
+            f"WHEN home_conversation_id IS NOT NULL THEN {match} ELSE {stamp} END)",
+            [*chats, *legacy])
+
+
+def typed_home_match(conn: sqlite3.Connection, task_id: str, callers: Sequence[str], *,
+                     actor: Optional[MutationActor] = None) -> Optional[bool]:
+    """True/False for a recorded home; None delegates to the caller's legacy rule."""
+    if _kbn.homes_mode() != "on":
+        return None
+    row = conn.execute("SELECT home_kind, home_conversation_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if not row:
+        return None
+    if row[0] == "operator":
+        if actor:
+            return bool(_actor_profiles(actor) & OPERATOR_PROFILES)
+        return any(session_owner_profile(s) in OPERATOR_PROFILES for s in callers)
+    if not row[1]:
+        return None
+    chats = conversation_ids(callers)
+    return None if chats is None else row[1] in chats
+
+
 def home_lineage(
     session_id: Optional[str], *, db_path: Any = None
 ) -> tuple[frozenset[str], Optional[float]]:
@@ -5068,7 +5123,8 @@ def check_home_session(
     # that is the execution lane, not a chat acting on a foreign card.
     if not actor.session_ids:
         return None
-    if home in actor.session_ids:
+    typed = typed_home_match(conn, task_id, actor.session_ids, actor=actor)
+    if typed or (typed is None and home in actor.session_ids):
         return None
     # Operator-homed (t_09fea045): any operator-profile session owns it; a harness-made one, any harness session too.
     if is_operator_home(home) and (_actor_profiles(actor) & OPERATOR_PROFILES or (
@@ -5088,9 +5144,10 @@ def check_home_session(
         conn, task_id, worker_tid, actor.session_ids
     ):
         return None
-    for sid in actor.session_ids:
-        if home in home_ids(sid) or home in _caller_session_lineage(sid):
-            return None
+    if typed is None and any(
+        home in home_ids(sid) or home in _caller_session_lineage(sid) for sid in actor.session_ids
+    ):
+        return None
     # Assignee identity = the profile of the caller SESSION too, not only the
     # profile env (a root-home repoint makes that read ``default``).
     profiles = _actor_profiles(actor)
@@ -7448,8 +7505,9 @@ def list_tasks(
         if not sids:
             query += " AND 0"
         else:
-            query += f" AND session_id IN ({','.join('?' * len(sids))})"
-            params.extend(sids)
+            clause, values = home_filter(sids)
+            query += f" AND {clause}"
+            params.extend(values)
     if not include_archived and status != "archived":
         query += " AND status != 'archived'"
     if order_by is not None:
