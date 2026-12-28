@@ -33,6 +33,8 @@ import os
 
 import pytest
 
+from agent import execution
+
 
 @pytest.fixture
 def as_non_owner(monkeypatch: pytest.MonkeyPatch):
@@ -58,6 +60,7 @@ def as_owner(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "4242")
     monkeypatch.setenv(KANBAN_OWNER_PID_ENV, KANBAN_OWNER_PID_PENDING)
     assert claim_kanban_worker_authority() is True
+    monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())  # as every entry point does at start
     return "t_victim"
 
 

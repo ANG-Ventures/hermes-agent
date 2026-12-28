@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import hermes_yaml as yaml
 
+from agent import execution
 from gateway.config import ChannelOverride, GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
@@ -368,6 +369,7 @@ def test_refused_in_a_cron_session():
 
 def test_refused_in_a_kanban_worker(monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_x")
+    monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())  # as every entry point does at start
     with patch("gateway.run._gateway_runner_ref", return_value=object()):
         assert "kanban workers" in _dispatch(action="get")["error"]
 
