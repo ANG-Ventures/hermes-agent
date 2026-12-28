@@ -85,6 +85,25 @@ class TestAliasEndpoint:
         ChatModelPins(tmp_path).set(*CHAT, {**SECOND, "alias": "second"})
         assert _route(runner)[1] == SECOND["base_url"]
 
+    @pytest.mark.parametrize("pinned", [True, False])
+    def test_a_held_pick_follows_its_alias(self, tmp_path, aliases, pinned):
+        """A pick held for a setting only the live catalog gave (Prism b061fafb303d)."""
+        runner = _boot(tmp_path)
+        if pinned:
+            _pick(runner, "second")
+        held = {**SECOND, "alias": "second", "api_mode": "chat_completions", "request_overrides": {"live": 1}}
+        runner._session_model_overrides[KEY] = held
+        assert _route(runner) == ("adhoc-model", SECOND["base_url"], "sk-second")
+        assert runner._session_model_choice(KEY)["request_overrides"] == {"live": 1}  # same endpoint: kept
+        _config(first=FIRST, second={**SECOND, "base_url": "https://moved.example/v1", "api_key": "sk-moved"})
+        assert _route(runner) == ("adhoc-model", "https://moved.example/v1", "sk-moved")
+        choice = runner._session_model_choice(KEY)
+        assert (choice["base_url"], choice["request_overrides"]) == ("https://moved.example/v1", {})
+        _config(first=FIRST)
+        with pytest.raises(gateway_run.SessionRouteUnavailableError, match="alias `second`"):
+            _route(runner)
+        assert runner._session_model_choice(KEY)["base_url"] == ""
+
     def test_a_pin_without_the_field_rebuilds_as_before(self, tmp_path, aliases):
         ChatModelPins(tmp_path).set(*CHAT, {"model": "adhoc-model", "provider": "openrouter"})
         assert _route(_boot(tmp_path))[1] == FIRST["base_url"]

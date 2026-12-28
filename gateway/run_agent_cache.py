@@ -233,17 +233,25 @@ class GatewayAgentCacheMixin:
         """:meth:`_session_model_override` with its endpoint and credentials, resolved now, for a command that
         works from the route in force. Blank ones when they do not resolve; ``{}`` without a choice. Blocking."""
         held = self._held_model_override(session_key)
-        if held is not None:
-            return dict(held)
-        pin = self._pinned_model_choice(session_key)
+        pin = held if held is not None else self._pinned_model_choice(session_key)
         if not pin:
             return {}
+        return dict(self._resolve_model_choice(pin, held) or {**pin, "base_url": "", "api_key": ""})
+
+    def _resolve_model_choice(self, pin: dict, held: Optional[dict]) -> Optional[dict]:
+        """The route of *pin* now, None when it does not resolve. *held*, the copy in memory, is that route,
+        except that one picked on an alias's endpoint follows the alias's config: it keeps what the live
+        catalog gave it only while the endpoint is the same."""
+        if held is not None and not held.get("alias"):
+            return held
         try:
-            resolved = self._reresolve_model_override_credentials(pin)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-        except Exception:
+            resolved = self._reresolve_model_override_credentials(pin)
+        except Exception:  # health: allow BLE001 -- None stops the turn: a pin never falls back to the default
             logger.debug("Pinned model credentials did not resolve", exc_info=True)
-            resolved = None
-        return resolved or {**pin, "base_url": "", "api_key": ""}
+            return None
+        if held and resolved and str(resolved["base_url"]).rstrip("/") == str(held.get("base_url")).rstrip("/"):
+            return {**held, "api_key": resolved["api_key"]}
+        return resolved
 
     @staticmethod
     def _reresolve_model_override_credentials(identity: dict) -> Optional[dict]:
@@ -264,9 +272,7 @@ class GatewayAgentCacheMixin:
         from gateway.run import _load_gateway_config
         from hermes_cli.config_providers import get_compatible_custom_providers
         from hermes_cli.model_registry import slot_resolve
-        from hermes_cli.model_switch import direct_alias_for, switch_model
-        if alias and not getattr(direct_alias_for(alias), "base_url", ""):
-            return None  # the alias or its endpoint is gone: the model name alone may run elsewhere
+        from hermes_cli.model_switch import switch_model
         try:
             cfg = _load_gateway_config() or {}
         except Exception:  # health: allow BLE001 -- moved as it was: built-in providers resolve without a config
@@ -298,7 +304,7 @@ class GatewayAgentCacheMixin:
             result.alias_endpoint_applied and result.target_provider == provider
             and slot_resolve(result.new_model)[0] == slot_resolve(model)[0]
         ):
-            return None  # the alias means another model or provider now
+            return None  # the alias or its endpoint is gone, or it means another model or provider now
         return {
             "model": model if alias else getattr(result, "new_model", model),
             "provider": getattr(result, "target_provider", provider),

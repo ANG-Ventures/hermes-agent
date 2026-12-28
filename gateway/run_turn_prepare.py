@@ -363,11 +363,10 @@ def resolve_chat_model_route(runner, skey: str, lookup=None) -> Optional[dict]:
         # something else now.
         runner._session_model_overrides.pop(skey, None)
         override = None
-    if identity and not override:
-        try:
-            override = runner._reresolve_model_override_credentials(identity)
-        except Exception:  # health: allow BLE001 -- the turn stops below: a pin never falls back to the default
-            logger.debug("Pinned model credentials did not resolve", exc_info=True)
+    if override and override.get("alias"):
+        identity = identity or override  # not pinned (the store refused it): it stops the turn just the same
+    if identity:
+        override = runner._resolve_model_choice(identity, override)
     unavailable = getattr(runner, "_session_model_override_unavailable", None)
     if unavailable is None:
         unavailable = runner._session_model_override_unavailable = set()

@@ -83,7 +83,8 @@ def _resolve_session_model_settings(runner, source, cfg):
     provider = override.get("provider")
     if alias := override.get("alias"):  # pinned with an alias's own endpoint
         from hermes_cli.model_switch import direct_alias_for
-        defaults["base_url"] = getattr(direct_alias_for(alias), "base_url", "")
+        override = {**override, "base_url": getattr(direct_alias_for(alias), "base_url", "")}
+        defaults["base_url"] = ""
     elif provider and provider != defaults["provider"] and "base_url" not in override:
         defaults["base_url"] = declared_endpoint(cfg, provider) or defaults["base_url"]
     result = {field: str(override.get(field) or default).strip() for field, default in defaults.items()}
