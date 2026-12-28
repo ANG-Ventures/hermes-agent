@@ -387,15 +387,14 @@ async def write_mutation(authority, ref, params, editor_servers, *, principal_id
 
             def commit():
                 from gateway.session_ingress_media import native_inputs_root
-                from session_retention import emit_session_deleted
+                from session_retention import session_gone
                 outcome = store.runtime.mutate(
                     authority.epoch, **fields, live_guard=guard, history=history,
                     prepared=None if prepared is None else PreparedMutation(
                         LocalSnapshot(**prepared['snapshot']), {k: v for k, v in prepared.items() if k != 'snapshot'}),
                     media_root=str(native_inputs_root()) if operation == 'delete' else None, owner=owner_rule())
                 if outcome.gone is not None:
-                    emit_session_deleted(store.scope.profile_dir, outcome.gone.session_ids, reason=outcome.gone.reason,
-                                         primary=ref.session_id)
+                    session_gone(store, outcome.gone, primary=ref.session_id)
                 return outcome
             if operation == 'delete':
                 from gateway.session_onboarding import ending_run_on_delete

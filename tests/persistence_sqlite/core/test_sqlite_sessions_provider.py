@@ -18,7 +18,7 @@ from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.persistence_sqlite.conftest import profile_home
 
 PROVIDERS = ("sqlite", "sqlite-sessions")
-ADDED_TABLES = ("session_file_positions", "session_id_blocks")
+ADDED_TABLES = ("session_file_pass", "session_file_positions", "session_id_blocks")
 SID = "turn-1"
 TURN = (
     {"role": "user", "content": "list the files"},
@@ -85,18 +85,20 @@ def _statements_of_one_turn(monkeypatch, provider: str) -> list[str]:
 def test_no_source_listed_runs_the_statements_of_sqlite_and_no_other(monkeypatch):
     plain = _statements_of_one_turn(monkeypatch, "sqlite")
     assert any(sql.startswith("INSERT INTO messages") for sql in plain) and len(plain) > 50
-    # Under ``sqlite-sessions`` the open adds the three home-file pieces to the new store, once; nothing else differs.
+    # Under ``sqlite-sessions`` the open adds the home-file pieces to the new store, once; nothing else differs.
     extra = Counter(_statements_of_one_turn(monkeypatch, "sqlite-sessions"))
     extra.subtract(Counter(plain))
     assert not [sql for sql, count in extra.items() if count < 0]
     added = {sql for sql, count in extra.items() if count > 0}
-    assert {sql for sql in added if "session_" in sql or "file_state" in sql} == {
-        "ALTER TABLE sessions ADD COLUMN file_state TEXT",
-        "CREATE TABLE IF NOT EXISTS session_file_positions (session_id TEXT PRIMARY KEY, device INTEGER NOT NULL, "
-        "inode INTEGER NOT NULL, version INTEGER NOT NULL, mark INTEGER)",
-        "CREATE TABLE IF NOT EXISTS session_id_blocks (first_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL)"}
-    # The rest is the look that they are missing, the one transaction and what ALTER TABLE reads inside SQLite.
-    assert not [sql for sql in added if re.match("(INSERT|UPDATE|DELETE|REPLACE|DROP)", sql)]
+    pieces = Counter(re.match("ALTER TABLE sessions ADD COLUMN file_state|CREATE TABLE IF NOT EXISTS session_|"
+                              "CREATE TRIGGER session_file_guard_|", sql).group()
+                     for sql in added if re.match("ALTER|CREATE", sql))
+    # The column, the three tables and the triggers that keep a heated session's rows out of the store.
+    assert pieces == {"ALTER TABLE sessions ADD COLUMN file_state": 1, "CREATE TABLE IF NOT EXISTS session_": 3,
+                      "CREATE TRIGGER session_file_guard_": 11}
+    # The rest is the look that they are missing, the one transaction, what ALTER TABLE reads inside SQLite, and the
+    # check of a guard trigger, which SQLite traces under the text of the statement it checks: no write is new.
+    assert not [sql for sql in added if re.match("(INSERT|UPDATE|DELETE|REPLACE|DROP)", sql) and sql not in plain]
 
 
 @pytest.mark.parametrize("sources", ["", "  sessions: {}\n", "  sessions:\n    sources: []\n",
@@ -109,7 +111,7 @@ def test_the_source_list_changes_nothing_yet(sources):  # the open under this pr
     assert _db_files(home) == ["state.db"]
     with closing(sqlite3.connect(home / "state.db")) as conn:
         assert conn.execute("SELECT file_state FROM sessions").fetchall() == [(None,)]
-        assert [conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in ADDED_TABLES] == [0, 0]
+        assert [conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in ADDED_TABLES] == [0, 0, 0]
 
 
 def test_a_listed_source_is_said_once_to_have_no_effect_yet(caplog):
@@ -194,8 +196,8 @@ def _facts(home):
 
 def _previous_release_store(provider: str):
     """A profile whose store is as the release before ``sqlite-sessions`` left it, and as the default provider still
-    leaves it: no ``sessions.file_state``, neither table. Under ``sqlite-sessions`` the open added them: they are
-    taken out again."""
+    leaves it: no ``sessions.file_state``, no added table, no guard trigger. Under ``sqlite-sessions`` the open added
+    them: they are taken out again."""
     home = _home(f"previous-{provider}", provider)
     with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as store:
         _one_turn(store)
@@ -203,6 +205,8 @@ def _previous_release_store(provider: str):
     assert _facts(home)[:2] == ((False, []) if provider == "sqlite" else (True, list(ADDED_TABLES)))
     if provider == "sqlite-sessions":
         with closing(sqlite3.connect(home / "state.db")) as conn:
+            for (name,) in conn.execute("SELECT name FROM sqlite_schema WHERE name LIKE 'session_file_guard%'").fetchall():
+                conn.execute(f"DROP TRIGGER {name}")
             conn.execute("ALTER TABLE sessions DROP COLUMN file_state")
             for table in ADDED_TABLES:
                 conn.execute(f"DROP TABLE {table}")
