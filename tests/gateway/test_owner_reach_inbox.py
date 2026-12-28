@@ -111,6 +111,75 @@ async def test_what_ends_the_silence_stops_the_text_and_the_call(fleet, after, s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("deaf", ["", "discord is retrying"])
+async def test_after_a_restart_an_open_ask_gets_a_new_silent_window(fleet, deaf):
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(600)
+    reach = fleet.start()
+    for _ in range(3 if deaf else 0):  # the platform is not back yet
+        fleet.clock.now += TICK_S
+        await reach.tick(deaf)
+    await fleet.run(TEXT_AFTER_S)
+    assert fleet.sent == [] and fleet.why() == []
+    await fleet.run(4 * TICK_S)
+    assert fleet.sent == [("text", "A47")]
+    await fleet.run(3600)
+    assert fleet.sent == [("text", "A47"), ("call", "A47: Which disk?")]
+
+
+@pytest.mark.asyncio
+async def test_his_message_after_the_restart_cancels(fleet):
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(600)
+    reach = await _listening(fleet)
+    reach.saw("discord", "message")
+    await fleet.run(3600)
+    assert fleet.sent == [] and fleet.why() == ["owner event: discord message on default"]
+
+
+@pytest.mark.asyncio
+async def test_every_restart_starts_the_window_again(fleet):
+    """Also for an ask that an "unknown" had dropped."""
+    reach = await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(60)
+    reach.gap("reconnected")
+    await fleet.run(60)
+    assert [why.split(":")[0] for why in fleet.why()] == ["unknown"]
+    for _ in range(3):
+        fleet.start()
+        await fleet.run(600)
+    assert fleet.sent == []
+    await fleet.run(600)
+    assert fleet.sent == [("text", "A47")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end,sent", [("his message", []), ("a hand call", []), ("texted", ["A47"]),
+                                      ("died in the send", []), ("held back", ["A47"])])
+async def test_a_restart_times_only_what_was_neither_texted_nor_ended(fleet, end, sent):
+    reach = await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(60)
+    if end == "his message":
+        reach.saw("discord", "typing_start")
+    elif end == "a hand call":
+        fleet.door_row("call", "Something else?")
+    elif end != "texted":
+        reach._append("would_text", "inbox-A47", send="s1")
+        if end == "held back":  # just before the send, for a gateway that went quiet
+            reach._append("text_refused", "inbox-A47")
+    await fleet.run(TEXT_AFTER_S if end == "texted" else 60)
+    fleet.start()
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert [what for kind, what in fleet.sent if kind == "text"] == sent
+    await fleet.run(3600)
+    assert len(_calls(fleet)) == (end == "held back")
+
+
+@pytest.mark.asyncio
 async def test_switched_off_nothing_is_read(fleet):
     await _listening(fleet, inbox=False)
     fleet.file("A47")

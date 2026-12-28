@@ -23,9 +23,11 @@ Questions live in memory only, so a restart forgets them. Off switch: ``<root>/s
 Off as well while ``gateway.owner_reach.owner_ids`` in the root config is empty (read at gateway start).
 
 With ``gateway.owner_inbox.reach`` the default profile's gateway also times the blocking asks filed in the approvals
-ledger (``<root>/scripts/approvals/approve.py``), each from its filing. The ledger is read on every tick and says which
-are open; ``approve.py text`` words and sends the text, and one call reads out every open blocking
-ask that is still timed.
+ledger (``<root>/scripts/approvals/approve.py``), each from its filing or, when it was filed before
+this process listened, from the moment it did: after a restart an open ask gets a new silent window. One that was texted
+or that something other than an "unknown" ended (his event, a hand call) stays ended. The ledger is read on every tick
+and says which are open; ``approve.py text`` words and sends the text, and one call reads out every open blocking ask
+that is still timed.
 """
 
 from __future__ import annotations
@@ -376,11 +378,15 @@ class OwnerReach:
             async with asyncio.timeout(INBOX_READ_CAP_S):
                 rows = [line.split(maxsplit=2) for line in (await self._approve("list")).splitlines()]
                 open_ids = {row[0] for row in rows if row[1:2] == ["open"]}
-                for ask_id in sorted(open_ids - self._inbox_seen):  # what ``list`` leaves out never changes
-                    ask = json.loads(await self._approve("show", "--id", ask_id))
-                    self._inbox_seen.add(ask_id)
-                    if ask["blocking"]:
-                        await self._time_ask(ask)
+                listening = self.listening_since
+                new = sorted(open_ids - self._inbox_seen)  # what ``list`` leaves out never changes
+                if new and listening is not None:  # while deaf they wait for a later tick
+                    ended = await asyncio.to_thread(self._ended)
+                    for ask_id in new:
+                        ask = json.loads(await self._approve("show", "--id", ask_id))
+                        self._inbox_seen.add(ask_id)
+                        if ask["blocking"] and f"inbox-{ask_id}" not in ended:
+                            await self._time_ask(ask, listening)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):  # TimeoutError is an OSError
             if not self._inbox_down:
                 logger.warning("owner reach: the filed asks could not be read; none is sent until they can", exc_info=True)
@@ -392,8 +398,21 @@ class OwnerReach:
                 await self._drop(q, "the ask is no longer open")
         return True
 
-    async def _time_ask(self, ask: dict) -> None:
-        since = float(ask["at"])
+    def _ended(self) -> set[str]:
+        """The questions that no restart times again: texted (or maybe, when the process died in the send), or cancelled
+        for a known reason."""
+        ended, sends = set(), []
+        for row in _rows(self.ledger):
+            if row["event"] == "cancelled" and not row["why"].startswith("unknown"):
+                ended.add(row["id"])
+            elif row["event"] == "would_text":
+                sends.append(row["id"])
+            elif row["event"] == "text_refused" and row["id"] in sends:
+                sends.remove(row["id"])
+        return ended.union(sends)
+
+    async def _time_ask(self, ask: dict, listening: float) -> None:
+        since = max(float(ask["at"]), listening)
         key, link = f"inbox-{ask['id']}", (ask["surfaces"].get("forum") or {}).get("url") or ""
         q = _Question(key, ask["problem"], "the owner's inbox", link, since, since + TEXT_AFTER_S,
                       session_key=key, ask_id=ask["id"])  # a key of its own: ``close`` is for a chat's questions
