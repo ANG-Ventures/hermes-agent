@@ -310,6 +310,29 @@ def _pre_llm_context(active_engine, recall_policy: str, payload: dict) -> dict:
     return {"context": f"{recall_policy}\n\n" + "\n\n".join(augmentations)}
 
 
+def forget_sessions(session_ids, hermes_home: str) -> None:
+    """Remove deleted chats from this home's ``lcm.db``: their messages, and the summary nodes that hold only them.
+
+    The host calls it after a chat delete commits, also in a process that never built an engine (``hermes sessions
+    delete``), so it opens an engine of its own and closes it. ``register()`` is not run: it would replace the
+    process's per-turn ingest hook.
+    """
+    from .command import _delete_clean_candidates_atomically
+    from .config import LCMConfig
+    from .engine import LCMEngine
+
+    config = LCMConfig.from_env()
+    if not Path(config.database_path or Path(hermes_home) / "lcm.db").exists():
+        return
+    engine = LCMEngine(config=config, hermes_home=hermes_home)
+    try:
+        counts = _delete_clean_candidates_atomically(engine, set(session_ids), keep_shared=True)
+    finally:
+        engine.shutdown()
+    logger.info("LCM forgot %d deleted session(s): %d message(s), %d summary node(s)",
+                len(session_ids), counts["messages_deleted"], counts["nodes_deleted"])
+
+
 def register(ctx):
     """Plugin entry point — register the LCM context engine and tools."""
     from .config import LCMConfig

@@ -1843,8 +1843,8 @@ def _doctor_retention_text(engine) -> str:
     return "\n".join(lines)
 
 
-def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[str, int]:
-    """Delete cleanup candidates in one SQLite transaction.
+def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, keep_shared: bool = False) -> dict[str, int]:
+    """Delete cleanup candidates in one SQLite transaction (``keep_shared``: see ``stage_delete_session_scope``).
 
     All LCM tables live in the same SQLite database, but the store, DAG, and
     lifecycle helpers use separate connections and commit internally. Cleanup
@@ -1869,7 +1869,7 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
 
     try:
         conn.execute("BEGIN IMMEDIATE")
-        SummaryDAG.stage_delete_session_scope(conn, session_ids)
+        SummaryDAG.stage_delete_session_scope(conn, session_ids, keep_shared=keep_shared)
         scope_table = SummaryDAG.DELETE_SESSION_SCOPE_TABLE
         # Capture the store_ids about to be deleted so their raw-history chunks
         # can be archived in this same transaction (chunks map to messages by
