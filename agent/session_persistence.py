@@ -209,6 +209,7 @@ def replace_context_note(row: dict, kept: Any, content: Any, note: Optional[str]
         parts = parts and [*parts, ("context_note", None, note)]
     if note or parts is not None:
         record_origin_parts(row, parts)
+        settle_origin_spans([row])
 
 
 def stamp_engine_summaries(rows: List[Any]) -> None:

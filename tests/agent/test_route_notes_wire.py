@@ -227,4 +227,5 @@ def test_ladder_whose_rungs_change_provider_family():
             ri.commit_call(a, s, call)
     assert sent == [f"[Route note: fell back to {label} (unavailable).]" for label in ("sonnet-5", "gpt-6-astra", "kimi-k3")]
     assert a._route_known.serving.model == "kimi-k3"
-    assert s.messages[-1] == {"role": "user", "content": sent[-1], "display_kind": ri.ROUTE_NOTE_DISPLAY_KIND}
+    assert s.messages[-1] == {"role": "user", "content": sent[-1], "origin": "context_note",
+                              "display_kind": ri.ROUTE_NOTE_DISPLAY_KIND}
