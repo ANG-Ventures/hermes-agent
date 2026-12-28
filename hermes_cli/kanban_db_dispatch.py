@@ -8763,8 +8763,7 @@ def _dispatch_once_locked(
                                   if r.get("stash_left")})
                     with _kbc.write_txn(conn):
                         _kws.carried(conn, claimed.id, claimed.current_run_id, placed_host.name, str(workspace))
-                        # "workspace" = the stored path at carry time, "path" = the spelling persisted just
-                        # below; carried_host() binds on either (Prism 34bd0265a601).
+                        # "workspace": the path stored now, "path": as persisted below; both bind (Prism 34bd0265a601).
                         _kb._append_event(conn, claimed.id, _kb._kwh.CARRIED_EVENT,
                                           {"host": placed_host.name, "workspace": claimed.workspace_path,
                                            "path": str(workspace),
@@ -9886,8 +9885,7 @@ def _background_carry_gate(conn, row, host, spillover, board, defer: bool, out: 
     def _event(kind, payload):
         try:
             with _kbc.write_txn(conn):
-                _kcb.record(conn, tid, kind, payload)
-                _kb._append_event(conn, tid, kind, payload)
+                _kcb.append_event(conn, tid, kind, payload)
         except Exception as exc:  # a carry record must never stop the tick
             _kb._log.warning("kanban dispatch: %s event for %s not written: %s", kind, tid, exc)
 
@@ -9973,8 +9971,7 @@ def _drop_refused_carry(conn, row, spillover, board, reason: str) -> None:
                                         _kb.board_dir(board) / "carry-locks", reason)
         if payload is not None:
             with _kbc.write_txn(conn):
-                _kcb.record(conn, row["id"], _kcb.REFUSED_EVENT, payload)
-                _kb._append_event(conn, row["id"], _kcb.REFUSED_EVENT, payload)
+                _kcb.append_event(conn, row["id"], _kcb.REFUSED_EVENT, payload)
     except Exception as exc:
         _kb._log.warning("kanban dispatch: refused carry of %s not dropped: %s", row["id"], exc)
 

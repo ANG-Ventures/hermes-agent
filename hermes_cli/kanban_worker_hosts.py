@@ -692,7 +692,7 @@ CARRY_TICK_SCAN_SECONDS = 5.0
 # CARRY_TIMEOUT_SECONDS): long enough for any tree under the caps, so a big one does not fail the spawn.
 CARRY_SPAWN_WALK_SECONDS = 30.0
 CARRY_WAIT_FORGET_SECONDS = 900
-CARRIED_EVENT = "workspace_carried"
+CARRIED_EVENT = _kws.CARRIED_EVENT
 # portable() bind rule of a carried card: once carried, every later run binds to the host holding the copy
 # (custody, independent of placement.continuation); the Studio original is never run against or carried again.
 CARRY_BIND_RULE = "workspace_carry"
@@ -726,28 +726,8 @@ def carried_host(conn, task_id: str, workspace_path: Optional[str]) -> Optional[
     if workspace_path is None:
         return None
     path = workspace_path
-    return _kws.read(conn, task_id, "carried_host", old=lambda: carried_host_by_event(conn, task_id, path),
+    return _kws.read(conn, task_id, "carried_host", old=lambda: _kws.carried_host_by_event(conn, task_id, path),
                      new=lambda: _kws.carried_to(conn, task_id, path), unreadable=_kws.UNREADABLE_HOST)
-
-
-def carried_host_by_event(conn, task_id: str, workspace_path: Optional[str]) -> Optional[str]:
-    """The newest carry event counts, and only while the card still points at that workspace (an operator who
-    re-pointed it has moved it on)."""
-    row = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind=? ORDER BY id DESC LIMIT 1",
-                       (task_id, CARRIED_EVENT)).fetchone()
-    if row is None:
-        return None
-    try:
-        doc = json.loads(row[0] or "{}")
-    except (TypeError, ValueError):
-        return None
-    host = doc.get("host")
-    # Either spelling the carry recorded counts: the stored path at carry time and the path the claim then
-    # persisted (Prism 34bd0265a601: the persisted one is what the row holds on every later run).
-    if not isinstance(host, str) or not host or workspace_path is None \
-            or workspace_path not in (doc.get("workspace"), doc.get("path")):
-        return None
-    return host.lower()
 
 
 def carried_ids(conn, task_ids) -> set:
@@ -772,21 +752,8 @@ def carry_path_shared(conn, task_id: str, workspace_path: Optional[str]) -> bool
                     (task_id, workspace_path)).fetchone():
         return True
     path = workspace_path
-    return _kws.read(conn, task_id, "carry_path_shared", old=lambda: carried_by_another_event(conn, task_id, path),
+    return _kws.read(conn, task_id, "carry_path_shared", old=lambda: _kws.carried_by_another_event(conn, task_id, path),
                      new=lambda: _kws.carried_by_another(conn, task_id, path), unreadable=True)
-
-
-def carried_by_another_event(conn, task_id: str, workspace_path: str) -> bool:
-    needle = json.dumps(workspace_path)
-    for (payload,) in conn.execute("SELECT payload FROM task_events WHERE kind=? AND task_id<>? AND instr(payload, ?) > 0",
-                                   (CARRIED_EVENT, task_id, needle)):
-        try:
-            doc = json.loads(payload or "{}")
-        except (TypeError, ValueError):
-            return True
-        if workspace_path in (doc.get("workspace"), doc.get("path")):
-            return True
-    return False
 
 
 class CarryScanBudget:

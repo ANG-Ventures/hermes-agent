@@ -153,6 +153,20 @@ def test_a_move_onto_an_occupied_place_changes_nothing(conn, tmp_path):
     assert _rows(conn, tid) == [("studio", path, "placeholder")]
 
 
+@pytest.mark.parametrize("ran, back", [(True, "live"), (False, "placeholder")])
+def test_a_carry_given_up_leaves_the_files_on_the_studio(home, conn, tmp_path, ran, back):
+    rec.switch(home, workspaces="on")
+    tid, path = _card(conn, tmp_path)
+    if ran:
+        _run(conn, tid, None)
+    with kb.write_txn(conn):
+        kcb.append_event(conn, tid, kcb.STARTED_EVENT, {"host": POOL, "path": path})
+    assert _rows(conn, tid) == [("studio", path, "carrying")]
+    with kb.write_txn(conn):
+        kcb.append_event(conn, tid, kcb.FAILED_EVENT, {"host": POOL, "path": path})
+    assert _rows(conn, tid) == [("studio", path, back)] and kwh.carried_host(conn, tid, path) is None
+
+
 def test_two_cards_in_one_directory_share_the_first_card_s_row(home, conn, tmp_path):
     rec.switch(home, workspaces="on")
     first, path = _card(conn, tmp_path)
@@ -173,8 +187,7 @@ def _story(conn, tmp_path):
     tid, path = _card(conn, tmp_path)
     _run(conn, tid, None)
     with kb.write_txn(conn):
-        kcb.record(conn, tid, kcb.STARTED_EVENT, {"path": path})
-        kb._append_event(conn, tid, kcb.STARTED_EVENT, {"host": POOL, "path": path})
+        kcb.append_event(conn, tid, kcb.STARTED_EVENT, {"host": POOL, "path": path})
     _carry(conn, tid, path)
     _run(conn, tid, POOL)
     ks._hold(conn, tid, "kept")

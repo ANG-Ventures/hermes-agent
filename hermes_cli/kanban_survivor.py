@@ -28,8 +28,7 @@ import time
 from urllib.parse import unquote, urlsplit
 
 from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_external_survivor as _ext
-from hermes_cli import kanban_workspaces
+from hermes_cli import kanban_external_survivor as _ext, kanban_workspaces
 from hermes_cli.cli_hint import hint_arg
 
 _log = logging.getLogger(__name__)
@@ -3316,9 +3315,7 @@ def _hold_in_txn(conn, task_id, reason):
     """Write the hold into the caller's OPEN transaction; never commits (Prism ff7e3c99981d)."""
     conn.execute(
         "INSERT INTO task_workspace_survivors(task_id, held_reason) VALUES (?, ?) "
-        "ON CONFLICT(task_id) DO UPDATE SET held_reason = excluded.held_reason",
-        (task_id, reason),
-    )
+        "ON CONFLICT(task_id) DO UPDATE SET held_reason = excluded.held_reason", (task_id, reason))
     kanban_workspaces.held(conn, task_id)
     kb._append_event(conn, task_id, "workspace_held", {"reason": reason})
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import logging
 import secrets
 import sqlite3
@@ -33,6 +34,7 @@ from hermes_cli import kanban_records as rec
 from hermes_cli import record_switch
 
 NAME = "workspaces"
+CARRIED_EVENT = "workspace_carried"
 STUDIO = "studio"
 NOT_RECORDED: Any = object()
 UNREADABLE_HOST = "workspace-record-unreadable"   # no pool host has this name: a card bound to it waits
@@ -183,9 +185,42 @@ class Replay:
     unplaced: str                # why no row can be written; "" = one can
 
 
+def carried_host_by_event(conn: sqlite3.Connection, task_id: str, workspace_path: Optional[str]) -> Optional[str]:
+    """The newest carry event counts, and only while the card still points at that workspace (an operator who
+    re-pointed it has moved it on)."""
+    row = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind=? ORDER BY id DESC LIMIT 1",
+                       (task_id, CARRIED_EVENT)).fetchone()
+    if row is None:
+        return None
+    try:
+        doc = json.loads(row[0] or "{}")
+    except (TypeError, ValueError):
+        return None
+    host = doc.get("host")
+    # Either spelling the carry recorded counts: the stored path at carry time and the path the claim then
+    # persisted (Prism 34bd0265a601: the persisted one is what the row holds on every later run).
+    if not isinstance(host, str) or not host or workspace_path is None \
+            or workspace_path not in (doc.get("workspace"), doc.get("path")):
+        return None
+    return host.lower()
+
+
+def carried_by_another_event(conn: sqlite3.Connection, task_id: str, workspace_path: str) -> bool:
+    """Whether another card's carry event names ``workspace_path``."""
+    needle = json.dumps(workspace_path)
+    for (payload,) in conn.execute("SELECT payload FROM task_events WHERE kind=? AND task_id<>? AND instr(payload, ?) > 0",
+                                   (CARRIED_EVENT, task_id, needle)):
+        try:
+            doc = json.loads(payload or "{}")
+        except (TypeError, ValueError):
+            return True
+        if workspace_path in (doc.get("workspace"), doc.get("path")):
+            return True
+    return False
+
+
 def replay(conn: sqlite3.Connection, task_id: str) -> Replay:
     from hermes_cli import kanban_continuation as kcont
-    from hermes_cli.kanban_worker_hosts import carried_host_by_event
 
     row = conn.execute("SELECT workspace_path, workspace_kind, origin_host FROM tasks WHERE id = ?",
                        (task_id,)).fetchone() or (None, None, None)
@@ -402,13 +437,13 @@ def differences(conn: sqlite3.Connection, task_id: str) -> list[tuple[str, Any, 
     """``(reader, the events' answer, the rows' answer)`` of every reader that would answer differently in ``on``."""
     from hermes_cli import kanban_continuation as kcont
     from hermes_cli import kanban_db_workspace as kbw
-    from hermes_cli import kanban_worker_hosts as kwh
 
     path = _where(conn, task_id)[0]
-    pairs = [("bind_host", kbw.bind_host_by_event(conn, task_id), kbw.bind_host_by_run(conn, task_id))]
+    pairs: list[tuple[str, Any, Any]] = [
+        ("bind_host", kbw.bind_host_by_event(conn, task_id), kbw.bind_host_by_run(conn, task_id))]
     if path:
-        pairs += [("carried_host", kwh.carried_host_by_event(conn, task_id, path), carried_to(conn, task_id, path)),
-                  ("carry_path_shared", kwh.carried_by_another_event(conn, task_id, path),
+        pairs += [("carried_host", carried_host_by_event(conn, task_id, path), carried_to(conn, task_id, path)),
+                  ("carry_path_shared", carried_by_another_event(conn, task_id, path),
                    carried_by_another(conn, task_id, path)),
                   ("ran_on_studio", kcont.studio_run_by_event(conn, task_id) is not None,
                    ran_on_studio(conn, task_id))]
