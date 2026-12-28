@@ -48,6 +48,7 @@ from .ingest_protection import (
     recover_hermes_persisted_output_with_file_stat,
     redact_sensitive_value,
 )
+from .match_rows import match_rows_after
 from .message_content import normalize_content_value, scrub_surrogates, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
 
@@ -1748,9 +1749,10 @@ class ReconcileMixin(host_uid.HostUidMixin):
         return counts
 
     def _stored_rows_after_frontier(self: LCMEngine) -> List[Dict[str, Any]]:
+        """The rows a live row may be, with the columns that are compared."""
         found: List[Dict[str, Any]] = []
         after = self._last_compacted_store_id
-        while page := self._store.get_session_messages_after(self._session_id, after_store_id=after):
+        while page := match_rows_after(self._store, self._session_id, after):
             found.extend(page)
             after = page[-1]["store_id"]
         return found
