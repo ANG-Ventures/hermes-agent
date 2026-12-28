@@ -7,6 +7,7 @@ import threading
 import pytest
 
 from tests.hermes_cli import kanban_records_board as rec
+from tests.hermes_cli import test_kanban_carry_background as rig
 from tests.hermes_cli import test_kanban_linear_transport as wire
 from hermes_cli import kanban_carry_background as kcb
 from hermes_cli import kanban_continuation as kcont
@@ -22,6 +23,7 @@ from hermes_cli import kanban_worker_hosts as kwh
 from hermes_cli import kanban_workspaces as kws
 
 POOL, OTHER = "pool-a", "pool-b"
+kanban_home, board, loop = rig.kanban_home, rig.board, rig.loop   # fixtures: a pool host on loopback, real rsync
 
 
 @pytest.fixture
@@ -116,6 +118,24 @@ def test_a_drop_and_a_transfer_are_answered_after_their_events_are_gone(home, co
     assert (POOL, path, "held") in _rows(conn, dropped)   # the files left behind keep their row
     now = kws.current(conn, child)
     assert (now.owner_task_id, now.host, now.path) == (child, "studio", given)
+
+
+@pytest.mark.parametrize("fault, starts_on", [("DELETE FROM task_events WHERE kind = 'workspace_carried'", ["ace-ai"]),
+                                              ("DROP TABLE workspaces", [])])
+def test_the_dispatcher_reruns_a_carried_card_only_where_its_files_are(board, loop, fault, starts_on):
+    with open(board / "config.yaml", "a", encoding="utf-8") as f:
+        f.write("records:\n  workspaces: 'on'\n")
+    with kb.connect_closing() as conn:
+        tid, path = rig._card(conn)
+        rig._carry_until_claimed(conn, tid)
+        assert _rows(conn, tid)[0] == ("studio", str(path), "moved")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'ready', claim_lock = NULL WHERE id = ?", (tid,))
+            conn.execute(fault)
+        copies = [c for c in loop.calls if c[0] == "rsync"]
+        _res, spawned = rig._tick_full(conn, defer_pool_clone=True)
+    assert [h for t, h in spawned if t == tid] == starts_on   # never the Studio, whose copy is stale
+    assert [c for c in loop.calls if c[0] == "rsync"] == copies
 
 
 # --- the store ------------------------------------------------------------------------------------
@@ -329,20 +349,20 @@ def test_a_board_rebuilt_from_linear_has_none_recorded(home, tmp_path, monkeypat
     monkeypatch.setattr(wire.lt, "READ_DELAYS", (0.0,))
     fake = wire.FakeLinear()
 
-    def board(name):
+    def enrolled(name):
         kb.init_db(home / name)
         conn = kb.connect(home / name)
         transport = wire._transport(conn, fake)
         e = cap.enrollment(conn)
         return conn, transport, lin.InEnrollment(e.namespace, e.enrollment_id,
                                                  intake.Enrollment(wire.NS, wire.ORG, wire.TEAM))
-    a, transport, _enr = board("a.db")
+    a, transport, _enr = enrolled("a.db")
     tid, path = _card(a, tmp_path)
     _run(a, tid, POOL)
     assert _rows(a, tid) == [(POOL, path, "live")]
     lo.flush(a, tid, transport)
     fake.person_edit(wire._rid(a, "card", tid))
-    b, transport, enr = board("b.db")
+    b, transport, enr = enrolled("b.db")
     lin.rebuild(b, enr, transport)
     (card,) = kb.list_tasks(b, include_archived=True)
     assert "alpha card" in card.title and b.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 0

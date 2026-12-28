@@ -12,7 +12,6 @@ from typing import Optional
 from hermes_cli import kanban_workspaces as _kws
 
 STUDIO = "studio"
-UNPLACED_CHAIN = 0   # no run has this id
 MODES = frozenset({"off", "warn", "enforce"})
 
 
@@ -241,65 +240,8 @@ def remote_run_host(conn, task_id: str) -> Optional[str]:
 
 def _ran_on_studio_at_current_path(conn, task_id: str) -> bool:
     """True when any card that held the current path ran on the Studio while holding it, or when that cannot be read."""
-    return _kws.read(conn, task_id, "ran_on_studio", old=lambda: studio_run_by_event(conn, task_id) is not None,
+    return _kws.read(conn, task_id, "ran_on_studio", old=lambda: _kws.studio_run_by_event(conn, task_id) is not None,
                      new=lambda: _kws.ran_on_studio(conn, task_id), unreadable=True)
-
-
-def studio_run_by_event(conn, task_id: str) -> Optional[int]:
-    """The newest run on the Studio of a card that held the current path while it ran, None when there is none,
-    :data:`UNPLACED_CHAIN` when the chain cannot be placed.
-
-    The path is held from the card's latest ``origin_dropped`` or outgoing
-    ``workspace_transferred`` (both leave the card on a fresh path) to now,
-    and back through the ``--continues`` chain: each source held it up to its
-    ``workspace_transferred`` event (Prism e641269822db), and from its
-    previous drop or transfer (Prism f98378c58467). Run order against those events is by event id, so a run
-    in the same second as the event is placed exactly (Prism c920880fe89d);
-    a run with no events falls back to ``started_at`` and a tie counts
-    (fail closed: the stranded refusal stays). Runs with a NULL host never
-    spawned (or predate host recording) and are not counted.
-    """
-    card, upper, seen = task_id, None, set()
-    while card and card not in seen and len(seen) < 32:
-        seen.add(card)
-        lower = conn.execute(
-            "SELECT id, created_at FROM task_events WHERE task_id=?"
-            " AND kind IN ('origin_dropped','workspace_transferred')"
-            " AND id<? ORDER BY id DESC LIMIT 1",
-            (card, upper[0] if upper else 2**62),
-        ).fetchone()
-        for run_id, started in conn.execute(
-            "SELECT id, COALESCE(started_at, 0) FROM task_runs WHERE task_id=? AND LOWER(host)=? ORDER BY id DESC",
-            (card, STUDIO),
-        ).fetchall():
-            first = conn.execute(
-                "SELECT MIN(id) FROM task_events WHERE task_id=? AND run_id=?", (card, run_id),
-            ).fetchone()[0]
-            after = lower is None or (first > lower[0] if first is not None else started >= lower[1])
-            before = upper is None or (first < upper[0] if first is not None else started <= upper[1])
-            if after and before:
-                return run_id
-        if lower is not None:
-            return None  # the path began at that drop/transfer; earlier holders used another dir
-        cont = conn.execute(
-            "SELECT payload FROM task_events WHERE task_id=? AND kind='continues' ORDER BY id DESC LIMIT 1",
-            (card,),
-        ).fetchone()
-        try:
-            parent = json.loads(cont[0]).get("parent") if cont else None
-        except (TypeError, ValueError, AttributeError):
-            parent = None
-        if not parent:
-            return None
-        upper = conn.execute(
-            "SELECT id, created_at FROM task_events WHERE task_id=? AND kind='workspace_transferred'"
-            " AND json_extract(payload, '$.to')=? ORDER BY id DESC LIMIT 1",
-            (parent, card),
-        ).fetchone()
-        if upper is None:
-            return UNPLACED_CHAIN  # keep the refusal
-        card = parent
-    return None
 
 
 def restore_remote_placeholder(conn, task) -> Optional[str]:
