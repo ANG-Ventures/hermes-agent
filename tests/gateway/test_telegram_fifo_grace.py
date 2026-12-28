@@ -21,7 +21,7 @@ def _busy_telegram_turn():
     event = MessageEvent(text="one more detail", message_type=MessageType.TEXT, source=source)
     key = "telegram:grace-chat"
     runner = object.__new__(GatewayRunner)
-    state = SimpleNamespace(turn=SimpleNamespace(started_ts=100.0, agent=object()))
+    state = SimpleNamespace(turn=SimpleNamespace(started_ts=100.0, agent=object(), ctx=None))
     runner._draining = False
     runner._peek_session_state = lambda _key: state
     runner._effective_busy_input_mode = lambda _source: "interrupt"
@@ -65,7 +65,7 @@ async def test_telegram_followup_after_grace_can_still_preempt(monkeypatch):
     monkeypatch.setenv("HERMES_TELEGRAM_FOLLOWUP_GRACE_SECONDS", "3")
     runner, event, source, key = _busy_telegram_turn()
     runner._resolve_busy_steer_or_redirect = AsyncMock(
-        return_value=SimpleNamespace(steered=False, redirected=False)
+        return_value=SimpleNamespace(steered=False, redirected=False, effective_mode="interrupt")
     )
 
     with patch("gateway.run_inbound.time.time", return_value=105.0):

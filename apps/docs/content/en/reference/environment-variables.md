@@ -129,6 +129,7 @@ Hermes reads environment variables from the process environment and, for user-ma
 | `HERMES_KANBAN_SANDBOX` | Set to `1` to isolate kanban: every kanban path resolves from `HERMES_HOME` itself and every `HERMES_KANBAN_*` path pin is ignored, including a `HERMES_HOME` nested under `~/.hermes` (e.g. a profile's `cache/scratch`, the fleet's default `TMPDIR`), which otherwise resolves to the live root. Refuses (`KanbanLiveBoardRefusedError`) when `HERMES_HOME` is the live root or unset. The test suite sets it for every test. Without it, a `HERMES_HOME` under `~/.hermes` that is neither the root nor `profiles/<name>` is refused rather than mapped to the live board. |
 | `HERMES_KANBAN_DRILL` | Mark a hand-run drill (`=<card id>`). Like `PYTEST_CURRENT_TEST` / `HERMES_TEST_ISOLATION`, it makes any kanban path that resolves to the live root or a live board DB raise `KanbanLiveBoardRefusedError`. |
 | `HERMES_KANBAN_DISPATCH_IN_GATEWAY` | Runtime override for `kanban.dispatch_in_gateway`. Set to `0`, `false`, `no`, or `off` to keep the gateway from starting the embedded Kanban dispatcher; any other non-empty value enables it. Useful when a separate dispatcher process owns the board. |
+| `HERMES_KANBAN_RECLAIM_CARD_HEARTBEAT` | Off switch, read by the dispatcher on every sweep. Set to `1` to judge a lapsed claim by the card's last heartbeat alone, even when an earlier run wrote it. Unset (default), a run's silence is counted from the later of that heartbeat and the run's own start. |
 
 ## Provider Auth (OAuth)
 

@@ -119,9 +119,9 @@ class StatusOutputMixin:
 
     def _emit_diagnostic_status(self, message: str) -> None:
         """A diagnostic on the lifecycle rail, without changing legacy formatting."""
-        from gateway.warning_notifications import DiagnosticText
-        # Keep a producer's narrower class (WaitNoticeText, TerminalFailureText): the gateway filter reads it.
-        self._emit_status(message if isinstance(message, DiagnosticText) else DiagnosticText(message))
+        from gateway.warning_notifications import as_diagnostic
+        # Keeps a producer's kind and narrower class (WaitNoticeText, TerminalFailureText): the gateway filter reads it.
+        self._emit_status(as_diagnostic(message))
 
     def _emit_status(self, message: str) -> bool:
         """Emit a lifecycle status message (CLI + gateway ``status_callback``).
@@ -286,8 +286,8 @@ class StatusOutputMixin:
         self._buffer_retry_message("status", message)
 
     def _buffer_diagnostic_status(self, message: str) -> None:
-        from gateway.warning_notifications import DiagnosticText
-        self._buffer_status(DiagnosticText(message))
+        from gateway.warning_notifications import as_diagnostic
+        self._buffer_status(as_diagnostic(message))
 
     def _buffer_vprint(self, message: str) -> None:
         self._buffer_retry_message("vprint", message)

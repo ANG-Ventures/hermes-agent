@@ -31,7 +31,7 @@ from gateway.restart import (
     resolve_max_actionable_teardown_reserve_s, resolve_stop_drain_deadline_s,
 )
 from gateway.run_common import _UNSET
-from gateway.run_runtime import interrupt_side_agents, managed_turn_count, stop_managed_turns
+from gateway.run_runtime import interrupt_side_agents, managed_turn_count, note_drain_stops, stop_managed_turns
 from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged_managed_turn_count
 from gateway.run_shutdown_agent_cleanup import GatewayAgentCleanupMixin, halfway_to
 from gateway.run_shutdown_home_notice import (
@@ -1929,12 +1929,12 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             with _log_suppressed(logging.DEBUG, "Stuck-turn snapshot failed: %s"):
                 ctx.stuck_strikes.update(await self.async_session_store.turn_strikes(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                     crash_turn_max_age(), keys=list(ctx.interrupted_keys)))
-        # Mark resume_pending BEFORE interrupting so the next message auto-resumes (stuck sessions
-        # still escalate via .restart_failure_counts). CURRENT _running_agents, not the drain snapshot.
-        # interrupted=True: a self-initiated restart becomes restart_consumed_interrupted (auto-surfaces
-        # on boot) instead of restart_consumed (silent).
+        # Mark resume_pending BEFORE interrupting so the next message auto-resumes (stuck sessions still escalate via
+        # .restart_failure_counts). CURRENT _running_agents, not the drain snapshot. interrupted=True: a self-initiated
+        # restart becomes restart_consumed_interrupted (auto-surfaces on boot), not restart_consumed (silent).
         await GatewayRunner._mark_running_sessions_resume_pending(self, "mark_resume_pending", interrupted=True)
         reason = GatewayRunner._shutdown_interrupt_reason(self)
+        note_drain_stops(self)  # after the marks' awaits: a turn that ended meanwhile was not cut
         self._interrupt_running_agents(reason)
         interrupt_grace_timeout = GatewayRunner._post_interrupt_grace_timeout(self)
         loop = asyncio.get_running_loop()

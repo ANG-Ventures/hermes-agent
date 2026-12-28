@@ -7917,9 +7917,9 @@ def _dispatch_once_locked(
         (model, provider), capped = selection
         claimed.model_override, claimed.provider_override = model, provider
         event = {"from_provider": capped["provider"], "to_provider": provider,
-                 "to_model": model}
-        if capped.get("reason") == "pool_shed":
-            event.update({k: capped[k] for k in ("reason", "pool", "eligible", "max_priority")})
+                 "to_model": model, "reason": capped.get("reason", "unknown")}
+        if event["reason"] == "pool_shed":
+            event.update({k: capped[k] for k in ("pool", "eligible", "max_priority")})
         if capped.get("fallback_skipped"):
             event["skipped"] = capped["fallback_skipped"]
         with _kbc.write_txn(conn):

@@ -46,7 +46,7 @@ from hermes_cli.observability.shared_metrics_gateway import note_cron_execution,
 from cron.env_settings import cron_env_setting
 from cron.scheduler_failure_copy import (
     cron_output_dir_display, runner_failure_line, script_display, without_captured_output)
-from cron.script_findings import failure_key, findings_in_lines
+from cron.script_findings import failure_key, findings_in_lines, script_exit
 from agent.inactivity_watch import (
     POLL_INTERVAL_SECONDS,
     build_activity_diagnostic,
@@ -343,7 +343,9 @@ def _repeated_script_error_page(job: dict, error: str | None) -> str | None:
     """
     if not job.get("no_agent") or not error:
         return None
-    if job.get("last_status") == "error" and failure_key(job.get("last_error")) == failure_key(error):
+    last_outcome = run_outcome.from_row(job.get("last_outcome"), job.get("last_error"))
+    if job.get("last_status") == "error" and (
+            failure_key(job.get("last_error"), last_outcome) == failure_key(error, running_outcome(job, error))):
         streak = int(job.get("error_repeat_streak") or 0) + 1
     else:
         streak = 1
@@ -381,7 +383,6 @@ def _detect_gateway_code_skew() -> tuple[str, str] | None:
         return None
 
 
-_SCRIPT_EXIT_RE = re.compile(r"^Script exited with code (-?\d+)\b")
 _ASK_LINE_RE = re.compile(
     r"^\s*(?:[-•·>*]\s*)?\**(?:next|fix|action|to fix|run|recheck|triage|remedy|→)\b",
     re.IGNORECASE,
@@ -392,14 +393,10 @@ _PAGE_LINE_MAX = 300
 _LEAD_GLYPHS_RE = re.compile(r"^(?:[\u2600-\u27bf\U0001f300-\U0001faff]\ufe0f?\s*)+")
 
 
-def _script_exit_routing_text(job_name: str, error: str) -> str:
-    """The job name plus the script's own cause and ask lines, or "" when ERROR is not the runner's
-    ``Script exited with code N`` contract. For the host-down gate only, which routes a page by the
-    hosts it names: it is captured output, so it must never be sent."""
-    m = _SCRIPT_EXIT_RE.match(error or "")
-    if not m:
-        return ""
-    rc = m.group(1)
+def _script_exit_routing_text(job_name: str, error: str, exited: "run_outcome.RunOutcome") -> str:
+    """The job name plus the script's own cause and ask lines, from the report of its nonzero exit.
+    For the host-down gate only, which routes a page by the hosts it names: it is captured output,
+    so it must never be sent."""
     sections: dict[str, list[str]] = {"head": [], "stderr": [], "stdout": []}
     cur = "head"
     for ln in (error or "").splitlines()[1:]:
@@ -417,7 +414,7 @@ def _script_exit_routing_text(job_name: str, error: str) -> str:
 
     out_lines, err_lines = clean(sections["stdout"]), clean(sections["stderr"])
     cause_src = out_lines or err_lines or clean(sections["head"])
-    lines = [f"⚠️ **{job_name}** · rc={rc}"]
+    lines = [f"⚠️ **{job_name}** · rc={exited.exit_code}"]
     # t_c7381202: a printed FINDINGS block is the cause, not a routine status line above it.
     found = findings_in_lines(sections["stdout"]) or findings_in_lines(sections["stderr"])
     if found:
@@ -453,21 +450,20 @@ _HOST_GATE_TEXT_KEY = "_host_gate_text"
 def _script_failure_cause(job: dict, error: str) -> str:
     """One line naming what failed in a no_agent script run, never a line the script printed: a
     credential in a command line reached chat that way (upstream 6b6db4ae759, #78503)."""
-    m = _SCRIPT_EXIT_RE.match(error)
-    if m:
-        return f"{script_display(job.get('script'))} exited with code {m.group(1)}"
+    if exited := script_exit(error, running_outcome(job, error)):
+        return f"{script_display(job.get('script'))} exited with code {exited.exit_code}"
     return runner_failure_line(error)
 
 
 def _script_exit_page(job: dict, error: str) -> str:
     """House page for a no_agent script's nonzero exit, or "" when ERROR is not
-    the script runner's ``Script exited with code N`` contract."""
-    m = _SCRIPT_EXIT_RE.match(error or "")
-    if not m:
+    the script runner's report of one."""
+    exited = script_exit(error, running_outcome(job, error))
+    if not exited:
         return ""
     job_id = job.get("id") or job.get("name") or "<job_id>"
     return (
-        f"⚠️ **{job.get('name') or job_id}** · rc={m.group(1)}\n"
+        f"⚠️ **{job.get('name') or job_id}** · rc={exited.exit_code}\n"
         f"{_script_failure_cause(job, error)}. Its output is not quoted here because it can hold credentials.\n"
         f"Log: {cron_output_dir_display(job_id)} (`hermes cron runs {job_id}`)"
     )
@@ -484,10 +480,11 @@ def _findings_deliver_job(job: dict, error: Optional[str]) -> dict:
         if not job.get("no_agent"):
             return job
         text = str(error or "")
-        m = _SCRIPT_EXIT_RE.match(text)
-        if m:
-            job[_HOST_GATE_TEXT_KEY] = _script_exit_routing_text(str(job.get("name") or job.get("id") or ""), text)
-        if not m or m.group(1) != "1":
+        exited = script_exit(text, running_outcome(job, text))
+        if exited:
+            job[_HOST_GATE_TEXT_KEY] = _script_exit_routing_text(
+                str(job.get("name") or job.get("id") or ""), text, exited)
+        if not exited or exited.exit_code != 1:
             return job
         # the stdout section must hold a report: stop at the next section marker so an
         # empty "stdout:" followed by "stderr:" is not read as findings.
@@ -600,7 +597,7 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     job_name = job.get("name") or job.get("id") or "cron job"
     job_id = job.get("id") or job_name
     text = (error or "unknown error").strip()
-    if job.get("no_agent") and not _SCRIPT_EXIT_RE.match(text):
+    if job.get("no_agent") and not script_exit(text, running_outcome(job, text)):
         text = without_captured_output(text)
     lower = text.lower()
 
@@ -725,7 +722,7 @@ def _upsert_incident_for_failure(
 
         incident_id, _is_new = upsert_incident(
             job["id"], str(error or ""), job_name=job.get("name"),
-            output_file=output_file, failure_type=failure_type)
+            output_file=output_file, failure_type=failure_type, outcome=running_outcome(job, error))
         incident = get_incident(incident_id)
         state = incident.get("state") if incident else None
         withheld = state == "closed" or (
@@ -982,7 +979,7 @@ from cron.jobs import (
     LATE_FIRE_KEY, AmbiguousJobReference, _ensure_cron_dir, advance_next_run, advance_next_runs, claim_dispatch, claim_job_for_fire, fire_claim_fence,
     clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, is_declared_findings_exit, is_deferred_exit,
     mark_job_run,
-    get_job, live_fire_claim_owner, resolve_job_ref, save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
+    get_job, live_fire_claim_owner, resolve_job_ref, running_outcome, save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
 from cron import job_args as _job_args, run_outcome, store_health
 from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.executions import (
@@ -2704,9 +2701,9 @@ def _run_no_agent_job(
             f"{output}\n\n"
             f"Time: {now_iso}"
         )
-        exited = _SCRIPT_EXIT_RE.match(output)
+        exited = script_exit(output, running_outcome(job, output))
         findings = exited and is_declared_findings_exit(job, output)
-        status = f"findings (exit {exited.group(1)})" if exited and findings else "script failed"
+        status = f"findings (exit {exited.exit_code})" if exited and findings else "script failed"
         return False, f"{header}**Status:** {status}\n\n{output}\n", alert, output
 
     # wakeAgent=false is a silent signal, same as empty stdout.
@@ -4353,7 +4350,7 @@ def _compose_run_delivery(
             "PHASE=cron_restart_kill job=%s: script killed by gateway shutdown — not paged; "
             "re-fires after restart", job.get("name") or job["id"])
         deliver_content = ""
-    elif is_deferred_exit(err):
+    elif is_deferred_exit(err, running_outcome(job, err)):
         # rc 76 = house DEFERRED (target host away / in its other OS; nothing ran). Same rule that
         # records last_status "deferred" (cron/jobs.py, t_5c58441f): no page, no incident (t_59584170).
         logger.info("PHASE=cron_deferred job=%s: rc 76 deferred — not paged",

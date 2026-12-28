@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
+from cron.run_outcome import RunOutcome, sentence
+from cron.script_findings import script_exit
 from hermes_constants import display_hermes_home
 
 
@@ -236,11 +238,11 @@ def script_failed_notice(job_name: str, job_id: str, detail: str = "") -> str:
     )
 
 
-# Failure strings cron.scheduler_script and cron.monitor return before any model call. Matched on
+# Failure strings cron.scheduler_script and cron.monitor return before any model call, beside a
+# script's nonzero exit (``script_exit``). Matched on
 # the leading shape only: their tail is captured output (a traceback "timed out", a third-party
 # "HTTP 403", a script body stored as the path) that the provider classifier misreads.
 _SOURCE_FAILURE_PREFIXES = (
-    "script exited with code",
     "script execution failed",
     "script not found",
     "script path is not a file",
@@ -285,14 +287,21 @@ def _vetted_detail(text: str) -> str:
 
 
 # Leading runner shapes whose text up to here is fixed; anything after is captured output or a path.
-_RUNNER_HEAD = re.compile(r"^(Script exited with code -?\d+|Script timed out after \d+s|Script cancelled)")
+_RUNNER_HEAD = re.compile(r"^(Script timed out after \d+s|Script cancelled)")
 
 
-def script_failure_summary(text: str) -> str:
+def _is_source_failure(text: str) -> bool:
+    """TEXT opens with one of the shapes above, in any letter case (``capitalize`` gives the runner's)."""
+    return text.lower().startswith(_SOURCE_FAILURE_PREFIXES) or script_exit(text.capitalize()) is not None
+
+
+def script_failure_summary(text: str, outcome: Optional[RunOutcome] = None) -> str:
     """One line describing a script failure that may leave this host (the model, and through its
     reply the chat): the vetted diagnostic, else the runner's fixed head, never captured output."""
     if detail := _vetted_detail(text):
         return detail
+    if exited := script_exit(text.strip(), outcome):
+        return sentence(RunOutcome("failed", exited.exit_code))
     head = _RUNNER_HEAD.match(text.strip())
     return head.group(1) if head else "The script did not finish successfully."
 
@@ -317,7 +326,7 @@ def runner_failure_line(text: str) -> str:
     exception text (it can carry the command line) and of a ``script`` value that is not a path."""
     if text.startswith(_BLOCKED_PATH_HEAD):
         return _BLOCKED_PATH_HEAD
-    if text.lower().startswith(_SOURCE_FAILURE_PREFIXES + ("script timed out",)):
+    if text.lower().startswith("script timed out") or _is_source_failure(text):
         return script_failure_summary(text).rstrip(".")
     line = re.sub(r"\s+", " ", without_captured_output(text)).strip()
     return line if len(line) <= 300 else line[:299].rstrip() + "…"
@@ -325,10 +334,9 @@ def runner_failure_line(text: str) -> str:
 
 def source_failure_notice(job_name: str, job_id: str, text: str) -> Optional[str]:
     """Notice for a script/monitor runner failure, or None when ``text`` is not one."""
-    lower = text.lower()
-    if lower.startswith("script timed out"):
+    if text.lower().startswith("script timed out"):
         return script_timeout_notice(job_name, job_id)
-    if not lower.startswith(_SOURCE_FAILURE_PREFIXES):
+    if not _is_source_failure(text):
         return None
     return script_failed_notice(job_name, job_id, _vetted_detail(text))
 
