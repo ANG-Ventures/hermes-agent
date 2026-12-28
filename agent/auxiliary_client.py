@@ -36,6 +36,7 @@ from agent.error_classifier import (
     is_reasoning_field_rejection,
     is_reasoning_required_rejection,
 )
+from agent.auxiliary_chain_entry import own_route_entry
 from agent.auxiliary_custom_credentials import (
     _normalize_api_key, declared_custom_credential_identity, declared_custom_key_for_base_url, entry_pool_key,
     fast_catalog_provider)
@@ -4789,14 +4790,11 @@ def resolve_task_fallback_chain(
 ) -> list[tuple[int, dict[str, Any]]]:
     """``auxiliary.<task>.fallback_chain`` as ``(index, entry)`` with ``auto`` resolved.
 
-    For readers that pin a chain route themselves instead of walking it
-    through :func:`_try_configured_fallback_chain` (compression refusal
-    re-send, compression stall retry). An ``auto`` entry becomes the
-    session's main model, and is DROPPED when there is no live main runtime
-    or when it resolves to the task's own configured primary
-    (``auxiliary.<task>.provider``/``model``): re-sending to the route that
-    just refused or stalled would only repeat the failure. Indices are the
-    configured positions, so labels stay ``fallback_chain[<i>]``.
+    For readers that pin a chain route themselves instead of walking it through
+    :func:`_try_configured_fallback_chain` (compression refusal re-send, stall retry). An ``auto`` entry becomes the
+    session's main model, and is DROPPED without a live main runtime or when it is the task's own
+    configured primary: that route just refused or stalled. Any other entry carries its own key
+    (:func:`own_route_entry`). Indices are the configured positions (``fallback_chain[<i>]``).
     """
     task_config = _get_auxiliary_task_config(task) if task else {}
     chain = task_config.get("fallback_chain")
@@ -4821,6 +4819,8 @@ def resolve_task_fallback_chain(
             if ident == primary:
                 continue
             entry = resolved
+        elif (entry := own_route_entry(entry, f"auxiliary.{task}.fallback_chain[{index}]")) is None:
+            continue
         out.append((index, entry))
     return out
 

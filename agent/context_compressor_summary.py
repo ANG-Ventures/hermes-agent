@@ -67,22 +67,24 @@ class SummaryDispatchMixin:
         is refused, so every later attempt aborts (#123362). Name the main runtime explicitly.
         A stall-fallback ``pinned`` route replaces the whole route: merged over the main runtime, the
         main api_key/base_url would ride into the fallback entry's call (to its host, or instead of it).
-        The main route is complete even with empty fields: an authoritative task keeps compression
-        policy but never fills an unset endpoint/key/wire mode from the failed aux route (#130895).
+        Both routes are complete even with empty fields: an authoritative task keeps compression
+        policy but never fills an unset endpoint/key/wire mode from the failed aux route (#130895),
+        which would send a pin's key to the primary's endpoint (t_5f4f39ef).
         """
+        from agent.auxiliary_task_config import authoritative_auxiliary_task
+
         if pinned:
             # Clear first: a keyless pin (local server) resolves its own credential, never the main one.
             for key in ("provider", "model", "base_url", "api_key", "api_mode"):
                 call_kwargs.pop(key, None)
             call_kwargs.update(pinned)
+            call_kwargs["task"] = authoritative_auxiliary_task(call_kwargs.get("task") or "compression")
             return
         if self.summary_model:
             call_kwargs["model"] = self.summary_model
             return
         if not getattr(self, "_summary_model_fallen_back", False):
             return
-        from agent.auxiliary_task_config import authoritative_auxiliary_task
-
         call_kwargs["task"] = authoritative_auxiliary_task(call_kwargs.get("task") or "compression")
         for key, value in (
             ("provider", self.provider),
