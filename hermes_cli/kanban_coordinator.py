@@ -621,6 +621,10 @@ def settle(root: Path, token: str) -> dict:
             write_pointer(root, replace(pointer, state=HERE))       # it died between the receipt and the pointer
         if token in accepted:
             return {"taken": True, "epoch": int(accepted[token]), "dbs": {}}
+        if token and pointer.state == HERE and pointer.move == token:
+            # A home taken by the earlier unpack, which wrote this pointer first and kept no receipt: it is
+            # writable, so a no here would let the old home write again too.
+            return {"taken": True, "epoch": pointer.epoch, "dbs": {}}
         _discard(root, _inbox(root, token).name)
         return {"taken": False}
 
