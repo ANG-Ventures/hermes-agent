@@ -961,14 +961,15 @@ def _retry_compression_on_fallback_chain(
     on_commit_overrun: Optional[Callable[[float, float], None]] = None,
     on_timeout_cause: Optional[Callable[[bool, bool], None]] = None, telemetry_agent: Any = None,
     new_fence: Optional[Callable[[], CompressionCommitFence]] = None, escalate_deterministic: bool = False,
-    hard_deadline_monotonic: Optional[float] = None,
+    hard_deadline_monotonic: Optional[float] = None, stalled_step: str = "",
 ) -> Optional[tuple[list, str]]:
     """Re-run an aborted compression with the summary route pinned: once on the configured chain entry,
     then — when ``escalate_deterministic`` (a stall backoff already burned one idle window this session,
     #112420) — once with the summary LLM skipped so compress() commits its deterministic fallback summary.
     Returns ``(messages, system_prompt)`` on real compression, else ``None`` and the caller degrades as
     before. The entry's ``timeout`` sets the idle window. Re-runs the whole worker, so pre-compression
-    callbacks must be idempotent.
+    callbacks must be idempotent. After a timeout in the gateway's own work (``stalled_step``, or a retry's)
+    no model is asked: only the deterministic route is left.
 
     A summary-model retry spends only the primary's REMAINING pre-commit budget
     (``precommit_deadline_monotonic``, shared with the primary attempt), so a stalled primary plus a
@@ -988,8 +989,8 @@ def _retry_compression_on_fallback_chain(
         return None
     retry_fences: list[CompressionCommitFence] = []
     for route in _stall_retry_routes(escalate_deterministic):
-        if retry_fences and retry_fences[-1].stalled_step:
-            break  # the retry stalled in the gateway's own work, not on its model
+        if (retry_fences[-1].stalled_step if retry_fences else stalled_step) and not route.get("deterministic"):
+            continue  # another model would only repeat the gateway's own work
         recovered = _run_pinned_compression_retry(
             route, retry_fences=retry_fences, worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
             idle_timeout_seconds=idle_timeout_seconds, total_ceiling_seconds=total_ceiling_seconds,
@@ -1052,7 +1053,7 @@ def _run_pinned_compression_retry(
         idle = min(idle, ceiling)
     if deterministic:
         logger.warning(
-            "Context compression stalled on every summary route — committing the %s (no summary model) "
+            "Context compression timed out — committing the %s (no summary model) "
             "before continuing without compression", route["label"],
         )
     else:
@@ -1090,8 +1091,8 @@ def _run_pinned_compression_retry(
     streak_after = getattr(compressor, "_fallback_compression_streak", 0)
     if deterministic or (isinstance(streak_after, int) and isinstance(streak_before, int) and streak_after > streak_before):
         logger.warning(
-            "Context compression committed a deterministic fallback summary on %s after the primary summary route "
-            "stalled (no summary model produced output)", route["label"],
+            "Context compression committed a deterministic fallback summary on %s after the primary attempt "
+            "timed out", route["label"],
         )
     else:
         logger.info("Context compression recovered on %s after the primary summary route stalled", route["label"])
@@ -1330,8 +1331,7 @@ def run_compress_context_with_progress_timeout(
         since_progress = fence.seconds_since_progress()
         # Lease is free, so run the fallback BEFORE on_timeout: that callback records
         # the summary-failure cooldown, which would no-op the retry's summary call.
-        # Not after a stall in the gateway's own work: another model would only repeat that work.
-        if stall_fallback and not fence.stalled_step:
+        if stall_fallback:
             recovered = _retry_compression_on_fallback_chain(
                 worker=fallback_worker or worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
                 idle_timeout_seconds=unclamped_idle, total_ceiling_seconds=unclamped_ceiling,
@@ -1340,6 +1340,7 @@ def run_compress_context_with_progress_timeout(
                 on_commit_overrun=on_commit_overrun,
                 on_timeout_cause=on_timeout_cause, telemetry_agent=telemetry_agent, new_fence=new_fence,
                 escalate_deterministic=escalate_deterministic, hard_deadline_monotonic=hard_deadline_monotonic,
+                stalled_step=fence.stalled_step,
             )
             if recovered is not None:
                 return recovered
@@ -4137,6 +4138,7 @@ def _run_summary_phase(
             _emit_aborted_attempt_telemetry(
                 agent, attempt.started_at, f"rollback:{type(_rollback_exc).__name__}", attempt.seed
             )
+            attempt.stages.finish(agent.session_id)
             raise
         _restore_messages_snapshot(messages, messages_before_compression)
         # Record after restore so rollback cannot wipe a stall backoff, and
@@ -4170,6 +4172,7 @@ def _run_summary_phase(
         _emit_aborted_attempt_telemetry(
             agent, attempt.started_at, f"exception:{error_type_name(_compress_exc)}", attempt.seed
         )
+        attempt.stages.finish(agent.session_id)
         raise
     finally:
         _stop_heartbeat("context compression completed")

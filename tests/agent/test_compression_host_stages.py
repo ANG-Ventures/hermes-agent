@@ -15,6 +15,7 @@ import pytest
 
 from agent import conversation_compression as cc
 from agent.compression_facade import _CommitFenceRegistration, _run_under_progress_timeout
+from agent.context_compressor import take_deterministic_summary_pin
 from agent.conversation_compression_deadline import HostStages
 from tests.agent.test_compression_stall_interrupt import _build_agent, _messages
 
@@ -33,12 +34,12 @@ def agent(tmp_path, monkeypatch):
     return agent
 
 
-def _compress(agent):
+def _compress(agent, approx_tokens=50_000):
     attempts = []
 
     def run(fence, target_messages, same_turn_fallback_recovery=False):
         attempts.append(fence)
-        return cc.compress_context(agent, target_messages, "sys", approx_tokens=50_000, commit_fence=fence,
+        return cc.compress_context(agent, target_messages, "sys", approx_tokens=approx_tokens, commit_fence=fence,
                                    bypass_cooldown=same_turn_fallback_recovery)
 
     fence = cc.CompressionCommitFence()
@@ -46,6 +47,7 @@ def _compress(agent):
     result, _prompt = _run_under_progress_timeout(
         agent, run, messages, "sys", active_fence=fence, registration=_CommitFenceRegistration(fence),
         fence_registration_lock=threading.RLock(), idle_timeout=IDLE_SECONDS, total_ceiling=60.0,
+        approx_tokens=approx_tokens,
     )
     return result, attempts
 
@@ -86,6 +88,41 @@ def test_stall_before_the_summary_was_asked_for_does_not_blame_or_retry_a_model(
     assert len(attempts) == 1
     [warning] = agent.warnings
     assert "own step 'memory hand-off before the summary'" in warning
+
+
+def test_over_window_request_still_gets_the_model_free_summary_after_a_timeout_in_local_work(agent, monkeypatch):
+    """The ceiling can pass while the gateway checks a finished summary. No model is asked again, but a request that
+    does not fit the window cannot go out uncompressed either."""
+    agent.context_compressor.context_length = 64_000
+    compress, reject = agent.context_compressor.compress, cc._candidate_rejected
+    model_free = []
+
+    def compress_noting_the_route(messages, **kwargs):
+        model_free.append(take_deterministic_summary_pin())
+        return compress(messages, **kwargs)
+
+    def first_check_outlasts_the_ceiling(*args, **kwargs):
+        if len(model_free) == 1:
+            time.sleep(1.3 * IDLE_SECONDS)  # health: allow HX013 -- slow local work is the behaviour under test
+        return reject(*args, **kwargs)
+
+    agent.context_compressor.compress = compress_noting_the_route
+    monkeypatch.setattr(cc, "_candidate_rejected", first_check_outlasts_the_ceiling)
+    result, _attempts = _compress(agent, approx_tokens=70_000)
+    assert model_free == [False, True], "the configured backup model was asked, or nothing was"
+    assert (len(result), agent.warnings) == (2, [])
+
+
+def test_attempt_that_raises_is_timed(agent, monkeypatch, caplog):
+    def failing(_messages, **_kwargs):
+        raise RuntimeError("engine broke")
+
+    agent.context_compressor.compress = failing
+    _slow(monkeypatch, cc, "_pre_compress_memory_context", 1.2)
+    with caplog.at_level(logging.INFO, logger="agent.build_stage_clock"), pytest.raises(RuntimeError, match="engine broke"):
+        cc.compress_context(agent, _messages(), "sys", approx_tokens=50_000)
+    [line] = [r.getMessage() for r in caplog.records if "PHASE=compression_stages" in r.getMessage()]
+    assert "memory hand-off before the summary:wall=" in line and "engine:wall=" in line
 
 
 def test_retry_that_ends_without_a_summary_does_not_skip_the_next_route(monkeypatch):
