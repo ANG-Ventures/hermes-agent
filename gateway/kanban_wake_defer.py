@@ -197,6 +197,9 @@ class PendingWakes:
             # clock: the owner has been waiting since then.
             "first_seen": float(existing["first_seen"]) if existing else now,
         }
+        if existing and (existing.get("has_legacy_wake") or bool(existing.get("wake_refs")) != bool(wake_refs)):
+            # A mixed batch owes a turn independently of the recorded generations.
+            row["has_legacy_wake"] = True
         if existing and existing.get("wake_refs") and not wake_refs:
             # A switch rollback must not orphan the recorded part of this batch.
             row["wake_refs"] = existing["wake_refs"]
@@ -479,10 +482,11 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         task_id, platform_str, chat_id = row["task_id"], row["platform"], row["chat_id"]
         try:
             if row.get("wake_refs") and not await finish_pending(row, "reconcile"):
-                # Already settled, or reclaimed by the notifier after expiry.
-                state.rows.pop(key, None)
-                dirty = True
-                continue
+                # A stale receipt cancels only the recorded part of a mixed batch.
+                if not row.get("has_legacy_wake"):
+                    state.rows.pop(key, None)
+                    dirty = True
+                    continue
             drop = await asyncio.to_thread(_read_drop_reason, kb, row)
         except Exception as exc:
             logger.warning("kanban wake deferred: cannot re-read %s (%s); retrying", key, exc)
