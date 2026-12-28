@@ -1,0 +1,77 @@
+"""Exercise the real boomerang state and dispatch against a scratch board."""
+import asyncio
+import json
+import sqlite3
+import time
+
+import pytest
+
+from gateway import kanban_boomerang_wake as bw, session_ask
+from gateway.kanban_watchers_notifier import claimant_id
+from hermes_cli import kanban_wakes as wakes
+from tests.gateway.test_kanban_notifier_conversation import rig  # noqa: F401
+
+
+def entry(rig, eid=1, state='running'):
+    rig.sql(f"UPDATE tasks SET home_kind='conversation', home_conversation_id='{rig.cid}'")
+    return dict(key=bw.claim_key(None, rig.tid, eid), board='default', task_id=rig.tid, event_id=eid,
+                kind='review_requested', row=bw.ROW_REVIEW_HUMAN, state=state, claimed_at=time.time(),
+                delegation_id=f'del-{eid}', status='review', route={}, home_sid='operator:old')
+
+
+def test_restart_same_row(rig, monkeypatch):
+    e = entry(rig)
+    ref = wakes.gateway_op('owner', 'default', task_id=rig.tid, recipient=rig.cid,
+                           events=[[1, e['kind']]], boot_id=claimant_id())['1']
+    state = bw.BoomerangWakeState()
+    assert state.claim(e['key'], e)
+    wakes.gateway_op('finish', 'default', refs=[ref], state='handled')
+    assert rig.states() == [('claimed',)]
+    seen = []
+
+    async def child(runner, row, store, run):
+        seen.append(row['key'])
+        store.update_claim(row['key'], state='terminal', outcome='approve',
+                           handback=bw.handback_row(row, {'action': 'approve'}, turn_text='decision'))
+
+    monkeypatch.setattr(bw.wake_queue, 'run_queued', child)
+
+    async def restart():
+        await bw._restart_redispatch_or_lost(rig.runner(), e, bw.BoomerangWakeState(), time.time())
+        await asyncio.gather(*(bw._INFLIGHT[k] for k in seen or [e['key']]))
+
+    asyncio.run(restart())
+    assert seen == [e['key']]
+    assert rig.sql('SELECT id, holder, attempts FROM owed_wakes') == [(ref[0], 'boomerang', 2)]
+    did, = state.handbacks()
+    assert 'decision' in rig.sql('SELECT detail FROM owed_wakes')[0][0]
+    assert json.loads(state.path.read_text())['claims'][e['key']]['state'] == 'terminal'
+    state.drop_handback(did)
+    assert rig.states() == [('handled',)]
+    assert json.loads(state.archive_path.read_text())['outcome'] == 'approve'
+
+
+def test_import_once_after_crash(rig):
+    state = bw.BoomerangWakeState()
+    a, b, c = entry(rig), entry(rig, 2, 'terminal'), entry(rig, 3, 'deferred')
+    state.path.parent.mkdir(exist_ok=True)
+    data = dict(claims={e['key']: e for e in (a, b, c)}, handbacks={'del-2': dict(claim_key=b['key'], turn='read')},
+                dead_letters={'gone': dict(claim_key=bw.claim_key(None, rig.tid, 4), turn='dead')})
+    state.path.write_text(json.dumps(data))
+    rig.sql("CREATE TRIGGER crash BEFORE INSERT ON owed_wakes WHEN (SELECT count(*) FROM owed_wakes)>0 "
+            "BEGIN SELECT RAISE(ABORT, 'crash'); END")
+    with pytest.raises(sqlite3.Error, match='crash'):
+        state.claims()
+    assert not rig.states() and json.loads(state.path.read_text()) == data
+    rig.sql('DROP TRIGGER crash')
+    assert set(state.claims()) == set(data['claims'])
+    assert rig.sql("SELECT not_before > 0 FROM owed_wakes WHERE state='deferred'") == [(1,)]
+    before = rig.sql('SELECT id, gen, detail FROM owed_wakes')
+    assert len(before) == 4
+    state.path.write_text('{}')
+    fresh = bw.BoomerangWakeState()
+    assert fresh.handbacks()['del-2']['turn'] == 'read'
+    assert fresh.dead_letters()['gone']['turn'] == 'dead'
+    assert set(fresh.claims()) == set(data['claims'])
+    assert before == rig.sql('SELECT id, gen, detail FROM owed_wakes')
+    assert type(session_ask.new_state()) is bw.BoomerangWakeState
