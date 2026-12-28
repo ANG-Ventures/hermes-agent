@@ -1,6 +1,6 @@
 """One real delegation unit whose dispatcher held a stale endpoint (run by test_delegation_stale_endpoint.py).
 
-argv: <HERMES_HOME> <the endpoint the provider names once the unit starts> <"named" | "parent">.
+argv: <HERMES_HOME> <the endpoint the provider names once the unit starts> <"named" | "parent"> [<a fallback's endpoint>].
 The dispatcher resolves provider ``custom:lane`` to a dead address, builds the child and writes the record. The unit then
 starts, and reads the live address for the same name. ``named``: ``delegation.provider`` picks the lane. ``parent``: the child
 inherits it from the parent, whose endpoint may be hand-picked.
@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 home, live, source = sys.argv[1:4]
+backup = sys.argv[4] if len(sys.argv) > 4 else ""
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 os.environ["HERMES_HOME"] = home
 
@@ -29,11 +30,13 @@ STALE = "http://127.0.0.1:1/unrouted-lane"
 
 def configure(url):
     delegation = "  provider: custom:lane\n  model: child-m\n" if source == "named" else ""
+    fallback = "[{provider: custom:backup, model: child-m}]" if backup else "[]"
+    lanes = f"- name: backup\n  base_url: {backup}\n  api_key: k\n  api_mode: chat_completions\n" if backup else ""
     Path(home, "config.yaml").write_text(
         "model:\n  provider: custom:lane\n  default: m\ncustom_providers:\n- name: lane\n"
         f"  base_url: {url}\n  api_key: k\n  api_mode: chat_completions\n"
         "  models:\n    m:\n      context_length: 256000\n    child-m:\n      context_length: 256000\n"
-        f"delegation:\n{delegation}  fallback_providers: []\n")
+        f"{lanes}delegation:\n{delegation}  fallback_providers: {fallback}\n")
 
 
 def dispatch():
