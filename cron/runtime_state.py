@@ -164,7 +164,30 @@ CREATE TABLE IF NOT EXISTS job_retired (
     cleared_by TEXT,
     cleared_why TEXT,
     PRIMARY KEY (job_id, at)
-)
+);
+-- cron/occurrence_store.py; instants are UTC ISO text
+CREATE TABLE IF NOT EXISTS occurrences (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    due_at TEXT NOT NULL,
+    cause TEXT NOT NULL CHECK (cause IN ('schedule','manual','catch_up','retry','requeue','replay')),
+    state TEXT NOT NULL CHECK (state IN
+        ('due','claimed','running','held','interrupted','done','missed','cancelled')),
+    not_before TEXT,
+    hold_reason TEXT CHECK (hold_reason IN ('quota','unreachable','spread','dispatch')),
+    owner TEXT,
+    lease_until TEXT,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    retry_of TEXT,
+    execution_id TEXT,
+    prompt TEXT,
+    schedule_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_occ_slot ON occurrences(job_id, due_at) WHERE cause = 'schedule';
+CREATE INDEX IF NOT EXISTS idx_occ_open ON occurrences(job_id, due_at)
+    WHERE state IN ('due','claimed','running','held','interrupted')
 """
 
 # Top-level jobs.json keys a mirror write embeds (first, so a 256-byte peek reads them): the seq
