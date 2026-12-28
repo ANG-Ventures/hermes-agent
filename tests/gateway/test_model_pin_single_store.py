@@ -17,7 +17,9 @@ import pytest
 
 import gateway.run as gateway_run
 from gateway.chat_model_pins import ChatModelPins
-from gateway.config import GatewayConfig, Platform
+from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.platforms.api_server import APIServerAdapter
+from gateway.platforms.api_server_request_options import resolve_agent_runtime
 from gateway.session import SessionEntry, SessionSource, SessionStore, build_session_key
 
 KEY = "agent:main:discord:c1:c1"
@@ -73,6 +75,25 @@ def test_a_clear_from_another_process_reaches_the_next_turn(tmp_path):
     code = f"from gateway.chat_model_pins import ChatModelPins; ChatModelPins({str(tmp_path)!r}).set(*{CHAT!r}, None)"
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60, cwd=Path(gateway_run.__file__).parents[1])
     assert _turn_model(runner) == "global-model"
+
+
+@pytest.mark.parametrize("pinned, asked", [(CHOSEN, "chosen"), (None, "global-model"), ("no row", "global-model")])
+def test_an_api_server_request_runs_the_chats_choice(tmp_path, monkeypatch, pinned, asked):
+    """After a restart, a request that names the chat's key runs its pin; a chat without one runs the default."""
+    if pinned != "no row":
+        ChatModelPins(tmp_path).set(*CHAT, pinned)
+    runner = _boot(tmp_path)
+    default = {"provider": "default", "api_key": "k", "base_url": "https://default/v1"}
+    lane = {**CHOSEN, "api_key": "live", "base_url": "https://lane/v1"}
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: runner)
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: dict(default))
+    monkeypatch.setattr(gateway_run, "_resolve_gateway_model", lambda *_: "global-model")
+    monkeypatch.setattr(gateway_run.GatewayRunner, "_reresolve_model_override_credentials", lambda *_: dict(lane))
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    model, runtime, *_ = resolve_agent_runtime(
+        adapter, session_id="api-1", gateway_session_key=KEY, requested_model=None, requested_provider=None, route=None)
+    expected = lane if pinned == CHOSEN else default
+    assert (model, runtime["api_key"], runtime["base_url"]) == (asked, expected["api_key"], expected["base_url"])
 
 
 def test_a_malformed_pin_stops_the_turn(tmp_path):
