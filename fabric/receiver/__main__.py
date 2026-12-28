@@ -61,7 +61,8 @@ def _serve(args: argparse.Namespace) -> int:
 def _list(args: argparse.Namespace) -> int:
     for tail in _call(args, "tails", {}):
         print(f"{tail['tail_id']}\t{tail['age_ms'] / _UNIT_MS['d']:.1f}d\t{'kept' if tail['kept'] else '-'}\t"
-              f"{tail['rows']} rows\ttail from {tail['host']}, epoch {tail['epoch']}\t{tail['session_id']}\t"
+              f"{tail['rows']} rows{' and a manifest' if tail['manifest'] else ''}\ttail from {tail['host']}, "
+              f"epoch {tail['epoch']}\t{tail['session_id']}\t"
               f"{tail['reason']}")
     return 0
 
