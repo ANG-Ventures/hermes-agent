@@ -555,30 +555,30 @@ def _parse_inline_provider_model(
     if _user_provider_lists_model(raw, current_provider, user_providers):
         return None
 
-    # provider:model. Skip already-slash-qualified slugs with variant tags,
-    # e.g. anthropic/claude-sonnet-4.5:extended.
-    colon_pos = raw.find(":")
-    if colon_pos > 0 and "/" not in raw[:colon_pos]:
-        left = raw[:colon_pos].strip()
-        right = raw[colon_pos + 1 :].strip()
-        if left and right:
-            if is_aggregator(current_provider) and left.lower() in _AGGREGATOR_VENDOR_NAMESPACES:
-                return None
-            pdef = resolve_provider_full(left, user_providers, custom_providers)
-            if pdef is not None and _inline_provider_matches_exact_id(left, pdef.id):
-                return pdef.id, right
+    # Only the first delimiter can introduce a provider (vendor/model:free).
+    match = re.search(r"[:/]", raw)
+    if not match:
+        return None
+    left = raw[:match.start()].strip()
+    if is_aggregator(current_provider) and (
+        match.group() == "/" or left.lower() in _AGGREGATOR_VENDOR_NAMESPACES
+    ):
+        return None
 
-    # provider/model. On aggregators, slash already means vendor/model and must
-    # remain a model id. Off aggregators, slash can be accepted as a friendly
-    # provider switch shorthand.
-    slash_pos = raw.find("/")
-    if slash_pos > 0 and not is_aggregator(current_provider):
-        left = raw[:slash_pos].strip()
-        right = raw[slash_pos + 1 :].strip()
-        if left and right:
-            pdef = resolve_provider_full(left, user_providers, custom_providers)
-            if pdef is not None and _inline_provider_matches_exact_id(left, pdef.id):
-                return pdef.id, right
+    # parse_ref knows fleet lanes; supply the candidate for custom providers.
+    # Use its lane boundary, not its normalized name: typed ids can be case
+    # sensitive and include a window suffix, or be unknown to the slot view.
+    from hermes_cli.model_ref import parse_ref
+
+    text = left.lower() + "/" + raw[match.end():].strip()
+    try:
+        lane = parse_ref(text, provider=left).lane
+    except ValueError:
+        return None
+    if lane:
+        pdef = resolve_provider_full(left, user_providers, custom_providers)
+        if pdef is not None and _inline_provider_matches_exact_id(lane, pdef.id):
+            return pdef.id, text[len(lane) + 1:]
 
     return None
 

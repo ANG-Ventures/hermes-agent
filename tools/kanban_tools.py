@@ -1898,8 +1898,9 @@ def _handle_create(args: dict, **kw) -> str:
     _check(force_model is None or isinstance(force_model, str), "force_model must be a reason string")
     model_rewritten = None  # G7 (t_1e1450d1): a RETIRED id becomes its successor unless forced
     if model_override and not (force_model or "").strip():
-        from hermes_cli.model_registry import retired_rewrite
-        model_override, model_rewritten = retired_rewrite(model_override)
+        from hermes_cli.model_registry import retired_resolve
+        model_override, note, refusal = retired_resolve(model_override)
+        model_rewritten = note or refusal
     allow_flagship = args.get("allow_flagship")
     _check(allow_flagship is None or isinstance(allow_flagship, str),
            "allow_flagship must be a reason string")

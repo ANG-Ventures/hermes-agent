@@ -968,7 +968,7 @@ def _rewrite_retired_cli_model(args) -> None:
     """A RETIRED ``-m/--model`` id becomes its successor, as cron/delegate/kanban do (t_045102b3).
 
     A raw ``hermes chat -m claude-opus-4-8`` from a cron's scratch script went out as given:
-    retired_rewrite ran only on the tool paths. Logged as ``model_canonicalised`` with the
+    rewriting ran only on the tool paths. Logged as ``model_canonicalised`` with the
     caller (profile/provider/source) so the stale sender can still be found.
     """
     model = getattr(args, "model", None)
@@ -984,9 +984,11 @@ def _rewrite_retired_cli_model(args) -> None:
             return
     except ImportError:
         pass
-    from hermes_cli.model_registry import retired_rewrite
+    from hermes_cli.model_registry import retired_resolve
 
-    new, note = retired_rewrite(model)
+    new, note, refusal = retired_resolve(model)
+    if refusal:
+        logger.warning("%s", refusal)
     if not note:
         return
     args.model = new
