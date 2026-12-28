@@ -2,6 +2,7 @@
 import asyncio
 import logging
 
+from gateway.relay.holder_switch import discord_holder
 from gateway.relay.transport import RedeliveryNeeded
 from persistence.core.errors import AuthorityRefusal
 
@@ -16,21 +17,25 @@ _REGISTERED_POLL_S = 0.05
 #: come again: it names no link, is lost when it is given up on, and neither drops the link nor holds back what
 #: came after it.
 REGISTERED_WAIT_CONNECTS = 20
-#: How many times in a row a delivery's admission may fail before it is set aside. A failure is an error that is
-#: not a refusal: a refusal for good is acknowledged, and one for now (``runtime_draining``, ``queue_full``) leaves
-#: the frame unacknowledged at once, as ever. A delivery set aside is logged at ERROR with its chat and message
-#: id and counted (``AdmissionLanes.set_aside``); its frame stays unacknowledged, so a connector gives it
-#: again on its next link, and the chat's later deliveries go on. A failed admission never drops the link, which
-#: every chat shares.
-ADMISSION_TRIES = 3
-_RETRY_S = 1.0
 
 
 class AdmissionLanes(dict):
     """``(platform, chat id)`` -> the chat's latest admission task: what admission keeps on its adapter."""
 
-    set_aside = 0  #: deliveries whose admission failed ``ADMISSION_TRIES`` times in a row
     gave_up_link = None  #: the link a delivery was last given up on: its unadmitted frames come again
+
+
+async def on_inbound(adapter, event):
+    """The transport's inbound handler: ``adapter._on_inbound``. Behind a Discord holder a frame that raised there
+    stays unacknowledged, is reported as a failed offer and comes again: the replay must be handled, not dropped
+    as seen and then acknowledged, or the holder would forget a message nobody read. Any other connector's replay
+    is dropped as ever."""
+    try:
+        return await adapter._on_inbound(event)
+    except Exception:
+        if discord_holder() is not None:
+            adapter._seen_inbound.pop(adapter._inbound_dedupe_key(event) or "", None)
+        raise
 
 
 async def admit_relay_delivery(adapter, runner, event):
@@ -75,21 +80,11 @@ async def _admit_after(previous, adapter, runner, event, registered_by):
     # Asked last, and of the link, not of the delivery before this one in the chat: that one may have named no
     # link (no bufferId) and been admitted, with the given-up one before it.
     _comes_again(adapter, link)
-    for tries_left in reversed(range(ADMISSION_TRIES)):
-        try:
-            return await _admit(adapter, runner, event)
-        except AuthorityRefusal:
-            raise
-        except Exception:
-            if tries_left:
-                await asyncio.sleep(_RETRY_S)
-                continue
-            adapter._admission_lanes.set_aside += 1
-            logger.error("relay inbound set aside: admission failed %d times in a row for %s chat=%s message=%s "
-                         "(%d set aside since this adapter started); its frame stays unacknowledged",
-                         ADMISSION_TRIES, event.source.platform.value, event.source.chat_id, event.message_id,
-                         adapter._admission_lanes.set_aside)
-            raise
+    # One try, and no wait in the chat's lane. An error (not a refusal) leaves the frame unacknowledged with the
+    # link up, and the chat's later deliveries go on: the connector gives the frame again on its next link, where
+    # admission runs in a new task. A holder is told of the failure by the transport (``inbound_failed``) and
+    # stops offering a message that fails every time (``fabric.connector.ownership``).
+    await _admit(adapter, runner, event)
 
 
 def _comes_again(adapter, link):
@@ -97,6 +92,15 @@ def _comes_again(adapter, link):
     of that link again on the next, the given-up one first, and admitted now this one would run before it."""
     if link is not None and link is adapter._admission_lanes.gave_up_link:
         raise RedeliveryNeeded("an earlier delivery on this link was given up on", link)
+
+
+def _link_went(adapter, event):
+    """Whether the link *event*'s buffered frame came on is no longer the transport's. Admission asks the link who
+    the connector is and refuses (``permission_denied``) when there is none to ask, or none that is ready, so a
+    refusal then says nothing of the message: its frame stays unacknowledged. An ACK now would go out on the next
+    link, for a message nobody read. On its own link a refusal is for good, as ever."""
+    link = getattr(event, '_relay_link', None)  # None: no bufferId, or a transport without the WS reader
+    return link is not None and adapter._transport._ws is not link
 
 
 async def _admit(adapter, runner, event):
@@ -119,7 +123,7 @@ async def _admit(adapter, runner, event):
             from gateway.session_ingress_live_turn import remember_stopped
             remember_stopped(event)
             return
-        if exc.reason not in _PERMANENT_REFUSALS:
+        if exc.reason not in _PERMANENT_REFUSALS or _link_went(adapter, event):
             raise
         logger.warning("relay inbound refused (%s) for %s chat=%s; acknowledged, not replayed",
                        exc.reason, event.source.platform.value, event.source.chat_id)

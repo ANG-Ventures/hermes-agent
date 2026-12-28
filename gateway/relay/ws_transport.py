@@ -26,6 +26,7 @@ from gateway.session import SessionSource
 from gateway.relay.descriptor import CapabilityDescriptor
 from gateway.relay.redial_backoff import DEFAULT_FIRST_WINDOW_S, DEFAULT_MAX_WINDOW_S, RedialBackoff
 from gateway.relay.transport import InboundHandler, RedeliveryNeeded, RelayCredentialsMissing
+from persistence.core.errors import AuthorityRefusal
 from hermes_cli.urllib_security import require_tls_or_loopback
 
 logger = logging.getLogger(__name__)
@@ -834,6 +835,19 @@ class WebSocketRelayTransport:
         except Exception:
             logger.debug("relay: inbound_ack send failed for %s", buffer_id)
 
+    async def _send_inbound_failed(self, buffer_id: str, failure: BaseException) -> None:
+        """Behind a Discord holder only: say that this offer of a buffered frame failed, and with what. The frame
+        stays unacknowledged either way. The holder counts the failures of a message over its links and stops
+        offering one that fails every time (``fabric.connector.ownership``); any other connector is sent nothing."""
+        from gateway.relay.holder_switch import discord_holder
+        try:
+            if discord_holder() is None:
+                return
+            await self._send({"type": "inbound_failed", "bufferId": buffer_id,
+                              "error": f"{type(failure).__name__}: {failure}"[:300]})
+        except Exception:  # health: allow BLE001 -- as the ACK beside it: the frame stays unacknowledged either way
+            logger.debug("relay: inbound_failed send failed for %s", buffer_id, exc_info=True)
+
     async def _wait_for_reconnect(self, platform: Optional[str], action: dict[str, Any]) -> bool:
         """Wait for the addressed identity on a fresh socket before writing a frame."""
         if self._bot_id_for(platform) is None:
@@ -1241,10 +1255,12 @@ class WebSocketRelayTransport:
         try:
             with relay_callback(self, event):
                 admitting = await self._inbound(event)
-        except Exception:
+        except Exception as failure:
             # A handler failure is not a socket failure: keep this reader, withhold the
             # ACK so the connector redelivers the buffered frame later.
             logger.exception("relay: inbound handler failed; frame left unacknowledged")
+            if buffer_id:
+                await self._send_inbound_failed(str(buffer_id), failure)
             return
         # A replayed buffered delivery carries a bufferId; ack AFTER the handler
         # has taken it so the connector advances its cursor (no dup).
@@ -1277,6 +1293,10 @@ class WebSocketRelayTransport:
                     drop = asyncio.create_task(self._drop_link(failure.link))
                     self._inbound_acks.add(drop)
                     drop.add_done_callback(self._inbound_acks.discard)
+                elif buffer_id and failure and not isinstance(failure, (AuthorityRefusal, RedeliveryNeeded)):
+                    told = asyncio.create_task(self._send_inbound_failed(str(buffer_id), failure))
+                    self._inbound_acks.add(told)
+                    told.add_done_callback(self._inbound_acks.discard)
             return
         if buffer_id:
             ack = asyncio.create_task(self._send_inbound_ack(str(buffer_id)))

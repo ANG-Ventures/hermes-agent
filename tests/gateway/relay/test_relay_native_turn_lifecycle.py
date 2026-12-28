@@ -254,7 +254,6 @@ def _admission_failing(monkeypatch, failures):
     """Admission raises what ``failures[text]()`` returns for a message with that text (None: it goes through), and
     counts each try in the result."""
     from gateway.platforms import webhook_ingress
-    from gateway.relay import inbound_admission
     real, tries = webhook_ingress.admit_producer, {}
 
     async def admit(adapter, event):
@@ -265,16 +264,25 @@ def _admission_failing(monkeypatch, failures):
         return await real(adapter, event)
 
     monkeypatch.setattr(webhook_ingress, 'admit_producer', admit)
-    monkeypatch.setattr(inbound_admission, '_RETRY_S', 0.01, raising=False)
     return tries
 
 
+def _failed(outgoing):
+    return [(frame['bufferId'], frame['error']) for frame in outgoing if frame.get('type') == 'inbound_failed']
+
+
+def _admissions_waiting():
+    return [task for task in asyncio.all_tasks() if not task.done()
+            and getattr(task.get_coro(), '__qualname__', '') == '_admit_after']
+
+
 @pytest.mark.asyncio
-async def test_a_message_whose_admission_always_fails_is_set_aside_and_the_bot_goes_on(tmp_path, monkeypatch, caplog):
-    """The reader's blocker 1 (Prism 45c6c872e973): one message that fails admission every time must not cost the
-    link every chat shares. It is tried three times (``ADMISSION_TRIES``), logged with its chat and id, counted and left
-    unacknowledged; the other chats' messages and the same chat's next one run."""
-    async with _gateway(tmp_path, 'relay-set-aside', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+async def test_a_message_whose_admission_fails_is_tried_once_and_left_for_the_next_link(tmp_path, monkeypatch):
+    """The 16:3x ruling, point 1: no second try in the task and no wait in the chat's lane. A message whose
+    admission fails with an error stays unacknowledged with the link up, as on main; the other chats' messages and
+    the same chat's next one run; the connector gives it again on its next link, and nothing is said to a connector
+    that is no holder."""
+    async with _gateway(tmp_path, 'relay-one-try', reconnect=True) as (runner, _authority, send, outgoing, adapter):
         executed = _stub_model(runner, monkeypatch)
         tries = _admission_failing(monkeypatch, {'poison': lambda: RuntimeError('admission exploded')})
         await send('1700000000.001000', 'D-bad', 'poison')
@@ -286,26 +294,126 @@ async def test_a_message_whose_admission_always_fails_is_set_aside_and_the_bot_g
         await async_wait_until(lambda: wanted <= set(_acked(outgoing)), timeout=30, what='the other ACKs')
         await async_wait_until(lambda: len(executed) == 11, timeout=30, what='the other turns')
         assert 'poison' not in executed and 'buf-1700000000.001000' not in _acked(outgoing)
-        assert (tries['poison'], len(send.links)) == (3, 1)
-        assert adapter._admission_lanes.set_aside == 1
-        said = [record.getMessage() for record in caplog.records
-                if record.levelname == 'ERROR' and 'relay inbound set aside' in record.getMessage()]
-        assert len(said) == 1 and 'chat=D-bad' in said[0] and 'message=1700000000.001000' in said[0]
+        assert (tries['poison'], len(send.links), _failed(outgoing)) == (1, 1, [])
+        await send.links[-1].close()
+        await async_wait_until(lambda: tries['poison'] == 2, timeout=20, what='the next link gives it again')
+        await async_wait_until(lambda: not adapter._admission_lanes, timeout=10, what='that try is over')
+        assert 'buf-1700000000.001000' not in _acked(outgoing) and _failed(outgoing) == []
 
 
 @pytest.mark.asyncio
-async def test_an_admission_that_fails_once_is_tried_again_in_its_place(tmp_path, monkeypatch):
-    """A failure that passes (the store busy for a moment) costs no message and no order: the chat's next delivery
-    waits behind the retry."""
-    async with _gateway(tmp_path, 'relay-retry') as (runner, _authority, send, outgoing, adapter):
+async def test_a_rewritten_message_whose_commit_fails_once_is_kept_for_the_next_link(tmp_path, monkeypatch):
+    """Prism a87b054b5d90 (the reader's F1): a ``pre_gateway_dispatch`` hook rewrites the message and its commit
+    fails once. A second try in the same task was refused (the task's context held the first try's rewrite) and the
+    frame acknowledged: the message was lost. Left unacknowledged, it comes again on the next link and runs."""
+    import sqlite3
+    from hermes_cli.plugins import get_plugin_manager
+
+    manager = get_plugin_manager()
+    monkeypatch.setattr(manager, '_discovered', True)
+    monkeypatch.setitem(manager._hooks, 'pre_gateway_dispatch', [
+        lambda event, **_kwargs: {'action': 'rewrite', 'text': 'rewritten ' + event.text}])
+    async with _gateway(tmp_path, 'relay-f1', reconnect=True) as (runner, authority, send, outgoing, adapter):
         executed = _stub_model(runner, monkeypatch)
-        once = [RuntimeError('store busy')]
-        tries = _admission_failing(monkeypatch, {'flaky': lambda: once.pop() if once else None})
-        await send('1700000000.003000', 'D-flaky', 'flaky')
-        await send('1700000000.003100', 'D-flaky', 'next')
-        await async_wait_until(lambda: len(_acked(outgoing)) == 2, timeout=20, what='both ACKs')
-        await async_wait_until(lambda: len(executed) == 2, timeout=20, what='both turns')
-        assert (executed, tries['flaky'], adapter._admission_lanes.set_aside) == (['flaky', 'next'], 2, 0)
+        admit_native, locked = authority.admit_native, [sqlite3.OperationalError('database is locked')]
+
+        async def commit(event, **kwargs):
+            if locked:
+                raise locked.pop()
+            return await admit_native(event, **kwargs)
+        monkeypatch.setattr(authority, 'admit_native', commit)
+        await send('1700000000.004000', 'D-f1', 'hello')
+        await async_wait_until(lambda: not locked and not adapter._admission_lanes, timeout=20, what='the failed try')
+        assert (executed, _acked(outgoing)) == ([], [])
+        await send.links[-1].close()
+        await async_wait_until(lambda: _acked(outgoing) == ['buf-1700000000.004000'], timeout=20, what='its ACK')
+        await async_wait_until(lambda: executed == ['rewritten hello'], timeout=20, what='its turn')
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_that_only_says_the_link_went_is_no_acknowledgement(tmp_path, monkeypatch):
+    """The 16:3x ruling, point 3 (the reader's F1-b): admission asks the link who the connector is, and with no
+    link refuses ``permission_denied``. That refusal says nothing of the message. Its ACK would go out on the next
+    link, for a message nobody read."""
+    from gateway.platforms import webhook_ingress
+    from persistence.core.errors import AuthorityRefusal
+    async with _gateway(tmp_path, 'relay-link-went', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        real, tries, gates = webhook_ingress.admit_producer, [], [asyncio.Event(), asyncio.Event()]
+
+        async def admit(adapter, event):
+            tries.append(event.text)
+            mine = len(tries)
+            await gates[mine - 1].wait()
+            if mine == 1:
+                raise AuthorityRefusal('permission_denied')  # what a try says whose link went under it
+            return await real(adapter, event)
+        monkeypatch.setattr(webhook_ingress, 'admit_producer', admit)
+        await send('1700000000.005000', 'D-went', 'kept')
+        await async_wait_until(lambda: len(tries) == 1, timeout=10, what='the first try')
+        await send.links[-1].close()
+        await async_wait_until(lambda: len(send.links) == 2, timeout=20, what='the next link')
+        gates[0].set()
+        await async_wait_until(lambda: len(tries) == 2, timeout=20, what='the try of the frame given again')
+        assert _acked(outgoing) == []
+        gates[1].set()
+        await async_wait_until(lambda: _acked(outgoing) == ['buf-1700000000.005000'], timeout=20, what='its ACK')
+        await async_wait_until(lambda: executed == ['kept'], timeout=20, what='its turn')
+
+        # With the link up and ready the same refusal is for good, and acknowledged as ever.
+        tries.clear()
+        gates[0].set()
+        await send('1700000000.005100', 'D-went', 'refused for good')
+        await async_wait_until(lambda: 'buf-1700000000.005100' in _acked(outgoing), timeout=20, what='its ACK')
+        assert executed == ['kept']
+
+
+@pytest.mark.asyncio
+async def test_behind_a_holder_a_failed_admission_is_reported_and_a_refusal_for_now_is_not(tmp_path, monkeypatch):
+    """The 16:3x ruling, point 2, the gateway's half: a holder counts the failed offers of a message, so it is
+    told of each with the error. A refusal for now (a drain) is no fault of the message and is not reported."""
+    from gateway.relay import holder_switch
+    from persistence.core.errors import AuthorityRefusal
+    monkeypatch.setattr(holder_switch, 'discord_holder',
+                        lambda **_kwargs: holder_switch.Holder('http://127.0.0.1:1', '999', 'fixture-gateway'))
+    async with _gateway(tmp_path, 'relay-holder-told', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        _admission_failing(monkeypatch, {'poison': lambda: RuntimeError('admission exploded'),
+                                         'draining': lambda: AuthorityRefusal('runtime_draining')})
+        await send('1700000000.006000', 'D-a', 'poison')
+        await send('1700000000.006100', 'D-b', 'draining')
+        await send('1700000000.006200', 'D-c', 'hello')
+        await async_wait_until(lambda: _acked(outgoing) == ['buf-1700000000.006200'], timeout=20, what='the ACK')
+        await async_wait_until(lambda: _failed(outgoing), timeout=20, what='the report')
+        await async_wait_until(lambda: not adapter._admission_lanes, timeout=10, what='all three are over')
+        await async_wait_until(lambda: executed == ['hello'], timeout=20, what='its turn')
+        assert _failed(outgoing) == [('buf-1700000000.006000', 'RuntimeError: admission exploded')]
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_with_no_limit_of_its_own_gives_up_with_its_link(tmp_path, monkeypatch):
+    """A delivery that waits for its adapter asks on every round whether its link was given up on, not only when
+    its own wait ends: one that came while no limit was set would otherwise poll for as long as the process lives,
+    for a frame the connector gives again on the next link."""
+    async with _gateway(tmp_path, 'relay-wait-ends', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        transport, closing = adapter._transport, asyncio.Event()
+        drop_link = transport._drop_link
+
+        async def slow_close(link):
+            await closing.wait()
+            await drop_link(link)
+        monkeypatch.setattr(transport, '_drop_link', slow_close)
+        del runner.adapters[Platform.RELAY]
+        monkeypatch.setenv('HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT', '0')
+        await send('1700000000.007000', 'D9', 'no limit')
+        await async_wait_until(lambda: len(_admissions_waiting()) == 1, timeout=10, what='it waits')
+        monkeypatch.setenv('HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT', '0.01')
+        await send('1700000000.007100', 'D8', 'gives up')
+        await async_wait_until(lambda: transport._dropped_link is not None, timeout=20, what='the give-up')
+        await async_wait_until(lambda: not _admissions_waiting(), timeout=10, what='the other one gives up with it')
+        closing.set()
+
+
 @pytest.mark.asyncio
 async def test_a_frame_on_a_link_being_dropped_waits_for_the_next_link(tmp_path, monkeypatch):
     """The reader's P2-a: between the give-up and the close the old link can still carry a newer message. Admitted
@@ -333,7 +441,7 @@ async def test_a_frame_on_a_link_being_dropped_waits_for_the_next_link(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_a_frame_being_prepared_when_the_link_is_dropped_waits_for_the_next_link(tmp_path, monkeypatch):
+async def test_a_frame_being_prepared_when_the_link_is_dropped_waits_for_the_next_link(tmp_path, monkeypatch, caplog):
     """Prism ecd440291326: the second message's media is still being fetched when the first is given up on.
     Its chat's lane is empty by then, and admitted it would run before the first comes again."""
     async with _gateway(tmp_path, 'relay-prepared-late', reconnect=True) as (
@@ -367,6 +475,38 @@ async def test_a_frame_being_prepared_when_the_link_is_dropped_waits_for_the_nex
         closing.set()
         await async_wait_until(lambda: len(executed) >= 3, timeout=20, what='their turns')
         assert executed == ['read after it', 'first', 'second']
+        # The prepared frame never ran a step of admission: only the delivery given up on is a failure in the log.
+        assert len([record for record in caplog.records if record.levelname == 'ERROR'
+                    and 'inbound handler failed' in record.getMessage()]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_command_on_a_link_being_dropped_waits_for_the_next_link(tmp_path, monkeypatch):
+    """A slash command is handled by the reader's own handler, with no admission to ask about the link: only the
+    transport keeps one that came on a link being dropped from running before the message given up on."""
+    async with _gateway(tmp_path, 'relay-late-command', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        transport, closing = adapter._transport, asyncio.Event()
+        drop_link = transport._drop_link
+
+        async def slow_close(link):
+            await closing.wait()
+            await drop_link(link)
+        monkeypatch.setattr(transport, '_drop_link', slow_close)
+        monkeypatch.setenv('HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT', '0.01')
+        del runner.adapters[Platform.RELAY]
+        await send('1700000000.000800', 'D8', 'first')
+        await async_wait_until(lambda: transport._dropped_link is not None, timeout=20, what='the give-up')
+        runner.adapters[Platform.RELAY] = adapter
+        await send('1700000000.000900', 'D8', '/help')
+        await send('1700000000.000950', 'D7', 'read after it', buffered=False)
+        await async_wait_until(_settled(outgoing, '1700000000.000950', (OK, False)), timeout=20,
+                               what='the reader got past it')
+        assert _reacts(outgoing, '1700000000.000900') == [] and 'buf-1700000000.000900' not in _acked(outgoing)
+        closing.set()
+        await async_wait_until(_settled(outgoing, '1700000000.000900', (OK, False)), timeout=20,
+                               what='the command, on the next link')
+        await async_wait_until(lambda: 'first' in executed, timeout=20, what='the first, given again')
 
 
 @pytest.mark.asyncio
@@ -396,7 +536,7 @@ async def test_a_frame_with_no_link_between_two_buffered_ones_does_not_let_the_s
 @pytest.mark.parametrize('reason', ['runtime_draining', 'queue_full'])
 async def test_a_refusal_for_now_leaves_the_frame_unacknowledged_and_the_link_up(tmp_path, monkeypatch, reason):
     """The reader's blocker 2: a message refused while the gateway drains (or its queue is full) is not a failed
-    admission. Its frame stays unacknowledged, as ever; it is tried once and set aside by nobody; and the link stays,
+    admission. Its frame stays unacknowledged, as ever; it is tried once; and the link stays,
     so a finished answer of a running turn is not held back behind a new dial."""
     from persistence.core.errors import AuthorityRefusal
     async with _gateway(tmp_path, 'relay-' + reason, reconnect=True) as (runner, _authority, send, outgoing, adapter):
@@ -408,7 +548,7 @@ async def test_a_refusal_for_now_leaves_the_frame_unacknowledged_and_the_link_up
                                what="the other chat's answer")
         await async_wait_until(lambda: not adapter._admission_lanes, timeout=10, what='the refused one is over')
         assert (executed, _acked(outgoing)) == (['hello'], ['buf-1700000000.002100'])
-        assert (tries['refused'], adapter._admission_lanes.set_aside, len(send.links)) == (1, 0, 1)
+        assert (tries['refused'], len(send.links)) == (1, 1)
 
 
 @pytest.mark.asyncio

@@ -378,6 +378,32 @@ def test_a_read_that_failed_is_tried_again_and_one_that_stays_broken_ever_less_o
     assert _said(caplog, "config.yaml cannot be read") == ["WARNING"]
 
 
+def test_a_config_that_stays_broken_is_read_again_every_quarter_of_an_hour(load, monkeypatch, tmp_path):
+    """The gaps between two reads of a config that stays unreadable stop growing at ``_UNREAD_RETRY_MAX_TICKS``:
+    a gateway behind a holder that connected by itself must not wait hours for the read that takes it back."""
+    (tmp_path / "config.yaml").write_text("platforms: [")
+    holder_switch._answers.clear()
+    runner, _retired, _started = _runner(monkeypatch, load_gateway_config())
+    most = run_platform_reconcile._UNREAD_RETRY_MAX_TICKS
+    _ticks(runner, monkeypatch, 4 * most)                        # the gaps have grown as far as they do
+    assert [_ticks(runner, monkeypatch, most) for _window in range(4)] == [1, 1, 1, 1]
+
+
+def test_a_start_with_no_discord_settings_at_all_still_goes_through_the_holder(load, monkeypatch, tmp_path):
+    """A gateway behind a holder starts while config.yaml cannot be read, and nothing else names Discord (no token
+    in this ``.env``: the holder has it). The config then has no Discord block at all; the relay to the holder the
+    home remembers is on all the same."""
+    monkeypatch.delenv("DISCORD_BOT_TOKEN")
+    _runner(monkeypatch, load({"connection": "holder", "holder": HOLDER}))  # the home remembers the holder
+    holder_switch._answers.clear()                               # the next process
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
+        started = load_gateway_config()
+    assert Platform.DISCORD not in started.platforms
+    relay_config = started.platforms[Platform.RELAY]
+    assert (relay_config.enabled, relay_config.extra["relay_url"]) == (True, URL)
+
+
 def test_a_managed_config_that_stays_unreadable_is_said_once(load, monkeypatch, tmp_path, caplog):
     """The reader's OFF-1, second case: each of those loads logged the managed layer's failure with its traceback,
     about 2,900 times a day."""

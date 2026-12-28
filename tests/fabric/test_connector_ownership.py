@@ -22,6 +22,7 @@ from fabric.connector.holder import KeptShelf, open_buffer
 from fabric.connector.ownership import (
     COORDINATOR_DOWN_LINE,
     FENCED,
+    MAX_OFFERS,
     QUIET_CALL,
     QUIET_PATH,
     TOO_LARGE_LINE,
@@ -49,13 +50,14 @@ FABRIC_ON = {"placement": {"sessions": "fabric"}}
 class Rig:
     """A holder on loopback: its platform, its coordinator and its clocks are the test's."""
 
-    def __init__(self, home="", buffer=None, keys=KEYS):
+    def __init__(self, home="", buffer=None, keys=KEYS, dead_letter=None):
         self.clock, self.wall_ms, self.coordinator = 1000.0, NOW_MS, True
         self.sent, self.said, self.platform_result = [], [], {"success": True}
         self.server = ConnectorServer(lambda host: [SECRET] if host in (A, B) else [])
         self.server.front("999", discord_descriptor(2000, ["send", "edit", "typing"]))
         self.own = ChatOwnership(self.server, keys, self._send, say=self._say, coordinator_up=self._coordinator_up,
-                                 home=home, buffer=buffer, clock=lambda: self.clock, wall_ms=lambda: self.wall_ms)
+                                 home=home, buffer=buffer, dead_letter=dead_letter, clock=lambda: self.clock,
+                                 wall_ms=lambda: self.wall_ms)
 
     async def _send(self, _link, frame):
         self.sent.append(frame["action"])
@@ -134,6 +136,11 @@ class Host:
         """Acknowledge, then wait until the holder has read it and everything it wrote before is in."""
         for buffer_id in buffer_ids:
             await self._write({"type": "inbound_ack", "bufferId": buffer_id})
+        await self.call(op="fabric_hold")
+
+    async def failed(self, buffer_id, error):
+        """Say that the offer of *buffer_id* failed, then wait until the holder has read it."""
+        await self._write({"type": "inbound_failed", "bufferId": buffer_id, "error": error})
         await self.call(op="fabric_hold")
 
     def messages(self):
@@ -473,6 +480,80 @@ async def test_a_chat_that_goes_to_another_computer_during_a_write_takes_the_res
     await async_wait_until(lambda: b.messages() == ["1", "2"], what="the chat's new computer has both")
     await home.call(op="get_chat_info", chat_id="13")
     assert (home.messages(), [message for host, message in written if host == A]) == (["1"], ["1"])
+
+
+@pytest.mark.asyncio
+async def test_a_message_its_host_cannot_take_is_set_down_after_five_failed_offers(tmp_path):
+    """The 16:3x ruling, point 2: the holder counts the offers of a message its host said it could not take, in
+    its file. At the fifth the message goes to the dead-letter sink and is offered no more; nobody acknowledged it.
+    The chat's later messages overtake it. A link that ends with no word of a message is no failed offer."""
+    path, set_down = tmp_path / "holder.db", []
+
+    async def holder():
+        rig = Rig(home=A, buffer=Buffer(path=path), dead_letter=set_down.append)
+        await rig.server.start("127.0.0.1", 0)
+        return rig
+
+    rig = await holder()
+    await rig.message(1)
+    for _link in range(MAX_OFFERS + 1):                        # a host that restarts, and says nothing of it
+        host = await Host.dial(rig, A)
+        await async_wait_until(lambda: host.messages() == ["1"], what="the message, on every link")
+        await host.close()
+    assert (set_down, rig.own.buffer.get("1").tries) == ([], ())
+
+    for offer in range(1, MAX_OFFERS):
+        host = await Host.dial(rig, A)
+        await async_wait_until(lambda: host.messages()[:1] == ["1"], what="the message again")
+        await rig.message(1 + offer)                           # a later message of the chat is not held back
+        await async_wait_until(lambda: len(host.inbound) == 2, what="the later message")
+        await host.ack(host.inbound[1][1])
+        await host.failed("1", f"RuntimeError: try {offer}")
+        stranger = await Host.dial(rig, B)
+        await stranger.failed("1", "not its chat's computer")  # counts for nothing
+        await stranger.close()
+        await host.close()
+        if offer == 2:                                         # the count outlives the holder
+            await rig.server.stop()
+            rig = await holder()
+    assert (set_down, len(rig.own.buffer.get("1").tries)) == ([], MAX_OFFERS - 1)
+
+    host = await Host.dial(rig, A)
+    await async_wait_until(lambda: host.messages() == ["1"], what="the fifth offer")
+    await host.failed("1", "RuntimeError: try 5")
+    entry, = set_down
+    assert (entry.buffer_id, entry.event["text"]) == ("1", "message 1")
+    assert [one["error"] for one in entry.tries] == [f"RuntimeError: try {offer}" for offer in range(1, 6)]
+    assert rig.own.buffer.unacked(rig.own.buffer.chats()) == []
+    await host.close()
+    host = await Host.dial(rig, A)                             # offered no more, also after a restart
+    await rig.message(9)
+    await async_wait_until(lambda: host.messages() == ["9"], what="the next message alone")
+    await host.close()
+    await rig.server.stop()
+    assert Buffer(path=path).unacked({("discord", "1", "13")})[0].event["text"] == "message 9"
+
+
+@pytest.mark.asyncio
+async def test_a_message_that_cannot_be_set_down_stays(tmp_path):
+    """A dead-letter line that is not written leaves the message in the buffer: its next failed offer tries again."""
+    refusing, set_down = [OSError("disk full")], []
+
+    def sink(entry):
+        if refusing:
+            raise refusing.pop()
+        set_down.append(entry.buffer_id)
+    rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), dead_letter=sink)
+    await rig.server.start("127.0.0.1", 0)
+    await rig.message(1)
+    host = await Host.dial(rig, A)
+    for offer in range(MAX_OFFERS):
+        await host.failed("1", f"RuntimeError: try {offer}")
+    assert (set_down, rig.own.buffer.get("1") is not None) == ([], True)
+    await host.failed("1", "RuntimeError: once more")
+    assert (set_down, rig.own.buffer.get("1")) == (["1"], None)
+    await host.close()
+    await rig.server.stop()
 
 
 @pytest.mark.asyncio

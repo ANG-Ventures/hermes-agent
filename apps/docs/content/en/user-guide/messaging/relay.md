@@ -188,6 +188,12 @@ after 30 seconds, then less and less often (every 16 minutes at the least), unti
 there and cannot be read either, the gateway opens no Discord connection until one of the two can. An empty or missing `config.yaml` counts as one that cannot be read, so to go
 back write `connection: local`; removing the file does not do it.
 
+A message the gateway fails to take is kept by the holder and given again each time the gateway connects. When the
+gateway has reported five failures for the same message, the holder writes it to
+`connector/holder-<bot_id>.dead.jsonl` (one JSON line: the message and the error of each try), logs an error that
+names the chat and the file, pages once if the fleet pager is installed on its computer, and stops giving it. Nobody
+has answered that message; later messages of the chat are not held back by it.
+
 ## Supported capabilities
 
 What actually works over a relay connection is negotiated at handshake: the

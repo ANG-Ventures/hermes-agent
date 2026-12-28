@@ -39,7 +39,7 @@ from gateway.relay.egress import (
     log_decline,
 )
 from gateway.relay.holder_link import framed
-from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery
+from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound
 from gateway.relay.media import RelayMediaClient
 from gateway.relay.transport import RelayCredentialsMissing, RelayTransport
 from datetime import UTC
@@ -828,7 +828,7 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
             # fatal-error handler disconnect()s the old adapter first, cancelling its supervisor), so there
             # is nothing at the adapter layer to preserve.
             raise RuntimeError("RelayAdapter has no transport configured")
-        self._transport.set_inbound_handler(self._on_inbound)
+        self._transport.set_inbound_handler(lambda event: on_inbound(self, event))
         # Interrupts and passthrough-plane forwards (Discord interactions, Twilio, …)
         # ride the SAME outbound WS — no inbound HTTP receiver, no public port.
         for setter_name, handler in (
@@ -892,21 +892,21 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
             if await self._consume_prompt_response(event):
                 return
             await self._localize_inbound_media(event)
-            if not native:
-                await self.handle_message(event)
-                return None
-        except BaseException:
-            # Cancelled by teardown mid-frame, or failed, before it was accepted and before the ACK: the connector
-            # replays this frame, and the replay must be handled, not dropped as seen (and then acknowledged).
+        except asyncio.CancelledError:
+            # Teardown cancels the reader mid-frame, before admission and before the ACK, so the
+            # connector replays this frame; the replay must be admitted, not dropped as seen.
             if dedupe_key is not None:
                 self._seen_inbound.pop(dedupe_key, None)
             raise
-        from datetime import datetime
-        # The connector does not transmit a provider timestamp. Local arrival
-        # time must not change the fingerprint of a retried provider identity.
-        event.timestamp = datetime.fromtimestamp(0, UTC)
-        # Never wait for inference or outbound ACKs (those need this same WS reader).
-        return await admit_relay_delivery(self, runner, event)
+        if native:
+            from datetime import datetime
+            # The connector does not transmit a provider timestamp. Local arrival
+            # time must not change the fingerprint of a retried provider identity.
+            event.timestamp = datetime.fromtimestamp(0, UTC)
+            # Never wait for inference or outbound ACKs (those need this same WS reader).
+            return await admit_relay_delivery(self, runner, event)
+        await self.handle_message(event)
+        return None
 
     _SEEN_INBOUND_MAX = 512
 
