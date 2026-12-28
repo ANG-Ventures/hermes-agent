@@ -47,7 +47,8 @@ from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
-from agent.relay_lanes import SEAT_PIN_RE as _PINNED_CLAUDE_PROVIDER_RE, is_relay_backed
+from agent.lane_facts import pool_capabilities
+from agent.relay_lanes import is_relay_backed
 from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
 from agent.wire_projection import project_tool_calls
@@ -80,6 +81,7 @@ from agent.fork_ext.relay_headers import (
     consume_first_request_headers,
     fork_lane_seat_ok,
     merge_pool_capability_headers,
+    names_its_seat,
     note_fork_first_response,
     note_main_turn_cache_split,
     note_main_turn_served_by,
@@ -148,10 +150,6 @@ _OPENROUTER_PROVIDER_SORT_VALUES = {"throughput", "latency", "price"}
 _PROVIDER_STREAM_ERROR_FINISH_REASONS = {"error", "error_finish"}
 _PROVIDER_STREAM_SSE_FIELDS = {"event", "data", "id", "retry"}
 _PROVIDER_STREAM_ERROR_TEXT_LIMIT = 4096
-
-# Relay-pool providers whose responses carry the x-pool-* attribution headers.
-_POOLED_PROVIDERS = frozenset({"claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf", "claude-bpr"})
-
 
 _PINNED_PROVIDER_KEYS = {
     "gemini-bridge": "gemini",
@@ -412,7 +410,7 @@ def _route_identity(
         logger.warning("invalid x-pool-served-by value; recording NULL identity")
         if receipt_class == RECEIPT_OPAQUE:
             return None, "wire"
-    if _PINNED_CLAUDE_PROVIDER_RE.fullmatch(provider):
+    if names_its_seat(provider):
         return provider, "pinned"
     if provider in _PINNED_PROVIDER_KEYS:
         return _PINNED_PROVIDER_KEYS[provider], "pinned"
@@ -742,7 +740,7 @@ def _record_successful_api_call(
     # drop or mis-gate this call's ledger row.
     _route = _serving_route(agent, dispatch)
     provider = _route["provider"].strip().lower()
-    if provider in _POOLED_PROVIDERS and not hasattr(response, "pool_headers"):
+    if "seat_attribution" in pool_capabilities(provider) and not hasattr(response, "pool_headers"):
         _note_api_call_recording_failure(agent)
         logger.warning(
             "pooled provider response lost pool_headers stamp; skipping "
@@ -1665,7 +1663,8 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
         # The callback is call-scoped: swapping one onto the shared agent races
         # interrupt-abandoned workers and can transpose two calls' headers.
         _prov = str(getattr(agent, "provider", "") or "").strip().lower()
-        if _prov in _POOLED_PROVIDERS or _prov == "claude-elr":   # elr: the fork seat (t_ffb9bf3e)
+        if (pool_capabilities(_prov) & {"seat_attribution", "seat_receipt"}
+                or _prov == "claude-elr"):   # elr: the fork seat (t_ffb9bf3e)
             message = agent._anthropic_messages_create(
                 api_kwargs, client=request_client, on_response=_capture_with_pool_headers,
             )
@@ -1693,7 +1692,7 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
         # MoA facade above and the suite's stand-in clients are unaffected.
         api_kwargs = bypass_chat_sdk_request_transform(api_kwargs, request_client)
         _commit_send()
-        if (str(getattr(agent, "provider", "") or "").strip().lower() in _POOLED_PROVIDERS
+        if ("seat_attribution" in pool_capabilities(getattr(agent, "provider", ""))
                 or _receipt_relay_lane(agent, request_client)):
             # _create_request_openai_client is the sole make_client supplied here;
             # it returns the OpenAI SDK client (or a test Mock, which never routes a
