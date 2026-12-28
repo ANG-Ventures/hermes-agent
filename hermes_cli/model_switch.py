@@ -549,29 +549,30 @@ def _parse_inline_provider_model(
     if _user_provider_lists_model(raw, current_provider, user_providers):
         return None
 
-    # Only the first delimiter can introduce a provider (vendor/model:free).
-    match = re.search(r"[:/]", raw)
-    if not match:
-        return None
-    left = raw[:match.start()].strip()
-    if is_aggregator(current_provider) and (
-        match.group() == "/" or left.lower() in _AGGREGATOR_VENDOR_NAMESPACES
-    ):
-        return None
-
-    # parse_ref knows fleet lanes; supply the candidate for custom providers.
-    # Use its lane boundary, not its normalized name: typed ids can be case
-    # sensitive and include a window suffix, or be unknown to the slot view.
     from hermes_cli.model_ref import parse_ref
 
-    text = left.lower() + "/" + raw[match.end():].strip()
-    try:
-        lane = parse_ref(text, provider=left).lane
-    except ValueError:
-        return None
-    if lane:
+    # A failed colon candidate can still be part of a provider id (custom:box/model).
+    for separator in (":", "/"):
+        left, _, right = raw.partition(separator)
+        left, right = left.strip(), right.strip()
+        if not left or not right or "/" in left:
+            continue
+        if is_aggregator(current_provider) and (
+            separator == "/" or left.lower() in _AGGREGATOR_VENDOR_NAMESPACES
+        ):
+            return None
         pdef = resolve_provider_full(left, user_providers, custom_providers)
-        if pdef is not None and _inline_provider_matches_exact_id(lane, pdef.id):
+        if pdef is None or not _inline_provider_matches_exact_id(left, pdef.id):
+            continue
+
+        # Use the shared lane boundary but preserve case and window suffixes.
+        text = left.lower() + "/" + right
+        try:
+            lane = parse_ref(text, provider=left).lane
+        except ValueError:
+            # Exact providers also accept opaque non-slot ids such as /models/Qwen.
+            return pdef.id, right
+        if lane:
             return pdef.id, text[len(lane) + 1:]
 
     return None

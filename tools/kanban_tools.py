@@ -2013,7 +2013,7 @@ def _handle_create(args: dict, **kw) -> str:
                    **({"assignee_remapped": assignee_remap} if assignee_remap else {}),
                    **({"model_rewritten": model_rewritten}
                       if model_rewritten and store.get_task(new_tid).model_override
-                      in (model_override, model_override.partition("/")[2]) else {}),
+                      in (model_override.strip(), model_override.strip().partition("/")[2]) else {}),
                    **({"model_canonicalised": _canon} if (_canon := _slot_note(
                        model_override, store.get_task(new_tid).model_override)) else {}),
                    **({"near_duplicates": dup_warning.get("duplicates", [])} if dup_warning else {}),

@@ -45,11 +45,12 @@ def test_session_logs_and_continues(broken, monkeypatch):
     log.warning.assert_called_once_with("%s", broken)
 
 
-def test_card_keeps_id_and_returns_note(broken):
+@pytest.mark.parametrize("model", ["old-1", " old-1 "])
+def test_card_keeps_id_and_returns_note(broken, model):
     kanban_db.init_db()
     result = json.loads(kanban_tools._handle_create({
         "board": "default", "title": "retired probe", "assignee": "peer",
-        "unhomed": True, "model": "old-1",
+        "unhomed": True, "model": model,
     }))
     assert result["ok"], result
     conn = kanban_db.connect()
@@ -57,7 +58,8 @@ def test_card_keeps_id_and_returns_note(broken):
         assert kanban_db.get_task(conn, result["task_id"]).model_override == "old-1"
     finally:
         conn.close()
-    assert result["model_rewritten"] == broken
+    expected = model_registry.retired_resolve(model)[2]
+    assert expected and result["model_rewritten"] == expected
 
 
 @pytest.mark.parametrize("separator", [":", "/"])
@@ -66,3 +68,17 @@ def test_inline_preserves_typed_spelling_and_vendor_slugs(separator):
     assert parse(f"anthropic{separator}Vendor/Mixed-900k", "openai-codex") == (
         "anthropic", "Vendor/Mixed-900k")
     assert parse(f"openai{separator}gpt-5.5", "openrouter") is None
+
+
+def test_custom_provider_slash_fallback_off_aggregators():
+    custom = [{"name": "box", "base_url": "http://localhost:8080/v1"}]
+    parse = model_switch._parse_inline_provider_model
+    assert parse("custom:box/qwen", "openai-codex", custom_providers=custom) == ("custom:box", "qwen")
+    assert parse("custom:box/qwen", "openrouter", custom_providers=custom) is None
+
+
+@pytest.mark.parametrize("separator", [":", "/"])
+def test_absolute_model_path_is_not_a_slot(separator):
+    assert model_switch._parse_inline_provider_model(
+        f"anthropic{separator}/models/Mixed", "openai-codex"
+    ) == ("anthropic", "/models/Mixed")
