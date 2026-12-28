@@ -244,6 +244,19 @@ def test_a_miss_found_by_the_first_scan_after_the_switch_has_a_row(home, clock, 
     _quiet(caplog)
 
 
+def test_a_job_without_an_id_does_not_cost_the_others_their_rows(home, clock, caplog):
+    _switch(home, "off")
+    jid = _job()
+    path = home / "cron" / "jobs.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["jobs"].append({k: v for k, v in data["jobs"][0].items() if k != "id"} | {"name": "no id"})
+    path.write_text(json.dumps(data), encoding="utf-8")
+    _switch(home, "shadow")
+    _dispatch()
+    assert _rows(home, jid) == [("schedule", "due", "28 09:00")]
+    _quiet(caplog)
+
+
 def test_a_run_now_that_takes_no_claim_is_a_row_too(home, clock, caplog):
     """``hermes cron run --wait``: the only trace on the job is its completion."""
     jid = _job()

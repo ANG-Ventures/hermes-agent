@@ -3925,7 +3925,8 @@ def _bring_up_occurrences(jobs: list[dict[str, Any]], named_rows_only: bool) -> 
         if store in _occ_brought_up or not _split_store():
             return
         _occ_brought_up.add(store)  # before the write: a store that refuses rows must not cost every scan a try
-        records: dict[str, Optional[dict[str, Any]]] = {str(j["id"]): j for j in jobs}
+        records: dict[str, Optional[dict[str, Any]]] = {
+            str(j["id"]): j for j in jobs if j.get("id")}  # the scan gives the others an id, and its save their rows
         with _rs.connect(_current_cron_store().cron_dir) as conn:
             assert conn is not None  # create=True
             for (jid,) in conn.execute("SELECT DISTINCT job_id FROM occurrences WHERE state IN"
