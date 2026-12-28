@@ -46,7 +46,13 @@ def home(tmp_path, monkeypatch):
     ("https://h.example/v1?k=hunt'hunter\"hunter", "https://h.example/v1"),
     ("['https://h.example?k=hunter','https://u:hunter@i.example/v1']", "['https://h.example','https://i.example/v1']"),
     ("https://a.example/v1,https://u:hunter@b.example/v1", "https://a.example/v1,https://b.example/v1"),
+    ("GET 'https://h.example/?token=hunt'hunter'", "GET 'https://h.example/'"),
+    ("GET 'https://h.example/?token=hunt'hunter': refused", "GET 'https://h.example/': refused"),
+    ('{"url":"https://h.example/v1?k=hunter","code":"refused"}', '{"url":"https://h.example/v1","code":"refused"}'),
     ("https://u:hunter/hunter@h.example/v1", "(unparseable url)"),
+    ("https://hunter:1234/hunter@h.example/v1", "(unparseable url)"),
+    ("https://hunter:1234?hunter@h.example/v1", "(unparseable url)"),
+    ("https://u:p@hunter:1234/hunter@h.example/v1", "(unparseable url)"),
     ("https://u:hunter?hunter@h.example/v1", "(unparseable url)"),
     ("[https://h.example:80] http://localhost:8080/v1, a?b=c", "[https://h.example:80] http://localhost:8080/v1, a?b=c"),
     ("HTTP 404 at https://h.example/@scope/pkg@1.2", "HTTP 404 at https://h.example/@scope/pkg@1.2"),
@@ -126,6 +132,16 @@ def _undeliverable(home):
         ledger.delegation_mirror.sync_terminals(completions=(), undeliverable=undeliverable)
 
 
+def _undeliverable_result(home):
+    """The same, where the old record kept the runner's whole result."""
+    did, _ = _dispatch()
+    record = {"state": "failed", "attempt": {"generation": 0, "attempt_id": "a"},
+              "terminal": {"status": "error", "completed_at": 1.0, "result": {"error": ERROR, "results": [{"error": ERROR}]}}}
+    _, undeliverable, _ = background._canonical_evidence({"records": {did: record}}, [did], None)
+    with background._ledger() as ledger:
+        ledger.delegation_mirror.sync_terminals(completions=(), undeliverable=undeliverable)
+
+
 def _ledger_completion(home):
     did, _ = _dispatch()
     result = {"status": "error", "error": ERROR}
@@ -145,6 +161,12 @@ def _manifest(home):
 def _transcript(home):
     writer = live_log.LiveTranscriptWriter("deleg_t", 0, "g")
     writer.finalize({"status": "error", "error": ERROR})
+
+
+def _transcript_progress(home):
+    """A child that left no summary reports its error as the preview and the summary."""
+    writer = live_log.LiveTranscriptWriter("deleg_t", 0, "g")
+    writer.observe("subagent.complete", None, ERROR, None, status="failed", summary=ERROR)
 
 
 def _detached_result(home):
@@ -187,8 +209,8 @@ def _everything_stored(home):
 
 
 @pytest.mark.parametrize("write", [
-    _fail_attempt, _runner_result, _spilled, _failed_recovery, _cancelled, _undeliverable, _ledger_completion,
-    _finished_child, _manifest, _transcript, _detached_result, _unit_crash,
+    _fail_attempt, _runner_result, _spilled, _failed_recovery, _cancelled, _undeliverable, _undeliverable_result,
+    _ledger_completion, _finished_child, _manifest, _transcript, _transcript_progress, _detached_result, _unit_crash,
     _unit_crash_cut_inside_the_url])
 def test_no_write_path_stores_the_credentials_of_a_url(write, home, monkeypatch, capsys):
     write(home, monkeypatch) if write.__name__.startswith("_unit_crash") else write(home)
@@ -204,6 +226,8 @@ def test_a_log_tail_never_starts_inside_a_url(tmp_path):
     for limit in range(1, len(URL) + 20):
         assert "hunter" not in stored_error(read_log_tail(log, limit))
     assert read_log_tail(log) == log.read_text(encoding="utf-8")
+    log.write_text("old\nPermissionError: denied", encoding="utf-8")
+    assert read_log_tail(log, 23) == "PermissionError: denied"  # the cut is at the start of a word
 
 
 # ── no write goes around it ─────────────────────────────────────────────────
@@ -323,16 +347,16 @@ def _writes(relative, source):
 
 def test_every_store_of_a_units_error_goes_through_the_one_function():
     """A new write of a unit's outcome fails here until its text comes out of ``stored_error``."""
-    found = {}
+    found = []
     marks = (*STORES, "outbox", "result.json", *RECORD_FIELDS)
     for root in ("agent", "cron", "gateway", "plugins", "tools", "tui_gateway", "hermes_cli"):
         for path in (REPO / root).rglob("*.py"):
             source = path.read_text(encoding="utf-8")
             if "delegation" in source and any(mark.rpartition(".")[2] in source for mark in marks):
                 relative = path.relative_to(REPO).as_posix()
-                found.update({f"{relative}:{where}": ok for where, ok in _writes(relative, source)})
-    assert not [where for where, ok in found.items() if not ok]
-    stores = {where.rpartition(":")[2] for where in found}
+                found += [(f"{relative}:{where}", ok) for where, ok in _writes(relative, source)]
+    assert not [where for where, ok in found if not ok]
+    stores = {where.rpartition(":")[2] for where, _ in found}
     assert stores >= set(STORES) | {"outbox", "result.json", "error"} | RECORD_FIELDS, "a store was renamed"
 
 
@@ -347,7 +371,7 @@ def test_every_store_of_a_units_error_goes_through_the_one_function():
     ("tools/delegate_detached.py", "**with_stored_errors(result)", "**result", "_publish_result:result.json"),
     ("agent/subagents/background.py", "event = redact_completion_event(event)\n", "pass\n", "_persist_completion:sync_completion"),
     ("agent/subagents/background.py", "entry = redact_child_result(entry)\n", "pass\n", "record_unit_child:record_unit_child"),
-    ("agent/subagents/background.py", 'stored_error(metadata["error"])', 'metadata["error"]',
+    ("agent/subagents/background.py", 'result=with_stored_errors(result)', 'result=result',
      "_canonical_evidence:UndeliverableTerminal"),
     ("agent/subagents/background.py", "redact_completion_event(event), redact_child_result(result)", "event, result",
      "_recoveries:DelegationRecovery"),

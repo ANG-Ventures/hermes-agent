@@ -58,10 +58,12 @@ _RESULT_METADATA = frozenset(
 )
 
 
-#: A URL up to the quote it was opened with, else up to whitespace: a raw quote inside a query value must not end it
-#: early. Before its query, a URL also ends where another one begins.
+#: A URL up to the quote it was opened with, else up to whitespace. A raw quote inside a query value must not end it
+#: early, so the closing quote is one that no more of the URL can follow. Before its query, a URL also ends where
+#: another one begins.
 _URL_RE = re.compile(
-    r"""(?i)(?P<quote>["'`])(?P<scheme>https?://)(?P<rest>(?:(?!(?P=quote))\S)*)(?=(?P=quote))"""
+    r"""(?i)(?P<quote>["'`])(?P<scheme>https?://)(?P<rest>(?:(?!https?://)\S)*?)"""
+    r"""(?=(?P=quote)(?:[,:;.)\]}>"'`]{0,8}(?:\s|\Z)|[,:;.)\]}>]{1,8}["'`{\[(]))"""
     r"""|(?P<bare_scheme>https?://)(?P<bare_rest>(?:(?!https?://)[^\s?#])*(?:[?#]\S*)?)"""
 )
 #: Host and optional port, with a bracket the surrounding text may close right after it. Not ``user:pa`` of a
@@ -77,7 +79,9 @@ def _bare_url(match: re.Match[str]) -> str:
     authority, slash, path = address.partition("/")
     host = authority.rpartition("@")[2]
     shown = (match["scheme"] or match["bare_scheme"]) + host + slash + path
-    if not _HOST_RE.fullmatch(host) or _URL_RE.search(path):
+    # ``alice:1234/secret@host`` reads as a host and port with an ``@`` further on: it may be a password.
+    maybe_password = ":" in host and not host.startswith("[") and "@" in body[len(authority):]
+    if maybe_password or not _HOST_RE.fullmatch(host) or _URL_RE.search(path):
         shown = _UNPARSEABLE_URL
     return (match["quote"] or "") + shown + rest[len(body):]
 
@@ -96,24 +100,27 @@ def stored_error(error: Any) -> Any:
     return error
 
 
-def with_stored_errors(result: dict[str, Any]) -> dict[str, Any]:
+def with_stored_errors(result: Any) -> Any:
     """``result`` with its own error and each child's as ``stored_error``, everything else as it is."""
+    if not isinstance(result, dict):
+        return result
     cleaned = dict(result)
     if "error" in cleaned:
         cleaned["error"] = stored_error(cleaned["error"])
     if isinstance(cleaned.get("results"), list):
-        cleaned["results"] = [with_stored_errors(r) if isinstance(r, dict) else r for r in cleaned["results"]]
+        cleaned["results"] = [with_stored_errors(r) for r in cleaned["results"]]
     return cleaned
 
 
 def read_log_tail(path: Path, limit: int = 2048) -> str:
     """The last ``limit`` bytes of a dead unit's log, for its error. A word the cut went through is dropped: the end of
     a URL without its scheme is no URL to ``stored_error``. Raises ``OSError``."""
+    # One byte more than asked for tells a cut inside a word from one at its start.
     with open(path, "rb") as log:
-        start = max(0, log.seek(0, os.SEEK_END) - limit)
+        start = max(0, log.seek(0, os.SEEK_END) - limit - 1)
         log.seek(start)
         tail = log.read().decode("utf-8", "replace")
-    return re.sub(r"\A\S+", "", tail) if start else tail
+    return re.sub(r"\A(?:\S+|\s)", "", tail) if start else tail
 
 
 class _ParentCopy(str):

@@ -189,7 +189,8 @@ class LiveTranscriptWriter:
 
     def _on_complete(self, tool_name, preview, args, kwargs):
         dur = kwargs.get("duration_seconds")
-        summary = kwargs.get("summary") or preview
+        # The error, when the child left no summary.
+        summary = stored_error(kwargs.get("summary") or preview)
         self.marker(_joined(
             f"status={kwargs.get('status', '?')}",
             f"duration={dur}s" if dur is not None else "",
