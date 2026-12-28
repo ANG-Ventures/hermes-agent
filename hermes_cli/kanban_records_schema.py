@@ -372,12 +372,17 @@ CLAIM_MIRROR_TRIGGERS = (
 )
 
 
+def end_finished_runs(conn: sqlite3.Connection) -> None:
+    """A run whose status says it finished, with no end time (a table from before ``ended_at``), gets the last time it was
+    known to run: it is history, not an open run."""
+    conn.execute("UPDATE task_runs SET ended_at = COALESCE(last_heartbeat_at, started_at) "
+                 "WHERE ended_at IS NULL AND status <> 'running'")
+
+
 def enforce_one_open_run(conn: sqlite3.Connection, closed_run: Callable[[sqlite3.Connection, int], None]) -> None:
     """One open run per card, and the card's claim columns are a copy of that run's (caller's transaction; after the
     table rebuild, which drops a table's indexes and triggers). A run left open on a closed card is ended and handed to
     ``closed_run``. A board that still has two open runs for a card gets no index and an error in the log, and works on."""
-    if not _columns(conn, "task_runs"):   # a partial board
-        return
     ended = [r[0] for r in conn.execute("SELECT r.id FROM task_runs r CROSS JOIN tasks t ON t.id = r.task_id "
                                         f"WHERE r.ended_at IS NULL AND t.status IN {_CLOSED}").fetchall()]
     for run_id in ended:

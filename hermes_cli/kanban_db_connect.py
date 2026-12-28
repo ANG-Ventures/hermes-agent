@@ -1815,7 +1815,6 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         for name, ddl in _TASK_RUN_COLUMNS:
             if name not in run_cols:
                 _add_column_if_missing(conn, "task_runs", name, ddl)
-        _backfill_legacy_inflight_runs(conn)
 
     # One-shot event-kind rename: old names still worked but were awkward on
     # the wire. Fires once per DB — after the UPDATE no rows match.
@@ -1867,7 +1866,10 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     _rebuild_drifted_tables(conn)
     # After the rebuild: a rebuilt kanban_notify_subs drops extra indexes.
     _kb._ensure_single_waker_index(conn)
-    _krs.enforce_one_open_run(conn, _kb._stamp_no_worker_class)   # after the rebuild too
+    if _table_exists(conn, "task_runs"):   # after the rebuild too: it renumbers the runs and drops their indexes
+        _krs.end_finished_runs(conn)
+        _backfill_legacy_inflight_runs(conn)
+        _krs.enforce_one_open_run(conn, _kb._stamp_no_worker_class)
     # Per-tick reads (t_f6296902): spawned events of the last 24 h, open runs on closed cards and
     # rate-limited closes. After the rebuild, which drops a table's indexes, and only over columns
     # a legacy table actually has (same reason as the ``tasks`` indexes above).

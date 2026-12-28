@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import subprocess
+import sys
 import threading
 
 import pytest
@@ -136,6 +138,25 @@ def test_a_leaked_open_run_the_card_does_not_name_does_not_stop_a_claim(conn, st
     assert _claim(conn, "tasks", tid)[0] == "h:1"
 
 
+@pytest.mark.parametrize("status", ["ready", "review"])
+def test_a_leaked_run_whose_worker_registered_itself_and_lives_keeps_the_card(conn, status):
+    """The launcher died before it recorded the spawn: ``worker_registered`` is the only record of the process."""
+    tid = kb.create_task(conn, title="c", assignee="w")
+    assert kb.claim_task(conn, tid)
+    (run,) = _open_runs(conn, tid)
+    worker = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        assert kbd.adopt_worker_pid(conn, tid, run, worker.pid)
+        held = _claim(conn, "tasks", tid)
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, tid))
+        claim = kb.claim_task if status == "ready" else kb.claim_review_task
+        assert claim(conn, tid) is None
+        assert _open_runs(conn, tid) == [run] and _claim(conn, "tasks", tid) == held
+    finally:
+        worker.communicate()
+    assert claim(conn, tid) and _open_runs(conn, tid) != [run]
+
+
 # --- the migration --------------------------------------------------------------------------------
 
 def test_the_migration_ends_runs_and_claims_of_closed_cards_only(db):
@@ -231,6 +252,41 @@ def test_a_rebuilt_run_table_has_the_index_and_the_triggers(db):
             _add_run(conn, tid)
 
 
+def _legacy_runs(conn, *rows):
+    """``task_runs`` from before integer ids, claims and ``ended_at``: such a board has no triggers yet."""
+    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+        conn.execute(f"DROP TRIGGER {name}")
+    conn.execute("DROP TABLE task_runs")
+    conn.execute("CREATE TABLE task_runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, profile TEXT, "
+                 "status TEXT NOT NULL, started_at INTEGER NOT NULL)")
+    conn.executemany("INSERT INTO task_runs VALUES (?, ?, 'w', ?, ?)", rows)
+
+
+def test_a_finished_run_from_before_end_times_stays_what_it_was(db):
+    with kb.connect_closing() as conn:
+        done, ready = (kb.create_task(conn, title=t, assignee="w") for t in ("done", "ready"))
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (done,))
+        _legacy_runs(conn, ("r-1", done, "done", 10), ("r-2", ready, "blocked", 20), ("r-3", ready, "blocked", 30))
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        assert [tuple(r) for r in conn.execute("SELECT task_id, status, outcome, ended_at FROM task_runs ORDER BY id")] == [
+            (done, "done", None, 10), (ready, "blocked", None, 20), (ready, "blocked", None, 30)]
+        assert _objects(conn) == OBJECTS
+
+
+def test_a_running_card_of_a_legacy_board_points_at_its_renumbered_run(db):
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="w")
+        conn.execute("UPDATE tasks SET status = 'running', claim_lock = 'h:1', claim_expires = 100 WHERE id = ?", (tid,))
+        _legacy_runs(conn, ("r-0", tid, "crashed", 10), ("r-1", tid, "running", 20))
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        (run,) = _open_runs(conn, tid)
+        assert kb.get_task(conn, tid).current_run_id == run
+        assert kb.heartbeat_claim(conn, tid, claimer="h:1")
+        assert _claim(conn, "tasks", tid) == _claim(conn, "task_runs", run) and _claim(conn, "tasks", tid)[0] == "h:1"
+
+
 def test_opening_a_migrated_board_again_changes_no_schema(db):
     """Any DDL makes every other process initialize the board again (t_9fc68c9f)."""
     def version():
@@ -259,6 +315,25 @@ def test_an_export_of_a_running_card_and_its_import_keep_the_runs_and_drop_the_c
         assert copy.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (tid,)).fetchone()[0] == 2
         assert kb.claim_task(copy, tid, claimer="h:3") and _claim(copy, "tasks", tid)[0] == "h:3"
     assert _claim(conn, "tasks", tid)[0] == "h:2"
+
+
+def test_an_export_of_a_card_with_two_open_runs_imports_both(conn, tmp_path):
+    """The import replaces a conflicting row, so no export may carry one: the export ends the running runs, and the
+    schema pass on the archive ends the finished ones without an end time."""
+    from hermes_cli import kanban_transfer as kt
+
+    cards = {}
+    _as_before_this_slice(conn)
+    for status in ("running", "blocked"):
+        tid = cards[status] = kb.create_task(conn, title=status, assignee="w")
+        for _ in range(2):
+            conn.execute("UPDATE task_runs SET status = ? WHERE id = ?", (status, _add_run(conn, tid)))
+    slug = kt.import_board(kt.export_board("default", str(tmp_path / "b"))["archive"])["board"]
+    with kb.connect_closing(board=slug) as copy:
+        assert _objects(copy) == OBJECTS
+        for tid in cards.values():
+            assert copy.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (tid,)).fetchone()[0] == 2
+            assert _open_runs(copy, tid) == []
 
 
 def test_a_journal_replay_over_a_migrated_snapshot_keeps_the_claim(db, conn, tmp_path):
