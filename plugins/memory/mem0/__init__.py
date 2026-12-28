@@ -1679,7 +1679,11 @@ class Mem0MemoryProvider(MemoryProvider):
         flag = os.environ.get("MEM0_DESTRUCTIVE_TOOLS")
         if flag is None:
             flag = self._config.get("destructive_tools_enabled", False)
-        self._destructive_enabled = not self._read_only and str(flag).strip().lower() in ("1", "true", "yes", "on")
+        self._destructive_enabled = not self._read_only and self._truthy(flag)
+        # Imported IDs can exist in both stores. Read fallback must not authorize a mem0 mutation.
+        if (problem and self._truthy(self._config.get("hindsight_atomic_delete"))
+                and str(self._config.get("backend") or "mem0").strip().lower() != "mem0"):
+            self._destructive_enabled = False
         # Per-key config overrides (all caps/limits tunable via mem0.json)
         self._destructive_cfg = dict(_DEFAULT_DESTRUCTIVE)
         for k in self._destructive_cfg:
@@ -3150,28 +3154,29 @@ class Mem0MemoryProvider(MemoryProvider):
         if not path.exists():
             return n
         cutoff = time.time() - 3600.0
+        malformed = 0
         try:
-            with open(path, "r", encoding="utf-8-sig") as fh:
+            # A crash can split even a UTF-8 character. Decode one record at a time.
+            with open(path, "rb") as fh:
                 for line in fh:
-                    if strict and not line.endswith("\n"):
-                        raise ValueError("incomplete ledger line")
-                    line = line.strip()
-                    if not line:
+                    if not line.strip():
                         continue
                     try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        if strict:
-                            raise
-                        continue
-                    if (rec.get("budget", rec.get("op")) == op and rec.get("outcome") in ("sent", "ok", "partial")
-                            and rec.get("agent_id") == self._agent_id
-                            and float(rec.get("ts", 0)) >= cutoff):
-                        n += int(rec.get("rows", 1))
+                        rec = json.loads(line.decode("utf-8-sig"))
+                        if not isinstance(rec, dict):
+                            raise ValueError("expected a ledger record")
+                        if (rec.get("budget", rec.get("op")) == op and rec.get("outcome") in ("sent", "ok", "partial")
+                                and rec.get("agent_id") == self._agent_id and float(rec.get("ts", 0)) >= cutoff):
+                            n += int(rec.get("rows", 1))
+                    except (ValueError, TypeError, OverflowError):
+                        malformed += 1
         except OSError:
             if strict:
                 raise
             return n
+        if malformed and malformed != getattr(self, "_ledger_warned", 0):
+            logger.warning("mem0: skipped %d malformed destructive ledger records", malformed)
+            self._ledger_warned = malformed
         return n
 
     # --- C3 confirm-token mint-store: random, single-use, TTL, set-hash ------

@@ -119,16 +119,33 @@ def held_by_delete(ledger: Any, agent_id: str) -> str:
 def append_ledger(path: Any, record: Dict[str, Any]) -> None:
     """Append one JSONL record to a destructive ledger (0o600) and fsync."""
     newfile = not os.path.exists(path)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
     try:
+        # Serialize all writers (including outcomes and the queue reaper) across short
+        # writes. Closing the descriptor releases the lock even on an I/O error.
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
         if newfile:
             try:
                 os.fchmod(fd, 0o600)
             except OSError:
                 pass
         data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-        if os.write(fd, data) != len(data):
-            raise OSError("short ledger write")
+        # Never truncate a crashed writer's tail or join the next attempt to it.
+        if os.lseek(fd, 0, os.SEEK_END):
+            os.lseek(fd, -1, os.SEEK_END)
+            if os.read(fd, 1) != b"\n":
+                data = b"\n" + data
+        while data:
+            written = os.write(fd, data)
+            if not written:
+                raise OSError("short ledger write")
+            data = data[written:]
         os.fsync(fd)
     finally:
         os.close(fd)

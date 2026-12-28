@@ -173,14 +173,18 @@ On `backend: hindsight` (`hindsight_backend.py`):
   filters, linked deletes or force. A scrubbed memory cannot be hidden. Nothing is removed from the capture queue.
   A pending or in-flight local save for the document, unfinished store save or open maintenance window means **not
   applied**. No hold, replay or fallback. A new save after the last local check is a separate write, not fenced here.
-- **Receipts.** Hide and erase inspect once. Only an explicit Busy can repeat the same key and generation. After a lost
+- **Receipts.** Inspection, hide, erase and receipt reads use only `/ext/fleet/memory-change`. With an older store a
+  missing route refuses the call; even inspection must never reach the legacy delete handler. If an invalid Hindsight
+  configuration falls back to mem0 for reads, these tools are disabled, not redirected to mem0.
+  Hide and erase inspect once. Only an explicit Busy can repeat the same key and generation. After a lost
   answer only receipt reads are sent, within the same 30 seconds. If unconfirmed, do not repeat the mutation: check
   `bin/mem0ctl hindsight-stack receipt --host HOST --key KEY`. `memory_forget(memory_id, restore=true)` takes a **document**
   ID only. It restores all eligible forgotten facts, not scrubbed or superseded facts, through `/ext/fleet/retire`.
   That route commits fact by fact without a key or receipt. On an unconfirmed restore check for partial changes.
 - **Hourly caps count attempts sent**, not successes: 50 deletes and 200 forgets (including restores) by default per
   agent. Before sending a change, the client must append and sync one `sent` row to `mem0-destructive-ledger.jsonl`.
-  Failure stops the call. Busy retries and the second, outcome row do not count again. A crash or stop after that
+  Failure stops the call. Malformed old rows are skipped with a warning; valid attempts still count.
+  Busy retries and the second, outcome row do not count again. A crash or stop after that
   append can consume a slot even if no request arrived. No stored text or reason goes in either row.
 - **Enable in order.** First deploy the store with keyed receipts **and** the metadata scrub exclusion in typed restore.
   Enable `HINDSIGHT_API_FLEET_CURATE=on` and, after record backfill and zero missing records,

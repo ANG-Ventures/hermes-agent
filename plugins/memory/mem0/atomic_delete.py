@@ -7,7 +7,8 @@ import uuid
 from . import hindsight_backend as hs
 from . import window
 
-_ROUTE = "/ext/fleet/memory-delete"
+# Never probe or fall back to memory-delete: old stores erase even on inspect.
+_ROUTE = "/ext/fleet/memory-change"
 _RETIRE = "/ext/fleet/retire"
 _BUSY = ("not applied: this memory is still being written", "not applied: the save queue is busy",
          "not applied: another transaction holds this memory")
@@ -64,12 +65,15 @@ def _poll(client, request, until):
     return None
 
 
-def _refusal(client, error):
+def _refusal(client, error, *, keyed=True):
     # Never forward a server body: validation errors can quote the input.
     if error.code == 400 and client._detail(error) == "invalid reason":
         return "store refused the reason"
-    if error.code == 404 and client._object_missing(error):
-        return "memory not found"
+    if error.code == 404:
+        if client._object_missing(error):
+            return "memory not found"
+        if keyed:
+            return "this store has no keyed route"
     if error.code == 409:
         reason = client._answer(error).get("reason")
         if reason == "hard":
@@ -125,7 +129,7 @@ def _restore(client, doc, until):
             n = len(answer["restored"])
             return {"id": doc, "facts": n, "result": "restored" if n else "nothing eligible to restore"}
     except urllib.error.HTTPError as e:
-        if why := _refusal(client, e):
+        if why := _refusal(client, e, keyed=False):
             return _no(why)
     except Exception:
         pass
@@ -163,7 +167,10 @@ def change_one(provider, client, tool, args):
     try:
         snap = _inspect(client, mid, until)
     except urllib.error.HTTPError as e:
-        return _no(_refusal(client, e) or f"inspection failed (HTTP {e.code})")
+        refusal = _refusal(client, e)
+        if not refusal and 500 <= e.code < 600:
+            provider._record_failure()
+        return _no(refusal or f"inspection failed (HTTP {e.code})")
     except Exception:
         provider._record_failure()
         return _no("store inspection failed")

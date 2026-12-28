@@ -7,13 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.memory.mem0 import atomic_delete, capture_pipeline, config_schema, hindsight_backend, hindsight_hold, window
+from plugins.memory.mem0 import _BREAKER_THRESHOLD, atomic_delete, capture_pipeline, config_schema, hindsight_backend, hindsight_hold, window
 from plugins.memory.mem0.capture_queue import CaptureQueue
 from tests.plugins.memory import test_mem0_hindsight_backend as backend
 from tests.plugins.memory.test_mem0_hindsight_backend import _call, _ledger
 
 stores, make = backend.stores, backend.make
-ROUTE = "/ext/fleet/memory-delete"
+ROUTE = "/ext/fleet/memory-change"
 RETIRE = "/ext/fleet/retire"
 BUSY = 409, {"detail": "not applied: this memory is still being written; ask again when the write has ended"}
 FORGET, DELETE = "memory_forget", "memory_delete"
@@ -22,6 +22,7 @@ FORGET, DELETE = "memory_forget", "memory_delete"
 class Store:
     def __init__(self):
         self.snapshot = dict(document_id="turn", generation="present:v1", hard=False, queued=0, stored=True, live=1, facts=2)
+        self.bank, self.mid = "ace", "turn"
         self.receipts = {}
         self.archive = {"eligible": {}, "scrubbed": {"capture_scrubbed": True}}
         self.actions = []
@@ -40,6 +41,8 @@ class Store:
             for i in restored:
                 del self.archive[i]
             return 200, {"document_id": "turn", "restored": restored}
+        if (body.get("bank_id"), body.get("id")) != (self.bank, self.mid):
+            return 400, {"detail": "wrong target"}
         action = body.get("action")
         key = body.get("operation_key")
         if action == "inspect":
@@ -65,12 +68,71 @@ def store(stores, monkeypatch):
     server = Store()
     monkeypatch.setattr(stores[1], "handle", server.handle)
     monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", .01)
-    return server
+    yield server
+    # Check in the test thread too: the client can catch a server disconnect.
+    for body in server.actions:
+        assert body["bank_id"] == server.bank
+        assert body["id" if "action" in body else "document_id"] == server.mid
 
 
 @pytest.fixture
 def agent(store, make):
     return make("hindsight", hindsight_atomic_delete=True, hindsight_curate=True)
+
+
+@pytest.mark.parametrize("tool,options", [(DELETE, {}), (FORGET, {}), (FORGET, {"restore": True})])
+def test_legacy_store_is_never_asked_to_delete(make, stores, tool, options):
+    _, legacy, _ = stores
+    legacy.retain({"document_id": "turn", "content": "keep me"})
+    p = make("hindsight", hindsight_atomic_delete=True, hindsight_curate=True)
+    out = _call(p, tool, memory_id="turn", **options)
+    assert legacy.live("turn") == ["keep me"], out
+    assert [(m, path, b["action"]) for m, path, b, *_ in legacy.calls] == [("POST", ROUTE, "inspect")]
+    assert out["error"] == "not applied: this store has no keyed route"
+    assert not p._ledger_path().exists()
+
+
+def test_invalid_hindsight_can_fall_back_for_reads_but_not_changes(make, stores):
+    mem0, hs, _ = stores
+    backend._import(mem0, hs, "turn", "keep me")
+    cfg = dict(hindsight_atomic_delete=True, hindsight_host="hindsight.internal")
+    p = make("hindsight", **cfg)
+    assert _call(p, "memory_search", query="keep")["results"][0]["id"] == "turn"
+    mem0.calls.clear()
+    for tool, options in [(DELETE, {}), (FORGET, {}), (FORGET, {"restore": True})]:
+        out = _call(p, tool, memory_id="turn", **options)
+        assert "turn" in mem0.rows and hs.live("turn") == ["keep me"], out
+        assert "error" in out and not mem0.calls and not hs.calls
+    assert _call(make("mem0", **cfg), DELETE, memory_id="turn")["deleted"] == 1
+    assert not mem0.rows and hs.live("turn") == ["keep me"]
+
+
+def test_fact_target_survives_document_resolution_and_receipt_lookup(make, store, stores, clock):
+    store.bank = "other-bank"
+    store.mid = "fact:" + str(uuid.uuid4())
+    p = make("hindsight", pin_user_id=True, hindsight_bank=store.bank, hindsight_atomic_delete=True)
+
+    def lose_answer(*args):
+        reply = store.handle(*args)
+        return (None, None) if args[2]["action"] == "hide" else reply
+    stores[1].handle = lose_answer
+    out = _call(p, FORGET, memory_id=store.mid)
+    assert out["forgotten"] == 1 and out["results"][0]["id"] == store.mid
+    assert store.verbs() == ["inspect", "hide", "receipt"]
+    assert all((row["id"], row["document_id"]) == (store.mid, "turn") for row in _ledger(stores[2]))
+
+
+@pytest.mark.parametrize("response,trips", [((502, {}), True), ((503, {"detail": "not applied: rollback"}), False),
+                                            ((404, {"detail": "Memory unit not found"}), False)])
+def test_inspection_outages_trip_breaker_but_refusals_do_not(agent, store, response, trips):
+    store.replies["inspect"] = response
+    for _ in range(_BREAKER_THRESHOLD + 1):
+        out = _call(agent, DELETE, memory_id="turn")
+        assert "error" in out
+    assert agent._is_breaker_open() is trips
+    assert store.verbs() == ["inspect"] * (_BREAKER_THRESHOLD if trips else _BREAKER_THRESHOLD + 1)
+    if response[0] == 404:
+        assert out["error"] == "not applied: memory not found"
 
 
 def test_gate_and_surface(make, store):
@@ -166,6 +228,7 @@ def test_refuse_the_document_queue_without_changing_any_row(agent, store, verb, 
     with contextlib.closing(q._connect()) as conn:
         before = conn.execute("SELECT * FROM capture_queue ORDER BY idem_key").fetchall()
         mid = "turn" if verb == "restore" else "fact:" + str(uuid.uuid4())
+        store.mid = mid
         result = _call(agent, DELETE if verb == "erase" else FORGET, memory_id=mid,
                        **({"restore": True} if verb == "restore" else {}))
         assert "queued on this machine" in result["error"]
@@ -313,7 +376,8 @@ def test_restore_uses_only_typed_route_even_when_mixed_or_reply_lost(agent, stor
 
 @pytest.mark.parametrize("action", ["receipt", "hide", "erase"])
 def test_store_requires_key(store, action):
-    assert store.handle("POST", ROUTE, {"action": action, "generation": "present:v1"}, {})[0] == 400
+    body = {"action": action, "generation": "present:v1", "bank_id": store.bank, "id": store.mid}
+    assert store.handle("POST", ROUTE, body, {})[0] == 400
 
 
 def test_crash_leaves_just_one_counted_attempt_and_no_replay(stores, store, make, monkeypatch):
@@ -339,17 +403,43 @@ def test_crash_leaves_just_one_counted_attempt_and_no_replay(stores, store, make
     assert store.verbs().count("erase") == 1 and len(store.receipts) == 1
 
 
-def test_partial_ledger_write_stops_the_send(agent, store, monkeypatch):
+@pytest.mark.parametrize("stalls", [True, False])
+def test_short_ledger_write_completes_or_refuses_only_this_call(make, store, stores, monkeypatch, stalls):
     from plugins.memory.mem0 import capture_queue
+    p = make("hindsight", hindsight_atomic_delete=True, max_delete_per_hour=1)
     write = capture_queue.os.write
+    torn_fd = None
 
     def short(fd, data):
-        return write(fd, data[:10]) if b'"sent"' in data else write(fd, data)
+        nonlocal torn_fd
+        if torn_fd == fd and stalls:
+            return 0
+        if b'"sent"' in data:
+            torn_fd = fd
+            return write(fd, data[:10])
+        return write(fd, data)
     with monkeypatch.context() as m:
         m.setattr(capture_queue.os, "write", short)
-        assert "ledger" in _call(agent, DELETE, memory_id="turn")["error"]
-    assert "ledger" in _call(agent, DELETE, memory_id="turn")["error"]
-    assert store.verbs() == ["inspect", "inspect"]
+        result = _call(p, DELETE, memory_id="turn")
+    if stalls:
+        assert "ledger" in result["error"] and store.verbs() == ["inspect"]
+        result = _call(p, DELETE, memory_id="turn")
+    else:
+        assert [r["outcome"] for r in _ledger(stores[2])] == ["sent", "ok"]
+    assert result["deleted"] == 1
+    assert "hour" in _call(p, DELETE, memory_id="turn")["error"]
+    assert store.verbs().count("erase") == 1
+
+
+def test_malformed_rows_do_not_discard_valid_attempts(make, store, caplog):
+    p = make("hindsight", hindsight_atomic_delete=True, max_delete_per_hour=2)
+    assert _call(p, DELETE, memory_id="turn")["deleted"] == 1
+    with p._ledger_path().open("ab") as f:
+        f.write(b'invalid\n{"torn":"\xe2')
+    assert _call(p, DELETE, memory_id="turn")["deleted"] == 1
+    assert "hour" in _call(p, DELETE, memory_id="turn")["error"]
+    assert store.verbs().count("erase") == 2
+    assert len([m for m in caplog.messages if "2 malformed" in m]) == 1
 
 
 def test_stop_after_inspection_cannot_send_change(agent, store, monkeypatch):
