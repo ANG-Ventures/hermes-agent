@@ -70,6 +70,20 @@ def test_inline_preserves_typed_spelling_and_vendor_slugs(separator):
     assert parse(f"openai{separator}gpt-5.5", "openrouter") is None
 
 
+@pytest.mark.parametrize("raw, expected", [
+    ("custom:box/qwen", ("custom:box", "qwen")),
+    ("custom:box/Vendor/Qwen:beta", ("custom:box", "Vendor/Qwen:beta")),
+    ("custom:other/qwen", ("custom", "other/qwen")),
+    ("custom:box:Vendor/Qwen", ("custom:box", "Vendor/Qwen")),
+])
+def test_startup_named_custom_route(raw, expected):
+    route = model_switch.resolve_startup_model_route(
+        raw, current_provider="openai-codex",
+        custom_providers=[{"name": "box", "base_url": "http://localhost:8080/v1"}],
+    )
+    assert (route.provider, route.model) == expected
+
+
 def test_custom_provider_slash_fallback_off_aggregators():
     custom = [{"name": "box", "base_url": "http://localhost:8080/v1"}]
     parse = model_switch._parse_inline_provider_model

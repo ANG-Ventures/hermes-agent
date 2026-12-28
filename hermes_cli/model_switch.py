@@ -423,6 +423,12 @@ def resolve_startup_model_route(
     # gets the whole prompt under the unsplit name, then 404s (#73943). The ids come from the caller's config.
     from hermes_cli.models import normalize_provider as catalog_id, parse_model_input
     qualified_provider, qualified_model = parse_model_input(raw, "", custom_ids=custom_ids)
+    # The first colon in custom:box/model belongs to the configured provider,
+    # not the bare custom:model fallback. Keep aggregator slugs opaque.
+    if qualified_provider == "custom" and not is_aggregator(current_provider):
+        prefix, _, model = raw.partition("/")
+        if prefix.strip().lower() in custom_ids and model.strip():
+            return StartupModelRoute(model=model.strip(), provider=prefix.strip().lower())
     if qualified_provider:
         return StartupModelRoute(model=qualified_model, provider=qualified_provider)
     if "/" not in raw:
