@@ -143,6 +143,26 @@ def _memoize_openssl_bundle_reload() -> None:
 # Below this a conversion is too cheap to keep.
 _ANCHOR_MEMO_MIN_CERTS = 16
 _ANCHOR_MEMO_MAX_SETS = 8
+# truststore versions whose ``_macos._verify_peercerts_impl`` was read: it hands the converter the
+# very chain object it was given, and the context's CAs as a separate list. The memo is only safe
+# under that shape, so any other version runs unpatched until someone reads it and adds it here.
+_ANCHOR_MEMO_CHECKED_VERSIONS = frozenset({"0.10.5"})
+# The off switch, read where truststore is installed: before any config file can be.
+_ANCHOR_MEMO_ENV = "HERMES_TLS_ANCHOR_MEMO"
+_anchor_memo_installed = False
+# Set on a thread only while our verifier wrapper or the warm-up runs on it. A conversion from
+# anywhere else (a handshake that entered truststore's own verifier before the patch) is never kept.
+_anchor_scope = threading.local()
+
+
+@contextlib.contextmanager
+def _anchor_conversions() -> Iterator[None]:
+    """Conversions on this thread may be kept, except a marked server chain."""
+    _anchor_scope.active = True
+    try:
+        yield
+    finally:
+        _anchor_scope.active = False
 
 
 class _PeerChain(list):
@@ -156,7 +176,8 @@ def _anchor_array_memo(build: Callable[[list[bytes]], Any], retain: Callable[[An
     lock = threading.Lock()
 
     def cert_array(certs: list[bytes]) -> Any:
-        if isinstance(certs, _PeerChain) or len(certs) < _ANCHOR_MEMO_MIN_CERTS:
+        if (not getattr(_anchor_scope, "active", False) or isinstance(certs, _PeerChain)
+                or len(certs) < _ANCHOR_MEMO_MIN_CERTS):
             return build(certs)
         key = frozenset(certs)  # the first handshake re-orders the list
         with lock:
@@ -177,15 +198,17 @@ def _anchor_array_memo(build: Callable[[list[bytes]], Any], retain: Callable[[An
     return cert_array
 
 
-def _macos_backend() -> Any:
-    """truststore's macOS module, or None when another backend verifies (importing it there raises)."""
-    from truststore import _api
-
-    if getattr(_api._verify_peercerts_impl, "__module__", None) != "truststore._macos":
-        return None
-    from truststore import _macos
-
-    return _macos
+def _anchor_memo_refusal(truststore: Any, api: Any, macos: Any) -> str:
+    """Why the memo must not be installed on this truststore, or "" when it may."""
+    if os.environ.get(_ANCHOR_MEMO_ENV, "").strip().lower() in {"0", "false", "no", "off"}:
+        return f"switched off by {_ANCHOR_MEMO_ENV}"
+    version = getattr(truststore, "__version__", None)
+    if version not in _ANCHOR_MEMO_CHECKED_VERSIONS:
+        return f"truststore {version} is not a checked version ({', '.join(sorted(_ANCHOR_MEMO_CHECKED_VERSIONS))})"
+    for owner, name in ((api, "_verify_peercerts_impl"), (macos, "_der_certs_to_cf_cert_array")):
+        if not callable(getattr(owner, name, None)):
+            return f"truststore has no {name}"
+    return ""
 
 
 def _memoize_macos_anchor_array() -> None:
@@ -196,25 +219,39 @@ def _memoize_macos_anchor_array() -> None:
     busy agent threads each call waits its turn for the GIL again, and an async client's handshake
     runs on the event loop: 10 s holds in the shared gateway. The array is keyed by the certificates
     themselves, so a changed bundle builds a new one. The same converter also takes the server's
-    chain, which is marked and always converted anew. Trust evaluation is untouched.
+    chain, which is marked and always converted anew, and nothing is kept for a call that did not
+    come through our verifier wrapper. Trust evaluation is untouched.
+
+    Installed only on a truststore version listed in ``_ANCHOR_MEMO_CHECKED_VERSIONS`` that still
+    has both private names; otherwise nothing is patched and one line says why.
+    ``HERMES_TLS_ANCHOR_MEMO=0`` in the process environment switches it off the same way.
     """
+    global _anchor_memo_installed
     try:
-        macos = _macos_backend()
-        if macos is None:
-            return
+        import truststore
         from truststore import _api
 
-        verify = _api._verify_peercerts_impl
+        verify: Any = getattr(_api, "_verify_peercerts_impl", None)
+        if getattr(verify, "__module__", "truststore._macos") != "truststore._macos":
+            return  # another backend verifies
+        from truststore import _macos as macos
+
+        refusal = _anchor_memo_refusal(truststore, _api, macos)
+        if refusal:
+            logger.info("truststore macOS anchor memo not installed: %s", refusal)
+            return
 
         @functools.wraps(verify)
         def verify_peer(ssl_context: ssl.SSLContext, cert_chain: list[bytes], *args: Any, **kwargs: Any) -> None:
-            verify(ssl_context, _PeerChain(cert_chain), *args, **kwargs)
+            with _anchor_conversions():
+                verify(ssl_context, _PeerChain(cert_chain), *args, **kwargs)
 
         cf = macos.CoreFoundation
         cf.CFRetain.argtypes, cf.CFRetain.restype = [ctypes.c_void_p], ctypes.c_void_p
         _api._verify_peercerts_impl = verify_peer  # first: the memo is only safe with chains marked
         macos._der_certs_to_cf_cert_array = _anchor_array_memo(
             macos._der_certs_to_cf_cert_array, cf.CFRetain, cf.CFRelease)
+        _anchor_memo_installed = True
     except Exception:
         # Private-API drift: the conversion cost returns, correctness never changes.
         logger.debug("truststore macOS anchor memo not installed", exc_info=True)
@@ -227,15 +264,17 @@ def warm_platform_anchors() -> None:
     handshake converts a bundle on the event loop. It never installs truststore itself: that belongs
     to process start, before any HTTPS library loads.
     """
-    macos = _macos_backend() if _installed else None
-    if macos is None:
-        return
+    if not _anchor_memo_installed:
+        return  # nothing would keep the arrays
+    from truststore import _macos as macos
+
     import httpx
 
     for ctx in (ssl.create_default_context(), httpx.create_ssl_context()):
         inner = getattr(ctx, "_ctx")  # noqa: B009 - truststore's wrapper; its own get_ca_certs() raises
         certs = inner.get_ca_certs(binary_form=True)
-        macos.CoreFoundation.CFRelease(macos._der_certs_to_cf_cert_array(certs))
+        with _anchor_conversions():
+            macos.CoreFoundation.CFRelease(macos._der_certs_to_cf_cert_array(certs))
 
 
 def _coerce_insecure(ssl_verify: Any) -> bool:

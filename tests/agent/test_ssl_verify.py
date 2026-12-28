@@ -1010,19 +1010,25 @@ def test_anchor_memo_builds_a_ca_set_once_and_balances_every_reference():
         build, lambda a: refs.update({a: 1}), lambda a: refs.subtract({a: 1}))
     bundle = [b"ca-%d" % i for i in range(ssl_verify._ANCHOR_MEMO_MIN_CERTS)]
 
-    first = memo(bundle)
-    assert memo(bundle[::-1]) == first and len(built) == 1  # a context's first handshake re-orders its list
-    assert refs[first] == 3  # two callers and the memo
-    assert memo([*bundle, b"corporate root"]) != first
+    # A handshake already inside truststore's own verifier when the memo went in: nothing is kept.
+    assert memo(bundle) != memo(bundle) and len(built) == 2
+    built.clear(), refs.clear()
 
-    for n in range(ssl_verify._ANCHOR_MEMO_MAX_SETS):
-        memo([*bundle, b"rotation %d" % n])
-    assert refs[first] == 2  # evicted: only the two callers' references are left
-    assert memo(bundle) != first
+    with ssl_verify._anchor_conversions():
+        first = memo(bundle)
+        assert memo(bundle[::-1]) == first and len(built) == 1  # a context's first handshake re-orders its list
+        assert refs[first] == 3  # two callers and the memo
+        assert memo([*bundle, b"corporate root"]) != first
 
-    assert memo([b"leaf", b"intermediate"]) != memo([b"leaf", b"intermediate"])
-    peer = ssl_verify._PeerChain(bundle)
-    assert len({memo(bundle), memo(peer), memo(peer)}) == 3  # nor a long one, even with a kept set's members
+        for n in range(ssl_verify._ANCHOR_MEMO_MAX_SETS):
+            memo([*bundle, b"rotation %d" % n])
+        assert refs[first] == 2  # evicted: only the two callers' references are left
+        assert memo(bundle) != first
+
+        assert memo([b"leaf", b"intermediate"]) != memo([b"leaf", b"intermediate"])
+        peer = ssl_verify._PeerChain(bundle)
+        assert len({memo(bundle), memo(peer), memo(peer)}) == 3  # nor a long one, even with a kept set's members
+    assert memo(bundle) not in {first, memo(bundle)}  # and outside the wrapper a kept set is not handed out
 
 
 def test_the_anchor_warm_up_does_not_install_truststore(monkeypatch):
@@ -1156,3 +1162,216 @@ asyncio.run(main())
         child = subprocess.run([sys.executable, "-c", script, str(tmp_path)], env=_child_env(tmp_path),
                                capture_output=True, text=True, timeout=60, check=False)
         assert child.returncode == 0, child.stdout + child.stderr
+
+
+def test_anchor_memo_is_refused_off_a_checked_truststore(monkeypatch):
+    """The memo goes in only on a truststore version that was read and still has both private names,
+    and never when the operator's switch says off."""
+    from types import SimpleNamespace
+
+    from agent import ssl_verify
+
+    def refusal(version="0.10.5", api_names=("_verify_peercerts_impl",), macos_names=("_der_certs_to_cf_cert_array",)):
+        return ssl_verify._anchor_memo_refusal(
+            SimpleNamespace(__version__=version),
+            SimpleNamespace(**dict.fromkeys(api_names, len)), SimpleNamespace(**dict.fromkeys(macos_names, len)))
+
+    monkeypatch.delenv("HERMES_TLS_ANCHOR_MEMO", raising=False)
+    assert refusal() == ""
+    assert "0.10.6" in refusal(version="0.10.6")
+    assert "_verify_peercerts_impl" in refusal(api_names=())
+    assert "_der_certs_to_cf_cert_array" in refusal(macos_names=())
+    monkeypatch.setenv("HERMES_TLS_ANCHOR_MEMO", "1")
+    assert refusal() == ""
+    for off in ("0", "false", "OFF"):
+        monkeypatch.setenv("HERMES_TLS_ANCHOR_MEMO", off)
+        assert "HERMES_TLS_ANCHOR_MEMO" in refusal()
+
+
+@pytest.mark.platforms("macos")
+@pytest.mark.parametrize(("drift", "switch"), [
+    ("truststore.__version__ = '0.10.6'", None),
+    ("del _macos._der_certs_to_cf_cert_array", None),
+    ("del _api._verify_peercerts_impl", None),
+    ("", "0"),
+], ids=["another-version", "no-converter", "no-verifier", "switched-off"])
+def test_an_unchecked_truststore_or_the_off_switch_leaves_verification_unpatched(tmp_path, drift, switch):
+    """truststore is still installed, neither private function is replaced, the warm-up converts
+    nothing, and at most one line says why."""
+    import subprocess
+    import sys
+
+    script = """
+import logging, sys
+import truststore
+from truststore import _api, _macos
+names = ((_api, "_verify_peercerts_impl"), (_macos, "_der_certs_to_cf_cert_array"))
+DRIFT
+before = [getattr(owner, name, None) for owner, name in names]
+lines = []
+handler = logging.Handler()
+handler.emit = lambda record: lines.append(record.getMessage())
+log = logging.getLogger("agent.ssl_verify")
+log.addHandler(handler)
+log.setLevel(logging.DEBUG)
+from agent import ssl_verify
+assert ssl_verify.install_truststore()
+assert [getattr(owner, name, None) for owner, name in names] == before
+assert not ssl_verify._anchor_memo_installed
+ssl_verify.warm_platform_anchors()
+said = [line for line in lines if "anchor memo not installed" in line]
+assert len(said) == 1, lines
+""".replace("DRIFT", drift)
+    env = _child_env(tmp_path)
+    env.pop("HERMES_TLS_ANCHOR_MEMO", None)
+    if switch is not None:
+        env["HERMES_TLS_ANCHOR_MEMO"] = switch
+    child = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True,
+                           timeout=60, check=False)
+    assert child.returncode == 0, child.stdout + child.stderr
+
+
+_MEMO_DIFFERENTIAL_CHILD = """
+import asyncio, json, ssl, sys
+from datetime import UTC, datetime, timedelta
+from ipaddress import ip_address
+from pathlib import Path
+
+import certifi
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+root = Path(sys.argv[1])
+NOW = datetime.now(UTC)
+LOCAL = x509.IPAddress(ip_address("127.0.0.1"))
+
+
+def issue(name, signer=None, san=LOCAL, days=(-1, 1)):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    issuer_key, issuer = signer or (key, subject)
+    cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(NOW + timedelta(days=days[0])).not_valid_after(NOW + timedelta(days=days[1]))
+            .add_extension(x509.BasicConstraints(ca=signer is None, path_length=None), critical=True)
+            .add_extension(x509.SubjectAlternativeName([san]), critical=False)
+            .add_extension(x509.KeyUsage(digital_signature=True, key_encipherment=True, key_cert_sign=signer is None,
+                                         content_commitment=False, data_encipherment=False, key_agreement=False,
+                                         crl_sign=False, encipher_only=False, decipher_only=False), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .sign(issuer_key, hashes.SHA256()))
+    pem = cert.public_bytes(serialization.Encoding.PEM).decode()
+    key_pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption()).decode()
+    return (key, subject), pem, key_pem
+
+
+END = "-----END CERTIFICATE-----\\n"
+PUBLIC = [pem + END for pem in Path(certifi.where()).read_text(encoding="utf-8").split(END)[:20]]
+ca, ca_pem, _ = issue("Test CA")
+_, other_ca_pem, _ = other = issue("Unknown CA")
+ELSEWHERE = x509.DNSName("elsewhere.example")
+here, there = issue("anchor here"), issue("anchor elsewhere", san=ELSEWHERE)
+# name -> (certificates the server sends, leaf first; its key)
+SERVERS = {
+    "valid": issue("valid", ca)[1:],
+    "wrong host": issue("wrong host", ca, san=ELSEWHERE)[1:],
+    "expired": issue("expired", ca, days=(-10, -1))[1:],
+    "self-signed": issue("self-signed")[1:],
+    "unknown CA": issue("unknown", other[0])[1:],
+    "16 certificates, trusted leaf": (here[1] + there[1] + "".join(PUBLIC[:14]), here[2]),
+    "the same 16, other leaf": (there[1] + here[1] + "".join(PUBLIC[:14]), there[2]),
+}
+
+
+def server_context(name):  # built before truststore replaces ssl.SSLContext
+    chain, key = SERVERS[name]
+    (root / "chain.pem").write_text(chain, encoding="utf-8")
+    (root / "key.pem").write_text(key, encoding="utf-8")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(root / "chain.pem", root / "key.pem")
+    return ctx
+
+
+contexts = {name: server_context(name) for name in SERVERS}
+from truststore import _macos
+builds, build = [], _macos._der_certs_to_cf_cert_array
+
+
+def recording(certs):
+    builds.append(len(certs))
+    return build(certs)
+
+
+_macos._der_certs_to_cf_cert_array = recording
+from agent import ssl_verify
+assert ssl_verify.install_truststore()
+
+
+def client(certs):
+    (root / "anchors.pem").write_text("".join(certs), encoding="utf-8")
+    return ssl.create_default_context(cafile=str(root / "anchors.pem"))
+
+
+async def main():
+    ports = {}
+    for name, ctx in contexts.items():
+        server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0, ssl=ctx)
+        ports[name] = server.sockets[0].getsockname()[1]
+    verdicts = {}
+
+    async def judge(case, name, ctx):
+        try:
+            _, writer = await asyncio.open_connection("127.0.0.1", ports[name], ssl=ctx)
+        except ssl.SSLCertVerificationError:
+            verdicts[case] = "refused"
+        else:
+            writer.close()
+            verdicts[case] = "accepted"
+
+    anchors = [ca_pem, *PUBLIC]
+    for order, ctx in (("", client(anchors)), (", anchors reversed", client(anchors[::-1]))):
+        for name in ("valid", "wrong host", "expired", "self-signed", "unknown CA", "valid"):
+            await judge(f"{name}{order}", name, ctx)
+    # The client trusts exactly the 16 certificates both servers send; only the leaf differs.
+    same_set = client([here[1], there[1], *PUBLIC[:14]])
+    for turn in ("first", "second"):
+        await judge(f"the same 16, other leaf ({turn})", "the same 16, other leaf", same_set)
+        await judge(f"16 certificates, trusted leaf ({turn})", "16 certificates, trusted leaf", same_set)
+    print(json.dumps({"memo": ssl_verify._anchor_memo_installed, "verdicts": verdicts,
+                      "anchor_builds": builds.count(len(anchors))}))
+
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.platforms("macos")  # the real truststore verifier on Security.framework
+def test_the_anchor_memo_changes_no_verdict(tmp_path):
+    """The same real handshakes with the memo on and switched off: a valid chain, a wrong host, an
+    expired, a self-signed and an unknown-CA server, the anchors in another order, and two servers
+    whose 16 certificates are exactly the client's anchor bundle with a different leaf first."""
+    import json
+    import subprocess
+    import sys
+
+    runs = {}
+    for switch in ("1", "0"):
+        home = tmp_path / switch
+        home.mkdir()
+        env = _child_env(home)
+        env["HERMES_TLS_ANCHOR_MEMO"] = switch
+        child = subprocess.run([sys.executable, "-c", _MEMO_DIFFERENTIAL_CHILD, str(home)], env=env,
+                               capture_output=True, text=True, timeout=120, check=False)
+        assert child.returncode == 0, child.stdout + child.stderr
+        runs[switch] = json.loads(child.stdout.splitlines()[-1])
+    on, off = runs["1"], runs["0"]
+    assert on["memo"] and not off["memo"]
+    assert on["anchor_builds"] == 1 < off["anchor_builds"]  # the memo was in use, not merely installed
+    assert on["verdicts"] == off["verdicts"]
+    accepted = {case for case, verdict in on["verdicts"].items() if verdict == "accepted"}
+    assert accepted == {"valid", "valid, anchors reversed", "16 certificates, trusted leaf (first)",
+                        "16 certificates, trusted leaf (second)"}
+    assert len(on["verdicts"]) == 14
