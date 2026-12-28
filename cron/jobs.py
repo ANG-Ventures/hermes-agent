@@ -3704,8 +3704,8 @@ def _occurrences_on() -> bool:
 
 def _note_occurrence(job_id: Any, **said: Any) -> None:
     """For the next save in this jobs-lock section: ``ended`` (state of a slot the job gives up), ``claimed`` (the
-    ``next_run_at``-style value and cause a fire claim takes), ``finished`` (a run ended; its success), ``unclaimed`` (that run
-    held no fire claim: ``cron run --wait``)."""
+    ``next_run_at``-style value and cause a fire claim takes), ``finished`` (a run ended; its success), ``unclaimed`` (the slot
+    that run used up, when it held no fire claim: ``cron run --wait``)."""
     notes = getattr(_jobs_lock_state, "occ_notes", None)
     if notes is not None:
         notes.setdefault(str(job_id), {}).update(said)
@@ -3713,18 +3713,24 @@ def _note_occurrence(job_id: Any, **said: Any) -> None:
 
 @contextlib.contextmanager
 def _occurrence_txn():
-    """A write transaction that gives up fast."""
-    with _rs.connect(_current_cron_store().cron_dir) as conn:
-        assert conn is not None  # create=True
-        conn.execute(f"PRAGMA busy_timeout={_OCC_BUSY_TIMEOUT_MS}")
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield conn
-            conn.execute("COMMIT")
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
+    """A write transaction that gives up fast. As in ``_runtime_txn``, a file it made as root goes to the owner."""
+    base = _runtime_db_path()
+    fresh = not all(Path(str(base) + s).exists() for s in ("", "-wal", "-shm"))
+    try:
+        with _rs.connect(_current_cron_store().cron_dir) as conn:
+            assert conn is not None  # create=True
+            conn.execute(f"PRAGMA busy_timeout={_OCC_BUSY_TIMEOUT_MS}")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+    finally:
+        if fresh or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            _secure_runtime_db()
 
 
 def _occ_failed(exc: Exception) -> None:
@@ -3799,17 +3805,20 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
         assert taken is not None  # rerun=True
         occurrence_store.claim(conn, taken, owner=slots.owner,
                                lease_until=(now + timedelta(seconds=FIRE_CLAIM_TTL_SECONDS)).isoformat())
-    ended = said.get("ended") or (("missed" if in_flight else "done") if finished else "cancelled")
-    ran = bool(in_flight)
+    ended = said.get("ended") or (("missed" if in_flight or "unclaimed" in said else "done") if finished else "cancelled")
+    alone = (_occ_instant(said["unclaimed"]) or now.isoformat()) if "unclaimed" in said else None  # until a row takes it
     rows = occurrence_store.open_for(conn, jid)
     waiting = slots.waiting(rows)
     for row in rows:
         if row.state in _OCC_WAITING and row.due_at not in waiting:
             # A slot still ahead was not missed, and no run used it up: it was only moved.
             passed = row.due_at <= now.isoformat() or said.get("ended") == "done"
-            move(conn, row.id, expect=row.state, to=ended if passed else "cancelled")
-            ran = ran or passed
-    if said.get("unclaimed") and not ran:  # ahead of the job's slot: a run of its own
+            if row.due_at == alone:
+                to, alone = "done", None
+            else:
+                to = ended if passed else "cancelled"
+            move(conn, row.id, expect=row.state, to=to)
+    if alone:  # no slot, or ahead of the job's slot: a run of its own
         extra = occurrence_store.plan(conn, jid, now.isoformat(), "manual", schedule_key=slots.key)
         move(conn, extra.id, expect="due", to="done")
     for at in waiting:
@@ -3927,10 +3936,9 @@ def _bring_up_occurrences(jobs: list[dict[str, Any]], named_rows_only: bool) -> 
         _occ_brought_up.add(store)  # before the write: a store that refuses rows must not cost every scan a try
         records: dict[str, Optional[dict[str, Any]]] = {
             str(j["id"]): j for j in jobs if j.get("id")}  # the scan gives the others an id, and its save their rows
-        with _rs.connect(_current_cron_store().cron_dir) as conn:
-            assert conn is not None  # create=True
+        with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
             for (jid,) in conn.execute("SELECT DISTINCT job_id FROM occurrences WHERE state IN"
-                                       " ('due','claimed','running','held','interrupted')").fetchall():
+                                       " ('due','claimed','running','held','interrupted')").fetchall() if conn else ():
                 records.setdefault(jid, None)
     except Exception as exc:  # health: allow BLE001 -- as in _write_occurrences
         _occ_failed(exc)
@@ -6491,7 +6499,7 @@ def mark_job_run(
                     job_id)
                 return False
         if defer_to_live_fire_claim:
-            _note_occurrence(job_id, unclaimed=True)
+            _note_occurrence(job_id, unclaimed=extra_fire.slot_used(job, _hermes_now(), True)[0])
         now = _hermes_now().isoformat()
         extra = extra_fire.is_extra(job)  # read before the outcome clears the claim
         held = extra_fire.held_markers(job) if extra else {}

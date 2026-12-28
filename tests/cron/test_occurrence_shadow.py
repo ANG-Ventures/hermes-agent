@@ -266,7 +266,48 @@ def test_a_run_now_that_takes_no_claim_is_a_row_too(home, clock, caplog):
     assert cj.mark_job_run(jid, True, defer_to_live_fire_claim=True)
     assert _rows(home) == [("schedule", "done", "28 09:00"), ("manual", "done", "28 08:00"),
                            ("schedule", "due", "29 09:00")]
+    once = _job(schedule="2026-12-28T09:30:00+00:00", name="once")
+    for _ in range(2):  # the second time it has no slot left
+        assert cj.mark_job_run(once, True, defer_to_live_fire_claim=True)
+    assert _rows(home, once) == [("schedule", "cancelled", "28 09:30")] + 2 * [("manual", "done", "28 09:01")]
     _quiet(caplog)
+
+
+def test_an_unclaimed_run_now_uses_up_one_slot_of_two_that_are_over(home, clock, caplog):
+    jid = _job()
+    clock["now"] += timedelta(minutes=55)
+    cj.trigger_job(jid)
+    clock["now"] += timedelta(minutes=6)  # no tick ran: the run-now and the 09:00 slot both still wait
+    assert cj.mark_job_run(jid, True, defer_to_live_fire_claim=True)
+    assert _rows(home) == [("schedule", "missed", "28 09:00"), ("manual", "done", "28 08:55"),
+                           ("schedule", "due", "29 09:00")]
+    _quiet(caplog)
+
+
+@pytest.mark.parametrize("early, rows", [
+    (3600, [("schedule", "due", "28 09:00"), ("manual", "done", "28 08:00")]),
+    (59, [("schedule", "done", "28 09:00")]),  # within the clock skew: that slot's own fire
+])
+def test_a_provider_fire_ahead_of_the_slot_leaves_the_slot_due(home, clock, caplog, early, rows):
+    jid = _job()
+    clock["now"] += timedelta(seconds=3600 - early)
+    claimed = cj.claim_job_for_fire(jid, return_job=True)
+    assert (claimed["_scheduled_instant"] is None) == (early == 3600)
+    clock["now"] += timedelta(seconds=early - 30)
+    assert cj.mark_job_run(jid, True, expected_fire_owner=claimed["fire_claim"]["by"])
+    assert _rows(home)[0] == rows[0] and sorted(_rows(home)) == sorted(rows)
+    _quiet(caplog)
+
+
+def test_a_scan_does_not_leave_the_owner_a_database_of_another_user(home, clock, monkeypatch):
+    """A scan as root, over a store of the profile's user."""
+    assert cj.get_due_jobs() == []
+    assert not (home / "cron" / rs.DB_NAME).exists()
+    handed_back = []
+    monkeypatch.setattr(cj, "_secure_runtime_db", lambda: handed_back.append((home / "cron" / rs.DB_NAME).exists()))
+    with cj._occurrence_txn():
+        pass
+    assert handed_back == [True]
 
 
 def test_a_run_now_that_takes_a_one_shot_past_its_time_is_one_row(home, clock, caplog):
@@ -303,12 +344,12 @@ def _simulated_day(home, clock, monkeypatch, mode, seed):
     if mode == "refused":
         for verb in ("INSERT", "UPDATE"):
             _sql(home, f"CREATE TRIGGER no_{verb} BEFORE {verb} ON occurrences BEGIN SELECT RAISE(ABORT, 'refused'); END")
-    fires, fields, running = [], [], {}
+    fires, fields, running, ended = [], [], {}, 0
     for _ in range(100):
         clock["now"] += timedelta(minutes=rng.choice((1, 7, 20, 20, 60)))
         for jid in [j for j in running if rng.random() < 0.7]:
             ok = rng.random() < 0.7
-            cj.mark_job_run(jid, ok, None if ok else "Script exited with code -15",
+            ended += cj.mark_job_run(jid, ok, None if ok else "Script exited with code -15",
                             expected_fire_owner=running.pop(jid), model_unreachable=not ok and rng.random() < 0.3,
                             quota_hold_seconds=9000 if not ok and rng.random() < 0.3 else None)
             if not ok and rng.random() < 0.5:
@@ -326,11 +367,18 @@ def _simulated_day(home, clock, monkeypatch, mode, seed):
             elif act < 0.5 and jid not in running and (got := cj.claim_job_for_fire(jid, manual=True, return_job=True)):
                 fires.append((clock["now"], "manual", jid))
                 running[jid] = got["fire_claim"]["by"]
+            elif 0.5 < act < 0.56 and jid not in running and (got := cj.claim_job_for_fire(jid, return_job=True)):
+                fires.append((clock["now"], "provider", jid))
+                running[jid] = got["fire_claim"]["by"]
+            elif 0.56 < act < 0.62 and jid not in running:
+                ended += cj.mark_job_run(jid, True, defer_to_live_fire_claim=True)
         for due in _dispatch():
             if rng.random() < 0.9 and due not in running and (got := cj.claim_job_for_fire(due, return_job=True)):
                 fires.append((clock["now"], "tick", due))
                 running[due] = got["fire_claim"]["by"]
         fields.append(json.dumps(cj.load_jobs(), sort_keys=True, default=str))
+    if mode == "shadow":  # one row for each run that ended
+        assert sum(state in ("done", "interrupted") for _, state, _ in _rows(home)) == ended
     return jobs, fires, fields
 
 

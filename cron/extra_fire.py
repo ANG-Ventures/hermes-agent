@@ -7,7 +7,7 @@ The claim (``claim_job_for_fire``) decides once, under the jobs lock, and stamps
 slot on ``fire_claim["extra_slot"]``; every later step (``claim_dispatch``, ``mark_job_run``)
 reads that stamp, so a crash between claim and completion leaves ``next_run_at`` on the slot.
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 RESTORE_KEY = "manual_run_restore_at"  # trigger_job's overwritten next_run_at
@@ -60,21 +60,31 @@ _SLOT_FIELDS = ("next_run_at", "pending_slot", RESTORE_KEY,
 _SCHEDULE_FIELDS = (*_SLOT_FIELDS, "schedule", "timezone", "enabled", "state", "manual_run_at")
 
 
+def slot_used(job: dict[str, Any], now: datetime, manual_fire: bool) -> tuple[Optional[str], str]:
+    """The one slot a run starting now uses up, and its cause, for the occurrence rows (cron/jobs.py). Read before the
+    claim, or the completion of a run without one, changes the fields."""
+    from cron.jobs import FIRE_CLAIM_SKEW_SECONDS, _parse_aware
+
+    stored, dispatched = job.get("next_run_at"), job.get("pending_slot")
+    if stored is not None and job.get("manual_run_at") == stored:
+        return stored, "manual"
+    if pending_slot(job, now, manual_fire):
+        return now.isoformat(), "manual"
+    if isinstance(dispatched, dict):  # the tick has already moved next_run_at past the slot it dispatched
+        return dispatched.get("scheduled_at"), "schedule"
+    if job.get("manual_run_at"):  # and past a restart re-fire, which has no pending_slot
+        return job["manual_run_at"], "manual"
+    slot = _parse_aware(stored) if isinstance(stored, str) else None
+    if (slot is not None and slot - now >= timedelta(seconds=FIRE_CLAIM_SKEW_SECONDS)
+            and job.get("schedule", {}).get("kind") != "once"):  # a one-shot has no other slot to keep
+        return now.isoformat(), "manual"  # a provider fire ahead of the slot, as claim_job_for_fire reads it
+    return stored, "schedule"
+
+
 def claim_slot(job: dict[str, Any], now: datetime, manual_fire: bool, *, save_manual_undo: bool) -> Optional[dict[str, Any]]:
     from cron.jobs import _note_occurrence, _record_interval_fire, _stamp_next_run_expr, compute_next_run
 
-    dispatched = job.get("pending_slot")
-    if job.get("next_run_at") is not None and job.get("manual_run_at") == job.get("next_run_at"):
-        claimed = (job["next_run_at"], "manual")
-    elif pending_slot(job, now, manual_fire):
-        claimed = (now.isoformat(), "manual")
-    elif isinstance(dispatched, dict):  # the tick has already moved next_run_at past the slot it dispatched
-        claimed = (dispatched.get("scheduled_at"), "schedule")
-    elif job.get("manual_run_at"):  # and past a restart re-fire, which has no pending_slot
-        claimed = (job["manual_run_at"], "manual")
-    else:
-        claimed = (job.get("next_run_at"), "schedule")
-    _note_occurrence(job["id"], claimed=claimed, ended="missed")
+    _note_occurrence(job["id"], claimed=slot_used(job, now, manual_fire), ended="missed")
     undo = {key: job[key] for key in _SLOT_FIELDS if key in job} if save_manual_undo else None
     job.pop("pending_slot", None)
     if slot := pending_slot(job, now, manual_fire):
