@@ -676,6 +676,47 @@ BEGIN
 {_list_revision_bump("new")}END;
 """
 
+PLATFORM_MSG_ID_INDEX_SQL = ("CREATE INDEX IF NOT EXISTS idx_messages_platform_msg_id "
+                             "ON messages(session_id, platform_message_id) WHERE platform_message_id IS NOT NULL")
+
+# The home-file pieces of the ``sqlite-sessions`` provider. They are NOT in SCHEMA_SQL: a store under the default
+# provider never gets them, its open runs no statement for them, and every read and write of it does without. Two
+# callers add them (``add_session_file_home``): ``hermes sessions prepare``, and the open of a store whose profile
+# sets ``persistence.provider: sqlite-sessions``.
+#   session_file_positions: what this file holds of a session's own file, the file (device, inode) and how far it was
+#     copied (the session-copy version, and the mark of that version).
+#   session_id_blocks: the message ids handed to session files. A block is the SESSION_ID_BLOCK ids from first_id on,
+#     so a message id names one row in the whole home and its block names the session.
+#   sessions.file_state: where the session's turn-owned data lives. NULL: in this file. 'file': the session's own file
+#     is the truth for it. 'folding': that file is being checked back in.
+SESSION_FILE_HOME_SQL = (
+    "CREATE TABLE IF NOT EXISTS session_file_positions (session_id TEXT PRIMARY KEY, device INTEGER NOT NULL, "
+    "inode INTEGER NOT NULL, version INTEGER NOT NULL, mark INTEGER)",
+    "CREATE TABLE IF NOT EXISTS session_id_blocks (first_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL)",
+)
+SESSION_FILE_HOME_TABLES = ("session_file_positions", "session_id_blocks")
+SESSION_FILE_HOME_COLUMNS = {"sessions": ("file_state",)}
+
+
+def has_session_file_home(conn: sqlite3.Connection) -> bool:
+    """Whether the store has every home-file piece of ``sqlite-sessions``. A read."""
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)", SESSION_FILE_HOME_TABLES)}
+    return len(tables) == len(SESSION_FILE_HOME_TABLES) and all(
+        column in {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")}
+        for table, columns in SESSION_FILE_HOME_COLUMNS.items() for column in columns)
+
+
+def add_session_file_home(conn: sqlite3.Connection) -> None:
+    """Add the home-file pieces a store lacks, inside the caller's write transaction. They only add: no row changes."""
+    for statement in SESSION_FILE_HOME_SQL:
+        conn.execute(statement)
+    for table, columns in SESSION_FILE_HOME_COLUMNS.items():
+        there = {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")}
+        for column in columns:
+            if column not in there:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
 # sessions_runtime_ledger_delete_guard: every delete path in this release retires a session's ledger rows
 # (session_admissions / worker_executions, ON DELETE RESTRICT) first, so only a release that predates the

@@ -19,10 +19,10 @@ count), only when its OUT tables belong to this enrollment; those tables are ren
 key -> remote id map), ``kanban_linear_out_text`` (the text pair confirmed on both sides, and our last sent pair),
 ``kanban_linear_out_stored`` (the form Linear stored for our last write of each text, W7) and
 ``kanban_linear_out_secret`` (the remembered secret refusals, E1: still held for the unchanged text) with the operator's
-releases of false matches (:mod:`hermes_cli.kanban_linear_secret_release`), ``kanban_linear_out_masked`` (the
-masked form each text was sent in), ``kanban_linear_out_history`` (the attachments that show links to finished
-cards) and the parts a card's comments are in (:mod:`hermes_cli.kanban_linear_parts`; not what was seen of them in
-Linear), which stay live: a
+releases of false matches (:mod:`hermes_cli.kanban_linear_secret_release`), ``kanban_linear_out_masked``, ``_hidden``
+and ``_creating`` (:mod:`hermes_cli.kanban_linear_mask`), ``kanban_linear_out_history`` (the attachments that show
+links to finished cards) and the parts a card's comments are in (:mod:`hermes_cli.kanban_linear_parts`; not what was
+seen of them in Linear), which stay live: a
 re-enrol of the same file (``enroll`` refuses any other board) starts a fresh snapshot that reads each card's
 existing Linear issue back and sends only what differs, a card whose text is still the confirmed pair confirms
 without its text being judged again, and Linear text edited while unenrolled reads as a person's edit.
@@ -43,7 +43,7 @@ _CAPTURE_TABLES = ("kanban_capture_meta", "kanban_capture_dirty", "kanban_captur
 # E1 (t_d94d416c Prism 8e33090d6004): the remembered secret refusals, so a re-enrol of this file still holds them
 _KEPT_OUT = ("kanban_linear_out_sent", "kanban_linear_out_text", "kanban_linear_out_stored", "kanban_linear_out_secret",
              "kanban_linear_out_secret_release", "kanban_linear_out_secret_known", "kanban_linear_out_masked",
-             "kanban_linear_out_history", *pt.TABLES)
+             "kanban_linear_out_hidden", "kanban_linear_out_creating", "kanban_linear_out_history", *pt.TABLES)
 
 
 class SyncError(RuntimeError):

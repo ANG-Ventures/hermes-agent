@@ -264,7 +264,7 @@ def _load_hermes_config_yaml(text: str | None = None) -> dict[str, Any]:
     return root
 
 
-_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "fresh_tail_shrink_over_threshold", "replay_identity"}
+_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "fresh_tail_shrink_over_threshold", "lock_hold_ledger", "replay_identity"}
 
 
 def _ignored_lcm_config_yaml_keys(cfg: dict[str, Any] | None = None) -> list[str]:
@@ -385,6 +385,11 @@ def _hermes_lcm_value(key: str):
         return (cfg.get("lcm") or {}).get(key)
     except Exception:
         return None
+
+
+def lock_hold_ledger_enabled() -> bool:
+    """``lcm.lock_hold_ledger`` (default on): record holds of the lcm.db write lock of 2 s or more."""
+    return not _config_bool_disabled(_hermes_lcm_value("lock_hold_ledger"))
 
 
 def _hermes_lcm_int(key: str, default: int) -> int:
@@ -876,9 +881,10 @@ class LCMConfig:
 
     # -- Storage ---
     database_path: str = ""       # empty = HERMES_HOME/lcm.db; LCM_DATABASE_PATH may override
-    # How a replayed row is matched to its stored copy: content (compare text) | shadow | uid (the host's
-    # message_uid). Fork-only; nothing reads it yet. lcm.replay_identity / LCM_REPLAY_IDENTITY.
-    replay_identity: str = "content"
+    # How a replayed row is matched to its stored copy: content (compare text) | shadow (compare text, log where the
+    # ids disagree as record_mismatch) | uid (the host's message_uid). Fork-only. lcm.replay_identity /
+    # LCM_REPLAY_IDENTITY.
+    replay_identity: str = "shadow"
     # Optional per-row AEAD for raw message columns. When enabled, cryptography
     # must be installed and the profile-local key file is created with 0600.
     encryption_enabled: bool = False

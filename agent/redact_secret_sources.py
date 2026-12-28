@@ -23,6 +23,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent.redact_digests import redact_digests
 from agent.redact_home_files import home_file_values  # loaded at start: an import mid-turn registers its logger then
 
 REDACTED_SECRET_SOURCE_VALUE = "«redacted:secret-source»"
@@ -200,5 +201,8 @@ def redact_secret_source_values(text: str) -> str:
     for value in _published_values(home) if judging else secret_source_values(home):
         if value in text:
             text = text.replace(value, REDACTED_SECRET_SOURCE_VALUE)
-    weak = None if judging else home_file_values(home).weak
-    return weak.sub(REDACTED_SECRET_SOURCE_VALUE, text) if weak else text
+    if judging:
+        return text
+    weak = home_file_values(home).weak
+    text = weak.sub(REDACTED_SECRET_SOURCE_VALUE, text) if weak else text
+    return redact_digests(home, text, REDACTED_SECRET_SOURCE_VALUE)

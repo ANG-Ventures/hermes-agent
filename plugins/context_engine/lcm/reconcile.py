@@ -21,9 +21,12 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import sqlite3
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from . import host_uid
 from .externalize import (
     extract_externalized_ref,
     externalized_tool_result_has_persisted_output_marker,
@@ -43,10 +46,13 @@ from .ingest_protection import (
     recover_hermes_persisted_output_with_file_stat,
     redact_sensitive_value,
 )
-from .message_content import normalize_content_value, text_content_for_pattern_matching
+from .message_content import normalize_content_value, scrub_surrogates, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
 
 import logging
+
+if TYPE_CHECKING:
+    from .engine import LCMEngine
 
 logger = logging.getLogger(__name__)
 
@@ -269,7 +275,7 @@ class ReconcileMixin:
                     )
                 elif recovered_identity_content is not None:
                     content = recovered_identity_content
-        tool_calls = msg.get("tool_calls")
+        tool_calls = scrub_surrogates(msg.get("tool_calls"))
         if stored_row:
             session_id = str(msg.get("session_id") or self._session_id or "")
             content = self._restore_ingest_payload_placeholders_in_content_identity(
@@ -290,7 +296,7 @@ class ReconcileMixin:
         return (
             role,
             content,
-            str(msg.get("tool_call_id") or ""),
+            scrub_surrogates(str(msg.get("tool_call_id") or "")),
             tool_calls_identity,
         )
 
@@ -1049,6 +1055,234 @@ class ReconcileMixin:
             effective_incoming=len(incoming_identities),
         )
         return 0
+
+    def _skip_stored_replay_tail(
+        self: LCMEngine,
+        messages: List[Dict[str, Any]],
+        replay_messages: List[Dict[str, Any]],
+        cursor: int,
+        *,
+        reconciled_this_call: bool,
+        reconcile_consumed_durable_tail: bool,
+    ) -> int:
+        """The cursor moved past the leading rows from ``cursor`` on that are the stored tail of a compacted replay.
+
+        Compacted-replay suffix-overlap guard (dup-on-replay fix). After a compaction the active context replayed on
+        a restart/re-bind is [scaffold/summary head] + [fresh tail of already-stored rows]. The scaffold head breaks
+        prefix-based replay proof, so the cursor only skips the head and the (already-stored) fresh tail gets
+        re-ingested as duplicates. When, and ONLY when, the head carries scaffold evidence (proving this is a
+        post-compaction replay, never a genuinely-new tail-only delta), drop the leading run that already exists as
+        the stored tail. Gating on scaffold evidence preserves the deliberate dup-over-loss guarantee for anchorless
+        deltas.
+
+        FORK GUARD RETAINED (not superseded). An earlier merge disabled it, believing
+        ``_find_reconciled_cursor_for_store_tail`` subsumed it. It does NOT (test_dup_on_replay_fix fails without it):
+        a replay whose reconcile only skipped the scaffold head (no durable rows consumed) still re-ingests the tail.
+        Double-counting is avoided by suppressing the guard when the reconcile already consumed the durable tail.
+        """
+        new_messages = replay_messages[cursor:]
+        if not new_messages or reconcile_consumed_durable_tail:
+            return cursor
+        overlap = self._compacted_replay_stored_tail_overlap(new_messages, messages[cursor:], replay_messages)
+        if overlap == 0 and reconciled_this_call:
+            # Re-bind replay whose fresh tail is not an exact stored suffix
+            # (store-only rows interleaved): match it against the stored rows
+            # since its anchor instead (t_0877ab8b).
+            overlap = self._rebind_replay_stored_window_overlap(new_messages, replay_messages)
+        if overlap > 0:
+            self._record_ingest_reconciliation(
+                action="skipped overlap",
+                reason="skipped already-stored compacted tail",
+                cursor=cursor + overlap,
+                incoming=len(messages),
+                session_count=self._store.get_session_count(self._session_id),
+                stored_tail_count=overlap,
+            )
+            logger.debug(
+                "LCM skipped %d already-stored rows after compacted replay: session=%s",
+                overlap,
+                self._session_id,
+            )
+        return cursor + overlap
+
+    # -- The host's message ids (fork-only; docs/ontology/a1-providers-messages-cron.md, section 5) ----------
+
+    @contextlib.contextmanager
+    def _comparison_guard(self: LCMEngine, what: str) -> Iterator[None]:
+        """Everything ``shadow`` does beyond ``content`` runs in here, so no error in it can change, lose or stop what
+        is stored. Logged once per session and error type; only SQLite's own text, as another error may quote a
+        message."""
+        try:
+            yield
+        except Exception as exc:  # health: allow BLE001 -- a diagnostic never fails an ingest; a traceback may quote a message
+            with contextlib.suppress(Exception):
+                if host_uid.first_time(self._store, "failed", what, self._session_id, type(exc).__name__):
+                    logger.warning("LCM host id %s failed, today's answer stands: session=%s error=%s %s", what,
+                                   self._session_id, type(exc).__name__, exc if isinstance(exc, sqlite3.Error) else "")
+
+    def _known_host_uids(self: LCMEngine, messages: List[Dict[str, Any]]) -> Optional[dict[str, host_uid.Known]]:
+        """In mode ``uid``, the stored row of each host id on ``messages``; ``None`` when text alone decides this
+        call: another mode, no ids, a session with stored rows that have no id (a mixed history can store rows
+        again), or a failed lookup (which must never read as "stored" or as "new")."""
+        if self._config.replay_identity != "uid":
+            return None
+        uids = [uid for msg in messages for uid in host_uid.uids_of(msg)]
+        if not uids:
+            return None
+        try:
+            if host_uid.has_unbound_rows(self._store, self._session_id):
+                if host_uid.first_time(self._store, "refused", self._session_id):
+                    logger.warning("lcm.replay_identity=uid is refused for session=%s: it has stored rows without a "
+                                   "host id. This session compares text, as in content.", self._session_id)
+                return None
+            return host_uid.known(self._store, self._session_id, uids)
+        except (sqlite3.Error, ValueError) as exc:
+            logger.warning("LCM host id lookup failed, this call compares text: session=%s error=%s: %s",
+                           self._session_id, type(exc).__name__, exc)
+            return None
+
+    def _is_left_out_of_the_store(self: LCMEngine, msg: Dict[str, Any], known: dict[str, host_uid.Known]) -> bool:
+        """A row the engine wrote into the live context itself, or one the ignore patterns drop. The host gives it an
+        id like any other, and the store never gets that id. An engine row the host merged a new message into is not
+        left out: it holds that person's words."""
+        engine_row = self._is_replayed_context_scaffold_message(msg) or self._is_preserved_todo_context_message(msg)
+        return (engine_row and all(uid in known for uid in host_uid.uids_of(msg)[1:])) or self._is_ignored_row(msg)
+
+    def _is_ignored_row(self: LCMEngine, msg: Dict[str, Any]) -> bool:
+        text = text_content_for_pattern_matching(msg.get("content")) or ""
+        return (
+            self._matches_ignore_message_patterns(msg)
+            or self._is_ignored_active_replay_placeholder(msg, text)
+            or self._is_volatile_ignored_quarantine_placeholder(msg, text)
+        )
+
+    def _rows_missed_by_text(
+        self: LCMEngine, messages: List[Dict[str, Any]], indexes: Iterable[int], known: dict[str, host_uid.Known]
+    ) -> list[int]:
+        """Rows of ``indexes``, which today counts as stored, whose id no stored row has."""
+        return [
+            idx for idx in indexes
+            if not all(uid in known for uid in host_uid.uids_of(messages[idx]))
+            and not self._is_left_out_of_the_store(messages[idx], known)
+        ]
+
+    def _host_uid_scan_start(
+        self: LCMEngine, messages: List[Dict[str, Any]], cursor: int, known: Optional[dict[str, host_uid.Known]]
+    ) -> int:
+        """Where masking and payload checks treat rows as incoming: the cursor, or an earlier row ``uid`` stores."""
+        if known is None:
+            return cursor
+        return min([cursor, *self._rows_missed_by_text(messages, range(cursor), known)])
+
+    def _rows_to_store(
+        self: LCMEngine,
+        messages: List[Dict[str, Any]],
+        replay_messages: List[Dict[str, Any]],
+        start: int,
+        known: Optional[dict[str, host_uid.Known]],
+        *,
+        ignored: List[bool],
+        reconciled_this_call: bool,
+    ) -> list[int]:
+        """Indexes of the rows to store. Today's answer is every row from ``start``. The ids answer for each row that
+        has one; ``uid`` uses their answer, ``shadow`` uses today's and logs each difference. ``ignored`` marks the
+        rows this ingest drops, also those only their stored copy shows to match an ignore pattern."""
+        todays = list(range(start, len(messages)))
+        if self._config.replay_identity == "shadow":
+            if reconciled_this_call:
+                self._host_uid_seen = None
+            with self._comparison_guard("comparison"):
+                self._log_id_differences(messages, replay_messages, start, ignored)
+        if known is None:
+            return todays
+        with_id = self._rows_missed_by_text(messages, range(start), known)
+        with_id += [idx for idx in todays if host_uid.uids_of(messages[idx]) and not self._is_ignored_row(messages[idx])]
+        # An ignored row is never stored, so its id must not make a later row with that id a repeat.
+        with_id = [idx for idx in with_id if not ignored[idx]]
+        new = {with_id[at] for at in host_uid.new_rows([messages[idx] for idx in with_id], known)}
+        again = [idx for idx in with_id if idx not in new]
+        self._count_changed_texts(replay_messages, [idx for idx in again if idx >= start], known)
+        return sorted(new.union(todays).difference(again))
+
+    def _log_id_differences(
+        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]], start: int,
+        ignored: List[bool],
+    ) -> None:
+        """``shadow``: log each row where the ids and today's answer differ. Compares the rows today stores and the
+        earlier ones not compared since the last rebind."""
+        seen = self._host_uid_seen
+        if seen is None or seen.session_id != self._session_id:
+            seen = self._host_uid_seen = host_uid.Seen(self._session_id)
+        uids = {
+            idx: own for idx, msg in enumerate(messages)
+            if (own := host_uid.uids_of(msg)) and (idx >= start or not seen.compared.issuperset(own))
+        }
+        if not uids:
+            return
+        known = host_uid.known(self._store, self._session_id, [uid for own in uids.values() for uid in own], seen)
+        missed = self._rows_missed_by_text(messages, [idx for idx in uids if idx < start], known)
+        if missed and host_uid.has_unbound_rows(self._store, self._session_id, seen):
+            missed = []  # the unknown id may be that row's: stored before the ids, or before the host gave it one
+        with_id = missed + [idx for idx in uids if idx >= start and not self._is_ignored_row(messages[idx])]
+        with_id = [idx for idx in with_id if not ignored[idx]]
+        new = {with_id[at] for at in host_uid.new_rows([messages[idx] for idx in with_id], known)}
+        again = [idx for idx in with_id if idx >= start and idx not in new]
+        self._count_changed_texts(replay_messages, again, known)
+        for idx in sorted([*again, *new.intersection(missed)]):
+            uid = uids[idx][0]
+            if host_uid.first_time(self._store, "mismatch", self._session_id, uid):
+                hit = known.get(uid)
+                logger.info(
+                    "record_mismatch name=lcm_replay_identity key=%s session=%s today=%s by_id=%s role=%s "
+                    "via=%s store_id=%s",
+                    uid, self._session_id, *(("new", "stored") if idx >= start else ("stored", "new")),
+                    messages[idx].get("role"), hit.via if hit else None, hit.store_id if hit else None,
+                )
+        for own in uids.values():
+            seen.compared.update(own)
+
+    def _count_changed_texts(
+        self: LCMEngine, replay_messages: List[Dict[str, Any]], again: list[int], known: dict[str, host_uid.Known]
+    ) -> None:
+        """Count rows of ``again`` whose text differs from the first row with their id, once per id. The first text
+        stays: the host shortens old tool results in place, and the store exists to keep the original. A merged row
+        differs from its first part by design and is not counted."""
+        hits = {idx: known.get(uids[0]) for idx in again if len(uids := host_uid.uids_of(replay_messages[idx])) == 1}
+        if not hits:
+            return
+        with self._comparison_guard("text comparison"):  # only the count is lost, never a new row
+            stored = self._store.get_batch([hit.store_id for hit in hits.values() if hit and hit.via == "uid"])
+            with self._replay_identity_memo_scope():
+                for idx, hit in hits.items():
+                    self._count_changed_text(replay_messages, idx, hit, stored)
+
+    def _count_changed_text(
+        self: LCMEngine, replay_messages: List[Dict[str, Any]], idx: int, hit: Optional[host_uid.Known],
+        stored: dict[int, Dict[str, Any]],
+    ) -> None:
+        msg = replay_messages[idx]
+        uid = msg["message_uid"]
+        if hit is None:  # the first row with this id is in the same list
+            kept = self._message_replay_identity(next(m for m in replay_messages if m.get("message_uid") == uid))
+        elif hit.store_id in stored and hit.via == "uid":
+            kept = self._message_replay_identity(stored[hit.store_id], stored_row=True)
+        else:
+            return
+        strip = self._strip_inline_persisted_output_metadata
+        if strip(kept) != strip(self._message_replay_identity(msg)) and host_uid.first_time(
+            self._store, "changed", self._session_id, uid
+        ):
+            self._uid_text_changed_count += 1
+            logger.info("uid_text_changed key=%s session=%s role=%s count=%d",
+                        uid, self._session_id, msg.get("role"), self._uid_text_changed_count)
+
+    def _record_compaction_child(self: LCMEngine, parent: str, child: str) -> None:
+        """Remember that ``child`` continues ``parent``, whose raw rows stay where they are."""
+        if self._config.replay_identity not in ("shadow", "uid"):
+            return
+        self._host_uid_seen = None
+        with self._comparison_guard("compaction chain write"):
+            host_uid.extend_chain(self._store, parent, child)
 
     def _tool_call_anchored_replay_cursor(
         self,

@@ -345,10 +345,10 @@ class GatewayStartupMixin:
         """Kick off the boot turn-machinery warm-up so it overlaps the network-bound platform
         connects; ``_finish_startup_restore`` awaits it (bounded)."""
         from gateway.run import _startup_warmup_timeout_secs
-        if _startup_warmup_timeout_secs() <= 0:
-            self._startup_warmup_task = None
-            return
-        self._startup_warmup_task = asyncio.ensure_future(self._warm_turn_prerequisites())
+        from gateway.platforms.resolved_path_cache import warm_media_denylist
+        self._media_denylist_warmup_task = asyncio.ensure_future(warm_media_denylist())  # retained, never awaited
+        self._startup_warmup_task = (
+            asyncio.ensure_future(self._warm_turn_prerequisites()) if _startup_warmup_timeout_secs() > 0 else None)
 
     async def _run_boot_probe_in_launch_scope(self, fn):
         """Run a boot probe on the default executor, under the LAUNCH profile's scope when multiplexing (the
@@ -551,7 +551,8 @@ class GatewayStartupMixin:
     async def _clear_resume_pending_for_claimed_obligations(
         self, claimed: list, *, require_success: bool = False
     ) -> list:
-        """Clear resume flags and return rows safe to redeliver. Startup recovery is best-effort;
+        """Clear the resume flags of turns these replies answer (an earlier turn's reply leaves the cut
+        turn to resume) and return rows safe to redeliver. Startup recovery is best-effort;
         runtime reconnect recovery (``require_success``) is stricter: if the session-store write
         fails the response must not be sent, or the turn could be resumed too."""
         sendable = []
@@ -561,7 +562,8 @@ class GatewayStartupMixin:
                 sendable.append(row)
                 continue
             try:
-                await self.async_session_store.clear_resume_pending(session_key)
+                await self.async_session_store.clear_resume_pending(
+                    session_key, reply_created_at=row["created_at"])
             except Exception:
                 logger.debug("clear_resume_pending failed for %s", session_key, exc_info=True)
                 if require_success:
@@ -572,15 +574,12 @@ class GatewayStartupMixin:
     async def _claim_pending_obligations(self) -> list:
         """Claim recoverable delivery-ledger rows and clear their ``resume_pending`` flags (pure DB
         work, no sends). Must run INLINE BEFORE ``_schedule_resume_pending_sessions`` and the
-        abandonable boot-send task: these sessions already produced their answer, so the resume path
-        must not re-run (re-pay for) the turn however long the sends take. Mid-send / rejected rows
-        carry a visible recovered-reply marker (gateway/delivery_ledger.py). Returns the rows.
-
-        A session with a recoverable obligation already produced its answer — the turn completed and only
-        delivery is owed — so clearing ``resume_pending`` here prevents the resume path from re-running (and
-        re-paying for) a turn whose output we hold, regardless of how long the sends ahead of redelivery
-        take (#91969). Flood-refused rows adopted inside their wait come back flagged ``adopted``: their
-        flags are cleared here too, and ``_redeliver_claimed_obligations`` leaves them to the timer.
+        abandonable boot-send task: a turn whose answer is in the ledger must not re-run (re-pay)
+        however long the sends take (#91969). A row an EARLIER turn of the session left keeps the
+        flag: the turn the restart cut has no answer yet. Mid-send / rejected rows carry a visible
+        recovered-reply marker (gateway/delivery_ledger.py). Flood-refused rows adopted inside their
+        wait come back flagged ``adopted``: their flags are settled here too, and
+        ``_redeliver_claimed_obligations`` leaves them to the timer. Returns the rows.
         """
         try:
             from gateway.delivery_ledger import ledger_enabled, sweep_recoverable
@@ -611,9 +610,7 @@ class GatewayStartupMixin:
             return []
         if not claimed:
             return []
-        # Clear resume_pending for EVERY claimed row before any send: the answer is in the ledger.
-        # Claiming already spent one of the row's redelivery attempts — the answer is in the ledger, so the
-        # resume path must never re-run these turns (#91969).
+        # Before any send: the resume path must never re-run a turn whose answer is in the ledger (#91969).
         await self._clear_resume_pending_for_claimed_obligations(claimed)
         return claimed
 
@@ -859,31 +856,32 @@ class GatewayStartupMixin:
         return cause
 
     def _boot_resume_disposition(self, entry, requested_mode: str) -> tuple:
-        """Schedule-time disposition of one synthetic resume: ``(mode, fallback_reason,
-        pending_attempt, tail_override_reason)``. SELF is a fresh synthesized handoff and auto-resumes
-        without consuming the SIBLING once-ever credit; a SIBLING turn auto-continues only when its
-        persisted tail was classified eligible (``always`` overrides a tail veto by operator policy) and
-        its stable assistant rowid has not been continued before. The credit is consumed by the caller
-        only AFTER scheduling succeeds."""
+        """Schedule-time disposition of one synthetic resume: ``(mode, fallback_reason, pending_attempt,
+        tail_override_reason, always_credit_spent)``. SELF auto-resumes without the SIBLING checkpoint credit; a SIBLING
+        turn auto-continues only when its persisted tail was classified eligible (``always`` overrides a tail veto) and
+        its assistant rowid has credit left (``turn_resume_limit``), consumed by the caller AFTER scheduling succeeds."""
+        from gateway.auto_resume import turn_credit_spent_reason, turn_resume_limit
         from gateway.run import _RESUME_UNATTENDED_MODES
         mode, fallback, pending, tail_override = "prompt", None, None, None
         if requested_mode not in _RESUME_UNATTENDED_MODES:
-            return mode, fallback, pending, tail_override
+            return mode, fallback, pending, tail_override, False
         if getattr(entry, "resume_kind", None) == "self":
-            return "auto", None, None, None
+            return "auto", None, None, None, False
         assessment = getattr(self, "_auto_resume_decisions", {}).get(entry.session_key)
         if assessment is None:
-            return mode, "the persisted tail was not classified at schedule time", None, None
+            return mode, "the persisted tail was not classified at schedule time", None, None, False
         if not assessment.auto_eligible and not (requested_mode == "always" and assessment.turn_rowid is not None):
-            return mode, assessment.reason or "the persisted tail was ambiguous", None, None
+            return mode, assessment.reason or "the persisted tail was ambiguous", None, None, False
         if not assessment.auto_eligible:
             tail_override = assessment.reason or "the persisted tail was ambiguous"
         elif assessment.turn_rowid is None:
-            return mode, "the interrupted turn had no stable assistant rowid", None, None
+            return mode, "the interrupted turn had no stable assistant rowid", None, None, False
         attempts = self._get_auto_resume_attempt_store()
-        if attempts.has_attempt(entry.session_key, assessment.turn_rowid):
-            return mode, "this interrupted turn was already auto-continued once", None, None
-        return "auto", None, (attempts, assessment.turn_rowid), tail_override
+        credit = (entry.session_key, assessment.turn_rowid, turn_resume_limit(requested_mode))
+        if attempts.has_attempt(*credit):
+            spent = requested_mode == "always" and attempts.credit_spent(*credit)
+            return mode, turn_credit_spent_reason(credit[-1]), None, None, spent
+        return "auto", None, (attempts, credit), tail_override, False
 
     def _get_startup_resume_pool(self):
         """Lazily built pool pacing boot resumes. Default UNBOUNDED (Ace ruling 2026-09-23): every
@@ -939,9 +937,10 @@ class GatewayStartupMixin:
             if self._boot_resume_skip_cause(entry, source) is not None:
                 skipped += 1
                 continue
-            resume_mode, fallback_reason, pending_attempt, tail_override = (
+            resume_mode, fallback_reason, pending_attempt, tail_override, credit_spent = (
                 self._boot_resume_disposition(entry, requested_mode))
-            startup_modes[entry.session_key] = {"mode": resume_mode, "reason": fallback_reason}
+            startup_modes[entry.session_key] = {
+                "mode": resume_mode, "reason": fallback_reason, "always_credit_spent": credit_spent}
             # Claim the slot *before* spawning so an inbound message arriving before the task's first
             # await queues instead of building a duplicate AIAgent.
             token = resume_interruption_token(entry)
@@ -964,11 +963,9 @@ class GatewayStartupMixin:
             # Shutdown must tell a resume whose turn NEVER STARTED (cancel + re-mark) from one that is
             # running (drain normally): the create_task -> turn-body gap reached ~590s on 2026-09-20.
             self._register_pending_boot_resume(entry.session_key, resume_reason, task)
-            if pending_attempt is not None:
-                attempts, turn_rowid = pending_attempt
-                if not attempts.consume(entry.session_key, turn_rowid):
-                    resume_mode, fallback_reason = "prompt", "the durable auto-resume attempt could not be recorded"
-                    startup_modes[entry.session_key] = {"mode": resume_mode, "reason": fallback_reason}
+            if pending_attempt is not None and not pending_attempt[0].consume(*pending_attempt[1]):
+                resume_mode, fallback_reason = "prompt", "the durable auto-resume attempt could not be recorded"
+                startup_modes[entry.session_key] = {"mode": resume_mode, "reason": fallback_reason}
             # Restart-continuity audit breadcrumb (WARNING so it survives a raised log threshold);
             # fail-open: a broken log sink must not abort the resume.
             try:
@@ -1108,8 +1105,8 @@ class GatewayStartupMixin:
             # Raw rows, not the replay-repaired transcript: the repair prunes a tool call left
             # unanswered by the kill, so narration written just before it would read as a final
             # reply, get ledgered, and the boot claim would clear the resume the turn needs.
-            text = self._crash_left_reply(await self.async_session_store.load_transcript_rows(session_id),
-                                          started, origin, silence_decision=decision, active_token=token)
+            text = await asyncio.to_thread(self._crash_left_reply, await self.async_session_store.load_transcript_rows(session_id),
+                                           started, origin, silence_decision=decision, active_token=token)
             if text is None or (text and not ledger_on):
                 continue  # no final reply to deliver: the turn resumes
             if text:
@@ -1980,9 +1977,9 @@ class GatewayStartupMixin:
         "_session_stall_watcher",
         "_kanban_notifier_watcher", "_kanban_dispatcher_watcher",
     )
-    _POST_RECONNECT_WATCHERS = (
-        "_handoff_watcher", "_async_delegation_watcher", "_loop_wakeup_watcher", "_goal_idle_wake_watcher",
-        "_profile_reconcile_watcher", "_delegation_auto_resume_watcher", "_owner_reach_watcher")
+    _POST_RECONNECT_WATCHERS = ("_handoff_watcher", "_async_delegation_watcher", "_loop_wakeup_watcher",
+        "_goal_idle_wake_watcher", "_profile_reconcile_watcher", "_delegation_auto_resume_watcher",
+        "_owner_reach_watcher", "_thread_archive_watcher")
 
     _status_reporter: Optional[StatusReporter] = None
 

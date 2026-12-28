@@ -739,6 +739,32 @@ def add_notify_sub(
     return outcome
 
 
+def subscribe_chat(task_id: str, board: Optional[str], fields: Mapping[str, Any]) -> bool:
+    """Subscribe the chat named by ``fields`` (``add_notify_sub`` keywords) to a card just created from that chat.
+    Asked of the board's home when the board is away (``kanban_coordinator.READERS``)."""
+    from hermes_cli import kanban_coordinator as kco
+    if kco.away() is not None:
+        return bool(kco.at_home("subscribe", task_id=task_id, board=board, fields=dict(fields)))
+    if board:
+        conn = _kbc.connect(board=board)
+    else:
+        # The CLI may have derived the board (--parent/--continues/--workspace-of, or a
+        # --board after the verb); the card itself says where it landed (Prism 35e770f2b096).
+        from hermes_cli import kanban_db_board_registry as _kbr
+        # locate() returns a pin raw; expand ~ as kanban_db_path() does (Prism ab54f29e6449).
+        conn = _kbc.connect(db_path=Path(_kbr.locate(task_id)[1]).expanduser())
+    try:
+        mine = (fields["platform"], fields["chat_id"], fields.get("thread_id") or "")
+        if any((sub["platform"], sub["chat_id"], sub["thread_id"] or "") == mine for sub in list_notify_subs(conn, task_id)):
+            # An idempotent create can run this path again. Keep the existing row's explicit
+            # delivery policy instead of overwriting it with the automatic notify+wake default.
+            return True
+        add_notify_sub(conn, task_id=task_id, **fields)
+        return True
+    finally:
+        conn.close()
+
+
 def dedupe_notify_subs(conn: sqlite3.Connection, *, apply: bool = False) -> list[dict]:
     """Cards holding more than one notify subscription per platform.
 
@@ -1012,6 +1038,28 @@ def unseen_events_for_sub(
     out = [_kb.Event.from_row(r) for r in rows]
     max_id = max([cursor, *(int(r["id"]) for r in rows)])
     return max_id, out
+
+
+def board_events_after(cursor: Optional[int], *, board: Optional[str] = None,
+                       conn: Optional[sqlite3.Connection] = None) -> list:
+    """``[new cursor, events]`` of a board's ``task_events`` with ``id > cursor``, at most 200, payloads decoded
+    (``cursor`` None: the current tail and no events). Read on ``conn``, else on a read-only open of ``board``."""
+    if conn is None:
+        with _kbc.connect_closing(board=board, readonly=True) as opened:
+            return board_events_after(cursor, board=board, conn=opened)
+    if cursor is None:
+        tail = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM task_events", ()).fetchall()
+        return [int(tail[0]["m"]) if tail else 0, []]
+    rows = conn.execute("SELECT id, task_id, run_id, kind, payload, created_at FROM task_events WHERE id > ? "
+                        "ORDER BY id ASC LIMIT 200", (cursor,)).fetchall()
+    events = []
+    for r in rows:
+        try:
+            payload = json.loads(r["payload"]) if r["payload"] else None
+        except ValueError:
+            payload = None
+        events.append({**dict(r), "payload": payload})
+    return [rows[-1]["id"] if rows else cursor, events]
 
 
 def claim_unseen_events_for_sub(

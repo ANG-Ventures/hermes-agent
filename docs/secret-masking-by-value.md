@@ -1,7 +1,9 @@
 # Design note: mask home-tree secrets by value (t_0058e65e)
 
-Status: approved 2026-12-26 with option A (digests). Steps 1 and 2 of the build plan are built
-(`agent/redact_home_files.py`); steps 3 and 4 are not. Read at `7ce1a1c594a`.
+Status: approved 2026-12-26 with option A (digests). Built: steps 1 and 2 of the build plan
+(`agent/redact_home_files.py`), steps 3 and 4 (`agent/redact_digests.py`, both halves of the kanban loop and
+of a chat's session process, `fabric/session/`).
+Read at `7ce1a1c594a`.
 
 On 12-26 a pool-host worker read the Studio's `mem0.json` over ssh and two keys were printed into its transcript
 (t_8e0008fd). Recognising such reads from the shell command (PR 1747) broke in every review round.
@@ -10,7 +12,7 @@ On 12-26 a pool-host worker read the Studio's `mem0.json` over ssh and two keys 
 
 1. Every Hermes process learns the values in the credential files of its own home and its fleet root, on the first
    masking call, by reading them locally.
-2. A pool-host worker also receives salted digests of the values it does not hold. The Studio computes them and sends
+2. A pool-host worker also receives salted digests of the profile's and the root's values. The Studio computes them and sends
    them over the ssh connection that already starts the run. The values never leave the Studio.
 
 ## What exists today
@@ -102,7 +104,7 @@ refuse a `«redacted` marker as a credential.
 - Encoded values (base64, URL-encoded, reversed) and parts of a value (`cut -c1-20`).
 - On a pool host: a value glued to a letter or digit, a weak value the host does not hold, and a value split where long
   output is cut (a digest cannot recognise half a value).
-- On a pool host: a value rotated on the Studio after the run started.
+- On a pool host: a value rotated on the Studio after the run, or the chat's session process, started.
 - Credentials in any other file: `mcp-tokens/`, `secrets/`, `.bak` copies with older values, other hosts' files, and
   other profiles' own values.
 - Workers that do not run our agent loop (native Claude Code or Codex lanes).

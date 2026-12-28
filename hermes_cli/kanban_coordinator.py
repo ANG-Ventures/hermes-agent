@@ -9,12 +9,16 @@ behaviour before this module existed: the board is this computer's and nothing h
 computer that has it; on this computer the dispatcher then starts nothing, every writable open of a board database
 raises :class:`KanbanBoardAway`, and ``hermes kanban ...`` and the ``kanban_*`` tools run on the home over ssh
 (:func:`kanban_entry`, :func:`tool_door`). ``state: moving`` is the minutes of the move: writers are refused and told
-to try again.
+to try again. The readers that work inside a long-lived process ask the home too (:func:`at_home`, ``READERS``):
+``/kanban`` typed in a chat (:func:`run_slash`), the gateway's notifier and the dashboard's board routes
+(:func:`board_route_class`, :func:`board_events`).
 
 The move, run on a computer that is one of its two ends (the other is reached by ssh):
 
 0. a new home (or an ``--also`` computer) that has cards of its own is refused before anything is copied: only a home
-   without cards, or one the board has left, is written over;
+   without cards, or one the board has left, is written over. So is a new home that is not fit (:func:`fit`): a
+   SQLite with the WAL-reset bug or one that opens a new board outside WAL, another runtime commit, a pool host's
+   worker key missing, no pool host that answers it;
 1. copy while everything runs: an online backup of every ``kanban.db`` under the kanban home (the default board's and
    every named board's), then rsync of those copies, the attachment trees and the boards' own files. The first copy
    reserves the old home for this move (``coordinator-move/reserved``), so a second move is refused;
@@ -31,6 +35,7 @@ A dead old home is not handled here (no takeover, no witness): every step needs 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import contextlib
 import itertools
@@ -49,9 +54,11 @@ import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
+
+from hermes_cli import kanban_identity
 
 POINTER = "coordinator.json"
 STAGING = "coordinator-move"
@@ -90,6 +97,20 @@ BOARD_ATTACHMENTS = (*(f"--include={b}/{n}" for b in _BOARD_DIRS for n in ("", "
                      "--exclude=*")
 # Tools that change nothing; the CLI's own list is kanban_read.READ_ACTIONS.
 READ_TOOLS = frozenset({"kanban_show", "kanban_list", "kanban_attachments", "kanban_attachment_read"})
+# What a reader inside a long-lived process (gateway, dashboard) asks the board's home: name -> "module:function".
+# The function runs on the home with the caller's keyword arguments and returns something JSON can carry.
+READERS = {
+    "slash": "hermes_cli.kanban:run_slash",
+    "slash-created": "hermes_cli.kanban_coordinator:slash_created_here",
+    "subscribe": "hermes_cli.kanban_db_notify:subscribe_chat",
+    "notify-pending": "gateway.kanban_watchers_notifier:home_pending",
+    "notify-claim": "gateway.kanban_watchers_notifier:home_claim",
+    "notify-sub-op": "gateway.kanban_watchers_notifier:sub_op",
+    "notify-facts": "gateway.kanban_watchers_notifier:home_facts",
+    "notify-receipt": "gateway.kanban_notify_suppress:home_record_suppressed",
+    "plugin-request": "hermes_cli.kanban_coordinator:_plugin_request",
+    "events": "hermes_cli.kanban_coordinator:board_events",
+}
 
 _own_move: ContextVar[bool] = ContextVar("kanban_coordinator_own_move", default=False)
 _served = False            # this process answers a forwarded call: it never forwards again
@@ -118,6 +139,7 @@ class Pointer:
     epoch: int = 0          # goes up by one with every move
     since: int = 0
     move: str = ""          # the move that wrote this on the new home; ``moving`` with it: half in place there
+    origin: str = ""        # host name of the computer the board was on before its first move (the Studio)
 
     def line(self) -> str:
         where = self.home or "another computer"
@@ -165,6 +187,16 @@ def away(root: Optional[Path] = None) -> Optional[Pointer]:
     """The pointer when the board is not this computer's (away or moving), else None."""
     pointer = read_pointer(root if root is not None else _home())
     return None if pointer.state == HERE else pointer
+
+
+def guest_home(root: Optional[Path] = None) -> str:
+    """Why the dispatcher on this computer starts no card on the computer itself, or "" when it may: the board is
+    here by a move and was first another computer's (the Studio). A card routed to the dispatcher's own computer
+    names the Studio's files, accounts or devices; here it waits, and pool hosts take the rest."""
+    pointer = read_pointer(root if root is not None else _home())
+    if pointer.state != HERE or pointer.origin in ("", socket.gethostname()):
+        return ""
+    return f"the board's home is {socket.gethostname()}, not {pointer.origin}"
 
 
 def refuse_if_away(db_path: Path) -> None:
@@ -225,6 +257,10 @@ def own_boards(root: Path, pointer: Optional[Pointer] = None) -> list[str]:
             continue
         if cards or db.parent != root or any(db.with_name(n).is_file() for n in SIBLING_DBS):
             held.append(f"{db.relative_to(root)} ({cards} cards)")
+    boards, with_db = root / "kanban" / "boards", {db.parent for db in board_dbs(root)}
+    for folder in (root, *boards.glob("*"), *boards.glob("_archived/*")):       # history whose board database is gone
+        held += [f"{(folder / n).relative_to(root)} (history without a board)" for n in SIBLING_DBS
+                 if folder not in with_db and (folder / n).is_file() and (folder / n).stat().st_size]
     return held
 
 
@@ -232,6 +268,60 @@ def status(root: Path) -> dict:
     pointer = read_pointer(root)
     return {"root": str(root), "host": socket.gethostname(), "pointer": asdict(pointer), "own_boards": own_boards(root),
             "late_writes": late_writes(root) if pointer.state == AWAY else []}
+
+
+def fit(root: Path) -> dict:
+    """What the board's home needs, as this computer has it. Both ends answer before a move stops the old home:
+    a SQLite without the WAL-reset bug that opens a new board in WAL (the board's copy to the NAS reads the WAL),
+    the runtime commit, for a home with pool hosts each one's worker key and one host that answers it, and why its
+    dispatcher would place nothing on the pool (``pool_off``: the operator's switch, or a refused pool)."""
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_worker_pool as kwp
+    from hermes_cli.kanban_loop_stub import runtime_commit
+    from hermes_cli.sqlite_runtime import is_sqlite_wal_reset_vulnerable
+    problems = []
+    if is_sqlite_wal_reset_vulnerable(sqlite3.sqlite_version_info):
+        problems.append(f"{sys.executable} links SQLite {sqlite3.sqlite_version}, which has the WAL-reset bug "
+                        "(fixed in 3.51.3, 3.50.7 and 3.44.6)")
+    (root / "kanban" / STAGING).mkdir(parents=True, exist_ok=True)
+    own = _own_move.set(True)       # a probe file of this module, on the board's filesystem; no board is opened
+    try:
+        with tempfile.TemporaryDirectory(dir=root / "kanban" / STAGING, prefix="probe-") as tmp, \
+                kbc.connect_closing(Path(tmp) / "kanban.db") as conn:
+            mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0])
+    finally:
+        _own_move.reset(own)
+    if mode != "wal":
+        problems.append(f"a new board opens in journal_mode={mode} here, not wal")
+    from hermes_cli.config import cfg_get, load_config
+    kanban_cfg = cfg_get(load_config(), "kanban", default=None)
+    kanban_cfg = kanban_cfg if isinstance(kanban_cfg, dict) else {}
+    pool = kwp.read_pool(root / "fleet", kanban_cfg=kanban_cfg)        # as the dispatcher's tick reads it
+    pool_off = ("kanban.worker_pool.enabled is false" if cfg_get(kanban_cfg, "worker_pool", "enabled", default=True) is False
+                else "; ".join(pool.warnings) if pool.refused else "")
+    keyed = [h for h in pool.pool_hosts if h.ssh_identity and os.access(os.path.expanduser(h.ssh_identity), os.R_OK)]
+    problems += [f"pool host {h.name}: its worker key {h.ssh_identity} is not readable here"
+                 for h in pool.pool_hosts if h not in keyed]
+    answered = next((h.name for h in keyed if not _run(kwp._ssh_argv(h, "true"), timeout=60).returncode), "")
+    if keyed and not answered:
+        problems.append(f"no pool host answers the worker key from here (asked {', '.join(h.name for h in keyed)})")
+    return {"host": socket.gethostname(), "python": sys.executable, "sqlite": sqlite3.sqlite_version, "journal_mode": mode,
+            "commit": runtime_commit(), "pool_hosts": len(pool.pool_hosts), "pool_host_that_answered": answered,
+            "pool_off": pool_off, "problems": problems}
+
+
+def _refuse_unfit(old: dict, new: dict) -> None:
+    problems = list(new["problems"])
+    if new["commit"] != old["commit"]:
+        problems.append(f"it runs commit {new['commit']}, the old home {old['host']} runs {old['commit']}")
+    if old["pool_hosts"] and new.get("pool_off"):
+        problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s) and the dispatcher there "
+                        f"would place none: {new['pool_off']}")
+    elif old["pool_hosts"] and not new["pool_hosts"]:
+        problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s); fleet/kanban-pool.json and "
+                        "fleet/fleet-roles.json name none there")
+    if problems:
+        raise MoveRefused(f"{new['host']} is not fit to be the board's home; nothing was changed: " + "; ".join(problems))
 
 
 def _refuse_pin(root: Path) -> None:
@@ -312,7 +402,7 @@ def pack(root: Path, *, final: bool, release_running: bool = False, to_home: str
     own = _own_move.set(True)
     try:
         if final:
-            write_pointer(root, Pointer(MOVING, to_home, "", "", pointer.epoch, int(time.time())))
+            write_pointer(root, Pointer(MOVING, to_home, "", "", pointer.epoch, int(time.time()), origin=pointer.origin))
             for db in board_dbs(root):
                 released += _release_running(db, release_running)
         dbs, beside, samples, witnessed = {}, [], {}, {}
@@ -342,6 +432,7 @@ def pack(root: Path, *, final: bool, release_running: bool = False, to_home: str
     if secret.is_file():
         shutil.copy2(secret, out / "operator-token")
     manifest = {"root": str(root), "host": socket.gethostname(), "epoch": pointer.epoch + 1, "final": final, "dbs": dbs,
+                "origin": pointer.origin or socket.gethostname(),
                 "beside": beside, "released": released, "samples": samples, "witnessed": witnessed}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
@@ -433,7 +524,8 @@ def _unpack(root: Path, token: str) -> dict:
     if pointer.state != MOVING and manifest["epoch"] <= pointer.epoch:
         raise MoveRefused(f"these copies are of epoch {manifest['epoch']}, this home is at {pointer.epoch}")
     _refuse_pin(root)
-    here = Pointer(HERE, socket.gethostname(), "", "", manifest["epoch"], int(time.time()), token)
+    here = Pointer(HERE, socket.gethostname(), "", "", manifest["epoch"], int(time.time()), token,
+                   manifest.get("origin", ""))
     known = pointer_path(root).is_file()
     write_pointer(root, replace(here, state=MOVING))       # from here on this home writes nothing, also after a crash
     try:
@@ -446,9 +538,11 @@ def _unpack(root: Path, token: str) -> dict:
     from hermes_cli.kanban_linear_checkpoint import rebind_moved
     for rel, inode in manifest["witnessed"].items():
         rebind_moved(root / rel, inode)
-    write_pointer(root, here)
     with open(_accepted(root), "a", encoding="utf-8") as fh:  # windows-footgun: ok (appends)
-        fh.write(f"{token} {here.epoch}\n")
+        fh.write(f"{token} {here.epoch}\n")        # before this home may write: the answer to settle is on disk first
+        fh.flush()
+        os.fsync(fh.fileno())
+    write_pointer(root, here)
     _discard(root, _inbox(root, token).name)
     return {"epoch": manifest["epoch"], "from": manifest["host"], "dbs": report}
 
@@ -522,8 +616,8 @@ def settle(root: Path, token: str) -> dict:
         pointer = read_pointer(root)
         accepted = dict(line.split(" ") for line in _accepted(root).read_text(encoding="utf-8-sig").splitlines()) \
             if _accepted(root).is_file() else {}
-        if pointer.state == HERE and pointer.move == token:
-            accepted[token] = str(pointer.epoch)
+        if token in accepted and pointer.state == MOVING and pointer.move == token:
+            write_pointer(root, replace(pointer, state=HERE))       # it died between the receipt and the pointer
         if token in accepted:
             return {"taken": True, "epoch": int(accepted[token]), "dbs": {}}
         _discard(root, _inbox(root, token).name)
@@ -549,7 +643,8 @@ def point(root: Path, *, state: str, home: str = "", ssh: str = "", remote_cmd: 
         raise MoveRefused(f"epoch {epoch} is older than this home's {pointer.epoch}")
     if state == AWAY and pointer.state == HERE:
         _refuse_own_boards(status(root))
-    write_pointer(root, Pointer(state, home, ssh, remote_cmd, epoch, int(time.time())))
+    write_pointer(root, Pointer(state, home, ssh, remote_cmd, epoch, int(time.time()),
+                                origin=pointer.origin if state == HERE else ""))
     _reservation(root).unlink(missing_ok=True)
     return status(root)
 
@@ -618,6 +713,7 @@ class MovePlan:
     to: str                       # an ssh destination, or "here"
     remote_cmd: str = "hermes"
     reach: str = ""               # how the old home and --also hosts reach the new one; default: ``to`` on a push
+    no_route: bool = False        # ``--to here`` without ``reach``: the old home is left with no way to the board
     release_running: bool = False
     stop_cmd: str = ""            # run on the old home before the final copy
     start_cmd: str = ""           # run on the new home once it has the board
@@ -630,6 +726,9 @@ def move(plan: MovePlan) -> dict:
     if plan.to == HERE:
         if local.state != AWAY or not local.ssh:
             raise MoveRefused(f"`--to here` brings the board back, but this computer's pointer says: {local.state}")
+        if not plan.reach and not plan.no_route:
+            raise MoveRefused(f"`--to here` needs --reach <how {local.home} reaches this computer by ssh>, or --no-route: "
+                              f"without a route every board call typed on {local.home} is refused, not sent here")
         src, dst = End(local.ssh, local.remote_cmd), End()
     elif local.state == HERE:
         src, dst = End(), End(plan.to, plan.remote_cmd)
@@ -642,22 +741,30 @@ def move(plan: MovePlan) -> dict:
         raise MoveRefused(f"{new['host']} is giving its own board to another computer")
     for there in (new, *(End(host, plan.remote_cmd).call("status") for host in plan.also)):
         _refuse_own_boards(there)
+    _refuse_unfit(src.call("fit"), dst.call("fit"))
     back = ("--state", HERE, "--epoch", str(old["pointer"]["epoch"]), "--home", old["host"], "--token", token)
     reach = plan.reach or (plan.to if plan.to != HERE else "")
-    t0 = clock()
+    t0, stopped = clock(), False
     try:
-        src.call("pack", "--token", token)
-        _copy(src, dst, old["root"], new["root"], token)
-        t1 = clock()
-        if plan.stop_cmd:
-            src.shell(plan.stop_cmd)
-        packed = src.call("pack", "--final", "--token", token, "--to-home", new["host"],
-                          *(["--release-running"] if plan.release_running else []))
-        _copy(src, dst, old["root"], new["root"], token)
-    except BaseException:       # the new home was never asked to take the board
-        src.call("point", *back)
+        try:
+            src.call("pack", "--token", token)
+            _copy(src, dst, old["root"], new["root"], token)
+            t1 = clock()
+            if plan.stop_cmd:
+                src.shell(plan.stop_cmd)
+                stopped = True
+            packed = src.call("pack", "--final", "--token", token, "--to-home", new["host"],
+                              *(["--release-running"] if plan.release_running else []))
+            _copy(src, dst, old["root"], new["root"], token)
+        except BaseException:       # the new home was never asked to take the board
+            src.call("point", *back)
+            raise
+        taken = _take(src, dst, new["host"], token, back, plan.remote_cmd)
+    except MoveRefused as exc:
+        if stopped:
+            raise MoveRefused(f"{exc}. `{plan.stop_cmd}` had already run on {old['host']}: its dispatcher is stopped, "
+                              "start it again") from exc
         raise
-    taken = _take(src, dst, new["host"], token, back)
     away_args = ("--state", AWAY, "--home", new["host"], "--epoch", str(taken["epoch"]),
                  *(("--ssh", reach, "--remote-cmd", plan.remote_cmd) if reach else ()))
     late = src.call("point", *away_args, "--token", token)["late_writes"]
@@ -671,7 +778,7 @@ def move(plan: MovePlan) -> dict:
             "repointed": list(plan.also), "written_on_the_old_home_after_the_copy_so_far": late}
 
 
-def _take(src: End, dst: End, new_host: str, token: str, back: tuple) -> dict:
+def _take(src: End, dst: End, new_host: str, token: str, back: tuple, remote_cmd: str = "hermes") -> dict:
     """The new home takes the board. The old one writes again only when the new one has said that it did not."""
     try:
         return dst.call("unpack", "--token", token)
@@ -684,7 +791,7 @@ def _take(src: End, dst: End, new_host: str, token: str, back: tuple) -> dict:
                 f"When {new_host} answers, run there `hermes kanban coordinator settle --token {token}`; if it prints "
                 f"\"taken\": false, run on the old home `hermes kanban coordinator point {shlex.join(back)}`; if true, "
                 f"`hermes kanban coordinator point --state away --home {new_host} --ssh <how to reach it> "
-                f"--epoch <the epoch it prints> --token {token}`") from exc
+                f"--remote-cmd {shlex.quote(remote_cmd)} --epoch <the epoch it prints> --token {token}`") from exc
         if answer["taken"]:
             return answer
         src.call("point", *back)
@@ -703,7 +810,8 @@ def _forwarded_env() -> dict:
 def _caller() -> dict:
     """What a forwarded call says about its caller. ``hand``: a person typed it (this side's terminal is not there)."""
     from hermes_cli import kanban_db as kb
-    return {"env": _forwarded_env(), "hand": kb.classify_create_origin() == kb.CREATE_ORIGIN_HAND}
+    return {"env": _forwarded_env(), "hand": kb.classify_create_origin() == kb.CREATE_ORIGIN_HAND,
+            "external_server": kanban_identity.external_server}
 
 
 def _as_caller(payload: dict) -> None:
@@ -713,6 +821,7 @@ def _as_caller(payload: dict) -> None:
     env = payload.get("env") or {}
     kb.HAND_TYPED_SLASH.set(bool(payload.get("hand")))
     vouched_sessions = frozenset(payload.get("sessions") or ())
+    kanban_identity.external_server = bool(payload.get("external_server"))
     for name in (*FORWARDED_ENV, "HERMES_PROFILE_NAME", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
         os.environ.pop(name, None)
     os.environ.update({k: env[k] for k in FORWARDED_ENV if env.get(k)})
@@ -866,15 +975,183 @@ def _serve_tool(payload: dict) -> int:
     """On the board's home: run one forwarded ``kanban_*`` tool call and print its answer as the last line."""
     _as_caller(payload)
     import tools.kanban_tools  # registers the toolset
+    from tools import kanban_external_session as external
     from tools.registry import registry, tool_error
     entry = registry.get_entry(str(payload["name"]))
     kw = {"task_id": payload["task_id"]} if payload.get("task_id") else {}
     with contextlib.redirect_stdout(sys.stderr):
         if entry is None or entry.toolset != "kanban":
             answer = tool_error(f"{payload['name']} is not a board tool")
+        elif kanban_identity.external_server and not external.enabled():
+            answer = tool_error(external.OFF_MESSAGE)       # the asking computer reads its own switch, not this one
         else:
             answer = entry.handler(dict(payload["args"]), **kw)
     print(answer)
+    return 0
+
+
+# -- readers inside a long-lived process ------------------------------------------------------------------------------
+
+def at_home(reader: str, pointer: Optional[Pointer] = None, /, **kwargs: Any) -> Any:
+    """The answer of ``READERS[reader]`` run on the board's home. Raises :class:`KanbanBoardAway` when the home cannot be
+    asked (the board is moving, this computer has no route) or does not answer; nothing is read from the copy here."""
+    pointer = pointer or away()
+    if pointer is None:
+        raise ValueError(f"at_home({reader}): the board is on this computer")
+    if pointer.state == MOVING or not pointer.ssh:
+        raise KanbanBoardAway(pointer.line())
+    done = _send(pointer, "serve-reader", {"reader": reader, "kwargs": kwargs, "env": _forwarded_env()}, capture=True)
+    if done.returncode or not done.stdout.strip():
+        raise KanbanBoardAway(f"{pointer.line()}; it did not answer {reader} (rc {done.returncode}): "
+                              f"{done.stderr.strip()[-300:]}")
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def slash_created_here(rest: str, **kw: Any) -> list:
+    """``hermes_cli.kanban.run_slash`` on this computer, as ``[text, id of the card a create made or None]``."""
+    from hermes_cli import kanban
+    from hermes_cli.kanban_output import with_created
+    return with_created(partial(kanban.run_slash, rest, **kw))
+
+
+def run_slash(rest: str, **kw: Any) -> str:
+    """``/kanban <rest>`` typed in a chat or the CLI: the text of :func:`run_slash_created`."""
+    return run_slash_created(rest, **kw)[0]
+
+
+def run_slash_created(rest: str, *, session_id: Optional[str] = None, chat_admin: Optional[bool] = None,
+                      chat_admin_key: Optional[str] = "allow_admin_from") -> tuple[str, Optional[str]]:
+    """``/kanban <rest>``: :func:`slash_created_here`, or the same on the board's home when the board is away. The verbs sent are those of :data:`FORWARDED_VERBS`, as for ``hermes kanban``. ``(text, card id)``: the id
+    of the card a ``create`` made, None for anything else, a refusal included whatever its text repeats."""
+    from hermes_cli import kanban
+    pointer = away()
+    action = kanban.slash_action(rest) if pointer is not None else None
+    if pointer is None or action is None or action == "coordinator" or action in LOCAL_VERBS:    # None: help, usage error
+        text, made = slash_created_here(rest, session_id=session_id, chat_admin=chat_admin,
+                                        chat_admin_key=chat_admin_key)
+        return text, made
+    from hermes_cli.kanban_read import READ_ACTIONS
+    refusal = _not_forwarded(pointer, action, reads=action in READ_ACTIONS and action != "placement-holds")
+    if refusal:
+        return f"kanban: {refusal}", None
+    if chat_admin is None and kanban.WEB_CHAT_SURFACE.get():        # read where the chat is: the home has no surface
+        chat_admin, chat_admin_key = False, None
+    try:
+        text, made = at_home("slash-created", pointer, rest=rest, session_id=session_id or kanban._caller_session_id(),
+                             chat_admin=chat_admin, chat_admin_key=chat_admin_key)
+        return text, made
+    except KanbanBoardAway as exc:
+        return f"kanban: {exc}", None
+
+
+def _plugins_dir() -> Path:
+    # Where the loader takes bundled plugins from: a packaged install keeps them outside the project root.
+    from hermes_cli.plugin_identity import bundled_plugins_dir
+    return bundled_plugins_dir().resolve()
+
+
+def board_route_class(plugin_file: str, mount: str, this_computer: tuple) -> type:
+    """The route class of a dashboard plugin's board router. While the board is away, a request is answered by the
+    same router on the board's home; paths under ``this_computer`` (relative to ``mount``) are about the computer the
+    dashboard runs on and stay here."""
+    from fastapi.responses import JSONResponse, Response
+    from fastapi.routing import APIRoute
+    file, plugins = Path(plugin_file).resolve(), _plugins_dir()
+    # Never a raise at import: a file the home cannot be asked for by name still serves the board while it is here.
+    rel = file.relative_to(plugins).as_posix() if plugins in file.parents else ""
+
+    class BoardRoute(APIRoute):
+        def get_route_handler(self) -> Callable:
+            local = super().get_route_handler()
+
+            async def handler(request: Any) -> Any:
+                path = request.scope["path"]
+                path = path[path.find(mount):] if mount in path else mount + path
+                sub = path[len(mount):]
+                if _served or any(sub == p or sub.startswith(p + "/") for p in this_computer) or away() is None:
+                    return await local(request)
+                if not rel:
+                    return JSONResponse({"detail": f"the board is away and {file} is not below the bundled plugins "
+                                                   f"directory {plugins}, so its home cannot be asked"}, status_code=503)
+                session = getattr(request.state, "session", None)
+                who = {a: str(getattr(session, a, "") or "") for a in ("provider", "display_name", "user_id")} if session else None
+                ask = {"rel": rel, "mount": mount, "method": request.method, "path": path, "query": request.url.query,
+                       "content_type": request.headers.get("content-type", ""), "session": who,
+                       "body": base64.b64encode(await request.body()).decode()}
+                try:
+                    got = await asyncio.to_thread(lambda: at_home("plugin-request", **ask))
+                except KanbanBoardAway as exc:
+                    return JSONResponse({"detail": str(exc)}, status_code=503)
+                return Response(base64.b64decode(got["body"]), status_code=got["status"], headers=got["headers"])
+            return handler
+    return BoardRoute
+
+
+def _plugin_request(rel: str, mount: str, method: str, path: str, query: str, content_type: str, session: Optional[dict],
+                    body: str) -> dict:
+    """On the board's home: one HTTP request through the ``router`` of the plugin file ``rel`` (under plugins/),
+    mounted at ``mount``. ``session`` is the login the asking dashboard verified."""
+    import importlib.util
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    plugins = _plugins_dir()
+    file = (plugins / rel).resolve()
+    if plugins not in file.parents or file.name != "plugin_api.py":
+        raise ValueError(f"{rel} is not a dashboard plugin's plugin_api.py")
+    spec = importlib.util.spec_from_file_location("board_home_" + re.sub(r"\W", "_", rel), file)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"{rel} cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module         # pydantic resolves the body models' annotations through it
+    spec.loader.exec_module(module)
+    app = FastAPI()
+    app.include_router(module.router, prefix=mount)
+    raw = base64.b64decode(body)
+    headers = [(b"content-length", str(len(raw)).encode()), *([(b"content-type", content_type.encode())] if content_type else [])]
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "scheme": "http",
+             "path": path, "raw_path": path.encode(), "query_string": query.encode(), "root_path": "", "headers": headers,
+             "client": ("127.0.0.1", 0), "server": ("board-home", 80),
+             "state": {"session": SimpleNamespace(**session)} if session else {}}
+    got: dict = {"status": 500, "headers": {}, "body": b""}
+    inbox = [{"type": "http.request", "body": raw, "more_body": False}]
+
+    async def receive() -> dict:
+        if not inbox:       # the caller is still there: a disconnect would cancel a file or stream being sent
+            await asyncio.Event().wait()
+        return inbox.pop()
+
+    async def send(message: dict) -> None:
+        if message["type"] == "http.response.start":
+            got["status"] = message["status"]
+            got["headers"] = {k.decode("latin-1"): v.decode("latin-1") for k, v in message.get("headers", ())
+                              if k.lower() != b"content-length"}
+        elif message["type"] == "http.response.body":
+            got["body"] += message.get("body", b"")
+    asyncio.run(app(scope, receive, send))
+    return {**got, "body": base64.b64encode(got["body"]).decode()}
+
+
+def board_events(board: Optional[str], cursor: Optional[int], conn: Optional[sqlite3.Connection] = None) -> list:
+    """``[new cursor, events]`` of a board's ``task_events`` after ``cursor`` (None: the current tail, no events), for
+    the dashboard's event stream. Read on the board's home when the board is away, else on ``conn``."""
+    if conn is None and not _served and away() is not None:
+        return at_home("events", board=board, cursor=cursor)
+    from hermes_cli import kanban_db_notify as kbn
+    return kbn.board_events_after(cursor, board=board, conn=conn)
+
+
+def _serve_reader(payload: dict) -> int:
+    """On the board's home: run one reader's question and print its answer as the last line."""
+    import importlib
+    pointer = away()
+    if pointer is not None:     # the board moved on from here: what this computer holds is an old copy
+        print(f"kanban: {pointer.line()}; a forwarded call is not forwarded again", file=sys.stderr)
+        return 1
+    _as_caller({"env": payload.get("env")})
+    module, _, name = READERS[str(payload["reader"])].partition(":")
+    with contextlib.redirect_stdout(sys.stderr):
+        answer = getattr(importlib.import_module(module), name)(**payload["kwargs"])
+    print(json.dumps(answer))
     return 0
 
 
@@ -884,6 +1161,8 @@ def _answer(args: argparse.Namespace) -> dict:
     root, action, token = _home(), args.coordinator_action, getattr(args, "token", "") or ""
     if action == "status":
         return status(root)
+    if action == "fit":
+        return fit(root)
     if action == "pack":
         return pack(root, final=bool(getattr(args, "final", False)), token=token,
                     release_running=bool(getattr(args, "release_running", False)), to_home=getattr(args, "to_home", "") or "")
@@ -894,19 +1173,21 @@ def _answer(args: argparse.Namespace) -> dict:
     if action == "point":
         return point(root, state=args.state, home=getattr(args, "home", "") or "", ssh=getattr(args, "ssh", "") or "",
                      remote_cmd=getattr(args, "remote_cmd", "") or "", epoch=int(getattr(args, "epoch", 0) or 0), token=token)
-    return move(MovePlan(to=args.to, remote_cmd=args.remote_cmd, reach=args.reach or "",
+    return move(MovePlan(to=args.to, remote_cmd=args.remote_cmd, reach=args.reach or "", no_route=args.no_route,
                          release_running=args.release_running, stop_cmd=args.stop_cmd or "",
                          start_cmd=args.start_cmd or "", also=tuple(args.also or ())))
+
+
+_SERVES = {"serve": _serve, "serve-tool": _serve_tool, "serve-reader": _serve_reader}
 
 
 def run(args: argparse.Namespace) -> int:
     global _served
     action = getattr(args, "coordinator_action", None) or "status"
     args.coordinator_action = action
-    if action in ("serve", "serve-tool"):
+    if action in _SERVES:
         _served = True
-        payload = json.loads(sys.stdin.readline())
-        return (_serve if action == "serve" else _serve_tool)(payload)
+        return _SERVES[action](json.loads(sys.stdin.readline()))
     try:
         print(json.dumps(_answer(args), indent=2 if action == "move" else None))
     except (MoveRefused, KanbanBoardAway, OSError, sqlite3.Error, ValueError) as exc:

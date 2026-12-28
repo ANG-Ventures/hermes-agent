@@ -148,7 +148,8 @@ zero outside a kanban task (footprint ladder rung 3).
   atomically claims, and spawns assigned profiles. Runs **inside the gateway** by default
   (`kanban.dispatch_in_gateway: true`). Standalone: `plugins/kanban/systemd/hermes-kanban-dispatcher.service`.
 - **Planned move:** `hermes kanban coordinator move` (`hermes_cli/kanban_coordinator.py`); `<root>/kanban/coordinator.json`
-  not `here` = no dispatch, no writable open on this computer, CLI and tools forwarded over ssh.
+  not `here` = no dispatch, no writable open on this computer; CLI, tools, `/kanban`, notifier and dashboard ask the
+  home over ssh (`READERS`). A home whose pointer names another `origin` starts no card on itself.
 - **Plugin assets:** `plugins/kanban/dashboard/` (web UI) + systemd unit. `kanban_db.connect` is its
   own connection helper — do not alias it to `projects_db.connect` (a path-proximity generator did).
 

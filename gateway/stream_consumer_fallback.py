@@ -29,12 +29,13 @@ class StreamFallbackMixin:
     adapter: Any
     chat_id: str
     _initial_reply_to_id: Optional[str]
+    _settled_clean: Any
 
     async def _send_new_chunk(self, text: str, reply_to_id: Optional[str], *,
                               final: bool = False, first: bool = False) -> Optional[str]:
         """Send a sealed head. ``__no_edit__`` means it may have landed without an id;
         ``__partial__`` that the *first* head landed in part (see :meth:`_adopt_partial_head`)."""
-        text = self._clean_for_display(text)
+        text = self._settled_clean(text)
         if not text.strip():
             return reply_to_id
         try:
@@ -96,7 +97,7 @@ class StreamFallbackMixin:
             raw = prefix[:prefix.rfind(cursor)]
             if ensure_closed_code_fences(raw + cursor) == prefix:
                 prefix = ensure_closed_code_fences(raw)
-        return self._clean_for_display(prefix)
+        return self._settled_clean(prefix)
 
     def _continuation_text(self, final_text: str) -> str:
         """Return only the part of final_text the user has not already seen."""
@@ -231,7 +232,7 @@ class StreamFallbackMixin:
             return  # the refused final edit before this was awaited; /stop or /new may have landed
         # Balance fences BEFORE computing the continuation so the closing fence
         # reaches the user even when only the tail is delivered.
-        final_text = ensure_closed_code_fences(self._clean_for_display(text))
+        final_text = ensure_closed_code_fences(self._settled_clean(text))
         self._fragment_cut = None
         continuation = self._continuation_text(final_text)
         stale_message_id = self._message_id  # partial message to clean up
@@ -512,7 +513,7 @@ class StreamFallbackMixin:
         visible = self._fallback_prefix or self._visible_prefix()
         # Clean the whole buffer before cutting: a trailing silence marker cut off on its own
         # would read as a bare marker and survive the cleaner.
-        tail = self._clean_for_display(self._accumulated)
+        tail = self._settled_clean(self._accumulated)
         visible = without_display_close(visible, tail)
         if visible and tail.startswith(visible):
             tail = (tail[len(visible):].lstrip() if open_code_fence_span(tail, len(visible)) is None
@@ -547,7 +548,7 @@ class StreamFallbackMixin:
 
     async def _send_commentary(self, text: str) -> bool:
         """Send a completed interim assistant commentary message."""
-        text = self._clean_for_display(text)
+        text = self._settled_clean(text)
         if not text.strip():
             return False
         try:

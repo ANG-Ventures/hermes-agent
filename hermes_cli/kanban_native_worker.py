@@ -53,15 +53,14 @@ _TEST_CMD_RE = re.compile(r"^[ \t>*-]*Test command:\s*`([^`]+)`", re.I | re.M)
 def _profile_config(profile_home: Optional[str]) -> dict:
     if not profile_home:
         return {}
-    from hermes_cli.config_backend import config_exists
+    from hermes_cli.config_backend import config_exists, read_config_doc_readonly
 
     path = Path(profile_home) / "config.yaml"
     if not config_exists(path):
         return {}
     try:
-        from hermes_cli.config import read_user_config_raw
-
-        cfg = read_user_config_raw(path)
+        # The cached read (one stat while the file is unchanged): the dispatcher asks per card, under the board lock.
+        cfg = read_config_doc_readonly(path)
     except Exception:
         return {}
     return cfg if isinstance(cfg, dict) else {}
@@ -85,6 +84,22 @@ def worker_command(profile_home: Optional[str]) -> Any:
     rather than silently running the LLM shim the operator switched off.
     """
     return _lane(profile_home).get("worker_command") or None
+
+
+def lane_on_pool(assignee: Optional[str]) -> bool:
+    """Whether ``assignee`` is a native lane that works its card on the pool host it is placed on: here it then keeps
+    only this module, an ssh client and board calls, like a host loop's stub. False for a name that is no profile name
+    and while its config cannot be read: the dispatcher asks this inside a tick, which a raise would end
+    (``ConfigBackendUnavailable`` is a ``SystemExit``)."""
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    if not assignee:
+        return False
+    try:
+        lane = _lane(resolve_profile_env(normalize_profile_name(assignee)))
+    except (FileNotFoundError, ValueError, ConfigBackendUnavailable):
+        return False
+    return bool(lane.get("worker_command")) and lane.get("pool_host") is True
 
 
 def tests_command(body: str) -> tuple[Optional[str], str]:
@@ -226,6 +241,10 @@ def run() -> int:
     if not task_id:
         _log("setup: HERMES_KANBAN_TASK is not set; this module is spawned by the kanban dispatcher only")
         return 2
+
+    from agent.only_model_endpoint import real_start_refusal
+    if refusal := real_start_refusal("kanban worker"):  # the lane is a foreign program: it would not read the switch
+        return 0 if _block(f"native worker: {refusal}") else 1
 
     template = worker_command(os.environ.get("HERMES_HOME"))
     from hermes_cli import kanban_db as kb

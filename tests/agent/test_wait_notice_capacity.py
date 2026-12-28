@@ -17,6 +17,8 @@ from agent import fallback_wall_budget as wb
 from agent.fork_ext import relay_capacity as rc
 from agent.fork_ext import relay_headers as rh
 
+pytestmark = pytest.mark.usefixtures("claude_lane_table")
+
 FABLE = "claude-fable-5-2"
 DTLR = "http://127.0.0.1:18816/v1"
 RESET = "2026-11-15T18:59:59Z"          # Sun 10:59 PT

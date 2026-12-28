@@ -12,12 +12,12 @@ import importlib
 import inspect
 import logging
 import os
-import re
 import shlex
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any, Optional, Union
 
 from agent.i18n import t
@@ -31,7 +31,7 @@ from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
 from gateway.session_usage import publish_compacted_context
 from gateway.slash_commands_goals import GatewayGoalCommandsMixin
-from gateway import model_cmd_timing as _mct, slash_host
+from gateway import model_cmd_timing as _mct, slash_host, typed_restart_approval
 from gateway.slash_commands_model import GatewayModelCommandsMixin, _model_switch_skew_guard
 from gateway.slash_commands_branch_thread import merge_delta_rows
 from gateway.slash_commands_session import (
@@ -84,10 +84,6 @@ _VOICE_MODE_BY_ARG = {
 # /footer argument -> new enabled state ("" toggles; anything else is a usage error).
 _FOOTER_STATE_BY_ARG = {**dict.fromkeys(("on", "enable", "true", "1"), True),
                         **dict.fromkeys(("off", "disable", "false", "0"), False)}
-
-# /approve modifier tokens -> approval choice (default "once").
-_APPROVE_CHOICE_BY_ARG = {**dict.fromkeys(("always", "permanent", "permanently"), "always"),
-                          **dict.fromkeys(("session", "ses"), "session")}
 
 
 _WINDOWS_UPDATE_HELPER = """
@@ -623,7 +619,8 @@ class GatewaySlashCommandsMixin(
         """Handle /kanban — delegate to the shared kanban CLI (DB work in a thread pool). Allowed
         while an agent runs: the board is profile-agnostic and never touches agent state."""
         from hermes_cli.config_backend import ConfigBackendUnavailable
-        from hermes_cli.kanban import _HOME_GUARDED_ACTIONS, run_slash
+        from hermes_cli.kanban import _HOME_GUARDED_ACTIONS
+        from hermes_cli.kanban_coordinator import run_slash_created  # asks the board's home when the board is away
 
         # Strip the leading "/kanban" (with or without slash), leaving args.
         text = (event.text or "").strip().lstrip("/")
@@ -697,19 +694,17 @@ class GatewaySlashCommandsMixin(
             chat_admin, admin_key = False, "allow_admin_from"
 
         try:
-            output = await asyncio.to_thread(
-                run_slash, text, session_id=invoking_session_id, chat_admin=chat_admin,
+            output, task_id = await asyncio.to_thread(
+                run_slash_created, text, session_id=invoking_session_id, chat_admin=chat_admin,
                 chat_admin_key=admin_key,
             )
         except Exception as exc:  # pragma: no cover - defensive
             return t("gateway.kanban.error_prefix", error=exc)
 
-        # Auto-subscribe on create, parsing the task id from the CLI's standard success line
-        # ("Created t_abcd  (ready, ...)"). With --json there is no such line, so a scripting user
-        # gets no subscription and can call /kanban notify-subscribe explicitly.
-        m = re.search(r"Created\s+(t_[0-9a-f]+)\b", output) if is_create and output else None
-        if m:
-            task_id = m.group(1)
+        # Auto-subscribe on create, from the id the create itself reports, never from the reply's text: a refusal
+        # can repeat what was typed. With --json nothing is reported, so a scripting user gets no subscription
+        # and can call /kanban notify-subscribe explicitly.
+        if task_id:
             try:
                 if await self._kanban_auto_subscribe(event, task_id, requested_board):
                     output = output.rstrip() + "\n" + t("gateway.kanban.subscribed_suffix", task_id=task_id)
@@ -751,50 +746,23 @@ class GatewaySlashCommandsMixin(
 
         def _sub():
             from hermes_cli.config import load_config
-            from hermes_cli import kanban_db_connect as _kbc
             from hermes_cli import kanban_db_notify as _kbn
 
             # Match kanban_create's opt-out. Read inside the worker so config
             # I/O stays off-loop; asyncio.to_thread carries the profile scope.
             if not cfg_get(load_config(), "kanban", "auto_subscribe_on_create", default=True):
                 return False
-            if requested_board:
-                conn = _kbc.connect(board=requested_board)
-            else:
-                # The CLI may have derived the board (--parent/--continues/--workspace-of, or a
-                # --board after the verb); the card itself says where it landed (Prism 35e770f2b096).
-                from pathlib import Path
-                from hermes_cli import kanban_db_board_registry as _kbr
-                # locate() returns a pin raw; expand ~ as kanban_db_path() does (Prism ab54f29e6449).
-                conn = _kbc.connect(db_path=Path(_kbr.locate(task_id)[1]).expanduser())
-            try:
-                thread_id = _field("thread_id")
-                if any(
-                    sub["platform"] == platform_str
-                    and sub["chat_id"] == chat_id
-                    and (sub["thread_id"] or "") == (thread_id or "")
-                    for sub in _kbn.list_notify_subs(conn, task_id)
-                ):
-                    # An idempotent create can run this path again. Keep the
-                    # existing row's explicit delivery policy instead of
-                    # overwriting it with the automatic notify+wake default.
-                    return True
-                _kbn.add_notify_sub(
-                    conn, task_id=task_id, platform=platform_str, chat_id=chat_id, chat_type=chat_type,
-                    thread_id=thread_id, user_id=_field("user_id"),
-                    # The two session-key inputs user_id cannot express: build_session_key keys
-                    # the participant on ``user_id_alt or user_id`` (feishu/signal/dingtalk carry
-                    # the canonical id in the alt slot) and prefixes the Slack workspace scope
-                    # before chat_id. Persisting them is what lets the wake rebuild the creator's
-                    # OWN key instead of a second, chat-unreachable one.
-                    user_id_alt=_field("user_id_alt"),
-                    scope_id=_field("scope_id"),
-                    notifier_profile=_field("profile") or getattr(self, "_kanban_notifier_profile", None) or self._active_profile_name(),
-                    # Subscribing from chat: deliver the passive message and wake the destination agent.
-                    delivery_mode="notify+wake", delivery_metadata=delivery_metadata)
-                return True
-            finally:
-                conn.close()
+            # user_id_alt and scope_id are the two session-key inputs user_id cannot express:
+            # build_session_key keys the participant on ``user_id_alt or user_id`` (feishu/signal/
+            # dingtalk carry the canonical id in the alt slot) and prefixes the Slack workspace
+            # scope before chat_id. Persisting them lets the wake rebuild the creator's OWN key.
+            return _kbn.subscribe_chat(task_id, requested_board, {
+                "platform": platform_str, "chat_id": chat_id, "chat_type": chat_type,
+                "thread_id": _field("thread_id"), "user_id": _field("user_id"),
+                "user_id_alt": _field("user_id_alt"), "scope_id": _field("scope_id"),
+                "notifier_profile": _field("profile") or getattr(self, "_kanban_notifier_profile", None) or self._active_profile_name(),  # ty: ignore[missing-attribute]
+                # Subscribing from chat: deliver the passive message and wake the destination agent.
+                "delivery_mode": "notify+wake", "delivery_metadata": delivery_metadata})
         return await asyncio.to_thread(_sub)
 
     def _snapshot_slash_confirm_ids(self, event: MessageEvent, *keys: str) -> dict[str, str]:
@@ -1861,11 +1829,11 @@ class GatewaySlashCommandsMixin(
         return "\n".join(lines + ["", t("gateway.bundles.invoke_hint")])
 
     def _blocking_approval_or_stale(self, event: MessageEvent, stale_key: str, none_key: str,
-                                    resolve_all: bool = False, choice: str = "once"):
+                                    resolve_all: bool = False, choice: str = "once", args: Sequence[str] = ()):
         """``(session_key, None, request_ids)`` when an agent thread is blocked on approval and the
         sender may answer the approvals this command selects (*choice* names its ``/approve`` or
         ``/deny`` for the chat's slash policy: the bare-word "always" lands here without dispatch's
-        gate), else ``(session_key, reply, [])``.
+        gate), else ``(session_key, reply, [])``. A pending restart *args* name is selected over the oldest.
         A pending-approvals entry with no blocked thread is a stale prompt: drop it and say so."""
         from approval.gate import has_blocking_approval
         session_key = self._session_key_for_source(event.source)
@@ -1875,6 +1843,7 @@ class GatewaySlashCommandsMixin(
             from gateway.slash_access import policy_for_runner_source
             ids, requester = answerable_request_ids(
                 session_key, event.sender_id(), resolve_all=resolve_all, choice=choice,
+                request_id=None if resolve_all else typed_restart_approval.named_restart(session_key, args),
                 admin_ids=policy_for_runner_source(self, event.source), admitted=answer_admitted(event))
             return (session_key, refusal_text(requester), []) if requester else (session_key, None, ids)
         _approval_state = self._peek_session_state(session_key)
@@ -1890,10 +1859,10 @@ class GatewaySlashCommandsMixin(
         # Args: "all", "all session", "all always", "session", "always" ("always" beats "session").
         args = event.get_command_args().strip().lower().split()
         session_key, stale, request_ids = self._blocking_approval_or_stale(
-            event, "gateway.approval_expired", "gateway.approve.no_pending", resolve_all="all" in args)
-        if stale:
+            event, "gateway.approval_expired", "gateway.approve.no_pending", resolve_all="all" in args, args=args)
+        if stale := stale or await typed_restart_approval.refusal(self, event, session_key, request_ids, args):
             return stale
-        choices = {_APPROVE_CHOICE_BY_ARG[a] for a in args if a in _APPROVE_CHOICE_BY_ARG}
+        choices = {typed_restart_approval.APPROVE_CHOICE_BY_ARG.get(a, "once") for a in args}
         choice = "always" if "always" in choices else "session" if "session" in choices else "once"
         # Exactly the approvals the sender was checked against, never "the oldest" again. Each settles
         # at its own widest offered tier, so one request without Always never downgrades the batch.

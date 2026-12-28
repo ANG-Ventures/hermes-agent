@@ -25,6 +25,7 @@ from agent.conversation_compression import (
     IDLE_COMPACTION_STATUS_TEMPLATE, PREFLIGHT_COMPRESSION_STATUS_TEMPLATE,
     compression_skipped_due_to_lock, conversation_history_after_compression,
 )
+from agent.stream_diag import turn_trace_compaction
 from agent.turn_interrupt_exit import is_interrupt_requested
 
 logger = logging.getLogger("agent.turn_context")
@@ -285,10 +286,11 @@ def _idle_compaction(
     )
     if _idle_status:
         agent._emit_status(_idle_status)
-    out.messages, out.active_system_prompt = agent._compress_context(
-        messages, system_message, approx_tokens=_idle_tokens, task_id=effective_task_id, trigger="idle",
-        trigger_reason="idle_resume",
-    )
+    with turn_trace_compaction():
+        out.messages, out.active_system_prompt = agent._compress_context(
+            messages, system_message, approx_tokens=_idle_tokens, task_id=effective_task_id, trigger="idle",
+            trigger_reason="idle_resume",
+        )
     # ``_compress_context`` returns the INPUT list object when it skips; only
     # re-baseline and re-anchor after a real compaction.
     if out.messages is not messages:
@@ -522,10 +524,11 @@ def _run_preflight_passes(
         _preflight_input = out.messages
         _orig_len = len(_preflight_input)
         _orig_tokens = _preflight_tokens
-        out.messages, out.active_system_prompt = agent._compress_context(
-            _preflight_input, system_message, approx_tokens=_preflight_tokens,
-            task_id=effective_task_id, trigger="turn_start_threshold", trigger_reason="threshold",
-        )
+        with turn_trace_compaction():
+            out.messages, out.active_system_prompt = agent._compress_context(
+                _preflight_input, system_message, approx_tokens=_preflight_tokens,
+                task_id=effective_task_id, trigger="turn_start_threshold", trigger_reason="threshold",
+            )
         if is_interrupt_requested(agent):
             # A pass that Stop cut short proves nothing; never fail closed on it.
             out.conversation_history = conversation_history_after_compression(
@@ -653,10 +656,11 @@ def _engine_preflight_maintenance(
                 "Engine preflight pass is not user-visible (sanitize-only); suppressing compaction status"
             )
     _engine_input = out.messages
-    out.messages, out.active_system_prompt = agent._compress_context(
-        _engine_input, system_message, approx_tokens=_preflight_tokens, task_id=effective_task_id,
-        trigger="engine_preflight", trigger_reason="engine_preflight_maintenance",
-    )
+    with turn_trace_compaction():
+        out.messages, out.active_system_prompt = agent._compress_context(
+            _engine_input, system_message, approx_tokens=_preflight_tokens, task_id=effective_task_id,
+            trigger="engine_preflight", trigger_reason="engine_preflight_maintenance",
+        )
     # ``_compress_context`` returns the INPUT list on every skip path and an engine
     # may no-op; re-baseline/re-anchor only after a REAL compaction.
     if out.messages is not _engine_input:

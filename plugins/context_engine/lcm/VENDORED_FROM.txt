@@ -52,6 +52,20 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     and tokens.py counts it (`count_stored_message_tokens` / `count_stored_messages_tokens` for rows LCM
     stores or summarizes).
     Tests: tests/context_engine/test_lcm_api_content_sidecar.py, tests/agent/test_tool_row_sidecar_hygiene.py.
+  - lcm.db write-lock hold ledger (t_1792b8ac, 2026-12-26): sqlite_util.py `_HoldLedger`, hooked into `GuardedConnection`;
+    db_bootstrap.py wraps its background connections in `guard_connection`. Switch `lcm.lock_hold_ledger` (default on). Canary: tests/context_engine/test_lcm_lock_hold_ledger.py.
+  - FTS deep check on a private copy (t_18e89bb6, 2026-12-27): fts_integrity.py (fork-only) holds
+    `check_external_content_fts_integrity`; fts_index.py (fork-only) holds helpers moved out of db_bootstrap.py unchanged.
+    Upstream runs the check as an INSERT on the live, shared connection: it holds the write lock throughout and its
+    savepoint can undo another thread's ingest. db_bootstrap.py: the background scan records its result with short
+    writes and refreshes its started stamp; `_fts_needs_rebuild` writes its markers after the check. Where no copy can
+    be made the check answers `unchecked`; only `/lcm doctor repair` then checks the live file (`check_for_repair`).
+    command.py and diagnostics.py say so; `/lcm doctor repair apply` is never `ok` for an index it could not check.
+    Canary: tests/context_engine/test_lcm_index_check_on_a_copy.py.
+  - A refused write leaves no transaction open (t_18e89bb6): sqlite_util.py `_no_half_open_transaction`, inside
+    `GuardedConnection`, so it covers every writer. Canary: tests/context_engine/test_lcm_refused_write_leaves_no_transaction.py.
+  - Lone surrogates are stored as U+FFFD (t_18e89bb6): message_content.py `scrub_surrogates` (dict keys too; one already
+    taken gets `#2`), used by `normalize_content_value`, ingest_protection.py and reconcile.py. Canary: tests/context_engine/test_lcm_surrogate_text.py.
   - MessageStore connection `PRAGMA temp_store = MEMORY` (store.py _init_db; t_ba5a93d0, 2026-11-17).
     Upstream main a13e709c25 sets no temp_store anywhere. Without it every ingest INSERT's statement
     journal (msg_fts_insert trigger inside the batch transaction) spills past 64 KiB to an etilqs_*
@@ -73,6 +87,12 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     table emitted_rows), called from store.py `_init_db`, `append` and `_append_protected_batch`; config.py
     `replay_identity` (lcm.replay_identity / LCM_REPLAY_IDENTITY). Upstream has none of it. A refresh drops it
     with no error; canary tests/context_engine/test_lcm_host_uid_store.py fails.
+    Lookup (t_9b324ade, 2026-12-27): host_uid.py (fork-only module; also metadata keys `host_uid_chain:<session>`).
+    reconcile.py: `_known_host_uids` to `_record_compaction_child`, and `_skip_stored_replay_tail`, the overlap guard
+    moved out of engine.py `_ingest_messages_unlogged`, which now stores the rows `_rows_to_store` names.
+    engine.py `_reuse_active_replay` keeps no cached row with other ids in mode uid;
+    `_continue_compression_boundary` calls `_record_compaction_child`. A refresh that drops it stores a
+    replayed transcript again; canary tests/context_engine/test_lcm_host_uid_replay.py fails.
 
 FORK CODE DROPPED AS SUPERSEDED BY UPSTREAM (verified, not guessed):
   - _compacted_replay_stored_tail_overlap: ReconcileMixin's _find_reconciled_cursor_for_store_tail

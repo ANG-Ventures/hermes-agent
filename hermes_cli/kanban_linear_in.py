@@ -274,7 +274,7 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
         report.rejected.append((task.id, lo.ORIGIN_LINE))
         return
     restored = km.imported(conn, task.id, given, task.body)
-    if restored is None:   # t_1e895c38: which local line ends the person's text keeps is not known: nothing is imported
+    if restored is None:   # t_1e895c38: what the mark hides cannot be put back: nothing is imported
         with kb.write_txn(conn):
             if _pending(conn, task.id):
                 raise _Pending()

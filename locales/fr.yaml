@@ -116,6 +116,9 @@ gateway:
     active_ago: " · actif il y a {seconds}s"
   approve:
     no_pending: "Aucune commande en attente d'approbation."
+    restart_other_target: "⛔ Non approuvé : ceci redémarre uniquement cette passerelle, et ton message nomme autre chose. Envoie /approve seul pour redémarrer celle-ci."
+    restart_already_used: "⛔ Non approuvé : ce message /approve a déjà été utilisé. Une approbation couvre un seul redémarrage. Envoie un nouveau /approve pour redémarrer encore."
+    restart_unrecorded: "⛔ Non approuvé : l'approbation n'a pas pu être enregistrée et pourrait compter deux fois. Vérifie le disque de la passerelle, puis renvoie /approve."
     once_singular: "✅ Commande approuvée. L'agent reprend..."
     once_plural: "✅ Commandes approuvées ({count} commandes). L'agent reprend..."
     session_singular: "✅ Commande approuvée (modèle approuvé pour cette session). L'agent reprend..."
@@ -1570,6 +1573,7 @@ platform:
         arg_name: "Quelle skill exécuter"
         arg_args: "Arguments facultatifs pour la skill"
         unknown: "Skill inconnue : `{name}`. Commencez à taper pour obtenir des suggestions."
+        loading: "La liste des skills est encore en cours de chargement. Réessayez `{name}` dans un instant."
       auto_args_description: "Arguments : {args_hint}"
       auto_description_fallback: "Exécuter /{name}"
     forum:

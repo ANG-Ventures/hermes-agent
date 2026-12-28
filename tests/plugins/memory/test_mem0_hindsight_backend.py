@@ -369,6 +369,21 @@ def test_hindsight_search_asks_the_route_for_what_top_k_needs(stores, make):
     assert (twenty["top_k"], twenty["max_tokens"]) == (20, 4096)
 
 
+def test_hindsight_search_says_how_much_of_the_answer_an_agent_sees(stores, make):
+    """Tool, automatic recall, and the duplicate lookup of a save: a reply can quote its one match, but that is no recall."""
+    _, hs, _ = stores
+    for i in range(7):
+        hs.retain({"document_id": f"d{i}", "content": "\n".join(f"the NAS fact {i} {n}" for n in range(5))})
+    p = make("hindsight")
+    seen = _call(p, "mem0_search", query="NAS facts", top_k=2)
+    p.queue_prefetch("what do we know of the NAS")
+    p._prefetch_future.result(timeout=10)
+    p._bgr_nearest(p._client, "the NAS is at .10")
+    said = [c[4]["X-Fleet-Shown"] for c in hs.calls if c[1] == "/ext/fleet/recall"]
+    assert said == ["2,3", "5,3", "0,3"]
+    assert seen["count"] == 2 and all(r["memory"].count("the NAS fact") == 3 for r in seen["results"])
+
+
 def test_hindsight_default_and_automatic_recall_send_no_new_field(stores, make):
     """Also with a kill flag that the canary set from mem0's results, and for a literal query (mem0: no rerank)."""
     _, hs, _ = stores
@@ -382,6 +397,32 @@ def test_hindsight_default_and_automatic_recall_send_no_new_field(stores, make):
     for body in _recalls(hs):
         assert set(body) == {"bank_id", "query", "types", "budget", "max_tokens", "include"}
         assert body["max_tokens"] == 4096
+
+
+def test_hindsight_automatic_recall_names_its_wait_and_logs_a_late_answer(stores, make, monkeypatch, caplog):
+    """The store may answer from keywords only for a turn that stops waiting, and that answer is never counted as a full one."""
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "the NAS is at 10.0.0.10"})
+    said, request, answer = [], hindsight_backend.HindsightClient._request, {}
+
+    def spy(self, method, path, **kw):
+        said.append((kw.get("headers") or {}).get("X-Fleet-Answer-Within-Ms"))
+        return {**request(self, method, path, **kw), **answer}
+    monkeypatch.setattr(hindsight_backend.HindsightClient, "_request", spy)
+    p = make("hindsight", prefetch_on_current_turn=True, prefetch_wait_s=60)
+    q = "where is the NAS in the house"
+
+    def turn():
+        with caplog.at_level(logging.INFO):
+            caplog.clear()
+            assert "10.0.0.10" in p.prefetch(q, turn_handle=p.on_turn_start(1, q))
+        return next(r.getMessage() for r in caplog.records if "mem0.prefetch_wait" in r.getMessage())
+    assert "late=" not in turn()
+    assert 0 < int(said[-1]) <= 60000
+    answer["fleet"] = {"late": "keywords"}
+    assert "outcome=ok" in (line := turn()) and line.endswith(" late=keywords")
+    _call(p, "mem0_search", query=q)
+    assert said[-1] is None   # an agent's own search waits for the full answer
 
 
 def test_hindsight_kill_turns_a_leg_off_without_a_restart(stores, make):

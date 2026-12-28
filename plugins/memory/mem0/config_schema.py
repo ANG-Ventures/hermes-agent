@@ -43,6 +43,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "hindsight_host": _STR,
     "hindsight_api_key": _STR,
     "hindsight_bank": _STR,  # absent = the user_id
+    "hindsight_key_refresh": _BOOL + _STR,  # on a 401, read hindsight_api_key here again and retry once; absent = off
     "hindsight_curate": _BOOL + _STR,  # forget/delete of one fact of a captured turn; absent = off
     # identity
     "user_id": _STR,
@@ -60,6 +61,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "temporal_tz": _STR,
     "temporal_overfetch": _NUM,
     "owner_rule_label": _BOOL + _STR,  # default true; false = uncited owner rules are recalled without a label
+    "show_learned_date": _BOOL + _STR,  # default false; README "When a fact was learned"
     "retrieval_kill": _DICT,
     "hindsight_kill": _DICT,
     "prefetch_relevance_floor": _DICT,
@@ -116,7 +118,8 @@ BLOCKS: Dict[str, Dict[str, Tuple[type, ...]]] = {
     "mem0_gbrain": {"enabled": _BOOL + _STR, "prefetch_enabled": _BOOL + _STR,
                     "search_enabled": _BOOL + _STR, "url": _STR, "creds_path": _STR,
                     "total_deadline_s": _NUM, "mem0_budget_s": _NUM, "min_score": _NUM,
-                    "prefetch_limit": _NUM, "search_limit": _NUM, "intent_min_tokens": _NUM},
+                    "prefetch_limit": _NUM, "search_limit": _NUM, "intent_min_tokens": _NUM,
+                    "private_slug_prefixes": _DICT},
     "mem0_history_hint": {"enabled": _BOOL + _STR, "max_terms": _NUM},
     "graph": {"ssh_host": _STR, "container": _STR},
 }
@@ -160,6 +163,28 @@ def gbrain_block(cfg: Any) -> Tuple[str, Any]:
             if v is not None and v != "":
                 return name, v
     return "mem0_gbrain", None
+
+
+def private_slug_prefixes(block_cfg: Any) -> Dict[str, List[str]]:
+    """`private_slug_prefixes` of a gbrain block as {prefix: [chat or thread ids]}; absent -> {}.
+    ValueError when it is set to anything else (null included): a privacy filter that cannot be read
+    must never pass for "no filter"."""
+    if not isinstance(block_cfg, dict) or "private_slug_prefixes" not in block_cfg:
+        return {}
+    raw = block_cfg["private_slug_prefixes"]
+    if not isinstance(raw, dict) or not all(
+            k.strip() and isinstance(ids, list) and all(_type_ok(i, (str, int)) for i in ids)
+            for k, ids in raw.items()):
+        raise ValueError("private_slug_prefixes must be an object of slug prefix -> list of chat or thread ids")
+    return {k: [str(i) for i in ids] for k, ids in raw.items()}
+
+
+def _private_prefix_errors(block: str, block_cfg: Any) -> List[Tuple[str, str, str]]:
+    try:
+        private_slug_prefixes(block_cfg)
+    except ValueError as e:
+        return [("error", f"{block}.private_slug_prefixes", str(e))]
+    return []
 
 
 RETIRED = {"mem0_qmd", "qmd", "qmd_total_deadline_s"}
@@ -220,6 +245,7 @@ def validate(cfg: Any, *, env_keys: Optional[set] = None) -> List[Tuple[str, str
                 require(b, block, sk)
             except MissingConfigKey as e:
                 out.append(("error", e.key, "required when the block is enabled: no default"))
+        out.extend(_private_prefix_errors(block, b))
     # The same verdicts as _resolve_backend (this file imports nothing outside the stdlib).
     backend = str(cfg.get("backend") or "mem0").strip().lower()
     recall = str(cfg.get("recall_backend") or backend).strip().lower()

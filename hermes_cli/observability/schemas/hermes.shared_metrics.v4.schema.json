@@ -5834,6 +5834,7 @@
                 "feishu_drive_list_comments",
                 "feishu_drive_reply_comment",
                 "focus_pane",
+                "gateway_restart",
                 "gui_tour",
                 "image_generate",
                 "kanban_attach",

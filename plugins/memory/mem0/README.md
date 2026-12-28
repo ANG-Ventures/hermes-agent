@@ -84,6 +84,7 @@ The fleet's profiles are on the last row, `backend: hindsight`, since 2026-12-24
 | `backend`, `recall_backend` | `mem0`; the same as `backend` | an unusable value (unknown, `hindsight_host` not an http(s) URL, `recall_backend: mem0` with `backend: hindsight`) logs an ERROR and stays on mem0 for both |
 | `hindsight_host` | | base URL; `ca_bundle` applies to it too |
 | `hindsight_api_key` | | sent as a bearer token; without it, the secret `MEM0_HINDSIGHT_API_KEY` is used (how a kanban loop on a pool host gets it) |
+| `hindsight_key_refresh` | off | on a 401 the client reads `hindsight_api_key` from this file again and, if it differs, retries the call once: a rotated (or rolled back) key reaches a running gateway without a restart. Not when the file now names another host or bank |
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
 | `hindsight_curate` | off | forget and delete through the routes of our Hindsight fork: a single fact, `delete_linked`, by filter at any size, a wait for a running write (the four bullets from "One fact of a turn" below) |
@@ -104,6 +105,15 @@ session; the capture itself follows at once.
 
 `read_only` is a lock in this client. The Hindsight API key is one key with full rights, so whoever can read `mem0.json`
 can still write with another client. The store logs every search under the profile's `agent_id`, read-only or not.
+
+### When a fact was learned
+
+| key | default | |
+|---|---|---|
+| `show_learned_date` | `false` | `true`: each recalled fact carries the day it was learned, in `temporal_tz`. The automatic recall shows `- (learned 2026-12-22) <fact>`, `mem0_search` adds `"learned": "2026-12-22"` to each result. The day is the store's `created_at` (Hindsight: the fact's `mentioned_at`, for a captured turn the day of the turn, for an imported memory the day mem0 stored it). A fact without a date shows none. `supersedes` takes a line with or without the date |
+
+Some facts already end in `| When: <date>`. That is the day of the event they tell of, written by the extraction, and not every
+fact has one. Ranking does not change.
 
 **What a background review may save.** Two `mem0.json` keys, read when a provider is built. Both leave today's behaviour
 when absent, and neither touches a foreground save or a replayed fact.
@@ -317,6 +327,20 @@ SHAs; dates, clock times, `run 10`, `build 2026` do not count) gets one additive
 identifiers and telling the model to call `lcm_grep` with them (`session_scope='all'`). The plugin reads no session
 text itself: `lcm_grep` searches the session store under the normal tool-result path and its masking. Off, or a query
 with no identifier: the reply is byte-identical to before. Keys: `enabled`, `max_terms` 6. Design: card t_1d8d5081.
+
+## Private gbrain pages (`mem0_gbrain.private_slug_prefixes`, default absent)
+
+The gbrain document block and the `docs` key of `mem0_search` list page slugs and titles from the whole brain, in
+every chat. `private_slug_prefixes` keeps the pages under a slug prefix out of both, except in the chats that own them:
+
+```json
+"mem0_gbrain": {"private_slug_prefixes": {"clients/acme/": ["1234567890"]}}
+```
+
+Each prefix maps to a list of chat or thread ids; an empty list hides the pages everywhere. A session with no chat id
+(CLI, cron, subagent) is on no list. The match ignores case. gbrain's own search tool is not filtered. A value of any
+other shape (`null` too) turns the whole document leg off and logs one error per session. Absent or `{}`: no filter.
+Read when the provider is built, so a change needs a gateway restart.
 
 ## OSS (Self-Hosted) Mode
 

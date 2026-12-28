@@ -104,6 +104,7 @@ for kind in ("cloud-simulator", "healthy-local"):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     servers.append(srv)
 cloud, local = [f"http://127.0.0.1:{s.server_port}/v1" for s in servers]
+os.environ["HERMES_ONLY_MODEL_ENDPOINT"] = ",".join(f"127.0.0.1:{s.server_port}" for s in servers)
 config = {
     "model": {
         "provider": "custom",

@@ -235,7 +235,8 @@ class TurnTrace:
     def line(self) -> str:
         hops = " ".join(f"{h}={round((self.marks[h] - self.t0) * 1000)}" for h in _TURN_HOPS if h in self.marks)
         if "prompt_start" in self.marks and "prompt_built" in self.marks:
-            self.notes["prompt_build_ms"] = round((self.marks["prompt_built"] - self.marks["prompt_start"]) * 1000)
+            build = round((self.marks["prompt_built"] - self.marks["prompt_start"]) * 1000)
+            self.notes["prompt_build_ms"] = max(0, build - self.notes.get("compaction_ms", 0))
         notes = " ".join(f"{k}={v}" for k, v in self.notes.items())
         if self.sends > 1:  # retries and continuations can precede the answering attempt
             notes = f"{notes} sends={self.sends}".lstrip()
@@ -283,6 +284,18 @@ def turn_trace_mark(hop: str, **notes: Any) -> None:
 def turn_trace_span(name: str, started: float, **notes: Any) -> None:
     if (trace := TURN_TRACE.get()) is not None:
         trace.span(name, started, **notes)
+
+
+@contextlib.contextmanager
+def turn_trace_compaction() -> Any:
+    """Add one turn-start compaction pass to ``compaction_ms``, which ``prompt_build_ms`` leaves out: the
+    summariser's model call is not prompt build. Counts a pass that raised or changed nothing too."""
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        if (trace := TURN_TRACE.get()) is not None:
+            trace.notes["compaction_ms"] = trace.notes.get("compaction_ms", 0) + round((time.monotonic() - started) * 1000)
 
 
 @_best_effort()

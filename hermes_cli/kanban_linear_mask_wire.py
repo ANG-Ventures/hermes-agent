@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from hermes_cli import kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_out as lo
+from hermes_cli import kanban_linear_secret_release as sr
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_linear_transport import LinearTransport
@@ -62,15 +63,29 @@ class MaskWire:
     def _make_masks(self: LinearTransport, rev: lo.Revision) -> bool:
         """t_1e895c38: record a masked form of every text of the refused ``rev`` that may have one; False: none new."""
         st = rev.payload.get("state")
-        if not self.masking or not isinstance(st, dict) or rev.kind == "link":
+        if not self.masking or not isinstance(st, dict) or rev.kind == "link" or self._native_issue(
+                rev.key if rev.kind == "card" else str(st.get("task_id"))) is not None:
             return False
-        if rev.kind == "comment":
-            texts = {"comment": st.get("body")}
-        elif self._native_issue(rev.key) is None:
-            texts = lo._text_values({f: st.get(f) for f in lo.TEXT_FIELDS})
-        else:
-            return False
+        texts = {"comment": st.get("body")} if rev.kind == "comment" else lo._text_values(
+            {f: st.get(f) for f in lo.TEXT_FIELDS})
         return any([km.make(self.conn, rev.kind, rev.key, f, text) for f, text in texts.items()])
+
+    def _refused_now(self: LinearTransport, rev: lo.Revision) -> str:
+        """``refusal`` right before the send of ``rev``. A comment whose last create Linear does not show did not land:
+        its form may change again, and must when it shows a value hidden since."""
+        from hermes_cli import kanban_linear_transport as lt
+        conn = self.conn
+        if (conn is not None and rev.kind == "comment" and km.creating(conn, rev.key)
+                and self._comment(lt.linear_id(rev.remote_id)) is None):
+            km.note_create(conn, rev.key, False)
+        return self.refusal(rev)
+
+    def _create_comment(self: LinearTransport, key: str, variables: dict) -> bool:
+        """The ``CommentCreate`` of comment ``key``, noted before it: from here on Linear may hold it as it is now."""
+        conn = self.conn
+        if conn is not None and (self.masking or sr._has(conn, km.HIDDEN)):
+            km.note_create(conn, key, True)
+        return self._mutate("CommentCreate", variables)
 
     def _mask_ahead(self: LinearTransport, rev: lo.Revision) -> None:
         """Before the first text of a card is judged in this run, each unsent one that needs a mask gets it: a value

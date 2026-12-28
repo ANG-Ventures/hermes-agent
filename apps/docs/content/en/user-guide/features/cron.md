@@ -1414,6 +1414,16 @@ that is dropped. A one-shot with `--catch-up on` instead fires once, late, when 
 back. `--catch-up on` also beats `--grace-minutes`: the grace sets when a run counts as missed,
 and the job still runs once for it.
 
+**Host-wide holds.** A host can hold new agents back in two ways, and recurring agent jobs treat them differently
+(script jobs and one-shots are never held):
+
+- The agent pause, a file somebody sets (`state/studio-agent-pause.json`), always holds them.
+- The agent start line, a load rule for new Kanban workers, does not hold them unless you set
+  `studio_agent_pause.hold_cron_jobs: true` (default: `false`).
+
+A job whose id or exact name is in `studio_agent_pause.exempt_cron_jobs` runs during either hold. While a due job is
+held, the log and `hermes cron list` name the reason.
+
 **Missed runs are visible.** Every slot the scheduler passes over is booked as one `missed ×N`
 row in the execution ledger: `missed ×3 (skipped, catch-up off; next run …)` for a skip, and
 `missed ×2 (collapsed into one catch-up run)` beside the one run that caught up for three slots.

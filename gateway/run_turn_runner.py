@@ -1262,8 +1262,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             _auto_continue_freshness_window, _build_resume_pending_message,
             _clear_resume_summary_only_for_human_turn, _describe_inflight_tool_calls,
             _is_fresh_gateway_interruption, _last_transcript_timestamp, _prepare_resume_pending_message,
-            _resume_reason_phrase, _uses_telegram_observed_group_context, build_resume_recovery_note,
-        )
+            _uses_telegram_observed_group_context, build_resume_recovery_note)
+        from gateway.auto_resume import _resume_reason_phrase, fallback_has_standing_work
         ctx = self._ctx
         persist_override: Optional[Any] = ctx.persist_user_message
         from gateway.session_cli_turn import cli_turn
@@ -1310,6 +1310,20 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 # fallback reason) in _startup_resume_modes; this is its ONLY consumer — without it
                 # every unattended resume gets the report-and-ask note and drops the unfinished work.
                 disposition = (getattr(self._runner, "_startup_resume_modes", None) or {}).get(ctx.session_key, {})
+                # A human message can supersede the queued synthetic wake. In
+                # always mode carry the unfinished work into that same turn,
+                # never schedule a second one or override an explicit veto.
+                from gateway.run import _is_messaging_resume_source, _resume_interrupted_turns_mode
+                if (entry is not None and ctx.session_key and not disposition and had_text and ctx.inbound_message_id
+                        and not ctx.persist_user_display_kind and not ctx.wake_progress_header
+                        and _resume_interrupted_turns_mode() == "always"
+                        and _is_messaging_resume_source(ctx.source)
+                        and resume_reason in self._runner._AUTO_RESUME_REASONS
+                        and entry.session_id == ctx.session_id and mark_is_fresh
+                        and not entry.suspended and getattr(entry, "user_stopped_at", None) is None
+                        and not self._runner._stop_latched(ctx.session_key)
+                        and getattr(self._runner, "_boot_resume_has_work", {}).get(ctx.session_key) is not False):
+                    disposition = {"mode": "auto"}
                 raw_user_text = ctx.message
                 # The stored rows before alternation repair: that repair prunes the unanswered calls from
                 # ctx.history, and agent_history had its dangling tool tails stripped. ctx.history answers
@@ -1323,7 +1337,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     auto_fallback_reason=disposition.get("reason"),
                     resume_kind=getattr(entry, "resume_kind", None),
                     resume_handoff=getattr(entry, "resume_handoff", None),
-                    inflight_note=inflight_note,
+                    inflight_note=inflight_note, standing_work=fallback_has_standing_work(disposition, ctx.session_id),
                 )
                 # Persist the RAW user text, even when empty (the boot auto-resume turn). The note is
                 # API-only: persisted as a non-empty user row it became the next resume's turn

@@ -116,12 +116,6 @@ _HERMES_MODEL_WARNING = (
 #   no match: hermes-brain:qwen3-14b-ctx16k, qwen3:14b, claude-opus-4-6
 _NOUS_HERMES_NON_AGENTIC_RE = re.compile(r"(?:^|[/:])hermes[-_ ]?[34](?:[-_.:]|$)", re.IGNORECASE)
 
-# Numbered Claude failover lanes (``claude-apx-N`` / ``claude-bpx-N``) are auto-failover
-# plumbing, not hand-selectable providers; the un-numbered front-door rows stay visible.
-# Consumed by ``list_picker_providers`` and ``inventory.build_models_payload``.
-_PICKER_HIDDEN_FAILOVER_LANE_RE = re.compile(r"^claude-(?:apx|bpx)-\d+$")
-
-
 # Opaque proxy model IDs (Palantir Foundry: ``ri.language-model-service..language-model.<slug>``)
 # are noise in status output; the provider_label already carries the routing context. Stripped
 # for DISPLAY ONLY — never for wire-side comparison, persistence, config writes or alias lookup.

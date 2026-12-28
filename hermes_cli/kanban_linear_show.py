@@ -148,8 +148,8 @@ def format_text(view: Dict[str, Any]) -> str:
             lines.append("  Withheld (refused by the send filter, not recovered): "
                          + ", ".join(f"{t['field']} ({t['code']})" for t in rec["withheld_texts"]))
         if MASKED in rec:
-            lines.append("  Marked lines (their end was withheld by the send filter, not recovered): "
-                         + ", ".join(f"{t['field']} ({t['lines']})" for t in rec[MASKED]))
+            lines.append("  Sent up to a mark (the rest was withheld by the send filter, not recovered): "
+                         + ", ".join(t["field"] for t in rec[MASKED]))
         if rec.get("stub"):
             lines.append("  Waiting behind this card, not recovered: comments "
                          + (", ".join(map(str, rec["waiting_comments"])) or "(none)")

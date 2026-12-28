@@ -59,8 +59,8 @@ def sidecar_path(path: Path, delegation_id: str) -> Path:
     return sidecar_dir(path) / f"{safe}.json"
 
 
-def read_offloaded_record(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
-    """The full record an ``offloaded`` stub points at, or None (missing / hash mismatch)."""
+def read_sidecar(path: Path, record: Any) -> bytes | None:
+    """The bytes of the file an ``offloaded`` stub points at, or None (missing / hash mismatch)."""
     marker = record.get("offloaded") if isinstance(record, dict) else None
     if not isinstance(marker, dict) or not isinstance(marker.get("sidecar"), str):
         return None
@@ -68,18 +68,31 @@ def read_offloaded_record(path: Path, record: dict[str, Any]) -> dict[str, Any] 
         raw = (path.parent / marker["sidecar"]).read_bytes()
     except OSError:
         return None
-    if hashlib.sha256(raw).hexdigest() != marker.get("sha256"):
-        return None
+    return raw if hashlib.sha256(raw).hexdigest() == marker.get("sha256") else None
+
+
+def parse_sidecar(raw: bytes | None) -> dict[str, Any] | None:
     try:
-        full = json.loads(raw.decode("utf-8"))
+        full = json.loads(raw.decode("utf-8")) if raw is not None else None
     except ValueError:
         return None
     return full if isinstance(full, dict) else None
 
 
+def read_offloaded_record(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
+    """The full record an ``offloaded`` stub points at, or None (missing / hash mismatch)."""
+    return parse_sidecar(read_sidecar(path, record))
+
+
+_PREVIEW_END = re.compile(r"\.\.\. \[(\d{1,12}) chars offloaded\]\Z")
+
+
 def preview(value: Any) -> Any:
+    """``value`` cut to ``OFFLOAD_PREVIEW_CHARS``; a preview cut again still counts from the original text."""
     if isinstance(value, str) and len(value) > OFFLOAD_PREVIEW_CHARS:
-        return value[:OFFLOAD_PREVIEW_CHARS] + f"... [{len(value) - OFFLOAD_PREVIEW_CHARS} chars offloaded]"
+        cut = _PREVIEW_END.search(value)
+        length = cut.start() + int(cut[1]) if cut else len(value)
+        return value[:OFFLOAD_PREVIEW_CHARS] + f"... [{length - OFFLOAD_PREVIEW_CHARS} chars offloaded]"
     return value
 
 

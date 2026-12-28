@@ -111,6 +111,9 @@ gateway:
     active_ago: " · {seconds} 秒前活動"
   approve:
     no_pending: "沒有待批准的指令。"
+    restart_other_target: "⛔ 未核准：此操作只會重新啟動目前的閘道，而你的訊息指定了其他對象。要重新啟動目前的閘道，請只傳送 /approve。"
+    restart_already_used: "⛔ 未核准：該 /approve 訊息已被使用。一次核准只對應一次重新啟動。要再次重新啟動，請傳送新的 /approve。"
+    restart_unrecorded: "⛔ 未核准：無法記錄此次核准，可能會被重複計算。請檢查閘道的磁碟，然後重新傳送 /approve。"
     once_singular: "✅ 指令已批准。代理正在恢復…"
     once_plural: "✅ 指令已批准（{count} 條指令）。代理正在恢復…"
     session_singular: "✅ 指令已批准（本次工作階段內允許該模式）。代理正在恢復…"
@@ -1375,6 +1378,7 @@ platform:
         arg_name: "要執行的技能"
         arg_args: "選填：技能的引數"
         unknown: "未知技能：`{name}`。開始輸入即可取得自動完成建議。"
+        loading: "技能清單仍在載入中。請稍後再試一次 `{name}`。"
       auto_args_description: "引數：{args_hint}"
       auto_description_fallback: "執行 /{name}"
     forum:

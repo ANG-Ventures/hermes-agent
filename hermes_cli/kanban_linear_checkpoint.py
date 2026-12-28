@@ -112,11 +112,14 @@ PAST_CAP = "comments_past_cap"
 # Code from before the field refuses the witness and every write to its board, so as with :data:`TEXTS` it is written
 # only where the board's config has this same key ``true``.
 AS_OF = "checkpoint_as_of"
-# t_1e895c38: the texts Linear holds with the rest of some lines withheld (:mod:`hermes_cli.kanban_linear_mask`):
-# ``[card, field, sha256 of the local text, marked lines]``, the field as in :data:`TEXTS`. The rows carry the masked
+# t_1e895c38: the texts Linear holds up to a mark, the rest withheld (:mod:`hermes_cli.kanban_linear_mask`):
+# ``[card, field, sha256 of the local text, marks]``, the field as in :data:`TEXTS`. The rows carry the masked
 # form. Absent: none. Written only where the board's config has this same key ``true``, as :data:`TEXTS` is.
 MASKED = "masked_texts"
 _CLEAN_ONLY = ("withheld", TEXTS, PAST_CAP, AS_OF, MASKED)
+# t_3ef6fab5: the second bounds the cards of a board. A re-enrolment that the quota stops early names each one as changed
+# and as unread, 38 bytes a card: with some withheld texts about 6,000 fill it. ``lo.SPLIT_MAX_CARDS`` is asked for at enrolment
+# only and stays below that: a card that closes stays in scope, so an enrolled board goes on growing.
 MAX_BYTES, TEXTS_MAX_BYTES = 4096, 262_144
 _FIELD = re.compile(r"title|body|(?:comment|author|created_at):[1-9][0-9]{0,18}")
 _CODE = re.compile(r"egress:[a-z_]+")

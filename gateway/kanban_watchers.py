@@ -4,11 +4,12 @@ Background loops that subscribe to kanban boards, deliver notifications and
 artifacts, and drive the multi-agent dispatcher. They use only ``self`` state,
 so they live on a mixin ``GatewayRunner`` inherits. Shared plumbing (thread
 offload, board enumeration, singleton lock, live-config coercers) lives in
-``kanban_watchers_common``; the event-formatter table and the standalone
-``_KanbanNotification`` / ``_notifier_collect`` pipeline in
-``kanban_watchers_notifier``; ``_KanbanDispatcher`` in ``kanban_watchers_dispatcher``.
-This module keeps the fleet's notifier loop (lane-failure dedupe, self-echo wake
-suppression, wake-identity resolution, card home line) and the leadership-aware
+``kanban_watchers_common``; the per-tick collector the notifier loop runs
+(``_notifier_collect``), the event-formatter table and the standalone
+``_KanbanNotification`` delivery in ``kanban_watchers_notifier``;
+``_KanbanDispatcher`` in ``kanban_watchers_dispatcher``.
+This module keeps the fleet's notifier loop (delivery, lane-failure dedupe, self-echo
+wake suppression, wake-identity resolution, card home line) and the leadership-aware
 dispatcher loop (standby retry, guard-stuck episodes, land queue, workspace
 refusal paging) as the loop bodies ``GatewayRunner`` runs.
 """
@@ -16,7 +17,6 @@ refusal paging) as the loop bodies ``GatewayRunner`` runs.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 import math
 import os
@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 from agent.i18n import t
+from gateway.kanban_artifact_delivery import deliver_artifacts
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
     _kanban_dispatch_allowed,
@@ -46,7 +47,7 @@ from gateway.kanban_watchers_dispatcher import (
 from gateway.kanban_watchers_notifier import (
     diagnostic_event,
     _adapter_for_subscription,
-    live_platform_names,
+    _notifier_collect,
     ready_relay,
     _safe_review_reason,
     _refused_subscriber,
@@ -59,8 +60,6 @@ from gateway.routing_identity import (
     routing_key_carries_identity,
 )
 
-_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-_VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
 
 class _WakeRoutingIdentity(NamedTuple):
     """One coherent routing identity from a live session entry."""
@@ -2134,8 +2133,6 @@ class GatewayKanbanWatchersMixin:
         from gateway.config import Platform as _Platform
         try:
             from hermes_cli import kanban_db as _kb
-            # Upstream decomposed the facade without re-exports: notify helpers live here.
-            from hermes_cli import kanban_db_notify as _kbn
         except Exception:
             logger.warning("kanban notifier: kanban_db not importable; notifier disabled")
             return
@@ -2152,13 +2149,6 @@ class GatewayKanbanWatchersMixin:
             logger.info("kanban notifier: disabled via config kanban.notify_in_gateway=false")
             return
 
-        # "status" covers dashboard drag-drop and `_set_status_direct()`
-        # writes — surface those transitions to subscribers too.
-        # ``review_requested`` wakes the origin subscriber like a block does,
-        # but is not a block (see kanban_db.request_review); the task is not
-        # archived, so the subscription stays alive and later review
-        # cycles keep notifying.
-        TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "stalled", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
         # Subscriptions are removed after delivery once the task is done or
         # archived (kanban_db.NOTIFY_SUB_FINAL_STATUSES, t_6d6e9467). We used
         # to also unsub on any terminal
@@ -2203,6 +2193,7 @@ class GatewayKanbanWatchersMixin:
         self._kanban_lifecycle_digest = lifecycle_digest
         from gateway import kanban_home_route as _hr
         from gateway import kanban_notify_suppress as _ns
+        from gateway import kanban_notifier_settle as _settle
         from gateway import kanban_wake_defer as _defer
 
         home_cache: _hr.HomeCache = getattr(self, "_kanban_home_cache", None) or _hr.HomeCache()
@@ -2226,8 +2217,10 @@ class GatewayKanbanWatchersMixin:
         _GC_INTERVAL_SECONDS = 3600.0
         _gc_next_at = 0.0  # 0 → sweep on the first tick after startup
 
-        while self._running:
+        _waiting: list = []  # what is left of a tick after one of its deliveries raised
+        while self._running or _waiting:
             try:
+                deliveries, _waiting = _waiting, []
                 _gc_due = time.monotonic() >= _gc_next_at
                 _gc_retention_days = 30
                 if _gc_due:
@@ -2245,436 +2238,13 @@ class GatewayKanbanWatchersMixin:
                         _gc_retention_days = 30
 
                 def _collect():
-                    from hermes_cli.kanban_db_ioerr import note_board_ioerr
-
-                    deliveries: list[dict] = []
-                    # t_dcc4ed08: one memoised REST oracle per tick for the
-                    # landed-close-gate check on changes_requested events.
-                    from gateway import kanban_close_gate as _cg
-
-                    # kanban.notify_suppress (t_4c7da648), re-read per tick, per
-                    # OWNING profile: a multiplexing gateway serves several
-                    # profiles from this one loop and each subscription's owner
-                    # sets its own policy (Prism P1 dc5a880e1f16).
-                    _suppress_cfgs: dict[str, Any] = {}
-
-                    def _suppress_cfg_for(profile: Optional[str]):
-                        name = (profile or notifier_profile or "default").strip() or "default"
-                        if name not in _suppress_cfgs:
-                            home = None
-                            if getattr(getattr(self, "config", None), "multiplex_profiles", False):
-                                try:
-                                    from hermes_cli.profiles import get_profile_dir
-                                    home = get_profile_dir(name)
-                                except Exception:
-                                    home = None
-                            _suppress_cfgs[name] = _ns.resolve_config(home)
-                        return _suppress_cfgs[name]
-                    from hermes_cli import kanban_open_pr as _open_pr
-
-                    _cg_query = getattr(self, "_kanban_close_gate_query", None) or _open_pr.memo_query()
-                    from gateway import kanban_boomerang_wake as _ah
-                    from gateway import kanban_owner_wake as _ow
-
-                    _auto_on = _ah.enabled()
-
-                    _red_health = _ow.default_pr_health()
-                    _red_memo: dict = {}
-                    include_unowned = self._owns_kanban_dispatcher_lock()
-                    notifier_profiles = {notifier_profile}
-                    notifier_profiles.update(
-                        str(profile).strip()
-                        for profile in getattr(self, "_profile_adapters", {})
-                        if str(profile).strip()
+                    # One collector (gateway/kanban_watchers_notifier.py): the board here, or on its home when it is away.
+                    return _notifier_collect(
+                        self, _kb, notifier_profile=notifier_profile, gc_due=_gc_due,
+                        gc_retention_days=_gc_retention_days, home_cache=home_cache,
                     )
-                    active_platforms = live_platform_names(self)
-                    # Widen to every platform any secondary profile has live,
-                    # not just the default profile's. This is only a coarse
-                    # pre-filter to skip claiming events for subs nobody can
-                    # possibly deliver — the precise per-profile check (via
-                    # gateway/authz_mixin.py::_authorization_adapter, which
-                    # forbids default-profile fallback) still runs at delivery
-                    # time below, rewinding the claim if it resolves to None.
-                    # Without this, a subscription owned by a secondary
-                    # profile on a platform the DEFAULT profile never
-                    # connected (e.g. beta owns discord, default doesn't) was
-                    # dropped here before ever being claimed — no rewind
-                    # applies to an unclaimed event, so it silently never
-                    # retries.
-                    for _profile_adapter_map in getattr(self, "_profile_adapters", {}).values():
-                        active_platforms.update(
-                            getattr(platform, "value", str(platform)).lower()
-                            for platform in _profile_adapter_map.keys()
-                        )
-                    if not active_platforms:
-                        logger.debug("kanban notifier: no connected adapters; skipping tick")
-                        return deliveries
 
-                    # Enumerate every board on disk, but poll each resolved DB
-                    # path once. Multiple slugs can point at the same DB when
-                    # HERMES_KANBAN_DB pins the board path; without this guard
-                    # one gateway could collect the same subscription/event
-                    # more than once before advancing the cursor.
-                    try:
-                        boards = _kb.list_boards(include_archived=False)
-                    except Exception:
-                        boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
-                    seen_db_paths: set[str] = set()
-                    # The extent spans each loop BODY, not just the path
-                    # resolve: the body's `count_notify_subs(board=slug)` and
-                    # `connect(board=slug)` re-resolve internally and would
-                    # otherwise land outside it.
-                    for board_meta in _kb.enumerating_each(boards):
-                        slug = board_meta.get("slug") or _kb.DEFAULT_BOARD
-                        db_path = board_meta.get("db_path")
-                        try:
-                            resolved_db_path = str(Path(db_path).expanduser().resolve()) if db_path else str(_kb.kanban_db_path(slug).resolve())
-                        except Exception:
-                            resolved_db_path = f"slug:{slug}"
-                        if resolved_db_path in seen_db_paths:
-                            logger.debug(
-                                "kanban notifier: skipping duplicate board slug %s for DB %s",
-                                slug, resolved_db_path,
-                            )
-                            continue
-                        seen_db_paths.add(resolved_db_path)
-                        # Zero-subscription early exit: probe the board with a
-                        # cheap read-only connection BEFORE the writable
-                        # `connect()`. A board with no subscriptions has
-                        # nothing to notify, and the writable open (schema
-                        # init/migration on first open, WAL/-shm sidecars,
-                        # checkpoint traffic) is exactly the per-tick cost
-                        # this skip avoids.
-                        try:
-                            from hermes_cli import kanban_db_notify as _kbn
-                            if _kbn.count_notify_subs(
-                                board=slug,
-                                notifier_profiles=notifier_profiles,
-                                include_unowned=include_unowned,
-                            ) == 0:
-                                logger.debug(
-                                    "kanban notifier: board %s has no subscriptions owned by %s; skipping open",
-                                    slug, sorted(notifier_profiles),
-                                )
-                                continue
-                        except Exception as exc:
-                            logger.debug(
-                                "kanban notifier: read-only subscription probe failed "
-                                "for board %s (%s); falling back to writable open",
-                                slug, exc,
-                            )
-                        try:
-                            conn = _kb.connect(board=slug)
-                        except Exception as exc:
-                            logger.debug("kanban notifier: cannot open board %s: %s", slug, exc)
-                            note_board_ioerr(exc, where="notifier:connect", board=slug)
-                            continue
-                        try:
-                            if _gc_due:
-                                # Hourly (plus once at startup) stale-sub GC:
-                                # drop subscriptions for tasks that have been
-                                # ``done`` untouched past the retention
-                                # window. Best-effort — a failed sweep never
-                                # blocks delivery; the next hourly gate
-                                # retries it.
-                                try:
-                                    _purged = _kbn.purge_stale_done_notify_subs(
-                                        conn,
-                                        max_age_days=_gc_retention_days,
-                                    )
-                                    if _purged:
-                                        logger.info(
-                                            "kanban notifier: purged %d stale done-task subscription(s) on board %s (retention %dd)",
-                                            _purged, slug, _gc_retention_days,
-                                        )
-                                except Exception as _gc_exc:
-                                    logger.debug(
-                                        "kanban notifier: stale-sub GC failed for board %s: %s",
-                                        slug, _gc_exc,
-                                    )
-                            # `connect()` runs the schema + idempotent migration
-                            # on first open per process, so an explicit
-                            # `init_db()` here would be redundant. Worse:
-                            # `init_db()` deliberately busts the per-process
-                            # cache and re-runs the migration on a *second*
-                            # connection, which races the first and used to
-                            # log a benign but noisy `duplicate column name`
-                            # traceback (and intermittent "database is locked"
-                            # — issue #21378) on every gateway start against
-                            # a legacy DB. `_add_column_if_missing` now
-                            # tolerates that race, but we still skip the
-                            # redundant call to avoid the wasted work.
-                            subs = _kbn.list_notify_subs(
-                                conn,
-                                notifier_profiles=notifier_profiles,
-                                include_unowned=include_unowned,
-                            )
-                            if not subs:
-                                logger.debug("kanban notifier: board %s has no subscriptions", slug)
-                            for sub in subs:
-                                try:
-                                    owner_profile = sub.get("notifier_profile") or None
-                                    platform = (sub.get("platform") or "").lower()
-                                    if platform not in active_platforms:
-                                        logger.debug(
-                                            "kanban notifier: subscription for %s on %s skipped; adapter not connected",
-                                            sub.get("task_id"), platform or "<missing>",
-                                        )
-                                        continue
-                                    # Durable route check BEFORE claiming (upstream
-                                    # bdd7192bcf/5579fd5cdf): a served profile with no
-                                    # adapter of its own may still deliver through the
-                                    # primary bot (profile_routes-pinned chat, or an
-                                    # api_server session its own store owns); one that
-                                    # resolves to nothing is skipped unclaimed.
-                                    try:
-                                        _route_plat = _Platform(platform)
-                                    except ValueError:
-                                        _route_plat = None
-                                    if _route_plat is not None and _adapter_for_subscription(
-                                        self, _route_plat, sub, owner_profile or notifier_profile,
-                                    ) is None:
-                                        logger.debug(
-                                            "kanban notifier: subscription for %s owned by profile %s has no deliverable adapter on %s; skipping",
-                                            sub.get("task_id"), owner_profile or notifier_profile, platform,
-                                        )
-                                        continue
-                                    old_cursor, cursor, events = _kbn.claim_unseen_events_for_sub(
-                                        conn,
-                                        task_id=sub["task_id"],
-                                        platform=sub["platform"],
-                                        chat_id=sub["chat_id"],
-                                        thread_id=sub.get("thread_id") or "",
-                                        kinds=TERMINAL_KINDS,
-                                    )
-                                    if not events:
-                                        continue
-                                    task = _kb.get_task(conn, sub["task_id"])
-                                    # Ping carries the card's home so a session
-                                    # receiving a forwarded ping can tell whether
-                                    # the card is its own. Resolved here (worker
-                                    # thread), never on the event loop.
-                                    # t_808bc8e6: the same read also resolves the
-                                    # card's home CHAT, cached per card.
-                                    _home_sid = getattr(task, "session_id", None) if task else None
-                                    _home_row, home_res = home_cache.get(slug, sub["task_id"], _home_sid)
-                                    home_line = format_home_line(_home_sid, _home_row)
-                                    _self_ids = self_caused_event_ids(sub, events)
-                                    # t_4c7da648: redundant-notification filter. Decided
-                                    # here (worker thread; it reads task_comments) and
-                                    # applied at the send/wake sites below.
-                                    # Never on a sub whose ONLY delivery is the wake
-                                    # (delivery_mode='wake', or api_server's self-post):
-                                    # there is no chat echo to cut, and a delegated
-                                    # child's completion must still reach its parent
-                                    # (FleetReview d9c37a52d911).
-                                    suppressed: dict[int, str] = {}
-                                    _suppress_cfg = _suppress_cfg_for(owner_profile)
-                                    if _suppress_cfg.enabled and (
-                                        sub.get("delivery_mode") or "notify"
-                                    ) != "wake" and platform != "api_server" and any(
-                                        ev.kind in _suppress_cfg.kinds for ev in events
-                                    ):
-                                        # Home-side evidence (home session, its operator,
-                                        # its APPROVE) applies only when THIS subscription
-                                        # is the home chat (Prism P1 03f8b8156055).
-                                        _sub_is_home = _hr.same_chat(
-                                            getattr(home_res, "target", None), platform,
-                                            sub.get("chat_id"), sub.get("thread_id"),
-                                        )
-                                        _ctx = _ns.card_context(
-                                            conn, sub["task_id"], _home_sid,
-                                            (_home_row or {}).get("profile_name") or (sub.get("notifier_profile") or notifier_profile),
-                                        )
-                                        for _ev in events:
-                                            _red, _why = _ns.is_redundant(
-                                                _ev, _ctx, {"self_event_ids": _self_ids, "is_home": _sub_is_home},
-                                                _suppress_cfg,
-                                            )
-                                            if _red:
-                                                suppressed[_ev.id] = _why
-                                    close_gates: dict = {}
-                                    # t_68aa9e4a: events the card's own home session made (who acted, as
-                                    # recorded). No wake, no lifecycle-inbox item. Wake-only / api_server
-                                    # subs (the wake is the only delivery) keep today's routing.
-                                    # Kill switch: kanban.notify_suppress.enabled.
-                                    # Decision kinds only, and never a run the dispatcher wrote.
-                                    _home_on = bool(_home_sid) and _suppress_cfg.enabled and (
-                                        sub.get("delivery_mode") or "notify"
-                                    ) != "wake" and platform != "api_server"
-                                    _home_cand = [
-                                        _ev for _ev in events if _ns.is_home_actor(_ev, _home_sid)
-                                    ] if _home_on else []
-                                    _disp_runs = _ns.dispatcher_run_ids(conn, _home_cand) if _home_cand else ()
-                                    _home_echo = {
-                                        _ev.id for _ev in _home_cand
-                                        if _ns.is_home_actor(_ev, _home_sid, _disp_runs)
-                                    }
-                                    _home_noise: set = set()   # wake_noise ids set by the home-echo rule
-                                    for _ev in events:
-                                        if _ev.kind != "changes_requested":
-                                            continue
-                                        try:
-                                            _g = _cg.classify(_kb, conn, sub["task_id"], _ev, _cg_query)
-                                        except Exception as _cg_exc:
-                                            logger.debug("kanban notifier: close-gate read failed for %s: %s",
-                                                         sub["task_id"], _cg_exc)
-                                            _g = None
-                                        if _g:
-                                            close_gates[_ev.id] = _g
-                                    # t_b1d26df7: a red/dirty PR on a review_requested
-                                    # rides THIS wake, so the owner-wake does not send
-                                    # a second turn for the same event.
-                                    red_state: dict = {}
-                                    # S5 (t_4f6afb67): events whose WAKE carries no decision
-                                    # for the owner (ev.id -> reason). The line still posts;
-                                    # the wake is withheld and a notify_suppressed receipt
-                                    # lands on the card (kanban show lists it).
-                                    wake_noise: dict = {}
-                                    red_keys: dict = {}
-                                    _wake_mode = (sub.get("delivery_mode") or "notify") in ("notify+wake", "wake")
-                                    # notify+wake only: the line still posts, so the owner is
-                                    # told; a wake-only sub's wake IS the delivery (d9c37a52d911).
-                                    _s5 = ((sub.get("delivery_mode") or "notify") == "notify+wake"
-                                           and platform != "api_server"
-                                           and _suppress_cfg.enabled and _suppress_cfg.actionable_only)
-                                    _s5_home = _s5 and _hr.same_chat(
-                                        getattr(home_res, "target", None), platform,
-                                        sub.get("chat_id"), sub.get("thread_id"),
-                                    )
-                                    _red_seen = _ow.runner_state(self).red_seen if _s5 else {}
-                                    if _wake_mode:
-                                        for _ev in events:
-                                            # t_54f4fde6: a handback parked on the review-hold lane is no
-                                            # decision yet; the hand-off to the operator wakes it later.
-                                            if _ev.kind == "review_requested" and _kb.is_review_hold_assignee(
-                                                    (_ev.payload or {}).get("reviewer")):
-                                                wake_noise[_ev.id] = "review-hold"
-                                                continue
-                                            # t_fa08b93d: an operator-homed card has no home
-                                            # chat; the operator's own transition is still an echo.
-                                            if (_s5_home and _ns.is_own_echo(_ev, _home_sid, True)) or (
-                                                    _s5 and _ns.is_operator_own_echo(
-                                                        _ev, _home_sid,
-                                                        sub.get("notifier_profile") or notifier_profile)):
-                                                wake_noise[_ev.id] = _ns.REASON_OWN_ECHO
-                                                continue
-                                            # t_68aa9e4a: the card's home session made it, and the sub
-                                            # sits in another chat: no wake. A line-suppressed event has
-                                            # its receipt already and never wakes.
-                                            if _ev.id in _home_echo and _ev.id not in suppressed:
-                                                wake_noise[_ev.id] = _ns.REASON_OWN_ECHO
-                                                _home_noise.add(_ev.id)
-                                                continue
-                                            if _s5 and _ns.is_auto_route(_ev, _suppress_cfg):
-                                                wake_noise[_ev.id] = _ns.REASON_AUTO_ROUTE
-                                                continue
-                                            # t_26ebe71a: a gave_up / stuck run on a card approved at
-                                            # its head with a land in flight is the lander's, not news.
-                                            if _s5 and _ev.kind in _ow.STUCK_KINDS and getattr(
-                                                    task, "status", None) in ("review", "running"):
-                                                from hermes_cli import kanban_terminal_pending as _tp
-                                                if _tp.terminal_pending(conn, sub["task_id"]) is not None:
-                                                    wake_noise[_ev.id] = _tp.REASON
-                                                continue
-                                            if _ev.kind != "review_requested":
-                                                continue
-                                            try:
-                                                _verdict = _ow.handback_pr_verdict(
-                                                    _kb, conn, {"id": sub["task_id"], "result": getattr(task, "result", None)},
-                                                    _ev.payload, _ev.run_id, _red_health, _red_memo,
-                                                )
-                                            except Exception as _rs_exc:
-                                                # Unknown health: leave it to the owner-wake,
-                                                # which retries until GitHub answers.
-                                                logger.debug("kanban notifier: PR state for %s unread: %s",
-                                                             sub["task_id"], _rs_exc)
-                                                continue
-                                            if not _verdict["state"]:
-                                                continue
-                                            red_state[_ev.id] = _verdict["state"]
-                                            red_keys[_ev.id] = _verdict["keys"]
-                                            _why_red = _ns.red_handback_noise(
-                                                _verdict["keys"], _red_seen,
-                                            ) if _s5 else None
-                                            if _why_red:
-                                                wake_noise[_ev.id] = _why_red
-                                    # t_f3323c8a W8c: the children a completed close
-                                    # unblocked ride THIS wake too (owner-wake's
-                                    # last_blocker_done), one turn not two.
-                                    ready_state: dict = {}
-                                    if (sub.get("delivery_mode") or "notify") in ("notify+wake", "wake"):
-                                        for _ev in events:
-                                            if _ev.kind != "completed":
-                                                continue
-                                            try:
-                                                _kids = _ow.gated_ready_children(_kb, conn, sub["task_id"])
-                                            except Exception as _rc_exc:
-                                                logger.debug("kanban notifier: ready children of %s unread: %s",
-                                                             sub["task_id"], _rc_exc)
-                                                _kids = []
-                                            if _kids:
-                                                ready_state[_ev.id] = _kids
-                                                # t_68aa9e4a (Prism 2b14404c2794): the home's own close
-                                                # that made children ready still wakes, for the children
-                                                # ("arm or dispatch"); its inbox item stays out.
-                                                if _ev.id in _home_noise:
-                                                    wake_noise.pop(_ev.id, None)
-                                    # Boomerang v2 P3b (spec §5.5): events whose wake a
-                                    # boomerang-wake child takes instead. AFTER the suppressor;
-                                    # only while the stop file is absent (read every tick).
-                                    auto: dict = {}
-                                    if _auto_on and _wake_mode:
-                                        try:
-                                            auto = _ah.collect_candidates(
-                                                _kb, conn, slug, task, events,
-                                                skip=set(suppressed) | set(wake_noise),
-                                                pr_health=_red_health, memo=_red_memo,
-                                            )
-                                        except Exception as _ah_exc:
-                                            logger.warning("kanban notifier: boomerang-wake gate for %s failed "
-                                                           "(%s); surfacing", sub["task_id"], _ah_exc)
-                                            auto = {}
-                                    logger.debug(
-                                        "kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
-                                        len(events), sub["task_id"], slug, old_cursor, cursor,
-                                    )
-                                    deliveries.append({
-                                        "sub": sub,
-                                        "old_cursor": old_cursor,
-                                        "cursor": cursor,
-                                        "events": events,
-                                        "task": task,
-                                        "board": slug,
-                                        "home": home_line,
-                                        "home_res": home_res,
-                                        "close_gates": close_gates,
-                                        "red_state": red_state,
-                                        "red_keys": red_keys,
-                                        "wake_noise": wake_noise,
-                                        "ready_state": ready_state,
-                                        "self_event_ids": _self_ids,
-                                        "home_echo_ids": _home_echo,
-                                        "suppressed": suppressed,
-                                        **({"auto": auto} if auto else {}),
-                                    })
-                                except Exception as sub_exc:
-                                    # Isolate per-subscription failures so one
-                                    # bad subscription cannot block delivery for
-                                    # all other subscriptions in this tick.
-                                    logger.warning(
-                                        "kanban notifier: subscription for %s on board %s failed: %s",
-                                        sub.get("task_id"), slug, sub_exc,
-                                    )
-                                    note_board_ioerr(sub_exc, where="notifier:collect", board=slug, conn=conn)
-                        except Exception as exc:
-                            note_board_ioerr(exc, where="notifier:collect", board=slug, conn=conn)
-                            raise
-                        finally:
-                            conn.close()
-                    return deliveries
-
-                deliveries = await asyncio.to_thread(_collect)
+                deliveries = deliveries or await asyncio.to_thread(_collect)
                 lifecycle_channel = _resolve_lifecycle_channel() if deliveries else None
                 # t_0b3f66c2: chats where a session's own send-back posts no line.
                 _own_echo_muted = (
@@ -2703,7 +2273,7 @@ class GatewayKanbanWatchersMixin:
 
                 lane_dedupe.solo = _li.foreign_card
                 lane_dedupe.plan(deliveries)
-                for d in deliveries:
+                for d in _settle.each_delivery(deliveries):
                     sub = d["sub"]
                     task = d["task"]
                     board_slug = d.get("board")
@@ -2713,9 +2283,7 @@ class GatewayKanbanWatchersMixin:
                     except ValueError:
                         # Unknown platform string; skip and advance cursor so
                         # we don't replay forever.
-                        await _to_thread_process_service(
-                            self._kanban_advance, sub, d["cursor"], board_slug,
-                        )
+                        await _settle.settle(self, d)
                         continue
                     sub_profile = sub.get("notifier_profile") or ""
                     # Route via the SAME chokepoint the authorization path uses
@@ -2872,8 +2440,13 @@ class GatewayKanbanWatchersMixin:
                     _review_detail_by_ev: dict = {}
                     # Events whose passive line was confirmed delivered; only
                     # these may have their wake skipped as a self-echo.
-                    _sent_event_ids: set[int] = set()
+                    # Those an earlier try of this batch posted are in it.
+                    _batch = _settle.unfinished(self, d)
+                    _sent_event_ids = _batch.posted
                     for ev in d["events"]:
+                        d["at"] = ev.id
+                        if ev.id in _batch.given_up:
+                            continue
                         kind = ev.kind
                         lane_key = None
                         _fold = None  # t_dcc4ed08: operator-batch fold key for the digest
@@ -3153,6 +2726,8 @@ class GatewayKanbanWatchersMixin:
                             )
                         elif ev.id in _alerts_ids:
                             continue  # t_5763e008: the wake into the #alerts home is the delivery
+                        if ev.id in _sent_event_ids:
+                            continue  # posted by an earlier try that was put back
                         # Handoff artifacts upload only beside a line posted
                         # NOW to a conversation (subscriber chat or an
                         # immediate home line). A log-channel line or a held
@@ -3162,8 +2737,8 @@ class GatewayKanbanWatchersMixin:
                         _art_upload = False
                         if kind in ("completed", "review_requested"):
                             try:
-                                _art_paths = self._kanban_artifact_paths(
-                                    send_adapter, getattr(ev, "payload", None), task,
+                                _art_paths = await asyncio.to_thread(
+                                    self._kanban_artifact_paths, send_adapter, getattr(ev, "payload", None), task,
                                 )
                             except Exception as art_exc:
                                 logger.debug(
@@ -3372,35 +2947,15 @@ class GatewayKanbanWatchersMixin:
                                 # Reset the failure counter on success.
                                 sub_fail_counts.pop(sub_key, None)
                         except Exception as exc:
-                            fails = sub_fail_counts.get(sub_key, 0) + 1
-                            sub_fail_counts[sub_key] = fails
-                            logger.warning(
-                                "kanban notifier: send failed for %s on %s "
-                                "(attempt %d/%d): %s",
-                                sub["task_id"], platform_str, fails,
-                                MAX_SEND_FAILURES, exc,
-                            )
-                            if fails >= MAX_SEND_FAILURES or _target_gone:
-                                logger.warning(
-                                    "kanban notifier: dropping subscription "
-                                    "%s on %s after %d consecutive send failures",
-                                    sub["task_id"], platform_str, fails,
-                                )
-                                await _to_thread_process_service(self._kanban_unsub, sub, board_slug)
-                                sub_fail_counts.pop(sub_key, None)
-                            else:
-                                await _to_thread_process_service(
-                                    self._kanban_rewind,
-                                    sub,
-                                    d["cursor"],
-                                    d.get("old_cursor", 0),
-                                    board_slug,
-                                )
-                            # Rewind the pre-send claim on transient failure so
-                            # a later tick can retry. After too many failures,
+                            # Put back so a later tick can retry. After too many failures,
                             # dropping the subscription is the terminal action.
+                            await _settle.delivery_failed(
+                                self, d, f"send failed for {sub['task_id']} on {platform_str}", exc,
+                                noun="send failures", gone=_target_gone,
+                            )
                             break
                     else:
+                        d["at"] = None
                         # All text pings delivered (or intentionally skipped
                         # for non-push adapters, whose delivery is the wake
                         # self-post below). Whether the cursor may advance now
@@ -3649,17 +3204,13 @@ class GatewayKanbanWatchersMixin:
                             except OSError as _persist_exc:
                                 # The deferred wake is not durable: do not
                                 # acknowledge the events. Rewind the claim so
-                                # the next tick retries; the passive line may
-                                # post again, which beats a lost wake.
+                                # the next tick retries.
                                 logger.warning(
                                     "kanban wake deferred for %s on %s/%s not persisted (%s); "
                                     "claim rewound for retry",
                                     sub["task_id"], platform_str, sub["chat_id"], _persist_exc,
                                 )
-                                await _to_thread_process_service(
-                                    self._kanban_rewind, sub, d["cursor"],
-                                    d.get("old_cursor", 0), board_slug,
-                                )
+                                await _settle.put_back(self, d)
                                 continue
                             _wake_kinds = set()
 
@@ -3690,33 +3241,11 @@ class GatewayKanbanWatchersMixin:
                                 )
                                 sub_fail_counts.pop(sub_key, None)
                             except Exception as _wk_err:
-                                fails = sub_fail_counts.get(sub_key, 0) + 1
-                                sub_fail_counts[sub_key] = fails
-                                logger.warning(
-                                    "kanban notifier: wake self-post failed "
-                                    "for %s (attempt %d/%d): %s",
-                                    sub["task_id"], fails,
-                                    MAX_SEND_FAILURES, _wk_err, exc_info=True,
+                                # Put back so the next tick retries it: the event is NOT lost.
+                                await _settle.delivery_failed(
+                                    self, d, f"wake self-post failed for {sub['task_id']}", _wk_err,
+                                    noun="wake failures", exc_info=True,
                                 )
-                                if fails >= MAX_SEND_FAILURES:
-                                    logger.warning(
-                                        "kanban notifier: dropping subscription "
-                                        "%s on %s after %d consecutive wake failures",
-                                        sub["task_id"], platform_str, fails,
-                                    )
-                                    await _to_thread_process_service(self._kanban_unsub, sub, board_slug)
-                                    sub_fail_counts.pop(sub_key, None)
-                                else:
-                                    # Rewind the pre-send claim so the next
-                                    # tick retries the self-post — the event
-                                    # is NOT lost.
-                                    await _to_thread_process_service(
-                                        self._kanban_rewind,
-                                        sub,
-                                        d["cursor"],
-                                        d.get("old_cursor", 0),
-                                        board_slug,
-                                    )
                                 continue
 
                         async def _push_wake() -> None:
@@ -3807,33 +3336,11 @@ class GatewayKanbanWatchersMixin:
                                 await _push_wake()
                                 sub_fail_counts.pop(sub_key, None)
                             except Exception as _wk_err:
-                                fails = sub_fail_counts.get(sub_key, 0) + 1
-                                sub_fail_counts[sub_key] = fails
-                                logger.warning(
-                                    "kanban notifier: wake-only delivery failed "
-                                    "for %s (attempt %d/%d): %s",
-                                    sub["task_id"], fails,
-                                    MAX_SEND_FAILURES, _wk_err, exc_info=True,
+                                # Put back so the next tick retries it: the event is NOT lost.
+                                await _settle.delivery_failed(
+                                    self, d, f"wake-only delivery failed for {sub['task_id']}", _wk_err,
+                                    noun="wake failures", exc_info=True,
                                 )
-                                if fails >= MAX_SEND_FAILURES:
-                                    logger.warning(
-                                        "kanban notifier: dropping subscription "
-                                        "%s on %s after %d consecutive wake failures",
-                                        sub["task_id"], platform_str, fails,
-                                    )
-                                    await _to_thread_process_service(self._kanban_unsub, sub, board_slug)
-                                    sub_fail_counts.pop(sub_key, None)
-                                else:
-                                    # Rewind the pre-send claim so the next
-                                    # tick retries the wake — the event is
-                                    # NOT lost.
-                                    await _to_thread_process_service(
-                                        self._kanban_rewind,
-                                        sub,
-                                        d["cursor"],
-                                        d.get("old_cursor", 0),
-                                        board_slug,
-                                    )
                                 continue
 
                         # Delivery complete (text ping for push adapters, wake
@@ -3841,9 +3348,7 @@ class GatewayKanbanWatchersMixin:
                         # push subs): advance cursor. The cursor is the dedup
                         # mechanism — it prevents re-delivery of the same
                         # event on subsequent ticks.
-                        await _to_thread_process_service(
-                            self._kanban_advance, sub, d["cursor"], board_slug,
-                        )
+                        await _settle.settle(self, d)
                         if not _is_push_adapter:
                             # Nothing left to deliver on this path (the wake,
                             # if any, already succeeded above).
@@ -3875,7 +3380,9 @@ class GatewayKanbanWatchersMixin:
                                 self._kanban_unsub, sub, board_slug,
                             )
             except Exception as exc:
-                logger.warning("kanban notifier tick failed: %s", exc)
+                _waiting = await _settle.after_exception(self, deliveries, exc)
+                if _waiting:
+                    continue
             if len(lifecycle_digest):
                 try:
                     await lifecycle_digest.flush(time.time())
@@ -3931,28 +3438,8 @@ class GatewayKanbanWatchersMixin:
 
     def _kanban_sub_op(self, board: Optional[str], op: str, sub: dict, **extra: Any) -> None:
         """Sync helper (runs in to_thread): call ``kanban_db_notify.<op>`` for one subscription on its board."""
-        from hermes_cli import kanban_db as _kb
-        from hermes_cli import kanban_db_connect as _kbc
-        from hermes_cli import kanban_db_notify as _kbn
-        from hermes_cli.kanban_db_ioerr import note_board_ioerr
-        # Cursor writes are machine flow: the sub's board slug must resolve
-        # through the env pin on a dispatcher-pinned box (same as the notifier
-        # tick), or advance/rewind land on a per-slug DB the notifier never
-        # reads and cursors silently reset.
-        with _kb.pin_first_board_resolution():
-            conn = None
-            try:
-                conn = _kbc.connect(board=board)
-                getattr(_kbn, op)(
-                    conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
-                    thread_id=sub.get("thread_id") or "", **extra,
-                )
-            except Exception as exc:
-                note_board_ioerr(exc, where=f"notifier:{op}", board=board, conn=conn)
-                raise
-            finally:
-                if conn is not None:
-                    conn.close()
+        from gateway.kanban_watchers_notifier import sub_op
+        sub_op(board, op, sub, **extra)
 
     def _kanban_advance(self, sub: dict, cursor: int, board: Optional[str] = None) -> None:
         self._kanban_sub_op(board, "advance_notify_cursor", sub, new_cursor=cursor)
@@ -4005,38 +3492,17 @@ class GatewayKanbanWatchersMixin:
         Sources, in priority order: ``event_payload['artifacts']``,
         ``event_payload['summary']``, then ``task.result`` (legacy). Paths are
         deduplicated, missing files are skipped (may be mentioned for
-        reference only), and upload errors are logged, never raised.
+        reference only), and a file that does not arrive is reported in
+        the chat, never raised (``kanban_artifact_delivery``).
         ``paths`` (from ``_kanban_artifact_paths``) skips the scan.
         """
         candidates = (
             list(paths) if paths is not None
-            else self._kanban_artifact_paths(adapter, event_payload, task)
+            else await asyncio.to_thread(self._kanban_artifact_paths, adapter, event_payload, task)
         )
-        if not candidates:
-            return
-
-        from urllib.parse import quote as _quote
-        from gateway.platforms.docker_media_paths import stage_docker_media
-
-        async with contextlib.AsyncExitStack() as cleanup:
-            _, candidates = await stage_docker_media([], candidates, cleanup)
-            # Images ride one send_multiple_images call (batch uploads on Signal/Slack).
-            image_paths = [p for p in candidates if Path(p).suffix.lower() in _IMAGE_EXTS]
-            other_paths = [p for p in candidates if Path(p).suffix.lower() not in _IMAGE_EXTS]
-            if image_paths:
-                try:
-                    batch = [(f"file://{_quote(p)}", "") for p in image_paths]
-                    await adapter.send_multiple_images(chat_id=chat_id, images=batch, metadata=metadata)
-                except Exception as exc:
-                    logger.warning("kanban notifier: image batch upload failed: %s", exc)
-            for path in other_paths:
-                try:
-                    if Path(path).suffix.lower() in _VIDEO_EXTS:
-                        await adapter.send_video(chat_id=chat_id, video_path=path, metadata=metadata)
-                    else:
-                        await adapter.send_document(chat_id=chat_id, file_path=path, metadata=metadata)
-                except Exception as exc:
-                    logger.warning("kanban notifier: artifact upload (%s) failed: %s", path, exc)
+        if candidates:
+            await deliver_artifacts(adapter, chat_id=chat_id, metadata=metadata, paths=candidates,
+                                    task_id=getattr(task, "id", None) or "card")
 
     async def _kanban_dispatcher_watcher(self) -> None:
         """Own leadership until the watcher and any in-flight service work exit."""

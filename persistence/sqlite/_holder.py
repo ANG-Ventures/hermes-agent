@@ -467,7 +467,7 @@ class StoreHolder:
         self._db_file_identity: Optional[tuple] = None
         self._db_file_application_id: int = 0
         self._db_sidecar_identity: dict[str, tuple] = {}
-        self._db_replaced = self._db_wal_generation_lost = False
+        self._db_replaced = self._db_wal_generation_lost = self.moved_when_imported = False  # the last: a unit's own store
         # Durable capture of a lost WAL generation (see _capture_retired_generation): once per handle.
         self._retired_generation_capture: Optional[Path] = None
         self._retired_capture_lock = threading.Lock()
@@ -1131,10 +1131,8 @@ class StoreHolder:
         compression_deadline: Optional[float] = None  # set on the first compression-busy collision
         # One retry for SQLITE_IOERR raised by BEGIN IMMEDIATE itself (callback not run: nothing
         # replayed). Once fn has started, an IOERR leaves settlement unknown and must propagate.
-        # The callback has not run at that point, so there is no durable effect to replay and the retry is
-        # exactly-once safe (#99502's contract). Once the callback starts, an IOERR leaves the write's
-        # settlement unknown and must propagate — this helper owns non-idempotent transcript/counter
-        # mutations, not just idempotent UPSERTs.
+        # So the retry is exactly-once safe (#99502's contract): this helper owns non-idempotent
+        # transcript/counter mutations, not just idempotent UPSERTs.
         ioerr_begin_retried = False
         lock_wait_warned = False
         waiter_attributed = False  # one waiter-side holder line per write (t_7fe48f0b)
@@ -1171,6 +1169,8 @@ class StoreHolder:
                         exec_started = time.monotonic()
                         result = fn(conn)
                         hold_committing(hold)  # a long hold then says callback vs commit I/O
+                        if self.moved_when_imported and self._db_file_was_replaced():  # since the check before BEGIN
+                            self._halt_if_db_generation_changed()
                         commit_started = time.monotonic()
                         conn.commit()
                         if timings is not None:

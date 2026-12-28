@@ -114,6 +114,9 @@ gateway:
     active_ago: " · active {seconds}s ago"
   approve:
     no_pending: "No pending command to approve."
+    restart_other_target: "⛔ Not approved: this restarts only this gateway, and your message names something else. Send /approve alone to restart this one."
+    restart_already_used: "⛔ Not approved: that /approve message was already used. One approval covers one restart. Send a new /approve to restart again."
+    restart_unrecorded: "⛔ Not approved: the approval could not be recorded, so it could count twice. Check the gateway's disk, then send /approve again."
     once_singular: "✅ Command approved. The agent is resuming..."
     once_plural: "✅ Commands approved ({count} commands). The agent is resuming..."
     session_singular: "✅ Command approved (pattern approved for this session). The agent is resuming..."
@@ -1425,6 +1428,7 @@ platform:
         arg_name: "Which skill to run"
         arg_args: "Optional arguments for the skill"
         unknown: "Unknown skill: `{name}`. Start typing for autocomplete suggestions."
+        loading: "The skill list is still loading. Try `{name}` again in a moment."
       auto_args_description: "Arguments: {args_hint}"
       auto_description_fallback: "Run /{name}"
     forum:
