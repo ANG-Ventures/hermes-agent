@@ -46,7 +46,7 @@ from cron.jobs_normalize import (
     _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
 from cron import jobs_time
-from cron.script_findings import failure_key, persisted_error
+from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
 from cron import extra_fire, jobs_error_text, run_outcome, store_health
@@ -5851,18 +5851,17 @@ def note_fire_forward_failure(job_id: str, detail: str) -> bool:
     return _with_job(job_id, apply, False)
 
 
-# hermes-home's house DEFERRED rc (scripts/lib/cron_exit_contract.py DEFERRED_RC), as the script
-# runner renders it (cron/scheduler_script.py "Script exited with code N").
-_DEFERRED_EXIT_RE = re.compile(r"^Script exited with code 76\b")
+def running_outcome(job: dict[str, Any], error: Optional[str]) -> Optional[run_outcome.RunOutcome]:
+    """The outcome of *job*'s run in progress, which failed with *error*; outside a run, *error* parsed."""
+    run_outcome.stamp_job(run := {"id": job.get("id")})
+    return run_outcome.from_row(run.get("last_outcome"), error)
 
 
-def is_deferred_exit(error: Optional[str]) -> bool:
+def is_deferred_exit(error: Optional[str], outcome: Optional[run_outcome.RunOutcome] = None) -> bool:
     """True when *error* is the script runner's rc 76 (house DEFERRED: the job did not run).
     One rule for the run record (last_status "deferred") and the failure pager (no page)."""
-    return bool(_DEFERRED_EXIT_RE.match(error or ""))
-
-
-_SCRIPT_RC_RE = re.compile(r"^Script exited with code (\d+)\b")
+    exited = script_exit(error, outcome)
+    return exited is not None and exited.exit_code == run_outcome.DEFERRED_RC
 
 
 def is_declared_findings_exit(job: dict[str, Any], error: Optional[str]) -> bool:
@@ -5870,13 +5869,9 @@ def is_declared_findings_exit(job: dict[str, Any], error: Optional[str]) -> bool
     the job found something AND paged it itself (hermes-home scripts/lib/cron_signal_exits.py, written
     into the row by cron-dashboard-refresh). Not a failure for the streak or the failure lane
     (t_ad5e6f81). 1 (any traceback), 2 (blind) and 76 never count; a traceback never counts."""
-    m = _SCRIPT_RC_RE.match(error or "")
-    if not (m and job.get("no_agent")) or "Traceback (most recent call last)" in (error or ""):
-        return False
-    declared = job.get("findings_rc")
-    declared = declared if isinstance(declared, list) else [declared]
-    codes = {c for c in declared if isinstance(c, int) and not isinstance(c, bool)} - {0, 1, 2, 76}
-    return int(m.group(1)) in codes
+    exited = script_exit(error, running_outcome(job, error)) if job.get("no_agent") else None
+    return exited is not None and run_outcome.from_exit(
+        exited.exit_code or 0, error or "", "", findings_rc=job.get("findings_rc")).kind == "findings"
 
 
 def _record_run_outcome(
@@ -5891,7 +5886,9 @@ def _record_run_outcome(
     """
     job["last_run_at"] = now
     job["last_run_silent"] = bool(silent)
+    last_outcome = run_outcome.from_row(job.get("last_outcome"), job.get("last_error"))
     run_outcome.stamp_job(job)
+    outcome = run_outcome.from_row(job.get("last_outcome"), error)
     job.pop("manual_run_at", None)
     job.pop("manual_run_restore_at", None)
     # The transient manual-run context is single-fire: the run that just completed consumed it.
@@ -5900,20 +5897,21 @@ def _record_run_outcome(
     # rc 76 is the house DEFERRED exit (hermes-home scripts/lib/cron_exit_contract.py DEFERRED_RC:
     # host in its other OS / outside its window). The job did not run, so it is neither a failure nor a
     # success: last_status "deferred", failure_streak left where it was (t_5c58441f).
-    deferred = not success and status is None and is_deferred_exit(error)
+    deferred = not success and status is None and is_deferred_exit(error, outcome)
     cancelled = status == "cancelled"  # an operator stop is not a failure
     # Consecutive failures carrying the same error (failure_key: the FINDINGS when printed, t_c7381202) — read (before this write) by
     # the scheduler's repeated-error page gate, which pages a stuck no_agent job once instead
     # of per tick (t_04822736). Any success or changed error resets.
     if success or not error or deferred or cancelled:
         job["error_repeat_streak"] = 0
-    elif job.get("last_status") == "error" and failure_key(job.get("last_error")) == failure_key(error):
+    elif job.get("last_status") == "error" and (
+            failure_key(job.get("last_error"), last_outcome) == failure_key(error, outcome)):
         job["error_repeat_streak"] = int(job.get("error_repeat_streak") or 0) + 1
     else:
         job["error_repeat_streak"] = 1
     job["last_status"] = status or ("deferred" if deferred else (
         "error" if not success else ("delivery_failed" if delivery_failed else "ok")))
-    job["last_error"] = None if success or cancelled else persisted_error(error)
+    job["last_error"] = None if success or cancelled else persisted_error(error, outcome)
     if success:
         # Healthy run: drop the alert-once dedup markers so a FUTURE break re-alerts, and clear
         # the forward-failure stamp so it only describes CURRENT auto-fire health.
@@ -5932,7 +5930,7 @@ def _record_run_outcome(
         # failure_streak, erasing the only job-level trace that a run ever failed, so a monitor
         # sampling jobs.json sees a permanently green job. last_failure survives success (latest
         # failure wins); the recency window is the consumer's call.
-        job["last_failure"] = {"at": now, "detail": persisted_error(error) or (status or "run failed")}
+        job["last_failure"] = {"at": now, "detail": persisted_error(error, outcome) or (status or "run failed")}
     if delivery_failed or not (silent or status == "delivery_queued"):  # no send finished yet
         job["last_delivery_error"] = jobs_error_text.sanitize_persisted_error(delivery_error)
     # Clear both claims: the run is over, so the job is claimable again.
