@@ -17,6 +17,7 @@ from __future__ import annotations
 import inspect
 import logging
 import sqlite3
+import sys
 import threading
 import weakref
 from pathlib import Path
@@ -24,7 +25,38 @@ from typing import Any, Dict
 
 from .sqlite_util import connect_read
 
+try:
+    from agent import execution as _execution
+except ImportError:  # an older host, or none: only the frame walk below can tell who is calling
+    _execution = None
+
 logger = logging.getLogger(__name__)
+
+
+# --- Who is calling, from the host's execution record -----------------------
+#
+# The record names a delegate child, not the agent object, so the frame walks below stay. They give the generation
+# token (it belongs to an agent object), the session id of a child that rotated since it was entered, and a background
+# review: that one runs under the kind of the turn it reviews, so any kind but ``delegate_child`` proves nothing.
+_FRAME_LIMIT = 32
+
+
+def _delegate_child() -> "tuple[str, str] | None":
+    """``(session_id, parent session_id)`` of the delegate child that runs this code, ``None`` outside one. Either is
+    ``""`` when the record does not know it."""
+    if _execution is None:
+        return None
+    now = _execution.current()
+    if now.kind != "delegate_child":
+        return None
+    # ``parent_id`` is an execution's id; the session is on that execution.
+    parents = [entry.session_id for entry in _execution.lineage() if entry.execution_id == now.parent_id]
+    return now.session_id, parents[-1] if parents else ""
+
+
+def _frame_limit(child: "tuple[str, str] | None") -> int:
+    """How far to look for the calling agent: all the way when the record says it is a child."""
+    return _FRAME_LIMIT if child is None else sys.maxsize
 
 
 # --- Explicit subagent lineage (WS5.7) --------------------------------------
@@ -565,10 +597,11 @@ class AuxiliarySessionMixin:
         *,
         refresh_retired: bool = False,
     ) -> int:
+        limit = _frame_limit(_delegate_child())
         frame = inspect.currentframe()
         try:
             frame = frame.f_back if frame is not None else None
-            for _ in range(32):
+            for _ in range(limit):
                 if frame is None:
                     return 0
                 caller_self = frame.f_locals.get("self")
@@ -606,12 +639,13 @@ class AuxiliarySessionMixin:
             )
             if explicit_parent:
                 return explicit_parent
+        child = _delegate_child()
         frame = inspect.currentframe()
         try:
             frame = frame.f_back if frame is not None else None
-            for _ in range(32):
+            for _ in range(_frame_limit(child)):
                 if frame is None:
-                    return ""
+                    break
                 caller_self = frame.f_locals.get("self")
                 if require_auxiliary_frame and not self._caller_is_auxiliary_agent_frame(caller_self):
                     frame = frame.f_back
@@ -625,6 +659,9 @@ class AuxiliarySessionMixin:
                 frame = frame.f_back
         finally:
             del frame
+        # No such agent on this thread's stack.
+        if child is not None and child[0] and (not target_session_id or child[0] == target_session_id):
+            return child[1]
         return ""
 
     def _in_process_auxiliary_session_id_from_stack(self) -> str:
@@ -632,28 +669,36 @@ class AuxiliarySessionMixin:
         lineage_ids = self._known_auxiliary_lineage_session_ids()
         if not active_ids and not lineage_ids and not self._session_id:
             return ""
+
+        def is_known(session_id: str, parent_id: str) -> bool:
+            return bool(session_id and parent_id) and (
+                session_id in active_ids
+                or session_id in lineage_ids
+                or parent_id == self._session_id
+                or parent_id in lineage_ids
+            )
+
+        child = _delegate_child()
         frame = inspect.currentframe()
         try:
             frame = frame.f_back if frame is not None else None
-            for _ in range(32):
+            for _ in range(_frame_limit(child)):
                 if frame is None:
-                    return ""
+                    break
                 caller_self = frame.f_locals.get("self")
                 if not self._caller_is_auxiliary_agent_frame(caller_self):
                     frame = frame.f_back
                     continue
                 session_id = str(getattr(caller_self, "session_id", "") or "")
                 parent_id = str(getattr(caller_self, "_parent_session_id", "") or "")
-                if session_id and parent_id and (
-                    session_id in active_ids
-                    or session_id in lineage_ids
-                    or parent_id == self._session_id
-                    or parent_id in lineage_ids
-                ):
+                if is_known(session_id, parent_id):
                     return session_id
                 frame = frame.f_back
         finally:
             del frame
+        # No such agent on this thread's stack.
+        if child is not None and is_known(*child):
+            return child[0]
         return ""
 
     def _is_live_auxiliary_child_session(
