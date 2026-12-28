@@ -31,6 +31,7 @@ IDLE_SECONDS = 2.0
 def _answer(monkeypatch, before=lambda _prompt: None):
     """Every provider call answers with a short summary, after ``before(prompt)``."""
     def call_llm(**kw):
+        kw.get("route_info", {}).update(provider="lane", model="summarizer")  # as call_llm does before it sends
         before(kw["messages"][0]["content"])
         message = SimpleNamespace(content="a finished summary")
         return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")])
@@ -150,18 +151,29 @@ def test_silence_around_the_summary_call_is_not_the_models(engine, monkeypatch):
     assert "own step 'prepare summary'" in warnings[0]
 
 
-def test_silent_summary_call_still_blames_the_model_and_retries(engine, monkeypatch):
+def _skips(caplog):
+    return [r.getMessage() for r in caplog.records if "stall retry skipped" in r.getMessage()]
+
+
+def test_silent_summary_call_blames_the_model_and_is_not_asked_again(engine, monkeypatch, caplog):
+    """LCM does not read the route a retry pins, so the retry would ask the silent route again (t_5f4f39ef)."""
     release = threading.Event()
-    _answer(monkeypatch, lambda _prompt: release.wait(10))
+    asked = []
+    _answer(monkeypatch, lambda prompt: asked.append(prompt) or release.wait(10))
+    messages = _messages()
     try:
-        _result, attempts, warnings = _compress(engine, _messages(), monkeypatch)
+        (result, prompt), attempts, warnings = _compress(engine, messages, monkeypatch)
+        assert (len(asked), len(attempts)) == (1, 1)
     finally:
         release.set()
-    assert len(attempts) == 3
+    assert result is messages and prompt == "kept"
     assert "no output from the summary model" in warnings[0]
+    [skip] = _skips(caplog)
+    assert "t_5f4f39ef" in skip and "engine=lcm" in skip and "stalled route=lane/summarizer" in skip
 
 
 def test_retry_that_got_its_summary_and_then_stalled_is_the_last_one(engine, monkeypatch):
+    engine.reads_pinned_summary_route = True  # the retry loop's own rule, for an engine that is retried
     release = threading.Event()
     _silent_once(monkeypatch, release, lambda _prompt: True)
     monkeypatch.setattr(engine, "_maybe_condense", lambda **_kw: release.wait(10))
@@ -186,7 +198,7 @@ def _silent_once(monkeypatch, release, is_silent):
     return silent
 
 
-def test_silent_condensation_model_is_retried(engine, monkeypatch):
+def test_silent_condensation_model_is_named_as_the_stall(engine, monkeypatch, caplog):
     for n in range(3):
         engine._dag.add_node(SummaryNode(session_id="s1", depth=0, summary=f"older {n}", token_count=5,
                                          source_token_count=50, source_ids=[], source_type="messages", created_at=1.0))
@@ -196,10 +208,11 @@ def test_silent_condensation_model_is_retried(engine, monkeypatch):
         (_result, prompt), attempts, warnings = _compress(engine, _messages(), monkeypatch)
     finally:
         release.set()
-    assert (silent, prompt, len(attempts), warnings) == ([True], "compacted", 2, [])
+    assert (silent, prompt, len(attempts)) == ([True], "kept", 1)
+    assert "no output from the summary model" in warnings[0] and len(_skips(caplog)) == 1
 
 
-def test_silent_model_in_a_later_leaf_pass_is_retried(engine, monkeypatch):
+def test_silent_model_in_a_later_leaf_pass_is_named_as_the_stall(engine, monkeypatch, caplog):
     engine._config.dynamic_leaf_chunk_enabled = True
     engine._config.dynamic_leaf_chunk_max = 1000
     engine.threshold_tokens = 1
@@ -210,4 +223,5 @@ def test_silent_model_in_a_later_leaf_pass_is_retried(engine, monkeypatch):
         (_result, prompt), attempts, warnings = _compress(engine, _messages(), monkeypatch)
     finally:
         release.set()
-    assert (silent, prompt, len(attempts), warnings) == ([True], "compacted", 2, [])
+    assert (silent, prompt, len(attempts)) == ([True], "kept", 1)
+    assert "no output from the summary model" in warnings[0] and len(_skips(caplog)) == 1

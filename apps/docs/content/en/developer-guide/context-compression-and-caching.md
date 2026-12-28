@@ -82,6 +82,11 @@ that needs no model still runs when the request is above the model's window or a
 summary already timed out in this session. An attempt of a second or more logs the wall and CPU time of each step in one
 `PHASE=compression_stages` line.
 
+The retry also needs an engine that reads the pinned route. A context engine that
+does not (`reads_pinned_summary_route = False`, the default for plugin engines,
+LCM included) is not run again: the retry would ask the route that just stalled.
+One warning, `Compression stall retry skipped`, names the engine and that route.
+
 If no eligible route exists or the bounded retry fails, compression is skipped
 without replacing the original context. `/stop` does not start a fallback, and
 the cancelled primary attempt cannot commit after the fallback succeeds.

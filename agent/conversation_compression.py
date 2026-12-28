@@ -53,7 +53,7 @@ from agent.native_manual_compaction import has_new_native_compaction_checkpoint,
 from agent.turn_identity_projection import compress_keeping_turn, publish_selected_candidate, record_selection
 from agent.conversation_compression_deadline import (
     CompressionClock, HostStages, _prior_timeout_failures, compression_attempt_stalled, request_exceeds_model_window,
-    resolve_context_compression_timeouts,
+    resolve_context_compression_timeouts, skips_stall_retry,
 )
 from agent.conversation_compression_scaffolding import (
     _SYNTHETIC_USER_FLAGS, _message_text, _strip_stale_todo_snapshot, _strip_stale_todo_snapshot_from_row,
@@ -952,7 +952,7 @@ def _retry_compression_on_fallback_chain(
     on_commit_overrun: Optional[Callable[[float, float], None]] = None,
     on_timeout_cause: Optional[Callable[[bool, bool], None]] = None, telemetry_agent: Any = None,
     new_fence: Optional[Callable[[], CompressionCommitFence]] = None, escalate_deterministic: bool = False,
-    hard_deadline_monotonic: Optional[float] = None, stalled_step: str = "",
+    hard_deadline_monotonic: Optional[float] = None, stalled_step: str = "", stalled_fence: Optional[CompressionCommitFence] = None,
 ) -> Optional[tuple[list, str]]:
     """Re-run an aborted compression with the summary route pinned: once on the configured chain entry,
     then — when ``escalate_deterministic`` (a stall backoff already burned one idle window this session,
@@ -976,7 +976,7 @@ def _retry_compression_on_fallback_chain(
     # An explicit stop is not a stalled route. The retry worker would abort on
     # the same event anyway, but starting one at all makes /stop look ignored.
     hard_cancel = getattr(telemetry_agent, "_hard_interrupt_requested", None)
-    if callable(getattr(hard_cancel, "is_set", None)) and hard_cancel.is_set():
+    if (callable(getattr(hard_cancel, "is_set", None)) and hard_cancel.is_set()) or skips_stall_retry(telemetry_agent, stalled_fence):
         return None
     retry_fences: list[CompressionCommitFence] = []
     for route in _stall_retry_routes(escalate_deterministic):
@@ -1328,10 +1328,9 @@ def run_compress_context_with_progress_timeout(
                 idle_timeout_seconds=unclamped_idle, total_ceiling_seconds=unclamped_ceiling,
                 # Prompt reading moves the fence deadline after the primary armed it.
                 precommit_deadline_monotonic=fence.deadline_monotonic or precommit_deadline_monotonic,
-                on_commit_overrun=on_commit_overrun,
-                on_timeout_cause=on_timeout_cause, telemetry_agent=telemetry_agent, new_fence=new_fence,
-                escalate_deterministic=escalate_deterministic, hard_deadline_monotonic=hard_deadline_monotonic,
-                stalled_step=fence.stalled_step,
+                on_commit_overrun=on_commit_overrun, on_timeout_cause=on_timeout_cause, telemetry_agent=telemetry_agent,
+                new_fence=new_fence, escalate_deterministic=escalate_deterministic,
+                hard_deadline_monotonic=hard_deadline_monotonic, stalled_step=fence.stalled_step, stalled_fence=fence,
             )
             if recovered is not None:
                 return recovered

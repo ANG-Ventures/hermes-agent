@@ -539,8 +539,10 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
     try:
         from agent.auxiliary_client import call_llm
         from agent.conversation_compression_deadline import waiting_for_summary_model
+        route_info: dict[str, str] = {}
         call_kwargs = {
             "task": "compression",
+            "route_info": route_info,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.3,
             "max_tokens": max_tokens,
@@ -558,7 +560,7 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             apply_lcm_model_route(call_kwargs, model)
         if timeout is not None:
             call_kwargs["timeout"] = timeout
-        with waiting_for_summary_model():
+        with waiting_for_summary_model(route_info):
             response = call_llm(**call_kwargs)
         refusal = _summary_refusal_reason(response, max_tokens)
         if refusal:

@@ -32,6 +32,8 @@ def accepts_keyword_argument(callable_obj: Any, name: str, *, explicit: bool = F
 
 
 class SummaryDispatchMixin:
+    reads_pinned_summary_route = True  # ContextEngine contract: the host may retry a stall on a pinned route
+
     def adopt_main_credential(self, agent: Any) -> None:
         """Point the compressor's main-route key at the key ``agent`` sends right now (#138469).
 
