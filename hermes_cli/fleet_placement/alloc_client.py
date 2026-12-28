@@ -425,12 +425,12 @@ def _allocd_slow(exc: BaseException, t0: float, op: str, consumer: str, *, root:
 _PUBLISHED_UNITS = {}
 
 
-def _unit_request(workload, host, unit_id, op, *, need_cpu=None, need_mem_gb=None,
+def _unit_request(workload, host, unit_id, op, *, need_cpu=None, need_mem_gb=None, ordered=None,
                   timeout=TIMEOUT_S, root: Optional[Path] = None):
     admission_demand = _sibling("admission_demand")
     body = {"schema": 1, "workload": workload, "host": host, "id": unit_id, "op": op}
     if op == "enqueue":
-        body.update(need_cpu=need_cpu, need_mem_gb=need_mem_gb)
+        body.update(need_cpu=need_cpu, need_mem_gb=need_mem_gb, **({} if ordered is None else {"ordered": ordered}))
     admission_demand.validate_door(body, admission_demand.load_priority(root=root))
     identity = f"{workload}@{host}"
     token = _token(identity, root=root)
@@ -480,10 +480,12 @@ def publish_queue(workload, host, queued, unit, *, unified, timeout=TIMEOUT_S, r
     return result
 
 
-def enqueue(workload, host, unit_id, need_cpu, need_mem_gb, *, timeout=TIMEOUT_S, root: Optional[Path] = None):
-    """Assert one globally unique per-attempt ID; repeat preserves server arrival."""
+def enqueue(workload, host, unit_id, need_cpu, need_mem_gb, *, ordered: Optional[bool] = None, timeout=TIMEOUT_S,
+            root: Optional[Path] = None):
+    """Assert one globally unique per-attempt ID; repeat preserves server arrival. ``ordered`` True: no later unit of
+    the workload starts while this one waits (admission_demand.unit_ordered). None = not said."""
     return _unit_request(workload, host, unit_id, "enqueue", need_cpu=need_cpu,
-                         need_mem_gb=need_mem_gb, timeout=timeout, root=root)
+                         need_mem_gb=need_mem_gb, ordered=ordered, timeout=timeout, root=root)
 
 
 def withdraw(workload, host, unit_id, *, timeout=TIMEOUT_S, root: Optional[Path] = None):
