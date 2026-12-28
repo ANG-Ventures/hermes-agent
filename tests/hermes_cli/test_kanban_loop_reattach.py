@@ -396,6 +396,12 @@ def test_a_stop_ends_the_loops_group_and_board_calls_are_not_retried(tmp_path):
 
 # -- after the exit receipt: the loop's last output is still owed --------------------------------------------------
 
+def _lock_free(tmp_path):
+    [lock] = (tmp_path / "host-home").rglob("loops/*/lock")
+    with open(lock, "rb") as held:
+        return not loop_attach.running(held.fileno())
+
+
 def _stop_left_over(tmp_path, fence):
     """End a loop a failing test left waiting on the host side."""
     subprocess.run(attach_argv(tmp_path / "loop.py", tmp_path / "host-home"), env=_host_env(), timeout=60,
@@ -1404,7 +1410,8 @@ def test_a_run_given_up_after_a_long_freeze_says_why_it_ended_and_where_its_last
     """)
 
     def connect():
-        away = procs and not ended.exists()                     # the freeze: no connection until the loop has ended
+        # The freeze: no connection until the loop has ended, and its supervisor, whose lock says so to the host.
+        away = procs and not (ended.exists() and _lock_free(tmp_path))
         argv = [sys.executable, "-c", "import sys; sys.exit(255)"] if away else attach_argv(script, tmp_path / "host-home")
         procs.append(subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=_host_env()))
         return procs[-1]
