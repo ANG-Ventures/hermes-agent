@@ -58,7 +58,8 @@ class _Shape:
 
 @dataclass(frozen=True)
 class _Pool:
-    name: str
+    name: str                                  # as its row spells it
+    lane: str                                  # as lane_of spells it: claude-bapr for a row named claude-baprs
     capabilities: frozenset[str]
 
 
@@ -81,6 +82,9 @@ class _Grammar:
         return _Shape(m["family"], family.modes[m["mode"]] if m["mode"] else None, m["host"],
                       None if m["harness"] == family.harness else m["harness"])
 
+    def spell(self, shape: _Shape, face: str) -> str:
+        return f"{self.prefix}{shape.family}{shape.mode or ''}{shape.host}{face}{shape.harness or ''}"
+
 
 _HOSTS: dict[str, Host] = {"p": "box", "l": "local"}
 # A seat number, or the letter name a usage-registry row gives its seat (claude-alx-s).
@@ -100,6 +104,7 @@ class _Home:
     table_read: Optional[dict[str, Any]] = None  # the table last compiled, good or bad
     table_good: bool = False                   # the table on disk now is the one ``grammar`` came from
     seats: Optional[dict[str, str]] = None     # the seat names ``generation`` last counted
+    ever_pools: set[str] = field(default_factory=set)  # every pool published or read from a good table, in both spellings; only grows
 
 
 _lock = threading.Lock()
@@ -192,7 +197,7 @@ def _compile(table: dict[str, Any]) -> _Grammar:
             raise ValueError(f"{row['name']!r} is a lane the usage registry has no field for")
         if shape in pools:
             raise ValueError(f"{row['name']!r} and {pools[shape].name!r} are one lane")
-        pools[shape] = _Pool(row["name"], _row_capabilities(row))
+        pools[shape] = _Pool(row["name"], grammar.spell(shape, m["face"]), _row_capabilities(row))
     return replace(grammar, pools=pools)
 
 
@@ -213,6 +218,7 @@ def _current_grammar(home: _Home) -> Optional[_Grammar]:
                     home.grammar, home.generation = fresh, _next_generation()
                 _warned.discard(what)
                 home.table_good = True
+                home.ever_pools.update(name for pool in fresh.pools.values() for name in (pool.name, pool.lane))
         return home.grammar
 
 
@@ -259,10 +265,9 @@ def _parse(grammar: _Grammar, name: str) -> Optional[LaneFacts]:
         return None
     family = grammar.families[shape.family]
     pool = grammar.pools.get(shape)
-    base = f"{grammar.prefix}{shape.family}{shape.mode or ''}{shape.host}{m['face']}{shape.harness or ''}"
     number = "" if seat is None else "-0" if seat == "local" else "-" + seat.removeprefix("sub-vps-")
     return LaneFacts(
-        name=base + number, family=shape.family, face="pin" if pinned else "pool",
+        name=grammar.spell(shape, m["face"]) + number, family=shape.family, face="pin" if pinned else "pool",
         host=_HOSTS[shape.host], mode=grammar.modes[shape.mode] if shape.mode else None,
         harness=grammar.harnesses[shape.harness or family.harness], seat=seat,
         pool=pool.name if pool and pinned else None, billing=family.billing,
@@ -275,6 +280,8 @@ def register(facts: LaneFacts, aliases: tuple[str, ...] = ()) -> None:
         facts = replace(facts, capabilities=facts.capabilities.intersection(CAPABILITIES))
     home = _bound_home()
     with _lock:
+        if facts.face == "pool":
+            home.ever_pools.add(facts.name)
         kept = {a: name for a, name in home.aliases.items() if name != facts.name}
         new_aliases = {**kept, **{a.strip().lower(): facts.name for a in aliases}}
         if home.published.get(facts.name) == facts and new_aliases == home.aliases:
@@ -338,6 +345,15 @@ def _pool_rows() -> Mapping[str, frozenset[str]]:
 def pools(capability: Optional[str] = None) -> frozenset[str]:
     """The pools whose row lists ``capability``; every pool without one."""
     return frozenset(name for name, words in _pool_rows().items() if capability is None or capability in words)
+
+
+def ever_pools() -> frozenset[str]:
+    """Every pool this process has known in the bound home, also after its row or its table is gone. For a
+    restriction, which must outlive the row; a grant asks :func:`pools`."""
+    home = _bound_home()
+    _current_grammar(home)
+    with _lock:
+        return frozenset(home.ever_pools)
 
 
 def pool_words(provider: Optional[str]) -> Optional[frozenset[str]]:
