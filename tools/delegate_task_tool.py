@@ -6,7 +6,9 @@ from typing import Any
 from agent.subagents import config as delegate_tool_config
 from agent.subagents.results_folder import KEEP_DAYS, MAX_BYTES, MAX_FILES
 from agent.subagents.spawn import delegate_task
-from agent.subagents.config import _get_max_concurrent_children, _get_max_spawn_depth, _get_orchestrator_enabled
+from agent.subagents.config import (
+    _get_max_concurrent_children, _get_max_spawn_depth, _get_max_subagents_per_turn, _get_orchestrator_enabled,
+)
 from tools.delegate_tool_tasks import _MAX_TASK_IMAGES
 from tools.registry import registry
 
@@ -129,7 +131,13 @@ def _build_dynamic_schema_overrides() -> dict:
     # Copy properties so the static schema dict is never mutated.
     overrides_params["properties"] = {k: dict(v) for k, v in DELEGATE_TASK_SCHEMA["parameters"]["properties"].items()}
     tasks = overrides_params["properties"]["tasks"]
-    tasks["maxItems"] = _get_max_concurrent_children()
+    tasks["maxItems"] = max_children = _get_max_concurrent_children()
+    tasks["description"] += f" Takes up to {max_children} per call."
+    if per_turn := _get_max_subagents_per_turn():
+        # The guard checks the count before it adds a call's tasks, so one call may pass the number.
+        tasks["description"] += (
+            f" The limit per turn is {per_turn} spawned in total: once a turn has reached it, further spawns are refused."
+        )
     if independent_completions:
         tasks["items"] = {**tasks["items"], "required": ["goal", "group"]}
     else:

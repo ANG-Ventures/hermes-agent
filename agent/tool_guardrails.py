@@ -310,7 +310,7 @@ _DECISION_MESSAGES: dict[str, str] = {
         "Calling web_search again this turn ends the turn."
     ),
     "loop_subagent_cap": (
-        "Blocked delegate_task: this turn has already spawned {count} subagents (limit {cap}). "
+        "Blocked delegate_task: this turn has already spawned {count} subagents (the per-turn limit is {cap}). "
         "Spawning subagents is capped for the rest of this turn; delegate_task control actions and your "
         "other tools remain available. Spawning again this turn ends the turn."
     ),

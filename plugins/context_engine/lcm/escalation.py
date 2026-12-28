@@ -219,6 +219,15 @@ class SummaryRefusedError(RuntimeError):
     """
 
 
+class SummaryTruncatedError(RuntimeError):
+    """The reply stopped at the output cap (``finish_reason=length``), so the summary is partial (t_beec42bd).
+
+    Storing it would silently drop the end of the segment, the rule the core compressor has in
+    ``_response_finish_reason(response) == "length"``. About this segment's size, not the route: it
+    never counts toward the summary-route circuit.
+    """
+
+
 # claude-bpx#394 returns 400 invalid_request_error code=safeguard_refusal; the
 # pre-#394 bridge returned a 500 carrying Claude Code's refusal text.
 _SAFEGUARD_REFUSAL_MARKERS = ("safeguard_refusal", "safeguards flagged this")
@@ -528,6 +537,12 @@ def _summary_refusal_reason(response, max_tokens: int) -> Optional[str]:
     return None
 
 
+def _summary_cut_off(response) -> bool:
+    """True when the reply holds summary text that stopped at the output cap."""
+    finish_reason = getattr(response.choices[0], "finish_reason", None)
+    return finish_reason == "length" and bool(_sanitize_reasoning_summary(_summary_content(response)))
+
+
 def _call_llm_for_summary(prompt: str, max_tokens: int,
                            model: str = "", timeout: float | None = None,
                            route: dict | None = None) -> Optional[str]:
@@ -547,7 +562,8 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             # t_3494b652: the same classification labels call_llm's attempt row
             # outcome=refusal, so it agrees with the outcome=refusal line below.
             "response_validator": lambda r: (
-                "refusal" if _summary_refusal_reason(r, max_tokens) else None
+                "refusal" if _summary_refusal_reason(r, max_tokens)
+                else "truncated" if _summary_cut_off(r) else None
             ),
         }
         if route:
@@ -563,6 +579,8 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
         refusal = _summary_refusal_reason(response, max_tokens)
         if refusal:
             raise SummaryRefusedError(refusal)
+        if _summary_cut_off(response):
+            raise SummaryTruncatedError(f"finish_reason=length at max_tokens={max_tokens}")
         content = _summary_content(response)
         sanitized = _sanitize_reasoning_summary(content)
         if content.strip() and not sanitized:
@@ -571,7 +589,7 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
                 model or "<default>",
             )
         return sanitized
-    except SummaryRefusedError:
+    except (SummaryRefusedError, SummaryTruncatedError):
         raise
     except Exception as e:
         if _is_relay_drain(e):
@@ -752,6 +770,7 @@ def _invoke_summary_llm_chain(
     refused_routes: list[str] | None = None,
 ) -> Optional[str]:
     chain = _summary_model_chain(model, fallback_models)
+    refused = refused_routes if refused_routes is not None else []
     # (configured model alias, pinned fallback_chain route or None)
     candidates: list[tuple[str, dict | None]] = [(m, None) for m in chain]
     skipped = 0
@@ -807,8 +826,7 @@ def _invoke_summary_llm_chain(
         latched_for = _SUMMARY_REFUSALS.remaining(route_key, segment_key) if segment_key else 0.0
         if latched_for > 0.0:
             refused_here = True
-            if refused_routes is not None:
-                refused_routes.append(label)
+            refused.append(label)
             logger.warning(
                 "LCM summary route %s skipped: it refused this segment; latch "
                 "expires in %.0fs",
@@ -850,10 +868,12 @@ def _invoke_summary_llm_chain(
                 exc,
             )
             refused_here = True
-            if refused_routes is not None:
-                refused_routes.append(label)
+            refused.append(label)
             if segment_key:
                 _SUMMARY_REFUSALS.record(route_key, segment_key)
+            continue
+        except SummaryTruncatedError as exc:
+            logger.warning("LCM summary outcome=truncated model=%s; partial summary not stored: %s", label, exc)
             continue
         except SummaryRelayDrainingError as exc:
             # Not a route failure: no breaker tick. Another chain model may

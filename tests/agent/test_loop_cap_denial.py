@@ -7,6 +7,8 @@ other tools remain available; a further over-cap call to the same tool still end
 import json
 from unittest.mock import patch
 
+import pytest
+
 from agent.tool_guardrails import LoopCapConfig, ToolCallGuardrailConfig, ToolCallGuardrailController
 from tests.agent.test_tool_call_guardrail_runtime import _make_agent, _mock_response, _mock_tool_call
 
@@ -41,6 +43,33 @@ def test_subagent_cap_message_keeps_control_actions_and_other_tools():
     assert "Spawning subagents is capped for the rest of this turn" in d.message
     assert "other tools remain available" in d.message
     assert "answer the user" not in d.message
+
+
+@pytest.mark.parametrize("configured, cap", [({}, LoopCapConfig().max_subagents), ({"max_subagents": 7}, 7)])
+def test_subagent_limits_in_the_description_are_the_ones_the_guard_applies(monkeypatch, configured, cap):
+    """The tool advertised its per-call limit and never the lower per-turn one (t_beec42bd)."""
+    from tools.delegate_task_tool import _build_dynamic_schema_overrides
+
+    guardrails = {"loop_caps": configured}
+    for module in ("hermes_cli.config", "agent.subagents.config"):
+        monkeypatch.setattr(f"{module}.load_config_readonly", lambda *a, **k: {
+            "tool_loop_guardrails": guardrails, "delegation": {"max_concurrent_children": 128}})
+    tasks = _build_dynamic_schema_overrides()["parameters"]["properties"]["tasks"]
+    assert tasks["maxItems"] == 128 and "up to 128 per call" in tasks["description"]
+    assert f"The limit per turn is {cap} spawned in total" in tasks["description"]
+
+    ctl = ToolCallGuardrailController(ToolCallGuardrailConfig.from_mapping(guardrails))
+    assert ctl.before_call("delegate_task", {"tasks": [{"goal": "g"}] * 128}).action == "allow"
+    refusal = ctl.before_call("delegate_task", {"goal": "b"}).message
+    assert "already spawned 128 subagents" in refusal and f"per-turn limit is {cap}" in refusal
+
+
+def test_no_per_turn_limit_is_stated_when_the_cap_is_off(monkeypatch):
+    from tools.delegate_task_tool import _build_dynamic_schema_overrides
+
+    monkeypatch.setattr("agent.subagents.config.load_config_readonly", lambda *a, **k: {
+        "tool_loop_guardrails": {"loop_caps": {"max_subagents": 0}}})
+    assert "limit per turn" not in _build_dynamic_schema_overrides()["parameters"]["properties"]["tasks"]["description"]
 
 
 def test_run_conversation_continues_after_first_web_search_cap_denial():

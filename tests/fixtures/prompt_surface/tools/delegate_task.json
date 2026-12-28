@@ -77,7 +77,7 @@
         "type": "string"
       },
       "tasks": {
-        "description": "One entry per subagent; several run in parallel. The user sets the entry limit with delegation.max_concurrent_children. Required when spawning.",
+        "description": "One entry per subagent; several run in parallel. The user sets the entry limit with delegation.max_concurrent_children. Required when spawning. Takes up to 10 per call. The limit per turn is 50 spawned in total: once a turn has reached it, further spawns are refused.",
         "items": {
           "properties": {
             "context": {

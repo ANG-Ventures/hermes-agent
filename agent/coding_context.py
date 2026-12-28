@@ -537,6 +537,13 @@ def project_facts_for(cwd: Optional[str | Path] = None) -> Optional[dict[str, An
 WORKSPACE_BLOCK_HEADER = "Workspace (snapshot at session start — re-check with `git` before acting on it):"
 
 
+def verify_command_hint(command: str) -> str:
+    """How a detected verify command is shown to the model. Bare ``pytest`` runs the whole suite, which a host's
+    command guard may refuse; the form that names files works everywhere. ``verify_commands`` keeps the bare name,
+    which recorded evidence is matched against."""
+    return "pytest <test files>" if command == "pytest" else command
+
+
 def build_coding_workspace_block(cwd: Optional[str | Path] = None) -> str:
     """Workspace snapshot for the system prompt (empty outside a workspace): git state when
     in a repo, plus project facts — so marker-only (non-git) projects still get one."""
@@ -595,7 +602,7 @@ def build_coding_workspace_block(cwd: Optional[str | Path] = None) -> str:
         managers = f" ({'/'.join(f.package_managers)})" if f.package_managers else ""
         lines.append(f"- Project: {', '.join(f.manifests[:6])}{managers}")
     if f.verify_commands:
-        lines.append(f"- Verify: {'; '.join(f.verify_commands)}")
+        lines.append(f"- Verify: {'; '.join(map(verify_command_hint, f.verify_commands))}")
     if f.context_files:
         lines.append(f"- Context files: {', '.join(f.context_files)}")
     return "\n".join(lines)
