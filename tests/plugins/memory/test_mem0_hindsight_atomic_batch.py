@@ -248,18 +248,18 @@ def test_confirmation_is_scoped_and_expires(batch, make):
 def test_confirmations_are_single_use_across_providers(batch, make, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    from plugins.memory.mem0 import capture_queue
+    from plugins.memory.mem0 import capture_queue, confirmation
 
     p, hs, _ = batch
     second = make("hindsight", hindsight_atomic_delete=True)
     token = _call(p, FORGET, filter="of old")["confirm_token"]
     saving, release, contended = Event(), Event(), Event()
-    save, poll = p._save_mint_store, capture_queue.poll_lock
+    save, poll = confirmation.save, capture_queue.poll_lock
 
-    def hold(store):
+    def hold(*args):
         saving.set()
         assert release.wait(10)
-        save(store)
+        save(*args)
 
     def observe(attempt, stop):
         def once():
@@ -269,7 +269,7 @@ def test_confirmations_are_single_use_across_providers(batch, make, monkeypatch)
             return got
         poll(once, stop)
 
-    monkeypatch.setattr(p, "_save_mint_store", hold)
+    monkeypatch.setattr(confirmation, "save", hold)
     monkeypatch.setattr(capture_queue, "poll_lock", observe)
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(_call, p, FORGET, filter="of old", confirm_token=token)

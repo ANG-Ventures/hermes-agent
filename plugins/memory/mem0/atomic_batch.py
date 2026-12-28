@@ -1,5 +1,6 @@
 """Resolve a bounded set of targets, then make independent single-memory calls."""
 import json
+import logging
 import time
 
 from . import atomic_delete as single
@@ -43,7 +44,7 @@ def change(provider, client, tool, args):
             return json.loads(provider._bulk(op, client, args, atomic_until=until))
         return _by_id(provider, client, tool, args, op, until)
     except Exception:
-        # Selection or token I/O only. Never retry a failed selection as a plain ID call.
+        logging.getLogger(__name__).exception("Cannot resolve the memory selection")
         return single._no("cannot read or confirm the target set")
 
 
@@ -84,8 +85,8 @@ def _by_id(provider, client, tool, args, op, until):
 def run(provider, client, tool, args, ids, versions, until, *, linked=None, forced=False):
     delete = tool == "memory_delete"
     count = "deleted" if delete else "restored" if args.get("restore") else "forgotten"
-    results = []
-    reply = {"tool": tool, "results": results, count: 0}
+    results: list[dict] = []
+    reply: dict = {"tool": tool, "results": results, count: 0}
     if delete:
         reply["irreversible"] = True
     options = {k: args[k] for k in ("restore", "reason") if k in args}
@@ -96,9 +97,9 @@ def run(provider, client, tool, args, ids, versions, until, *, linked=None, forc
                                        version=versions.get(mid), linked_to=parent, forced=forced,
                                        mode="filter" if "filter" in args else "id", deadline=until)
         except Exception:
-            # A later local failure cannot undo or obscure a previous receipt.
+            logging.getLogger(__name__).exception("Stopped after an unexpected memory change error")
             result = {"error": "unconfirmed, nothing more will be sent; check this memory"}
-        row = {"id": mid, **({"linked_to": parent} if parent else {})}
+        row: dict = {"id": mid, **({"linked_to": parent} if parent else {})}
         row.update({k: result[k] for k in ("receipt", "operation_key", "warning") if k in result})
         results.append(row)
         if error := result.get("error"):
@@ -112,6 +113,6 @@ def run(provider, client, tool, args, ids, versions, until, *, linked=None, forc
             row.update(result["results"][0])
         reply[count] += int(row["outcome"] == count)
     if args.get("delete_linked"):
-        reply["linked_deleted"] = sum(r["outcome"] == "deleted" and r["id"] in linked for r in results)
+        reply["linked_deleted"] = sum(r["outcome"] == "deleted" and "linked_to" in r for r in results)
         reply["linked_kept"] = sum(r["outcome"] == "kept_live" for r in results)
     return reply

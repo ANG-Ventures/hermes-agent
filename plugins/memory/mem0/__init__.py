@@ -18,7 +18,6 @@ Or via $HERMES_HOME/mem0.json.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-from contextlib import contextmanager
 import http.client
 import io
 import json
@@ -41,7 +40,7 @@ from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
-from . import conclude_gate, config_schema
+from . import conclude_gate, config_schema, confirmation
 from . import gbrain_recall
 from .turn_search import _TurnSearch
 from . import history_hint, learned_date, owner_rule, save_text, tool_names
@@ -3199,14 +3198,6 @@ class Mem0MemoryProvider(MemoryProvider):
 
     # --- C3 confirm-token mint-store: random, single-use, TTL, set-hash ------
 
-    @staticmethod
-    def _set_hash(op: str, ids, versions: Optional[dict] = None) -> str:
-        """What a token is good for: this operation on these memories, as they were shown. ``versions``: id -> anything
-        that changes when the memory is written anew under the same id."""
-        import hashlib
-        joined = json.dumps([op, *sorted([str(i), str((versions or {}).get(i, ""))] for i in ids)])
-        return hashlib.sha256(joined.encode("utf-8")).hexdigest()
-
     def _load_mint_store(self) -> dict:
         path = self._mint_store_path()
         if not path.exists():
@@ -3216,47 +3207,14 @@ class Mem0MemoryProvider(MemoryProvider):
         except (ValueError, OSError):
             return {}
 
-    def _save_mint_store(self, store: dict) -> None:
-        path = self._mint_store_path()
-        ttl = self._destructive_cfg["token_ttl_seconds"]
-        now = time.time()
-        pruned = {t: r for t, r in store.items()
-                  if not r.get("consumed") and (now - r.get("issued_at", 0)) < ttl}
-        tmp = str(path) + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, json.dumps(pruned).encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, str(path))
-        try:
-            os.chmod(str(path), 0o600)
-        except OSError:
-            pass
-
-    @contextmanager
-    def _mint_lock(self):
-        # The token file is shared by separate provider instances and processes.
-        from .capture_queue import lock_file
-        sidecar = f"{self._mint_store_path()}.lock"
-        with open(sidecar, "a+b") as lock:
-            if self._atomic_delete():
-                from . import hindsight_backend as hs
-                until = time.monotonic() + hs._DELETE_WAIT_S
-                lock_file(lock, lambda: hs.is_interrupted() or time.monotonic() >= until)
-            else:
-                lock_file(lock)
-            yield
-
     def _mint_token(self, op: str, ids, versions: Optional[dict] = None) -> str:
         import secrets
         token = secrets.token_urlsafe(32)
-        with self._mint_lock():
+        with confirmation.locked(self._mint_store_path(), atomic=self._atomic_delete()):
             store = self._load_mint_store()
-            store[token] = {"set_hash": self._set_hash(op, ids, versions),
+            store[token] = {"set_hash": confirmation.set_hash(op, ids, versions),
                             "issued_at": time.time(), "consumed": False}
-            self._save_mint_store(store)
+            confirmation.save(self._mint_store_path(), store, self._destructive_cfg["token_ttl_seconds"])
         return token
 
     def _consume_token(self, token: str, op: str, ids, versions: Optional[dict] = None):
@@ -3267,7 +3225,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if not token:
             return False, "no confirm_token supplied"
         ttl = self._destructive_cfg["token_ttl_seconds"]
-        with self._mint_lock():
+        with confirmation.locked(self._mint_store_path(), atomic=self._atomic_delete()):
             store = self._load_mint_store()
             rec = store.get(token)
             if not rec:
@@ -3276,12 +3234,12 @@ class Mem0MemoryProvider(MemoryProvider):
                 return False, "token already used"
             if (time.time() - rec.get("issued_at", 0)) >= ttl:
                 return False, "token expired — re-run the dry-run"
-            if rec.get("set_hash") != self._set_hash(op, ids, versions):
+            if rec.get("set_hash") != confirmation.set_hash(op, ids, versions):
                 return False, ("matched set or one of its memories changed since dry-run (TOCTOU), or the token is another "
                                "operation's — re-run the dry-run")
             rec["consumed"] = True
             store[token] = rec
-            self._save_mint_store(store)
+            confirmation.save(self._mint_store_path(), store, self._destructive_cfg["token_ttl_seconds"])
         return True, "ok"
 
     # --- scope + filter resolution (C7) -------------------------------------

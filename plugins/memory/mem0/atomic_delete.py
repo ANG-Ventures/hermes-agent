@@ -174,9 +174,7 @@ def _admit(provider, entry, until):
     return ""
 
 
-def change_one(provider, client, tool, args, *, version=None, linked_to=None, forced=False, mode="id", deadline=None):
-    delete = tool == "memory_delete"
-    mid, restore = args.get("memory_id"), args.get("restore", False)
+def _validate(provider, args, mid, delete, restore, forced):
     allowed = {"memory_id"} if delete else {"memory_id", "reason", "restore"}
     if not isinstance(mid, str) or not mid.strip() or set(args) - allowed:
         return _no("one memory per call; supply memory_id only, with optional forget reason or restore")
@@ -186,6 +184,14 @@ def change_one(provider, client, tool, args, *, version=None, linked_to=None, fo
         return _no("restore needs a document id and affects all its eligible forgotten facts")
     if delete and (why := provider._cap_check("delete", 1, force=forced, can_force=False)):
         return _no(why)
+    return None
+
+
+def change_one(provider, client, tool, args, *, version=None, linked_to=None, forced=False, mode="id", deadline=None):
+    delete = tool == "memory_delete"
+    mid, restore = args.get("memory_id"), args.get("restore", False)
+    if refusal := _validate(provider, args, mid, delete, restore, forced):
+        return refusal
     until = time.monotonic() + hs._DELETE_WAIT_S
     if deadline is not None:
         until = min(until, deadline)
