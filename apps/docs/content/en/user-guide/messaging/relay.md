@@ -189,10 +189,15 @@ there and cannot be read either, the gateway opens no Discord connection until o
 back write `connection: local`; removing the file does not do it.
 
 A message the gateway fails to take is kept by the holder and given again each time the gateway connects. When the
-gateway has reported five failures for the same message, the holder writes it to
-`connector/holder-<bot_id>.dead.jsonl` (one JSON line: the message and the error of each try), logs an error that
-names the chat and the file, pages once if the fleet pager is installed on its computer, and stops giving it. Nobody
-has answered that message; later messages of the chat are not held back by it.
+gateway has reported five failures for the same message, over ten minutes or more, and has taken another message
+meanwhile, the holder writes it to `connector/holder-<bot_id>.dead.jsonl` (one JSON line: the message and the error
+of each try kept), logs an error that names the chat and the file, pages once if the fleet pager is installed on its
+computer, and stops giving it. Nobody has answered that message; later messages of the chat are not held back by it.
+An outage in which the gateway takes nothing sets no message down, however long it lasts and however often the
+link drops: the messages wait. The file takes 32 MiB. When a line would pass that, the holder pages once that the
+file is full and keeps the message, and every later one the gateway cannot take, until you move the file away. A
+holder that was stopped before it paged for a line pages for it at its next start
+(`holder-<bot_id>.dead.jsonl.paged` keeps how many lines were paged for).
 
 ## Supported capabilities
 

@@ -28,6 +28,7 @@ from gateway import session_input_cancel, session_queue_hold
 from gateway.session_live_listing import masked_pending, shown_before_read
 from gateway.session_pending_controls import PendingControls
 from gateway.reply_delivery import reconcile_local_replies
+from gateway.session_ingress_context import claim_when_linked
 from gateway.session_persistence import authority_persistence
 from gateway.session_busy_controls import accept_person_input
 from gateway.session_runtime_workers import cancel_turn_warmup, track_mutation, tracked_write
@@ -1742,7 +1743,7 @@ class SessionAuthority:
                     await self._refuse_head(ref, *refusing)
                     refusing = None
                 try:
-                    row, first = await self._claim_next(ref, live)
+                    row, first = await claim_when_linked(self, ref, live)
                 except AuthorityRefusal as exc:
                     if exc.reason == 'queue_held':  # the store holds a row this view does not name: read it
                         await session_queue_hold.restore(self, ref, live)

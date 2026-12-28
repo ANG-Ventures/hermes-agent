@@ -25,6 +25,7 @@ from fabric.connector.ownership import (
     MAX_OFFERS,
     QUIET_CALL,
     QUIET_PATH,
+    SET_DOWN_SPAN_S,
     TOO_LARGE_LINE,
     ChatOwnership,
 )
@@ -482,15 +483,29 @@ async def test_a_chat_that_goes_to_another_computer_during_a_write_takes_the_res
     assert (home.messages(), [message for host, message in written if host == A]) == (["1"], ["1"])
 
 
+async def offer_fails(rig, *failing, ack=(), error="OperationalError: database is locked"):
+    """One link of the home A: it is written what waits, acknowledges *ack*, says of *failing* that their offer
+    failed, and goes."""
+    host = await Host.dial(rig, A)
+    waiting = len(rig.own.buffer.unacked(rig.own.buffer.chats()))
+    await async_wait_until(lambda: len(host.inbound) == waiting, what="what waits, on this link")
+    await host.ack(*ack)
+    for buffer_id in failing:
+        await host.failed(buffer_id, error)
+    await host.close()
+
+
 @pytest.mark.asyncio
 async def test_a_message_its_host_cannot_take_is_set_down_after_five_failed_offers(tmp_path):
     """The 16:3x ruling, point 2: the holder counts the offers of a message its host said it could not take, in
-    its file. At the fifth the message goes to the dead-letter sink and is offered no more; nobody acknowledged it.
-    The chat's later messages overtake it. A link that ends with no word of a message is no failed offer."""
+    its file. At the fifth, ten minutes after the first and with other messages taken meanwhile, the message goes
+    to the dead-letter sink and is offered no more; nobody acknowledged it. The chat's later messages overtake it.
+    A link that ends with no word of a message is no failed offer."""
     path, set_down = tmp_path / "holder.db", []
 
-    async def holder():
+    async def holder(wall_ms=NOW_MS):
         rig = Rig(home=A, buffer=Buffer(path=path), dead_letter=set_down.append)
+        rig.wall_ms = wall_ms
         await rig.server.start("127.0.0.1", 0)
         return rig
 
@@ -513,9 +528,10 @@ async def test_a_message_its_host_cannot_take_is_set_down_after_five_failed_offe
         await stranger.failed("1", "not its chat's computer")  # counts for nothing
         await stranger.close()
         await host.close()
+        rig.wall_ms += int(SET_DOWN_SPAN_S * 1000) // (MAX_OFFERS - 1)
         if offer == 2:                                         # the count outlives the holder
             await rig.server.stop()
-            rig = await holder()
+            rig = await holder(rig.wall_ms)
     assert (set_down, len(rig.own.buffer.get("1").tries)) == ([], MAX_OFFERS - 1)
 
     host = await Host.dial(rig, A)
@@ -535,6 +551,74 @@ async def test_a_message_its_host_cannot_take_is_set_down_after_five_failed_offe
 
 
 @pytest.mark.asyncio
+async def test_one_outage_sets_nothing_down_however_many_links_it_drops(tmp_path):
+    """The fifth reader's H2: a store that fails at once for ten seconds while the link drops six times gave every
+    waiting message five failed offers. Five failures close together are one outage's, and so are five over any
+    time in which the host took nothing: the messages stay held. The one that still fails when the others are
+    taken is set down, and it alone."""
+    set_down = []
+    rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), dead_letter=set_down.append)
+    await rig.server.start("127.0.0.1", 0)
+    for number in (1, 2, 3):
+        await rig.message(number)
+    for _drop in range(MAX_OFFERS + 1):
+        await offer_fails(rig, "1", "2", "3")
+        rig.wall_ms += 1000
+    held = rig.own.buffer.unacked(rig.own.buffer.chats())
+    assert (set_down, [len(entry.tries) for entry in held]) == ([], [MAX_OFFERS] * 3)   # the first and the latest
+
+    rig.wall_ms += int(SET_DOWN_SPAN_S * 1000)                 # an outage of ten minutes: its host took nothing
+    await offer_fails(rig, "1", "2", "3")
+    assert (set_down, len(rig.own.buffer.unacked(rig.own.buffer.chats()))) == ([], 3)
+
+    await offer_fails(rig, "1", ack=("2", "3"))                # the store is back, and message 1 still fails
+    assert [entry.buffer_id for entry in set_down] == ["1"]
+    assert rig.own.buffer.unacked(rig.own.buffer.chats()) == []
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+async def test_five_failures_close_together_set_nothing_down_though_the_host_takes_others(tmp_path):
+    """The other half of the rule: a host that restarts six times in six seconds on one message, and takes the
+    others, has not shown that the message fails every time. Ten minutes after its first failure it has."""
+    set_down = []
+    rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), dead_letter=set_down.append)
+    await rig.server.start("127.0.0.1", 0)
+    await rig.message(1)
+    for drop in range(MAX_OFFERS + 1):
+        await rig.message(2 + drop)
+        await offer_fails(rig, "1", ack=(str(2 + drop),))
+        rig.wall_ms += 1000
+    assert (set_down, len(rig.own.buffer.get("1").tries)) == ([], MAX_OFFERS)
+    rig.wall_ms += int(SET_DOWN_SPAN_S * 1000)
+    await offer_fails(rig, "1")
+    assert [entry.buffer_id for entry in set_down] == ["1"]
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_offer_counts_once_and_only_on_the_link_it_was_made_on(tmp_path):
+    """The fifth reader's H1: a report says nothing of an offer but the one made on its own link. Said again, it
+    is the same failure; said of a message this link was not written, it is of an offer on a link that went."""
+    rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), dead_letter=lambda _entry: None)
+    await rig.server.start("127.0.0.1", 0)
+    await rig.message(1)
+    host = await Host.dial(rig, A)
+    await async_wait_until(lambda: host.messages() == ["1"], what="the offer")
+    for _again in range(MAX_OFFERS + 1):
+        await host.failed("1", "RuntimeError: the one offer")
+    assert len(rig.own.buffer.get("1").tries) == 1
+
+    await host._write({"type": "going_idle"})                  # what comes now waits for this host's next link
+    await async_wait_until(lambda: host.idle_acked, what="the idle acknowledgement")
+    await rig.message(2)
+    await host.failed("2", "RuntimeError: of an offer on a link that went")
+    assert (host.messages(), rig.own.buffer.get("2").tries) == (["1"], ())
+    await host.close()
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
 async def test_a_message_that_cannot_be_set_down_stays(tmp_path):
     """A dead-letter line that is not written leaves the message in the buffer: its next failed offer tries again."""
     refusing, set_down = [OSError("disk full")], []
@@ -546,13 +630,14 @@ async def test_a_message_that_cannot_be_set_down_stays(tmp_path):
     rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), dead_letter=sink)
     await rig.server.start("127.0.0.1", 0)
     await rig.message(1)
-    host = await Host.dial(rig, A)
-    for offer in range(MAX_OFFERS):
-        await host.failed("1", f"RuntimeError: try {offer}")
-    assert (set_down, rig.own.buffer.get("1") is not None) == ([], True)
-    await host.failed("1", "RuntimeError: once more")
+    await rig.message(2)
+    await offer_fails(rig, "1", ack=("2",))
+    for _offer in range(1, MAX_OFFERS):
+        rig.wall_ms += int(SET_DOWN_SPAN_S * 1000) // (MAX_OFFERS - 1)
+        await offer_fails(rig, "1")
+    assert (set_down, refusing, rig.own.buffer.get("1") is not None) == ([], [], True)
+    await offer_fails(rig, "1")
     assert (set_down, rig.own.buffer.get("1")) == (["1"], None)
-    await host.close()
     await rig.server.stop()
 
 

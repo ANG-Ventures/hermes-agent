@@ -378,6 +378,31 @@ def test_a_read_that_failed_is_tried_again_and_one_that_stays_broken_ever_less_o
     assert _said(caplog, "config.yaml cannot be read") == ["WARNING"]
 
 
+@pytest.mark.parametrize("text", ["", "# nothing set yet\n"])
+def test_an_empty_config_counts_as_read_and_is_not_read_again(load, monkeypatch, tmp_path, text):
+    """An empty config.yaml is a read that worked and named no holder. Taken for one that failed, the watcher
+    would read it again on the 1st, 2nd, 4th ... tick for as long as the gateway runs."""
+    (tmp_path / "config.yaml").write_text(text)
+    holder_switch._answers.clear()
+    config = load_gateway_config()
+    assert config.discord_holder == (None, True)
+    runner, _retired, _started = _runner(monkeypatch, config)
+    assert _ticks(runner, monkeypatch, 10) == 0
+
+
+def test_a_config_no_load_built_names_no_holder_and_is_not_one_a_failed_read_left(monkeypatch):
+    """A config made in code or from ``gateway --config <file>`` was read from no home: it says nothing of a
+    holder, its Discord connects as its token says, and the watcher does not take it for a failed read."""
+    from gateway.config import GatewayConfig, PlatformConfig
+    from gateway.config_env import _apply_env_overrides
+
+    config = GatewayConfig(platforms={Platform.DISCORD: PlatformConfig(enabled=True, token="test-token")})
+    _apply_env_overrides(config)
+    assert (config.discord_holder, _connections(config)) == (None, (True, False))
+    runner = SimpleNamespace(config=config)
+    assert not run_platform_reconcile.GatewayPlatformReconcileMixin._primary_config_was_not_read(runner)
+
+
 def test_a_config_that_stays_broken_is_read_again_every_quarter_of_an_hour(load, monkeypatch, tmp_path):
     """The gaps between two reads of a config that stays unreadable stop growing at ``_UNREAD_RETRY_MAX_TICKS``:
     a gateway behind a holder that connected by itself must not wait hours for the read that takes it back."""

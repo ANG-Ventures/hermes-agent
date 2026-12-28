@@ -37,12 +37,14 @@ async def _relay(runner, *, refusing_chats=(), reconnect=False):
     from gateway.relay.descriptor import CapabilityDescriptor
     from gateway.relay.ws_transport import WebSocketRelayTransport
 
-    outgoing, ready, links, owed = [], asyncio.Queue(), [], {}
+    outgoing, ready, links, owed, described = [], asyncio.Queue(), [], {}, asyncio.Event()
+    described.set()  # cleared by a test: the next link is up and its descriptor waits
     descriptor = CapabilityDescriptor(1, 'slack', 'Fixture', 4096, False, True, True, 'plain', 'chars',
                                       supported_ops=('send', 'edit', 'typing', 'react'))
 
     async def connector(ws):
         await ws.recv()  # hello
+        await described.wait()
         await ws.send(json.dumps({'type': 'descriptor', 'descriptor': json.loads(descriptor.to_json())}) + '\n')
         links.append(ws)
         for again in list(owed.values()):
@@ -82,7 +84,7 @@ async def _relay(runner, *, refusing_chats=(), reconnect=False):
                     owed[frame['bufferId']] = json.dumps(frame) + '\n'
                 await links[-1].send(json.dumps(frame) + '\n')
 
-            send.links = links
+            send.links, send.owed, send.described = links, owed, described
             yield send, outgoing, adapter
         finally:
             await adapter.disconnect()
@@ -229,7 +231,8 @@ async def test_a_delivery_given_up_on_comes_again_on_a_new_link_before_what_came
         tmp_path, monkeypatch, caplog):
     """The reader's F5: a connector gives an unacknowledged frame again only on a new link. So giving up on a
     delivery drops the link, and the same chat's deliveries behind it give up with it instead of overtaking it.
-    A frame that came with no bufferId cannot come again: the log says which chat lost a message."""
+    A frame that came with no bufferId cannot come again: it is not given up on, and runs once the adapter is
+    registered, as on main (the fifth reader's D1)."""
     async with _gateway(tmp_path, 'relay-given-again', reconnect=True) as (runner, _authority, send, outgoing, adapter):
         executed = _stub_model(runner, monkeypatch)
         monkeypatch.setenv('HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT', '0.01')
@@ -244,10 +247,10 @@ async def test_a_delivery_given_up_on_comes_again_on_a_new_link_before_what_came
         runner.adapters[Platform.RELAY] = adapter
         await async_wait_until(lambda: {'buf-1700000000.000800', 'buf-1700000000.000900'} <= set(_acked(outgoing)),
                                timeout=20, what='both ACKs')
-        await async_wait_until(lambda: len(executed) >= 2, timeout=20, what='their turns')
-        assert executed == ['first', 'second']
-        assert [record.levelname for record in caplog.records
-                if 'chat D9 that came with no bufferId' in record.getMessage()] == ['ERROR']
+        await async_wait_until(lambda: len(executed) >= 3, timeout=20, what='their turns')
+        assert [text for text in executed if text != 'not buffered'] == ['first', 'second']
+        assert sorted(executed) == ['first', 'not buffered', 'second']
+        assert 'that came with no bufferId' not in caplog.text
 
 
 def _admission_failing(monkeypatch, failures):
@@ -368,26 +371,221 @@ async def test_a_refusal_that_only_says_the_link_went_is_no_acknowledgement(tmp_
         assert executed == ['kept']
 
 
+def _behind_a_holder(monkeypatch):
+    from gateway.relay import holder_switch, inbound_admission
+    holder = holder_switch.Holder('http://127.0.0.1:1', '999', 'fixture-gateway')
+    for module in (holder_switch, inbound_admission):
+        monkeypatch.setattr(module, 'discord_holder', lambda **_kwargs: holder)
+
+
+#: Ends of an admission that leave its frame unacknowledged with the link up, and what a holder is told of each
+#: (the fifth reader's exit table). A refusal for now is among them: unreported, its message was offered for ever.
+_UNACKNOWLEDGED_ENDS = {
+    'an error': (lambda: RuntimeError('admission exploded'), 'RuntimeError: admission exploded'),
+    'cancelled': (asyncio.CancelledError, 'CancelledError: its admission was cancelled'),
+    **{reason: ((lambda reason=reason: __import__('persistence.core.errors', fromlist=['x']).AuthorityRefusal(reason)),
+                f'AuthorityRefusal: {reason}')
+       for reason in ('storage_unavailable', 'runtime_draining', 'queue_full', 'session_busy',
+                      'runtime_coordination_required', 'model_resolution_failed', 'unsupported_producer',
+                      'unknown_execution')},
+}
+
+
 @pytest.mark.asyncio
-async def test_behind_a_holder_a_failed_admission_is_reported_and_a_refusal_for_now_is_not(tmp_path, monkeypatch):
-    """The 16:3x ruling, point 2, the gateway's half: a holder counts the failed offers of a message, so it is
-    told of each with the error. A refusal for now (a drain) is no fault of the message and is not reported."""
-    from gateway.relay import holder_switch
-    from persistence.core.errors import AuthorityRefusal
-    monkeypatch.setattr(holder_switch, 'discord_holder',
-                        lambda **_kwargs: holder_switch.Holder('http://127.0.0.1:1', '999', 'fixture-gateway'))
+@pytest.mark.parametrize('holder', [True, False], ids=['holder', 'ordinary'])
+async def test_a_holder_is_told_of_every_end_that_leaves_a_frame_unacknowledged(tmp_path, monkeypatch, holder):
+    """The 16:3x ruling, point 2, the gateway's half, and the fifth reader's H4: a holder counts the failed offers
+    of a message, so it is told of each with its reason, whatever the reason. A connector that is no holder is
+    told nothing, as on main."""
+    if holder:
+        _behind_a_holder(monkeypatch)
     async with _gateway(tmp_path, 'relay-holder-told', reconnect=True) as (runner, _authority, send, outgoing, adapter):
         executed = _stub_model(runner, monkeypatch)
-        _admission_failing(monkeypatch, {'poison': lambda: RuntimeError('admission exploded'),
-                                         'draining': lambda: AuthorityRefusal('runtime_draining')})
-        await send('1700000000.006000', 'D-a', 'poison')
-        await send('1700000000.006100', 'D-b', 'draining')
+        tries = _admission_failing(monkeypatch, {end: raises for end, (raises, _said) in _UNACKNOWLEDGED_ENDS.items()})
+        for number, end in enumerate(_UNACKNOWLEDGED_ENDS):
+            await send(f'1700000000.0060{number:02d}', f'D-{number}', end)
         await send('1700000000.006200', 'D-c', 'hello')
         await async_wait_until(lambda: _acked(outgoing) == ['buf-1700000000.006200'], timeout=20, what='the ACK')
-        await async_wait_until(lambda: _failed(outgoing), timeout=20, what='the report')
-        await async_wait_until(lambda: not adapter._admission_lanes, timeout=10, what='all three are over')
+        await async_wait_until(lambda: len(tries) == len(_UNACKNOWLEDGED_ENDS) + 1, timeout=20, what='every try')
+        await async_wait_until(lambda: not adapter._admission_lanes, timeout=10, what='all of them are over')
         await async_wait_until(lambda: executed == ['hello'], timeout=20, what='its turn')
-        assert _failed(outgoing) == [('buf-1700000000.006000', 'RuntimeError: admission exploded')]
+        told = {f'buf-1700000000.0060{number:02d}': said
+                for number, (_raises, said) in enumerate(_UNACKNOWLEDGED_ENDS.values())}
+        if holder:
+            await async_wait_until(lambda: len(_failed(outgoing)) == len(told), timeout=20, what='the reports')
+        else:
+            await send('1700000000.006300', 'D-c', 'after them')   # what the gateway wrote before this ACK is in
+            await async_wait_until(lambda: len(_acked(outgoing)) == 2, timeout=20, what='the last ACK')
+        assert dict(_failed(outgoing)) == (told if holder else {})
+        assert (len(_failed(outgoing)), len(send.links), set(tries.values())) == (len(told) if holder else 0, 1, {1})
+
+
+@pytest.mark.asyncio
+async def test_a_holder_is_told_of_a_frame_no_handler_took_and_of_one_given_up_on(tmp_path, monkeypatch):
+    """The fifth reader's H4, the exits before admission: a frame that comes when no handler is set, and one
+    whose adapter is not registered in time. The second drops the link too, after its report is written."""
+    _behind_a_holder(monkeypatch)
+    async with _gateway(tmp_path, 'relay-holder-exits', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        transport = adapter._transport
+        handler = transport._inbound
+        transport.set_inbound_handler(None)
+        await send('1700000000.008000', 'D-n', 'no handler')
+        await async_wait_until(lambda: _failed(outgoing), timeout=20, what='the report')
+        assert _failed(outgoing) == [('buf-1700000000.008000', 'no inbound handler is set')]
+
+        transport.set_inbound_handler(handler)
+        send.owed.clear()
+        outgoing.clear()
+        monkeypatch.setenv('HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT', '0.01')
+        del runner.adapters[Platform.RELAY]
+        await send('1700000000.008100', 'D-u', 'unregistered')
+        await async_wait_until(lambda: len(send.links) > 1, timeout=20, what='the link dialled again')
+        (buffer_id, said), = _failed(outgoing)[:1]
+        assert buffer_id == 'buf-1700000000.008100'
+        assert said.startswith('RedeliveryNeeded: the relay adapter was not registered')
+        runner.adapters[Platform.RELAY] = adapter
+        await async_wait_until(lambda: executed == ['unregistered'], timeout=20, what='its turn')
+
+
+@pytest.mark.asyncio
+async def test_a_failure_that_ends_after_its_link_went_is_not_reported_on_the_next(tmp_path, monkeypatch):
+    """The fifth reader's H1: the holder has offered the frame again on the new link by the time the first try
+    fails. A report now would be counted against the offer being admitted: at the fifth such the holder set down,
+    and paged "Nobody read it" for, a message that ran."""
+    from gateway.platforms import webhook_ingress
+    _behind_a_holder(monkeypatch)
+    async with _gateway(tmp_path, 'relay-late-report', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        real, tries, gates = webhook_ingress.admit_producer, [], [asyncio.Event(), asyncio.Event()]
+
+        async def admit(adapter, event):
+            tries.append(event.text)
+            mine = len(tries)
+            await gates[mine - 1].wait()
+            if mine == 1:
+                raise RuntimeError('the store was locked')
+            return await real(adapter, event)
+        monkeypatch.setattr(webhook_ingress, 'admit_producer', admit)
+        await send('1700000000.009000', 'D-late', 'kept')
+        await async_wait_until(lambda: len(tries) == 1, timeout=10, what='the first try')
+        await send.links[-1].close()
+        await async_wait_until(lambda: len(send.links) == 2, timeout=20, what='the next link')
+        await async_wait_until(lambda: len(adapter._admission_lanes) == 1 and len(adapter._background_tasks) >= 2,
+                               timeout=20, what='the frame given again waits behind the first try')
+        gates[0].set()
+        await async_wait_until(lambda: len(tries) == 2, timeout=20, what='the try of the frame given again')
+        gates[1].set()
+        await async_wait_until(lambda: _acked(outgoing) == ['buf-1700000000.009000'], timeout=20, what='its ACK')
+        await async_wait_until(lambda: executed == ['kept'], timeout=20, what='its turn')
+        assert _failed(outgoing) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text, failing', [('with a file', '_localize_inbound_media'), ('/help', 'handle_message')])
+async def test_behind_a_holder_a_frame_whose_handler_raised_is_reported_and_handled_when_it_comes_again(
+        tmp_path, monkeypatch, text, failing):
+    """Through the adapter's own wiring and the transport's reader: the handler raises before admission (the
+    frame's media cannot be fetched) or in a slash command. The holder is told, the frame stays unacknowledged,
+    and when it comes again it is handled, not dropped as seen and acknowledged for a holder to forget."""
+    _behind_a_holder(monkeypatch)
+    async with _gateway(tmp_path, 'relay-reader-part', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        _stub_model(runner, monkeypatch)
+        working, raising, handled = getattr(adapter, failing), [OSError('no room')], []
+
+        async def once(event):
+            if raising:
+                raise raising.pop()
+            handled.append(event.text)
+            return await working(event)
+        monkeypatch.setattr(adapter, failing, once)
+        await send('1700000000.009500', 'D-m', text)
+        await async_wait_until(lambda: _failed(outgoing), timeout=20, what='the report')
+        assert _failed(outgoing) == [('buf-1700000000.009500', 'OSError: no room')]
+        assert (_acked(outgoing), handled) == ([], [])
+        await send.links[-1].close()
+        await async_wait_until(lambda: _acked(outgoing) == ['buf-1700000000.009500'], timeout=20, what='its ACK')
+        assert handled == [text]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('holder', [True, False], ids=['holder', 'ordinary'])
+async def test_behind_a_holder_a_frame_that_cannot_be_decoded_stops_ending_the_link_at_the_third_dial(
+        tmp_path, monkeypatch, holder):
+    """The fifth reader's H5: such a frame ends the reader, the link is dialled again, the connector gives the
+    frame again, without end. Behind a holder the third dial on it keeps its reader and reports a failed offer, as
+    does every dial after it, and the messages behind the frame are read. Any other connector: as on main."""
+    if holder:
+        _behind_a_holder(monkeypatch)
+    async with _gateway(tmp_path, 'relay-undecodable', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        bad = json.dumps({'type': 'inbound', 'bufferId': 'buf-bad', 'event': {
+            'text': 'x', 'message_id': '1', 'source': ['not', 'a', 'source']}}) + '\n'
+        send.owed['buf-bad'] = bad
+        await send.links[-1].send(bad)
+        if not holder:
+            await async_wait_until(lambda: len(send.links) >= 6, timeout=30, what='dial after dial')
+            assert _failed(outgoing) == []
+            del send.owed['buf-bad']
+            return
+        await async_wait_until(lambda: _failed(outgoing), timeout=30, what='the report')
+        await send('1700000000.009900', 'D-after', 'behind it')
+        await async_wait_until(lambda: executed == ['behind it'], timeout=20, what='the turn of the one behind it')
+        (buffer_id, said), = _failed(outgoing)
+        assert (buffer_id, len(send.links)) == ('buf-bad', 3) and said
+        await send.links[-1].close()                                # a fourth dial: reported at once
+        await async_wait_until(lambda: len(_failed(outgoing)) == 2, timeout=20, what='the next report')
+        assert len(send.links) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_starts_while_the_link_is_down_waits_for_the_next_link(tmp_path, monkeypatch):
+    """The fifth reader's H3: a message stored and acknowledged behind a running turn. When its own turn started
+    between two links the start was refused (``permission_denied``: no link to ask who the connector is), the
+    row ended failed, and the connector, which has its ACK, never gave it again."""
+    async with _gateway(tmp_path, 'relay-start-linkless', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        running, finish = asyncio.Event(), asyncio.Event()
+
+        async def slow(_event):
+            running.set()
+            await finish.wait()
+            execution_result.get()['result'] = {'final_response': 'reply first', 'messages': []}
+            return 'reply first'
+        executed = _stub_model(runner, monkeypatch, {'first': slow})
+        transport = adapter._transport
+        await send('1700000000.010000', 'D-q', 'first')
+        await running.wait()
+        await send('1700000000.010100', 'D-q', 'second')
+        await async_wait_until(lambda: 'buf-1700000000.010100' in _acked(outgoing), timeout=20, what='its ACK')
+        send.described.clear()
+        old = transport._ws
+        await send.links[-1].close()
+        await async_wait_until(lambda: transport._ws not in (None, old), timeout=10, what='the next link, not ready')
+        finish.set()
+        began = asyncio.get_running_loop().time()
+        await async_wait_until(lambda: asyncio.get_running_loop().time() - began >= 0.5, what='its turn is due')
+        assert executed == ['first']
+        send.described.set()
+        await async_wait_until(lambda: executed == ['first', 'second'], timeout=20, what='the second turn')
+
+
+@pytest.mark.asyncio
+async def test_a_buffered_frame_handled_with_no_socket_reaches_the_handler():
+    """The fifth reader's D4: a transport with no socket has dropped no link, so the frame is not one of a link
+    being dropped. It was dropped with no word; main calls the handler."""
+    from gateway.relay.ws_transport import WebSocketRelayTransport
+    transport = WebSocketRelayTransport('ws://127.0.0.1:1/relay', 'slack', 'fixture-bot', gateway_id='fixture-gateway',
+                                        upgrade_secret='fixture-secret')
+    handled = []
+
+    async def handler(event):
+        handled.append(event.text)
+    transport.set_inbound_handler(handler)
+    for buffer_id in (None, 'buf-1'):
+        frame = {'type': 'inbound', 'event': {'text': str(buffer_id), 'message_id': '1',
+                                              'source': {'platform': 'slack', 'chat_id': 'D1'}}}
+        await transport._on_inbound(frame | ({'bufferId': buffer_id} if buffer_id else {}))
+    assert handled == ['None', 'buf-1']
 
 
 @pytest.mark.asyncio
@@ -552,20 +750,21 @@ async def test_a_refusal_for_now_leaves_the_frame_unacknowledged_and_the_link_up
 
 
 @pytest.mark.asyncio
-async def test_a_frame_that_cannot_come_again_does_not_drop_the_link(tmp_path, monkeypatch, caplog):
+async def test_a_frame_that_cannot_come_again_waits_for_the_registration_as_long_as_it_takes(
+        tmp_path, monkeypatch, caplog):
+    """The fifth reader's D1: a frame with no bufferId names no link and cannot come again. Given up on after the
+    wait a buffered frame gets, it was lost; main waits for the adapter and runs it. It does not drop the link."""
     async with _gateway(tmp_path, 'relay-live-frame', reconnect=True) as (runner, _authority, send, outgoing, adapter):
-        """Nor does it take with it the same chat's message behind it, which still has time (Prism 6d3eab4c2165)."""
         executed = _stub_model(runner, monkeypatch)
-        monkeypatch.setenv('HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT', '0.05')   # a wait of 1 s
+        monkeypatch.setenv('HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT', '0.01')   # a buffered frame's wait: 0.2 s
         del runner.adapters[Platform.RELAY]
         await send('1700000000.000850', 'D9', 'not buffered', buffered=False)
-        began = asyncio.get_running_loop().time()
-        await async_wait_until(lambda: asyncio.get_running_loop().time() - began >= 0.6, what='most of the wait')
-        await send('1700000000.000900', 'D9', 'in time', buffered=False)
-        await async_wait_until(lambda: 'chat D9 that came with no bufferId' in caplog.text, timeout=20, what='the loss')
+        await async_wait_until(lambda: adapter._admission_lanes, timeout=10, what='the delivery waits')
+        waiting, = adapter._admission_lanes.values()
+        assert not (await asyncio.wait([waiting], timeout=1.5))[0]
         runner.adapters[Platform.RELAY] = adapter
-        await async_wait_until(lambda: executed == ['in time'], timeout=20, what='its turn')
-        assert len(send.links) == 1
+        await async_wait_until(lambda: executed == ['not buffered'], timeout=20, what='its turn')
+        assert len(send.links) == 1 and 'that came with no bufferId' not in caplog.text
 
 
 async def _raise(_event):
