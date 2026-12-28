@@ -65,6 +65,7 @@ from agent.conversation_compression_telemetry import (
 )
 from agent.manual_compression_feedback import compression_aborted_warning
 from agent.memory_provider import PRE_COMPRESS_CHECKPOINT_API_VERSION
+from agent.notice_text import NoticeKind, NoticeText
 from storage_user_copy import error_type_name
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_request_tokens_rough
 from agent.session_activity import ActivityProvenance, compaction_persists_session_activity, normalize_activity_provenance
@@ -2053,9 +2054,8 @@ def _emit_feasibility_notice(agent: Any, msg: str) -> None:
     unchanged verdict must not re-warn on each `/model --once` restore or fallback cycle (#114707)."""
     if getattr(agent, "_last_feasibility_notice", None) == msg:
         return
-    agent._last_feasibility_notice = msg
-    agent._compression_warning = msg
-    agent._emit_warning(msg)
+    agent._last_feasibility_notice = agent._compression_warning = NoticeText(msg, NoticeKind.AUXILIARY_FAILURE)
+    agent._emit_warning(agent._compression_warning)
 
 
 def _lower_threshold_to_aux_context(
@@ -2274,9 +2274,9 @@ def replay_compression_warning(agent: Any) -> None:
     msg = getattr(agent, "_compression_warning", None)
     if msg and agent.status_callback:
         # Replayed as a classified diagnostic so every sink applies its own policy snapshot.
-        from gateway.warning_notifications import DiagnosticText
+        from gateway.warning_notifications import as_diagnostic
         with contextlib.suppress(Exception):
-            agent.status_callback("lifecycle", DiagnosticText(msg))
+            agent.status_callback("lifecycle", as_diagnostic(msg))
 
 
 def conversation_history_after_compression(
@@ -3597,7 +3597,8 @@ def _warn_summary_or_aux_fallback(agent: Any) -> None:
     if summary_error:
         if getattr(agent, "_last_compression_summary_warning", None) != summary_error:
             agent._last_compression_summary_warning = summary_error
-            agent._emit_warning(f"⚠️ Compression summary failed: {summary_error}. Inserted a fallback context marker.")
+            msg = f"⚠️ Compression summary failed: {summary_error}. Inserted a fallback context marker."
+            agent._emit_warning(NoticeText(msg, NoticeKind.AUXILIARY_FAILURE))
     else:
         # Aux model may have errored and been recovered on main; tell the user their
         # auxiliary.compression.model is broken even though compression succeeded.
@@ -3607,14 +3608,12 @@ def _warn_summary_or_aux_fallback(agent: Any) -> None:
         _aux_key = (_aux_fail_model, _aux_fail_err)
         if _aux_fail_model and getattr(agent, "_last_aux_fallback_warning_key", None) != _aux_key:
             agent._last_aux_fallback_warning_key = _aux_key
-            logger.warning(
-                "Configured compression model %r failed (%s); recovered using the main model.",
-                _aux_fail_model, _aux_fail_err or "unknown error",
-            )
-            agent._emit_warning(
+            logger.warning("Configured compression model %r failed (%s); recovered using the main model.",
+                           _aux_fail_model, _aux_fail_err or "unknown error")
+            agent._emit_warning(NoticeText(
                 f"ℹ Configured compression model '{_aux_fail_model}' failed, so Hermes summarised "
-                "with your main model instead. Check auxiliary.compression.model in your config."
-            )
+                "with your main model instead. Check auxiliary.compression.model in your config.",
+                NoticeKind.AUXILIARY_FAILURE))
 
 
 def _reset_read_dedup_caches(task_id: str, *, session_id: str = "") -> None:
