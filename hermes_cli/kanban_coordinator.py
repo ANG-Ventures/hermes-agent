@@ -11,7 +11,7 @@ raises :class:`KanbanBoardAway`, and ``hermes kanban ...`` and the ``kanban_*`` 
 (:func:`kanban_entry`, :func:`tool_door`). ``state: moving`` is the minutes of the move: writers are refused and told
 to try again. The readers that work inside a long-lived process ask the home too (:func:`at_home`, ``READERS``):
 ``/kanban`` typed in a chat (:func:`run_slash`), the gateway's notifier and the dashboard's board routes
-(:func:`board_route_class`, :func:`board_events`).
+(:func:`board_route_class`, :func:`board_events`, :func:`board_live`).
 
 The move, run on a computer that is one of its two ends (the other is reached by ssh):
 
@@ -111,6 +111,7 @@ READERS = {
     "notify-receipt": "gateway.kanban_notify_suppress:home_record_suppressed",
     "plugin-request": "hermes_cli.kanban_coordinator:_plugin_request",
     "events": "hermes_cli.kanban_coordinator:board_events",
+    "board-live": "hermes_cli.kanban_coordinator:board_live",
 }
 
 _own_move: ContextVar[bool] = ContextVar("kanban_coordinator_own_move", default=False)
@@ -1144,6 +1145,17 @@ def board_events(board: Optional[str], cursor: Optional[int], conn: Optional[sql
         return at_home("events", board=board, cursor=cursor)
     from hermes_cli import kanban_db_notify as kbn
     return kbn.board_events_after(cursor, board=board, conn=conn)
+
+
+def board_live(board: str) -> bool:
+    """Whether the named board exists and is not archived, for the dashboard's event stream. Asked of the board's
+    home when the board is away: the copy here does not know a board made, archived or removed since the move.
+    Raises :class:`KanbanBoardAway` when the home cannot be asked."""
+    if not _served and away() is not None:
+        return bool(at_home("board-live", board=board))
+    from hermes_cli import kanban_db as kb
+    # The archive tombstone is a board.json too, so existence alone is not liveness.
+    return kb.board_exists(board) and not kb.board_archived(board, kb.read_board_metadata(board))
 
 
 def _serve_reader(payload: dict) -> int:
