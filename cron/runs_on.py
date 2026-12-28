@@ -64,6 +64,14 @@ def this_host(hosts: dict[str, Any]) -> str:
     return short
 
 
+def registered_host() -> Optional[str]:
+    """This computer's id when the host registry carries it (by id or alias), else None: the registry is missing or
+    unreadable, or this computer is not in it."""
+    hosts = _registry(HOSTS_REL, "hosts")
+    here = this_host(hosts)
+    return here if here in hosts else None
+
+
 def coordinator_host(hosts: dict[str, Any]) -> Optional[str]:
     """The holder of the coordinator role: the first host of its chain the registry carries as active. None while the
     role is switched off or the registry cannot be read, and then no scheduler runs a ``coordinator`` row."""

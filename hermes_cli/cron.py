@@ -381,18 +381,30 @@ def _job_warnings(job: dict[str, Any]) -> list[str]:
     return lines
 
 
-def cron_tick(lane="all"):
+def cron_tick(lane="all", named_rows_only=False):
     """Run due jobs once and exit (external-scheduler mode: a system crontab calls this).
 
     No gateway runs here by definition, and none is started: agent jobs are skipped with a logged
     reason until the gateway is up (headless surfaces refuse rather than spawn). ``lane``: see
-    ``cron.scheduler_tick.tick``."""
+    ``cron.scheduler_tick.tick``. ``named_rows_only``: this computer's scheduler runs beside the
+    main one and takes only the jobs whose ``runs_on`` names it (cron/runs_on.py). A computer the
+    host registry does not carry cannot be named by any job, so the tick is refused (exit 2)
+    before the store or its locks are touched."""
     from cron.scheduler import CronTickYielded, tick
     from hermes_cli.observability.shared_metrics_process import begin_process
 
+    scope = {}
+    if named_rows_only:
+        from cron.runs_on import HOSTS_REL, registered_host
+
+        if registered_host() is None:
+            print(f"✗ cron tick --named-rows-only refused: this computer is not a host in {HOSTS_REL}; "
+                  "no job was run", file=sys.stderr)
+            return 2
+        scope["named_rows_only"] = True
     begin_process("cron")
     try:
-        tick(verbose=True, lane=lane, headless=True)
+        tick(verbose=True, lane=lane, headless=True, **scope)
     except CronTickYielded as exc:
         # Inert for a one-shot CLI (no boot fingerprint); report cleanly rather than traceback.
         print(color(f"✗ {exc}", Colors.YELLOW))
@@ -1549,7 +1561,7 @@ _CRON_SUBCOMMANDS = {
     "status": lambda a: cron_status() or 0,
     "doctor": lambda a: cron_doctor(),
     "runtime-export": lambda a: cron_runtime_export(a),
-    "tick": lambda a: cron_tick(getattr(a, "lane", "all")),
+    "tick": lambda a: cron_tick(getattr(a, "lane", "all"), getattr(a, "named_rows_only", False)),
     "runner": lambda a: cron_runner(a),
     "runs": lambda a: cron_runs(getattr(a, "job_id", None), getattr(a, "limit", 20)) or 0,
     "incidents": lambda a: cron_incidents(a),

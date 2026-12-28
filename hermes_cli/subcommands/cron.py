@@ -305,6 +305,10 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         "--lane", choices=["all", "agent", "script"], default="all",
         help="Lane to tick (cron/lanes.py): 'agent' leaves the script lane and its "
              ".tick-script.lock to the script runner (default: all)")
+    cron_tick.add_argument(
+        "--named-rows-only", action="store_true",
+        help="A second scheduler beside the main one: run only the jobs whose runs_on names this "
+             "computer. Refused (exit 2) when this computer is not in config/fleet-hosts.json")
     cron_runner = cron_subparsers.add_parser(
         "runner", help="Run the cron script runner (plain-script jobs outside the gateway)")
     cron_runner.add_argument(
