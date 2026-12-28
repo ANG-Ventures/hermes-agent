@@ -199,10 +199,11 @@ _LOGGED: set = set()
 
 @contextlib.contextmanager
 def one_reading():
-    """Inside the block this thread asks the files behind the exact-value masks once: the served lists, the
-    credential files of the home (``agent.redact_home_files``) and the off switch. For one walk over many strings
-    that all existed before it: a value stored meanwhile counts from the next walk on. Only a complete answer is
-    kept, one that met an unreadable file is asked for again. Values registered in memory are always read live."""
+    """Inside the block this thread looks once at the files that every masking call looks at: the served lists and
+    the off switch. For one walk over many strings that all existed before it: a value is in its served list before
+    its command returns, so no string of the walk holds one served later. Anything with a recheck deadline (the home
+    files, the whole-vault mask) keeps it: a walk can run for minutes. Only a complete answer is kept, one that met
+    an unreadable file is asked for again."""
     if getattr(_LOCAL, "reading", None) is not None:
         yield
         return
@@ -217,6 +218,18 @@ def reading() -> dict:
     """What this thread's :func:`one_reading` block holds; outside of one a dict nobody keeps."""
     held = getattr(_LOCAL, "reading", None)
     return {} if held is None else held
+
+
+def guard_off(root) -> bool:
+    """Whether ``<fleet root>/state/secret-guard-off`` turns the exact-value masks off. A :func:`one_reading` block
+    keeps only a "no": a switch removed while it runs masks again from the next string."""
+    held, asked = reading(), ("guard on", str(root))
+    if asked in held:
+        return False
+    if os.path.exists(os.path.join(root, "state", "secret-guard-off")):  # Path.exists can raise before Python 3.14
+        return True
+    held[asked] = True
+    return False
 
 
 def _count(kind: str, n: int = 1) -> None:
@@ -477,8 +490,7 @@ def _collect(kind: str, raw_ids=None, root=None) -> tuple:
         held, asked = reading(), ("served", kind, str(root), tuple(sids), cache_dirs)
         if asked in held:
             return held[asked]
-        if (root / "state" / "secret-guard-off").exists():
-            held[asked] = ()
+        if guard_off(root):
             return ()
         out: list = []
         complete = True
@@ -894,13 +906,9 @@ def _vault_entry():
         root = _fleet_root()
     except Exception:
         return None
-    key = _vault_key(root)
-    held, asked = reading(), ("vault", str(root), key)
-    if asked in held:
-        return held[asked]
-    if (root / "state" / "secret-guard-off").exists():
-        held[asked] = None
+    if guard_off(root):
         return None
+    key = _vault_key(root)
     first = stale = False
     with _LOCK:
         entry = _VAULT.get(key)
@@ -917,10 +925,7 @@ def _vault_entry():
     elif not entry["ready"].is_set() and not getattr(_LOCAL, "vault_busy", False):
         entry["ready"].wait(_VAULT_FIRST_LOAD_WAIT_S)
     with _LOCK:
-        entry = _VAULT.get(key)
-    if entry is not None and entry["ready"].is_set():  # else the first load still runs on another thread
-        held[asked] = entry
-    return entry
+        return _VAULT.get(key)
 
 
 def start_vault_refresh() -> None:

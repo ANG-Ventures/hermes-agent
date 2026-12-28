@@ -64,11 +64,15 @@ def walk(top: str) -> Iterator[tuple[str, list[str], tuple[str, ...]]]:
 
 
 def _list(folder: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
-    """(folders, files, whether one is a link: its target can change kind and leave *folder* untouched)."""
+    """(folders, files, whether one is a link: its target can change kind and leave *folder* untouched). An entry
+    that cannot be told counts as a link: its folder is listed again next time."""
     dirs, files, linked = [], [], False
     with os.scandir(folder) as entries:
         for entry in entries:
-            linked = linked or entry.is_symlink()
+            try:
+                linked = linked or entry.is_symlink()
+            except OSError:
+                linked = True
             try:
                 is_dir = entry.is_dir()
             except OSError:

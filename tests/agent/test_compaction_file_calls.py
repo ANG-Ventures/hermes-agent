@@ -2,16 +2,18 @@
 
 In a busy gateway each file call hands the GIL to another thread, so calls per string and per folder entry
 turned into minutes. Counts, not times. Every secret value here is made up."""
+import contextlib
 import json
 import os
 import threading
+import time
+import types
 
 import pytest
 
 from agent import memory_manager, prompt_builder as pb, redact_home_files, redact_secret_sources, secret_served, skill_folders
 from agent.redact import redact_for_egress
 from agent.redact_secret_sources import REDACTED_SECRET_SOURCE_VALUE
-from hermes_constants import hermes_home_key
 
 SERVED, HOME_FILE, VAULT = "k7Qp2xRa9served", "Wq8ZtN5rLx2Vmnop3JhG6sKd", "TSTvaultValue00012"
 MASKS = {SERVED: secret_served.MASK, HOME_FILE: REDACTED_SECRET_SOURCE_VALUE, VAULT: secret_served.VAULT_MASK}
@@ -35,7 +37,6 @@ def fleet(tmp_path, monkeypatch):
     monkeypatch.delenv("OP_CACHE_DIR", raising=False)
     for name in ("_HELD", "_VIEWS", "_DUE", "_ROOTS", "_NAMED"):
         monkeypatch.setattr(redact_home_files, name, {})
-    monkeypatch.setattr(redact_home_files, "_PARTIAL", set(), raising=False)
     monkeypatch.setattr(redact_secret_sources, "_VALUES_BY_HOME", {})
     secret_served.clear_served_values()
     yield root
@@ -72,7 +73,8 @@ def file_calls(monkeypatch):
     return seen
 
 
-def test_a_hand_off_asks_the_files_once_not_once_per_string(fleet, file_calls):
+def test_a_hand_off_asks_the_files_once_not_once_per_string(fleet, file_calls, monkeypatch):
+    monkeypatch.setattr(redact_home_files, "_RECHECK_S", 3600.0)  # its look once a second goes by time, not by strings
     counts = []
     for strings in (20, 1000):  # each row is two strings: role and content
         memory_manager._redact_messages_for_egress(_transcript(20))  # loaded
@@ -124,15 +126,51 @@ def test_an_answer_that_met_an_unreadable_file_is_asked_again_in_the_same_hand_o
     assert SERVED not in second and HOME_FILE not in second
 
 
-def test_a_home_file_load_running_elsewhere_is_not_held(fleet):
-    key = hermes_home_key()
-    redact_home_files.home_file_values(key)
+@pytest.fixture
+def clock(monkeypatch):
+    """The monotonic clock both masks read, moved by hand."""
+    now = [1000.0]
+    fake = types.SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]})
+    monkeypatch.setattr(redact_home_files, "time", fake)
+    monkeypatch.setattr(secret_served, "time", fake)
+    return now
+
+
+def test_a_home_file_recheck_that_falls_due_during_a_hand_off_is_made(fleet, clock):
+    """A credential stored after the last look and before the hand-off: some of its strings can hold it."""
+    late = "Zr4HtY8wQe1Uio6PaS9dFg"
+    redact_for_egress("the build ended")
+    (fleet / "profiles" / "worker" / ".env").write_text(f"SERVICE_API_KEY={late}\n", encoding="utf-8")
     with secret_served.one_reading():
-        with redact_home_files._LOAD:
-            redact_home_files.home_file_values(key)
-        assert ("home", key) not in secret_served.reading()
-        redact_home_files.home_file_values(key)
-        assert ("home", key) in secret_served.reading()
+        clock[0] += 0.5
+        assert late in redact_for_egress(f"row {late}")  # not due yet, as outside of a hand-off
+        clock[0] += 1.0
+        assert late not in redact_for_egress(f"row {late}")
+
+
+def test_a_vault_refresh_that_falls_due_during_a_hand_off_is_started(fleet, clock):
+    late = "TSTlateVaultValue00077"
+    redact_for_egress("the build ended")
+    _json(fleet / "secrets" / "op-cache" / ("d" * 64 + ".json"), {"ref": "op://v/j/password", "value": late, "fetched_at": 1})
+    with secret_served.one_reading():
+        clock[0] += 299
+        assert late in redact_for_egress(f"row {late}")
+        clock[0] += 2
+        redact_for_egress("the build ended")
+        for thread in threading.enumerate():
+            if thread.name == "vault-mask-refresh":
+                thread.join(10)
+        assert late not in redact_for_egress(f"row {late}")
+
+
+def test_an_off_switch_removed_during_a_hand_off_masks_again(fleet):
+    switch = fleet / "state" / "secret-guard-off"
+    switch.touch()
+    with secret_served.one_reading():
+        assert VAULT in redact_for_egress(f"row {VAULT}")
+        switch.unlink()
+        text = redact_for_egress(" ".join(MASKS))
+    assert not any(value in text for value in MASKS)
 
 
 @pytest.fixture
@@ -202,3 +240,27 @@ def test_the_kept_walk_agrees_with_os_walk(skills):
     real = [(folder, sorted(dirs), sorted(files)) for folder, dirs, files in os.walk(skills, followlinks=True)]
     for _ in range(2):
         assert [(f, sorted(d), sorted(n)) for f, d, n in skill_folders.walk(str(skills))] == real
+
+
+@pytest.mark.platforms("posix")
+def test_an_entry_that_cannot_be_told_keeps_its_siblings(skills, monkeypatch):
+    real, bad = os.scandir, str(skills / "devops" / "ops-2")
+
+    class Entry:
+        def __init__(self, entry):
+            self.name, self.is_dir, self._entry = entry.name, entry.is_dir, entry
+
+        def is_symlink(self):
+            if self._entry.path == bad:
+                raise OSError("busy")
+            return self._entry.is_symlink()
+
+    @contextlib.contextmanager
+    def scandir(path):
+        with real(path) as entries:
+            yield map(Entry, entries)
+    monkeypatch.setattr(skill_folders, "_KEPT", type(skill_folders._KEPT)())
+    monkeypatch.setattr(os, "scandir", scandir)
+    walked = {folder: dirs for folder, dirs, _ in skill_folders.walk(str(skills))}
+    assert sorted(walked[str(skills / "devops")]) == [f"ops-{i}" for i in range(5)]
+    assert str(skills / "devops") not in skill_folders._KEPT[str(skills)]  # listed again next time
