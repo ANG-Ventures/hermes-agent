@@ -94,16 +94,18 @@ async def delivery_failed(runner: Any, d: dict, what: str, exc: Exception, *, no
 
 async def settle(runner: Any, d: dict) -> None:
     """Delivered: the batch's ``open_claim`` ends. The cursor has moved already; a failed write is made up by the next
-    tick, and until then this process knows not to deliver the batch again."""
+    tick, and until then this process knows not to deliver the batch again. So it does when the claim is not there any
+    more: the subscription has moved to another chat and took it along, or another gateway took the batch over."""
     d["settled"] = True
     _batches(runner).pop(_batch_key(d), None)
+    claim, settled = d["sub"].get("open_claim"), False
     try:
-        await _to_thread_process_service(runner._kanban_advance, d["sub"], d["cursor"], d.get("board"))
-        unwritten_settles(runner).pop(_batch_key(d), None)
+        settled = await _to_thread_process_service(runner._kanban_advance, d["sub"], d["cursor"], d.get("board"))
     except Exception as exc:  # health: allow BLE001 -- see above
-        unwritten_settles(runner)[_batch_key(d)] = d["cursor"]
         logger.warning("kanban notifier: cursor of %s not written again after its delivery: %s",
                        d["sub"]["task_id"], exc)
+    if claim and not settled:
+        unwritten_settles(runner).add(claim)
 
 
 async def withhold_claimed(d: dict) -> None:

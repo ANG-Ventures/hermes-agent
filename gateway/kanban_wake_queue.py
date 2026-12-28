@@ -198,6 +198,12 @@ def never_started(entry: dict) -> bool:
     return bool(entry.get("state") == "claimed" and entry.get("queued_at"))
 
 
+def restart_successors(claims: dict) -> dict:
+    """``key`` -> the ``<key>#restartN`` claim a restart redispatch created for it (newest N)."""
+    found = sorted((int(n), k) for k in claims for n in [k.rpartition("#restart")[2]] if "#restart" in k and n.isdigit())
+    return {k.rpartition("#restart")[0]: k for _n, k in found}
+
+
 def claim_outcomes(board: Optional[str], task_id: str, event_ids: list) -> dict:
     """event id -> the outcome so far of the claim that owns the event's wake; no entry without a claim (blocking)."""
     from gateway import kanban_boomerang_wake as ah
@@ -391,13 +397,20 @@ def _owner_gate(runner: Any, claim: dict, home: dict) -> Optional[str]:
     """Why the owner-wake sends nothing to ``home``, or None (blocking). Its profile gate
     (``kanban.wake_owner_profiles``) passed the home the wake was claimed for; the card may have another one now."""
     from gateway import kanban_boomerang_wake as ah
-    from gateway import kanban_owner_wake as ow
 
     if not str(claim.get("path") or "").startswith("owner-wake"):
         return None
     live = ah.resolve_home(getattr(runner, "session_store", None), home["home_sid"], home["route"])
-    if live is None:
-        return None   # no session to wake: the turn's delivery says so
+    return not_allowed(runner, [claim], live) if live is not None else None   # else the turn's delivery says so
+
+
+def not_allowed(runner: Any, wakes: list, live: Any) -> Optional[str]:
+    """Why ``wakes`` (claims or handbacks) must not wake the session ``live``, or None (blocking): one of them is an
+    owner-wake and ``kanban.wake_owner_profiles`` does not name the session's profile."""
+    from gateway import kanban_owner_wake as ow
+
+    if not any(str(w.get("path") or "").startswith("owner-wake") for w in wakes):
+        return None
     # The gateway's own policy, as the owner-wake scan reads it: a child asks from inside its home's profile scope.
     profile, allowed = _run_in_fresh_context(lambda: (ow.owner_profile_of(runner, live), ow.resolve_settings()[1]))
     return None if profile in allowed else f"its home's profile {profile!r} is not an operator profile"
@@ -504,6 +517,35 @@ async def _drop(entry: dict, state: Any, reason: str, *, comment: bool = True) -
                             state=ah.STATE_TERMINAL, outcome="dropped", reason=reason, finished_at=time.time())
 
 
+async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, handled: bool, arrived: bool,
+                    turn_failed: bool) -> bool:
+    """One part of a pending handback; ``failure`` says why it was not taken."""
+    from gateway import kanban_boomerang_wake as ah
+
+    token = ah._SEND_FAILURE.set(failure)
+    try:
+        if part == ah.PART_TURN:
+            return await ah.resurface(runner, handback, handback.get("turn"))
+        if handled:
+            return await ah._deliver_handled_line(runner, handback, handback, turn_failed=turn_failed)
+        # ``delivered_line`` says the wake arrived: only on the turn part's receipt (``arrived``), never for a turn
+        # that is still owed or was dead-lettered.
+        line = (handback.get("delivered_line") if arrived else None) or handback.get("line")
+        return await ah.post_line(runner, handback, str(line or ""))
+    finally:
+        ah._SEND_FAILURE.reset(token)
+
+
+async def drop_handback(state: Any, handback: dict, reason: str) -> None:
+    """A pending handback nobody may get any more: a comment on its card, then the row goes."""
+    claim = await asyncio.to_thread(state.get_claim, handback.get("claim_key") or "") or {}
+    await asyncio.to_thread(_drop_comment, {"row": handback.get("kind"), "wake_text": handback.get("turn"), **claim,
+                                            **handback}, reason)
+    await asyncio.to_thread(state.drop_handback, handback["delegation_id"])
+    logger.info("kanban boomerang-wake: handback of %s dropped: %s delegation=%s", handback["task_id"], reason,
+                handback["delegation_id"])
+
+
 async def _surface(runner: Any, entry: dict, state: Any, reason: str) -> None:
     """The original wake to the home ``entry`` names, once, and no child: the claim ends ``owner_review``.
     ``resurface`` keeps every later stale rule off the turn: they judge what a child found, and no child ran."""
@@ -529,7 +571,7 @@ def _drop_comment(entry: dict, reason: str) -> None:
     is never written twice, so a kill in between repeats nothing."""
     from gateway import kanban_boomerang_wake as ah
 
-    head = f"{ah.MARKER} dropped a {entry.get('row')} wake that waited in the queue: {reason}."
+    head = f"{ah.MARKER} dropped a {entry.get('row')} wake: {reason}."
     tail = f"(delegation {entry['delegation_id']})"
     said = f"It said: {ah._first_line(entry.get('wake_text'))}"
     if ah._dead_letter_comment(entry, entry["delegation_id"], f"{head} {said} {tail}"):
