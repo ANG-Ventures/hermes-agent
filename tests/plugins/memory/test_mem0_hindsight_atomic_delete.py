@@ -108,3 +108,183 @@ def test_receipt_and_write_ahead_cap(stores, store, make, tool, verb, count):
     assert new()._velocity_count(first["op"]) == 1
     assert "hour" in _call(new(), tool, memory_id="turn")["error"]
     assert len(store.receipts) == 1
+
+@pytest.mark.parametrize("tool,options", [(DELETE, {}), (FORGET, {}), (FORGET, {"restore": True})])
+def test_write_before_act_is_mandatory(agent, store, monkeypatch, tool, options):
+    def denied(row):
+        raise OSError("no space")
+    monkeypatch.setattr(agent, "_ledger_append", denied)
+    result = _call(agent, tool, memory_id="turn", **options)
+    assert "not applied" in result["error"] and "ledger" in result["error"]
+    assert store.verbs() == ["inspect"]
+
+
+def test_outcome_failure_does_not_hide_commit_or_reset_cap(make, store, monkeypatch):
+    p = make("hindsight", hindsight_atomic_delete=True, max_delete_per_hour=1)
+    append = p._ledger_append
+
+    def only_sent(row):
+        if row["outcome"] != "sent":
+            raise OSError("no space")
+        append(row)
+    monkeypatch.setattr(p, "_ledger_append", only_sent)
+    result = _call(p, DELETE, memory_id="turn")
+    assert result["deleted"] == 1 and "warning" in result
+    assert "hour" in _call(p, DELETE, memory_id="turn")["error"]
+    assert store.verbs().count("erase") == 1
+
+
+def test_two_providers_share_one_available_attempt(make, store, stores):
+    agents = [make("hindsight", hindsight_atomic_delete=True, max_delete_per_hour=1) for _ in range(2)]
+    with ThreadPoolExecutor(2) as pool:
+        answers = list(pool.map(lambda p: _call(p, DELETE, memory_id="turn"), agents))
+    assert sum("error" in r for r in answers) == len(store.receipts) == 1
+    assert [r["outcome"] for r in _ledger(stores[2])] == ["sent", "ok"]
+
+
+@pytest.mark.parametrize("verb", ["hide", "erase", "restore"])
+@pytest.mark.parametrize("status", ["pending", "inflight"])
+def test_refuse_the_document_queue_without_changing_any_row(agent, store, verb, status):
+    q = CaptureQueue(capture_pipeline.default_queue_path())
+    assert q.enqueue("turn", {"text": "untouched"}, kind="conclude" if status == "pending" else "turn",
+                     target=agent._get_client()._target)
+    if status == "inflight":
+        assert q.lease_one()
+    assert q.enqueue("unrelated", {"text": "also untouched"})
+    with contextlib.closing(q._connect()) as conn:
+        before = conn.execute("SELECT * FROM capture_queue ORDER BY idem_key").fetchall()
+        mid = "turn" if verb == "restore" else "fact:" + str(uuid.uuid4())
+        result = _call(agent, DELETE if verb == "erase" else FORGET, memory_id=mid,
+                       **({"restore": True} if verb == "restore" else {}))
+        assert "queued on this machine" in result["error"]
+        assert conn.execute("SELECT * FROM capture_queue ORDER BY idem_key").fetchall() == before
+    assert set(store.verbs()) <= {"inspect"} and not agent._ledger_path().exists()
+
+
+@pytest.mark.parametrize("during", ["before", "inspect", "erase"])
+def test_maintenance_never_holds_or_replays(agent, stores, store, during):
+    def start():
+        window.write_flag(hindsight_hold.flag_path(), minutes=1, reason="test")
+
+    def handle(*args):
+        answer = store.handle(*args)
+        if args[2]["action"] == during:
+            start()
+        return answer
+    if during == "before":
+        start()
+    stores[1].handle = handle
+    store.replies["erase"] = BUSY
+    result = _call(agent, DELETE, memory_id="turn")
+    assert "maintenance" in result["error"] and not hindsight_hold.held()
+    assert store.verbs() == {"before": [], "inspect": ["inspect"], "erase": ["inspect", "erase"]}[during]
+
+
+@pytest.mark.parametrize("snapshot,reason", [({"hard": True}, "scrubbed"), ({"queued": 1}, "written"),
+                                            ({"stored": False}, "not found"), ({"generation": None}, "inspection")])
+def test_no_mutation_on_bad_inspection(agent, store, snapshot, reason):
+    store.snapshot.update(snapshot)
+    out = _call(agent, FORGET, memory_id="turn")
+    assert reason in out["error"] and store.verbs() == ["inspect"]
+    assert not agent._ledger_path().exists()
+
+
+def test_busy_never_refreshes_key_or_generation(agent, store, stores):
+    def handle(*args):
+        answer = store.handle(*args)
+        if store.verbs() == ["inspect", "erase"]:
+            store.snapshot["generation"] = "present:replacement"
+            del store.replies["erase"]
+        return answer
+    store.replies["erase"] = BUSY
+    stores[1].handle = handle
+    result = _call(agent, DELETE, memory_id="turn")
+    assert "changed" in result["error"] and not store.receipts
+    assert store.verbs() == ["inspect", "erase", "erase"] and store.actions[1] == store.actions[2]
+    assert [r["outcome"] for r in _ledger(stores[2])] == ["sent", "fail"]
+    assert agent._velocity_count("delete") == 1
+
+
+def test_busy_stops_within_one_wait(agent, store, monkeypatch):
+    monkeypatch.setattr(hindsight_backend, "_DELETE_WAIT_S", .25)
+    store.replies["hide"] = BUSY
+    result = _call(agent, FORGET, memory_id="turn")
+    assert "not applied" in result["error"] and "busy" in result["error"]
+    assert store.verbs().count("hide") > 1 and len({b.get("operation_key") for b in store.actions[1:]}) == 1
+    assert agent._velocity_count("forget") == 1
+
+
+@pytest.mark.parametrize("refusal", [(409, {"reason": "hard"}), (503, {"detail": "not applied: rollback"}),
+                                     (403, {}), (400, {}), (404, {})])
+def test_refusal_never_escalates_or_falls_back(agent, store, refusal):
+    store.replies["hide"] = refusal
+    assert "not applied" in _call(agent, FORGET, memory_id="turn")["error"]
+    assert store.verbs() == ["inspect", "hide"]
+
+
+@pytest.mark.parametrize("commit", [True, False])
+def test_lost_answer_only_polls_matching_receipt(agent, store, stores, monkeypatch, commit):
+    monkeypatch.setattr(hindsight_backend, "_DELETE_WAIT_S", .4)
+    if not commit:
+        store.replies["erase"] = (504, {})
+
+    def handle(*args):
+        status, answer = store.handle(*args)
+        if args[2]["action"] == "erase":
+            return None, None  # reset connection
+        if args[2]["action"] == "receipt" and store.verbs().count("receipt") == 1:
+            return 200, dict(answer, operation_key=str(uuid.uuid4()))
+        return status, answer
+    stores[1].handle = handle
+    out = _call(agent, DELETE, memory_id="turn")
+    key = store.actions[1]["operation_key"]
+    assert len(store.verbs()) >= 4 and store.verbs()[:2] == ["inspect", "erase"]
+    assert all(b == {"bank_id": agent._get_client().bank, "id": "turn", "action": "receipt", "operation_key": key}
+               for b in store.actions[2:])
+    assert all((m, path) == ("POST", ROUTE) for m, path, *_ in stores[1].calls)
+    if commit:
+        assert out["receipt"] == store.receipts[key] and out["deleted"] == 1
+    else:
+        assert out["error"] == "unconfirmed, nothing more will be sent" and out["operation_key"] == key
+        assert not store.receipts
+    assert [r["outcome"] for r in _ledger(stores[2])] == ["sent", "ok" if commit else "unconfirmed"]
+
+
+def test_budget_covers_inspection_and_each_read(agent, monkeypatch):
+    now = [100.0]
+    from plugins.memory.mem0 import atomic_delete
+    from types import SimpleNamespace
+    monkeypatch.setattr(atomic_delete, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda n: now.__setitem__(0, now[0]+n)))
+    monkeypatch.setattr(hindsight_backend, "_DELETE_WAIT_S", 10)
+    calls = []
+
+    def send(method, path, *, body, deadline, **kw):
+        calls.append((body["action"], now[0], deadline))
+        if body["action"] == "inspect":
+            now[0] += 1
+            return Store().snapshot
+        if body["action"] == "erase":
+            now[0] += 2
+        else:
+            now[0] = deadline
+        raise TimeoutError
+    monkeypatch.setattr(agent._get_client(), "_request", send)
+    assert "unconfirmed" in _call(agent, DELETE, memory_id="turn")["error"]
+    assert calls[1][2] < 110 and len(calls) > 3
+    assert all(start < end <= 110 and end - start <= 2 for _, start, end in calls[2:])
+    assert now[0] == 110
+
+
+@pytest.mark.parametrize("status", [200, 404, 503, None])
+def test_restore_uses_only_typed_route_even_when_mixed_or_reply_lost(agent, store, stores, status):
+    store.snapshot["hard"] = True  # one scrubbed archive alongside an eligible fact
+    if status != 200:
+        store.replies["restore"] = status, {"changed": ["eligible"], "unknown": []}
+    out = _call(agent, FORGET, memory_id="turn", restore=True)
+    assert [(m, path) for m, path, *_ in stores[1].calls] == [("POST", ROUTE), ("POST", RETIRE)]
+    assert store.actions[-1] == {"bank_id": agent._get_client().bank, "document_id": "turn", "restore": True}
+    if status == 200:
+        assert out["result"] == "restored" and out["facts"] == 1
+    else:
+        assert ("not applied" if status == 404 else "unconfirmed") in out["error"]
+    assert agent._velocity_count("forget") == 1
