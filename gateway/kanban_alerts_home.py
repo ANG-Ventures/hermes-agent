@@ -74,6 +74,10 @@ def own_session_ids(entry: Any, home_sid: Optional[str]) -> set[str]:
     return {str(home_sid or ""), str(getattr(entry, "session_id", "") or "")} - {""}
 
 
+class HomeLeased(RuntimeError):
+    """Another delivery owns the home; no send was attempted."""
+
+
 async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str], task_id: str,
                     title: str, kinds: Any, event_ts: Any, carried_ids: Any = (),
                     claimed_key=None, events=()) -> None:
@@ -95,12 +99,14 @@ async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str],
         if events:
             held = await asyncio.to_thread(_ow.take_owner, runner, entry, board, task_id, events)
             if held is None:
-                raise RuntimeError("alerts home wake already leased")
+                raise HomeLeased("alerts home wake already leased")
             if not held:
                 return
     card = {"board": board, "task_id": task_id, "title": title,
             "items": [{"kind": k, "trigger": k, "event_ts": event_ts} for k in kinds]}
     if not await _ow.deliver_turn(runner, entry, text, [card]):
+        if held:
+            await asyncio.to_thread(kanban_wakes.gateway_op, "release", board, refs=list(held.values()))
         raise RuntimeError(f"#alerts home session {getattr(entry, 'session_key', '?')} did not take the wake")
     if recorded:
         if held:

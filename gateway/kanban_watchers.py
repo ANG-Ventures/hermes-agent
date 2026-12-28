@@ -2207,7 +2207,7 @@ class GatewayKanbanWatchersMixin:
         self._kanban_lifecycle_digest = lifecycle_digest
         from gateway import kanban_home_route as _hr
         from gateway import kanban_notify_suppress as _ns
-        from gateway import kanban_notifier_settle as _settle
+        from gateway import kanban_notifier_settle as _settle, kanban_alerts_home as _alh
         from gateway import kanban_wake_defer as _defer
         from gateway import kanban_wake_queue as _wake_queue
 
@@ -2430,8 +2430,6 @@ class GatewayKanbanWatchersMixin:
                     _alerts_ids: set = set()
                     _alerts_own_ids: set = set()
                     if wake_agent and sub["platform"] != "api_server":
-                        from gateway import kanban_alerts_home as _alh
-
                         _alerts_home_sid = getattr(task, "session_id", None) if task else None
                         _alerts_entry = await asyncio.to_thread(
                             _alh.live_alerts_home, getattr(self, "session_store", None),
@@ -3076,6 +3074,10 @@ class GatewayKanbanWatchersMixin:
                             handled = {i for i, why in d["suppressed"].items() if why == "boomerang-claimed"}
                             await finish_wakes(d, "handled", handled)
                             live_ids = {i for i, kind in _wake_evs.items() if kind in _wake_kinds}
+                            if recorded and wake_downgrade and not _defer_pending:
+                                # A passive line is not a turn. Leave the owner's fallback claimable,
+                                # without replaying the notifier's downgraded batch every poll.
+                                await finish_wakes(d, "deferred", d["held"].keys() - live_ids, reason="owner-only")
                             await finish_wakes(d, "dropped", d["held"].keys() - live_ids)
                         if wake_agent and (_self_ids or _suppressed_ids) and not _wake_kinds:
                             logger.info(
@@ -3405,6 +3407,12 @@ class GatewayKanbanWatchersMixin:
                             try:
                                 await _push_wake()
                                 sub_fail_counts.pop(sub_key, None)
+                            except _alh.HomeLeased:
+                                from hermes_cli import kanban_wakes
+                                await asyncio.to_thread(kanban_wakes.gateway_op, "release", board_slug,
+                                                        refs=list(d["held"].values()), unattempted=True)
+                                await _settle.put_back(self, d)
+                                continue
                             except Exception as _wk_err:
                                 # Put back so the next tick retries it: the event is NOT lost.
                                 await _failed_wake("wake-only delivery failed", _wk_err)

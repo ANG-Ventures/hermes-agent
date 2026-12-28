@@ -140,6 +140,8 @@ def gateway_op(action, board=None, **args):
     with kb.pin_first_board_resolution(), db.connect_closing(board=board or None) as conn, kb.write_txn(conn):
         if action == "evaluate":
             return pending.evaluate(conn, args["row"])
+        if action == "identity":
+            return _import_identity(conn, args["row"])
         if action == "import":
             return _import_pending(conn, **args)
         if action == "defer":
@@ -150,6 +152,11 @@ def gateway_op(action, board=None, **args):
                     recipient=args["recipient"], trigger=kind)
         if action in ("owner", "take"):
             return _take(conn, action, **args)
+        if action == "release":
+            for wid, gen, _ in args["refs"]:
+                _cas(conn, wid, gen, "state='owed', holder=NULL, holder_boot_id=NULL, claim_expires=NULL, "
+                     "attempts=attempts-?", (int(args.get("unattempted", False)),), "state='claimed'")
+            return
         if action == "finish":
             for wid, gen, _ in args["refs"]:
                 settle(conn, wid, expected_gen=gen, state=args["state"], outcome=args["state"])
@@ -157,12 +164,26 @@ def gateway_op(action, board=None, **args):
         raise ValueError(action)
 
 
+def _same_deferral(row, generation):
+    pending = json.loads(row.detail or "{}").get("pending", {})
+    return any(wid == row.id and gen == generation for wid, gen, _ in pending.get("wake_refs", ()))
+
+
 def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=()):
     # Never split a coalesced payload between two deliveries. A live lease holds the batch.
     ids = {i for i, _ in events}
-    wanted = {wid for wid, _, _ in refs}
+    wanted = {wid: gen for wid, gen, _ in refs}
     rows = [r for r in open_for(conn, task_id=task_id, recipient=recipient)
-            if (r.id in wanted if action == "take" else r.cause_event_id in ids and r.state != "deferred")]
+            if (r.id in wanted if action == "take" else
+                r.cause_event_id in ids and (r.state != "deferred" or r.reason == "owner-only"))]
+    if action == "take":
+        for row in rows:
+            # An expired claim can succeed the mirrored deferral, but not a different payload.
+            if row.state == "deferred" and row.gen == wanted[row.id]:
+                continue
+            if row.state == "claimed" and _same_deferral(row, wanted[row.id]):
+                continue
+            return {}
     now = int(time.time())
     if any((r.state == "claimed" and r.claim_expires > now) or
            (r.state == "deferred" and (r.not_before or 0) > now) for r in rows):
@@ -186,26 +207,40 @@ def _save_pending(conn, *, row, profile, refs):
         conn.execute("UPDATE owed_wakes SET detail=? WHERE id=? AND gen=? AND state='deferred'", (detail, wid, gen))
 
 
-def _import_pending(conn, *, row, profile):
-    from hermes_cli import conversations, kanban_db_notify
-
-    sub = row["sub"]
+def _import_identity(conn, row):
     task = row["task_id"]
     found = conn.execute("SELECT conversation_id FROM kanban_notify_subs WHERE task_id=? AND platform=? "
                          "AND chat_id=? AND thread_id=?", (task, row["platform"], row["chat_id"], row["thread_id"])).fetchone()
-    cid = sub.get("conversation_id") or (found and found[0])
+    home = conn.execute("SELECT home_conversation_id FROM tasks WHERE id=?", (task,)).fetchone()
+    return (found and found[0], home and home[0])
+
+
+def import_pending(row, profile):
+    # The conversation store belongs to the gateway, not the board coordinator.
+    from hermes_cli import conversations, kanban_db_notify
+
+    row = dict(row, sub=dict(row["sub"]))  # publish only after commit
+    sub = row["sub"]
+    found, home = gateway_op("identity", row["board"], row=row)
+    cid = sub.get("conversation_id") or found
     if not cid and row.get("session_key"):
         cid = conversations.of_key(row["session_key"], profile=row.get("sub_profile") or profile)
     if not cid:
-        home = conn.execute("SELECT home_conversation_id FROM tasks WHERE id=?", (task,)).fetchone()
-        cid = kanban_db_notify._sub_conversation(sub, conversations.live(), home and home[0])
+        cid = kanban_db_notify._sub_conversation(sub, conversations.live(), home)
     if not cid:
         return row  # no unambiguous recipient: retain the legacy route rather than lose the turn
     chat = conversations.get(cid)
     if chat and chat.state == "live":
         cid = chat.conversation_id
-        sub.update(conversation_id=cid, _wake_key=chat.session_key)
-        row["session_key"] = chat.session_key
+        row["session_key"] = sub["_wake_key"] = chat.session_key
+    sub["conversation_id"] = cid
+    return gateway_op("import", row["board"], row=row, profile=profile)
+
+
+def _import_pending(conn, *, row, profile):
+    task = row["task_id"]
+    cid = row["sub"]["conversation_id"]
+    row.pop("has_legacy_wake", None)
     marks = ",".join("?" for _ in row["kinds"])
     event = conn.execute(f"SELECT id, kind FROM task_events WHERE task_id=? AND id<=? AND kind IN ({marks}) "
                          "ORDER BY id DESC LIMIT 1", (task, row["cursor"], *row["kinds"])).fetchone()

@@ -447,13 +447,16 @@ def _import(state, profile):
     from hermes_cli import kanban_wakes
     for key, row in list(state.rows.items()):
         if not row.get("wake_refs"):
-            state.rows[key] = kanban_wakes.gateway_op("import", row["board"], row=row, profile=profile)
+            state.rows[key] = kanban_wakes.import_pending(row, profile)
     for row in kanban_wakes.gateway_op("pending", profile=profile):
         key = row_key(row["board"], row["sub"])
         if key not in state.rows or row["cursor"] >= state.rows[key]["cursor"]:
             state.rows[key] = row
     if state.rows:
-        state.write()
+        try:
+            state.write()
+        except OSError:
+            state.unsaved = True  # the board already owns the imported rows
     state.prepared = True
 
 
@@ -545,10 +548,9 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         try:
             if (not on and row.get("wake_refs") and not await finish_pending(row, "reconcile")
                     and not row.get("has_legacy_wake")):
-                # On rollback the JSON mirror may already have been settled.
-                state.rows.pop(key, None)
-                dirty = True
-                continue
+                # A crash during deferred fire leaves the mirror *behind* the claim.
+                # Take only an expired claim for this exact payload, after the gate below.
+                recorded = True
             if recorded:
                 drop = await asyncio.to_thread(kanban_wakes.gateway_op, "evaluate", row["board"], row=row)
             else:
@@ -581,7 +583,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                     state.rows.pop(key, None)
                     dirty = True
                     continue
-                row["wake_refs"] = list(held.values())
+                # Keep the durable deferral receipt intact until admission succeeds.
+                row = dict(row, wake_refs=list(held.values()))
         except Exception as exc:
             logger.warning("kanban wake deferred: cannot re-read %s (%s); retrying", key, exc)
             continue
@@ -616,6 +619,13 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                     profile=sub_profile, wake_kind=KANBAN,
                 )
         except Exception as exc:
+            if recorded and held:
+                from gateway.kanban_owner_wake import _active_profile
+                retry = dict(row, wake_refs=[[wid, gen + 1, n] for wid, gen, n in held.values()])
+                await asyncio.to_thread(kanban_wakes.gateway_op, "defer", row["board"], row=retry,
+                                        profile=_active_profile(runner), refs=list(held.values()))
+                state.rows[key] = retry
+                dirty = True
             logger.warning("kanban wake deferred-fire failed for %s on %s/%s: %s; kept for retry",
                            task_id, platform_str, chat_id, exc, exc_info=True)
             continue
@@ -626,5 +636,10 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         state.rows.pop(key, None)
         dirty = True
     if dirty or state.unsaved:
-        await asyncio.to_thread(state.write)
+        try:
+            await asyncio.to_thread(state.write)
+        except OSError:
+            if not on:
+                raise
+            state.unsaved = True
     return fired

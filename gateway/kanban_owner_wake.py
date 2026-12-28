@@ -1219,6 +1219,10 @@ def read_card(kb: Any, board: str, task_id: str, *, typed=False) -> Optional[dic
     return dict(row) if row else None
 
 
+class UnlistedOwner(RuntimeError):
+    """No conversation for a legacy owner session key."""
+
+
 def take_owner(runner, entry, board, task_id, events):
     """Use the actual destination, including deadman reroutes and #alerts redirects."""
     from gateway.kanban_watchers_notifier import claimant_id
@@ -1226,7 +1230,7 @@ def take_owner(runner, entry, board, task_id, events):
 
     cid = conversations.of_key(entry.session_key, profile=owner_profile_of(runner, entry))
     if not cid:
-        raise RuntimeError("owner conversation not listed")
+        raise UnlistedOwner("owner conversation not listed")
     return kanban_wakes.gateway_op("owner", board, task_id=task_id, recipient=cid,
                                    events=events, boot_id=claimant_id())
 
@@ -1510,11 +1514,19 @@ async def tick(runner: Any, *, now: Optional[float] = None,
 
     from gateway import kanban_boomerang_wake as _ah
 
+    async def finish(board, refs, disposition):
+        try:
+            await asyncio.to_thread(kanban_wakes.gateway_op, "finish", board, refs=refs, state=disposition)
+        except Exception as exc:
+            if mode != "shadow":
+                raise
+            logger.warning("record_mismatch name=owed_wakes key=%s shadow finish: %s", board, exc)
+
     auto_on = _ah.enabled()
     store = getattr(runner, "session_store", None)
     by_session: dict[str, tuple[Any, list[tuple[str, dict]]]] = {}
     for key, card in list(state.pending.items()):
-        # Expire ITEMS by their own age, never a fresh event with an old card.
+        # Expire legacy items by their own age, never a fresh event with an old card.
         fresh = [i for i in card.get("items") or []
                  if mode == "on" or now - float(i.get("queued_at", now)) <= PENDING_MAX_AGE_SECONDS]
         if len(fresh) != len(card.get("items") or []):
@@ -1558,14 +1570,16 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             cid = current.get("home_conversation_id") if mode == "on" and not card.get("recipient") else None
             entry = await asyncio.to_thread(resolve_owner, store, card["home_sid"],
                                             _hr.read_session_row, **({"conversation_id": cid} if cid else {}))
+            if cid and entry is None:
+                chat = await asyncio.to_thread(conversations.get, cid)
+                if chat and chat.state == "live":
+                    continue  # the live store may still be loading after a gateway restart
         except (_hr.SessionLookupError, conversations.ConversationStoreUnavailable) as exc:
             logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)
             continue
         # The operator gate applies to the OWNER's profile: one multiplexing
         # gateway serves several profiles from one store (Prism P1).
         owner_profile = owner_profile_of(runner, entry)
-        if entry is None and current.get("home_conversation_id") and not card.get("recipient"):
-            continue  # the live store may still be loading after a gateway restart
         if entry is None or not is_chat_origin(entry) or owner_profile not in profiles:
             why = ("no live session-store entry for home " + repr(card["home_sid"]) if entry is None
                    else "home is not a chat origin" if not is_chat_origin(entry)
@@ -1634,6 +1648,10 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             except Exception as exc:
                 logger.warning("kanban owner-wake: cannot claim %s (%s)", key, exc)
                 if mode == "on":
+                    if isinstance(exc, UnlistedOwner):
+                        card["items"] = [i for i in items if now - float(i.get("queued_at", now)) <= PENDING_MAX_AGE_SECONDS]
+                        if not card["items"]:
+                            state.pending.pop(key, None)
                     continue
                 held = {}
             if mode == "on":
@@ -1654,8 +1672,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                 keep = {str(i["event_id"]) for i in items}
                 handled = [ref for eid, ref in held.items() if eid not in keep]
                 if handled:
-                    await asyncio.to_thread(kanban_wakes.gateway_op, "finish", card["board"],
-                                            refs=handled, state="handled")
+                    await finish(card["board"], handled, "handled")
                     refs = [ref for eid, ref in held.items() if eid in keep]
             if not items:
                 state.pending.pop(key, None)
@@ -1678,8 +1695,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         turns += 1
         for key, card in cards:
             if card["wake_refs"]:
-                await asyncio.to_thread(kanban_wakes.gateway_op, "finish", card["board"],
-                                        refs=card["wake_refs"], state="delivered")
+                await finish(card["board"], card["wake_refs"], "delivered")
             state.pending.pop(key, None)
             state.last_wake[key] = now
             for i in card.get("items") or []:
