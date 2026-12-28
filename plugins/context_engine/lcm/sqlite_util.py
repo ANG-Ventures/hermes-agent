@@ -119,6 +119,7 @@ class StoreClosed(sqlite3.Error):
 
 
 _LEDGERED_CALLS = frozenset({"execute", "executemany", "executescript", "commit", "rollback"})
+_MAYBE_AN_OLD_SCHEMA = re.compile(r"no such (?:table|column)|has no column named")
 _COMMIT = re.compile(r"\s*(?:COMMIT|END)\b", re.I)
 _WRITE = re.compile(
     r"\s*(?:(?P<begin>BEGIN\s+(?:IMMEDIATE|EXCLUSIVE))\b"
@@ -274,17 +275,27 @@ class GuardedConnection:
             raise StoreClosed("LCM sqlite connection is closed")
         return self._raw
 
+    def _run(self, raw: sqlite3.Connection, name: str, args: tuple, kwargs: dict):
+        if name not in _LEDGERED_CALLS:
+            return getattr(raw, name)(*args, **kwargs)
+        with _no_half_open_transaction(raw):
+            if self._ledger is not None:
+                return self._ledger.run(raw, name, args, kwargs)
+            return getattr(raw, name)(*args, **kwargs)
+
     def _call(self, name: str, *args, **kwargs):
         with self._guard_lock:
             raw = self._live()
-            if name in _LEDGERED_CALLS:
-                with _no_half_open_transaction(raw):
-                    if self._ledger is not None:
-                        result = self._ledger.run(raw, name, args, kwargs)
-                    else:
-                        result = getattr(raw, name)(*args, **kwargs)
-            else:
-                result = getattr(raw, name)(*args, **kwargs)
+            try:
+                result = self._run(raw, name, args, kwargs)
+            except sqlite3.OperationalError as exc:
+                if name != "execute" or not _MAYBE_AN_OLD_SCHEMA.search(str(exc)):
+                    raise
+                # Another connection may have changed the schema, as an index rebuild does. SQLite notices that
+                # when a statement starts to run, but this one failed before, on a trigger or table that is gone.
+                # Any read that runs loads the schema anew; the failed statement has changed nothing.
+                raw.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                result = self._run(raw, name, args, kwargs)
             return GuardedCursor(result, self) if isinstance(result, sqlite3.Cursor) else result
 
     def __getattr__(self, name: str):

@@ -143,7 +143,7 @@ class _Killed(BaseException):
     pass
 
 
-@pytest.mark.parametrize("after", [2, 5, 10, 16, 18, 20])
+@pytest.mark.parametrize("after", [3, 5, 10, 16, 18, 20])
 def test_an_engine_start_finishes_the_rebuild_of_a_dead_process(db, monkeypatch, after):
     store = _store(db)
     _lose_a_row(store._conn)
@@ -245,6 +245,60 @@ def test_an_outdated_trigger_does_not_refuse_saves_during_the_rebuild(db, monkey
     assert B.repair_external_content_fts(store._conn, SPEC)["rebuilt"] is True
     assert (len(saved), refused) == (10, [])
     assert len(store.search("zebra", limit=50)) == 10
+    _assert_sound(db)
+
+
+@pytest.mark.parametrize("damage, live_index_is_kept_current", [
+    ("DROP TRIGGER msg_fts_insert; CREATE TRIGGER msg_fts_insert AFTER INSERT ON messages BEGIN "
+     "INSERT INTO messages_fts(rowid, content) VALUES (new.store_id, new.content); END", True),
+    # Still answers a MATCH, so only the flag keeps search from trusting it.
+    ("DROP TABLE messages_fts; CREATE VIRTUAL TABLE messages_fts USING fts5(content, content='messages', "
+     "content_rowid='store_id'); INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", False),
+])
+def test_search_finds_what_is_saved_during_and_after_a_rebuild_that_is_given_up(
+        db, monkeypatch, damage, live_index_is_kept_current):
+    store = _store(db)
+    _lose_a_row(store._conn)
+    store._conn.executescript(damage)
+    real, found = fts_rebuild._index_next_rows, []
+
+    def next_rows(conn, *args):
+        if len(found) == 2:
+            full = sqlite3.OperationalError("database or disk is full")
+            full.sqlite_errorcode = sqlite3.SQLITE_FULL
+            raise full
+        found.append(len(store.search("zebra")))
+        conn.execute("INSERT INTO messages(session_id, role, content, search_content, timestamp) "
+                     "VALUES('o', 'user', 'zebra', 'zebra', 1)")
+        return real(conn, *args)
+
+    monkeypatch.setattr(fts_rebuild, "_index_next_rows", next_rows)
+    with pytest.raises(sqlite3.OperationalError, match="full"):
+        B.repair_external_content_fts(store._conn, SPEC)
+    store.append("s", {"role": "user", "content": "zebra after the disk was full"})
+    assert found == [0, 1]  # each search runs before that batch's own row is committed
+    assert len(store.search("zebra")) == 3
+    assert (B.load_integrity_failed(store._conn, SPEC) is None) == live_index_is_kept_current
+    store.close()
+
+
+@pytest.mark.parametrize("save", ["append", "append_batch"])
+@pytest.mark.parametrize("last_use", ["search during the rebuild", "outdated trigger"])
+def test_the_first_save_of_an_open_session_after_the_swap_is_not_refused(db, monkeypatch, last_use, save):
+    """Its connection still knows the triggers from before, and they write to a table or column that is gone."""
+    session = _store(db)
+    if last_use == "outdated trigger":
+        session._conn.executescript(
+            "DROP TRIGGER msg_fts_insert; CREATE TRIGGER msg_fts_insert AFTER INSERT ON messages "
+            "BEGIN INSERT INTO messages_fts(rowid, content) VALUES (new.store_id, new.content); END")
+    else:
+        real = fts_rebuild._index_next_rows
+        monkeypatch.setattr(fts_rebuild, "_index_next_rows", lambda *args: session.search("common") and real(*args))
+    with closing(B._open_background_connection(str(db))) as other:
+        B._rebuild_beside(other, SPEC, now=None)
+    message = {"role": "user", "content": "zebra"}
+    session.append("s", message) if save == "append" else session.append_batch("s", [message])
+    assert len(session.search("zebra")) == 1
     _assert_sound(db)
 
 

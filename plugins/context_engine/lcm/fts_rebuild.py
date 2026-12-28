@@ -30,8 +30,6 @@ from .fts_index import (
     _database_path_for_connection,
     _drop_fts_table,
     _drop_fts_triggers,
-    _fts_needs_rebuild_structural,
-    _fts_stale_triggers,
     get_existing_table_names,
     get_fts_shadow_table_names,
     quote_sql_identifier,
@@ -188,8 +186,6 @@ def _start(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> int | None
     if rebuild_was_started(conn, spec):
         return _live_index(conn, spec)
     _forget(conn, spec)
-    if _fts_needs_rebuild_structural(conn, spec) or _fts_stale_triggers(conn, spec):
-        _drop_live_triggers(conn, spec)  # a damaged index or an outdated trigger makes every save fail
     rowid, table = quote_sql_identifier(spec.content_rowid), quote_sql_identifier(spec.content_table)
     conn.execute(f"CREATE VIRTUAL TABLE {quote_sql_identifier(_side(spec))} USING fts5("
                  f"{quote_sql_identifier(spec.indexed_column)}, content={table}, content_rowid={rowid})")

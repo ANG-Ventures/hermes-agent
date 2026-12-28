@@ -41,6 +41,7 @@ from .fts_integrity import (
     run_at_low_priority,
 )
 from .fts_rebuild import (
+    _paced,
     delete_leftovers,
     rebuild_beside,
     rebuild_is_running,
@@ -3037,14 +3038,25 @@ def _repair_external_content_fts_impl(
 
 def _rebuild_beside(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float | None) -> None:
     def replaced() -> None:
-        _drop_fts_triggers(conn, spec.trigger_sqls)
-        for trigger_sql in spec.trigger_sqls:
-            conn.execute(trigger_sql)
+        _recreate_triggers(conn, spec)
         _record_integrity_checked(conn, spec, now=now)
         _clear_integrity_failed(conn, spec)
 
+    def let_saves_through() -> None:
+        # Either makes every save fail. The state this leaves must also hold if the rebuild is given up.
+        if not _disable_damaged_index(conn, spec, now=time.time() if now is None else now) \
+                and _fts_stale_triggers(conn, spec):
+            _recreate_triggers(conn, spec)
+
     ensure_metadata_table(conn)
+    _paced(conn, let_saves_through)
     rebuild_beside(conn, spec, replaced)
+
+
+def _recreate_triggers(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
+    _drop_fts_triggers(conn, spec.trigger_sqls)
+    for trigger_sql in spec.trigger_sqls:
+        conn.execute(trigger_sql)
 
 
 def _not_checked(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, why: str) -> dict[str, str]:
@@ -3194,6 +3206,21 @@ def _rebuild_thread_key(db_path: str, spec: ExternalContentFtsSpec) -> tuple[str
     return (db_path, f"{spec.table_name}:rebuild")
 
 
+def _disable_damaged_index(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float) -> bool:
+    """Caller holds the write lock, so a sound index that another process just put in place is left alone."""
+    if not _fts_needs_rebuild_structural(conn, spec):
+        return False
+    # Only the triggers that write the damaged FTS table. A trigger that
+    # maintains the content table itself (msg_search_content_default fills
+    # a NULL search_content) must keep firing through the deferral window,
+    # or rows ingested then keep a NULL search_content (C5 #49, PR #1023).
+    _drop_fts_triggers(conn, [sql for sql in spec.trigger_sqls if spec.table_name.lower() in sql.lower()])
+    # Search reads the table itself while this flag stands: the index misses every row saved from here on.
+    _record_integrity_failed(conn, spec, detail="structural repair needed; the index is rebuilt in the background",
+                             now=now)
+    return True
+
+
 def _mark_structural_rebuild_pending(
     conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float
 ) -> None:
@@ -3207,23 +3234,7 @@ def _mark_structural_rebuild_pending(
     try:
         if opened_txn:
             conn.execute("BEGIN IMMEDIATE")
-        # Look again under the lock: another process may just have put a sound index in place.
-        if _fts_needs_rebuild_structural(conn, spec):
-            # Only the triggers that write the damaged FTS table. A trigger that
-            # maintains the content table itself (msg_search_content_default fills
-            # a NULL search_content) must keep firing through the deferral window,
-            # or rows ingested then keep a NULL search_content (C5 #49, PR #1023).
-            _drop_fts_triggers(
-                conn,
-                [sql for sql in spec.trigger_sqls
-                 if spec.table_name.lower() in sql.lower()],
-            )
-            _record_integrity_failed(
-                conn,
-                spec,
-                detail="structural repair needed; background rebuild dispatched at engine load",
-                now=now,
-            )
+        _disable_damaged_index(conn, spec, now=now)
         if opened_txn:
             conn.commit()
     except sqlite3.DatabaseError as exc:
