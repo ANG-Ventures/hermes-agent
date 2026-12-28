@@ -25,6 +25,7 @@ def _named_custom_provider_catalogs() -> list[tuple[str, str, list[tuple[str, st
     discovery (some endpoints have no ``/models`` route). Slugs use the ``custom:<name>`` shape
     ``parse_model_input``/``resolve_runtime_provider`` resolve, so choice ids round-trip."""
     try:
+        from agent.fork_ext.relay_headers import naming_route
         from hermes_cli.config import (get_compatible_custom_providers, is_provider_enabled, load_config)
         from hermes_cli.model_switch import _declared_model_ids, _entry_models_discovered, _models_config_is_allowlist
         from hermes_cli.model_switch_providers import _NativePickerModelList, _fetch_picker_live_models
@@ -50,6 +51,11 @@ def _named_custom_provider_catalogs() -> list[tuple[str, str, list[tuple[str, st
     }
 
     def _entry_catalog(entry: dict) -> tuple[str, str, list[tuple[str, str]]] | None:
+        # Named before the first probe: the Ollama check below already sends the entry's own headers.
+        with naming_route(entry.get("provider_key") or entry.get("name"), base_url=entry.get("base_url")):
+            return _named_entry_catalog(entry)
+
+    def _named_entry_catalog(entry: dict) -> tuple[str, str, list[tuple[str, str]]] | None:
         field = lambda key: str(entry.get(key) or "").strip()
         provider_key, name, base_url = field("provider_key"), field("name"), field("base_url")
         if provider_key.lower() in disabled_keys or not name or not base_url:

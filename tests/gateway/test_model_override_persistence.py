@@ -1,16 +1,14 @@
 """P3b — model override persistence across restart (secret-safe, config-backed-only).
 
-The persisted model override stores ONLY {model, provider, api_mode} — never the
-api_key/base_url (re-resolved from provider config on boot). Only a
-provider-config-resolvable override is persisted; an ad-hoc/unresolvable one is
-skipped. All clear-sites route through the single _set_session_model_override door.
+The chat pin store keeps ONLY {model, provider, api_mode} — never the api_key/base_url
+(each turn resolves them from provider config). All clear-sites route through the single
+_set_session_model_override door.
 """
 
-import json
 import re
 import pathlib
 import pytest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import gateway.run as gateway_run
 from gateway.session import SessionEntry, SessionStore
@@ -41,128 +39,56 @@ def _runner(store):
 REPO = pathlib.Path(__file__).resolve().parents[2]
 
 
+KEY = "agent:main:discord:c1:c1"
+
+
+def _pin(tmp_path):
+    from gateway.chat_model_pins import ChatModelPins
+    return ChatModelPins(tmp_path).get("main", "discord", "c1")
+
+
 class TestPersistedModelOverrideHasNoSecret:
     def test_no_api_key_or_base_url_on_disk(self, tmp_path):
         store = _make_store(tmp_path)
-        key = "agent:main:discord:c1:c1"
-        store._entries[key] = _entry(key)
-        runner = _runner(store)
-        # Force "persistable": patch the resolvability check to return an identity.
-        with patch.object(
-            gateway_run.GatewayRunner, "_model_override_is_persistable",
-            return_value={"model": "claude-fable-5", "provider": "claude-app", "api_mode": "anthropic_messages"},
-        ):
-            runner._set_session_model_override(key, {
-                "model": "claude-fable-5", "provider": "claude-app",
-                "api_key": "sk-SECRET-should-not-persist",
-                "base_url": "https://user:tok@endpoint",
-                "api_mode": "anthropic_messages",
-            })
-        saved_text = (tmp_path / "sessions.json").read_text()
-        assert "sk-SECRET-should-not-persist" not in saved_text
-        assert "user:tok@endpoint" not in saved_text
-        ident = json.loads(saved_text)[key]["model_override_identity"]
-        assert ident == {"model": "claude-fable-5", "provider": "claude-app", "api_mode": "anthropic_messages"}
-        assert "api_key" not in ident and "base_url" not in ident
+        store._entries[KEY] = _entry(KEY)
+        _runner(store)._set_session_model_override(KEY, {
+            "model": "claude-fable-5", "provider": "claude-app",
+            "api_key": "sk-SECRET-must-not-persist",
+            "base_url": "https://user:tok@endpoint",
+            "api_mode": "anthropic_messages",
+        })
+        assert _pin(tmp_path) == (True, {
+            "model": "claude-fable-5", "provider": "claude-app", "api_mode": "anthropic_messages"})
+        for path in filter(pathlib.Path.is_file, tmp_path.rglob("*")):
+            assert b"must-not-persist" not in path.read_bytes(), path.name
+            assert b"user:tok@endpoint" not in path.read_bytes(), path.name
 
 
-class TestAdhocNotPersisted:
-    def test_unresolvable_override_not_persisted(self, tmp_path):
+class TestClear:
+    def test_clear_leaves_a_tombstone_an_old_copy_cannot_undo(self, tmp_path):
         store = _make_store(tmp_path)
-        key = "agent:main:discord:c1:c1"
-        store._entries[key] = _entry(key)
-        runner = _runner(store)
-        # Simulate an ad-hoc / unresolvable override: persistability returns None.
-        with patch.object(gateway_run.GatewayRunner, "_model_override_is_persistable", return_value=None):
-            runner._set_session_model_override(key, {
-                "model": "some-adhoc-model", "provider": "ad-hoc-provider",
-                "api_key": "inline-key", "base_url": "https://adhoc", "api_mode": "openai",
-            })
-        # In-memory override IS set (session still works this run) ...
-        assert key in runner._session_model_overrides
-        # ... but nothing persisted to disk.
-        assert store._entries[key].model_override_identity is None
-        saved = json.loads((tmp_path / "sessions.json").read_text())
-        assert saved[key].get("model_override_identity") is None
-
-
-class TestAtomicModelRouteClear:
-    def test_clear_persists_identity_and_legacy_mirror_together(self, tmp_path):
-        store = _make_store(tmp_path)
-        key = "agent:main:discord:c1:c1"
-        entry = _entry(key)
-        entry.model_override_identity = {
-            "model": "gpt-5.5", "provider": "openai-codex",
-            "api_mode": "codex_responses",
-        }
-        entry.model_override = {
-            "model": "gpt-5.5", "provider": "openai-codex",
-        }
-        store._entries[key] = entry
+        store._entries[KEY] = entry = _entry(KEY)
         store._loaded = True
+        store.set_model_override(KEY, {"model": "gpt-5.5", "provider": "openai-codex"})
+        store.set_model_override(KEY, None)
+        entry.model_override_identity = {"model": "gpt-5.5", "provider": "openai-codex"}
+        store._seed_chat_model_pins(store._entries)
+        assert _pin(tmp_path) == (True, None)
+        assert store.lookup_persisted_route_identity(KEY).state == "absent"
 
-        assert store.clear_model_route_override(key)
-
-        payload = json.loads((tmp_path / "sessions.json").read_text())[key]
-        assert payload["model_override_identity"] is None
-        assert payload.get("model_override") is None
-        restarted = SessionEntry.from_dict(payload)
-        assert restarted.model_override_identity is None
-        assert restarted.model_override is None
-
-    def test_save_failure_rolls_back_both_fields_and_raises(self, tmp_path):
+    def test_a_failed_clear_raises_and_keeps_the_pin_and_memory(self, tmp_path):
         store = _make_store(tmp_path)
-        key = "agent:main:discord:c1:c1"
-        entry = _entry(key)
+        store._entries[KEY] = _entry(KEY)
+        store._loaded = True
         identity = {"model": "gpt-5.5", "provider": "openai-codex"}
-        legacy = {"model": "gpt-5.5", "provider": "openai-codex"}
-        entry.model_override_identity = dict(identity)
-        entry.model_override = dict(legacy)
-        store._entries[key] = entry
-        store._loaded = True
-        # t_cc8533d1: the snapshot is persisted outside ``_lock`` through
-        # ``_persist_routing_data``; a failure there must leave memory intact.
-        store._save = MagicMock(side_effect=OSError("second write failed"))
-        store._persist_routing_data = MagicMock(
-            side_effect=OSError("second write failed")
-        )
-
-        with pytest.raises(OSError, match="second write failed"):
-            store.clear_model_route_override(key)
-
-        assert entry.model_override_identity == identity
-        assert entry.model_override == legacy
-
-
-class TestRehydrateReresolves:
-    def test_rehydrate_reresolves_credentials(self, tmp_path):
-        store = _make_store(tmp_path)
-        key = "agent:main:discord:c1:c1"
-        e = _entry(key)
-        e.model_override_identity = {"model": "claude-fable-5", "provider": "claude-app", "api_mode": "anthropic_messages"}
-        store._entries[key] = e
-        store._ensure_loaded = lambda: None
+        store.set_model_override(KEY, identity)
         runner = _runner(store)
-        with patch.object(
-            gateway_run.GatewayRunner, "_reresolve_model_override_credentials",
-            return_value={"model": "claude-fable-5", "provider": "claude-app",
-                          "api_key": "re-resolved-key", "base_url": "https://real", "api_mode": "anthropic_messages"},
-        ):
-            runner._rehydrate_session_overrides()
-        got = runner._session_model_overrides.get(key)
-        assert got and got["api_key"] == "re-resolved-key" and got["base_url"] == "https://real"
-
-    def test_rehydrate_skips_when_provider_gone(self, tmp_path):
-        store = _make_store(tmp_path)
-        key = "agent:main:discord:c1:c1"
-        e = _entry(key)
-        e.model_override_identity = {"model": "x", "provider": "retired", "api_mode": None}
-        store._entries[key] = e
-        store._ensure_loaded = lambda: None
-        runner = _runner(store)
-        with patch.object(gateway_run.GatewayRunner, "_reresolve_model_override_credentials", return_value=None):
-            runner._rehydrate_session_overrides()  # must not raise
-        assert key not in runner._session_model_overrides
+        runner._session_model_overrides[KEY] = dict(identity)
+        with patch("gateway.chat_model_pins.ChatModelPins.set", side_effect=OSError("write failed")), \
+                pytest.raises(OSError, match="write failed"):
+            runner._set_session_model_override(KEY, None, require_persistence=True)
+        assert _pin(tmp_path) == (True, identity)
+        assert runner._session_model_overrides[KEY] == identity
 
 
 class TestSingleDoorGrep:

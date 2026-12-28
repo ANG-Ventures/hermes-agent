@@ -1234,7 +1234,7 @@ def _endpoint_probe_client(url: str, timeout: float):
     page and the GUI reported "advertised no models" while the CLI saw the model (#63472)."""
     import httpx
     from agent.model_metadata import is_local_endpoint
-    return httpx.AsyncClient(timeout=httpx.Timeout(timeout), trust_env=not is_local_endpoint(url))
+    return httpx.AsyncClient(timeout=httpx.Timeout(timeout), trust_env=not is_local_endpoint(url))  # lane-door: ok -- a typed key and URL
 
 
 @router.post("/api/providers/validate")
@@ -1293,7 +1293,7 @@ async def validate_provider_credential(body: EnvVarUpdate, request: Request):
         headers[auth] = value
 
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:  # lane-door: ok -- _CREDENTIAL_PROBES' own URLs
             resp = await client.get(url, headers=headers)
     except Exception:
         return {"ok": False, "reachable": False, "message": "Could not reach the provider to verify the key."}

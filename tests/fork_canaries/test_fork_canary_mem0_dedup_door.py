@@ -13,6 +13,7 @@ import json
 import logging
 import urllib.error
 import urllib.request
+from types import SimpleNamespace
 
 import pytest
 
@@ -50,6 +51,8 @@ def lane(tmp_path, monkeypatch):
         return io.BytesIO(json.dumps({"data": [{"embedding": [1.0, 0.0]} for _ in body["input"]]}).encode())
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    # A relay lane's opener (this machine only, no proxy, no redirect); the store's requests do not use it.
+    monkeypatch.setattr("agent.fork_ext.loopback_transport.loopback_opener", lambda *_a: SimpleNamespace(open=urlopen))
     from tools import mem0_remember_tool
     from tools.registry import invalidate_check_fn_cache
     invalidate_check_fn_cache()
@@ -103,6 +106,17 @@ def test_an_unusable_door_url_does_not_stop_the_write(lane, monkeypatch):
     assert _remember(STORED)["verdict"] == "stored"
     assert _remember(SIMILAR)["verdict"] == "stored"
     assert lane.embeds == []
+
+
+@pytest.mark.parametrize("base", ["https://relay.example/v1", "http://192.168.1.20:18829/v1"])
+def test_an_off_host_door_gets_neither_the_key_nor_the_text(lane, monkeypatch, caplog, base):
+    # t_8a7e6c81. RED if the caller key and the stored facts go wherever OPENAI_ELR_BASE_URL points.
+    _wire_door(monkeypatch, base)
+    assert _remember(STORED)["verdict"] == "stored"
+    with caplog.at_level(logging.WARNING, logger="plugins.memory.mem0"):
+        assert _remember(SIMILAR)["verdict"] == "stored"
+    assert lane.embeds == []
+    assert "OPENAI_ELR_BASE_URL" in caplog.text and "door-key" not in caplog.text
 
 
 @pytest.mark.parametrize("only", [None, "OPENAI_ELR_BASE_URL", "OPENAI_ELR_KEY"])

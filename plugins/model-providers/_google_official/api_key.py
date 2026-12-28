@@ -98,7 +98,7 @@ def _keepalive_http_client(base_url: str) -> Any:
 
         tls = get_custom_provider_tls_settings(base_url)
         verify = resolve_httpx_verify(ca_bundle=tls.get("ssl_ca_cert"), ssl_verify=tls.get("ssl_verify"), base_url=base_url)
-        return build_keepalive_http_client(base_url, verify=verify)
+        return build_keepalive_http_client(base_url, verify=verify)  # lane-door: ok -- a native Google base only
     except Exception:  # GeminiNativeClient then builds its own httpx client
         logger.warning("Gemini: keepalive client unavailable; using a default client", exc_info=True)
         return None

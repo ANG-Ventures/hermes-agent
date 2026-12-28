@@ -37,7 +37,7 @@ from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Opt
 
 from hermes_cli import kanban_db_capture as cap, kanban_linear_parts as pt
 
-LOCK_SUFFIX = ".linear-sync.lock"
+LOCK_SUFFIX, CLAIMS_SUFFIX = ".linear-sync.lock", ".claims"
 _CAPTURE_TABLES = ("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained")
 # live across unenrol (see the module doc); W7: with the text baseline, the stored form Linear returned for it;
 # E1 (t_d94d416c Prism 8e33090d6004): the remembered secret refusals, so a re-enrol of this file still holds them
@@ -62,8 +62,17 @@ def board_path(conn: sqlite3.Connection) -> str:
 
 
 @contextlib.contextmanager
-def board_sync_lock(path: str) -> Iterator[None]:
-    """Hold the board's one exclusive sync lock. Blocks until granted; released on exit or process death."""
+def board_sync_lock(path: str, *, yields: bool = False) -> Iterator[None]:
+    """Hold the board's one exclusive sync lock. Blocks until granted; released on exit or process death. ``yields``: a
+    claim's flush, one of the many a gateway runs at once. They line up on a second lock file and only the first of the
+    line waits here, so ``linear-sync`` and ``linear-unenrol`` wait for one of them and not for all (t_a7f3c5ae)."""
+    lock = os.fspath(path) + LOCK_SUFFIX
+    with _flock(lock + CLAIMS_SUFFIX) if yields else contextlib.nullcontext(), _flock(lock):
+        yield
+
+
+@contextlib.contextmanager
+def _flock(lock: str) -> Iterator[None]:
     try:
         import fcntl
         nofollow = os.O_NOFOLLOW
@@ -71,7 +80,6 @@ def board_sync_lock(path: str) -> Iterator[None]:
         raise SyncLockRefused('linear sync: secure board locking unsupported') from exc
 
     # O_NOFOLLOW: a planted lock symlink (dangling or not) raises ELOOP instead of opening or creating its target.
-    lock = os.fspath(path) + LOCK_SUFFIX
     try:
         fd = os.open(lock, os.O_RDWR | os.O_CREAT | nofollow, 0o600)
     except OSError as exc:

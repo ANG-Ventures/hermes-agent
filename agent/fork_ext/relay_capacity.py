@@ -53,7 +53,7 @@ class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
 def _http_get_json(url: str, timeout: float) -> Optional[dict]:
     try:
         # Loopback only: never through an env proxy, never across a redirect.
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirect())
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirect())  # lane-door: ok -- /health, no key
         with opener.open(url, timeout=timeout) as resp:
             if getattr(resp, "status", 200) != 200:
                 return None

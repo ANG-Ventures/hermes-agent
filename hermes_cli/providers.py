@@ -115,6 +115,16 @@ class ProviderDef:
     source: str = ""                      # "models.dev", "hermes", "user-config"
 
 
+def bare_custom_provider_def(current_base_url: str) -> Optional[ProviderDef]:
+    """ProviderDef for a direct ``model.provider: custom`` endpoint."""
+    base_url = str(current_base_url or "").strip()
+    if not base_url:
+        return None
+    return ProviderDef(
+        id="custom", name="Custom endpoint", transport="openai_chat", api_key_env_vars=(),
+        base_url=base_url, is_aggregator=False, auth_type="api_key", source="model-config")
+
+
 # -- Aliases: typed name -> Hermes id, a view of ``provider_ids``. The providers left out resolve
 # through their plugin profile here; an entry would answer before it. -------------------------------
 ALIASES: dict[str, str] = alias_view(shorthand=True, without=(

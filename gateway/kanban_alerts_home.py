@@ -78,6 +78,17 @@ class HomeLeased(RuntimeError):
     """Another delivery owns the home; no send was attempted."""
 
 
+def own_event_ids(delivery: dict, ids: set, own: set[str]) -> set:
+    """Those of ``ids`` the home session made itself: its own echo, no wake. With the board on another computer
+    (``files_elsewhere``) a close that made children ready is not one: the owner-wake scan, which gives the home
+    its turn for them when the board is here, reads the copy on this computer and never sees that close. When
+    the board's home did not say which closes did (``facts_unread``), none is taken for an echo."""
+    if delivery.get("facts_unread"):
+        return set()
+    ready = set(delivery.get("ready_state") or ()) if delivery.get("files_elsewhere") else set()
+    return {ev.id for ev in delivery["events"] if ev.id in ids and ev.actor_session_id in own} - ready
+
+
 async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str], task_id: str,
                     title: str, kinds: Any, event_ts: Any, carried_ids: Any = (),
                     claimed_key=None, events=()) -> None:

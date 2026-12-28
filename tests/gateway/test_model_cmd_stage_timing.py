@@ -2,6 +2,8 @@
 import asyncio
 import logging
 import re
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -22,9 +24,9 @@ def _fields(line):
 @pytest.fixture
 def runner(tmp_path, monkeypatch):
     r = _runner_with_store(tmp_path, monkeypatch)
-    async def slow_override(*args, **kwargs):
-        await asyncio.sleep(0.25)
-    r._async_session_store.set_model_override = AsyncMock(side_effect=slow_override)
+    def slow_override(*args, **kwargs):  # the pin write, in its worker thread
+        time.sleep(0.25)  # health: allow HX013 -- the slow write is what the timing line must show
+    r.session_store = SimpleNamespace(set_model_override=slow_override)
     return r
 
 
@@ -101,7 +103,7 @@ async def test_typed_switch_logs_one_line_with_every_stage(runner, caplog):
     for name in mct.PHASES + mct.DURABLE_SPANS + ("record", "other", "total"):
         assert f"{name}_s" in f, (name, lines[0])
     for reached in ("lock_wait", "config", "normalize", "prepare", "resolve", "enrich", "guard",
-                    "fallback_clear", "record_override", "announce", "record_durable", "confirm"):
+                    "fallback_clear", "announce", "record_durable", "confirm"):
         assert f[f"{reached}_s"] != "-", (reached, lines[0])
     # Not reached in this harness: no picker listing, no cached agent, no session DB.
     assert f["listing_s"] == f["agent_switch_s"] == f["record_update_model_s"] == "-", lines[0]

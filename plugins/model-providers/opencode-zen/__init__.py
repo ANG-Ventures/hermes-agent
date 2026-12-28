@@ -86,7 +86,7 @@ class OpenCodeGoProfile(ProviderProfile):
         token = resolved.strip() if isinstance(resolved, str) else ""
         if not token:
             return None
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=10.0) as client:  # lane-door: ok -- opencode.ai
             response = client.get("https://opencode.ai/zen/go/v1/usage",
                                   headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
             response.raise_for_status()

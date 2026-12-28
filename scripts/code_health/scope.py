@@ -132,6 +132,7 @@ def full_guard_triggers(changed: list[str], py_files: list[str], existing_sorted
         "shims": too_many_py or any(p.startswith(_SHIMS_INPUTS) for p in changed),
         "dotenv-readers": too_many_py
         or bool(changed_set & {"scripts/check_dotenv_readers.py", current_path("hermes_cli/dotenv_parser.py")}),
+        "lane-door": too_many_py or "scripts/check_lane_door.py" in changed_set,
     }
 
 

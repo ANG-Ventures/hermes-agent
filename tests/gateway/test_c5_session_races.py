@@ -30,27 +30,6 @@ def _key(store, chat_id="c5-chat"):
     return store._generate_session_key(source)
 
 
-def test_clear_override_does_not_erase_a_newer_set(tmp_path, monkeypatch):
-    """PR #1043 'Override race': a /model set between the clear's capture and
-    its publish survives."""
-    store = _store(tmp_path)
-    key = _key(store, "c5-override")
-    store.set_model_override(key, {"model": "m1", "provider": "p1"})
-    real = store._persist_routing_data
-
-    def hook(*args, **kwargs):
-        monkeypatch.setattr(store, "_persist_routing_data", real)
-        store.set_model_override(key, {"model": "m2", "provider": "p2"})
-        return real(*args, **kwargs)  # the clear's own write lands last
-
-    monkeypatch.setattr(store, "_persist_routing_data", hook)
-    store.clear_model_route_override(key)
-    assert (store._entries[key].model_override or {}).get("model") == "m2"
-    reloaded = _store(tmp_path)
-    reloaded._ensure_loaded()
-    assert (reloaded._entries[key].model_override or {}).get("model") == "m2", "the clear won on disk"
-
-
 def test_hwm_advance_during_flush_is_not_lost(tmp_path, monkeypatch):
     """PR #1043 'Serialize Telegram redelivery HWM': an observe racing a
     checkpoint must leave the tracker dirty (or block until the write ends)."""

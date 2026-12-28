@@ -1,14 +1,14 @@
-"""Fail-fast checks of the proxy environment and of a custom endpoint URL, before httpx sees either."""
+"""A custom endpoint URL and the proxy environment, checked and taken apart before httpx sees either."""
 from __future__ import annotations
 
 import os
+from urllib.parse import parse_qs, urlparse, urlunparse
 
 from utils import normalize_proxy_env_vars
 
 
 def _validate_proxy_env_urls() -> None:
     """Fail fast on malformed proxy env URLs (a shell typo like ``:6153export`` otherwise surfaces as a cryptic httpx ``Invalid port``)."""
-    from urllib.parse import urlparse
     normalize_proxy_env_vars()
     for key in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
         value = str(os.environ.get(key) or "").strip()
@@ -27,7 +27,6 @@ def _validate_proxy_env_urls() -> None:
 
 def _validate_base_url(base_url: str) -> None:
     """Reject obviously broken custom endpoint URLs before they reach httpx."""
-    from urllib.parse import urlparse
     candidate = str(base_url or "").strip()
     if not candidate or candidate.startswith("acp://"):
         return
@@ -40,3 +39,11 @@ def _validate_base_url(base_url: str) -> None:
             f"Malformed custom endpoint URL: {candidate!r}. "
             "Run `hermes setup` or `hermes model` and enter a valid http(s) base URL."
         ) from exc
+
+
+def _extract_url_query_params(url: str):
+    """Extract query params from URL, return (clean_url, default_query dict or None)."""
+    parsed = urlparse(url)
+    if parsed.query:
+        return urlunparse(parsed._replace(query="")), {k: v[0] for k, v in parse_qs(parsed.query).items()}
+    return url, None

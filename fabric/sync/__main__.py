@@ -45,7 +45,7 @@ from persistence.core.admin import AdminUnsupported, ProfileRepairAdmin
 from persistence_assembly import open_profile_repair, profile_scope
 from hermes_cli.dotenv_parser import load_dotenv_dict
 
-from .loop import TICK_S, Leases, Source, SyncLoop, granted, sender, single_writer
+from .loop import TICK_S, Leases, Source, SyncLoop, answering, granted, sender, single_writer
 from .pull import acked, home_lock, pulled, pulling
 from .state import StateLocked, SyncState
 
@@ -96,7 +96,8 @@ def _loop(config: dict[str, Any], homes: Sequence[Path]) -> tuple[SyncLoop, Sync
         source.reader  # noqa: B018
         source.close()
     state = SyncState(state_path)
-    return SyncLoop(sources, state, sender(config["receiver"], key_id, bytes.fromhex(key)), leases), state
+    return SyncLoop(sources, state, sender(config["receiver"], key_id, bytes.fromhex(key)), leases,
+                    answers=answering(config["receiver"], key_id, bytes.fromhex(key))), state
 
 
 def _prepare(args: argparse.Namespace) -> int:

@@ -461,9 +461,8 @@ def test_pinned_session_on_its_own_fallback_says_so_once_per_episode(monkeypatch
     owner.session_store = store
     pin = {"model": "user-pinned/model", "provider": "openrouter"}
     ChatModelPins(tmp_path).set("main", "discord", "test-chat", pin)
-    # The emitting session's own override IS the pin: this is its own failover.
-    monkeypatch.setattr(store, "entry_for",
-                        lambda key: SimpleNamespace(model_override_identity=dict(pin)))
+    # The emitting session is this chat's own, so its choice IS the pin: this is its own failover.
+    monkeypatch.setattr(store, "get_chat_model_pin", lambda key: (True, dict(pin)))
     adapter = RecordingAdapter()
 
     async def scenario():

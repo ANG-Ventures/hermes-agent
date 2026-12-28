@@ -144,6 +144,29 @@ def test_bare_target_gateway_session_no_platform_routes_to_home(_clear_session):
 
 
 # --------------------------------------------------------------------------- #
+# AC2c — a one-shot/CLI/desktop chat binds platform "local" -> home, NOT an error
+# --------------------------------------------------------------------------- #
+def test_bare_target_local_session_routes_to_home(_clear_session):
+    config = _config_with_home()
+    tokens = set_session_vars(
+        platform="local", chat_id="local-1b98", session_key="agent:main:local:dm:local-1b98"
+    )
+    try:
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
+             patch("gateway.outbound.send._send_to_platform",
+                   new=AsyncMock(return_value={"success": True})) as send_mock, \
+             patch("gateway.mirror.mirror_to_session", return_value=True):
+            result = _send("telegram")
+    finally:
+        clear_session_vars(tokens)
+
+    assert "error" not in result, f"local bare send wrongly errored: {result}"
+    assert send_mock.await_args.args[2] == HOME_CHAT
+
+
+# --------------------------------------------------------------------------- #
 # AC3 — cron (+ synthetic platform) -> home, not errored
 # --------------------------------------------------------------------------- #
 def test_bare_target_cron_routes_to_home(_clear_session):

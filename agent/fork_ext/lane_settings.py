@@ -62,6 +62,31 @@ def entry_named(name) -> tuple[str, str]:
     return (entry.get("provider_key") or entry["name"], rh._relay_origin(entry["base_url"])) if entry else ("", "")
 
 
+def holds_key_of(lane, name, api_key) -> bool:
+    """``api_key`` (a string, or a ``key_cmd`` token source) is the caller key of ``lane``, or of the config.yaml entry
+    ``name`` that selected it. A token source is compared by its command, never minted."""
+    from agent.secret_scope import UnscopedSecretError, get_secret_str
+    from providers import get_provider_profile
+    from hermes_cli.runtime_provider import _get_named_custom_provider
+
+    try:
+        entry = _get_named_custom_provider(name, resolve_credentials=False) or {}
+    except Exception:  # health: allow BLE001 -- as in entry_named
+        logger.debug("could not look a provider entry up in config.yaml", exc_info=True)
+        entry = {}
+    if callable(api_key):
+        return bool(entry.get("key_cmd")) and getattr(api_key, "cache_identity", "") == f"cmd:{entry['key_cmd']}"
+    variables = [v for v in getattr(get_provider_profile(lane), "env_vars", ()) if not v.endswith("_BASE_URL")]
+    variables += [entry[field] for field in ("key_env", "api_key_env") if entry.get(field)]
+    keys = {str(entry.get("api_key") or "").strip()}
+    for variable in variables:
+        try:
+            keys.add(get_secret_str(variable, "").strip())
+        except UnscopedSecretError:   # no profile bound: there is no variable to read here
+            pass
+    return str(api_key).strip() in keys - {"", "no-key-required"}
+
+
 def lane_set_to(origin) -> str:
     """The loopback-only lane whose variable or config entry points at ``origin`` right now, else ``""``."""
     for lane in sorted(rh._LOOPBACK_ONLY_LANES):

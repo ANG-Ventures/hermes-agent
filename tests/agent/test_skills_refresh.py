@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 import tools.skill_search as ss
-from agent import prompt_builder as pb, skills_refresh
+from agent import prompt_builder as pb, skill_folders, skills_refresh
 from agent.skills_index_delta import stage_skills_index_note
 from agent.system_prompt import _skills_prompt
 from agent.turn_context import _merge_skill_hints, consume_skills_index_note
@@ -92,8 +92,8 @@ def test_a_pass_walks_a_folder_once_for_both_answers(skills, monkeypatch):
     prompt = _skills_prompt(_agent())
     _turn(_agent(), prompt)
     ss.wait_for_background_builds()
-    walks, real = [], os.walk
-    monkeypatch.setattr(os, "walk", lambda top, **kw: walks.append(top) or real(top, **kw))
+    walks, real = [], skill_folders.walk
+    monkeypatch.setattr(skill_folders, "walk", lambda top: walks.append(top) or real(top))
     skills_refresh.refresh()
     assert walks == [str(skills)]
 

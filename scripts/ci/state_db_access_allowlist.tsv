@@ -22,6 +22,7 @@ plugins/context_engine/lcm/host_uid.py	lcm.db, the LCM engine's own database, wh
 plugins/context_engine/lcm/host_uid_columns.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/ingest_protection.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/lifecycle_state.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/match_rows.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/query_view_store.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/retrieval_core.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/session_move.py	lcm.db, the LCM engine's own database, whose tables share names with state.db

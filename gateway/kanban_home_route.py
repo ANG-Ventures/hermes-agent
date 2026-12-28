@@ -113,6 +113,23 @@ def same_chat(target: Optional[HomeTarget], platform: Any, chat_id: Any, thread_
     )
 
 
+def recorded_chat(cid: str):
+    from hermes_cli import conversations
+
+    try:
+        return conversations.get(cid)
+    except conversations.ConversationStoreUnavailable as exc:
+        raise SessionLookupError(str(exc)) from exc
+
+
+def chat_row(chat) -> dict:
+    import json
+
+    return {"session_key": chat.session_key, "profile_name": chat.profile,
+            "origin_json": json.dumps({"platform": chat.platform, "chat_id": chat.chat_id,
+                                       "thread_id": chat.thread_id})}
+
+
 def read_session_row(session_id: str) -> Optional[dict]:
     """Blocking, READ-ONLY state.db lookup (FleetReview #987); worker thread only.
 
@@ -141,6 +158,20 @@ class HomeCache:
 
         now = _time.time() if now is None else now
         key = (board or "", task_id, (session_id or "").strip())
+        from hermes_cli import kanban_db as kb, kanban_db_notify
+
+        if kanban_db_notify.homes_mode() == "on":
+            # A merge or backfill does not change the session stamp. Don't reuse a cached route.
+            import sqlite3
+
+            try:
+                cid = kb.recorded_card_chat(board, task_id)
+                if cid:
+                    chat = recorded_chat(cid)
+                    row = chat_row(chat) if chat else None
+                    return row, home_from_row(key[2], row)
+            except (sqlite3.Error, OSError, SessionLookupError):
+                return None, HomeResolution(None, LOOKUP_FAILED)
         hit = self._d.get(key)
         if hit is not None and now - hit[0] < HOME_CACHE_TTL:
             return hit[1], hit[2]

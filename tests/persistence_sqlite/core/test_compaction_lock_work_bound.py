@@ -17,7 +17,8 @@ import pytest
 
 from persistence.sqlite import _holder
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store import messages as store
+from persistence.sqlite.conversation._store import messages as store, packed_read
+from persistence.sqlite.conversation._store.messages_sql import _DISPLAY_FOLD_NAMES
 from persistence.sqlite.conversation._store.mutation_transcript import deactivate_message
 from persistence.sqlite.conversation._store.sessions import create_session
 
@@ -130,6 +131,35 @@ def test_work_under_the_write_lock_does_not_grow_with_the_history(tmp_path, monk
     print(f"VM steps under the write lock ({turns.__name__}):", steps)
     assert steps[2_000] > 0
     assert steps[20_000] < 1.5 * steps[2_000], steps
+
+
+def test_a_compaction_steps_few_rows_of_a_long_history(tmp_path, monkeypatch):
+    """Each row the driver steps hands the GIL over, which took minutes on 135,000 rows in a busy gateway (t_a01318bd)."""
+    db = _session(tmp_path / "state.db", 20_000, _live_shaped)
+    stepped = [0]
+
+    def counting(cursor, row):
+        stepped[0] += 1
+        return sqlite3.Row(cursor, row)
+
+    checkout = db._checkout_read_conn
+
+    def counted_checkout():
+        conn = checkout()
+        if conn is not None:
+            conn.row_factory = counting
+        return conn
+
+    try:
+        assert len(_rows(db, "active = 0")) > 19_000
+        args = _compaction(db, "measured")
+        monkeypatch.setattr(db, "_checkout_read_conn", counted_checkout)
+        db._conn.row_factory = counting
+        store.archive_and_compact(db, SID, **args)
+    finally:
+        db.close()
+    print("rows stepped by one compaction:", stepped[0])
+    assert 0 < stepped[0] < 2_000
 
 
 def test_a_plain_append_that_seeds_its_tail_does_not_walk_the_history(tmp_path, monkeypatch):
@@ -253,6 +283,16 @@ def _foreign_identity(db):
     _sql(db, "UPDATE messages SET display_identity = ? WHERE id = ?", first["display_identity"], live["id"])
 
 
+def _odd_bodies(db):
+    """Bodies and times a JSON text cannot carry, or carries only when it is written with care."""
+    archived = _rows(db, "compacted = 1")
+    for row, content in zip(archived[2:], (b"\x00\xff", "nul \x00 inside", 'é "quoted" \\ \U0001f600\n', "", "\x00json:[1]", None)):
+        _sql(db, "UPDATE messages SET content = ? WHERE id = ?", content, row["id"])
+    for row, stamp in zip(archived[9:], (1798476723.9301231, 0.1 + 0.2, 5e-324, 1.7976931348623157e308, -0.0)):
+        _sql(db, "UPDATE messages SET timestamp = ? WHERE id = ?", stamp, row["id"])
+    _reconcile_race(db)
+
+
 def _append(db):
     store.append_messages_batch(db, SID, [{"role": "user", "content": "late", "message_uid": "late", "timestamp": 9000.0}])
 
@@ -342,11 +382,38 @@ def _compact_both_ways(tmp_path, monkeypatch, shape, race, *, covered: bool = Fa
 @pytest.mark.parametrize("race, uses_plan", [
     (_nothing, True), (_append, True), (_append_archived_twin, True),
     (_edit_archived, False), (_edit_live, False), (_undo, False)])
-@pytest.mark.parametrize("shape", [_nothing, _steers, _duplicate_uids, _drifted, _linked, _foreign_identity])
+@pytest.mark.parametrize("shape", [_nothing, _steers, _duplicate_uids, _drifted, _linked, _foreign_identity, _odd_bodies])
 def test_display_columns_equal_the_full_refold(tmp_path, monkeypatch, shape, race, uses_plan, covered):
     planned, full, used = _compact_both_ways(tmp_path, monkeypatch, shape, race, covered=covered)
     assert planned == full
     assert used is uses_plan
+
+
+@pytest.mark.parametrize("batch", [3, 500])
+@pytest.mark.parametrize("shape", [_nothing, _steers, _duplicate_uids, _drifted, _linked, _foreign_identity, _odd_bodies])
+def test_packed_reads_equal_row_by_row_reads(tmp_path, monkeypatch, shape, batch):
+    """Same identities, same rows and, after a compaction, the same display columns."""
+    seed = _seed(tmp_path / "seed.db")
+    shape(seed)
+    seed.close()
+    monkeypatch.setattr(store, "PACKED_ROWS", batch)
+    monkeypatch.setattr(packed_read, "PACKED_ROWS", batch)
+    monkeypatch.setattr(store.time, "time", lambda: 7000.0)
+    read = {}
+    for name in ("packed", "plain"):
+        shutil.copy(tmp_path / "seed.db", tmp_path / f"{name}.db")
+        db = StoreHolder(tmp_path / f"{name}.db")
+        if name == "plain":
+            for module in (store, packed_read):
+                monkeypatch.setattr(module, "packed_batch", lambda conn, _columns, sql, params: conn.execute(sql, params).fetchall())
+        prescan = store._prescan_display_identities(db, SID)
+        with db._read_ctx() as conn:
+            listing = [tuple(row[key] for key in _DISPLAY_FOLD_NAMES) for row in store._list_display_rows(conn, SID)]
+        store.archive_and_compact(db, SID, **_compaction(db, "final"))
+        read[name] = prescan, listing, _display_columns(db)
+        db.close()
+    assert read["packed"][0]
+    assert read["packed"] == read["plain"]
 
 
 def test_a_racing_backfill_of_settled_rows_drops_the_plan(tmp_path, monkeypatch):
