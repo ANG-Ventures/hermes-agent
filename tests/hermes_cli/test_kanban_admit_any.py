@@ -269,3 +269,42 @@ def test_any_warns_and_still_starts_when_the_room_fell_after_the_pick(pool, monk
     [ev] = _events(tid)
     assert SPAWNS == [(tid, "box-b")] and ev["mem_room_gb"] == (None if mem is None else mem - 16.0)
     assert f"WARNING {line.format(need=ev['need_ram_gb'])}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("host, job_id", [("box-a", "t_other"), ("box-b", None)])
+def test_any_counts_leases_on_the_same_ram_and_an_earlier_run_of_the_card(pool, monkeypatch, capsys, host, job_id):
+    """Prism 064d4a50d9f9: box-a is a guest on box-b (one machine), so 8 GB booked on either is not room; nor is an
+    earlier run of this card that still holds its booking (efc56af38ec5). 25 GB - 16 GB reserve - 8 GB = 1 GB."""
+    path = kb.kanban_home() / placement.TABLE_REL
+    doc = json.loads(path.read_text())
+    doc["hosts"]["box-a"]["pressure_from"] = "box-b"
+    path.write_text(json.dumps(doc))
+    sidecar = kb.kanban_home() / "fleet" / kwp.SIDECAR_FILE
+    cfg = json.loads(sidecar.read_text())
+    cfg["hosts"]["box-a"]["enabled"] = cfg["hosts"]["box-c"]["enabled"] = False
+    sidecar.write_text(json.dumps(cfg))
+    tid = _card()
+    placement.reserve(host, "kanban", placement.Footprint(ram_gb=8, threads=1), ttl_s=600, job_id=job_id or tid,
+                      path=kb.kanban_home() / placement.RESERVATIONS_REL)
+    _allocd_sees({"box-b": 60.0})
+    read = ka.placed_room
+
+    def later(*a):
+        _allocd_sees({"box-b": 25.0})
+        return read(*a)
+    monkeypatch.setattr(ka, "placed_room", later)
+    assert _admit_cli(tid, monkeypatch) == 0
+    [ev] = _events(tid)
+    assert (ev["host"], ev["mem_room_gb"], ev["need_ram_gb"]) == ("box-b", 1.0, 3.0)
+    assert "WARNING box-b has 1 GB room, this card's class books 3 GB" in capsys.readouterr().err
+
+
+def test_any_says_unknown_when_the_booking_is_in_another_hosts_ledger(pool, monkeypatch, capsys):
+    """Prism 098d17b0cc1e: off the allocator's host the local ledger lacks its leases, so no number is claimed."""
+    _allocd_sees({"box-b": 100.0})
+    tid = _card()
+    monkeypatch.setattr(placement, "ledger_leases", lambda *a, **k: [])
+    assert _admit_cli(tid, monkeypatch) == 0
+    [ev] = _events(tid)
+    assert ev["mem_room_gb"] is None and SPAWNS == [(tid, "box-b")]
+    assert "box-b: memory room is not known (this card's booking is not in the ledger here)" in capsys.readouterr().err

@@ -313,8 +313,9 @@ def measure_remote(host, signal, workspaces_root: Optional[str] = None) -> Measu
 
 def placed_room(table, name: str, task_id: str) -> dict:
     """``{mem_room_gb, need_ram_gb}`` for the host the allocator just picked (``--host any``, t_81402f5c): its pushed
-    sample and the shared ledger through ``admission.admit``, before this card (whose own booking is left out and is
-    ``need_ram_gb``). A reading that is missing says why in ``mem_room_unknown``; it never raises, so it never stops
+    sample and the shared ledger, folded over the venues that share its RAM as the allocator does
+    (``AdmitContext.for_host``), through ``admission.admit``, before this card (whose newest booking is left out and is
+    ``need_ram_gb``; an earlier run's still counts). A reading that is missing says why in ``mem_room_unknown``; it never raises, so it never stops
     a start."""
     from hermes_cli.fleet_placement import admission as _ad
     from hermes_cli.fleet_placement import alloc_client
@@ -328,13 +329,15 @@ def placed_room(table, name: str, task_id: str) -> dict:
         if err or table is None or hid not in table.hosts:
             return unknown(err or f"{name} is not in the placement table")
         own = [le for le in leases if le.host == hid and str(le.job_id or "").split("#", 1)[0] == task_id]
-        need = round(own[-1].need.ram_gb, 2) if own else None
+        if not own:     # allocd keeps its ledger on another host: this file shows neither this booking nor the others
+            return unknown("this card's booking is not in the ledger here")
+        need = round(own[-1].need.ram_gb, 2)
         sample = pl.sample_for(table, alloc_client.read_samples(now=now), hid)
         if sample is None or sample.status != "fresh":
             return unknown("no fresh sample", need)
-        others = [le for le in leases if le not in own]
-        free = _ad.admit(pl._sample_row(table.hosts[hid], sample), _ad.Estimate(), others, host=hid, limits=limits,
-                         now=now).free
+        others = pl.AdmitContext(CONSUMER, _ad.Estimate(), (), tuple(le for le in leases if le is not own[-1]))
+        free = _ad.admit(pl._sample_row(table.hosts[hid], sample), _ad.Estimate(), others.for_host(table, hid).leases,
+                         host=hid, limits=limits, now=now).free
         return {"mem_room_gb": round(free["mem_gb"], 2), "need_ram_gb": need} if "mem_gb" in free else \
             unknown("no memory reading in the sample", need)
     except Exception as exc:  # health: allow BLE001 -- runs in the claim's event write; the fault is recorded in the event and printed
@@ -661,7 +664,8 @@ def cmd_admit(args) -> int:
            f"FWA binding={p.get('fwa_binding')} cpu_busy={p.get('cpu_busy')}, mem {p.get('mem_available_gb')} GB "
            f"/ reserve {p.get('mem_reserve_gb')} GB")
     print(f"kanban admit: {res['task_id']} spawned on {res['host']} pid={res['pid']} ({how}) event={EVENT}")
-    warning = room_warning(res["host"], p)
+    # A named host was refused unless the card fits, so only the allocator's pick can be short here.
+    warning = room_warning(res["host"], p) if p.get("asked") == ADMIT_ANY else None
     if warning:
         print(f"kanban admit: WARNING {warning}", file=sys.stderr)
     if res["host"] != LOCAL:
