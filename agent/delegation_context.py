@@ -411,7 +411,9 @@ def given_with_the_card(name: str) -> bool:
     """Whether *name* is a ``HERMES_KANBAN_*`` variable this process holds below a card: the dispatcher's board and
     workspace pins, which no ``.env`` load may replace. (``KANBAN_ENV_KEYS`` never come from a ``.env`` at all.) Without
     a card these are ordinary settings, and the ``.env`` wins over the shell. Reads the variables only: it runs while
-    the environment is loaded, before any config may be read."""
+    the environment is loaded, before any config may be read. Any letter case, as ``is_launch_only_env_key``: on Windows
+    ``hermes_kanban_db=`` sets ``HERMES_KANBAN_DB``."""
+    name = name.upper()
     return (name.startswith("HERMES_KANBAN_") and name in os.environ
             and bool(os.environ.get("HERMES_KANBAN_TASK") or os.environ.get(DELEGATED_CHILD_ENV_MARKER)))
 

@@ -664,9 +664,9 @@ def test_a_dotenv_never_replaces_the_card_a_process_was_given(tmp_path, monkeypa
     given = {"HERMES_KANBAN_TASK": "t_1", "HERMES_KANBAN_OWNER_PID": "1", "HERMES_KANBAN_DB": "/board-1.db"}
     (tmp_path / ".env").write_text(
         "HERMES_KANBAN_TASK=t_2\nHERMES_KANBAN_OWNER_PID=\nHERMES_KANBAN_RUN_ID=8\nHERMES_KANBAN_DB=/board-2.db\n"
-        "HERMES_KANBAN_STOP_NUDGE=0\n", encoding="utf-8")
+        "HERMES_KANBAN_STOP_NUDGE=0\nhermes_kanban_db=/board-3.db\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    for name in ("HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_STOP_NUDGE"):
+    for name in ("HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_STOP_NUDGE", "hermes_kanban_db"):
         monkeypatch.setenv(name, "x")  # so that monkeypatch removes what the load leaves
         monkeypatch.delenv(name)
     for name, value in given.items():
@@ -676,6 +676,7 @@ def test_a_dotenv_never_replaces_the_card_a_process_was_given(tmp_path, monkeypa
         load()
         assert {name: os.environ[name] for name in given} == given
         assert "HERMES_KANBAN_RUN_ID" not in os.environ  # not another card's run either
+        assert os.environ.get("hermes_kanban_db") != "/board-3.db"  # on Windows this spelling is the same variable
         assert os.environ["HERMES_KANBAN_STOP_NUDGE"] == "0"  # a setting nobody gave it still comes from the file
 
 
