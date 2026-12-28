@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shlex
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -67,19 +67,24 @@ def test_an_operator_close_with_an_open_line_is_refused_and_told_how_to_answer(h
     assert argv == f"check --db {home / 'kanban.db'} {tid}"
 
 
-def test_the_printed_answer_works_when_pasted(home, capsys):
-    """It names the caller, and keeps the "- " that close_receipts.py matches the line by."""
-    stub(home, REFUSE)
+def test_the_printed_answer_works_when_pasted(home, tmp_path, monkeypatch, capsys):
+    """It names the caller, and stores whole a line that a shell would change: close_receipts.py matches it exactly."""
+    line = """- `a.py` says "it's $HOME" and is_operator("user") is False"""
+    stub(home, f"print({line!r})")
+    (tmp_path / "a dir").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "a dir"))
     tid = close()[0]
-    command = re.search(r"hermes (kanban comment .*), then complete", capsys.readouterr().err)[1]
-    assert f"{tid} --author default " in command
-    pasted = shlex.split(command.replace("<line>", "fix a.py").replace("<ending>", "dropped -- not worth it"))
+    err = capsys.readouterr().err
+    assert 'copied whole from its "- "' in err
+    pasted = shlex.split(err.strip().splitlines()[-1])
+    assert pasted[:-1] == ["hermes", "kanban", "comment", tid, "--author", "default", "--body-file"]
+    Path(pasted[-1]).write_text(f"{line} dropped -- not worth it\n", encoding="utf-8")
     top = argparse.ArgumentParser()
     kc.build_parser(top.add_subparsers(dest="_top"))
-    assert kc.kanban_command(top.parse_args(pasted)) == 0
+    assert kc.kanban_command(top.parse_args(pasted[1:])) == 0
     with kb.connect_closing() as conn:
         row = conn.execute("SELECT author, body FROM task_comments WHERE task_id = ?", (tid,)).fetchone()
-    assert tuple(row) == ("default", "- fix a.py dropped -- not worth it")
+    assert (row[0], row[1].strip()) == ("default", f"{line} dropped -- not worth it")
 
 
 @pytest.mark.parametrize("code", ["pass", f"{REFUSE}; sys.exit(2)", "raise OSError('x')", "time.sleep(60)", None])

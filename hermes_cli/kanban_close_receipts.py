@@ -8,8 +8,11 @@ Switch: ``close_followups`` in ``config/landing-policy.json``. Fail-open: a miss
 from __future__ import annotations
 
 import logging
+import shlex
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 from typing import Optional
 
 from hermes_cli import kanban_db as kb
@@ -38,6 +41,9 @@ def refusal(task_id: str, author: str) -> Optional[str]:
         return None
     if not proc.stdout.strip():
         return None
+    # A file, not a quoted argument: a shell would change the quotes and backticks of a follow-up line.
+    path = shlex.quote(str(Path(tempfile.gettempdir()) / f"{task_id}-answers.md"))
     return (f"cannot complete {task_id}: {proc.stdout.strip()}\n"
-            f"Answer as the operator: hermes kanban comment {task_id} --author {author} \"- <line> <ending>\", "
-            "then complete it again.")
+            f"Answer as the operator: write each line to {path}, copied whole from its \"- \", with its ending added. "
+            "Then run this and complete the card again:\n"
+            f"hermes kanban comment {task_id} --author {shlex.quote(author)} --body-file {path}")
