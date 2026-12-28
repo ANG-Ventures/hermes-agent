@@ -387,18 +387,19 @@ def _durable_sweep_runner(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_durable_clear_fails_once_then_succeeds_before_eviction(monkeypatch, tmp_path):
     runner, store, key, override = _durable_sweep_runner(monkeypatch, tmp_path)
-    save = store._save_sessions_json
+    from gateway.chat_model_pins import ChatModelPins
+    save = ChatModelPins.set
     writes = []
 
-    def fail_once(data):
-        writes.append(data)
+    def fail_once(pins, *args, **kwargs):
+        writes.append(args)
         assert runner._session_model_overrides[key] == override
         runner._evict_cached_agent.assert_not_called()
         if len(writes) == 1:
             raise OSError("disk temporarily unavailable")
-        save(data)
+        save(pins, *args, **kwargs)
 
-    monkeypatch.setattr(store, "_save_sessions_json", fail_once)
+    monkeypatch.setattr(ChatModelPins, "set", fail_once)
     attempt = SimpleNamespace(source=_source(), attempt_id="attempt")
     state = anon_auth.Completed(model="model-1", model_changed=True)
 
@@ -420,13 +421,14 @@ async def test_durable_clear_fails_twice_keeps_override_and_warns(monkeypatch, t
     store.set_model_override(second_key, override)
     runner._session_model_overrides[second_key] = dict(override)
     runner._agent_cache[second_key] = runner._agent_cache[key]
+    from gateway.chat_model_pins import ChatModelPins
     writes = []
 
-    def fail_always(data):
-        writes.append(data)
+    def fail_always(_pins, *args, **_kwargs):
+        writes.append(args)
         raise OSError("disk unavailable")
 
-    monkeypatch.setattr(store, "_save_sessions_json", fail_always)
+    monkeypatch.setattr(ChatModelPins, "set", fail_always)
     attempt = SimpleNamespace(source=_source(), attempt_id="attempt")
     state = anon_auth.Completed(model="model-1", model_changed=True)
     with caplog.at_level(logging.WARNING, logger="gateway.run"):
@@ -436,16 +438,11 @@ async def test_durable_clear_fails_twice_keeps_override_and_warns(monkeypatch, t
     reloaded = SessionStore(sessions_dir=tmp_path, config=runner.config)
     rebuilt = _runner(monkeypatch)
     rebuilt.session_store = reloaded
-    # Fork P3b/RC-3: rehydration re-resolves the persisted identity's credentials from provider
-    # config and fails closed when none resolve (a sandboxed home has no nous credential). The
-    # contract pinned here is that the un-cleared preference survives the restart, not credential
-    # resolution — resolve the identity as-is.
-    rebuilt._reresolve_model_override_credentials = lambda identity: dict(identity)
+    # The contract pinned here is that the un-cleared preference survives the restart.
     for session_key in (key, second_key):
         assert runner._session_model_overrides[session_key] == override
         assert reloaded.get_model_override(session_key) == override
-        rebuilt._rehydrate_session_model_override(session_key)
-        assert rebuilt._session_model_overrides[session_key]["model"] == override["model"]
+        assert rebuilt._session_model_override(session_key)["model"] == override["model"]
         assert any(
             record.levelno == logging.WARNING and session_key in record.getMessage()
             and "failed to clear free-tier override" in record.getMessage()

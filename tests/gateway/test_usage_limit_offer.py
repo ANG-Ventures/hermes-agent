@@ -124,6 +124,7 @@ async def test_a_tap_switches_this_session_only_then_resends_like_retry(monkeypa
     async def _commit(result, ctx, *, source, picker):
         seen["picker"] = picker
         runner._session_model_overrides[ctx.session_key] = {"model": result.new_model, "provider": "nous"}
+        runner._session_state(ctx.session_key).conversation.model_pick_count += 1  # as the real commit does
         return "✓ Model switched to Model Free"
 
     tasks = []
@@ -244,6 +245,7 @@ async def test_a_turn_that_ran_during_the_switch_is_not_retried(monkeypatch):
 
     async def _commit(result, ctx, *, source, picker):
         runner._session_model_overrides[ctx.session_key] = {"model": result.new_model, "provider": "nous"}
+        runner._session_state(ctx.session_key).conversation.model_pick_count += 1  # as the real commit does
         return "✓ Model switched to Model Free"
 
     tasks = []

@@ -1,8 +1,8 @@
 """Credential-free, cross-process model preferences keyed by destination chat.
 
-Separate from transcript routing so key migrations, resets, and participant
-isolation cannot erase a user's choice. NULL is an explicit clear tombstone:
-legacy session snapshots must never resurrect a cleared pin.
+The only place a chat's /model choice is stored. Separate from transcript routing so
+key migrations, resets, and participant isolation cannot erase it. NULL is an explicit
+clear tombstone: the copies old routes still carry must never resurrect a cleared pin.
 """
 from contextlib import closing
 import json
@@ -51,3 +51,10 @@ class ChatModelPins:
                 "DO UPDATE SET identity=excluded.identity"
             )
             conn.execute(sql, (namespace, platform, str(chat_id), json.dumps(clean) if clean else None))
+
+    def rename_namespace(self, old: str, new: str) -> None:
+        """Move a renamed profile's pins; one already made under the new name stays."""
+        if not self.path.exists():
+            return
+        with closing(sqlite3.connect(self.path, timeout=10)) as conn, conn:
+            conn.execute("UPDATE OR IGNORE chat_model_pins SET namespace=? WHERE namespace=?", (new, old))

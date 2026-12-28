@@ -110,7 +110,9 @@ def test_persisted_override_is_shown_before_the_first_turn_after_restart(setting
 
     monkeypatch.setattr(hermes_state, "SessionDB", _no_sqlite)
     adapter, runner, source, home = settings_env
-    (home / "config.yaml").write_text("model:\n  default: default-model\n  provider: default-provider\n")
+    # The choice keeps no endpoint: it runs on the one its provider declares.
+    (home / "config.yaml").write_text("model:\n  default: default-model\n  provider: default-provider\n"
+                                      "providers:\n  picked-provider:\n    name: Picked\n    base_url: https://picked.example/v1\n")
     before_restart = SessionStore(sessions_dir=home / "sessions", config=GatewayConfig())
     key = before_restart.get_or_create_session(source).session_key
     before_restart.set_model_override(key, {
@@ -228,7 +230,7 @@ def test_read_does_not_allocate_or_rehydrate_or_resolve_credentials(settings_env
         raise AssertionError("Settings reads must not prepare runtime state")
 
     monkeypatch.setattr(runner, "_session_state", forbidden)
-    monkeypatch.setattr(runner, "_rehydrate_session_model_override", forbidden)
+    monkeypatch.setattr(runner, "_reresolve_model_override_credentials", forbidden)
     monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", forbidden)
     monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs_for_provider", forbidden)
     assert adapter.get_session_model_settings(source)["model"] == ""

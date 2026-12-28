@@ -308,6 +308,31 @@ def _resolve_channel_runtime(runner, source, model, runtime_kwargs, keep_model=F
     return model, runtime_kwargs
 
 
+def _turn_model_override(runner, skey: str, persisted_identity: Optional[dict]) -> Optional[dict]:
+    """The /model route this turn runs, with its credentials: what memory holds (a one-turn model, or a
+    pick its pin cannot rebuild), else the pin *persisted_identity* resolved now and kept nowhere."""
+    def _identity(o):
+        return runner._configured_route_identity({"model": {
+            "default": o.get("model"), "provider": o.get("provider"), "api_mode": o.get("api_mode"),
+        }})
+    runner._rehydrate_session_model_override(skey)
+    state = runner._peek_session_state(skey)
+    override = state.conversation.model_override if state else None
+    if not persisted_identity:
+        return override
+    if override:
+        if _identity(override) == _identity(persisted_identity):
+            return override
+        # Reconciliation, not a preference clear (P3b/RC-2): the pin is the choice, and it names
+        # something else now.
+        runner._session_model_overrides.pop(skey, None)
+    try:
+        return runner._reresolve_model_override_credentials(persisted_identity)
+    except Exception:
+        logger.debug("Pinned model credentials did not resolve", exc_info=True)
+        return None  # the caller stops the turn: a pin never falls back to the default
+
+
 def _session_tier(runner, source, session_key, route_lookup) -> tuple:
     """``(session key whose /model this turn reads, its persisted lookup when read)``; no key in a pinned
     channel. A stored pick is kept there and never read, and one already in memory is dropped so nothing later
@@ -380,8 +405,8 @@ class GatewayTurnPrepareMixin:
         The persisted route identity is durability truth: an UNAVAILABLE lookup fails closed before
         any provider work, a VALID identity whose credentials cannot be re-resolved raises
         ``SessionRouteUnavailableError`` (the preference is preserved, the turn does not silently
-        fall back to the default provider), and a cached override that diverges from the persisted
-        identity is discarded so rehydration rebuilds it from the entry."""
+        fall back to the default provider), and an override in memory that diverges from the persisted
+        identity is discarded."""
         from gateway.run import (
             SessionRouteUnavailableError, _credential_pool_for_provider, _resolve_gateway_model,
         )
@@ -413,8 +438,7 @@ class GatewayTurnPrepareMixin:
             return model, runtime_kwargs
         skey, persisted_route_lookup = _session_tier(self, source, session_key, persisted_route_lookup)
 
-        persisted_identity = None
-        route_lookup = None
+        persisted_identity = override = None
         if skey:
             route_lookup = (
                 persisted_route_lookup if persisted_route_lookup is not None
@@ -427,22 +451,9 @@ class GatewayTurnPrepareMixin:
                     "store or use `/model reset`."
                 )
             persisted_identity = route_lookup.identity
-            cached_override = self._session_model_overrides.get(skey)
-            if persisted_identity and cached_override:
-                def _identity(o):
-                    return self._configured_route_identity({"model": {
-                        "default": o.get("model"), "provider": o.get("provider"), "api_mode": o.get("api_mode"),
-                    }})
-                if _identity(cached_override) != _identity(persisted_identity):
-                    # Cache reconciliation, not a preference clear (P3b/RC-2): the persisted identity
-                    # stays authoritative and is rehydrated below without a user-action stamp.
-                    self._session_model_overrides.pop(skey, None)
+            override = _turn_model_override(self, skey, persisted_identity)
 
         model = _resolve_gateway_model(user_config)
-        if skey:
-            self._rehydrate_session_model_override(skey, persisted_route_lookup=route_lookup)
-        _override_state = self._peek_session_state(skey) if skey else None
-        override = _override_state.conversation.model_override if _override_state else None
         if persisted_identity and (not override or not override.get("api_key")):
             unavailable = getattr(self, "_session_model_override_unavailable", None)
             if unavailable is None:
@@ -456,6 +467,8 @@ class GatewayTurnPrepareMixin:
                 "its credentials could not be resolved. The preference was "
                 "preserved; restore that provider's credentials or use `/model reset`."
             )
+        if skey:
+            getattr(self, "_session_model_override_unavailable", set()).discard(skey)
         managed_oauth = _session_override_uses_managed_oauth(override)
         if override:
             override_model = override.get("model", model)
@@ -533,7 +546,7 @@ class GatewayTurnPrepareMixin:
                 unavailable_override["provider"], unavailable_override.get("model"), runtime_kwargs.get("provider"), model)
         model, runtime_kwargs, replaced = _apply_channel_route(self, source, ch, model, runtime_kwargs, fell_back)
         if override and skey and not (fell_back and not replaced):
-            model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs)
+            model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs, override)
         if replaced:
             pre_agent_rung = False  # the channel's own provider: its request_overrides are its own
         elif pre_agent_rung and (model != runtime_model or (override and skey and not fell_back)):
@@ -816,7 +829,9 @@ class GatewayTurnPrepareMixin:
             )
         if route_lookup.state == "valid":
             try:
-                self._resolve_session_agent_runtime(
+                # Off the loop: it resolves the choice's credentials on every turn.
+                await asyncio.to_thread(
+                    self._resolve_session_agent_runtime,
                     source=source, session_key=session_key, user_config=_load_gateway_config(),
                     persisted_route_lookup=route_lookup,
                 )
