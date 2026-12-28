@@ -43,6 +43,7 @@ from agent.daemon_pool import DaemonThreadPoolExecutor
 from storage_user_copy import error_type_name
 from tools import async_delegation_store as _store
 from tools.delegation_store import spill
+from tools.delegation_store.held import registry_refusal
 from tools.delegation_unit_store import import_pending
 from tools.context import propagate_context_to_thread
 from agent.subagents.auto_resume import waiting_on_resume
@@ -1416,8 +1417,7 @@ def preflight_admission(*, max_async_children: int, durable: bool) -> Optional[d
         rejection = _store.admission_refusal(profile_home=_registry_path().parent.parent,
                                              max_records=_MAX_REGISTRY_RECORDS)
         if rejection is not None:
-            return {"status": "rejected", "reason": rejection,
-                    "error": "Durable async delegation registry unavailable."}
+            return registry_refusal(rejection, _registry_path())
     return None
 
 
@@ -1482,8 +1482,7 @@ def _persist_durable_intents(records: list[dict[str, Any]]) -> Optional[dict[str
             for earlier in records[:i]:
                 _retract_durable_intent(earlier)
                 earlier.pop("attempt_id", None)  # a retry of a busy registry registers it afresh
-            return {"status": "rejected", "reason": rejection,
-                    "error": "Durable async delegation registry unavailable; no children started."}
+            return registry_refusal(rejection, _registry_path())
         record["attempt_id"] = durable["attempt"]["attempt_id"]
         record["registry_profile_home"] = str(profile_home)
     for record in records:
