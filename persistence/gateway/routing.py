@@ -166,7 +166,6 @@ def _route(members: Mapping[str, JsonValue], *, keep_falsy: bool) -> GatewayRunt
         key: value
         for key in _ROUTE_KEYS
         if isinstance(value := members.get(key), str) and (keep_falsy or value)
-        and not (key == "base_url" and is_unrouted_base_url(value))
     }
     return GatewayRuntime(**picked)
 
@@ -179,7 +178,7 @@ def gateway_runtime(
 ) -> GatewayRuntime:
     """Project the runtime route persisted on a session row.
 
-    A nested ``gateway_runtime`` object with a truthy ``provider`` wins whole (its ``None`` members dropped). Otherwise the truthy top-level ``provider`` / ``base_url`` / ``api_mode``, with ``billing_provider`` (stripped) filling a missing provider unless it is a bare bucket of :data:`BARE_BILLING_PROVIDERS`; a bare ``custom`` bucket with no top-level provider surfaces as ``provider='custom'`` with ``billing_base_url`` when that endpoint is stored. When nothing above is set, a provider-less nested object's non-``None`` members; else the empty route. Members that are not strings read ``None``, and so does a saved refusal address (``is_unrouted_base_url``): the caller resolves the provider's live one.
+    A nested ``gateway_runtime`` object with a truthy ``provider`` wins whole (its ``None`` members dropped). Otherwise the truthy top-level ``provider`` / ``base_url`` / ``api_mode``, with ``billing_provider`` (stripped) filling a missing provider unless it is a bare bucket of :data:`BARE_BILLING_PROVIDERS`; a bare ``custom`` bucket with no top-level provider surfaces as ``provider='custom'`` with ``billing_base_url`` when that endpoint is stored. When nothing above is set, a provider-less nested object's non-``None`` members; else the empty route. Members that are not strings read ``None``.
     """
     raw: Mapping[str, JsonValue] = model_config or {}
     nested = raw.get("gateway_runtime")

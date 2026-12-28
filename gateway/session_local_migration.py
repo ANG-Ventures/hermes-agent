@@ -18,7 +18,6 @@ from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence, owner_rule
 from persistence.core.errors import AuthorityRefusal, MUTATION_GUARD_REFUSALS
 from persistence.conversation.sessions import parse_model_config
-from utils.urls import is_unrouted_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +132,7 @@ def legacy_launch_params(row):
     route = gateway_runtime(row.model_config, billing_provider=row.billing_provider, billing_base_url=row.billing_base_url)
     route = {key: value.strip() for key in ('provider', 'base_url', 'api_mode')
              if isinstance(value := getattr(route, key), str) and value.strip()}
-    billing_base_url = None if is_unrouted_base_url(row.billing_base_url) else row.billing_base_url
+    billing_base_url = row.billing_base_url
     if 'base_url' not in route and isinstance(billing_base_url, str) and billing_base_url.strip():
         route['base_url'] = billing_base_url.strip()
         # The reader returns a bare ``custom`` billing provider with its endpoint and drops ``auto``:

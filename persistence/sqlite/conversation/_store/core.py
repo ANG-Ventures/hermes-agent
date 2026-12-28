@@ -5,11 +5,9 @@ import json
 import logging
 import re
 import sqlite3
-from collections.abc import Mapping
 from typing import Any
 from persistence.sqlite.conversation._store.sql_common import escape_like as _escape_like, _placeholders
 from persistence.sqlite._holder import StoreHolder
-from utils.urls import is_unrouted_base_url
 
 
 logger = logging.getLogger("hermes_state")
@@ -47,15 +45,6 @@ _REVIEW_HARNESS_PREFIXES = (
     "Review the conversation above and update the skill library",
     "Review the conversation above and consider saving to memory",
 )
-
-
-def without_unrouted_address(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Copy of a ``model_config`` without a refusal address, in both shapes resume reads (top level and
-    ``gateway_runtime``). Every route writer goes through here, so none can save one."""
-    kept = {k: v for k, v in config.items() if not (k == "base_url" and is_unrouted_base_url(v))}
-    if isinstance(nested := kept.get("gateway_runtime"), Mapping):
-        kept["gateway_runtime"] = without_unrouted_address(nested)
-    return kept
 
 
 def _is_background_review_harness_message(msg: dict[str, Any]) -> bool:
