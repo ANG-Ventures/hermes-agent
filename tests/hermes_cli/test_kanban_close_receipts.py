@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -61,9 +63,23 @@ def test_an_operator_close_with_an_open_line_is_refused_and_told_how_to_answer(h
     err = capsys.readouterr().err
     assert (rc, status) == (1, "ready")
     assert f"cannot complete {tid}: 1 follow-up(s)" in err and "\n- fix a.py\n" in err
-    assert f"hermes kanban comment {tid}" in err
     (argv,) = calls()
     assert argv == f"check --db {home / 'kanban.db'} {tid}"
+
+
+def test_the_printed_answer_works_when_pasted(home, capsys):
+    """It names the caller, and keeps the "- " that close_receipts.py matches the line by."""
+    stub(home, REFUSE)
+    tid = close()[0]
+    command = re.search(r"hermes (kanban comment .*), then complete", capsys.readouterr().err)[1]
+    assert f"{tid} --author default " in command
+    pasted = shlex.split(command.replace("<line>", "fix a.py").replace("<ending>", "dropped -- not worth it"))
+    top = argparse.ArgumentParser()
+    kc.build_parser(top.add_subparsers(dest="_top"))
+    assert kc.kanban_command(top.parse_args(pasted)) == 0
+    with kb.connect_closing() as conn:
+        row = conn.execute("SELECT author, body FROM task_comments WHERE task_id = ?", (tid,)).fetchone()
+    assert tuple(row) == ("default", "- fix a.py dropped -- not worth it")
 
 
 @pytest.mark.parametrize("code", ["pass", f"{REFUSE}; sys.exit(2)", "raise OSError('x')", "time.sleep(60)", None])

@@ -39,4 +39,5 @@ def refusal(task_id: str, author: str) -> Optional[str]:
     if not proc.stdout.strip():
         return None
     return (f"cannot complete {task_id}: {proc.stdout.strip()}\n"
-            f"Answer as the operator: hermes kanban comment {task_id} \"<line> <ending>\", then complete it again.")
+            f"Answer as the operator: hermes kanban comment {task_id} --author {author} \"- <line> <ending>\", "
+            "then complete it again.")
