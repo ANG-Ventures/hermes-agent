@@ -35,7 +35,7 @@ from .._backend import SQLiteStore, register_repository, translated
 from .._last_active import _collect_orphan_effective_last_active_targets, _recompute_effective_last_active_many
 from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRIGGERS
 from ..conversation._store.core import _delete_unreferenced_system_prompts
-from ..conversation._store.retirement import _local_conversations, retire_prunable
+from ..conversation._store.retirement import FILE_STORES, _local_conversations, retire_prunable
 from ..conversation._store.sessions import _cwd_prefix_clause, _end_and_bump, _set_lineage_column_in_transaction
 from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned_sql
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
@@ -402,7 +402,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                                 return []
                             retired = retire_prunable(
                                 conn, sorted(ids), media_root=media_root,
-                                filter_quiet=_drop_parents_with_surviving_continuations, files=holder.session_files,
+                                filter_quiet=_drop_parents_with_surviving_continuations, files=holder in FILE_STORES,
                             )
                             if not retired:
                                 return []
@@ -459,7 +459,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                             return []
                         retired = retire_prunable(
                             conn, still_empty, media_root=media_root,
-                            filter_quiet=_drop_parents_with_surviving_continuations, files=holder.session_files,
+                            filter_quiet=_drop_parents_with_surviving_continuations, files=holder in FILE_STORES,
                         )
                         if not retired:
                             return []
@@ -518,7 +518,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                         # now; retire_prunable then skips any row whose ledger holds work (one busy row
                         # cannot abort the sweep) and fences reset/compression conversations whole.
                         ids = [sid for sid in still_stale if not _write_guards_reject(holder, conn, sid)]
-                        retired = retire_prunable(conn, ids, media_root=media_root, files=holder.session_files)
+                        retired = retire_prunable(conn, ids, media_root=media_root, files=holder in FILE_STORES)
                         if not retired:
                             return []
                         orphaned_child_ids, affected_root_ids = _collect_orphan_effective_last_active_targets(

@@ -4,6 +4,7 @@
 import json
 import logging
 import time
+import weakref
 from persistence.core.errors import AuthorityRefusal
 from persistence.conversation.sessions import PROVIDER_OUTAGE_PREFIX
 from persistence.sqlite._state.keys import admission_fingerprint, prefix_range
@@ -13,6 +14,9 @@ from persistence.sqlite.authority._queue_hold import QUEUE_HOLD_PREFIX
 
 RETIRED_PREFIX = 'gateway.retired_session.v1.'
 logger = logging.getLogger("hermes_state")
+#: The holders of the stores opened under ``sqlite-sessions``, which have the home-file pieces: a delete on one gives
+#: up a session's own file first (``files=holder in FILE_STORES``). On any other store no statement is run for them.
+FILE_STORES: weakref.WeakSet = weakref.WeakSet()
 
 
 VIEWER_CLOSE_PREFIX = 'gateway.viewer_close.v1:'
@@ -109,7 +113,7 @@ def retire_sessions(conn, session_ids, *, expiring=(), media_root, files=False):
     admitted a second time against it. Every delete path (canonical mutate, legacy
     ``delete_session*``, prunes and sweeps) must publish the whole fence, so it lives here once.
     The marker of an id in *expiring* (a housekeeping sweep's) ages out at the retry horizon. *files*: the store
-    has session files (``StoreHolder.session_files``), so each id gives up its own first."""
+    has session files (``FILE_STORES``), so each id gives up its own first."""
     from persistence.sqlite.conversation._store.media import retire_spillover
     if files:
         _give_up_files(conn, session_ids)

@@ -335,10 +335,6 @@ class ReadHolder(Protocol):
 class StoreHolder:
     """SQLite-backed store for one ``state.db``: many reader threads, one writer (WAL)."""
 
-    #: Set by the ``sqlite-sessions`` provider's open, once the store has the home-file pieces: a delete then gives
-    #: up a session's own file first. Under the default provider no statement is run for them.
-    session_files = False
-
     # ── Write-contention tuning ──
     # SQLite's deterministic busy handler convoys under many hermes processes: keep its
     # timeout short (1s) and retry with random jitter. Patience is TIME-based (a sibling
