@@ -101,25 +101,53 @@ def test_a_save_that_stopped_after_its_rename_counts(home, capsys):
     assert _merged(jobs) == rs.merged_jobs(home / "cron/jobs.json", complete=True)
 
 
-@pytest.mark.parametrize("lands", [True, False])
-def test_a_save_seen_before_its_rename_waits_for_it(home, capsys, monkeypatch, lands):
-    """Between the commit mark and the rename, the row of a removed job is gone and its definition is not."""
+@pytest.fixture
+def on_sleep(monkeypatch):
+    """Run *step* instead of the *nth* wait of the view; returns the waits so far."""
     from cron import job_view
 
+    def arrange(step, nth=1):
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            if len(waits) == nth:
+                step()
+
+        monkeypatch.setattr(job_view.time, "sleep", sleep)
+        return waits
+    return arrange
+
+
+@pytest.mark.parametrize("nth", [1, 10])
+def test_a_save_seen_before_its_rename_waits_for_it(home, capsys, on_sleep, nth):
+    """Between the commit mark and the rename, the row of a removed job is gone and its definition is not."""
     with rs.transaction(home / "cron") as conn:
         rs.stage_pending(conn, "g1", {}, [J])
         rs.mark_published(conn, "g1")
-    slept = []
-
-    def rename(seconds):
-        slept.append(seconds)
-        if lands:
-            _write(home, [_definition(K)], runtime_gen="g1")
-
-    monkeypatch.setattr(job_view.time, "sleep", rename)
+    waits = on_sleep(lambda: _write(home, [_definition(K)], runtime_gen="g1"), nth)
     jobs = _read(capsys)["jobs"]
-    assert [job["id"] for job in jobs] == ([K] if lands else [J, K, GONE]) and slept
+    assert [job["id"] for job in jobs] == [K] and len(waits) == nth
     assert _merged(jobs) == rs.merged_jobs(home / "cron/jobs.json", complete=True)
+
+
+def test_a_replacement_seen_before_its_records_waits_for_them(home, capsys, on_sleep):
+    """Between the rename and the apply, jobs.json is new and the records are still those of the old one."""
+    cron_dir = home / "cron"
+    _sql(home, ('INSERT INTO job_override(job_id, "group", value_json, at, base_digest) VALUES (?,?,?,?,?)',
+                (K, "pause", json.dumps({"enabled": False, "state": "paused"}), "1", "x")))
+    with rs.transaction(cron_dir) as conn:
+        plan = rs.plan_replacement(conn, rs.read_records(conn), {K: _definition(K)}, {}, "test")
+        rs.stage_pending(conn, "g1", {}, [J, GONE], records=plan)
+        rs.mark_published(conn, "g1")
+    _write(home, [_definition(K)], runtime_gen="g1")
+
+    def apply():
+        with rs.transaction(cron_dir) as conn:
+            rs.apply_pending(conn, "g1")
+
+    waits = on_sleep(apply)
+    assert [(job["id"], job["enabled"]) for job in _read(capsys)["jobs"]] == [(K, True)] and len(waits) == 1
 
 
 def test_open_occurrences_are_those_of_the_occurrence_store(home, capsys):
@@ -200,6 +228,8 @@ BROKEN = {
     "no definitions": lambda home: (home / "cron/jobs.json").unlink(),
     "torn definitions": lambda home: (home / "cron/jobs.json").write_text('{"jobs": [{"id"'),
     "definitions in another shape": lambda home: _write(home, {J: _definition(J)}),
+    "save killed before its rename": lambda home: _sql(home, (
+        "INSERT INTO pending_runtime(gen, job_id, published_at) VALUES ('g1', ?, 1)", (J,))),
     "replacement not finished": lambda home: (
         _sql(home, ("INSERT INTO pending_runtime(gen, job_id, fields) VALUES ('g1', '', '{}')", ())),
         _write(home, [_definition(J)], runtime_gen="g1")),
@@ -207,7 +237,8 @@ BROKEN = {
 
 
 @pytest.mark.parametrize("broken", BROKEN)
-def test_a_store_that_cannot_be_read_exits_3_with_no_output(home, capsys, broken):
+def test_a_store_that_cannot_be_read_exits_3_with_no_output(home, capsys, monkeypatch, broken):
+    monkeypatch.setattr("cron.job_view._SETTLE_SECONDS", 0.1)
     BROKEN[broken](home)
     rc, out, err = _view(capsys)
     assert (rc, out) == (3, "") and "cannot be read" in err
@@ -225,7 +256,24 @@ def test_a_locked_store_exits_3_with_no_output(home, capsys):
     assert (rc, out) == (3, "") and "locked" in err
 
 
+def _save_merged(home, monkeypatch):
+    """The scheduler's own save with ``HERMES_CRON_DEFINITIONS_ONLY`` off: jobs.json is a mirror of the database."""
+    monkeypatch.delenv("HERMES_CRON_DEFINITIONS_ONLY")
+    cj.update_job(J, {"name": "renamed"})
+    data = json.loads((home / "cron/jobs.json").read_text(encoding="utf-8"))
+    assert rs.MIRROR_EPOCH_KEY in data and data["jobs"][0]["last_run_at"] == RAN
+
+
+def test_a_mirror_whose_database_is_lost_exits_3(home, capsys, monkeypatch):
+    _save_merged(home, monkeypatch)
+    assert _read(capsys)["jobs"][0]["runtime"]["last_run_at"] == RAN
+    _lose_database(home)
+    rc, out, err = _view(capsys)
+    assert (rc, out) == (3, "") and "cannot be read" in err
+
+
 def test_the_json_kill_switch_store_reads_from_the_file(home, capsys, monkeypatch):
+    _save_merged(home, monkeypatch)
     monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
     cj.load_jobs()  # folds the rows into jobs.json and drops the database
     assert not rs.db_path(home / "cron").exists()

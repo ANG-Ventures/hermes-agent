@@ -18,7 +18,7 @@ import os
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional
 
 if __name__ == "cron.job_view":
     from cron import runtime_state as _rs
@@ -31,12 +31,17 @@ else:  # loaded by path: the package would bring in the whole agent
     _spec.loader.exec_module(_rs)
 
 _BUSY_SECONDS = 5.0  # a WAL writer never blocks a reader; only an exclusive lock waits this long
-_ATTEMPTS = 5  # reads of a store that a save changes during each of them
-_SAVE_SECONDS = 0.05  # the wait for a save that is between its commit mark and its rename of jobs.json
+_SETTLE_SECONDS = 5.0  # how long to read again while a save is under way
+_RETRY_SECONDS = 0.05
 
 
 class StoreUnavailable(Exception):
     """The store could not be read in full, so nothing is known about any job."""
+
+
+class _SaveUnderWay(Exception):
+    """jobs.json and the rows are from two sides of one save. It ends by itself, or, if its process was killed, with
+    the scheduler's next load."""
 
 
 class JobView(NamedTuple):
@@ -52,22 +57,22 @@ def view(home: Path) -> JobView:
     """Every job of *home*'s store. Raises ``StoreUnavailable``."""
     cron_dir = Path(home) / "cron"
     jobs_file = cron_dir / "jobs.json"
-    for attempt in range(1, _ATTEMPTS + 1):
+    deadline = time.monotonic() + _SETTLE_SECONDS
+    while True:
         before = _stamp(jobs_file)
+        found: Optional[JobView] = None
         failure: Optional[Exception] = None
-        found, saving = None, False
         try:
-            found, saving = _read(cron_dir, _parse(jobs_file))
-        except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+            found = _read(cron_dir, _parse(jobs_file))
+        except (_SaveUnderWay, OSError, ValueError, TypeError, sqlite3.Error) as exc:
             failure = exc
-        if _stamp(jobs_file) != before:
-            continue  # the definitions and the rows may be from two moments
-        if found is None:
-            raise StoreUnavailable(f"{cron_dir}: {failure}") from failure
-        if not saving or attempt == _ATTEMPTS:  # still there: that save was killed, and the next load finishes it so
+        replaced = _stamp(jobs_file) != before  # then the definitions and the rows may be from two moments
+        if found is not None and not replaced:
             return found
-        time.sleep(_SAVE_SECONDS)
-    raise StoreUnavailable(f"{jobs_file} was replaced during each of {_ATTEMPTS} reads")
+        if time.monotonic() >= deadline or not (replaced or isinstance(failure, _SaveUnderWay)):
+            why = failure or "jobs.json was replaced during every read"
+            raise StoreUnavailable(f"{cron_dir}: {why}") from failure
+        time.sleep(_RETRY_SECONDS)
 
 
 def _stamp(path: Path) -> Optional[tuple]:
@@ -92,33 +97,33 @@ def _parse(jobs_file: Path) -> Optional[Dict[str, Any]]:
     return data
 
 
-def _read(cron_dir: Path, data: Optional[Dict[str, Any]]) -> Tuple[JobView, bool]:
-    """The view of the parsed jobs.json *data*, and whether it has the rows of a save that jobs.json does not name:
-    until that save's rename lands, they belong to other definitions."""
+def _read(cron_dir: Path, data: Optional[Dict[str, Any]]) -> JobView:
+    """The view of the parsed jobs.json *data*."""
     path = _rs.db_path(cron_dir)
     if not path.exists():
         # The json kill switch keeps the run state in the file. A file without any does not say whether the jobs
-        # never ran or the database is lost.
-        if data is None or not _rs.file_has_runtime(data):
-            raise FileNotFoundError(f"no {_rs.DB_NAME}, and no run state in jobs.json")
-        return _build(data["jobs"], {}, {}), False
+        # never ran or the database is lost, and one with a mirror mark is a copy of a database that is lost.
+        if data is None or not _rs.file_has_runtime(data) or _rs.MIRROR_EPOCH_KEY in data:
+            raise FileNotFoundError(f"no {_rs.DB_NAME}, and jobs.json is not a store without one")
+        return _build(data["jobs"], {}, {})
     uri = f"{path.resolve().as_uri()}?mode=ro"
     with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=_BUSY_SECONDS, isolation_level=None)) as conn:
         conn.execute("BEGIN")  # one snapshot for all that follows
         records = _rs.read_records(conn)
         rows, unreadable = _rs._rows_and_unreadable(conn)
         gen = data.get("runtime_gen") if data else None
-        saving = any(published != gen for published in _rs.published_gens(conn))
+        if any(published != gen for published in _rs.published_gens(conn)):
+            raise _SaveUnderWay("a save has committed its rows and not yet replaced jobs.json")
         _rs.resolve_committed_in_memory(conn, rows, gen)
         if gen and conn.execute("SELECT 1 FROM pending_runtime WHERE gen=? AND job_id=?",
                                 (gen, _rs._RECORDS_ENTRY)).fetchone():
-            raise ValueError("a replacement of jobs.json has not finished its records yet")
+            raise _SaveUnderWay("a replacement of jobs.json has not finished its records yet")
         jobs, _ = _rs.effective_jobs(data["jobs"] if data else None, records)
         found = _build(jobs, rows, _open_occurrences(conn))
     torn = set(unreadable) - rows.keys()
     if damaged := sorted(torn & {str(job.get("id")) for job in jobs}):
         raise ValueError(f"the run row of {', '.join(damaged)} cannot be read")
-    return found._replace(orphan_rows=found.orphan_rows + len(torn)), saving
+    return found._replace(orphan_rows=found.orphan_rows + len(torn))
 
 
 def _open_occurrences(conn: sqlite3.Connection) -> Dict[str, List[Dict[str, Any]]]:
