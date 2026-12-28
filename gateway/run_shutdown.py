@@ -35,9 +35,7 @@ from gateway.run_runtime import interrupt_side_agents, managed_turn_count, note_
 from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged_managed_turn_count
 from gateway.run_shutdown_agent_cleanup import GatewayAgentCleanupMixin, halfway_to
 from gateway.run_shutdown_home_notice import (
-    HOME_NOTICE_MUTED,
-    GatewayHomeShutdownNoticeMixin,
-    settle_home_online_notice_debt,
+    HOME_NOTICE_MUTED, GatewayHomeShutdownNoticeMixin, home_told_goodbye, settle_home_online_notice_debt,
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
 from gateway.run_shutdown_tool_sweep import GatewayToolSweepMixin
@@ -2217,8 +2215,8 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             from gateway.restart_notice import write_planned_restart_marker
             with _log_suppressed(logging.DEBUG, "Failed to write planned restart notification marker: %s"):
                 write_planned_restart_marker(
-                    via_service=bool(self._restart_via_service),
-                    detached=bool(self._restart_detached),
+                    via_service=bool(self._restart_via_service), detached=bool(self._restart_detached),
+                    home_told=home_told_goodbye(self),
                 )
         settle_home_online_notice_debt(self)
         if self._restart_requested and self._restart_via_service:

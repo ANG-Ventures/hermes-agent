@@ -18,6 +18,8 @@ logger = logging.getLogger("gateway.run")
 # Outcome of this stop's home-channel broadcast, read by ``_stop_persist_exit_state``.
 HOME_NOTICE_SENT = "sent"
 HOME_NOTICE_MUTED = "muted"
+# Withheld by a quiet drain. Not MUTED: a running task's own notice still goes to a home chat.
+HOME_NOTICE_QUIET = "quiet"
 
 # Bound for ALL shutdown notices of one stop, active chats and home channels together. The drain waits for
 # them and the watchdog's budget runs meanwhile: 24 chats one after the other took 11 s of 50 s (t_47b12167).
@@ -53,25 +55,32 @@ async def _send_at_once(chats: dict[tuple, list], notified: set) -> None:
             logger.warning("Shutdown notice to %s:%s failed: %s", *tasks[task][:2], error)
 
 
+def home_told_goodbye(runner) -> Optional[bool]:
+    """This stop's outcome as ``gateway.restart_notice.home_online_notice_owed`` takes it."""
+    outcome = getattr(runner, "_home_shutdown_notice", None)
+    return None if outcome is None else outcome == HOME_NOTICE_SENT
+
+
 def settle_home_online_notice_debt(runner) -> None:
     """Make the next boot's "Gateway online" match this stop's "shutting down".
 
     A home chat told the gateway is going down is owed the matching "back online", whatever stopped
     it: a supervisor restart (``systemctl restart``, launchd, Docker) sets no restart flag and the CLI
-    stamps nothing, so the next boot stayed silent after a delivered goodbye. A loop-muted broadcast
-    owes nothing, and drops a marker the CLI already stamped, so the loop stays quiet on both ends.
+    stamps nothing, so the next boot stayed silent after a delivered goodbye. A broadcast withheld by
+    the loop cap or a quiet drain owes nothing, and drops a marker the CLI already stamped, so the stop
+    is quiet on both ends.
     """
     from gateway.restart_notice import planned_restart_marker_path, write_planned_restart_marker
-    outcome = getattr(runner, "_home_shutdown_notice", None)
-    if outcome == HOME_NOTICE_MUTED:
+    told = home_told_goodbye(runner)
+    if told is False:
         # Best-effort like the write: an undeletable marker costs one extra notice, never the stop.
         try:
             planned_restart_marker_path().unlink(missing_ok=True)
         except OSError:
-            logger.debug("Could not drop the planned-restart marker after a loop-muted stop", exc_info=True)
-    elif outcome == HOME_NOTICE_SENT and not runner._restart_requested:
-        write_planned_restart_marker()
-    if outcome == HOME_NOTICE_SENT and getattr(runner, "_home_notice_loop_checked", False):
+            logger.debug("Could not drop the planned-restart marker after a quiet stop", exc_info=True)
+    elif told and not runner._restart_requested:
+        write_planned_restart_marker(home_told=True)
+    if told and getattr(runner, "_home_notice_loop_checked", False):
         # The loop cap counts goodbyes users saw, not stops that tried (a cycle with no adapter up).
         from gateway import restart_loop_guard as rlg
         rlg.record_notice_delivered()
@@ -110,6 +119,7 @@ class GatewayHomeShutdownNoticeMixin:
         with _log_suppressed(logging.DEBUG, "drain_notification_suppressed check failed: %s"):
             from gateway.drain_control import drain_notification_suppressed
             if drain_notification_suppressed():
+                self._home_shutdown_notice = HOME_NOTICE_QUIET
                 return "drain marker (suppress_notification=true)"
         with _log_suppressed(logging.DEBUG, "Lifecycle notice loop check failed: %s"):
             if self._home_shutdown_notice_muted_by_loop():
