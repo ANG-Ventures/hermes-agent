@@ -937,11 +937,15 @@ def remove_notify_sub(
     platform: str,
     chat_id: str,
     thread_id: Optional[str] = None,
+    made_at: Optional[int] = None,
 ) -> bool:
+    """``made_at``: only the subscription made then (its ``created_at``) is removed. A caller that decided on a row
+    it read earlier (the notifier, at the end of a batch) names it so: by the time the delete runs, the chat may have
+    left and subscribed again, and that row is another subscription."""
     with _kb.write_txn(conn):
         cur = conn.execute(
-            "DELETE FROM kanban_notify_subs " + _SUB_KEY_WHERE,
-            _sub_key(task_id, platform, chat_id, thread_id),
+            "DELETE FROM kanban_notify_subs " + _SUB_KEY_WHERE + " AND created_at = COALESCE(?, created_at)",
+            (*_sub_key(task_id, platform, chat_id, thread_id), made_at),
         )
     return cur.rowcount > 0
 

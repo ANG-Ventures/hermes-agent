@@ -2423,11 +2423,8 @@ class GatewayKanbanWatchersMixin:
                                 ev.id for ev in d["events"]
                                 if ev.kind in _NOTIFIER_WAKE_KINDS and ev.id not in (d.get("auto") or {})
                             }
-                            _own = _alh.own_session_ids(_alerts_entry, _alerts_home_sid)
-                            _alerts_own_ids = {
-                                ev.id for ev in d["events"]
-                                if ev.id in _alerts_ids and ev.actor_session_id in _own
-                            }
+                            _alerts_own_ids = _alh.own_event_ids(
+                                d, _alerts_ids, _alh.own_session_ids(_alerts_entry, _alerts_home_sid))
                             # Prism P2 07f3aaae5246: self-echo was judged against the subscriber;
                             # the recipient is the home, so only the home's own events stay echoes.
                             for _eid in (_alerts_ids & set(d.get("self_event_ids") or ())) - _alerts_own_ids:
@@ -2739,7 +2736,7 @@ class GatewayKanbanWatchersMixin:
                         # 45 empty-content uploads/24 h in #logs).
                         _art_paths: list[str] = []
                         _art_upload = False
-                        if kind in ("completed", "review_requested"):
+                        if kind in ("completed", "review_requested") and not d.get("files_elsewhere"):
                             try:
                                 _art_paths = await asyncio.to_thread(
                                     self._kanban_artifact_paths, send_adapter, getattr(ev, "payload", None), task,

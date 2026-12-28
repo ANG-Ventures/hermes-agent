@@ -13,6 +13,7 @@ import contextlib
 import itertools
 import re
 import socket
+import sqlite3
 import time
 from functools import lru_cache, partial
 from pathlib import Path
@@ -401,6 +402,8 @@ def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> Any:
         raise ValueError(f"{op} is not a subscription operation")
     if op in ("advance_notify_cursor", "rewind_notify_cursor") and sub.get("open_claim"):
         extra.setdefault("claim", sub["open_claim"])
+    if op == "remove_notify_sub" and sub.get("created_at") is not None:
+        extra.setdefault("made_at", sub["created_at"])    # the row the caller read, not one made since under its key
     pointer = kco.away()
     if pointer is not None:
         return kco.at_home("notify-sub-op", pointer, board=board, op=op, sub=_sub_key(sub), **extra)
@@ -432,14 +435,23 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> lis
     out: list[dict] = []
     with _pin_first():
         for slug in _board_slugs_once(kb):
-            with contextlib.closing(_kbc().connect(board=slug)) as conn:
-                if gc_days:
-                    _kbn().purge_stale_done_notify_subs(conn, max_age_days=gc_days)
-                for sub in _kbn().list_notify_subs(conn, notifier_profiles=set(profiles), include_unowned=include_unowned):
-                    news = _has_news(conn, sub)
-                    if news or sub.get("open_claim"):
-                        out.append({"board": slug, "sub": sub, "news": news})
+            try:
+                with contextlib.closing(_kbc().connect(board=slug)) as conn:
+                    if gc_days:
+                        _kbn().purge_stale_done_notify_subs(conn, max_age_days=gc_days)
+                    for sub in _kbn().list_notify_subs(conn, notifier_profiles=set(profiles), include_unowned=include_unowned):
+                        news = _has_news(conn, sub)
+                        if news or sub.get("open_claim"):
+                            out.append({"board": slug, "sub": sub, "news": news})
+            except _BOARD_FAULTS as exc:    # one board that will not open or read: the other boards still answer
+                logger.warning("kanban notifier: board %s skipped, its subscriptions are not listed: %s", slug, exc)
     return out
+
+
+# One board of the board's home that will not open or write. Its subscriptions wait for the next tick; the answer
+# for the other boards still goes back to the asker. Not ``KanbanBoardAway``: a home that gave the board on answers
+# nothing, and the asker counts that as silence.
+_BOARD_FAULTS = (sqlite3.Error, OSError)
 
 
 def home_claim(items: list) -> list[dict]:
@@ -452,14 +464,18 @@ def home_claim(items: list) -> list[dict]:
         conns: dict = {}
         for i, item in enumerate(items):
             board = item["board"]
-            if board not in conns:
-                conns[board] = stack.enter_context(contextlib.closing(_kbc().connect(board=board)))
             key = {k: item[k] for k in ("task_id", "platform", "chat_id", "thread_id")}
             how = item.get("how", {})
-            old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
-                conns[board], **key, kinds=TERMINAL_KINDS, **how)
+            try:
+                if board not in conns:
+                    conns[board] = stack.enter_context(contextlib.closing(_kbc().connect(board=board)))
+                old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
+                    conns[board], **key, kinds=TERMINAL_KINDS, **how)
+                task = kb.get_task(conns[board], item["task_id"]) if events else None
+            except _BOARD_FAULTS as exc:    # the claims already made must still reach the asker
+                logger.warning("kanban notifier: claim skipped for %s on board %s: %s", item["task_id"], board, exc)
+                continue
             if events:
-                task = kb.get_task(conns[board], item["task_id"])
                 out.append({"i": i, "old_cursor": old_cursor, "cursor": cursor, "events": [asdict(ev) for ev in events],
                             "claim": _kbn().claim_text(old_cursor, cursor, how.get("stamp")),
                             "task": asdict(task) if task else None})
@@ -816,7 +832,9 @@ class _Collector:
 
     def _collect_at_home(self, pointer: Any) -> list[dict]:
         """The board is on another computer: its home lists and claims, this gateway routes and delivers."""
+        from gateway.kanban_home_link import home_link
         from hermes_cli.kanban_coordinator import KanbanBoardAway, at_home
+        link = home_link(self.runner)
         try:
             pending = at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
                               include_unowned=self.include_unowned,
@@ -826,8 +844,9 @@ class _Collector:
             claimed = at_home("notify-claim", pointer, items=[
                 {"board": item["board"], **_sub_key(item["sub"]), "how": item["how"]} for item in wanted]) if wanted else []
         except KanbanBoardAway as exc:
-            logger.debug("kanban notifier: the board's home did not answer: %s", exc)
+            link.missed(pointer, exc)
             return self.deliveries
+        link.answered(pointer)
         if not claimed:
             return self.deliveries
         rows: list[dict[str, Any]] = [
@@ -852,7 +871,15 @@ class _Collector:
                 logger.warning("kanban notifier: no board facts for %s from the board's home (%s); delivering "
                                "without the redundant-notification filters", row["sub"]["task_id"], answer["error"])
             facts = _no_facts() if "error" in answer else _facts_from_wire(answer)
-            self.deliveries.append(self._delivery(row, extra, facts))
+            # The owner-wake scan, which at home gives a chat its turn for the children its own close made ready,
+            # reads the copy here and never sees this close: that turn rides this wake, with the line.
+            for ev_id in facts["ready_state"]:
+                extra["self_event_ids"] = set(extra["self_event_ids"]) - {ev_id}
+                facts["suppressed"].pop(ev_id, None)
+                facts["wake_noise"].pop(ev_id, None)
+            # A path in a handoff names a file of the board's home; a file at that path here is another file.
+            self.deliveries.append({**self._delivery(row, extra, facts), "files_elsewhere": True,
+                                    "facts_unread": "error" in answer})
         return self.deliveries
 
     # -- the board on this computer --
