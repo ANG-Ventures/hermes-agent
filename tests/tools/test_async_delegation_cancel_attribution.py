@@ -17,6 +17,7 @@ import pytest
 
 from agent.subagents import background as ad
 from tools import async_delegation_store as store
+from tools.delegation_store.choose import MAX_LIFECYCLE_EVENTS
 from terminal_backends.process_registry import process_registry
 
 
@@ -273,11 +274,11 @@ def test_lifecycle_trail_orders_spawned_running_cancelled():
 
 def test_lifecycle_trail_is_capped():
     record: dict = {"delegation_id": "d1"}
-    for i in range(store.MAX_LIFECYCLE_EVENTS + 25):
+    for i in range(MAX_LIFECYCLE_EVENTS + 25):
         store.append_lifecycle_event(record, "heartbeat", f"i={i}")
-    assert len(record["lifecycle"]) == store.MAX_LIFECYCLE_EVENTS
+    assert len(record["lifecycle"]) == MAX_LIFECYCLE_EVENTS
     last = record["lifecycle"][-1]
-    assert last["detail"] == f"i={store.MAX_LIFECYCLE_EVENTS + 24}"
+    assert last["detail"] == f"i={MAX_LIFECYCLE_EVENTS + 24}"
 
 
 def test_first_cancel_wins_attribution_not_overwritten():
