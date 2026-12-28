@@ -1343,7 +1343,7 @@ def _site_triggers():
         "continue: guard_reason is not None": respawn_guard,
         "continue: deferred": provider_admission,
         "continue: _kb._card_skills_refused(conn, row['id'], row_assignee, result, dry_run=dry_run)": card_skills,
-        "continue: _ws_refused or (not _turns.settle(row))":
+        "continue: _ws_refused or not _turns.settle(row)":
             workspace_admission,
         "continue: _forced is not None": forced_host,
         "continue: _start_held is not None": start_line,
