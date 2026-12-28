@@ -421,13 +421,24 @@
    "placement:OwedDamaged"
   ]
  },
+ "placed moves aside: fabric/session/stub.py:was_placed -> (home / name).replace(home / (name + DAMAGED))": {
+  "actions": [
+   "placement:FileDamaged",
+   "placement:OwedDamaged"
+  ]
+ },
  "placed read: fabric/session/stub.py:_owed_after_loss -> was_placed(home)": {
   "actions": [
    "placement:OwedDamaged",
    "placement:FileDamaged"
   ]
  },
- "placed primitive: fabric/session/stub.py:_owed_after_loss": {
+ "placed primitive: fabric/session/stub.py:_owed_after_loss -> fresh.write_text(json.dumps(owed), encoding='utf-8')": {
+  "actions": [
+   "placement:OwedDamaged"
+  ]
+ },
+ "placed primitive: fabric/session/stub.py:_owed_after_loss -> fresh.replace(home / SILENT_FILE)": {
   "actions": [
    "placement:OwedDamaged"
   ]
@@ -438,7 +449,10 @@
    "placement:OwedDamaged"
   ]
  },
- "placed primitive: fabric/session/stub.py:note_placed": {
+ "placed primitive: fabric/session/stub.py:note_placed -> fresh.write_text(json.dumps(held), encoding='utf-8')": {
+  "none": "The one function that writes the placed file and the owed-lines file. Each place that names it is an entry of its own, and carries the action."
+ },
+ "placed primitive: fabric/session/stub.py:note_placed -> fresh.replace(home / name)": {
   "none": "The one function that writes the placed file and the owed-lines file. Each place that names it is an entry of its own, and carries the action."
  },
  "placed read: fabric/session/stub.py:_ledger -> was_placed(home, SILENT_FILE)": {
@@ -775,10 +789,15 @@
  "names-file: gateway/fabric_turn.py:<module> names fabric-placed.json": {
   "none": "The file's name in the text of the owner's line (PLACED_UNKNOWN)."
  },
- "placed primitive: gateway/host_pin.py:mirror_lock": {
+ "placed primitive: gateway/host_pin.py:mirror_lock -> open(home / MIRROR_LOCK, 'a+b')": {
   "none": "The lock file: it holds nothing. What it orders is in the model as one step each: the last look and the place (Place), a delivery's marker and message (Mirror, MirrorPlaced)."
  },
- "placed primitive: gateway/host_pin.py:note_unseen": {
+ "placed primitive: gateway/host_pin.py:note_unseen -> path.parent.mkdir(mode=448, exist_ok=True)": {
+  "actions": [
+   "placement:MirrorPlaced"
+  ]
+ },
+ "placed primitive: gateway/host_pin.py:note_unseen -> open(path, 'a', encoding='utf-8')": {
   "actions": [
    "placement:MirrorPlaced"
   ]
@@ -789,13 +808,31 @@
    "placement:HereDone"
   ]
  },
- "placed primitive: gateway/host_pin.py:said_unseen": {
+ "placed primitive: gateway/host_pin.py:said_unseen -> fresh.write_text(''.join((f'{entry}\\t{host}\\n' for entry, host in left)), encoding='utf-8')": {
   "actions": [
    "placement:TurnDone",
    "placement:HereDone"
   ]
  },
- "placed primitive: gateway/host_pin.py:note_mirrored": {
+ "placed primitive: gateway/host_pin.py:said_unseen -> os.replace(fresh, path)": {
+  "actions": [
+   "placement:TurnDone",
+   "placement:HereDone"
+  ]
+ },
+ "placed primitive: gateway/host_pin.py:said_unseen -> path.unlink(missing_ok=True)": {
+  "actions": [
+   "placement:TurnDone",
+   "placement:HereDone"
+  ]
+ },
+ "placed primitive: gateway/host_pin.py:note_mirrored -> marker.parent.mkdir(mode=448, exist_ok=True)": {
+  "actions": [
+   "placement:Mirror",
+   "placement:MirrorPlaced"
+  ]
+ },
+ "placed primitive: gateway/host_pin.py:note_mirrored -> marker.touch()": {
   "actions": [
    "placement:Mirror",
    "placement:MirrorPlaced"

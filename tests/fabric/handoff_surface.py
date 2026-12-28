@@ -11,7 +11,7 @@ from a dozen functions. ``/host`` has a registry (``_VERBS``) with one verb in i
 tree, by rules that name no verb, op, frame or writer:
 
 ``slash``
-    ``gateway/slash_host.py``: the keys of ``_VERBS``, every ``--flag`` constant, and every ``return`` of
+    ``gateway/slash_host.py``: the keys of ``_VERBS`` wherever the table is given one, every ``--flag`` constant, and every ``return`` of
     ``_reply`` and ``_handle_host_command`` (the answers a ``/host`` command can end in).
 ``to-session``
     What the gateway sends a session process: every dict display with an ``"op"`` key in
@@ -30,7 +30,8 @@ tree, by rules that name no verb, op, frame or writer:
     action (``gateway/relay/holder_link.py``, ``fabric/session/host.py``).
 ``placed``
     Writes of the hand-over's files (``HANDOVER_FILES``). A *primitive* is a function of the two modules that
-    own them (``OWNERS``) whose body writes a file. A *writer* is a primitive, or a function of those modules
+    own them (``OWNERS``) whose body writes a file, and each write in it is an entry (so is each in
+    ``was_placed``, ``placed moves aside``): a second write in a function that already has one is new. A *writer* is a primitive, or a function of those modules
     that names a writer. Every place that names a writer is an entry, as a call or as a value (``to_thread(_owe,
     ...)``), in those modules and in every module of the tree that imports from them. ``was_placed`` is apart
     (``placed-read``): it moves a file it cannot read aside, and a function is not a writer for reading through
@@ -73,7 +74,9 @@ MOVES_ASIDE = "was_placed"
 #: Where a module that touches the hand-over's files can be: the roots the tree is searched under.
 SEARCHED = ("fabric", "gateway", "hermes_cli", "cron", "tools", "agent", "plugins", "tui_gateway", "acp_adapter")
 
-_WRITES = {"replace", "write_text", "write_bytes", "touch", "unlink", "mkdir", "rename", "rmdir"}
+_WRITES = {"replace", "write_text", "write_bytes", "touch", "unlink", "mkdir", "makedirs", "rename", "renames", "rmdir",
+           "remove", "rmtree", "move", "copy", "copy2", "copyfile", "copytree", "symlink", "symlink_to", "link",
+           "link_to", "hardlink_to", "truncate", "ftruncate"}
 _NOT_CONSTANT = "<not a constant: {}>"
 
 
@@ -101,8 +104,6 @@ def _constants(tree: ast.Module) -> dict[str, object]:
             return node.value
         if isinstance(node, ast.Name) and isinstance(found.get(node.id), str):
             return found[node.id]
-        if isinstance(node, ast.Attribute) and isinstance(found.get(node.attr), str):
-            return found[node.attr]     # ``host_pin.PLACED_FILE``, when the other module was read first
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             left, right = value(node.left), value(node.right)
             return left + right if isinstance(left, str) and isinstance(right, str) else None
@@ -146,9 +147,7 @@ def _own(function: ast.AST) -> Iterator[ast.AST]:
     while stack:
         node = stack.pop()
         yield node
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
-            stack.extend(ast.iter_child_nodes(node))
-        elif isinstance(node, ast.Lambda):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             stack.extend(ast.iter_child_nodes(node))    # a lambda is part of the function that holds it
 
 
@@ -191,11 +190,20 @@ def _numbered(entries: list[str]) -> list[str]:
 def _slash(root: Source) -> list[str]:
     tree = _tree(root, SLASH)
     entries = []
-    for statement in tree.body:
-        target = statement.target if isinstance(statement, ast.AnnAssign) else (
-            statement.targets[0] if isinstance(statement, ast.Assign) else None)
-        if isinstance(target, ast.Name) and target.id == "_VERBS" and isinstance(statement.value, ast.Dict):
-            entries += [f"slash verb: {_said(key, {})}" for key in statement.value.keys if key is not None]
+    for node in ast.walk(tree):     # every place the table is given a row, not only where it is first written
+        targets = node.targets if isinstance(node, ast.Assign) else (
+            [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign)) else [])
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id == "_VERBS":
+                value = getattr(node, "value", None)
+                entries += ([f"slash verb: {_said(key, {}) if key is not None else _NOT_CONSTANT.format('**')}"
+                             for key in value.keys] if isinstance(value, ast.Dict)
+                            else [f"slash verb: {_NOT_CONSTANT.format(_text(node, 60))}"])
+            elif isinstance(target, ast.Subscript) and _text(target.value) == "_VERBS":
+                entries.append(f"slash verb: {_said(target.slice, {})}")
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and _text(node.func.value) == "_VERBS"
+                and node.func.attr in ("update", "setdefault", "__setitem__")):
+            entries.append(f"slash verb: {_said(node.args[0], {}) if node.func.attr != 'update' and node.args else _NOT_CONSTANT.format(_text(node, 60))}")
     flags = {node.value for node in ast.walk(tree)
              if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.fullmatch(r"--[a-z-]+", node.value)}
     entries += [f"slash flag: {flag}" for flag in sorted(flags)]
@@ -282,18 +290,31 @@ def _holder(root: Source) -> list[str]:
 
 # ---- the hand-over's files -----------------------------------------------------------------------------------------
 
-def _writes_a_file(function: ast.AST) -> bool:
+def _opens_to_write(call: ast.Call) -> bool:
+    """``open(path, mode)``, ``path.open(mode)``, ``os.open(path, flags)``: a read only when the mode is a
+    constant without ``w``, ``a``, ``x`` or ``+``, or (``path.open()``) is left out."""
+    given = call.args[1:] if isinstance(call.func, ast.Name) else call.args
+    modes = [*given, *(word.value for word in call.keywords if word.arg in ("mode", "flags"))]
+    if not modes:
+        return False        # ``open(path)`` reads; so does ``path.open()``
+    return any(not (isinstance(mode, ast.Constant) and isinstance(mode.value, str))
+               or set(mode.value) & set("wax+") for mode in modes[:1])
+
+
+def _file_writes(function: ast.AST) -> list[ast.Call]:
+    """The calls of *function*'s own body that write a file, in the order they are written."""
+    found = []
     for node in _own(function):
         if not isinstance(node, ast.Call):
             continue
-        if isinstance(node.func, ast.Attribute) and node.func.attr in _WRITES:
-            return True
-        if isinstance(node.func, ast.Name) and node.func.id == "open":
-            mode = node.args[1] if len(node.args) > 1 else next(
-                (word.value for word in node.keywords if word.arg == "mode"), None)
-            if not isinstance(mode, ast.Constant) or set(str(mode.value)) & set("wax+"):
-                return True
-    return False
+        name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+        if name in _WRITES and isinstance(node.func, ast.Attribute) or name == "open" and _opens_to_write(node):
+            found.append(node)
+    return sorted(found, key=lambda node: (node.lineno, node.col_offset))
+
+
+def _writes_a_file(function: ast.AST) -> bool:
+    return bool(_file_writes(function))
 
 
 def _bound(function: ast.AST) -> set[str]:
@@ -316,7 +337,7 @@ class _Owner:
     def __init__(self, root: Source, path: str) -> None:
         self.path, self.tree = path, _tree(root, path)
         self.functions = dict(_functions(self.tree))
-        self.alias = path.rpartition("/")[2][:-3]       # ``host_pin``, ``stub``
+        self.imports = _imports(self.tree)
 
     def resolve(self, qualified: str, node: ast.AST, bound: set[str], others: dict[str, "_Owner"]) -> Optional[tuple[str, str]]:
         """(module, qualified name) of the function of an owner that *node*, in function *qualified*, names."""
@@ -330,17 +351,13 @@ class _Owner:
                 return None
             if node.id in self.functions:
                 return self.path, node.id
-            for other in others.values():       # a name imported from the other owner
-                if other is not self and node.id in other.functions and node.id in _imports(self.tree)[1]:
-                    return other.path, node.id
-        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and isinstance(node.ctx, ast.Load):
-            if node.value.id == "self":
+            return _imported(self.imports, node, others)      # a name imported from the other owner
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            if isinstance(node.value, ast.Name) and node.value.id == "self":
                 owner = qualified.split(".")[0]
                 if f"{owner}.{node.attr}" in self.functions:
                     return self.path, f"{owner}.{node.attr}"
-            for other in others.values():
-                if node.value.id == other.alias and node.attr in other.functions:
-                    return other.path, node.attr
+            return _imported(self.imports, node, others)
         return None
 
 
@@ -376,21 +393,38 @@ def _site(parents: dict[ast.AST, ast.AST], node: ast.AST) -> ast.AST:
     return above if isinstance(above, ast.Call) else node
 
 
-def _imports(tree: ast.Module) -> tuple[set[str], set[str]]:
-    """The names *tree* has for the owning modules, and for what it imports from them."""
-    modules, names = set(), set()
-    owners = {path[:-3].replace("/", ".") for path in OWNERS}
+def _imports(tree: ast.Module) -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+    """The names *tree* has for the owning modules (name -> module path), and for what it imports from them
+    (name -> module path and the name there), under whatever ``as`` it gives them."""
+    modules: dict[str, str] = {}
+    names: dict[str, tuple[str, str]] = {}
+    owners = {path[:-3].replace("/", "."): path for path in OWNERS}
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             source = node.module or ""
             for alias in node.names:
                 if f"{source}.{alias.name}" in owners:
-                    modules.add(alias.asname or alias.name)
+                    modules[alias.asname or alias.name] = owners[f"{source}.{alias.name}"]
                 elif source in owners:
-                    names.add(alias.asname or alias.name)
+                    names[alias.asname or alias.name] = (owners[source], alias.name)
         elif isinstance(node, ast.Import):
-            modules |= {alias.asname or alias.name.rpartition(".")[2] for alias in node.names if alias.name in owners}
+            for alias in node.names:
+                if alias.name in owners:    # ``import gateway.host_pin`` is used by its whole dotted name
+                    modules[alias.asname or alias.name] = owners[alias.name]
     return modules, names
+
+
+def _imported(imports: tuple[dict[str, str], dict[str, tuple[str, str]]], node: ast.AST,
+              owners: dict[str, "_Owner"]) -> Optional[tuple[str, str]]:
+    """(module, name) of the owner's function that *node* names through *imports* (of ``_imports``)."""
+    modules, names = imports
+    if isinstance(node, ast.Name) and node.id in names:
+        path, name = names[node.id]
+        return (path, name) if name in owners[path].functions else None
+    if isinstance(node, ast.Attribute) and _text(node.value) in modules:
+        path = modules[_text(node.value)]
+        return (path, node.attr) if node.attr in owners[path].functions else None
+    return None
 
 
 def _searched(root: Source) -> Iterator[str]:
@@ -399,26 +433,23 @@ def _searched(root: Source) -> Iterator[str]:
             yield path.relative_to(root.root).as_posix()
 
 
-def _outside(tree: ast.Module, text: str, owners: dict[str, _Owner], found: set[tuple[str, str]]):
+def _outside(tree: ast.Module, text: str, owners: dict[str, _Owner]):
     """A resolver for a module that owns none of the files: ``alias.name`` of an owner it imports, a name it
     imports from one, and, in a file that has a ``SessionHosts`` (``session_hosts(...)``), ``anything.method``
     for that class's public methods."""
-    modules, names = _imports(tree)
-    stub = owners[STUB]
+    imports, stub = _imports(tree), owners[STUB]
     methods = {name.rpartition(".")[2] for name in stub.functions
                if name.startswith("SessionHosts.") and not name.rpartition(".")[2].startswith("_")
                } if "session_hosts" in text or "SessionHosts" in text else set()
 
     def resolve(node: ast.AST, bound: set[str]) -> Optional[tuple[str, str]]:
-        if isinstance(node, ast.Name) and node.id in names and node.id not in bound:
-            return next(((o.path, node.id) for o in owners.values() if node.id in o.functions), None)
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and isinstance(node.ctx, ast.Load):
-            if node.value.id in modules:
-                return next(((o.path, node.attr) for o in owners.values()
-                             if o.alias == node.value.id and node.attr in o.functions), None)
-            if node.attr in methods and node.value.id != "self":
-                return STUB, f"SessionHosts.{node.attr}"
-        return None
+        if isinstance(node, ast.Name) and node.id in bound:
+            return None
+        named = _imported(imports, node, owners)
+        if (named is None and isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and isinstance(node.ctx, ast.Load) and node.attr in methods and node.value.id != "self"):
+            return STUB, f"SessionHosts.{node.attr}"
+        return named
     return resolve
 
 
@@ -433,7 +464,7 @@ def _placed(root: Source) -> list[str]:
         if path not in owners and not any(mark in text for mark in marks):
             continue
         tree = owners[path].tree if path in owners else ast.parse(text, filename=path)
-        outside = None if path in owners else _outside(tree, text, owners, found)
+        outside = None if path in owners else _outside(tree, text, owners)
         top = ast.Module([node for node in tree.body
                           if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))], [])
         for qualified, function in [*_functions(tree), ("<module>", top)]:
@@ -450,8 +481,9 @@ def _placed(root: Source) -> list[str]:
                     sites.append((getattr(site, "lineno", 0), getattr(site, "col_offset", 0),
                                   f"{kind}: {path}:{qualified} -> {_text(site)}"))
             entries += [entry for _line, _column, entry in sorted(set(sites))]
-            if (path, qualified) in found and _writes_a_file(function):
-                entries.append(f"placed primitive: {path}:{qualified}")
+            if (path, qualified) in found or (path in owners and qualified == MOVES_ASIDE):
+                kind = "placed moves aside" if qualified == MOVES_ASIDE else "placed primitive"
+                entries += [f"{kind}: {path}:{qualified} -> {_text(call)}" for call in _file_writes(function)]
             if path not in owners:
                 used = sorted({node.id if isinstance(node, ast.Name) else node.attr for node in _own(function)
                                if isinstance(node, (ast.Name, ast.Attribute))

@@ -119,6 +119,25 @@ PLANTED = {
         surface.HOST_PIN, "def _mirrored_file(home: Path, session_id: str) -> Path:",
         "def forget_placed(home: Path) -> None:\n    (home / PLACED_FILE).unlink(missing_ok=True)\n\n\n"
         "def _mirrored_file(home: Path, session_id: str) -> Path:", "placed primitive: gateway/host_pin.py:forget_placed"),
+    "a second write inside a function that already writes a file": (
+        surface.HOST_PIN, "    marker.touch()", "    marker.touch()\n    (home / PLACED_FILE).unlink(missing_ok=True)",
+        "placed primitive: gateway/host_pin.py:note_mirrored -> (home / PLACED_FILE).unlink(missing_ok=True)"),
+    "a second write inside the function that moves a file aside": (
+        surface.STUB, "(home / name).replace(home / (name + DAMAGED))",
+        "(home / name).replace(home / (name + DAMAGED))\n                    os.remove(home / SILENT_FILE)",
+        "placed moves aside: fabric/session/stub.py:was_placed -> os.remove(home / SILENT_FILE)"),
+    "a new function that opens a file of the hand-over to write": (
+        surface.HOST_PIN, "def _mirrored_file(home: Path, session_id: str) -> Path:",
+        "def blank_placed(home: Path) -> None:\n    (home / PLACED_FILE).open('w').close()\n\n\n"
+        "def _mirrored_file(home: Path, session_id: str) -> Path:",
+        "placed primitive: gateway/host_pin.py:blank_placed -> (home / PLACED_FILE).open('w')"),
+    "a /host verb given to the table after it is written": (
+        surface.SLASH, "class GatewayHostCommandMixin", '_VERBS["evict"] = _clear\n\n\nclass GatewayHostCommandMixin',
+        "slash verb: evict"),
+    "a write of the placed file from a module that imports the owner under another name": (
+        "gateway/mirror.py", "        written = False\n",
+        "        from gateway import host_pin as pins\n        pins.note_unseen(get_hermes_home(), session_id, '')\n"
+        "        written = False\n", "gateway/mirror.py:mirror_to_session -> pins.note_unseen("),
     "a module that names the placed file": (
         "gateway/mirror.py", "logger = logging.getLogger(__name__)",
         'logger = logging.getLogger(__name__)\n_PLACED = "fabric-placed.json"', "names-file: gateway/mirror.py:<module>"),
