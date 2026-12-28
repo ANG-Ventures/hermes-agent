@@ -422,6 +422,40 @@ def test_a_worker_on_a_board_with_a_bad_flag_still_fills_the_host_cap(home, valu
     assert running_split(kb.count_running_by_placement(kb.sweep_boards()))[0] == 1
 
 
+def test_counting_never_initializes_the_lost_db_of_a_board_with_a_bad_flag(home):
+    """Mutation: either count opens ``odd`` writable -> its zero-byte DB becomes a valid empty board, and once the
+    flag is repaired a lookup no longer says the DB is lost."""
+    tid = _card("default")
+    kb.create_board("odd")
+    db = kb.board_dir("odd") / "kanban.db"
+    db.write_bytes(b"")
+    kb._INITIALIZED_PATHS.clear()
+    _set_flag("odd", "false")
+    kbd.count_running_tasks_other_boards()
+    assert db.stat().st_size == 0
+    kb.count_running_by_placement(kb.sweep_boards())
+    assert db.stat().st_size == 0
+    _set_flag("odd", False)
+    with pytest.raises(kb.KanbanBoardUnreadable, match="odd"):
+        kb.board_of_task(tid)
+
+
+@pytest.mark.parametrize("worker_board", ["default", "odd"])
+def test_a_bad_flag_does_not_hide_a_worker_from_the_identity_scan(home, worker_board):
+    """Mutation: the strict ``list_boards`` back in ``_worker_rows`` -> ``({}, False)``; ``refused_boards`` dropped
+    there -> the worker on ``odd`` is missed while the scan says it is complete."""
+    from hermes_cli.kanban_identity import _worker_rows
+
+    kb.init_db()
+    kb.create_board("odd")
+    with kbc.connect_closing(board=worker_board) as conn:
+        conn.execute("INSERT INTO task_runs (task_id, profile, status, worker_pid, worker_started_at, started_at) "
+                     "VALUES ('t_x', 'daedalus', 'running', 4242, 'boot|1', 1)")
+        conn.commit()
+    _set_flag("odd", "false")
+    assert _worker_rows([4242]) == ({4242: [("daedalus", "boot|1")]}, True)
+
+
 def test_the_flag_is_not_read_on_the_default_board(home):
     """``default`` cannot be archived: ``true`` there never hid it, so a bad value does not stop every lookup."""
     kb.init_db()

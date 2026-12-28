@@ -22908,12 +22908,14 @@ def count_running_by_placement(boards) -> dict[str, tuple[int, dict[str, int]]]:
     Both numbers come from the same connection, so they cannot disagree on
     which boards were read (KWLB PRD 5.2.4, RC-7). A board that fails to open or query is ABSENT (0 to both
     counts). Each DB file is counted once, one the sweep left out (:func:`refused_boards`) too: it loads this host.
+    That one is opened read-only: a count must not turn its lost DB into an empty board.
     """
     from hermes_cli import kanban_worker_pool as _kwp
 
     out: dict[str, tuple[int, dict[str, int]]] = {}
     seen: set[str] = set()
-    for meta in enumerating_each([*boards, *(m for m in refused_boards() if Path(m["db_path"]).exists())]):
+    refused = {m["slug"]: m for m in refused_boards() if Path(m["db_path"]).exists()}
+    for meta in enumerating_each([*boards, *refused.values()]):
         slug = (meta.get("slug") if isinstance(meta, dict) else None) or DEFAULT_BOARD
         if _kdb.is_delegations_board(slug):
             continue  # K4: background units never hold kanban capacity
@@ -22923,7 +22925,7 @@ def count_running_by_placement(boards) -> dict[str, tuple[int, dict[str, int]]]:
                 path = str(kanban_db_path(slug).expanduser().resolve())
                 if path in seen:
                     continue
-                conn = connect(board=slug)
+                conn = connect(board=slug, readonly=slug in refused)
             # ONE read snapshot: a run that starts or ends between the two
             # queries cannot land in one count and not the other.
             conn.execute("BEGIN")
@@ -23038,7 +23040,8 @@ def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
     path is in ``skip_paths``, or was already counted, are skipped.
     """
     try:
-        boards = [*list_boards(include_archived=False, skip_refused=True), *refused_boards()]
+        refused = {m["slug"]: m for m in refused_boards()}
+        boards = [*list_boards(include_archived=False, skip_refused=True), *refused.values()]
     except Exception:
         return 0, 0
     seen = set(skip_paths)
@@ -23062,7 +23065,7 @@ def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
                 seen.add(resolved)
                 if not path.exists():
                     continue
-                other = connect(board=slug)
+                other = connect(board=slug, readonly=slug in refused)  # a count never initializes a lost DB
             try:
                 total += _count_running_strict(other)
                 readable += 1
