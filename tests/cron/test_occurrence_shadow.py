@@ -233,6 +233,41 @@ def test_turned_on_later_the_first_scan_makes_the_rows_of_every_job(home, clock,
     _quiet(caplog)
 
 
+def test_a_miss_found_by_the_first_scan_after_the_switch_has_a_row(home, clock, caplog):
+    _switch(home, "off")
+    jid = _job(schedule="2026-12-28T09:00:00+00:00")
+    cj.update_job(jid, {"catch_up": False})
+    _switch(home, "shadow")
+    clock["now"] += timedelta(hours=2)
+    assert _dispatch() == [] and cj.get_job(jid) is None
+    assert _rows(home) == [("schedule", "missed", "28 09:00")]
+    _quiet(caplog)
+
+
+def test_a_run_now_that_takes_no_claim_is_a_row_too(home, clock, caplog):
+    """``hermes cron run --wait``: the only trace on the job is its completion."""
+    jid = _job()
+    assert cj.mark_job_run(jid, True, defer_to_live_fire_claim=True)
+    assert _rows(home) == [("schedule", "due", "28 09:00"), ("manual", "done", "28 08:00")]
+    clock["now"] += timedelta(hours=1, minutes=1)  # past the slot, the run is that slot's
+    assert cj.mark_job_run(jid, True, defer_to_live_fire_claim=True)
+    assert _rows(home) == [("schedule", "done", "28 09:00"), ("manual", "done", "28 08:00"),
+                           ("schedule", "due", "29 09:00")]
+    _quiet(caplog)
+
+
+def test_a_run_now_that_takes_a_one_shot_past_its_time_is_one_row(home, clock, caplog):
+    jid = _job(schedule="2026-12-28T09:00:00+00:00")
+    clock["now"] += timedelta(hours=1, seconds=30)
+    cj.trigger_job(jid)
+    assert _dispatch() == [jid]
+    owner = _claim(jid)
+    assert _rows(home) == [("schedule", "missed", "28 09:00"), ("manual", "claimed", "28 09:00")]
+    assert cj.mark_job_run(jid, True, expected_fire_owner=owner)
+    assert _rows(home)[1:] == [("manual", "done", "28 09:00")]
+    _quiet(caplog)
+
+
 def test_a_difference_is_logged_once_per_job_and_field(home, clock, caplog, monkeypatch):
     monkeypatch.setattr(cj, "_follow_slots", lambda *a, **k: None)
     jid = _job()
