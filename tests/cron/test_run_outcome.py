@@ -160,16 +160,13 @@ def test_an_older_ledger_gets_the_columns_and_keeps_its_rows(env):
     assert _columns(row) == (None, None, None)
 
 
-@pytest.mark.parametrize("counted", [True, False], ids=["recovery-counted-it", "not-counted"])
-def test_a_script_that_outlived_the_gateway_gets_the_same_outcome(env, counted):
+def _outlived(home: Path, *, counted: bool = True) -> tuple[dict, Path]:
+    """A script that exited 4 after its gateway died; ``counted``: restart recovery marked the job."""
     from cron import script_outcome_records as records
-    from cron.executions import create_execution, give_up_execution, ledger_path
-    from cron.jobs import _job_output_dir, mark_job_run
+    from cron.executions import create_execution, give_up_execution
+    from cron.jobs import mark_job_run
 
-    def saved_output():
-        return [doc.read_text(encoding="utf-8") for doc in _job_output_dir(job["id"]).glob("*.md")]
-
-    job = _job(env, "exit 0", findings_rc=[4, 5])
+    job = _job(home, "exit 0", findings_rc=[4, 5])
     row = create_execution(job["id"], source="scheduled")
     base = records.begin(job["id"], row["id"])
     meta = json.loads(Path(f"{base}.json").read_text(encoding="utf-8"))
@@ -180,24 +177,42 @@ def test_a_script_that_outlived_the_gateway_gets_the_same_outcome(env, counted):
     give_up_execution(row["id"], reason="owner gone")
     if counted:
         mark_job_run(job["id"], False, "Interrupted: the scheduler process exited", status="unknown")
+    return job, base
 
-    # A ledger that cannot be written keeps the exit record and grades nothing yet. The output is saved at
-    # once, because a newer run drops the record, and only once, however often the pass is retried.
-    before = _stored(job["id"])[0].get("last_error")
+
+def _reports(job_id: str) -> list[str]:
+    from cron.jobs import _job_output_dir
+
+    return [doc.read_text(encoding="utf-8") for doc in sorted(_job_output_dir(job_id).glob("*.md"))]
+
+
+@contextlib.contextmanager
+def _ledger_refuses_outcomes():
+    from cron.executions import ledger_path
+
     with contextlib.closing(sqlite3.connect(ledger_path())) as conn:
         conn.execute("CREATE TRIGGER refuse BEFORE UPDATE OF exit_code ON executions "
                      "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
-        assert records.settle() == 0
-        first = saved_output()
-        assert len(first) == 1 and "Script exited with code 76" in first[0]
-        for doc in _job_output_dir(job["id"]).glob("*.md"):
-            doc.rename(doc.with_name("first.md"))  # the file name is the second it was written in
-        assert records.settle() == 0
+        yield
         conn.execute("DROP TRIGGER refuse")
+
+
+@pytest.mark.parametrize("counted", [True, False], ids=["recovery-counted-it", "not-counted"])
+def test_a_script_that_outlived_the_gateway_gets_the_same_outcome(env, counted):
+    from cron import script_outcome_records as records
+
+    job, base = _outlived(env, counted=counted)
+    # A ledger that cannot be written keeps the exit record and grades nothing yet. The output is saved at
+    # once, because a newer run drops the record.
+    before = _stored(job["id"])[0].get("last_error")
+    with _ledger_refuses_outcomes():
+        assert records.settle() == 0
+    first = _reports(job["id"])
+    assert len(first) == 1 and "Script exited with code 76" in first[0]
     assert Path(f"{base}.rc").exists() and _stored(job["id"])[0].get("last_error") == before
 
     assert records.settle() == 1
-    assert saved_output() == first and not list(base.parent.glob(f"{base.name}*"))
+    assert _reports(job["id"]) == first and not list(base.parent.glob(f"{base.name}*"))
     got, stored = _stored(job["id"])
     assert got["last_status"] == "error"
     assert got["last_error"] == ("Script exited with code 4 (read from the script's own exit status after the "
@@ -205,6 +220,66 @@ def test_a_script_that_outlived_the_gateway_gets_the_same_outcome(env, counted):
     assert got["last_outcome"] == {"v": 1, "kind": "findings", "rc": 4, "cut_by": None, "refire": False}
     assert stored["status"] == "unknown"  # terminal rows keep the status recovery wrote
     assert _columns(stored) == ("findings", 4, None)
+
+
+def test_retried_passes_do_not_push_out_older_reports(env, monkeypatch):
+    from datetime import timedelta
+
+    from cron import jobs
+    from cron import script_outcome_records as records
+
+    job, base = _outlived(env)
+    monkeypatch.setattr(jobs, "_cron_output_keep", lambda: 2)
+    real_now = jobs._hermes_now
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: real_now() - timedelta(hours=1))
+    jobs.save_job_output(job["id"], "an older report")
+    base.parent.chmod(0o500)  # nothing can be written beside the exit record
+    try:
+        with _ledger_refuses_outcomes():
+            for second in (1, 2):
+                monkeypatch.setattr(jobs, "_hermes_now", lambda s=second: real_now() + timedelta(seconds=s))
+                assert records.settle() == 0
+    finally:
+        base.parent.chmod(0o700)
+    older, recovered = _reports(job["id"])
+    assert older == "an older report" and "Script exited with code 76" in recovered
+
+
+def test_the_ledger_gets_the_outcome_although_the_output_cannot_be_saved(env):
+    from cron import script_outcome_records as records
+    from cron.executions import create_execution, get_execution
+    from cron.jobs import _job_output_dir
+
+    job, base = _outlived(env)
+    blocker = _job_output_dir(job["id"])
+    blocker.parent.mkdir(parents=True, exist_ok=True)
+    blocker.write_text("not a directory", encoding="utf-8")
+    assert records.settle() == 0
+    got, row = _stored(job["id"])
+    assert _columns(row) == ("findings", 4, None)
+    assert Path(f"{base}.rc").exists() and got["last_status"] == "unknown"  # kept, not graded
+
+    create_execution(job["id"], source="direct")  # a newer attempt drops the record
+    assert records.settle() == 0 and not Path(f"{base}.rc").exists()
+    assert _columns(get_execution(row["id"])) == ("findings", 4, None)
+
+
+@pytest.mark.parametrize("counted", [True, False], ids=["recovery-counted-it", "not-counted"])
+def test_a_ledger_that_stays_unwritable_does_not_hide_the_result(env, counted, caplog):
+    from cron import script_outcome_records as records
+
+    job, base = _outlived(env, counted=counted)
+    from cron.jobs import update_job
+
+    update_job(job["id"], {"repeat": {"times": 9, "completed": 1 if counted else 0}})
+    with _ledger_refuses_outcomes():
+        assert [records.settle() for _ in range(4)] == [0, 0, 1, 0]
+    got, row = _stored(job["id"])
+    assert got["last_status"] == "error" and got["last_outcome"]["rc"] == 4
+    assert got["repeat"]["completed"] == 1  # counted once
+    assert _columns(row) == (None, None, None)
+    assert len(_reports(job["id"])) == 1 and not list(base.parent.glob(f"{base.name}*"))
+    assert "gave up writing the outcome of run" in caplog.text and "after 3 passes" in caplog.text
 
 
 def test_a_run_stopped_by_this_process_going_away_is_not_a_lost_claim(env):
