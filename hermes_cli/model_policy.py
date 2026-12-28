@@ -14,6 +14,7 @@ from typing import Any, NamedTuple, Optional
 
 from agent.lane_facts import _current_seats, lane_of
 from agent.relay_lanes import box_pin
+from hermes_cli.kanban_tick_steps import route_memo
 
 
 # Mythos carries Fable's worker and cron restrictions (Ace M1 A, 2026-12-16, t_0b70dfb6).
@@ -265,8 +266,10 @@ def assignee_default_model(assignee: Optional[str]) -> Optional[str]:
     try:
         from hermes_cli.kanban_db_dispatch import _worker_profile_scope
 
-        with _worker_profile_scope(home, bind_home=False):
-            return _resolve_profile_default_model(home)
+        def resolve() -> Optional[str]:
+            with _worker_profile_scope(home, bind_home=False):
+                return _resolve_profile_default_model(home)
+        return route_memo("profile_default_model", home, resolve)     # a read that raised is not kept
     except Exception as exc:
         return f"{UNRESOLVED_ROUTE_PREFIX} {type(exc).__name__} reading {name} config>"
 
@@ -419,8 +422,10 @@ def assignee_pinned_model(assignee: Optional[str], model: Optional[str]) -> Opti
 
         from hermes_cli.kanban_db_dispatch import _worker_profile_scope
 
-        with _worker_profile_scope(home, bind_home=False):
-            return _alias_model(_alias_hit(_profile_effective_config(Path(home) / "config.yaml"), pin, home), pin)
+        def resolve() -> Optional[str]:
+            with _worker_profile_scope(home, bind_home=False):
+                return _alias_model(_alias_hit(_profile_effective_config(Path(home) / "config.yaml"), pin, home), pin)
+        return route_memo("profile_pinned_model", home, resolve, pin)
     except Exception as exc:
         return f"{UNRESOLVED_ROUTE_PREFIX} {type(exc).__name__} reading {name} config>"
 
