@@ -741,11 +741,9 @@ def _refusal_route_key(route: dict) -> str:
     return f"fallback_chain=>{str(route.get('provider') or '').lower()}|{route.get('model')}|{base_url}"
 
 
-def _configured_route_identity(model: str) -> tuple[str, str] | None:
+def _configured_route(model: str) -> dict:
     resolved = _resolve_summary_route((model or "").strip())
-    if resolved is None:
-        return None
-    return (resolved[1] or "").lower(), (resolved[2] or "").lower()
+    return dict(zip(("provider", "model", "base_url"), resolved[1:])) if resolved else {}
 
 
 def _first_candidates(chain: list[str]) -> list[tuple[str, dict | None]]:
@@ -759,13 +757,10 @@ def _first_candidates(chain: list[str]) -> list[tuple[str, dict | None]]:
 
 def _refusal_hop_candidates(chain: list[str], asked: list[tuple[str, dict | None]]) -> list[tuple[str, dict | None]]:
     """The ``fallback_chain`` routes that are neither configured here nor already asked."""
-    tried = {_configured_route_identity(m) for m in chain}
-    tried |= {(str(r["provider"]).lower(), str(r["model"]).lower()) for _m, r in asked if r}
-    return [
-        ("", route)
-        for route in _refusal_fallback_routes()
-        if (str(route["provider"]).lower(), str(route["model"]).lower()) not in tried
-    ]
+    from agent.conversation_compression_routes import same_destination
+
+    tried = [_configured_route(m) for m in chain] + [r for _m, r in asked if r]
+    return [("", route) for route in _refusal_fallback_routes() if not any(same_destination(route, t) for t in tried)]
 
 
 def _invoke_summary_llm_chain(

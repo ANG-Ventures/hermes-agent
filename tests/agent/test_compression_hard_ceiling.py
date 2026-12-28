@@ -195,6 +195,7 @@ def test_hard_ceiling_still_enforced_when_idle_timeout_is_disabled(monkeypatch):
     agent = SimpleNamespace(
         _conversation_root_id=lambda: None,
         _compression_commit_fence_stack=[],
+        _current_main_runtime=dict,
     )
     # Call unbound method via CompressionFacadeMixin
     msgs = [{"role": "user", "content": "hello"}]

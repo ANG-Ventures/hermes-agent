@@ -149,7 +149,7 @@ from .sqlite_util import (
     _temporary_sqlite_busy_timeout,
     connect_read,
 )
-from .stages import compaction_stages, describe_condensations, enter_stage
+from .stages import CompactionStages, compaction_stages, describe_condensations, enter_stage, storing
 from .store import MessageStore
 from .storage_security import plaintext_path_policy, retention_status
 from .tokens import (
@@ -764,6 +764,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         # Track which store_ids have been ingested into the DAG
         self._last_compacted_store_id: int = 0
+        self._open_compaction: CompactionStages | None = None
 
         # Cursor: index in the current messages list up to which all
         # messages have been persisted.  After compress() shortens the
@@ -2599,12 +2600,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 latest_at=latest_at,
                 expand_hint=self._extract_expand_hint(summary_text),
             )
-            # Stops a cancelled attempt: the host refuses its result, so store no node and keep the frontier.
-            enter_stage("store node")
-            self._dag.add_node(node)
+            with storing("store node") as record:
+                record(self._dag.add_node(node))
+                self._last_compacted_store_id = max(source_store_ids) if source_store_ids else 0
             self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)
-            self._last_compacted_store_id = max(source_store_ids) if source_store_ids else 0
-            self._persist_frontier_marker()
 
             pressure_remaining_messages = pressure_messages[leading_anchor_count + len(compacted_chunk):]
             working_messages = working_messages[:leading_anchor_count] + remaining_messages
@@ -2768,6 +2767,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
         finally:
             self._pending_context_anchor_messages = None
+        enter_stage("finish")  # the last place a cancelled attempt stops: what follows is final
+        self._persist_frontier_marker()
         self.compression_count += 1
         self._last_compression_status = "compacted"
         self._last_compression_noop_reason = ""
@@ -2791,12 +2792,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._replay_identity_digest(messages),
         )
 
-        enter_stage("finish")
         # Nodes THIS compress built, then the session's total in parens: the total alone
         # misleads (a long-lived session shows a large one while an event builds a few).
         nodes_after = len(self._dag.get_session_nodes(self._session_id))
-        nodes_built = max(0, nodes_after - nodes_before)
-        cascade_note = describe_condensations(getattr(self, "_last_condensations", None) or [])
         logger.info(
             "LCM compaction #%d: %d messages → %d (%d leaf pass%s, %d→%d tokens, "
             "+%d nodes built (%d total)%s%s)",
@@ -2807,9 +2805,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "es" if leaf_passes != 1 else "",
             count_messages_tokens(messages),
             count_messages_tokens(compressed),
-            nodes_built,
+            max(0, nodes_after - nodes_before),
             nodes_after,
-            cascade_note,
+            describe_condensations(getattr(self, "_last_condensations", None) or []),
             ", forced overflow recovery" if force_overflow else "",
         )
 
@@ -7446,6 +7444,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if remaining_seconds <= 0:
                 raise TimeoutError("threshold full sweep time budget exhausted")
             timeout_seconds = min(timeout_seconds, remaining_seconds)
+        enter_stage("condense summary", waits_for_model=True)
         summary_text, level = summarize_with_escalation(
             text=combined_text,
             source_tokens=source_tokens,
@@ -7479,7 +7478,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             latest_at=latest_at,
             expand_hint=self._extract_expand_hint(summary_text),
         )
-        self._dag.add_node(condensed_node)
+        with storing("condense") as record:
+            record(self._dag.add_node(condensed_node))
         self._invalidate_rollups_for_published_node(condensed_node)
         return source_tokens, summary_tokens, level
 

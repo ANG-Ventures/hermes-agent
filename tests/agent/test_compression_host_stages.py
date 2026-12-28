@@ -85,3 +85,27 @@ def test_stall_before_the_summary_was_asked_for_does_not_blame_or_retry_a_model(
     assert len(attempts) == 1
     [warning] = agent.warnings
     assert "at this step: memory hand-off, before the summary" in warning
+
+
+def test_retry_that_ends_without_a_summary_does_not_skip_the_next_route(monkeypatch):
+    monkeypatch.setattr(cc, "resolve_compression_fallback_routes",
+                        lambda: [{"label": name, "model": name, "timeout": IDLE_SECONDS} for name in ("b1", "b2")])
+    messages, summary = _messages(), [{"role": "user", "content": "summary"}]
+    release = threading.Event()
+    fences = []
+
+    def worker(fence):
+        fences.append(fence)
+        if len(fences) == 1:
+            release.wait(10)
+        fence.touch_local_progress("commit preparation")
+        return (messages if len(fences) < 3 else summary), "prompt"
+
+    try:
+        result, _prompt = cc.run_compress_context_with_progress_timeout(
+            worker=worker, messages=messages, system_prompt_fallback="kept",
+            idle_timeout_seconds=IDLE_SECONDS, total_ceiling_seconds=60.0,
+        )
+    finally:
+        release.set()
+    assert (len(fences), result) == (3, summary)

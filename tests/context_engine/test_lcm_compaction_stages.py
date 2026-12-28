@@ -21,6 +21,7 @@ from agent.conversation_compression_deadline import compression_deadline_scope
 from plugins.context_engine.lcm import engine as lcm_engine
 from plugins.context_engine.lcm import reconcile
 from plugins.context_engine.lcm.config import LCMConfig
+from plugins.context_engine.lcm.dag import SummaryNode
 from plugins.context_engine.lcm.engine import LCMEngine
 from tests.waiting import wait_until
 
@@ -159,6 +160,59 @@ def test_retry_that_got_its_summary_and_then_stalled_is_the_last_one(engine, mon
         release.set()
     assert len(attempts) == 2
     assert "at this step: condense, after the summary was ready" in warnings[0]
+
+
+def _silent_once(monkeypatch, release, is_silent):
+    """Summaries answer at once, except the first call *is_silent* picks: it says nothing until *release*."""
+    silent = []
+
+    def summarize(**kw):
+        if not silent and is_silent(kw):
+            silent.append(True)
+            release.wait(10)
+        return "a summary", 1
+
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summarize)
+    return silent
+
+
+def _leaf_sources(engine):
+    return [node.source_ids for node in engine._dag.get_session_nodes("s1") if node.depth == 0]
+
+
+def test_silent_condensation_model_is_retried_and_the_first_leaf_is_not_kept_twice(engine, monkeypatch):
+    for n in range(3):
+        engine._dag.add_node(SummaryNode(session_id="s1", depth=0, summary=f"older {n}", token_count=5,
+                                         source_token_count=50, source_ids=[], source_type="messages", created_at=1.0))
+    release = threading.Event()
+    silent = _silent_once(monkeypatch, release, lambda kw: kw["depth"] == 1)
+    try:
+        (_result, prompt), attempts, warnings = _compress(engine, _messages(), monkeypatch)
+    finally:
+        release.set()
+    assert (silent, prompt, len(attempts), warnings) == ([True], "compacted", 2, [])
+    nodes = engine._dag.get_session_nodes("s1")
+    assert sorted(node.depth for node in nodes) == [0, 0, 0, 0, 1]
+    assert len(_leaf_sources(engine)[-1]) == 56, "the retry lost the source rows of its summary"
+
+
+def test_silent_model_in_a_later_leaf_pass_is_retried_with_every_row_covered_once(engine, monkeypatch):
+    engine._config.dynamic_leaf_chunk_enabled = True
+    engine._config.dynamic_leaf_chunk_max = 1000
+    engine.threshold_tokens = 1
+    calls = []
+    release = threading.Event()
+    _silent_once(monkeypatch, release, lambda kw: calls.append(kw) or len(calls) == 2)
+    try:
+        (_result, prompt), attempts, warnings = _compress(engine, _messages(), monkeypatch)
+    finally:
+        release.set()
+    assert (prompt, len(attempts), warnings) == ("compacted", 2, [])
+    sources = _leaf_sources(engine)
+    assert len(sources) > 1 and all(sources)
+    covered = [row for ids in sources for row in ids]
+    assert covered == sorted(set(covered))
+    assert covered[0] == 1 and engine._last_compacted_store_id == covered[-1]
 
 
 def test_cancelled_attempt_stores_no_node_and_keeps_the_frontier(engine, monkeypatch):

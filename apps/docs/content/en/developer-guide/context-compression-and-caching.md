@@ -69,7 +69,9 @@ When the progress watchdog aborts a stalled summary, it retries compression with
 a pinned fallback route: each `auxiliary.compression.fallback_chain` entry in
 order, then the session's own model. All retries share the first attempt's total
 ceiling, and a context engine such as LCM uses the pinned route too. A summary
-the configured routes refuse goes through the same list. With `provider: auto` (including the default) and no complete
+the configured routes refuse goes through the same list, without the routes that
+already stalled. A retry starts over: LCM removes the nodes the dropped attempt
+stored. With `provider: auto` (including the default) and no complete
 task-chain route, the watchdog inherits the main `fallback_providers` policy
 (or legacy `fallback_model`). It uses the auxiliary error path's same candidate
 selection, including provider exclusions, health, credentials, and minimum

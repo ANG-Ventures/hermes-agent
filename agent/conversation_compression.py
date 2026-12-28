@@ -55,7 +55,7 @@ from agent.conversation_compression_deadline import (
     CompressionClock, HostStages, _prior_timeout_failures, request_exceeds_model_window,
     resolve_context_compression_timeouts,
 )
-from agent.conversation_compression_routes import resolve_compression_fallback_routes
+from agent.conversation_compression_routes import leaving_routes, resolve_compression_fallback_routes
 from agent.conversation_compression_scaffolding import (
     _SYNTHETIC_USER_FLAGS, _message_text, _strip_stale_todo_snapshot, _strip_stale_todo_snapshot_from_row,
     _todo_snapshot_is_only_content, close_todo_snapshot, is_user_role_scaffolding,
@@ -921,16 +921,18 @@ def _retry_compression_on_fallback_chain(
     if callable(getattr(hard_cancel, "is_set", None)) and hard_cancel.is_set():
         return None
     retry_fences: list[CompressionCommitFence] = []
-    for route in _stall_retry_routes(escalate_deterministic):
+    routes = _stall_retry_routes(escalate_deterministic)
+    for place, route in enumerate(routes):
         if retry_fences and retry_fences[-1].local_step:
             break  # the retry stalled in the gateway's own work, not on its model
-        recovered = _run_pinned_compression_retry(
-            route, retry_fences=retry_fences, worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
-            idle_timeout_seconds=idle_timeout_seconds, total_ceiling_seconds=total_ceiling_seconds,
-            precommit_deadline_monotonic=precommit_deadline_monotonic,
-            on_commit_overrun=on_commit_overrun, on_timeout_cause=on_timeout_cause, telemetry_agent=telemetry_agent,
-            new_fence=new_fence, hard_deadline_monotonic=hard_deadline_monotonic,
-        )
+        with leaving_routes(routes[:place]):
+            recovered = _run_pinned_compression_retry(
+                route, retry_fences=retry_fences, worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
+                idle_timeout_seconds=idle_timeout_seconds, total_ceiling_seconds=total_ceiling_seconds,
+                precommit_deadline_monotonic=precommit_deadline_monotonic,
+                on_commit_overrun=on_commit_overrun, on_timeout_cause=on_timeout_cause, telemetry_agent=telemetry_agent,
+                new_fence=new_fence, hard_deadline_monotonic=hard_deadline_monotonic,
+            )
         if recovered is not None:
             return recovered
     return None
@@ -997,13 +999,21 @@ def _run_pinned_compression_retry(
         )
     compressor = getattr(telemetry_agent, "context_compressor", None)
     streak_before = getattr(compressor, "_fallback_compression_streak", 0)
+    timed_out = False
+
+    def _note_timeout(total_exhausted: bool, progress_observed: bool) -> None:
+        nonlocal timed_out
+        timed_out = True
+        if on_timeout_cause is not None:
+            on_timeout_cause(total_exhausted, progress_observed)
+
     try:
         from agent.context_compressor import pin_summary_route
         with pin_summary_route(route):
             result_msgs, result_prompt = run_compress_context_with_progress_timeout(
                 worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
                 idle_timeout_seconds=idle, total_ceiling_seconds=ceiling, on_commit_overrun=on_commit_overrun,
-                on_timeout_cause=on_timeout_cause, fence=retry_fence, telemetry_agent=telemetry_agent,
+                on_timeout_cause=_note_timeout, fence=retry_fence, telemetry_agent=telemetry_agent,
                 stall_fallback=False, precommit_deadline_monotonic=deadline,
                 hard_deadline_monotonic=None if deterministic else hard_deadline_monotonic,
             )
@@ -1012,6 +1022,9 @@ def _run_pinned_compression_retry(
         # turn "continue without compression" into a raised turn.
         logger.warning("Context compression fallback attempt on %s failed", route["label"], exc_info=True)
         return None
+    finally:
+        if not timed_out:
+            retry_fence.local_step = ""  # it ended by itself, so the step it was in is not a stall
     if result_msgs is messages:
         # Aborted or no-op: the worker hands back the caller's own list.
         logger.warning(
@@ -1308,6 +1321,7 @@ def run_compress_context_with_progress_timeout(
         # cancel() is a no-op for a running worker (fence handles that path).
         future.cancel()
         total_exhausted = fence.deadline_exceeded
+        stalled_step = fence.local_step
         # #97488 teardown (total-ceiling path only): give the cancelled worker a bounded grace to actually
         # exit before this host moves on. The worker checks the poison fence between provider phases, so a
         # cooperative worker exits quickly; an uninterruptible provider call is orphaned behind the fence
@@ -1334,6 +1348,7 @@ def run_compress_context_with_progress_timeout(
             # settled and its lease is free at this point, so retry exactly as the pre-commit cancel path
             # does.  A real compression result remains authoritative and returns immediately.
             if stall_fallback and _is_unchanged_snapshot(result):
+                fence.local_step = stalled_step  # not the steps it went through while unwinding
                 return _recover_from_stall()
             return result
 

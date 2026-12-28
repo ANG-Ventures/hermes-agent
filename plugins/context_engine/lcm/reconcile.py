@@ -50,7 +50,7 @@ from .ingest_protection import (
 )
 from .message_content import normalize_content_value, scrub_surrogates, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
-from .stages import note_progress, reporting_progress
+from .stages import note_progress, note_row
 
 import logging
 
@@ -1810,7 +1810,8 @@ class ReconcileMixin(host_uid.HostUidMixin):
         # candidates so it never outgrows the live backlog.
         previous_stored_cache = getattr(self, "_stored_row_identity_cache", None) or {}
         next_stored_cache: dict[int, tuple[tuple[Any, ...], tuple[Any, ...], Optional[tuple[Any, ...]]]] = {}
-        for place, stored in enumerate(reporting_progress(candidates, every=_ROW_MAP_PROGRESS_ROWS)):
+        for place, stored in enumerate(candidates):
+            note_row(place, every=_ROW_MAP_PROGRESS_ROWS)
             identity, cleanup_identity = self._cached_stored_row_identities(
                 stored,
                 previous_stored_cache,

@@ -21,6 +21,8 @@ def lcm_scenario(make_scenario, provider, monkeypatch):
 
     server, dispatch = provider
     monkeypatch.setattr(aux, "_COMPRESSION_TIMEOUT_FLOOR_SECONDS", IDLE_SECONDS)
+    monkeypatch.setenv("LCM_FRESH_TAIL_COUNT", "4")
+    monkeypatch.setenv("LCM_LEAF_CHUNK_TOKENS", "2000")
 
     def make(answers, chain=(BACKUP,)):
         sc = make_scenario("good", extra=f"  context_timeout_seconds: {IDLE_SECONDS}\n")
@@ -32,7 +34,7 @@ def lcm_scenario(make_scenario, provider, monkeypatch):
             + f"    provider: custom\n    model: {PRIMARY}\n    base_url: {server.base_url}\n"
             + f"    api_key: sk-fake-e2e\n    timeout: {IDLE_SECONDS}\n    fallback_chain:\n"
             + "".join(f"      - {{{route}, model: {name}}}\n" for name in chain)
-            + "context:\n  engine: lcm\nlcm:\n  leaf_chunk_tokens: 2000\n  fresh_tail_count: 4\n",
+            + "context:\n  engine: lcm\nlcm:\n  fresh_tail_token_budget_enabled: false\n",
             encoding="utf-8",
         )
         asked: list[str] = []
@@ -86,6 +88,24 @@ def test_every_stalled_route_is_left_before_the_session_model_answers(lcm_scenar
     models = _until_compacted(sc, asked, tmp_path / "work")
     assert models[:4] == [PRIMARY, BACKUP, BACKUP_2, MODEL_ID]
     assert sc.committed_compactions() >= 1
+
+
+def test_retry_that_is_refused_does_not_go_back_to_a_stalled_route(lcm_scenario, tmp_path):
+    sc, asked = lcm_scenario({PRIMARY: Hang(60), BACKUP: Hang(60), BACKUP_2: REFUSED, MODEL_ID: GOOD},
+                             chain=(BACKUP, BACKUP_2))
+    models = _until_compacted(sc, asked, tmp_path / "work")
+    assert models[:4] == [PRIMARY, BACKUP, BACKUP_2, MODEL_ID]
+    assert sc.committed_compactions() >= 1
+
+
+def test_manual_compaction_between_turns_reaches_the_session_model(lcm_scenario, tmp_path):
+    sc, asked = lcm_scenario({PRIMARY: Hang(60), MODEL_ID: GOOD}, chain=())
+    [spec] = generate_transcript(SEEDS[0], 1, tmp_path / "work", kinds=("tools",))
+    sc.run_turn(spec)
+    assert asked == [], "the session compacted before the manual request"
+    result, _prompt = sc.agent._compress_context(sc.history, sc.base_system, force=True, trigger="manual")
+    assert asked[:2] == [PRIMARY, MODEL_ID]
+    assert len(result) < len(sc.history)
 
 
 def test_session_model_summarizes_what_the_summary_routes_refuse(lcm_scenario, tmp_path):

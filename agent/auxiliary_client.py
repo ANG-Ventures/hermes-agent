@@ -4725,10 +4725,6 @@ _AUTO_CHAIN_ROUTE_KEYS = frozenset({
 SESSION_MODEL_HOP = -1  # ``resolve_task_fallback_chain`` index of the implicit last hop
 
 
-def _chain_entry_ident(entry: dict[str, Any]) -> tuple[str, str]:
-    return str(entry.get("provider") or "").strip().lower(), str(entry.get("model") or "").strip().lower()
-
-
 def _is_auto_chain_entry(entry: Any) -> bool:
     """True for a ``fallback_chain`` entry spelled ``{provider: auto}``."""
     return (
@@ -4804,24 +4800,24 @@ def resolve_task_fallback_chain(
 
     ``compression`` with an explicit primary always ends with the session's main model (index
     ``SESSION_MODEL_HOP``): it accepted this conversation, so it is asked before going without a summary.
+    Routes the host already left during this compression are not listed.
     """
+    from agent.conversation_compression_routes import same_destination, was_left
     task_config = _get_auxiliary_task_config(task) if task else {}
     chain = task_config.get("fallback_chain")
     rungs = list(enumerate(chain if isinstance(chain, list) else []))
-    primary = _chain_entry_ident(task_config)
-    if task == "compression" and primary[0] not in ("", AUTO_CHAIN_PROVIDER):
+    if task == "compression" and str(task_config.get("provider") or "").strip().lower() not in ("", AUTO_CHAIN_PROVIDER):
         rungs.append((SESSION_MODEL_HOP, {"provider": AUTO_CHAIN_PROVIDER}))
     out: list[tuple[int, dict[str, Any]]] = []
-    seen = {primary}
     for index, entry in rungs:
         if not isinstance(entry, dict):
             continue
         if _is_auto_chain_entry(entry):
             entry = resolve_auto_chain_entry(entry, main_runtime)
-            if entry is None or _chain_entry_ident(entry) in seen:
+            if entry is None or any(same_destination(entry, seen) for seen in (task_config, *(e for _i, e in out))):
                 continue
-        seen.add(_chain_entry_ident(entry))
-        out.append((index, entry))
+        if not was_left(entry):
+            out.append((index, entry))
     return out
 
 

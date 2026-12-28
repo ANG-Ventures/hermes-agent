@@ -93,6 +93,7 @@
     "plugins/context_engine/lcm/escalation.py agent.auxiliary_client.call_llm": 1,
     "plugins/context_engine/lcm/escalation.py agent.auxiliary_client.resolve_task_fallback_chain": 1,
     "plugins/context_engine/lcm/escalation.py agent.context_compressor.pinned_summary_route": 1,
+    "plugins/context_engine/lcm/escalation.py agent.conversation_compression_routes.same_destination": 1,
     "plugins/context_engine/lcm/escalation.py agent.error_classifier.is_relay_same_route_wait": 1,
     "plugins/context_engine/lcm/escalation.py agent.fork_ext.gemini_bridge_claims.is_gemini_bridge": 2,
     "plugins/context_engine/lcm/escalation.py agent.redact.redact_signing_material": 1,

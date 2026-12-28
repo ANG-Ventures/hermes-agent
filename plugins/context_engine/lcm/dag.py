@@ -287,6 +287,12 @@ class SummaryDAG:
         node.node_id = cur.lastrowid
         return node.node_id
 
+    def delete_nodes(self, node_ids: Sequence[int]) -> None:
+        with self._db_lock:
+            assert self._conn is not None
+            self._conn.executemany("DELETE FROM summary_nodes WHERE node_id = ?", [(node_id,) for node_id in node_ids])
+            self._conn.commit()
+
     @staticmethod
     def stage_delete_session_scope(
         conn: sqlite3.Connection,

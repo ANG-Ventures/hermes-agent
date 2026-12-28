@@ -176,6 +176,21 @@ def test_dead_primary_auto_rung_reaches_session_endpoint(seat):
     clients["openai-codex"].chat.completions.create.assert_not_called()
 
 
+@pytest.mark.parametrize(("backup_url", "session_listed"), [
+    ("https://backup.example/v1", True),  # same model name on another server
+    ("http://10.0.0.5:8000/v1/", False),
+    ("", False),  # the provider's own endpoint
+])
+def test_session_route_is_dropped_only_for_the_same_endpoint(monkeypatch, backup_url, session_listed):
+    backup = {"provider": "custom", "model": SESSION_ENDPOINT["model"], "base_url": backup_url}
+    monkeypatch.setattr(aux, "_get_auxiliary_task_config", lambda task: {
+        "provider": "custom", "model": "summarizer", "base_url": "https://s.example/v1",
+        "fallback_chain": [backup, {"provider": "auto"}],
+    })
+    urls = [e["base_url"] for _i, e in aux.resolve_task_fallback_chain("compression", dict(SESSION_ENDPOINT))]
+    assert urls == [backup_url] + [SESSION_ENDPOINT["base_url"]] * session_listed
+
+
 def test_resolved_entry_inherits_runtime_route_fields():
     entry = {"provider": "auto", "timeout": 300, "base_url": "https://stale.invalid", "api_key": "stale"}
     got = aux.resolve_auto_chain_entry(entry, dict(SESSION_ENDPOINT))

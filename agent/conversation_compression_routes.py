@@ -2,10 +2,40 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
+from contextvars import ContextVar
+from typing import Any
 
 # The facade's logger name, so log consumers keep one source.
 logger = logging.getLogger("agent.conversation_compression")
+
+
+# Routes the host already left during this compression. A retry that is refused must not go back to one of them.
+_left_routes: ContextVar[tuple[dict[str, Any], ...]] = ContextVar("compression_left_routes", default=())
+
+
+@contextlib.contextmanager
+def leaving_routes(routes: list[dict[str, Any]]):
+    token = _left_routes.set(tuple(routes))
+    try:
+        yield
+    finally:
+        _left_routes.reset(token)
+
+
+def was_left(route: dict[str, Any]) -> bool:
+    return any(same_destination(route, left) for left in _left_routes.get())
+
+
+def same_destination(one: dict[str, Any], other: dict[str, Any]) -> bool:
+    """Same provider, model and endpoint. An entry without ``base_url`` uses its provider's own endpoint, which is
+    also what a session on that provider reports, so a missing one does not tell two routes apart."""
+    if any(str(one.get(key) or "").strip().lower() != str(other.get(key) or "").strip().lower()
+           for key in ("provider", "model")):
+        return False
+    urls = [str(route.get("base_url") or "").strip().rstrip("/").lower() for route in (one, other)]
+    return not all(urls) or urls[0] == urls[1]
 
 
 def resolve_compression_fallback_routes() -> list[dict]:
