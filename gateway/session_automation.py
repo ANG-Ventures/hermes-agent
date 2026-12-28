@@ -825,10 +825,10 @@ async def _settle_coalesced(authority, ref, admission_ids):
     """Rows an admission or a session move cancelled in its own write, because another took their key: whoever waits
     on one reads it as cancelled, and its media goes."""
     import asyncio
-    from gateway.session_ingress_media import release_admission_media
+    from gateway.session_settlement_recovery import _release_media
     for admission_id in admission_ids:
         authority._settle_cancelled(ref, admission_id)
-        await asyncio.to_thread(release_admission_media, authority_persistence(authority), admission_id)
+        await asyncio.to_thread(_release_media, authority, admission_id)
 
 
 _ROUTE_WAKE_PRODUCERS = frozenset({'kanban-wake', 'loop-tick'})
