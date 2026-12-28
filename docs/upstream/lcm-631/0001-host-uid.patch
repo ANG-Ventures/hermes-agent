@@ -1,0 +1,873 @@
+From 3099ca610274330897ace0b8963f136c1fc31bfc Mon Sep 17 00:00:00 2001
+From: Kyzcreig <9063726+Kyzcreig@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 03:20:00 -0800
+Subject: [PATCH] fix(reconcile): decide by the host's message_uid what a
+ re-bind already stored
+
+A re-bind (host restart, session switch) replays the live context. The store compared text to find out which of those
+messages it already had, and one row that the replay lacks, a changed space or a compaction was enough to store the
+replay again on every re-bind.
+
+Store the host's `message_uid`, and the ids it folded into a message, next to each row, and ask by id on a re-bind.
+Text still decides for a message without an id, and for the whole batch when the ids cannot be read. Rows stored
+before this change get their id where text and place prove which message they are.
+
+Ten expectations in tests/test_first_cold_followup.py change: without a valid close receipt the replayed tail was
+stored again on purpose; now only the messages with an unknown id are.
+
+Refs #631
+---
+ CHANGELOG.md                      |   3 +
+ db_bootstrap.py                   |   6 +-
+ engine.py                         |  14 +-
+ host_uid.py                       | 113 ++++++++++
+ reconcile.py                      | 114 ++++++++++
+ store.py                          |  16 +-
+ tests/test_first_cold_followup.py |  15 +-
+ tests/test_rebind_host_uid.py     | 357 ++++++++++++++++++++++++++++++
+ 8 files changed, 622 insertions(+), 16 deletions(-)
+ create mode 100644 host_uid.py
+ create mode 100644 tests/test_rebind_host_uid.py
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 44a586c..30996f9 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -6,6 +6,9 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
+ 
+ ### Fixed
+ 
++- Stop storing replayed messages again when an existing session is re-bound (#631). Each stored message now keeps the
++  host's `message_uid`, and a re-bind asks by that id which messages are stored. Messages without an id are matched by
++  text as before. The first open of an existing database adds two columns and two partial indexes to `messages`.
+ - Hide `lcm_retrieve` and `lcm_query_state` from both tool exposure paths when adaptive retrieval or assertions, respectively, are disabled.
+ - Build the synthetic PEM redaction fixture at runtime so Hermes plugin security scanning no longer reports an embedded private key.
+ - Declare the three registered hooks in plugin.yaml while retaining the 15 public context-engine tool schemas in the manifest.
+diff --git a/db_bootstrap.py b/db_bootstrap.py
+index 7bf28cd..a2c0a69 100644
+--- a/db_bootstrap.py
++++ b/db_bootstrap.py
+@@ -294,12 +294,14 @@ _V5_CORE_TABLE_COLUMNS: dict[str, frozenset[str]] = {
+     }),
+ }
+ 
+-# Marker-gated, backward-compatible source-time sidecars. They are optional in
++# Backward-compatible source-time and host-id sidecars. They are optional in
+ # the v5 core-shape classifier because a legitimate pre-V4.2 database will not
+ # have them until MessageStore opens it. Their presence is recognised, but an
+ # unrelated extra core column still fails closed as a genuinely newer shape.
+ _V5_CORE_OPTIONAL_COLUMNS: dict[str, frozenset[str]] = {
+-    "messages": frozenset({"ingested_at", "observed_at", "observed_at_source"}),
++    "messages": frozenset({
++        "ingested_at", "observed_at", "observed_at_source", "host_uid", "host_absorbed_uids",
++    }),
+ }
+ 
+ # Core FTS5 virtual tables: presence is enough — their column layout is owned by
+diff --git a/engine.py b/engine.py
+index 6be4b3f..7242f9a 100644
+--- a/engine.py
++++ b/engine.py
+@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional
+ 
+ from agent.context_engine import ContextEngine
+ 
++from . import host_uid
+ from .codex_routing import (
+     _codex_oauth_context_cap,
+     _is_codex_gpt55_route,
+@@ -2790,6 +2791,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
+             )
+ 
+         if can_reassign:
++            host_uid.extend_chain(self._store, source_session_id, session_id)
+             self._lifecycle.finalize_session(
+                 conversation_id,
+                 source_session_id,
+@@ -5454,6 +5456,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
+             ignored_messages=ignored_original_messages,
+         )
+         restored_prefix = None
++        stored_by_host_uid: set[int] = set()
+         if self._ingest_cursor_needs_reconcile:
+             reconcile_messages = [
+                 original_msg
+@@ -5474,8 +5477,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
+                 for idx, (original_msg, replay_msg) in enumerate(zip(messages, replay_messages))
+             ]
+             restored_prefix = self._restore_closed_compaction_prefix(messages)
+-            self._ingest_cursor = (self._reconcile_ingest_cursor_from_store(reconcile_messages)
+-                                   if restored_prefix is None else len(restored_prefix.text))
++            if restored_prefix is None:
++                self._ingest_cursor, stored_by_host_uid = self._reconcile_ingest_cursor_by_host_uid(
++                    messages, reconcile_messages, ignored_original_messages,
++                    self._reconcile_ingest_cursor_from_store(reconcile_messages),
++                )
++            else:
++                self._ingest_cursor = len(restored_prefix.text)
+             self._ingest_cursor_needs_reconcile = False
+         cursor = min(max(self._ingest_cursor, 0), n)
+         if cursor > 0:
+@@ -5589,6 +5597,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
+             )
+             for offset, (original_msg, replay_msg) in enumerate(zip(original_new_messages, new_messages)):
+                 absolute_idx = cursor + offset
++                if absolute_idx in stored_by_host_uid:
++                    continue
+                 replay_text = text_content_for_pattern_matching(replay_msg.get("content")) or ""
+                 original_text = text_content_for_pattern_matching(original_msg.get("content")) or ""
+                 volatile_placeholder = self._is_volatile_ignored_quarantine_placeholder(
+diff --git a/host_uid.py b/host_uid.py
+new file mode 100644
+index 0000000..8f20226
+--- /dev/null
++++ b/host_uid.py
+@@ -0,0 +1,113 @@
++"""Which of the host's messages are already stored, by the host's ``message_uid``.
++
++The host mints ``message_uid`` when it first saves a message and keeps it on every copy of that message, also over a
++restart. When it folds one message into another, the result keeps the first one's id and lists the others in
++``_absorbed_message_uids``. The store writes both next to the row; this module reads them back.
++
++A lookup covers one session and the sessions it was compacted from: when a compaction opens a new session, the raw
++rows stay with the old one while the new session's context starts with that one's last messages.
++"""
++
++from __future__ import annotations
++
++import json
++import sqlite3
++from collections import Counter
++from typing import Any, Dict, Hashable, Iterable, List, Mapping, Optional, Sequence
++
++from .db_bootstrap import add_column_if_missing
++
++_BATCH = 500  # ids per query, under SQLite's oldest variable limit (999)
++_MAX_ANCESTORS = 8  # a message kept over more compactions than this is stored again, never lost
++
++
++def ensure_columns(conn: sqlite3.Connection) -> None:
++    """Add the two id columns and their indexes. Rows from before them stay NULL until ``bind``."""
++    columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
++    for column in ("host_uid", "host_absorbed_uids"):
++        add_column_if_missing(conn, columns, column, f"ALTER TABLE messages ADD COLUMN {column} TEXT")
++    conn.execute(
++        "CREATE INDEX IF NOT EXISTS idx_msg_host_uid ON messages(session_id, host_uid) WHERE host_uid IS NOT NULL"
++    )
++    conn.execute(
++        "CREATE INDEX IF NOT EXISTS idx_msg_host_absorbed ON messages(session_id) WHERE host_absorbed_uids IS NOT NULL"
++    )
++
++
++def uids_of(msg: Mapping[str, Any]) -> tuple[str, ...]:
++    """The message's own id, then the ids folded into it. ``()`` without an own id: the folded ids alone say
++    nothing about the rest of the text."""
++    own, absorbed = msg.get("message_uid"), msg.get("_absorbed_message_uids")
++    if not (isinstance(own, str) and own):
++        return ()
++    others = absorbed if isinstance(absorbed, list) else []
++    return tuple(dict.fromkeys([own, *(uid for uid in others if isinstance(uid, str) and uid)]))
++
++
++def column_values(msg: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
++    """``(host_uid, host_absorbed_uids)`` for one row; NULL when the host sent none."""
++    own, *absorbed = uids_of(msg) or (None,)
++    return own, json.dumps(absorbed) if absorbed else None
++
++
++def _marks(values: Sequence[Any]) -> str:
++    return ", ".join("?" * len(values))
++
++
++def _chain_key(session_id: str) -> str:
++    return f"host_uid_chain:{session_id}"
++
++
++def _chain(store: Any, session_id: str) -> List[str]:
++    return [session_id, *(store.read_metadata_json(_chain_key(session_id)) or [])]
++
++
++def extend_chain(store: Any, parent: str, child: str) -> None:
++    """Record that a compaction of ``parent`` opened ``child``. The lifecycle row cannot say this: a branch in the
++    same conversation sets it too, and a branch keeps its own copy of the rows."""
++    ancestors = [sid for sid in _chain(store, parent) if sid != child][:_MAX_ANCESTORS]
++    store.write_metadata_json([_chain_key(child)], json.dumps(ancestors), skip_unchanged=True)
++
++
++def known(store: Any, session_id: str, uids: Iterable[str]) -> Dict[str, int]:
++    """The stored row of each id. A missing key means not stored; ``sqlite3.Error`` passes to the caller, so a
++    failed read is never an empty answer."""
++    conn, sessions = store.connection, _chain(store, session_id)
++    wanted = list(dict.fromkeys(uids))
++    found: Dict[str, int] = {}
++    for start in range(0, len(wanted), _BATCH):
++        batch = wanted[start:start + _BATCH]
++        found.update(conn.execute(
++            f"SELECT host_uid, MIN(store_id) FROM messages WHERE session_id IN ({_marks(sessions)}) "
++            f"AND host_uid IN ({_marks(batch)}) GROUP BY host_uid", (*sessions, *batch)).fetchall())
++    missing = set(wanted) - found.keys()
++    if missing:
++        for store_id, raw in conn.execute(
++                f"SELECT store_id, host_absorbed_uids FROM messages WHERE session_id IN ({_marks(sessions)}) "
++                "AND host_absorbed_uids IS NOT NULL ORDER BY store_id", sessions).fetchall():
++            for uid in missing.intersection(json.loads(raw)):
++                found.setdefault(uid, store_id)
++    return found
++
++
++def unbound_rows(store: Any, session_id: str) -> List[int]:
++    """The stored rows of the session and its ancestors that have no id, oldest first. Asked as a difference so that
++    both halves are answered from an index: ``host_uid IS NULL`` would read every row, past its whole content."""
++    sessions = _chain(store, session_id)
++    rows = f"SELECT store_id FROM messages WHERE session_id IN ({_marks(sessions)})"
++    return [row[0] for row in store.connection.execute(
++        f"{rows} EXCEPT {rows} AND host_uid > '' ORDER BY store_id", (*sessions, *sessions)).fetchall()]
++
++
++def bind(store: Any, pairs: Mapping[int, str]) -> None:
++    """Give stored rows without an id theirs, as ``{store_id: uid}``. Fills NULL only."""
++    with store._write_lock, store.connection as conn:
++        conn.executemany("UPDATE messages SET host_uid = ? WHERE store_id = ? AND host_uid IS NULL",
++                         [(uid, store_id) for store_id, uid in pairs.items()])
++
++
++def only_match(messages: Mapping[int, Hashable], rows: Mapping[int, Hashable]) -> Dict[int, int]:
++    """Pairs of keys whose text occurs once on each side."""
++    count, stored = Counter(messages.values()), Counter(rows.values())
++    place = {text: store_id for store_id, text in rows.items()}
++    return {idx: place[text] for idx, text in messages.items() if count[text] == 1 == stored[text]}
+diff --git a/reconcile.py b/reconcile.py
+index 02ef769..e3ce7c0 100644
+--- a/reconcile.py
++++ b/reconcile.py
+@@ -20,9 +20,11 @@ from __future__ import annotations
+ 
+ import json
+ import re
++import sqlite3
+ from pathlib import Path
+ from typing import Any, Dict, List, Optional
+ 
++from . import host_uid
+ from .externalize import (
+     extract_externalized_ref,
+     externalized_tool_result_has_persisted_output_marker,
+@@ -50,6 +52,7 @@ import logging
+ logger = logging.getLogger(__name__)
+ 
+ _PRESERVED_OBJECTIVE_CONTEXT_PREFIX = "[Current user objective preserved from compacted history]"
++_MAX_ROWS_BETWEEN = 500  # stored rows without an id compared between two known messages
+ 
+ 
+ class ReconcileMixin:
+@@ -944,6 +947,117 @@ class ReconcileMixin:
+         )
+         return 0
+ 
++    def _reconcile_ingest_cursor_by_host_uid(
++        self,
++        messages: List[Dict[str, Any]],
++        compared: List[Dict[str, Any]],
++        ignored: List[bool],
++        cursor: int,
++    ) -> tuple[int, set[int]]:
++        """Correct the text matcher's ``cursor`` where the host's message ids know better.
++
++        Returns the first row to store, and the rows after it that are stored already. A row the host sent without an
++        id keeps the text matcher's answer, and so does the whole batch when the ids cannot be read. ``compared`` are
++        the rows as the text matcher read them.
++        """
++        uids = {idx: own for idx, msg in enumerate(messages) if (own := host_uid.uids_of(msg))}
++        if not uids:
++            return cursor, set()
++        try:
++            wanted = [uid for own in uids.values() for uid in own]
++            known = host_uid.known(self._store, self._session_id, wanted)
++            unbound = host_uid.unbound_rows(self._store, self._session_id) if len(known) < len(set(wanted)) else []
++            # Two kinds of row are never stored: those this engine wrote, and those the ignore patterns drop.
++            scaffold = {idx for idx, msg in enumerate(compared) if self._is_replayed_context_scaffold_message(msg)}
++            dropped = {
++                idx for idx, msg in enumerate(compared)
++                if ignored[idx] or self._matches_ignore_message_patterns(msg)
++                or self._is_ignored_active_replay_placeholder(
++                    msg, text_content_for_pattern_matching(msg.get("content")) or "")
++                or self._is_volatile_ignored_quarantine_placeholder(
++                    msg, text_content_for_pattern_matching(msg.get("content")) or "")
++            }
++            if unbound:
++                pairs = self._stored_rows_without_host_uid(compared, uids, known, unbound, scaffold | dropped, cursor)
++                host_uid.bind(self._store, pairs)
++                known.update((uid, store_id) for store_id, uid in pairs.items())
++                unbound = [store_id for store_id in unbound if store_id not in pairs]
++        except (sqlite3.Error, TypeError, ValueError) as exc:
++            logger.warning("LCM host id lookup failed; this batch is matched by text: session=%s error=%s",
++                           self._session_id, type(exc).__name__)
++            return cursor, set()
++
++        last_known = max((idx for idx, own in uids.items() if known.keys() >= set(own)), default=-1)
++        to_store: list[int] = []
++        seen = set(known)
++        newest = 0  # the stored row of the last known message before this one
++        for idx in range(len(messages)):
++            own = uids.get(idx, ())
++            if own and seen.issuperset(own):
++                is_new = False
++                newest = max(newest, known.get(own[0], 0))
++            elif idx in scaffold:
++                # A message the host folded into an engine row is a person's words, so its id decides.
++                is_new = not seen.issuperset(own[1:]) or (idx >= cursor and idx > last_known)
++            elif not own or idx in dropped:
++                is_new = idx >= cursor
++            else:
++                # The text matcher may say "stored" of a repeated message. Believe it only while a newer stored row
++                # without an id could be this one.
++                is_new = idx >= cursor or not unbound or unbound[-1] <= newest
++            if is_new:
++                to_store.append(idx)
++                seen.update(own)
++        first = min(to_store, default=len(messages))
++        stored = set(range(first, len(messages))).difference(to_store)
++        if first != cursor or stored:
++            self._record_ingest_reconciliation(
++                action="advanced cursor" if first else "persisted batch", reason="matched by host message id",
++                cursor=first, incoming=len(messages),
++                session_count=self._store.get_session_count(self._session_id), stored_tail_count=len(known),
++                effective_incoming=len(to_store),
++            )
++        return first, stored
++
++    def _stored_rows_without_host_uid(
++        self,
++        compared: List[Dict[str, Any]],
++        uids: Dict[int, tuple[str, ...]],
++        known: Dict[str, int],
++        unbound: List[int],
++        left_out: set[int],
++        cursor: int,
++    ) -> Dict[int, str]:
++        """``{store_id: uid}`` for rows stored before their message had an id, where text and place prove the pair:
++        the rows the text matcher accepted as the end of the store, and rows between two messages known by id."""
++        wanted = {idx: own[0] for idx, own in uids.items()
++                  if len(own) == 1 and own[0] not in known and idx not in left_out}
++        pairs: Dict[int, str] = {}
++        free = set(unbound)
++        live = [idx for idx in range(cursor) if idx not in left_out]
++        tail = [row for row in self._store.get_session_tail(self._session_id, limit=max(len(compared) * 4, 64))
++                if not self._matches_ignore_message_patterns(row, stored_row=True)]
++        for idx, row in zip(reversed(live), reversed(tail)):
++            if self._message_replay_identity(compared[idx]) != self._message_replay_identity(row, stored_row=True):
++                break
++            store_id, own = row["store_id"], uids.get(idx)
++            if own and (known.get(own[0], store_id) != store_id or own[0] not in known and store_id not in free):
++                break  # the same words, but the ids say another message
++            if idx in wanted and store_id in free:
++                pairs[store_id] = wanted.pop(idx)
++        anchors = [(idx, known[own[0]]) for idx, own in uids.items() if own[0] in known]
++        for (idx, after), (end, before) in zip(anchors, anchors[1:]):
++            here = [at for at in range(idx + 1, end) if at in wanted]
++            there = [store_id for store_id in unbound if after < store_id < before and store_id not in pairs]
++            if here and 0 < len(there) <= _MAX_ROWS_BETWEEN:
++                rows = self._store.get_batch(there)
++                matched = host_uid.only_match(
++                    {at: self._message_replay_identity(compared[at]) for at in here},
++                    {store_id: self._message_replay_identity(row, stored_row=True) for store_id, row in rows.items()},
++                )
++                pairs.update((store_id, wanted[at]) for at, store_id in matched.items())
++        return pairs
++
+     def _raw_externalized_placeholder_replay_identity(self, msg: Dict[str, Any]) -> tuple[str, str, str, str]:
+         return (
+             str(msg.get("role") or "unknown"),
+diff --git a/store.py b/store.py
+index 7ebfc41..5241f84 100644
+--- a/store.py
++++ b/store.py
+@@ -21,6 +21,7 @@ from datetime import datetime, timezone
+ from pathlib import Path
+ from typing import Any, Callable, Dict, List, Optional
+ 
++from . import host_uid
+ from .db_bootstrap import (
+     ExternalContentFtsSpec,
+     add_column_if_missing,
+@@ -376,7 +377,9 @@ class MessageStore:
+                 pinned INTEGER DEFAULT 0,
+                 ingested_at REAL,
+                 observed_at REAL,
+-                observed_at_source TEXT
++                observed_at_source TEXT,
++                host_uid TEXT,
++                host_absorbed_uids TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_msg_session
+                 ON messages(session_id, store_id);
+@@ -396,6 +399,7 @@ class MessageStore:
+         self._ensure_source_column()
+         self._ensure_conversation_id_column()
+         self._ensure_time_contract_columns()
++        host_uid.ensure_columns(self._conn)
+         self._conn.commit()
+ 
+     def _ensure_source_column(self) -> None:
+@@ -476,8 +480,8 @@ class MessageStore:
+                 """INSERT INTO messages
+                    (session_id, source, conversation_id, role, content, tool_call_id, tool_calls,
+                     tool_name, timestamp, token_estimate, pinned, ingested_at,
+-                    observed_at, observed_at_source)
+-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
++                    observed_at, observed_at_source, host_uid, host_absorbed_uids)
++                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 (
+                     session_id,
+                     _normalize_source_value(source),
+@@ -493,6 +497,7 @@ class MessageStore:
+                     ingested_at,
+                     observed_at,
+                     "host_message_timestamp" if observed_at is not None else None,
++                    *host_uid.column_values(msg),
+                 ),
+             )
+             self._conn.commit()
+@@ -544,8 +549,8 @@ class MessageStore:
+                     """INSERT INTO messages
+                        (session_id, source, conversation_id, role, content, tool_call_id, tool_calls,
+                         tool_name, timestamp, token_estimate, pinned, ingested_at,
+-                        observed_at, observed_at_source)
+-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
++                        observed_at, observed_at_source, host_uid, host_absorbed_uids)
++                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     (
+                         session_id,
+                         _normalize_source_value(source),
+@@ -561,6 +566,7 @@ class MessageStore:
+                         ts,
+                         observed_at,
+                         "host_message_timestamp" if observed_at is not None else None,
++                        *host_uid.column_values(msg),
+                     ),
+                 )
+                 ids.append(cur.lastrowid)
+diff --git a/tests/test_first_cold_followup.py b/tests/test_first_cold_followup.py
+index 8f2d08c..45ec347 100644
+--- a/tests/test_first_cold_followup.py
++++ b/tests/test_first_cold_followup.py
+@@ -203,14 +203,14 @@ def test_first_ingest_after_compacted_session_reopen(compacted_chat, fresh_at_sa
+     # Freeze the expectation from fixture inputs, before a product call can
+     # mutate any of the dictionaries it receives.
+     expected_history = _expected_rows(history)
+-    appended = _saved_view(history[-3:]) if fresh_at_saved_slot else followup
++    appended = _saved_view(history[-2:-1]) if fresh_at_saved_slot else followup
+     expected = _expected_rows(appended, first_id=len(expected_history) + 1)
+ 
+     if fresh_at_saved_slot:
+         # Change ONLY logical identity. Equal bytes, timestamp and platform ID
+         # are not evidence that this occurrence was already written.
+         saved[2] = saved[2] | {"message_uid": "fresh-at-saved-slot"}
+-        # The unproven tail is retained rather than risking a lost occurrence.
++        # That occurrence is retained; the rows around it are known by their IDs.
+         incoming = saved
+     else:
+         incoming = [*saved, *followup]
+@@ -356,8 +356,8 @@ def test_first_close_flush_refuses_unproven_save(compacted_chat, monkeypatch, da
+         # Valid restored prefix and an actual two-row commit, but a text-only
+         # proof cannot cover a nontrivial final reply. Neither proves the other.
+         pair[-1]["reasoning"] = "separate reasoning payload"
+-    restored = damage == "unwitnessed-reply"
+-    expected = _expected_rows(pair if restored else [*saved[1:], *pair], len(original) + 1)
++    # Without the receipt the host IDs still tell the replayed rows from the new ones.
++    expected = _expected_rows([saved[2], *pair] if damage == "changed-uid" else pair, len(original) + 1)
+ 
+     def close():
+         with _bound_engine(config, db.parent) as writer:
+@@ -427,11 +427,11 @@ def test_close_only_reopen_refuses_changed_saved_uid(compacted_chat, monkeypatch
+     _check_receipt(proof, _snapshot(db)[2][0], saved, original, leaves)
+     # The right chat, same text, timestamps and platform IDs; not the saved occurrence.
+     saved[2] = saved[2] | {"message_uid": "different-on-quit"}
+-    expected = _expected_rows(saved[1:], len(original) + 1)
++    expected = _expected_rows(saved[2:3], len(original) + 1)
+     result, reconciliation = Context().run(_quit_without_turn, config, db, saved, monkeypatch)
+     rows, after_leaves, (state,) = _snapshot(db)
+     assert (rows[:len(original)], after_leaves, _identity(db)) == (original, leaves, identity)
+-    assert _row_images(rows[len(original):]) == expected  # Retain the unproven tail, not the scaffold.
++    assert _row_images(rows[len(original):]) == expected  # Retain the new occurrence, not the known rows.
+     assert reconciliation != "verified closed compaction view"
+     assert (result.ok, result.stage, result.reason) == (False, "raw", "not_verified")
+     assert (state["current_session_id"], state["last_finalized_session_id"]) == (None, SESSION)
+@@ -471,7 +471,8 @@ def test_invalid_close_receipt_cannot_suppress_or_refresh(compacted_chat, monkey
+             editor.execute("UPDATE metadata SET value=? WHERE key=?", (json.dumps(receipt), key))
+     before = _receipt(db)
+     pair = _followup(1)
+-    expected = _expected_rows([*saved[1:], *pair], len(original) + 1)
++    # The receipt proves nothing here; the host IDs still tell the replayed rows from the new ones.
++    expected = _expected_rows(pair, len(original) + 1)
+ 
+     def reopen():
+         with _bound_engine(config, db.parent) as reader:
+diff --git a/tests/test_rebind_host_uid.py b/tests/test_rebind_host_uid.py
+new file mode 100644
+index 0000000..65f1e12
+--- /dev/null
++++ b/tests/test_rebind_host_uid.py
+@@ -0,0 +1,357 @@
++"""Re-binding an existing session must not store the replayed messages again (#631).
++
++A host re-bind (restart, session switch) replays the post-compaction active context
++``[scaffold + summaries] + [fresh tail]``. When the store also holds a row the replay does not carry (e.g. an
++orphan-recovery tool row), text cannot prove the replay, and the fresh tail was appended again on every re-bind.
++The host's ``message_uid`` decides it instead.
++
++``TestRebindReplayWindowDedup`` holds the five cases of the issue on a host that sends ids. They drive the real
++``compress`` (offline summarizer), then bind a fresh engine to the same session and replay. All content is synthetic.
++"""
++from __future__ import annotations
++
++import sqlite3
++import uuid
++
++import pytest
++
++from hermes_lcm.config import LCMConfig
++from hermes_lcm.engine import LCMEngine
++from hermes_lcm.store import MessageStore
++
++SESSION = "rebind-sess"
++ORPHAN = (
++    "[Orphan recovery: interrupted side-effecting tool may have executed; "
++    "its result was not observed.]"
++)
++
++
++def _engine(tmp_path, session=SESSION, **settings):
++    config = LCMConfig(
++        database_path=str(tmp_path / "lcm.db"),
++        leaf_chunk_tokens=120,
++        condensation_fanin=2,
++        fresh_tail_count=6,
++        context_threshold=0.05,
++        incremental_max_depth=3,
++        **settings,
++    )
++    eng = LCMEngine(config=config, hermes_home=str(tmp_path))
++    eng.on_session_start(session)
++    return eng
++
++
++def _saved(messages):
++    """What the host does when it saves a list: each message without an id gets one and keeps it."""
++    for msg in messages:
++        msg.setdefault("message_uid", uuid.uuid4().hex)
++    return messages
++
++
++def _new(*messages):
++    """The same words sent again: copies with ids of their own."""
++    return _saved([{k: v for k, v in msg.items() if k != "message_uid"} for msg in messages])
++
++
++def _without_ids(messages):
++    return [{k: v for k, v in msg.items() if k != "message_uid"} for msg in messages]
++
++
++def _transcript(n_pairs=30):
++    msgs = [{"role": "system", "content": "You are a helpful assistant."}]
++    for i in range(n_pairs):
++        msgs.append({"role": "user", "content": f"do task {i} " + ("w" * 30)})
++        msgs.append({
++            "role": "assistant",
++            "content": "",
++            "tool_calls": [{"id": f"c{i}", "type": "function",
++                            "function": {"name": "run", "arguments": f'{{"i": {i}}}'}}],
++        })
++        msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": f"result {i} " + ("z" * 60)})
++        msgs.append({"role": "assistant", "content": f"done {i}"})
++    return msgs
++
++
++def _query(tmp_path, sql, args=()):
++    conn = sqlite3.connect(str(tmp_path / "lcm.db"))
++    try:
++        rows = conn.execute(sql, args).fetchall()
++        conn.commit()
++        return rows
++    finally:
++        conn.close()
++
++
++def _rows(tmp_path, session=SESSION):
++    return _query(tmp_path, "SELECT COUNT(*) FROM messages WHERE session_id=?", (session,))[0][0]
++
++
++def _count(tmp_path, content):
++    return _query(tmp_path, "SELECT COUNT(*) FROM messages WHERE session_id=? AND content=?", (SESSION, content))[0][0]
++
++
++def _forget_ids(tmp_path):
++    """A store written before the id columns were."""
++    _query(tmp_path, "UPDATE messages SET host_uid = NULL, host_absorbed_uids = NULL")
++
++
++def _compacted(tmp_path, transcript=None):
++    """Run a real compaction and return (engine, post-compaction context as the host saved it)."""
++    eng = _engine(tmp_path)
++    compressed = eng.compress(_saved(_transcript()) if transcript is None else transcript, current_tokens=10**9)
++    assert eng._last_compression_status == "compacted", eng._last_compression_status
++    assert any(eng._is_replayed_context_scaffold_message(m) for m in compressed)
++    return eng, compressed if transcript is not None else _saved(compressed)
++
++
++def _store_only_row(eng):
++    # A row the store holds but the host transcript never carries, e.g. the
++    # orphan-recovery tool row written at shutdown.
++    eng._store.append_batch(SESSION, [{"role": "tool", "tool_call_id": "c29", "content": ORPHAN}])
++
++
++def _rebind_ingest(tmp_path, messages, session=SESSION):
++    fresh = _engine(tmp_path, session)  # restarted process: cursor unknown -> reconcile
++    assert fresh._ingest_cursor_needs_reconcile
++    fresh._ingest_messages([dict(m) for m in messages])
++    return fresh
++
++
++def _tail(eng, compressed):
++    return [m for m in compressed if m["role"] != "system" and not eng._is_replayed_context_scaffold_message(m)]
++
++
++class TestRebindReplayWindowDedup:
++    def test_replaying_real_compacted_context_twice_appends_nothing(self, tmp_path):
++        eng, compressed = _compacted(tmp_path)
++        _store_only_row(eng)
++        n0 = _rows(tmp_path)
++        _rebind_ingest(tmp_path, compressed)
++        assert _rows(tmp_path) == n0
++        _rebind_ingest(tmp_path, compressed)
++        assert _rows(tmp_path) == n0
++
++    def test_replay_over_already_duplicated_store_appends_nothing(self, tmp_path):
++        # Backlog shape: the fresh tail was already re-appended once by an
++        # earlier missed replay, then a store-only row landed after it.
++        eng, compressed = _compacted(tmp_path)
++        eng._store.append_batch(SESSION, [dict(m) for m in _tail(eng, compressed)])
++        _store_only_row(eng)
++        n0 = _rows(tmp_path)
++        _rebind_ingest(tmp_path, compressed)
++        assert _rows(tmp_path) == n0
++
++    def test_new_turn_repeating_stored_tail_is_still_appended(self, tmp_path):
++        # No-loss control: a genuinely new turn whose content repeats the
++        # last stored turn exactly must be appended, not skipped as replay.
++        eng, compressed = _compacted(tmp_path)
++        _store_only_row(eng)
++        n0 = _rows(tmp_path)
++        last_user = next(m for m in reversed(compressed) if m.get("role") == "user")
++        last_asst = compressed[-1]
++        assert last_asst.get("role") == "assistant"
++        before_user = _count(tmp_path, last_user["content"])
++        _rebind_ingest(tmp_path, compressed + _new(last_user, last_asst))
++        assert _rows(tmp_path) == n0 + 2
++        assert _count(tmp_path, last_user["content"]) == before_user + 1
++
++    def test_new_turn_after_clean_replay_is_appended(self, tmp_path):
++        eng, compressed = _compacted(tmp_path)
++        _store_only_row(eng)
++        n0 = _rows(tmp_path)
++        _rebind_ingest(tmp_path, compressed + _new({"role": "user", "content": "GENUINELY_NEW_TURN"}))
++        assert _rows(tmp_path) == n0 + 1
++        assert _count(tmp_path, "GENUINELY_NEW_TURN") == 1
++
++    def test_delta_without_scaffold_is_never_deduplicated(self, tmp_path):
++        # Dup-over-loss: an anchorless delta that repeats stored words is kept.
++        eng, compressed = _compacted(tmp_path)
++        _store_only_row(eng)
++        n0 = _rows(tmp_path)
++        _rebind_ingest(tmp_path, _new(*_tail(eng, compressed)[-2:]))
++        assert _rows(tmp_path) == n0 + 2
++
++
++def test_host_without_ids_keeps_the_text_answer(tmp_path):
++    """The issue's first case as filed: without ids the ambiguous tail is still stored again (dup over loss)."""
++    eng, compressed = _compacted(tmp_path, transcript=_transcript())
++    assert not any("message_uid" in m for m in compressed)
++    _store_only_row(eng)
++    n0 = _rows(tmp_path)
++    fresh = _rebind_ingest(tmp_path, compressed)
++    assert _rows(tmp_path) == n0 + len(_tail(eng, compressed))
++    assert fresh._last_ingest_reconciliation["reason"] == "skipped scaffold-only prefix"
++
++
++def test_row_without_an_id_in_a_list_with_ids_keeps_the_text_answer(tmp_path):
++    # The newest user message has no id until the host saves the turn.
++    eng, compressed = _compacted(tmp_path)
++    _store_only_row(eng)
++    n0 = _rows(tmp_path)
++    _rebind_ingest(tmp_path, compressed + [{"role": "user", "content": "not saved yet"}])
++    assert _rows(tmp_path) == n0 + 1
++    assert _count(tmp_path, "not saved yet") == 1
++
++
++def test_a_gap_in_the_store_is_filled_without_storing_the_rest_again(tmp_path):
++    messages = _saved(_transcript(4))
++    _engine(tmp_path)._ingest_messages(messages)
++    _query(tmp_path, "DELETE FROM messages WHERE host_uid = ?", (messages[5]["message_uid"],))
++    n0 = _rows(tmp_path)
++    _rebind_ingest(tmp_path, messages)
++    assert _rows(tmp_path) == n0 + 1
++    assert _count(tmp_path, messages[5]["content"]) == 1
++
++
++def test_repeated_short_messages_with_new_ids_are_not_lost(tmp_path):
++    # [ok, done] stored twice, replayed as the first pair and a new pair: text alone calls the new pair stored.
++    system, ok, done = _saved([{"role": "system", "content": "s"}, {"role": "user", "content": "ok"},
++                               {"role": "assistant", "content": "done"}])
++    stored = [system, ok, done, *_new(ok, done)]
++    _engine(tmp_path)._ingest_messages(stored)
++    _rebind_ingest(tmp_path, [system, ok, done, *_new(ok, done)])
++    assert _count(tmp_path, "ok") == _count(tmp_path, "done") == 3
++
++
++def test_changed_text_under_a_known_id_keeps_the_first_text(tmp_path):
++    messages = _saved(_transcript(4))
++    _engine(tmp_path)._ingest_messages(messages)
++    n0 = _rows(tmp_path)
++    messages[3] = messages[3] | {"content": "[old tool result shortened by the host]"}
++    _rebind_ingest(tmp_path, messages)
++    assert _rows(tmp_path) == n0
++    assert _count(tmp_path, "[old tool result shortened by the host]") == 0
++
++
++def test_messages_the_host_folded_together(tmp_path):
++    system, first, second, late = _saved([{"role": "system", "content": "s"}, {"role": "user", "content": "one"},
++                                          {"role": "user", "content": "two"}, {"role": "user", "content": "three"}])
++    _engine(tmp_path)._ingest_messages([system, first, second])
++    folded = first | {"content": "one\n\ntwo", "_absorbed_message_uids": [second["message_uid"]]}
++    _rebind_ingest(tmp_path, [system, folded])
++    assert _rows(tmp_path) == 3  # both parts are stored
++    folded = first | {"content": "one\n\ntwo\n\nthree",
++                      "_absorbed_message_uids": [second["message_uid"], late["message_uid"]]}
++    _rebind_ingest(tmp_path, [system, folded])
++    assert _rows(tmp_path) == 4  # one part is not: the row is stored whole
++    _rebind_ingest(tmp_path, [system, folded])
++    _rebind_ingest(tmp_path, [system, first, second, late])
++    assert _rows(tmp_path) == 4
++
++
++def test_message_folded_into_a_summary_is_stored(tmp_path):
++    eng, compressed = _compacted(tmp_path)
++    at = next(i for i, m in enumerate(compressed)
++              if m["role"] != "system" and eng._is_replayed_context_scaffold_message(m))
++    n0 = _rows(tmp_path)
++    compressed[at] = compressed[at] | {"content": compressed[at]["content"] + "\n\nPERSON",
++                                       "_absorbed_message_uids": [uuid.uuid4().hex]}
++    _rebind_ingest(tmp_path, compressed)
++    assert _rows(tmp_path) == n0 + 1
++    _rebind_ingest(tmp_path, compressed)
++    assert _rows(tmp_path) == n0 + 1
++
++
++class TestRowsFromBeforeTheIds:
++    def test_rows_the_text_matcher_proves_get_their_ids(self, tmp_path):
++        messages = _saved(_transcript(4))
++        _engine(tmp_path)._ingest_messages(messages)
++        _forget_ids(tmp_path)
++        n0 = _rows(tmp_path)
++        _rebind_ingest(tmp_path, messages)
++        stored = _query(tmp_path, "SELECT host_uid FROM messages ORDER BY store_id")
++        assert [uid for uid, in stored] == [m["message_uid"] for m in messages]
++        # From here on the ids decide, also where text cannot.
++        _store_only_row(_engine(tmp_path))
++        _rebind_ingest(tmp_path, messages[-6:])
++        assert _rows(tmp_path) == n0 + 1
++
++    def test_compacted_session_is_stored_once_more_and_never_again(self, tmp_path):
++        eng, compressed = _compacted(tmp_path)
++        _store_only_row(eng)
++        _forget_ids(tmp_path)
++        n0 = _rows(tmp_path)
++        _rebind_ingest(tmp_path, compressed)
++        n1 = _rows(tmp_path)
++        assert n1 == n0 + len(_tail(eng, compressed))  # text cannot tell, so today's answer stands once
++        _rebind_ingest(tmp_path, compressed)
++        _rebind_ingest(tmp_path, compressed)
++        assert _rows(tmp_path) == n1
++
++    def test_row_stored_before_the_host_saved_it_is_found_between_its_neighbours(self, tmp_path):
++        eng, compressed = _compacted(tmp_path)
++        _store_only_row(eng)
++        tail = _tail(eng, compressed)
++        middle = tail[len(tail) // 2]
++        _query(tmp_path, "UPDATE messages SET host_uid = NULL WHERE host_uid = ?", (middle["message_uid"],))
++        n0 = _rows(tmp_path)
++        _rebind_ingest(tmp_path, compressed)
++        assert _rows(tmp_path) == n0
++        assert _query(tmp_path, "SELECT COUNT(*) FROM messages WHERE host_uid = ?", (middle["message_uid"],)) == [(1,)]
++
++    def test_no_id_is_given_past_a_row_that_is_another_message(self, tmp_path):
++        system, ok, done = _saved([{"role": "system", "content": "s"}, {"role": "user", "content": "ok"},
++                                   {"role": "assistant", "content": "done"}])
++        _engine(tmp_path)._ingest_messages([system, ok, done])
++        _query(tmp_path, "UPDATE messages SET host_uid = NULL WHERE content = 'ok'")
++        _rebind_ingest(tmp_path, [system, *_new(ok, done)])
++        assert _query(tmp_path, "SELECT host_uid FROM messages WHERE content = 'ok' LIMIT 1") == [(None,)]
++
++    def test_existing_database_gets_the_columns(self, tmp_path):
++        path = tmp_path / "lcm.db"
++        MessageStore(path).close()
++        for index in ("idx_msg_host_uid", "idx_msg_host_absorbed"):
++            _query(tmp_path, f"DROP INDEX {index}")
++        for column in ("host_uid", "host_absorbed_uids"):
++            _query(tmp_path, f"ALTER TABLE messages DROP COLUMN {column}")
++        store = MessageStore(path)
++        store.append(SESSION, {"role": "user", "content": "x", "message_uid": "a", "_absorbed_message_uids": ["b"]})
++        store.close()
++        assert _query(tmp_path, "SELECT host_uid, host_absorbed_uids FROM messages") == [("a", '["b"]')]
++
++
++def test_ignored_message_stays_out_and_moves_nothing(tmp_path):
++    pytest.importorskip("regex")  # without it the engine ignores the patterns
++    settings = {"ignore_message_patterns": ["^heartbeat"]}
++    messages = _saved(_transcript(4))
++    messages.insert(9, _saved([{"role": "user", "content": "heartbeat 1"}])[0])
++    eng = _engine(tmp_path, **settings)
++    eng._ingest_messages(messages)
++    _store_only_row(eng)
++    n0 = _rows(tmp_path)
++    assert n0 == len(messages)  # one ignored, one store-only
++    _engine(tmp_path, **settings)._ingest_messages(messages + _new({"role": "user", "content": "next"}))
++    assert _rows(tmp_path) == n0 + 1
++    assert _count(tmp_path, "heartbeat 1") == 0
++
++
++def test_session_opened_by_a_compaction_knows_its_parents_rows(tmp_path):
++    eng, compressed = _compacted(tmp_path)
++    eng.on_session_start("child", boundary_reason="compression", old_session_id=SESSION)
++    turn = _new({"role": "user", "content": "in the child"}, {"role": "assistant", "content": "yes"})
++    eng._ingest_messages(compressed + turn)
++    assert _rows(tmp_path, "child") == 2
++    _rebind_ingest(tmp_path, compressed + turn, "child")
++    assert _rows(tmp_path, "child") == 2
++
++
++def test_branch_keeps_its_own_copy(tmp_path):
++    messages = _saved(_transcript(2))
++    _engine(tmp_path)._ingest_messages(messages)
++    _engine(tmp_path, "branch")._ingest_messages(messages[:3])
++    _rebind_ingest(tmp_path, messages, "branch")
++    assert _rows(tmp_path, "branch") == len(messages)
++
++
++@pytest.mark.parametrize("error", [sqlite3.OperationalError("locked"), ValueError("bad json")])
++def test_failed_lookup_keeps_the_text_answer(tmp_path, monkeypatch, error):
++    eng, compressed = _compacted(tmp_path)
++    _store_only_row(eng)
++    n0 = _rows(tmp_path)
++
++    def fail(*_args):
++        raise error
++
++    monkeypatch.setattr("hermes_lcm.host_uid.known", fail)
++    _rebind_ingest(tmp_path, compressed)
++    assert _rows(tmp_path) == n0 + len(_tail(eng, compressed))
+
+base-commit: 6d5b9462d9181e92ad521b30844580f57f58f89a
+-- 
+2.53.0
+
