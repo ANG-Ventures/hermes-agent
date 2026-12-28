@@ -153,13 +153,17 @@ def lock_file(f: Any, stop: Optional[Callable[[], bool]] = None) -> None:
         poll_lock(attempt, stop)
 
 
-def append_ledger(path: Any, record: Dict[str, Any], stop: Optional[Callable[[], bool]] = None) -> None:
+def append_ledger(path: Any, record: Dict[str, Any], stop: Optional[Callable[[], bool]] = None,
+                  *, before_write: Optional[Callable[[], None]] = None) -> None:
     """Append one JSONL record to a destructive ledger (0o600) and fsync."""
     # Lock a sidecar across short writes by every writer, including the reaper.
     # Windows byte-range locks on the ledger itself would block cap readers.
     sidecar = f"{path}.lock"
     with open(sidecar, "a+b") as lock:
         lock_file(lock, stop)
+        if before_write is not None:
+            # Admission and the append are one critical section, even across processes.
+            before_write()
         _append_locked(path, record)
 
 

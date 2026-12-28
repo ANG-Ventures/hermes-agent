@@ -130,8 +130,11 @@ def test_unreadable_config_never_authorizes_changes(stores, monkeypatch, failure
             return read(self, *args, **kwargs)
 
         monkeypatch.setattr(type(path), "read_text", denied)
+    elif failure in ("invalid", "non_object"):
+        path.write_text("{" if failure == "invalid" else "[]")
     else:
-        path.write_text({"invalid": "{", "non_object": "[]"}.get(failure, '{"extra":' + failure + '}'))
+        monkeypatch.delenv("MEM0_HOST")
+        path.write_text(json.dumps({"host": mem0.url, "max_delete_per_hour": float(failure)}))
     p = backend.Mem0MemoryProvider()
     p.initialize("session")
     for tool, options in [(DELETE, {}), (FORGET, {}), (FORGET, {"restore": True})]:
@@ -279,13 +282,13 @@ def test_outcome_failure_does_not_hide_commit_or_reset_cap(make, store, monkeypa
 def test_two_providers_share_one_available_attempt(make, store, stores, monkeypatch):
     first, second = (make("hindsight", hindsight_atomic_delete=True, max_delete_per_hour=1) for _ in range(2))
     counted, waiting, release = threading.Event(), threading.Event(), threading.Event()
-    append, poll = first._ledger_append, capture_queue.poll_lock
+    count, poll = first._velocity_count, capture_queue.poll_lock
 
-    def hold(row, **kw):
-        if row["outcome"] == "sent":  # counted the budget, slot not written yet
-            counted.set()
-            assert release.wait(20)
-        append(row, **kw)
+    def hold(*args, **kw):
+        used = count(*args, **kw)
+        counted.set()  # counted the budget, slot not written yet
+        assert release.wait(20)
+        return used
 
     def contended(attempt, stop):
         def once():
@@ -295,7 +298,7 @@ def test_two_providers_share_one_available_attempt(make, store, stores, monkeypa
             return got
         poll(once, stop)
 
-    monkeypatch.setattr(first, "_ledger_append", hold)
+    monkeypatch.setattr(first, "_velocity_count", hold)
     monkeypatch.setattr(capture_queue, "poll_lock", contended)
     with ThreadPoolExecutor(2) as pool:
         try:
@@ -417,10 +420,14 @@ def test_busy_stops_within_one_wait(agent, store, clock, busy):
 
 @pytest.mark.parametrize("refusal", [(409, {"reason": "hard"}), (503, {"detail": "not applied: rollback"}),
                                      (403, {}), (400, {}), (404, {})])
-def test_refusal_never_escalates_or_falls_back(agent, store, refusal):
+def test_refusal_never_escalates_or_falls_back(agent, store, stores, refusal):
+    mem0 = stores[0]
+    mem0.seed("turn", "keep me")
+    before = json.dumps(mem0.rows)
     store.replies["hide"] = refusal
     assert "not applied" in _call(agent, FORGET, memory_id="turn")["error"]
     assert store.verbs() == ["inspect", "hide"]
+    assert not mem0.calls and json.dumps(mem0.rows) == before
 
 
 @pytest.mark.parametrize("commit", [True, False])
@@ -468,6 +475,7 @@ def test_budget_covers_inspection_and_each_read(agent, monkeypatch):
         raise TimeoutError
     monkeypatch.setattr(agent._get_client(), "_request", send)
     assert "unconfirmed" in _call(agent, DELETE, memory_id="turn")["error"]
+    assert calls[0] == ("inspect", 100, 110)
     assert calls[1][2] < 110 and len(calls) > 3
     assert all(start < end <= 110 and end - start <= 2 for _, start, end in calls[2:])
     assert now[0] == 110
@@ -535,7 +543,7 @@ def test_writer_locks_only_the_sidecar(agent, store, monkeypatch):
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize("holder", ["journal", "sidecar", "thread"])
+@pytest.mark.parametrize("holder", ["sidecar", "thread"])
 @pytest.mark.parametrize("stop", ["interrupt", "deadline"])
 def test_stalled_lock_holder_cannot_outlast_the_call(agent, store, stores, monkeypatch, holder, stop):
     import fcntl
@@ -557,7 +565,7 @@ def test_stalled_lock_holder_cannot_outlast_the_call(agent, store, stores, monke
             agent._ledger_lock.acquire()
             free = agent._ledger_lock.release
         else:
-            path = window.state_dir() / window.LOCK_NAME if holder == "journal" else str(agent._ledger_path()) + ".lock"
+            path = str(agent._ledger_path()) + ".lock"
             os.makedirs(os.path.dirname(path), exist_ok=True)
             f = held.enter_context(open(path, "a+b"))
             fcntl.flock(f, fcntl.LOCK_EX)
@@ -664,6 +672,100 @@ def test_stop_during_count_does_not_spend_the_slot(agent, store, monkeypatch, cl
     out = _call(agent, DELETE, memory_id="turn")
     assert "stopped" in out["error"] and store.verbs() == ["inspect"]
     assert not agent._ledger_path().exists()
+
+
+def test_nothing_live_is_a_refusal(agent, store):
+    store.replies["hide"] = 409, {"reason": "nothing"}
+    out = _call(agent, FORGET, memory_id="turn")
+    assert out["error"] == "not applied: this memory has no live fact to forget; delete removes it"
+    assert store.verbs() == ["inspect", "hide"] and not store.receipts
+
+
+@pytest.mark.platforms("posix")
+def test_admission_does_not_need_the_host_journal(agent, store):
+    with ThreadPoolExecutor(1) as pool, window._journal_lock():
+        assert pool.submit(_call, agent, DELETE, memory_id="turn").result(5)["deleted"] == 1
+
+
+@pytest.mark.parametrize("stop", ["interrupt", "deadline"])
+def test_stop_at_sidecar_acquisition_spends_no_slot(agent, store, monkeypatch, clock, stop):
+    acquire = capture_queue.lock_file
+
+    def late(lock, stopped):
+        acquire(lock, stopped)
+        if str(lock.name) == str(agent._ledger_path()) + ".lock":
+            if stop == "interrupt":
+                monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: True)
+            else:
+                clock(hindsight_backend._DELETE_WAIT_S)
+
+    monkeypatch.setattr(capture_queue, "lock_file", late)
+    out = _call(agent, DELETE, memory_id="turn")
+    assert "stopped" in out["error"] and store.verbs() == ["inspect"]
+    assert not agent._ledger_path().exists()
+
+
+def test_queue_read_uses_remaining_budget_and_stops_before_sqlite(agent, store, monkeypatch, clock):
+    CaptureQueue(capture_pipeline.default_queue_path())
+    connect = hindsight_backend.sqlite3.connect
+    waits = []
+
+    def timed(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        waits.append(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        clock(hindsight_backend._DELETE_WAIT_S - .25 if len(waits) == 1 else .25)
+        return conn
+
+    monkeypatch.setattr(hindsight_backend.sqlite3, "connect", timed)
+    assert "stopped" in _call(agent, DELETE, memory_id="turn")["error"]
+    assert store.verbs() == ["inspect"] and len(waits) == 2 and waits[1] <= 250
+    monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: True)
+    assert "stopped" in _call(agent, DELETE, memory_id="turn")["error"]
+    assert len(waits) == 2
+
+
+def test_open_breaker_never_enters_legacy_queue_check(agent, store, monkeypatch):
+    reads = []
+    monkeypatch.setattr(agent._get_client(), "save_waits", lambda mid: reads.append(mid))
+    for _ in range(_BREAKER_THRESHOLD):
+        agent._record_failure()
+    assert "DOWN" in _call(agent, DELETE, memory_id="turn")["error"]
+    assert not reads and not store.actions
+
+
+def test_late_local_refusal_does_not_close_breaker(agent, store, monkeypatch):
+    append = agent._ledger_append
+
+    def trip(row, **kwargs):
+        append(row, **kwargs)
+        if row["outcome"] == "sent":
+            for _ in range(_BREAKER_THRESHOLD):
+                agent._record_failure()
+
+    monkeypatch.setattr(agent, "_ledger_append", trip)
+    assert "unavailable" in _call(agent, DELETE, memory_id="turn")["error"]
+    assert store.verbs() == ["inspect"] and agent._is_breaker_open()
+
+
+def test_cancel_during_poll_does_not_wait_on_outcome(agent, store, stores, monkeypatch, clock):
+    store.replies["erase"] = 504, {}
+    monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: "receipt" in store.verbs())
+    monkeypatch.setattr(capture_queue, "time", SimpleNamespace(sleep=clock))
+    request = agent._get_client()._request
+
+    def hold(*args, **kwargs):
+        if kwargs["body"]["action"] == "receipt":
+            agent._ledger_lock.acquire()
+        return request(*args, **kwargs)
+
+    monkeypatch.setattr(agent._get_client(), "_request", hold)
+    start = atomic_delete.time.monotonic()
+    try:
+        out = _call(agent, DELETE, memory_id="turn")
+    finally:
+        agent._ledger_lock.release()
+    assert "unconfirmed" in out["error"] and [r["outcome"] for r in _ledger(stores[2])] == ["sent"]
+    assert atomic_delete.time.monotonic() - start < hindsight_backend._DELETE_WAIT_S
 
 
 def test_stop_after_inspection_cannot_send_change(agent, store, monkeypatch):

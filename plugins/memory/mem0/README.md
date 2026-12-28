@@ -170,7 +170,7 @@ On `backend: hindsight` (`hindsight_backend.py`):
   maintenance behavior below. `memory_forget(memory_id, reason)` hides live facts; the reason is optional, non-sensitive
   and limited to 120 characters. `memory_delete(memory_id)` irreversibly erases the target, including archived facts.
   Both take a document ID or one `fact:<uuid>`; `hindsight_curate` controls whether search shows fact IDs. No lists,
-  filters, linked deletes or force. A scrubbed memory cannot be hidden. Nothing is removed from the capture queue.
+  filters, linked deletes or force. A scrubbed memory or one with no live facts cannot be hidden. Nothing is removed from the capture queue.
   A pending or in-flight local save for the document, unfinished store save or open maintenance window means **not
   applied**. No hold, replay or fallback. A new save after the last local check is a separate write, not fenced here.
 - **Receipts.** Inspection, hide, erase and receipt reads use only `/ext/fleet/memory-change`. With an older store a
@@ -187,7 +187,7 @@ On `backend: hindsight` (`hindsight_backend.py`):
   That route commits fact by fact without a key or receipt. On an unconfirmed restore check for partial changes.
 - **Hourly caps count attempts sent**, not successes: 50 deletes and 200 forgets (including restores) by default per
   agent. Before sending a change, the client must append and sync one `sent` row to `mem0-destructive-ledger.jsonl`.
-  Failure stops the call. Waits for the journal and ledger locks end with the call's 30 seconds or its cancellation, and
+  Failure stops the call. Only ledger locks are taken. Waits end with the call's 30 seconds or its cancellation, and
   a call that ended while waiting spends no slot. Malformed old rows (including a row count that is not a non-negative
   integer) are skipped with a warning; valid attempts still count.
   Busy retries and the second, outcome row do not count again. A crash or stop after that

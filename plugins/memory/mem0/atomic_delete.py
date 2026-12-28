@@ -5,7 +5,6 @@ import urllib.error
 import uuid
 
 from . import hindsight_backend as hs
-from . import window
 
 # Never probe or fall back to memory-delete: old stores erase even on inspect.
 _ROUTE = "/ext/fleet/memory-change"
@@ -20,9 +19,13 @@ def _no(why):
 
 
 def _guard(provider, client, doc, until):
+    remaining = until - time.monotonic()
+    if remaining <= 0 or hs.is_interrupted():
+        return _STOPPED
     if doc:
         try:
-            if client._on_queue(doc, "SELECT 1 " + client._QUEUED + "status IN ('pending','inflight')"):
+            if client._on_queue(doc, "SELECT 1 " + client._QUEUED + "status IN ('pending','inflight')",
+                                timeout=remaining):
                 return "a save of this document is queued on this machine"
         except Exception:
             return "cannot check the local save queue"
@@ -77,6 +80,8 @@ def _refusal(client, error, *, keyed=True):
             return "this store has no keyed route"
     if error.code == 409:
         reason = client._answer(error).get("reason")
+        if reason == "nothing":
+            return "this memory has no live fact to forget; delete removes it"
         if reason == "hard":
             return "scrubbed memory cannot be forgotten"
         if reason == "changed":
@@ -137,19 +142,29 @@ def _restore(client, doc, until):
     return {"error": "restore unconfirmed, nothing more will be sent; check the document for partial changes"}
 
 
+class _LimitReached(Exception):
+    pass
+
+
 def _admit(provider, entry, until):
     # Serialize count + fsync across providers/processes. Never lock across HTTP.
     budget = entry["budget"]
 
     def stop():
         return hs.is_interrupted() or time.monotonic() >= until
+
+    def check_budget():
+        if stop():
+            raise TimeoutError
+        if provider._velocity_count(budget, strict=True) >= provider._destructive_cfg[f"max_{budget}_per_hour"]:
+            raise _LimitReached
+        if stop():
+            raise TimeoutError
+
     try:
-        with window._journal_lock(stop=stop):
-            if provider._velocity_count(budget, strict=True) >= provider._destructive_cfg[f"max_{budget}_per_hour"]:
-                return f"hourly {budget} limit reached"
-            if stop():  # a call that has already ended must not spend a slot
-                return _STOPPED
-            provider._ledger_append({**entry, "outcome": "sent", "rows": 1}, stop=stop)
+        provider._ledger_append({**entry, "outcome": "sent", "rows": 1}, stop=stop, before_write=check_budget)
+    except _LimitReached:
+        return f"hourly {budget} limit reached"
     except TimeoutError:
         return _STOPPED
     except Exception:
@@ -210,11 +225,11 @@ def change_one(provider, client, tool, args):
     outcome = "ok" if not error else "unconfirmed" if "unconfirmed" in error else "fail"
     if outcome == "unconfirmed":
         provider._record_failure()
-    else:
+    elif not error:
         provider._record_success()
     try:
         provider._ledger_append({**entry, "outcome": outcome, "rows": 0, **({"error": error} if error else {})},
-                                stop=lambda: time.monotonic() >= until)
+                                stop=lambda: hs.is_interrupted() or time.monotonic() >= until)
     except Exception:
         logging.getLogger(__name__).warning("Hindsight outcome not logged; sent attempt still counts")
         result["warning"] = "ledger outcome append failed; attempt counted"

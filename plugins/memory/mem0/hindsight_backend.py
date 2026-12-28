@@ -751,13 +751,13 @@ class HindsightClient(_DirectRestMem0Client):
         self._require_writable()  # the queue holds other profiles' saves too
         return bool(self._on_queue(doc, "DELETE " + self._QUEUED + "status='pending' AND kind=:save RETURNING 1"))
 
-    def _on_queue(self, doc: str, sql: str, **values) -> list:
+    def _on_queue(self, doc: str, sql: str, *, timeout: float = 30.0, **values) -> list:
         path = default_queue_path()
         try:
             os.stat(path)
         except FileNotFoundError:
             return []
-        conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
+        conn = sqlite3.connect(path, timeout=timeout, isolation_level=None)
         try:
             return conn.execute(sql, {"doc": doc, "target": self._target, "save": KIND_CONCLUDE, **values}).fetchall()
         finally:

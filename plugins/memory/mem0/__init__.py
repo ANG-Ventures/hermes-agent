@@ -1710,7 +1710,7 @@ class Mem0MemoryProvider(MemoryProvider):
             if k in self._config and self._config[k] is not None:
                 try:
                     self._destructive_cfg[k] = type(self._destructive_cfg[k])(self._config[k])
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     pass
         # Startup orphan-recovery: the capture drain worker (and its lease-reaper) runs INSIDE a
         # daemon thread that dies with the process on a gateway restart. If rows were `inflight`
@@ -3096,7 +3096,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _save_waits(self, args: dict) -> bool:
         """A forget or delete by id has something to do here though the store is down: a save of that memory waits."""
-        if self._backend != "hindsight" or not self._destructive_enabled or args.get("restore"):
+        if self._backend != "hindsight" or self._atomic_delete() or not self._destructive_enabled or args.get("restore"):
             return False
         try:
             client = self._get_client()
@@ -3154,7 +3154,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
     # --- C4 ledger: append-only, 0o600, write-before-act ---------------------
 
-    def _ledger_append(self, record: dict, stop: Optional[Callable[[], bool]] = None) -> None:
+    def _ledger_append(self, record: dict, stop: Optional[Callable[[], bool]] = None, *, before_write=None) -> None:
         """Append one JSONL record (never mutate a prior line) and fsync.
 
         Caller appends a `pending` record (fsync'd) BEFORE the irreversible op,
@@ -3168,7 +3168,7 @@ class Mem0MemoryProvider(MemoryProvider):
         else:
             poll_lock(lambda: self._ledger_lock.acquire(blocking=False), stop)
         try:
-            append_ledger(self._ledger_path(), record, stop)
+            append_ledger(self._ledger_path(), record, stop, before_write=before_write)
         finally:
             self._ledger_lock.release()
 
