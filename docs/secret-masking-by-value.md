@@ -83,6 +83,10 @@ values, digests used 45 values of 32 different lengths.
 - Digesting a window at **every** offset takes 3.3 s on the base64 case. That is why digests match at token boundaries.
 - Reading the files for two homes took 0.4 ms. Parsing took 0.8 ms for `auth.json` and 12 ms for `config.yaml`. That
   happens on first use and after a file changes; otherwise it is a few `stat` calls, at most once a second.
+- A memory hand-off (one walk over a whole transcript) looks at the served lists and the off switch once, not per string,
+  and at the lists once more at its end. A list that changed meanwhile has the hand-off scrubbed again; after a second
+  change every string asks the lists.
+  The home files keep their once a second and the whole-vault mask its five minutes, also while a hand-off runs.
 
 ## False positives
 

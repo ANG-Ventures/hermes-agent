@@ -61,7 +61,7 @@ from hermes_time import now as _hermes_now, safe_strftime
 from cron.fork_ext import scheduler_ext
 from cron.fork_ext import logs_digest_gate
 from cron.fork_ext import fable_refusal
-from cron.fork_ext import fallback_notice_gate
+from cron.fork_ext import fallback_alert_target, fallback_notice_gate
 from agent.delegation_context import (
     enter_non_dispatcher_owned_context, exit_non_dispatcher_owned_context)
 from agent.memory_provider import ctx_bound
@@ -2495,7 +2495,8 @@ def _emit_cron_fallback_alert(job: dict, agent, *, adapters=None, loop=None) -> 
     that interactive announce reaches nobody — this closes the gap by reading
     the event off the (still-open) agent after ``run_conversation`` returns and
     delivering a deliberate alert to the job's ``fallback_alert_deliver`` target
-    (default #alerts).
+    (else ``cron.fallback_alert_deliver``, else #alerts/#logs; the home channel
+    when that target reaches nobody).
 
     Routed to a SEPARATE target from the job's normal ``deliver`` so the alert
     never pollutes the digest channel. Best-effort: any failure here is logged
@@ -2558,37 +2559,31 @@ def _emit_cron_fallback_alert(job: dict, agent, *, adapters=None, loop=None) -> 
                 f"happen' path — check the primary provider's health."
             )
 
-        # Resolve the delivery target. An explicit ``fallback_alert_deliver``
-        # always wins. Otherwise route by loudness: a DECLARED fallback (safety
-        # net working) → #logs; an UNDECLARED switch (unexpected) → #alerts.
-        alert_deliver = (
-            str(job.get("fallback_alert_deliver") or "").strip()
-            or (_DEFAULT_FALLBACK_LOG_DELIVER if declared
-                else _DEFAULT_FALLBACK_ALERT_DELIVER)
-        )
-        alert_job = {
-            "id": f"{job.get('id', 'cron')}-fallback-alert",
-            "name": f"{job_name} · fallback alert",
-            "deliver": alert_deliver,
-        }
+        # An explicit ``fallback_alert_deliver`` (job, then config.yaml ``cron``) wins. Otherwise
+        # route by loudness: a DECLARED fallback (safety net working) → #logs; an UNDECLARED
+        # switch (unexpected) → #alerts.
+        alert_deliver = fallback_alert_target.resolve(
+            job, load_config,
+            _DEFAULT_FALLBACK_LOG_DELIVER if declared else _DEFAULT_FALLBACK_ALERT_DELIVER)
         # Deliver UNWRAPPED: the message is a self-contained 🚨 alert and should
         # not wear the "⚠️ Cronjob Failed / stop reminder" envelope — the job it
         # reports on usually SUCCEEDED (on its fallback). success=True keeps any
         # residual framing neutral; wrap_override=False strips the envelope.
-        err = _deliver_result(
-            alert_job, msg, success=True, adapters=adapters, loop=loop,
-            wrap_override=False,
+        err, sent_to = fallback_alert_target.deliver(
+            job, alert_deliver,
+            lambda alert_job: _deliver_result(
+                alert_job, msg, success=True, adapters=adapters, loop=loop, wrap_override=False),
         )
         if err:
             logger.warning(
                 "Job '%s': fallback fired but the loud alert failed to deliver: %s",
                 job.get("id", "?"), err,
             )
-        else:
+        if sent_to:
             fallback_notice_gate.mark_noticed(notice_home, job.get("id", "?"), notice_pair)
             logger.warning(
                 "Job '%s': FALLBACK FIRED %s -> %s — loud alert sent to %s",
-                job.get("id", "?"), old_label, new_label, alert_deliver,
+                job.get("id", "?"), old_label, new_label, sent_to,
             )
     except Exception as exc:  # never let alerting break a job
         logger.debug(

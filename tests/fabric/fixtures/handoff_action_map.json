@@ -588,6 +588,33 @@
    "placement:Place"
   ]
  },
+ "placed read: fabric/session/stub.py:note_late -> was_placed(home)": {
+  "none": "Whether the chat was ever on a pool computer: one that was not is asked nothing of. It reads no place to act on and decides no move."
+ },
+ "placed read: fabric/session/stub.py:note_late -> was_placed(home, LATE_FILE)": {
+  "none": "How many rows of each tail a line is owed of already, so that a tail is said once. The file holds no place and no owed line.",
+  "finding": "The model has no action for the late line. LateTail files the rows (the sync loop's push answered `tail`); nothing in the model has the gateway ask the central copy for its tails, or owe the chat a line of them (`LATE`, card t_cae48aee F2). The line leaves the ledger as every owed line does (`said`: TurnDone, HereDone). To add: an action of a turn's end, here or placed, that owes one line per tail that grew, and leaves out the tail of the computer the turn ran on only when that turn ran (a turn that failed may not have pulled, Prism 478793462a9c)."
+ },
+ "placed write: fabric/session/stub.py:note_late -> _owe(home, session_id, f'{LATE}{count}:{wrote}')": {
+  "none": "One more entry in the owed-lines ledger, of messages the central copy filed beside the conversation. No model action owes it yet: see the finding.",
+  "finding": "The model has no action for the late line. LateTail files the rows (the sync loop's push answered `tail`); nothing in the model has the gateway ask the central copy for its tails, or owe the chat a line of them (`LATE`, card t_cae48aee F2). The line leaves the ledger as every owed line does (`said`: TurnDone, HereDone). To add: an action of a turn's end, here or placed, that owes one line per tail that grew, and leaves out the tail of the computer the turn ran on only when that turn ran (a turn that failed may not have pulled, Prism 478793462a9c)."
+ },
+ "placed write: fabric/session/stub.py:note_late -> note_placed(home, session_id, noted, LATE_FILE)": {
+  "none": "The count of rows a line is owed of, written after the entry: a gateway that dies between the two says the line twice. No model action yet: see the finding.",
+  "finding": "The model has no action for the late line. LateTail files the rows (the sync loop's push answered `tail`); nothing in the model has the gateway ask the central copy for its tails, or owe the chat a line of them (`LATE`, card t_cae48aee F2). The line leaves the ledger as every owed line does (`said`: TurnDone, HereDone). To add: an action of a turn's end, here or placed, that owes one line per tail that grew, and leaves out the tail of the computer the turn ran on only when that turn ran (a turn that failed may not have pulled, Prism 478793462a9c)."
+ },
+ "placed write: fabric/session/stub.py:_late -> asyncio.to_thread(note_late, config, home, session_id, host)": {
+  "none": "The call of `note_late` off the loop; its two writes are mapped at `note_late`.",
+  "finding": "The model has no action for the late line. LateTail files the rows (the sync loop's push answered `tail`); nothing in the model has the gateway ask the central copy for its tails, or owe the chat a line of them (`LATE`, card t_cae48aee F2). The line leaves the ledger as every owed line does (`said`: TurnDone, HereDone). To add: an action of a turn's end, here or placed, that owes one line per tail that grew, and leaves out the tail of the computer the turn ran on only when that turn ran (a turn that failed may not have pulled, Prism 478793462a9c)."
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.run -> _late(config, home, session_id, '')": {
+  "none": "After a turn that runs here: `note_late` with no computer left out. Its two writes are mapped at `note_late`.",
+  "finding": "The model has no action for the late line. LateTail files the rows (the sync loop's push answered `tail`); nothing in the model has the gateway ask the central copy for its tails, or owe the chat a line of them (`LATE`, card t_cae48aee F2). The line leaves the ledger as every owed line does (`said`: TurnDone, HereDone). To add: an action of a turn's end, here or placed, that owes one line per tail that grew, and leaves out the tail of the computer the turn ran on only when that turn ran (a turn that failed may not have pulled, Prism 478793462a9c)."
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.run -> _late(config, home, session_id, host)": {
+  "none": "After a placed turn that did not fail: `note_late` with the turn's computer left out. Its two writes are mapped at `note_late`.",
+  "finding": "The model has no action for the late line. LateTail files the rows (the sync loop's push answered `tail`); nothing in the model has the gateway ask the central copy for its tails, or owe the chat a line of them (`LATE`, card t_cae48aee F2). The line leaves the ledger as every owed line does (`said`: TurnDone, HereDone). To add: an action of a turn's end, here or placed, that owes one line per tail that grew, and leaves out the tail of the computer the turn ran on only when that turn ran (a turn that failed may not have pulled, Prism 478793462a9c)."
+ },
  "placed write: fabric/session/stub.py:SessionHosts._ended -> self._loop.call_soon_threadsafe(fail)": {
   "actions": [
    "placement:ConnDrop"

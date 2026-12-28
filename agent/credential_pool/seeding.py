@@ -23,6 +23,7 @@ from agent.credential_pool.entries import (
     AUTH_TYPE_API_KEY,
     AUTH_TYPE_OAUTH,
     CUSTOM_POOL_PREFIX,
+    STRATEGY_ROUND_ROBIN,
     PooledCredential,
     _is_manual_source,
     _kimi_state_expires_at_ms,
@@ -40,6 +41,7 @@ from agent.credential_pool.providers import (
     _load_config_safe,
     _norm_url,
     custom_provider_pool_key_candidates,
+    get_pool_strategy,
 )
 from agent.credential_pool_selection import seen_in_store
 from agent.credential_pool_timestamps import _parse_absolute_timestamp
@@ -253,9 +255,30 @@ _ANTHROPIC_SOURCE_RANK = {
 }
 
 
+def _order_declared_env_rows(provider: str, entries: list[PooledCredential]) -> bool:
+    """Put the rows of a provider's declared key variables in the declared order, in the places they hold.
+
+    ``ProviderConfig.api_key_env_vars`` is in priority order, but a row is seeded when its variable is first
+    seen: a home that held only a later variable keeps that row ahead of the provider's first one for good.
+    Round robin owns the order itself, so its pools are left alone.
+    """
+    pconfig = PROVIDER_REGISTRY.get(provider)
+    if not pconfig or pconfig.auth_type != AUTH_TYPE_API_KEY or get_pool_strategy(provider) == STRATEGY_ROUND_ROBIN:
+        return False
+    rank = {f"env:{env_var}": idx for idx, env_var in enumerate(pconfig.api_key_env_vars)}
+    rows = sorted((entry for entry in entries if entry.source in rank), key=lambda entry: entry.priority)
+    id_to_idx = {entry.id: idx for idx, entry in enumerate(entries)}
+    changed = False
+    for held, entry in zip([row.priority for row in rows], sorted(rows, key=lambda row: rank[row.source])):
+        if entry.priority != held:
+            entries[id_to_idx[entry.id]] = replace(entry, priority=held)
+            changed = True
+    return changed
+
+
 def _normalize_pool_priorities(provider: str, entries: list[PooledCredential]) -> bool:
     if provider != "anthropic":
-        return False
+        return _order_declared_env_rows(provider, entries)
     manual_entries = sorted(
         (entry for entry in entries if _is_manual_source(entry.source)),
         key=lambda entry: entry.priority,
@@ -835,8 +858,12 @@ def load_pool(provider: str) -> CredentialPool:
         active_entries = active_pool.get(provider) if isinstance(active_pool, dict) else None
         changed |= bool(active_entries)
 
+    stored_priority = {entry.id: entry.priority for entry in entries}
     seeded, owns_provider = hydrate_pool_rows(provider, entries, disk_ids)
     changed |= seeded
+    # A key variable first seen on this load can take a stored row's place (declared order): that order is
+    # this load's to write, or the store's old priority for the moved row comes back and ties with the new one.
+    reordered |= provider != "anthropic" and any(stored_priority.get(e.id, e.priority) != e.priority for e in entries)
 
     pool = CredentialPool(provider, entries)
     pool._persisted_token_pairs = auth_mod._token_pairs_by_id(raw_entries)

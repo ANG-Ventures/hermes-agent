@@ -3293,7 +3293,7 @@ class Mem0MemoryProvider(MemoryProvider):
             return list(allm)
         return [m for m in allm if f in str(m.get("memory", "")).lower()]
 
-    def _match(self, client, filter_arg: str) -> tuple:
+    def _match(self, client, filter_arg: str, *, deadline=None) -> tuple:
         """(the matching memories, how many match, how many there are). A store that can apply the filter
         itself (Hindsight with ``hindsight_curate``) names single facts, up to the mass floor: more are
         refused anyway. Otherwise the whole store is read; that raises ScopeTruncated."""
@@ -3301,7 +3301,7 @@ class Mem0MemoryProvider(MemoryProvider):
         text = filter_arg or ""   # as written: a space at its end is a word's end
         if not self._atomic_delete() and text.strip().lower() in ("", "*", "all", "everything"):
             text = ""
-        got = select(text, int(self._destructive_cfg["absolute_mass_floor"])) if select else None
+        got = select(text, int(self._destructive_cfg["absolute_mass_floor"]), deadline=deadline) if select else None
         if got is not None:
             if self._atomic_delete():
                 from . import atomic_batch
@@ -3769,7 +3769,7 @@ class Mem0MemoryProvider(MemoryProvider):
         token = args.get("confirm_token")
         force = bool(args.get("force", False))
         try:
-            matches, count, total = self._match(client, args.get("filter", ""))
+            matches, count, total = self._match(client, args.get("filter", ""), deadline=atomic_until)
         except self.FilterRefused as e:
             return tool_error(str(e))
         except self.ScopeTruncated as e:

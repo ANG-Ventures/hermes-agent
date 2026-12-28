@@ -1,9 +1,8 @@
-"""A persisted bare ``custom`` /model override is rehydrated after a gateway restart on its own endpoint's
+"""A bare ``custom`` /model override whose credentials are resolved again gets its own endpoint's
 credential: a model alias's endpoint never gets the profile route's key (#161848), and the profile's own
 endpoint keeps the ordinary route's api_mode and key order."""
 
 import json
-from types import SimpleNamespace
 
 import pytest
 
@@ -11,27 +10,13 @@ A, B = "https://gateway-a.example/v1", "https://gateway-b.example/v1"
 OPENROUTER = "https://openrouter.ai/api/v1"
 
 
-def _rehydrate(tmp_path, monkeypatch, config, persisted):
-    from gateway.run import PersistedSessionRouteLookup
-    from gateway.run_agent_cache import GatewayAgentCacheMixin
+def _rehydrate(tmp_path, monkeypatch, config, saved):
+    """The route a turn runs *saved* on when its credentials have to be resolved again."""
+    from gateway.run_turn_prepare import resolve_override_runtime_kwargs
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
-    conversation = SimpleNamespace(model_override=None)
-
-    class Runner(GatewayAgentCacheMixin):
-        session_store = SimpleNamespace(get_model_override=lambda key: persisted)
-
-        def _session_model_override(self, key):
-            return None
-
-        def _persisted_session_route_identity(self, key):
-            return PersistedSessionRouteLookup("absent")  # the fork reads the route identity first
-
-        def _session_state(self, key):
-            return SimpleNamespace(conversation=conversation)
-
-    Runner()._rehydrate_session_model_override("k")
-    return conversation.model_override
+    runtime = resolve_override_runtime_kwargs(saved["provider"], saved["model"], saved["base_url"])
+    return {**runtime, **saved}
 
 
 @pytest.mark.parametrize("persisted_url,alias_key_env", [

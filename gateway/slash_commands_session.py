@@ -1403,9 +1403,8 @@ class GatewaySessionCommandsMixin:
         from agent.shell_hooks import cancel_session
         # Its async_rewake hooks stop waiting, as on the CLI (off-loop: signalling walks the process tree).
         await asyncio.to_thread(cancel_session, (current_entry.session_id,))
-        # switch_session keeps the route's persisted /model pin (a re-pin is not a boundary,
-        # #119864); /resume IS one, and the funnel above clears only in-memory state — without this
-        # the next turn's _rehydrate_session_model_override resurrects the pin it just cleared.
+        # switch_session leaves the chat's /model pin alone (a re-pin is not a boundary, #119864);
+        # /resume IS one, and the funnel above clears only in-memory state.
         await self.async_session_store.set_model_override(session_key, None)
         # Evict so the next turn rebuilds with the right session_id — the cached AIAgent's memory
         # provider cached _session_id at initialize() and would keep writing to the wrong session.
@@ -1607,9 +1606,8 @@ class GatewaySessionCommandsMixin:
                  thread=format_thread_ref(source.platform, dest_source.thread_id)) + inherit_line
 
     def _branch_inherit_route_overrides(self, parent: SessionEntry, parent_key: str, child_key: str) -> dict:
-        """Copy the parent's ``reasoning_override`` + ``model_override_identity`` onto the child's store
-        entry AND the runner's live maps, exactly as the restart rehydrate does
-        (``_rehydrate_session_overrides_from_store``). The reasoning override is read from the parent's
+        """Copy the parent's ``reasoning_override`` onto the child's store entry and live state, and pin the
+        parent chat's model choice for the child's chat. The reasoning override is read from the parent's
         LIVE session state first (what the parent actually runs at), then its persisted entry: a
         ``/reasoning`` typed as the first message of a fresh chat lands in the live map before the entry
         exists, so the entry alone under-reports (measured live 2026-10-12, t_424dcfb5 E2E). Returns
@@ -1631,20 +1629,16 @@ class GatewaySessionCommandsMixin:
             child.reasoning_override = dict(ro)
             self._session_state(child_key).conversation.reasoning_override = dict(ro)
             inherited["reasoning"] = reasoning_label(ro) or "medium"
-        mo = parent.model_override_identity
-        if isinstance(mo, dict) and mo.get("model") and mo.get("provider"):
+        if mo := self._pinned_model_choice(parent_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             try:
                 resolved = self._reresolve_model_override_credentials(mo)
             except Exception:
                 resolved = None
-            if resolved is not None:
-                child.model_override_identity = dict(mo)
-                child._model_override_identity_invalid = False
-                self._session_state(child_key).conversation.model_override = resolved
+            if resolved is not None and store.set_model_override(child_key, mo):  # ty: ignore[missing-union-attribute]  # checked store
                 getattr(self, "_session_model_override_unavailable", set()).discard(child_key)
                 inherited["model"] = str(mo.get("model"))
             else:
-                logger.info("branch: model override %r not inherited by %s (provider %r unresolvable)",
+                logger.info("branch: model override %r not inherited by %s (provider %r unresolvable, or no chat to pin)",
                             mo.get("model"), child_key, mo.get("provider"))
         if inherited:
             with contextlib.suppress(Exception):

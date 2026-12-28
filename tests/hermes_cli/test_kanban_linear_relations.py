@@ -695,9 +695,9 @@ def _holds(monkeypatch, fake, entered=lambda n: None) -> list:
     real, holds = lo.board_sync_lock, []
 
     @contextlib.contextmanager
-    def lock(conn):
+    def lock(conn, **kw):
         entered(len(holds))
-        with real(conn):
+        with real(conn, **kw):
             since = len(fake.http)
             try:
                 yield

@@ -75,7 +75,7 @@ async def test_agent_queued_pick_with_effort_is_refused_and_nothing_changes(tmp_
 async def test_flagless_pick_still_switches_and_keeps_effort(tmp_path, monkeypatch):
     h = _harness(tmp_path, monkeypatch)
     await _run(h, "/model gpt-5.5", _switched("gpt-5.5"))
-    assert h.runner._session_model_overrides[h.key()]["model"] == "gpt-5.5"
+    assert h.runner._session_model_override(h.key())["model"] == "gpt-5.5"
     assert _effort(h) == "low"
     assert not h.sent_with(REFUSED)
 

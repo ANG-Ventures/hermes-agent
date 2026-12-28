@@ -321,7 +321,6 @@ async def test_global_switch_clears_redundant_session_override(tmp_path, monkeyp
     assert runner.session_store.get_model_override(session_key) is None
     # Restart: a fresh store + runner rehydrate nothing, so config.yaml decides the model.
     restarted = _make_store_runner(_FakePickerAdapter(), tmp_path / "sessions")
-    restarted._rehydrate_session_model_override(session_key)
     assert restarted._session_model_override(session_key) is None
 
 
@@ -413,12 +412,14 @@ async def test_global_switch_reports_failed_stale_override_cleanup(tmp_path, mon
     session_key = runner._session_key_for_source(source)
     runner.session_store.get_or_create_session(source)
 
-    def _locked(key):
-        raise OSError("store locked")
+    real_set = runner.session_store.set_model_override
 
-    # Fork: the --global clear goes through the single door, whose store write is the
-    # atomic identity + mirror clear (clear_model_route_override), not set_model_override.
-    monkeypatch.setattr(runner.session_store, "clear_model_route_override", _locked)
+    def _locked(key, override):
+        if override is None:
+            raise OSError("store locked")
+        return real_set(key, override)
+
+    monkeypatch.setattr(runner.session_store, "set_model_override", _locked)
 
     confirmation = await _typed_global(runner)
 

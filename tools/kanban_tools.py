@@ -1866,8 +1866,9 @@ def _handle_create(args: dict, **kw) -> str:
     force_model = args.get("force_model")
     model_rewritten = None  # G7 (t_1e1450d1): a RETIRED id becomes its successor unless forced
     if model_override and not (force_model or "").strip():
-        from hermes_cli.model_registry import retired_rewrite
-        model_override, model_rewritten = retired_rewrite(model_override)
+        from hermes_cli.model_registry import retired_resolve
+        model_override, note, refusal = retired_resolve(model_override)
+        model_rewritten = note or refusal
     allow_flagship = args.get("allow_flagship")
     # The board's create code sees every caller's REAL body; the hook sees one agent's call (t_4743853f).
     body = args.get("body")
@@ -2012,7 +2013,7 @@ def _handle_create(args: dict, **kw) -> str:
                    **({"assignee_remapped": assignee_remap} if assignee_remap else {}),
                    **({"model_rewritten": model_rewritten}
                       if model_rewritten and store.get_task(new_tid).model_override
-                      in (model_override, model_override.partition("/")[2]) else {}),
+                      in (model_override.strip(), model_override.strip().partition("/")[2]) else {}),
                    **({"model_canonicalised": _canon} if (_canon := _slot_note(
                        model_override, store.get_task(new_tid).model_override)) else {}),
                    **({"near_duplicates": dup_warning.get("duplicates", [])} if dup_warning else {}),

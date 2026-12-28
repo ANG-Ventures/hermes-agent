@@ -185,6 +185,7 @@ async def test_model_effort_and_speed_land_in_order_on_the_new_route(tmp_path, m
         ran.append(event.text)
         rig.route = ASTRA  # what the real /model commit does to the session route
         rig.runner._session_model_overrides[rig.ka] = {"model": ASTRA[0], "provider": ASTRA[1]}  # ...and the override
+        rig.runner._session_state(rig.ka).conversation.model_pick_count += 1
         return "Switched to gpt-6-astra"
 
     async def _reasoning(event):

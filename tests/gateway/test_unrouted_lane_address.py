@@ -86,7 +86,8 @@ async def test_the_model_command_saves_no_address_while_the_lane_has_none(tmp_pa
     row = store.persistence.sessions.get(store.get_or_create_session(_ev("x").source).session_id)
     assert row.model_config["gateway_runtime"]["provider"] == "claude-alr"
     assert "unrouted" not in json.dumps(dict(row.model_config))
-    assert store.get_model_override(h.key()) == {"model": "fable", "provider": "claude-alr"}
+    assert store.get_model_override(h.key()) == {
+        "model": "fable", "provider": "claude-alr", "api_mode": "anthropic_messages"}
     assert "unrouted" not in "".join(p.read_text() for p in tmp_path.rglob("sessions.json"))
 
     lane["base_url"] = LIVE
@@ -97,11 +98,14 @@ async def test_the_model_command_saves_no_address_while_the_lane_has_none(tmp_pa
 def test_a_saved_session_override_drops_the_refusal_address_on_write_and_on_load(store, tmp_path):
     entry = store.get_or_create_session(SOURCE)
     store.set_model_override(entry.session_key, OVERRIDE)
-    assert store.get_model_override(entry.session_key) == {"model": "fable", "provider": "claude-alr"}
+    assert store.get_model_override(entry.session_key) == {
+        "model": "fable", "provider": "claude-alr", "api_mode": "chat_completions"}
 
     row = entry.to_dict()
     row["model_override"] = {"model": "fable", "provider": "claude-alr", "base_url": DEAD}  # an outage-era row
-    assert SessionEntry.from_dict(row).model_override == {"model": "fable", "provider": "claude-alr"}
+    loaded = SessionEntry.from_dict(row)
+    assert loaded.model_override_identity == {"model": "fable", "provider": "claude-alr"}
+    assert "unrouted" not in json.dumps(loaded.to_dict())
 
 
 @pytest.fixture

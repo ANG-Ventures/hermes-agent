@@ -79,7 +79,10 @@ class TurnState:
 class ConversationState:
     """State scoped to one conversation (survives turns, not boundaries)."""
 
-    model_override: Optional[dict[str, Any]] = None  # /model per-session override
+    # A /model route only this process has: a one-turn model, a pick on its way to the pin store, or one the
+    # pin alone cannot rebuild. The choice itself is the chat's pin (gateway/chat_model_pins.py).
+    model_override: Optional[dict[str, Any]] = None
+    model_pick_count: int = 0  # /model commits, a clear included: how a caller sees that its command landed
     one_turn_restore: Optional[dict[str, Any]] = None  # /model --once snapshot
     reasoning_override: Optional[dict[str, Any]] = None  # /reasoning override
     # One-shot: /reasoning already announced this effort before agent re-init.

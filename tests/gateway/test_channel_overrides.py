@@ -152,7 +152,7 @@ def test_chat_pin_beats_wildcard(tmp_path, monkeypatch):
     assert model == "pinned-model"
     assert runtime["provider"] == "openrouter"
     # Clearing the pin falls back to the '*' channel default, not config.yaml.
-    runner.session_store.clear_model_route_override(entry.session_key)
+    runner.session_store.set_model_override(entry.session_key, None)
     model, runtime = runner._resolve_session_agent_runtime(
         user_config={"model": {"default": "fable", "provider": "openrouter"}},
         source=source, session_key=entry.session_key)

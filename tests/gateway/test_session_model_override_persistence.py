@@ -1,29 +1,17 @@
-"""Per-session /model overrides must survive gateway restarts (#3659 salvage).
+"""A chat's /model choice must survive gateway restarts (#3659 salvage).
 
-``GatewayRunner._session_model_overrides`` is in-memory, so before persistence
-a gateway restart silently reverted every session to the global default model.
-The non-secret parts (model/provider/base_url) are now written through to the
-session store (``SessionEntry.model_override`` in sessions.json) and lazily
-rehydrated on first use after a restart, with credentials re-resolved through
-the normal runtime provider resolution.
-
-Covers:
-  - the override survives a simulated restart (a second SessionStore instance
-    reading the same sessions dir, and a fresh runner rehydrating from it)
-  - the default/automatic reset path clears the legacy persisted mirror
-  - api_key is NEVER serialized to sessions.json
+The choice is one row in the chat pin store: model, provider and api_mode, never a credential or an
+endpoint. A turn after a restart resolves both from the provider's config.
 """
-import json
+import pathlib
 from unittest.mock import patch
 
 import pytest
 
 from gateway.config import GatewayConfig, Platform
 from gateway.session import (
-    SessionEntry,
     SessionSource,
     SessionStore,
-    sanitize_model_override,
 )
 
 OVERRIDE = {
@@ -64,10 +52,6 @@ def store_factory(tmp_path, monkeypatch):
     return _make
 
 
-def _sessions_json(tmp_path) -> str:
-    return (tmp_path / "sessions.json").read_text(encoding="utf-8")
-
-
 def test_override_persists_and_survives_restart(store_factory, tmp_path):
     store = store_factory()
     entry = store.get_or_create_session(_make_source())
@@ -78,31 +62,9 @@ def test_override_persists_and_survives_restart(store_factory, tmp_path):
     # Simulated restart: a brand-new store instance reads the same dir.
     store2 = store_factory()
     persisted = store2.get_model_override(session_key)
-    assert persisted == {
-        "model": "gpt-5o",
-        "provider": "openai",
-        "base_url": "https://api.openai.example/v1",
-    }
-
-
-def test_default_reset_clears_legacy_persisted_override(store_factory, tmp_path):
-    """The automatic/default reset path must not preserve route preferences."""
-    store = store_factory()
-    entry = store.get_or_create_session(_make_source())
-    session_key = entry.session_key
-
-    store.set_model_override(session_key, OVERRIDE)
-    assert store.get_model_override(session_key) is not None
-
-    # Automatic path -> SessionStore.reset_session creates a fresh entry.
-    new_entry = store.reset_session(session_key)
-    assert new_entry is not None
-    assert store.get_model_override(session_key) is None
-
-    # Restart after automatic reset must NOT resurrect the override.
-    store2 = store_factory()
-    assert store2.get_model_override(session_key) is None
-    assert "gpt-5o" not in _sessions_json(tmp_path)
+    assert persisted == {"model": "gpt-5o", "provider": "openai", "api_mode": "responses"}
+    for path in filter(pathlib.Path.is_file, tmp_path.rglob("*")):
+        assert b"sk-SUP" not in path.read_bytes(), path.name
 
 
 def _make_runner(store):
@@ -114,52 +76,36 @@ def _make_runner(store):
     return runner
 
 
-def test_runner_rehydrates_override_after_restart(store_factory):
+def test_a_turn_after_restart_runs_the_pin_on_live_credentials(store_factory):
     store = store_factory()
-    entry = store.get_or_create_session(_make_source())
-    session_key = entry.session_key
+    session_key = store.get_or_create_session(_make_source()).session_key
     store.set_model_override(session_key, OVERRIDE)
 
-    # Simulated restart: fresh store + fresh runner with an empty in-memory
-    # override map, credentials re-resolved via runtime provider resolution.
     runner = _make_runner(store_factory())
-    with patch.object(
-        runner,
-        "_reresolve_model_override_credentials",
-        return_value={
-            "model": "gpt-5o",
-            "api_key": "sk-fresh-from-keychain",
-            "api_mode": "responses",
-            "base_url": "https://api.openai.example/v1",
-            "provider": "openai",
-            "requested_provider": "custom:chatgpt-tier",
-            "capabilities": {"openai_native_compaction": True},
-            "max_tokens": 32_768,
-        },
-    ):
-        runner._rehydrate_session_model_override(session_key)
-
-    override = runner._session_model_overrides[session_key]
-    assert override["model"] == "gpt-5o"
-    assert override["provider"] == "openai"
-    assert override["base_url"] == "https://api.openai.example/v1"
-    # Credentials come from live resolution, never from disk.
-    assert override["api_key"] == "sk-fresh-from-keychain"
-    assert override["api_mode"] == "responses"
-    assert override["requested_provider"] == "custom:chatgpt-tier"
-    assert override["capabilities"] == {"openai_native_compaction": True}
-    assert override["max_tokens"] == 32_768
-
-    model, runtime = runner._resolve_session_agent_runtime(
-        session_key=session_key,
-        user_config={"model": {"default": "global-model"}},
-    )
-    assert model == "gpt-5o"
-    assert runtime["requested_provider"] == "custom:chatgpt-tier"
-    assert runtime["capabilities"] == {"openai_native_compaction": True}
-    assert runtime["max_tokens"] == 32_768
-    route = runner._resolve_turn_agent_config("", model, runtime)
-    assert route["runtime"]["capabilities"] == {"openai_native_compaction": True}
+    resolved = {
+        "model": "gpt-5o",
+        "api_key": "fresh-login",
+        "api_mode": "responses",
+        "base_url": "https://api.openai.example/v1",
+        "provider": "openai",
+        "requested_provider": "custom:chatgpt-tier",
+        "capabilities": {"openai_native_compaction": True},
+        "max_tokens": 32_768,
+    }
+    with patch.object(runner, "_reresolve_model_override_credentials", side_effect=lambda pin: dict(resolved)):
+        model, runtime = runner._resolve_session_agent_runtime(
+            session_key=session_key, user_config={"model": {"default": "global-model"}})
+        assert model == "gpt-5o"
+        for key in resolved.keys() - {"model"}:
+            assert runtime[key] == resolved[key], key
+        route = runner._resolve_turn_agent_config("", model, runtime)
+        assert route["runtime"]["capabilities"] == {"openai_native_compaction": True}
+        # Nothing is kept: a rotated key reaches the very next turn.
+        assert runner._held_model_override(session_key) is None
+        resolved["api_key"] = "rotated-login"
+        _, runtime = runner._resolve_session_agent_runtime(
+            session_key=session_key, user_config={"model": {"default": "global-model"}})
+        assert runtime["api_key"] == "rotated-login"
 
 
 def _switch_result(**fields):
@@ -170,7 +116,7 @@ def _switch_result(**fields):
     return ModelSwitchResult(success=True, **fields)
 
 
-def test_rehydrate_llamacpp_override_follows_live_managed_port(store_factory):
+def test_llamacpp_pin_follows_live_managed_port(store_factory):
     """The managed llama.cpp supervisor may come back on an ephemeral port (18434 busy). The persisted
     loopback URL is a snapshot of the previous boot, so rehydration must take the live endpoint."""
     store = store_factory()
@@ -184,14 +130,14 @@ def test_rehydrate_llamacpp_override_follows_live_managed_port(store_factory):
         return_value=_switch_result(new_model="Local.Model-Q4_K_M", target_provider="llamacpp",
                                     api_key="local-key", base_url="http://127.0.0.1:18434/v1"),
     ):
-        runner._rehydrate_session_model_override(session_key)
+        _, override = runner._resolve_session_agent_runtime(
+            session_key=session_key, user_config={"model": {"default": "global-model"}})
 
-    override = runner._session_model_overrides[session_key]
     assert override["base_url"] == "http://127.0.0.1:18434/v1"
     assert override["api_key"] == "local-key"
 
 
-def test_rehydrate_opencode_override_heals_relay_url_for_rederived_wire(store_factory):
+def test_opencode_pin_takes_the_relay_url_of_its_rederived_wire(store_factory):
     """api_mode is re-resolved from the target model, so a relay URL persisted by an older build for the
     previous wire (/v1-stripped for anthropic_messages) must be healed to match, not kept verbatim (#96066)."""
     store = store_factory()
@@ -206,9 +152,9 @@ def test_rehydrate_opencode_override_heals_relay_url_for_rederived_wire(store_fa
                                     api_key="go-key", api_mode="chat_completions",
                                     base_url="https://opencode.ai/zen/go/v1"),
     ):
-        runner._rehydrate_session_model_override(session_key)
+        _, override = runner._resolve_session_agent_runtime(
+            session_key=session_key, user_config={"model": {"default": "global-model"}})
 
-    override = runner._session_model_overrides[session_key]
     assert (override["api_mode"], override["base_url"]) == ("chat_completions", "https://opencode.ai/zen/go/v1")
 
 
@@ -253,32 +199,3 @@ def test_codex_override_never_runs_on_the_default_providers_endpoint(store_facto
     default_route.assert_not_called()
     # The preference is preserved either way.
     assert store_factory().get_model_override(session_key)["provider"] == "openai-codex"
-
-
-def test_runner_rehydrate_marks_credential_resolution_failure_unavailable(store_factory):
-    store = store_factory()
-    entry = store.get_or_create_session(_make_source())
-    session_key = entry.session_key
-    store.set_model_override(session_key, OVERRIDE)
-
-    runner = _make_runner(store)
-    with patch.object(
-        runner,
-        "_reresolve_model_override_credentials",
-        side_effect=RuntimeError("no credentials"),
-    ):
-        runner._rehydrate_session_model_override(session_key)
-
-    assert session_key not in runner._session_model_overrides
-    assert session_key in runner._session_model_override_unavailable
-
-
-def test_sanitize_model_override():
-    assert sanitize_model_override(None) is None
-    assert sanitize_model_override({}) is None
-    assert sanitize_model_override({"api_key": "sk-x", "api_mode": "chat"}) is None
-    assert sanitize_model_override(OVERRIDE) == {
-        "model": "gpt-5o",
-        "provider": "openai",
-        "base_url": "https://api.openai.example/v1",
-    }

@@ -140,7 +140,7 @@ class TestPruneStaleSessionsLocked:
         })
         store = _make_store_with_db(tmp_path, db)  # default mode="none"
         original_entry = _make_entry_with_origin(key, "sid_parent")
-        original_entry.model_override = {"model": "custom/model", "provider": "openrouter"}
+        original_entry.reasoning_override = {"enabled": True, "effort": "high"}
         original_entry.resume_pending = True
         store._entries[key] = original_entry
 
@@ -151,11 +151,9 @@ class TestPruneStaleSessionsLocked:
         assert key in store._entries
         assert store._entries[key].session_id == "sid_parent"
         # The ORIGINAL entry object is kept — a rebuilt entry would silently
-        # drop live state (model_override, resume_pending, token counters).
+        # drop live state (reasoning_override, resume_pending, token counters).
         assert store._entries[key] is original_entry
-        assert store._entries[key].model_override == {
-            "model": "custom/model", "provider": "openrouter"
-        }
+        assert store._entries[key].reasoning_override == {"enabled": True, "effort": "high"}
         assert store._entries[key].resume_pending is True
         # The row is reopened in state.db by recovery.
         db.sessions.reopen.assert_called_once_with("sid_parent")

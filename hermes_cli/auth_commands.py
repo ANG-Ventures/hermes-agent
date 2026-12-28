@@ -601,8 +601,10 @@ def _report_priority(provider: str, pool, moved, requested: int, verb: str, prep
     if moved.priority != requested:
         if requested < 0 or requested >= size:
             reason = f"the pool has {size} credentials, so it was clamped"
-        else:
+        elif provider == "anthropic":
             reason = "anthropic keeps manually added credentials ahead of seeded ones"
+        else:
+            reason = f"{provider} keeps the keys of its environment variables in their declared order"
         print(f"note: requested priority {requested}; effective priority is {moved.priority} "
               f"because {reason}.", file=sys.stderr)
     strategy = get_pool_strategy(provider)

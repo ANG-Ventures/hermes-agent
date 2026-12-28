@@ -31,6 +31,8 @@ class Stack(Rig):
         self.server = listen(self.central, "127.0.0.1", 0)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        (tmp_path / "keys.json").write_text(json.dumps({"k1": KEY.hex()}))
+        self.config["fabric"]["central_copy"] = {"receiver": self.url, "keys": str(tmp_path / "keys.json")}
 
     def restarted(self, hosts):
         super().restarted(hosts)

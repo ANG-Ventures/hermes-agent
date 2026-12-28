@@ -423,6 +423,12 @@ def resolve_startup_model_route(
     # gets the whole prompt under the unsplit name, then 404s (#73943). The ids come from the caller's config.
     from hermes_cli.models import normalize_provider as catalog_id, parse_model_input
     qualified_provider, qualified_model = parse_model_input(raw, "", custom_ids=custom_ids)
+    # The first colon in custom:box/model belongs to the configured provider,
+    # not the bare custom:model fallback. Keep aggregator slugs opaque.
+    if qualified_provider == "custom" and not is_aggregator(current_provider):
+        prefix, _, model = raw.partition("/")
+        if prefix.strip().lower() in custom_ids and model.strip():
+            return StartupModelRoute(model=model.strip(), provider=prefix.strip().lower())
     if qualified_provider:
         return StartupModelRoute(model=qualified_model, provider=qualified_provider)
     if "/" not in raw:
@@ -549,30 +555,31 @@ def _parse_inline_provider_model(
     if _user_provider_lists_model(raw, current_provider, user_providers):
         return None
 
-    # provider:model. Skip already-slash-qualified slugs with variant tags,
-    # e.g. anthropic/claude-sonnet-4.5:extended.
-    colon_pos = raw.find(":")
-    if colon_pos > 0 and "/" not in raw[:colon_pos]:
-        left = raw[:colon_pos].strip()
-        right = raw[colon_pos + 1 :].strip()
-        if left and right:
-            if is_aggregator(current_provider) and left.lower() in _AGGREGATOR_VENDOR_NAMESPACES:
-                return None
-            pdef = resolve_provider_full(left, user_providers, custom_providers)
-            if pdef is not None and _inline_provider_matches_exact_id(left, pdef.id):
-                return pdef.id, right
+    from hermes_cli.model_ref import parse_ref
 
-    # provider/model. On aggregators, slash already means vendor/model and must
-    # remain a model id. Off aggregators, slash can be accepted as a friendly
-    # provider switch shorthand.
-    slash_pos = raw.find("/")
-    if slash_pos > 0 and not is_aggregator(current_provider):
-        left = raw[:slash_pos].strip()
-        right = raw[slash_pos + 1 :].strip()
-        if left and right:
-            pdef = resolve_provider_full(left, user_providers, custom_providers)
-            if pdef is not None and _inline_provider_matches_exact_id(left, pdef.id):
-                return pdef.id, right
+    # A failed colon candidate can still be part of a provider id (custom:box/model).
+    for separator in (":", "/"):
+        left, _, right = raw.partition(separator)
+        left, right = left.strip(), right.strip()
+        if not left or not right or "/" in left:
+            continue
+        if is_aggregator(current_provider) and (
+            separator == "/" or left.lower() in _AGGREGATOR_VENDOR_NAMESPACES
+        ):
+            return None
+        pdef = resolve_provider_full(left, user_providers, custom_providers)
+        if pdef is None or not _inline_provider_matches_exact_id(left, pdef.id):
+            continue
+
+        # Use the shared lane boundary but preserve case and window suffixes.
+        text = left.lower() + "/" + right
+        try:
+            lane = parse_ref(text, provider=left).lane
+        except ValueError:
+            # Exact providers also accept opaque non-slot ids such as /models/Qwen.
+            return pdef.id, right
+        if lane:
+            return pdef.id, text[len(lane) + 1:]
 
     return None
 
