@@ -194,6 +194,7 @@ class HindsightClient(_DirectRestMem0Client):
         self._target = target(config, user_id)
         self._bank_path = f"/v1/default/banks/{urllib.parse.quote(self.bank, safe='')}"
         self._curate = curates(config)
+        self._atomic = config.get("hindsight_atomic_delete") is True
         self._key_file = key_file if Mem0MemoryProvider._truthy(config.get("hindsight_key_refresh", False)) else None
 
     def _rotated_key(self, sent: str) -> str:
@@ -388,7 +389,7 @@ class HindsightClient(_DirectRestMem0Client):
     def select(self, text: str, limit: int) -> Optional[dict]:
         """``total`` facts in the bank, the ``count`` that hold ``text`` (forgotten and superseded ones too),
         and the ``ids`` of the first ``limit``: the store searches, nothing is read here. None: switched off."""
-        if not self._curate:
+        if not (self._curate or self._atomic):
             return None
         if not text:
             raise Mem0MemoryProvider.FilterRefused("refused: this filter names every memory. Whole-store/mass deletion is an "
@@ -710,14 +711,18 @@ class HindsightClient(_DirectRestMem0Client):
             e.queued_save_dropped = True   # for the reply and the ledger
             logger.error("hindsight: a delete may have been applied; the queued write of that memory stays dropped")
 
-    def linked(self, memory_id: str) -> Optional[dict]:
+    def linked(self, memory_id: str, *, deadline=None) -> Optional[dict]:
         """The memories this one replaced, over every step, the last link first: ``ids``, and the counts of
         what the store left alone: links it could not attribute (``ambiguous``, ``unattributed``) and memories of
         ``other_agents`` or ``untagged`` ones. ``about``: when each was last saved, whether it is live, and its version.
         None: switched off."""
-        if not self._curate:
+        if deadline is not None:
+            if is_interrupted() or time.monotonic() >= deadline:
+                raise TimeoutError
+            deadline = min(deadline, time.monotonic() + 120)
+        elif not self._curate:
             return None
-        return self._request("POST", "/ext/fleet/linked", missing_ok=True, timeout=120.0, body={
+        return self._request("POST", "/ext/fleet/linked", missing_ok=deadline is None, deadline=deadline, timeout=120.0, body={
             "bank_id": self.bank, "id": str(memory_id), "agent_id": self._agent_id}) or {"ids": []}
 
     def changed(self, versions: Dict[str, str]) -> List[str]:

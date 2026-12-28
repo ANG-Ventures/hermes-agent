@@ -1,0 +1,113 @@
+"""Resolve a bounded set of targets, then make independent single-memory calls."""
+import json
+import time
+
+from . import atomic_delete as single
+from . import hindsight_backend as hs
+
+
+def _valid(tool, args):
+    allowed = {"memory_id", "memory_ids", "filter", "confirm_token", "force"}
+    allowed.update({"delete_linked"} if tool == "memory_delete" else {"restore", "reason"})
+    if set(args) - allowed or any(type(args.get(k, False)) is not bool for k in ("force", "restore", "delete_linked")):
+        return False
+    if not isinstance(args.get("reason", ""), str):
+        return False
+    if "confirm_token" in args and (not isinstance(args["confirm_token"], str) or not args["confirm_token"]):
+        return False
+    if "filter" in args:
+        return (isinstance(args["filter"], str) and not args.get("restore") and not args.get("delete_linked")
+                and not {"memory_id", "memory_ids"}.intersection(args))
+    if "confirm_token" in args and not args.get("delete_linked"):
+        return False
+    ids = args.get("memory_ids", [])
+    if not isinstance(ids, list):
+        return False
+    if "memory_id" in args:
+        ids = [args["memory_id"], *ids]
+    return bool(ids) and all(isinstance(i, str) and i.strip() and not (args.get("restore") and i.startswith("fact:"))
+                             for i in ids)
+
+
+def change(provider, client, tool, args):
+    if not set(args) - {"memory_id", "reason", "restore"}:
+        return single.change_one(provider, client, tool, args)
+    if not _valid(tool, args):
+        return single._no("supply valid ids or a filter; restore takes document ids only; confirm only a filter or linked delete")
+    until = time.monotonic() + hs._DELETE_CALL_S
+    if why := single._guard(provider, client, None, until):
+        return single._no(why)
+    op = "delete" if tool == "memory_delete" else "forget"
+    try:
+        if "filter" in args:
+            return json.loads(provider._bulk(op, client, args, atomic_until=until))
+        return _by_id(provider, client, tool, args, op, until)
+    except Exception:
+        # Selection or token I/O only. Never retry a failed selection as a plain ID call.
+        return single._no("cannot read or confirm the target set")
+
+
+def _by_id(provider, client, tool, args, op, until):
+    ids = provider._collect_ids(args)
+    linked, note, versions = {}, {}, {}
+    if args.get("delete_linked"):
+        ids, linked, note, about = provider._with_linked(client, ids, deadline=until)
+        versions = {i: about[i]["version"] for i in ids}
+        if not all(isinstance(v, str) and v for v in versions.values()):
+            return single._no("missing linked memory version")
+    cap = provider._destructive_cfg[f"max_{op}_per_hour"]
+    if provider._velocity_count(op, strict=True) + len(ids) > cap:
+        return single._no(f"{op} velocity exceeded: requested {len(ids)} with hourly limit {cap}")
+    force = args.get("force", False)
+    over = provider._cap_check(op, len(ids), force=force)
+    if args.get("delete_linked"):
+        # A listed root may be deleted live, an inferred predecessor never may.
+        # Don't let a second request present the same set with different roles.
+        scope = json.dumps([client._target, provider._agent_id, "linked", sorted(linked.items())])
+        if not args.get("confirm_token") and not provider._cap_check(op, len(ids), force=True):
+            return {"tool": tool, "dry_run": True, "count": len(ids), **note,
+                    "note": " ".join(filter(None, (over, note.get("note")))),
+                    "preview": [{"id": i, **{k: about[i][k] for k in ("saved", "live")},
+                                 **({"linked_to": linked[i]} if i in linked else {})} for i in ids],
+                    "confirm_token": provider._mint_token(scope, ids, versions),
+                    "hint": "IRREVERSIBLE. Nothing deleted. Repeat with confirm_token. Live linked memories are kept."}
+        if not over:
+            ok, why = provider._consume_token(args["confirm_token"], scope, ids, versions)
+            if not ok:
+                return single._no(why)
+    if over:
+        return single._no(over)
+    forced = bool(provider._cap_check(op, len(ids), force=False))
+    return {**note, **run(provider, client, tool, args, ids, versions, until, linked=linked, forced=forced)}
+
+
+def run(provider, client, tool, args, ids, versions, until, *, linked=None, forced=False):
+    delete = tool == "memory_delete"
+    count = "deleted" if delete else "restored" if args.get("restore") else "forgotten"
+    results = []
+    reply = {"tool": tool, "results": results, count: 0}
+    if delete:
+        reply["irreversible"] = True
+    options = {k: args[k] for k in ("restore", "reason") if k in args}
+    for index, mid in enumerate(ids):
+        parent = (linked or {}).get(mid)
+        result = single.change_one(provider, client, tool, {"memory_id": mid, **options},
+                                   version=versions.get(mid), linked_to=parent, forced=forced,
+                                   mode="filter" if "filter" in args else "id", deadline=until)
+        row = {"id": mid, **({"linked_to": parent} if parent else {})}
+        row.update({k: result[k] for k in ("receipt", "operation_key", "warning") if k in result})
+        results.append(row)
+        if error := result.get("error"):
+            row.update(outcome="unconfirmed" if "unconfirmed" in error else "fail", error=error)
+            reply["error"] = f"Stopped at {mid}: {error}. Earlier changes stand; see results."
+            results.extend({"id": i, "outcome": "skipped"} for i in ids[index + 1:])
+            break
+        if count == "restored":
+            row.update(outcome=result["result"], facts=result["facts"])
+        else:
+            row.update(result["results"][0])
+        reply[count] += int(row["outcome"] == count)
+    if args.get("delete_linked"):
+        reply["linked_deleted"] = sum(r["outcome"] == "deleted" and r["id"] in linked for r in results)
+        reply["linked_kept"] = sum(r["outcome"] == "kept_live" for r in results)
+    return reply

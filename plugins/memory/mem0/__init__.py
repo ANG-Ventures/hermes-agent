@@ -3062,8 +3062,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 return tool_error(f"{tool_name}: {', '.join(only)} came from Hindsight and has no mem0 id, so it "
                                   "cannot be changed here. Nothing was changed. Tell the user.")
             if self._atomic_delete():
-                from . import atomic_delete
-                return json.dumps(atomic_delete.change_one(self, client, tool_name, args))
+                from . import atomic_batch
+                return json.dumps(atomic_batch.change(self, client, tool_name, args))
             try:
                 if tool_name == "memory_forget":
                     return self._handle_forget(client, args)
@@ -3723,13 +3723,14 @@ class Mem0MemoryProvider(MemoryProvider):
         return out
 
     @staticmethod
-    def _with_linked(client, ids: list) -> tuple:
+    def _with_linked(client, ids: list, *, deadline=None) -> tuple:
         """(every id to delete, {linked id: the given id it belongs to}, what the reply says about them, {id: when it
         was saved, whether it is live, its version}). A
         chain is deleted from its oldest end and the given id last: after a failure the rest is still linked,
         so the same call finishes it."""
         lookup = getattr(client, "linked", None)
-        chains = [(mid, lookup(mid) if lookup else None) for mid in ids]
+        options = {"deadline": deadline} if deadline is not None else {}
+        chains = [(mid, lookup(mid, **options) if lookup else None) for mid in ids]
         if any(chain is None for _, chain in chains):
             ours = isinstance(client, _DirectRestMem0Client)   # the hosted client's SDK passes the flag on to its server
             return ids, {}, {"note": "delete_linked is not available on this store: only the given ids are deleted"} if ours else {}, {}
@@ -3799,7 +3800,7 @@ class Mem0MemoryProvider(MemoryProvider):
                         "Re-run with force=true to proceed.")
         return ""
 
-    def _bulk(self, op: str, client, args: dict) -> str:
+    def _bulk(self, op: str, client, args: dict, *, atomic_until=None) -> str:
         token = args.get("confirm_token")
         force = bool(args.get("force", False))
         try:
@@ -3833,11 +3834,19 @@ class Mem0MemoryProvider(MemoryProvider):
         # Dry-run: no token supplied → preview + mint token, delete nothing.
         # Where the store gave no version, a row's text is it: the token keeps a hash only.
         versions = {self._mem_id(m): m.get("version") or m.get("memory", "") for m in matches}
+        scope = op
+        if atomic_until is not None:
+            if (type(count) is not int or type(total) is not int or not 0 <= count <= total
+                    or count != len(ids) or len(versions) != count
+                    or not all(isinstance(i, str) and i.startswith("fact:") and isinstance(v, str) and v
+                               for i, v in versions.items())):
+                return tool_error("not applied: incomplete filter selection")
+            scope = json.dumps([client._target, self._agent_id, "filter", op])
         if not token:
             cap_note = self._cap_check(op, len(ids), force=False)
             preview = [{"id": self._mem_id(m), **self._was(m.get("memory", ""), "memory")}
                        for m in matches[:25]]
-            minted = self._mint_token(op, ids, versions) if ids else None
+            minted = self._mint_token(scope, ids, versions) if ids else None
             resp = {
                 "tool": f"memory_{op}", "dry_run": True, "count": len(ids),
                 "total_in_scope": total, "preview": preview, "confirm_token": minted,
@@ -3851,7 +3860,7 @@ class Mem0MemoryProvider(MemoryProvider):
             return json.dumps(resp)
 
         # Execute path: validate token (exist+unexpired+unconsumed+set-hash).
-        ok, reason = self._consume_token(token, op, ids, versions)
+        ok, reason = self._consume_token(token, scope, ids, versions)
         if not ok:
             return tool_error(reason)
         # Re-check mass + cap at execute time (defence in depth).
@@ -3869,6 +3878,10 @@ class Mem0MemoryProvider(MemoryProvider):
 
         forced = {"force": True} if self._cap_check(op, len(ids), force=False) else {}   # it was needed
         shown = {self._mem_id(m): m["version"] for m in matches if m.get("version")}
+        if atomic_until is not None:
+            from . import atomic_batch
+            return json.dumps(atomic_batch.run(self, client, f"memory_{op}", args, ids, shown, atomic_until,
+                                               forced=bool(forced)))
         if op == "forget":
             return self._forget_ids(client, ids, args.get("reason", "bulk forget"), forced, shown)
         return self._delete_ids_bulk(client, ids, shown, forced)
