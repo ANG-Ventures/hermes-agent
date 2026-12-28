@@ -40,7 +40,7 @@ from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
-from . import conclude_gate
+from . import conclude_gate, config_schema
 from . import gbrain_recall
 from .turn_search import _TurnSearch
 from . import history_hint, learned_date, owner_rule, save_text, tool_names
@@ -402,13 +402,29 @@ def _load_config() -> dict:
         config["user_id"] = user_id
 
     config_path = get_hermes_home() / "mem0.json"
-    if config_path.exists():
-        try:
-            file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
-            config.update({k: v for k, v in file_cfg.items()
-                           if v is not None and v != ""})
-        except Exception:
-            pass
+    # Only an absent override authorizes env-only destructive tools. Do not
+    # use exists(): it can also return False when the path is inaccessible.
+    try:
+        # NaN and Infinity are not JSON: such a file never authorizes a change. Search and save
+        # still read its other keys, as before (an invalid rerank deadline turns only rerank off).
+        def not_json(value):
+            config["_destructive_problem"] = "the memory config cannot be read"
+            return float(value)
+
+        file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"), parse_constant=not_json)
+        if not isinstance(file_cfg, dict):
+            raise ValueError("mem0.json must be an object")
+        file_cfg.pop("_destructive_problem", None)  # internal load results, never profile settings
+        file_cfg.pop("_config_unreadable", None)
+        for key, value in file_cfg.items():
+            if problem := config_schema.route_problem(key, value):
+                config.setdefault("_destructive_problem", problem)
+        config.update({k: v for k, v in file_cfg.items() if v is not None and v != ""})
+    except FileNotFoundError:
+        if config_path.is_symlink():  # dangling override
+            config["_config_unreadable"] = True
+    except (OSError, ValueError, RecursionError):
+        config["_config_unreadable"] = True
 
     return config
 
@@ -418,6 +434,8 @@ def _resolve_backend(config: Optional[dict]) -> tuple:
     one recall reads (absent = the same). Each is "mem0" (default) or "hindsight". A combination
     that cannot work stays on mem0 for both and names the problem."""
     cfg = config or {}
+    if cfg.get("_config_unreadable"):
+        return "mem0", "mem0", "the memory config cannot be read"
     backend = str(cfg.get("backend") or "mem0").strip().lower()
     recall = str(cfg.get("recall_backend") or backend).strip().lower()
     problem = ""
@@ -1651,14 +1669,20 @@ class Mem0MemoryProvider(MemoryProvider):
         flag = os.environ.get("MEM0_DESTRUCTIVE_TOOLS")
         if flag is None:
             flag = self._config.get("destructive_tools_enabled", False)
-        self._destructive_enabled = not self._read_only and str(flag).strip().lower() in ("1", "true", "yes", "on")
+        self._destructive_enabled = not self._read_only and self._truthy(flag)
+        # Imported IDs can exist in both stores. Read fallback must not authorize a mem0 mutation.
+        if self._config.get("_config_unreadable") or (
+                problem and str(self._config.get("backend", "mem0")).strip().lower() == "hindsight"):
+            self._config.setdefault("_destructive_problem", problem)
+        if self._config.get("_destructive_problem"):
+            self._destructive_enabled = False
         # Per-key config overrides (all caps/limits tunable via mem0.json)
         self._destructive_cfg = dict(_DEFAULT_DESTRUCTIVE)
         for k in self._destructive_cfg:
             if k in self._config and self._config[k] is not None:
                 try:
                     self._destructive_cfg[k] = type(self._destructive_cfg[k])(self._config[k])
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     pass
         # Startup orphan-recovery: the capture drain worker (and its lease-reaper) runs INSIDE a
         # daemon thread that dies with the process on a gateway restart. If rows were `inflight`
@@ -2855,11 +2879,13 @@ class Mem0MemoryProvider(MemoryProvider):
             return [PROFILE_SCHEMA, SEARCH_SCHEMA]
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, save_text.conclude_schema(self._captures_turns())]
         if self._destructive_enabled:
-            schemas += save_text.destructive_schemas(self._curates())
+            schemas += save_text.destructive_schemas(self._curates(), atomic=self._atomic_delete())
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         tool_name = tool_names.current_name(tool_name)
+        if tool_name in ("memory_forget", "memory_delete") and (why := (self._config or {}).get("_destructive_problem")):
+            return tool_error(f"not applied: {why}")
         # Not offered, but still routable (the manager indexes the tools before initialize() too).
         if self._read_only and tool_name not in ("memory_profile", "memory_search"):
             return tool_error(f"{tool_name}: memory is read-only for this profile. Nothing was changed.")
@@ -3035,6 +3061,9 @@ class Mem0MemoryProvider(MemoryProvider):
                     only := [i for i in self._collect_ids(args) if self._recall_client.not_in_mem0(i)]):
                 return tool_error(f"{tool_name}: {', '.join(only)} came from Hindsight and has no mem0 id, so it "
                                   "cannot be changed here. Nothing was changed. Tell the user.")
+            if self._atomic_delete():
+                from . import atomic_delete
+                return json.dumps(atomic_delete.change_one(self, client, tool_name, args))
             try:
                 if tool_name == "memory_forget":
                     return self._handle_forget(client, args)
@@ -3045,12 +3074,15 @@ class Mem0MemoryProvider(MemoryProvider):
 
         return tool_error(f"Unknown tool: {tool_name}")
 
+    def _atomic_delete(self) -> bool:
+        return self._backend == "hindsight" and (self._config or {}).get("hindsight_atomic_delete") is True
+
     def _curates(self) -> bool:
-        return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_curate", False))
+        return self._backend == "hindsight" and (self._config or {}).get("hindsight_curate") is True
 
     def _save_waits(self, args: dict) -> bool:
         """A forget or delete by id has something to do here though the store is down: a save of that memory waits."""
-        if self._backend != "hindsight" or not self._destructive_enabled or args.get("restore"):
+        if self._backend != "hindsight" or self._atomic_delete() or not self._destructive_enabled or args.get("restore"):
             return False
         try:
             client = self._get_client()
@@ -3108,19 +3140,26 @@ class Mem0MemoryProvider(MemoryProvider):
 
     # --- C4 ledger: append-only, 0o600, write-before-act ---------------------
 
-    def _ledger_append(self, record: dict) -> None:
+    def _ledger_append(self, record: dict, stop: Optional[Callable[[], bool]] = None, *, before_write=None) -> None:
         """Append one JSONL record (never mutate a prior line) and fsync.
 
         Caller appends a `pending` record (fsync'd) BEFORE the irreversible op,
         then a terminal `ok`/`fail` record after. Two rows, never a rewrite.
+        ``stop`` bounds the waits for the locks (TimeoutError), never the write itself.
         """
         record = {"ts": time.time(), "agent_id": self._agent_id, **record}
-        from .capture_queue import append_ledger
-        with self._ledger_lock:
-            append_ledger(self._ledger_path(), record)
+        from .capture_queue import append_ledger, poll_lock
+        if stop is None:
+            self._ledger_lock.acquire()
+        else:
+            poll_lock(lambda: self._ledger_lock.acquire(blocking=False), stop)
+        try:
+            append_ledger(self._ledger_path(), record, stop, before_write=before_write)
+        finally:
+            self._ledger_lock.release()
 
-    def _velocity_count(self, op: str) -> int:
-        """C8d: count trailing-hour terminal `ok` records of an op-type from the
+    def _velocity_count(self, op: str, *, strict=False) -> int:
+        """Count sent attempts (legacy: completed rows) in the trailing hour from the
         DURABLE ledger (not process memory — a restart can't reset the guard)."""
         n = 0
         if self._window_open():
@@ -3130,22 +3169,32 @@ class Mem0MemoryProvider(MemoryProvider):
         if not path.exists():
             return n
         cutoff = time.time() - 3600.0
+        malformed = 0
         try:
-            with open(path, "r", encoding="utf-8-sig") as fh:
+            # A crash can split even a UTF-8 character. Decode one record at a time.
+            with open(path, "rb") as fh:
                 for line in fh:
-                    line = line.strip()
-                    if not line:
+                    if not line.strip():
                         continue
                     try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        continue
-                    if (rec.get("op") == op and rec.get("outcome") in ("ok", "partial")
-                            and rec.get("agent_id") == self._agent_id
-                            and float(rec.get("ts", 0)) >= cutoff):
-                        n += int(rec.get("rows", 1))
+                        rec = json.loads(line.decode("utf-8-sig"))
+                        if not isinstance(rec, dict):
+                            raise ValueError("expected a ledger record")
+                        rows = rec.get("rows", 1)
+                        if type(rows) is not int or rows < 0:
+                            raise ValueError("invalid ledger count")
+                        if (rec.get("budget", rec.get("op")) == op and rec.get("outcome") in ("sent", "ok", "partial")
+                                and rec.get("agent_id") == self._agent_id and float(rec.get("ts", 0)) >= cutoff):
+                            n += rows
+                    except (ValueError, TypeError, OverflowError, RecursionError):
+                        malformed += 1
         except OSError:
+            if strict:
+                raise
             return n
+        if malformed and malformed != getattr(self, "_ledger_warned", 0):
+            logger.warning("mem0: skipped %d malformed destructive ledger records", malformed)
+            self._ledger_warned = malformed
         return n
 
     # --- C3 confirm-token mint-store: random, single-use, TTL, set-hash ------

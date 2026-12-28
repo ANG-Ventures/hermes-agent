@@ -88,6 +88,7 @@ The fleet's profiles are on the last row, `backend: hindsight`, since 2026-12-24
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
 | `hindsight_curate` | off | forget and delete through the routes of our Hindsight fork: a single fact, `delete_linked`, by filter at any size, a wait for a running write (the four bullets from "One fact of a turn" below) |
+| `hindsight_atomic_delete` | off | on `backend: hindsight`, replace the destructive tools with single-ID calls to the keyed store and typed restore (below); does not enable the tools by itself |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
 
 ### Read-only profiles, and recall by tool only
@@ -165,6 +166,45 @@ On `backend: hindsight` (`hindsight_backend.py`):
 - **Ids** are Hindsight document ids. An imported row's document id is its mem0 id, so ids from before the switch work.
 - **One captured turn is one document**: forgetting or deleting it by that id takes all of the turn's facts. Forget is
   reversible.
+- **Single-ID tools** (`hindsight_atomic_delete: true`). These rules replace the legacy forget, restore, delete and
+  maintenance behavior below. `memory_forget(memory_id, reason)` hides live facts; the reason is optional, non-sensitive
+  and limited to 120 characters. `memory_delete(memory_id)` irreversibly erases the target, including archived facts.
+  Both take a document ID or one `fact:<uuid>`; `hindsight_curate` controls whether search shows fact IDs. No lists,
+  filters, linked deletes or force. A scrubbed memory or one with no live facts cannot be hidden. Nothing is removed from the capture queue.
+  A pending or in-flight local save for the document, unfinished store save or open maintenance window means **not
+  applied**. No hold, replay or fallback. A new save after the last local check is a separate write, not fenced here.
+- **Receipts.** Inspection, hide, erase and receipt reads use only `/ext/fleet/memory-change`. With an older store a
+  missing route refuses the call; even inspection must never reach the legacy delete handler. If an invalid Hindsight
+  configuration falls back to mem0 for reads, these tools are disabled, not redirected to mem0. On either backend,
+  an unreadable or malformed `mem0.json` disables forget, restore and delete even with the environment override.
+  This includes non-JSON constants and an invalid explicit backend. `hindsight_atomic_delete` and `hindsight_curate`
+  accept only JSON booleans. Omission means off; strings (even `"false"`), numbers and null disable destructive calls.
+  Search and save still use what they can read. Repair the file and start a new session.
+  Hide and erase inspect once. Only an explicit Busy can repeat the same key and generation. After a lost
+  answer only receipt reads are sent, within the same 30 seconds. If unconfirmed, do not repeat the mutation: check
+  `bin/mem0ctl hindsight-stack receipt --host HOST --key KEY`. `memory_forget(memory_id, restore=true)` takes a **document**
+  ID only. It restores all eligible forgotten facts, not scrubbed or superseded facts, through `/ext/fleet/retire`.
+  That route commits fact by fact without a key or receipt. On an unconfirmed restore check for partial changes.
+- **Hourly caps count attempts sent**, not successes: 50 deletes and 200 forgets (including restores) by default per
+  agent. Before sending a change, the client must append and sync one `sent` row to `mem0-destructive-ledger.jsonl`.
+  Failure stops the call. Only ledger locks are taken. Waits end with the call's 30 seconds or its cancellation, and
+  a call that ended while waiting spends no slot. Malformed old rows (including a row count that is not a non-negative
+  integer) are skipped with a warning; valid attempts still count.
+  Busy retries and the second, outcome row do not count again. A crash or stop after that
+  append can consume a slot even if no request arrived. No stored text or reason goes in either row.
+- **Enable in order.** First deploy the store with keyed receipts **and** the metadata scrub exclusion in typed restore.
+  Enable `HINDSIGHT_API_FLEET_CURATE=on` and, after record backfill and zero missing records,
+  `HINDSIGHT_API_OPERATION_VALIDATOR_FLEET_RECORDS=read`. Close and drain any legacy window first. Before upgrading
+  or rolling back the plugin, stop all agents and capture reapers that write the same ledger. Never overlap versions:
+  older writers do not take the `.lock` sidecar. Restart on one version with destructive tools off. In Aegis's `mem0.json`
+  set `backend: hindsight`, `hindsight_atomic_delete: true` and `destructive_tools_enabled: true` together. Reload the
+  profile. On a disposable document, verify forget gives a receipt and no live facts, restore brings back only eligible
+  facts, delete gives a receipt and no document or archived facts. Then repeat per authorized agent. Undo in reverse:
+  disable destructive tools and reload **before** removing the atomic flag (otherwise legacy deletion returns), then
+  restore the previous server settings. Switching off does not undo an erase.
+
+The following destructive-tool behavior applies with `hindsight_atomic_delete` **off**:
+
 - **One fact of a turn** (`hindsight_curate: true`, default off; needs an app with `HINDSIGHT_API_FLEET_CURATE: "on"`,
   so switch that on in mem0-selfhost-deploy first). A `memory_search` result is then named by its best fact, `id: "fact:<uuid>"`, with the
   `document_id` beside it and the document's other matching facts under `same_document`; count, order and the automatic
@@ -619,7 +659,8 @@ python3 -m plugins.memory.mem0.window close --store hindsight --dry-run     # wh
 python3 -m plugins.memory.mem0.window close --store hindsight               # replay, then end the window
 ```
 
-Without `--store hindsight` nothing here happens. While the window is open, `memory_conclude`, `memory_remember`,
+With `hindsight_atomic_delete` on, forget, restore and delete refuse during maintenance; they never enter the journal.
+Without `--store hindsight` nothing here happens. Otherwise, while the window is open, `memory_conclude`, `memory_remember`,
 `memory_forget` (restore too) and `memory_delete` on `backend: hindsight` write the call to
 `<hermes root>/state/hindsight-window-journal.jsonl` (mode 600, fsynced) and answer `held: ...`. Reads go to the store as
 always. A by-filter change needs the store for its preview; its confirmed call is held as the ids that were confirmed.

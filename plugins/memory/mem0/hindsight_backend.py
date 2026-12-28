@@ -82,7 +82,7 @@ def target(config: Dict[str, Any], user_id: str) -> str:
 
 def curates(config: Dict[str, Any]) -> bool:
     """mem0.json ``hindsight_curate`` (default off): needs an app with POST /ext/fleet/memory-delete."""
-    return Mem0MemoryProvider._truthy(config.get("hindsight_curate", False))
+    return config.get("hindsight_curate") is True
 
 
 class Closed(RuntimeError):
@@ -211,7 +211,7 @@ class HindsightClient(_DirectRestMem0Client):
 
     # ---- transport ---------------------------------------------------------
     def _request(self, method, path, *, body=None, params=None, headers=None, missing_ok=False, busy_ok=False,
-                 doc="", **extra):
+                 doc="", atomic=False, **extra):
         headers = {"X-Fleet-Caller": self._agent_id, **(headers or {})}
 
         def send(key):
@@ -223,12 +223,14 @@ class HindsightClient(_DirectRestMem0Client):
                 return send(sent)
             except urllib.error.HTTPError as e:
                 # Refused before anything was done, so sending it again saves nothing twice. Once: a second 401 is the answer.
-                if e.code != 401 or self._key_file is None or not (key := self._rotated_key(sent)):
+                if (atomic and body.get("action") != "inspect") or e.code != 401 or self._key_file is None or not (key := self._rotated_key(sent)):
                     raise
                 logger.warning("hindsight: HTTP 401 and mem0.json has another key; retrying once with it")
                 self._key = key
             return send(key)
         except urllib.error.HTTPError as e:
+            if atomic:  # distinguish a definite Busy from a refusal or a lost reply; no legacy retry
+                raise
             if e.code == 404 and missing_ok and self._object_missing(e):
                 return None
             if e.code == 409 and (why := {"live": KeptLive, "changed": Changed}.get(self._answer(e).get("reason"))):
@@ -749,10 +751,13 @@ class HindsightClient(_DirectRestMem0Client):
         self._require_writable()  # the queue holds other profiles' saves too
         return bool(self._on_queue(doc, "DELETE " + self._QUEUED + "status='pending' AND kind=:save RETURNING 1"))
 
-    def _on_queue(self, doc: str, sql: str, **values) -> list:
-        if not os.path.exists(path := default_queue_path()):
+    def _on_queue(self, doc: str, sql: str, *, timeout: float = 30.0, **values) -> list:
+        path = default_queue_path()
+        try:
+            os.stat(path)
+        except FileNotFoundError:
             return []
-        conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
+        conn = sqlite3.connect(path, timeout=timeout, isolation_level=None)
         try:
             return conn.execute(sql, {"doc": doc, "target": self._target, "save": KIND_CONCLUDE, **values}).fetchall()
         finally:
