@@ -19,7 +19,9 @@ the background or not. They are this run's own and end with it.
 
 The run ends when the stub says stop, when a write of the run's files fails, or after
 ``kanban_loop_attach.ORPHAN_SECONDS`` of that silence, and always the same way (:meth:`Spool._end`): every process it
-started, whatever process group or session it moved to, then this process and its group.
+started, whatever process group or session it moved to, then this process and its group. On a host that gives the run
+no cgroup those processes are found by the run's name in their environment, so this process puts it into the
+environment of every process it starts (:func:`carry_fence`), whatever environment the caller built for it.
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ import os
 import queue
 import re
 import signal
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -287,6 +290,42 @@ def _board_call_floor(_args: dict) -> float:
     return ORPHAN_SECONDS + END_GRACE_SECONDS
 
 
+_POPEN_ENV = 9      # where ``env`` is among ``Popen``'s arguments after ``args``, in every Python this runs on
+
+
+def carry_fence() -> None:
+    """Make every process this one starts carry the run's name (``kanban_loop_attach.FENCE_ENV``): the host's proof
+    that the run is dead, where it has no cgroup, is that no process carries it. A child that is given this
+    process's environment has it already. One that is given an environment built for it (``execute_code``, an MCP
+    server, a PTY command: each from its own list of names) gets it added here, in the three calls every such start
+    goes through: ``subprocess.Popen`` (``subprocess.run``, asyncio and anyio start their children with it),
+    ``os.execve`` (``os.execvpe``, ``os.spawnve`` and a PTY's fork end in it) and ``os.posix_spawn``. No-op in a
+    process that is not a run's."""
+    from hermes_cli.kanban_loop_attach import FENCE_ENV
+    at = os.environ.get(FENCE_ENV)
+    if at is None:
+        return
+
+    def named(env: Any) -> Any:
+        return env if env is None else {**env, FENCE_ENV: at}
+
+    popen = subprocess.Popen.__init__
+
+    def start(self: Any, args: Any, *rest: Any, **kw: Any) -> None:
+        if len(rest) > _POPEN_ENV:          # ``env`` given by position
+            rest = (*rest[:_POPEN_ENV], named(rest[_POPEN_ENV]), *rest[_POPEN_ENV + 1:])
+        elif "env" in kw:
+            kw["env"] = named(kw["env"])
+        popen(self, args, *rest, **kw)
+
+    def with_name(call: Any) -> Any:
+        return lambda path, argv, env, **kw: call(path, argv, named(env), **kw)
+
+    subprocess.Popen.__init__ = start       # type: ignore[method-assign]
+    for name in ("execve", "posix_spawn", "posix_spawnp"):
+        setattr(os, name, with_name(getattr(os, name)))
+
+
 def end_process_group() -> None:
     os.killpg(0, signal.SIGTERM)  # windows-footgun: ok — pool hosts are POSIX; this process leads the group
     time.sleep(END_GRACE_SECONDS)
@@ -446,6 +485,7 @@ def main() -> None:
         os.dup2(null.fileno(), 0)
     check_ready(start)
     protect_loop()      # before this process starts anything
+    carry_fence()
     home = make_home(start, Path.home() / ".hermes-worker" / "runs")
     os.environ.update(start["env"])
     # Set here, not sent: the marker only tells this process apart from its children. The grant is the stub's.

@@ -18,6 +18,9 @@ directory per run. The fence is ``<board>-<card>-<run id>`` (:data:`FENCE`): not
 - ``cgroup``: the cgroup of the connection that started the run, where the login shell gave it one (:func:`own_scope`);
 - ``lock``: held by the supervisor for as long as the loop runs and its output is read; holds the supervisor's pid.
 
+The loop's own thread enforces those limits, and a loop that is stopped or wedged enforces nothing. So its supervisor,
+another process, reads ``heard`` too: at :data:`WATCH_SECONDS` it kills every process of the run (:func:`reap`).
+
 Each connection runs :func:`main` once. It says it is here, and its first input line is then the header: the fence,
 how far the stub has read ``req`` and ``log``, the last answer it sent (appended again: the loop takes an answer once)
 and, until the loop has said hello, the start. A start makes the directory by one rename and starts the loop; when the
@@ -59,6 +62,7 @@ from typing import Any, Iterator, Optional
 
 GONE = 93                   # exit code: this host proved the run dead (97 is the worker-key guard's)
 ORPHAN_SECONDS = 15 * 60    # a loop whose stub has proven nothing for this long ends itself
+WATCH_SECONDS = ORPHAN_SECONDS + 20     # and one that has not by then is killed, with all of its run, by its supervisor
 HOLD_SECONDS = 75           # and for this long: it starts no tool call until the stub proves it is there again
 FENCE_ENV = "HERMES_KANBAN_LOOP_FENCE"      # in the environment of every process of a run: its directory. Internal, not a setting
 STAMP_SECONDS = 5           # how often this process sends the stub a stamp of this host's clock to send back
@@ -241,14 +245,17 @@ def _left(at: Path, fence: str) -> set[int]:
 def reap(at: Path, fence: str, grace: float = 0) -> bool:
     """End every process of the run (:func:`_left`): SIGTERM once each, SIGKILL from ``grace`` seconds on, until none
     is left. False when some still live :data:`KILL_SECONDS` after that. The loop ends its own run through this, and
-    so does a connection that must prove it dead."""
-    began, termed = time.monotonic(), set()
+    so does a connection that must prove it dead. One look that finds none proves nothing: a process that forked
+    and exited while the list was read is in neither half of it. None is left when two looks in a row find none,
+    the second after every kill of the first that found some has been sent."""
+    began, termed, empty = time.monotonic(), set(), 0
     while True:
         left = _left(at, fence)
-        if not left:
+        empty = 0 if left else empty + 1
+        if empty == 2:
             return True
         age = time.monotonic() - began
-        if age > grace + KILL_SECONDS:
+        if left and age > grace + KILL_SECONDS:
             return False
         scope = _scope(at)
         if age >= grace and scope is not None and not _line() & _members(scope):
@@ -320,8 +327,14 @@ def supervise() -> None:
     holds the run's lock (inherited), reads everything the loop and its children print from one pipe into ``log``
     (:class:`Kept`), and exits with the loop's code. The pipe ends when its last writer closes it, so a child that
     outlives the loop is read to its end too, for :data:`DRAIN_SECONDS` at most. SIGTERM, or a failed write of the
-    log, kills the loop's process group: only while the loop is not reaped, when that group is certainly its own."""
+    log, kills the loop's process group: only while the loop is not reaped, when that group is certainly its own.
+
+    It is also the watch on the loop's own limit. The loop ends its run :data:`ORPHAN_SECONDS` after its stub last
+    proved it was there, but only a loop that runs can: one that is stopped or wedged would work on, through the
+    commands it started, beside the card's next run. Once ``heard`` is :data:`WATCH_SECONDS` old and the loop is
+    still there, this process kills every process of the run (:func:`reap`), the loop among them."""
     at, told = Path(sys.argv[1]), []
+    born = clock_ns()
     signal.signal(signal.SIGTERM, lambda *_: told.append(True))
     source, sink = os.pipe()
     # The loop leads its own group: it ends that group itself on a stop. Its input is this process's: the start.
@@ -335,6 +348,8 @@ def supervise() -> None:
         if left is None and (told or kept.failed):
             with contextlib.suppress(OSError):
                 os.killpg(loop.pid, signal.SIGKILL)  # windows-footgun: ok — pool hosts are POSIX
+        if left is None and _unheard(at, born) > WATCH_SECONDS:
+            _watch_ends(at)
         if left is not None and (told or time.monotonic() - left > DRAIN_SECONDS):
             break
         if source < 0:
@@ -347,6 +362,29 @@ def supervise() -> None:
                 source = -1
     kept.end()
     sys.exit(loop.returncode if loop.returncode >= 0 else 128 - loop.returncode)
+
+
+def _unheard(at: Path, born: int) -> float:
+    """Seconds since the run's stub last proved it was there, as the loop counts them: before its first proof, since
+    the supervisor began. 0 when ``heard`` cannot be read: the directory is gone, and that alone ends nothing."""
+    try:
+        return (clock_ns() - max(os.stat(at / "heard").st_mtime_ns, born)) / 1e9
+    except OSError:
+        return 0.0
+
+
+def _watch_ends(at: Path) -> None:
+    """The loop did not end its run at its limit: end it for it. ``live`` goes first, as when the loop closes its
+    link, so no request of the run is handed to a stub that comes back; then every process of the run is killed. A
+    kill that leaves something is tried again at the supervisor's next look."""
+    with contextlib.suppress(OSError):
+        os.unlink(at / "live")
+    with contextlib.suppress(OSError):
+        if not (at / "why").exists():
+            (at / "why").write_text(f"its stub proved nothing for {ORPHAN_SECONDS // 60} minutes and it did not end "
+                                    "itself, so its supervisor killed it", encoding="utf-8")
+    with contextlib.suppress(OSError):          # the list of processes could not be read: again at the next look
+        reap(at, at.name)
 
 
 def _discard(directory: Path) -> None:

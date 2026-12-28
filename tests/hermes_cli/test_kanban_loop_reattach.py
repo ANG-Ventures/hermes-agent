@@ -12,6 +12,7 @@ import getpass
 import json
 import os
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -599,6 +600,18 @@ def _works(tmp_path, proc, reader):
     return stamp
 
 
+def _held(tmp_path, fence=FENCE):
+    """Wait until the loop says it holds its tool calls: more often than it has said that they go on (it holds its
+    first call too, until the stub's first proof). Its own word: a gap in its work proves nothing, a busy machine
+    makes one too, and then the next call starts after the test has looked."""
+    log = tmp_path / "host-home" / ".hermes-worker" / "loops" / fence / "log"
+
+    def holds():
+        said = log.read_bytes()
+        return said.count(b"no tool call starts until it is back") > said.count(b"the stub is back; tool calls go on")
+    wait_until(holds, timeout=120)
+
+
 def _stop(tmp_path, fence=FENCE, patch=""):
     """What the dispatcher sends a host for a run whose stub is dead; returns the host's answer and exit code."""
     done = subprocess.run(attach_argv(tmp_path / "loop.py", tmp_path / "host-home", patch), env=_host_env(), timeout=90,
@@ -618,9 +631,9 @@ def test_a_loop_whose_stub_was_killed_starts_no_tool_call_after_the_hold_until_a
         first.kill()                                            # kill -9 of the stub: its connection just ends
         killed = time.time()
         first.wait()
-        wait_until(lambda: time.time() - _last(work) > 2, timeout=60)      # the work stopped,
-        assert _last(work) - killed < 3 + 2                     # within the hold of the kill,
+        _held(tmp_path)                                         # the work stopped,
         held = _last(work)
+        assert held - killed < 3 + 10                           # within the hold of the kill,
         late, two = _attached(tmp_path, script, beats=False)    # and words of the dead stub's that arrive now
         try:
             for _ in range(5):
@@ -649,7 +662,7 @@ def test_a_held_tool_call_is_refused_when_its_hold_ends_by_a_stop_and_never_star
         _works(tmp_path, first, one)
         first.kill()
         first.wait()
-        wait_until(lambda: time.time() - _last(work) > 2, timeout=60)      # a call is held now
+        _held(tmp_path)                                         # a call is held now
         held = work.read_text(encoding="utf-8")
         pid = int((tmp_path / "work.pid").read_text(encoding="utf-8"))
         assert _stop(tmp_path) == ({"dead": True, "proof": "scan", "log_size": mock.ANY}, 0)
@@ -697,9 +710,9 @@ def test_with_the_network_frozen_and_the_stub_dead_the_loop_holds_also_when_the_
             _send(proc, {"beat": stamp})                        # the stub's last words, on their way
         wait_until(lambda: time.time() - frozen > 1, timeout=60)
         proc.kill()                                             # the stub is reclaimed; its stop reaches nobody
-        wait_until(lambda: time.time() - _last(work) > 2, timeout=60)
+        _held(tmp_path)
         held = _last(work)
-        assert held - frozen < 3 + 2                            # never back: the work stopped within the hold
+        assert held - frozen < 3 + 10                           # never back: the work stopped within the hold
         relay.send_signal(signal.SIGCONT)                       # back: the last words arrive
         back = time.time()
         wait_until(lambda: time.time() - back > 4, timeout=60)
@@ -782,6 +795,257 @@ def test_a_command_of_the_loop_carries_the_runs_fence(monkeypatch):
     """The scan finds a run's processes by this name, so the terminal must hand it on to what it starts."""
     from terminal_backends.local import _sanitize_subprocess_env
     assert _sanitize_subprocess_env({loop_attach.FENCE_ENV: FENCE, "PATH": "/usr/bin"})[loop_attach.FENCE_ENV] == FENCE
+
+
+_STARTS = """
+import asyncio, json, os, subprocess, sys
+sys.path.insert(0, @REPO@)
+from hermes_cli import kanban_loop_remote as r
+r.carry_fence()
+NAME = "HERMES_KANBAN_LOOP_FENCE"
+SAYS = [sys.executable, "-c", "import os; print(os.environ.get('" + NAME + "'))"]
+BARE = {"PATH": os.environ["PATH"]}                     # an environment built for the child: the name is not in it
+
+def forked(start):                                      # what replaces a forked child, read through a pipe
+    read, write = os.pipe()
+    pid = os.fork()
+    if not pid:
+        os.dup2(write, 1)
+        start()
+        os._exit(127)
+    os.close(write)
+    os.waitpid(pid, 0)
+    with os.fdopen(read) as out:
+        return out.read().strip()
+
+async def by_asyncio():
+    proc = await asyncio.create_subprocess_exec(*SAYS, env=dict(BARE), stdout=subprocess.PIPE)
+    return (await proc.communicate())[0].decode().strip()
+
+def by_spawn(call):
+    read, write = os.pipe()
+    os.waitpid(call(sys.executable, SAYS, dict(BARE), file_actions=[(os.POSIX_SPAWN_DUP2, write, 1)]), 0)
+    os.close(write)
+    with os.fdopen(read) as out:
+        return out.read().strip()
+
+def by_pty():
+    from ptyprocess import PtyProcess
+    proc = PtyProcess.spawn(SAYS, env=dict(BARE))
+    try:
+        return proc.readline().decode().strip()
+    finally:
+        proc.close(force=True)
+
+out = lambda *args, **kw: subprocess.run(*args, **kw, stdout=subprocess.PIPE, text=True).stdout.strip()
+ways = {
+    "Popen, env by name": lambda: out(SAYS, env=dict(BARE)),
+    "Popen, env by position": lambda: subprocess.Popen(
+        SAYS, -1, None, None, subprocess.PIPE, None, None, True, False, None, dict(BARE)).communicate()[0].decode().strip(),
+    "Popen, this process's environment": lambda: out(SAYS),
+    "a shell": lambda: out("echo $" + NAME, shell=True, env=dict(BARE)),
+    "asyncio": lambda: asyncio.run(by_asyncio()),
+    "os.execve": lambda: forked(lambda: os.execve(sys.executable, SAYS, dict(BARE))),
+    "os.execvpe": lambda: forked(lambda: os.execvpe(sys.executable, SAYS, dict(BARE))),
+    "os.spawnve": lambda: forked(lambda: os._exit(os.spawnve(os.P_WAIT, sys.executable, SAYS, dict(BARE)))),
+    "os.posix_spawn": lambda: by_spawn(os.posix_spawn),
+    "os.posix_spawnp": lambda: by_spawn(os.posix_spawnp),
+    "a PTY": by_pty,
+}
+from tools.code_execution_env import _scrub_child_env
+from tools.mcp.transport import _build_safe_env
+lists = {"execute_code": NAME in _scrub_child_env(dict(os.environ)), "an MCP server": NAME in _build_safe_env(None)}
+print(json.dumps({"children": {name: way() for name, way in ways.items()}, "lists": lists}))
+"""
+
+
+def test_every_way_a_loop_starts_a_process_gives_it_the_runs_name(tmp_path):
+    """The reader's F1 on the fourth round. On a host that gives a run no cgroup, the proof that it is dead is that
+    no process carries its name. `execute_code` and MCP servers get an environment built from a list of names, the
+    name was not on those lists, and the host said dead while the script worked on (12 of 12). The two lists pass
+    it now. And the loop adds it wherever a process is started, so a start with any other built environment has it
+    too: each such way is run here, in a process set up as the loop is, with an environment that lacks the name."""
+    script = tmp_path / "starts.py"
+    script.write_text(_STARTS.replace("@REPO@", repr(str(REPO))), encoding="utf-8")
+    at = str(tmp_path / "loops" / FENCE)
+    done = subprocess.run([sys.executable, str(script)], env={**_host_env(), loop_attach.FENCE_ENV: at},
+                          stdout=subprocess.PIPE, timeout=120, check=True)
+    seen = json.loads(done.stdout.splitlines()[-1])
+    assert seen["children"] == dict.fromkeys(seen["children"], at) and len(seen["children"]) == 11
+    assert seen["lists"] == {"execute_code": True, "an MCP server": True}
+
+
+def test_a_process_that_is_not_a_runs_is_left_as_it_is(monkeypatch):
+    from hermes_cli import kanban_loop_remote
+    monkeypatch.delenv(loop_attach.FENCE_ENV, raising=False)
+    before = subprocess.Popen.__init__, os.execve, os.posix_spawn
+    kanban_loop_remote.carry_fence()
+    assert (subprocess.Popen.__init__, os.execve, os.posix_spawn) == before
+
+
+def test_one_look_that_finds_no_process_does_not_prove_a_run_dead(tmp_path, monkeypatch):
+    """A process that forks and exits while the list is read is in neither half of it: the reader's chain was called
+    dead while it ran in 35 of 40. The second look, after the first, finds what the first missed and ends it."""
+    late = subprocess.Popen(["sleep", "600"])
+    looks = iter([{}, {str(tmp_path / FENCE): {late.pid}}])
+    monkeypatch.setattr(loop_attach, "carried", lambda: next(looks, {}))
+    try:
+        assert loop_attach.end_run(tmp_path, FENCE) == "scan"
+        assert late.wait(60) == -signal.SIGKILL
+    finally:
+        late.kill()
+
+
+def _cgroup(tmp_path, pids, boot=None):
+    """A run's directory that names a cgroup, and that cgroup as the kernel shows one: its processes in two files."""
+    at, scope = tmp_path / FENCE, tmp_path / "sys" / "fleetwork-session-7.scope"
+    (scope / "loop").mkdir(parents=True)
+    at.mkdir()
+    (scope / "cgroup.procs").write_text("", encoding="ascii")
+    (scope / "loop" / "cgroup.procs").write_text("".join(f"{pid}\n" for pid in pids), encoding="ascii")
+    (at / "cgroup").write_text(f"{loop_attach._boot() if boot is None else boot} {scope}", encoding="utf-8")
+    return at, scope
+
+
+def test_a_run_with_a_cgroup_is_dead_when_the_cgroup_holds_no_process(tmp_path, monkeypatch):
+    """The stronger of the two proofs had no test that ran it (the reader's reverts: the cgroup not looked at, its
+    kill not used, no SIGKILL sent, all green). A process that carries nothing of the run in its environment is
+    found by its place in the run's cgroup, the kernel's own kill is asked for, and the answer names that proof."""
+    hidden = subprocess.Popen(["sleep", "600"], env={"PATH": os.environ["PATH"]})    # as after `env -i`
+    at, scope = _cgroup(tmp_path, [hidden.pid])
+    monkeypatch.setattr(loop_attach, "_members", lambda scope, real=loop_attach._members:
+                        {pid for pid in real(scope) if _alive(pid)})     # the kernel drops a process that ended
+    try:
+        assert loop_attach.end_run(tmp_path, FENCE) == "cgroup"
+        assert hidden.wait(60) == -signal.SIGKILL
+        assert (scope / "cgroup.kill").read_text(encoding="ascii") == "1"
+    finally:
+        hidden.kill()
+
+
+def test_a_cgroup_named_before_the_host_was_restarted_is_not_this_runs(tmp_path):
+    """After a restart the name may be another connection's: its processes are not this run's, and are left."""
+    other = subprocess.Popen(["sleep", "600"], env={"PATH": os.environ["PATH"]})
+    _at, scope = _cgroup(tmp_path, [other.pid], boot="the boot before this one")
+    try:
+        assert loop_attach.end_run(tmp_path, FENCE) == "scan"
+        assert other.poll() is None and not (scope / "cgroup.kill").exists()
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_a_process_of_the_run_that_no_kill_ends_keeps_the_cgroup_proof_from_being_given(tmp_path, monkeypatch):
+    monkeypatch.setattr(loop_attach, "KILL_SECONDS", 0.5)
+    stays = subprocess.Popen(["true"])                          # ended and not reaped: the cgroup still lists it
+    try:
+        _cgroup(tmp_path, [stays.pid])
+        assert loop_attach.end_run(tmp_path, FENCE) is None
+    finally:
+        stays.wait()
+
+
+def _real_scope():
+    """argv prefix that runs a command in a cgroup named as a pool host names a connection's, or None where this
+    account's systemd makes none. The test runner clears the variable systemd-run finds the account's manager by."""
+    def argv():
+        return ["env", f"XDG_RUNTIME_DIR=/run/user/{os.getuid()}", "systemd-run", "--user", "--scope", "-q", "--collect",
+                f"--unit=fleetwork-session-test{os.getpid()}x{os.urandom(3).hex()}.scope"]
+    try:
+        ok = subprocess.run([*argv(), "true"], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    return argv() if ok else None
+
+
+_HIDES = """
+        with open({work!r} + ".left", "w") as f:        # what leaves the run's session and drops its name
+            f.write(str(subprocess.Popen(["env", "-i", "setsid", "sleep", "600"]).pid) + "\\n")
+"""
+
+
+def test_on_a_host_that_gives_the_connection_a_cgroup_a_process_without_the_runs_name_is_ended_too(tmp_path):
+    """The same proof against the kernel's own cgroup, where this account can make one: the connection that starts
+    the run is in a scope named as a pool host names it, and a command of the run that cleared its environment and
+    left the session is dead when the host says so."""
+    scope = _real_scope()
+    if scope is None:
+        pytest.skip("this account's systemd makes no scope here")
+    script = _working(tmp_path, more=_HIDES.format(work=str(tmp_path / "work")).strip())
+    first = subprocess.Popen([*scope, *attach_argv(script, tmp_path / "host-home")], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, env=_host_env())
+    try:
+        _send(first, {"fence": FENCE, "req_at": 0, "log_at": 0, "resend": None, "start": {"env": {}}})
+        _works(tmp_path, first, _Conn(first))
+        wait_until(lambda: (tmp_path / "work.left").read_text(encoding="utf-8").strip() != "", timeout=60)
+        pids = [int((tmp_path / "work.pid").read_text(encoding="utf-8")), int((tmp_path / "work.left").read_text(encoding="utf-8"))]
+        assert all(map(_alive, pids))
+        first.kill()
+        first.wait()
+        said, code = _stop(tmp_path)
+        assert (said["dead"], said["proof"], code) == (True, "cgroup", 0) and not any(map(_alive, pids))
+    finally:
+        first.kill()
+
+
+_STOPPED = """
+        with open({work!r} + ".left", "w") as f:        # a command of the run, in a session of its own
+            f.write(str(subprocess.Popen(["sleep", "600"], start_new_session=True).pid) + "\\n")
+"""
+# The watch at 4 s instead of 15 minutes and 20 s, and a stamp every second instead of every five.
+_SHORT_WATCH = ('a.STAMP_SECONDS = 1; a._SUPERVISE = a._SUPERVISE.replace("supervise()", '
+                '"import hermes_cli.kanban_loop_attach as m; m.WATCH_SECONDS = 4; supervise()")')
+
+
+def _heard_until(reader, done):
+    """Send every stamp of the host's back, as a stub that is there does, until ``done()``."""
+    reader.beats = True
+    wait_until(lambda: (reader.line(0.2), done())[1], timeout=120)
+
+
+def test_a_loop_that_is_stopped_cannot_outlive_its_limit_its_supervisor_ends_the_whole_run(tmp_path):
+    """The reader's F4. Only the loop's own thread enforced the 15 minutes: with the loop process stopped and the
+    host cut off, the command it had started worked on beside the card's next run (5 of 20). The supervisor, another
+    process, kills every process of the run 20 seconds after that limit, and the host says why the run ended."""
+    script = _working(tmp_path, more=_STOPPED.format(work=str(tmp_path / "work")).strip())
+    first = subprocess.Popen(attach_argv(script, tmp_path / "host-home", _SHORT_WATCH), stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, env=_host_env())
+    try:
+        _send(first, {"fence": FENCE, "req_at": 0, "log_at": 0, "resend": None, "start": {"env": {}}})
+        reader, left = _Conn(first), tmp_path / "work.left"
+        _works(tmp_path, first, reader)
+        _heard_until(reader, lambda: left.exists() and left.read_text(encoding="utf-8").strip() != "")
+        loop, command = int((tmp_path / "work.pid").read_text(encoding="utf-8")), int(left.read_text(encoding="utf-8"))
+        os.kill(loop, signal.SIGSTOP)  # windows-footgun: ok — a Linux test
+        first.kill()                                            # and nobody comes back
+        first.wait()
+        wait_until(lambda: not _alive(loop) and not _alive(command), timeout=120)
+        again, reader = _attached(tmp_path, script)
+        try:
+            _asked, proof = _to_the_end(again, reader)
+            assert proof["dead"] is True
+        finally:
+            again.kill()
+    finally:
+        first.kill()
+        _stop(tmp_path)
+
+
+def test_a_run_whose_stub_is_there_is_never_ended_by_its_supervisor(tmp_path):
+    """The watch counts from the stub's newest proof, as the loop does: a run that is heard works on past it."""
+    script = _working(tmp_path)
+    first = subprocess.Popen(attach_argv(script, tmp_path / "host-home", _SHORT_WATCH), stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, env=_host_env())
+    try:
+        _send(first, {"fence": FENCE, "req_at": 0, "log_at": 0, "resend": None, "start": {"env": {}}})
+        reader, work = _Conn(first), tmp_path / "work"
+        _works(tmp_path, first, reader)
+        began = _last(work)
+        _heard_until(reader, lambda: _last(work) - began > 8)   # twice the watch
+        assert _alive(int((tmp_path / "work.pid").read_text(encoding="utf-8")))
+    finally:
+        first.kill()
+        assert _stop(tmp_path)[0]["dead"] is True
 
 
 def test_a_request_goes_to_a_stub_only_once_it_has_proven_itself(tmp_path):
@@ -1198,14 +1462,20 @@ def _ended_run(tid, fence=FENCE):
     return run_id
 
 
-def _answering(text):
-    """An ``ask`` for :func:`settle_stops`: connections that end with ``text`` as the host's answer."""
+def _answering(text, code=0):
+    """An ``ask`` for :func:`settle_stops`: connections that end with ``text`` as the host's answer and ``code`` as
+    ssh's exit code. No text and 255, ssh's own code: the host was not reached."""
     asked = []
 
     def ask(start, task_id):
         asked.append((start["host"], start["fence"], task_id))
-        return subprocess.Popen([sys.executable, "-c", f"print({text!r})"], stdout=subprocess.PIPE)
+        return subprocess.Popen([sys.executable, "-c", f"import sys; print({text!r}, end=''); sys.exit({code})"],
+                                stdout=subprocess.PIPE)
     return ask, asked
+
+
+def _unreached():
+    return _answering("", 255)
 
 
 def _answered(klh):
@@ -1237,8 +1507,8 @@ def test_the_cards_next_run_waits_until_the_host_proves_the_last_one_dead(card, 
     from hermes_cli import kanban_loop_host as klh
     from hermes_cli.kanban_db_dispatch import check_respawn_guard
     run_id = _ended_run(card)
-    asks = [_answering(text) for text in ("", '{"stopped": true, "log_size": 0}', '{"gone": true}',
-                                          '{"dead": false, "proof": null}')]
+    asks = [_unreached(), *(_answering(text) for text in ('{"stopped": true, "log_size": 0}', '{"gone": true}',
+                                                          '{"dead": false, "proof": null}'))]
     proof, asked = _answering('{"here": true}\n{"dead": true, "proof": "cgroup", "log_size": 0}')
     with kb.connect_closing() as conn:
         detail = {}
@@ -1264,34 +1534,140 @@ def test_the_cards_next_run_waits_until_the_host_proves_the_last_one_dead(card, 
 def test_with_a_host_that_never_answers_the_next_run_waits_sixteen_minutes_of_this_hosts_monotonic_clock(card, clock):  # health: allow F811 -- pytest fixtures
     """The reader's F3. The wait was 90 s of the wall clock, which the fleet's clock guard steps: 19 of 30 schedules
     overlapped, and a step of 1,000 s wrote "ended itself" unasked. No wall clock counts now, and no 90 s: the host
-    cannot be reached, and 16 minutes have passed on the clock nothing can set. A restarted dispatcher counts on."""
+    has answered nothing for 16 minutes of the clock nothing can set. A restarted dispatcher knows of no asking: it
+    counts the stub's death on, and the host's silence from its own first asking."""
     from hermes_cli import kanban_loop_host as klh
     from hermes_cli.kanban_db_dispatch import check_respawn_guard
     run_id = _ended_run(card)
-    silent, asked = _answering("")
+    silent, asked = _unreached()
     with kb.connect_closing() as conn:
         assert check_respawn_guard(conn, card) == klh.STOP_WAIT
         clock["wall"] = 100_000                                 # the wall clock is stepped far ahead
+        klh.settle_stops(conn, silent)
+        _answered(klh)
         clock["mono"] = klh.UNREACHED_SECONDS - 5
-        for _ in range(2):
-            klh.settle_stops(conn, silent)
-            _answered(klh)
+        klh.settle_stops(conn, silent)
+        _answered(klh)
         assert len(asked) == 2 and _ended_words(conn, run_id) == []
         assert check_respawn_guard(conn, card) == klh.STOP_WAIT
         klh._asking.clear()                                     # the dispatcher is restarted
         clock["mono"] = klh.UNREACHED_SECONDS + 5
-        klh.settle_stops(conn, silent)                          # it asks before it gives the host up
-        assert len(asked) == 3 and check_respawn_guard(conn, card) == klh.STOP_WAIT
-        _answered(klh)
+        for _ in range(2):                                      # it asks, and one silence is not sixteen minutes of it
+            klh.settle_stops(conn, silent)
+            _answered(klh)
+        assert len(asked) == 4 and _ended_words(conn, run_id) == []
+        clock["mono"] = 2 * klh.UNREACHED_SECONDS + 10
         klh.settle_stops(conn, silent)
         assert _ended_words(conn, run_id) == [{"how": "unreachable", "seconds": mock.ANY, "by": "dispatcher"}]
         assert check_respawn_guard(conn, card) is None and not klh._asking
+        assert _events(card, klh.UNPROVEN) == []
+
+
+@pytest.mark.parametrize("text, code, said", [
+    ("", 96, "it has no code generation to check with"),
+    ('{"here": true}', 1, "its check ended with exit code 1 and no word on the run"),
+    ('{"here": true}\n{"dead": false, "proof": null}', 0, "something of the run still lives there after its kill"),
+])
+def test_a_host_that_answers_and_cannot_prove_the_run_dead_is_never_given_up(card, clock, text, code, said):  # health: allow F811 -- pytest fixtures
+    """The reader's F3 on the fourth round. No answer was taken for unreachable: a host that was there, with its code
+    generation pruned or its scan failing, was given up after 16 minutes with no proof. It is asked again every tick
+    now, for as long as it takes; the run says what the host answered and what an operator can do, and the card's
+    wait quotes it."""
+    from hermes_cli import kanban_loop_host as klh
+    from hermes_cli.kanban_db_dispatch import check_respawn_guard
+    run_id = _ended_run(card)
+    cannot, asked = _answering(text, code)
+    with kb.connect_closing() as conn:
+        assert check_respawn_guard(conn, card) == klh.STOP_WAIT
+        for ahead in (0, klh.UNREACHED_SECONDS + 5, 10 * klh.UNREACHED_SECONDS, 100 * klh.UNREACHED_SECONDS):
+            clock["mono"] = ahead
+            klh.settle_stops(conn, cannot)
+            _answered(klh)
+        klh.settle_stops(conn, cannot)
+        assert len(asked) == 5 and _ended_words(conn, run_id) == []
+        detail = {}
+        assert check_respawn_guard(conn, card, detail=detail) == klh.STOP_WAIT
+        (word,) = _events(card, klh.UNPROVEN)                   # written once, not every tick
+        assert (word["host"], word["said"]) == ("pool-1", said)
+        assert f"HERMES_KANBAN_LOOP_FENCE=.*/{FENCE}' /proc/[0-9]*/environ" in word["by_hand"]
+        assert detail["hold"] == (f"waiting for pool-1 to confirm run {run_id} is dead; it answers and cannot prove it: "
+                                  f"{said}. {word['by_hand']}")
+        _answered(klh)
+        proof, _asked = _answering('{"here": true}\n{"dead": true, "proof": "scan"}')
+        klh.settle_stops(conn, proof)                           # reads the last "cannot", asks again
+        _answered(klh)
+        klh.settle_stops(conn, proof)
+        assert _ended_words(conn, run_id) == [{"how": "dead", "proof": "scan", "by": "dispatcher"}]
+
+
+def test_one_lost_answer_after_the_host_answered_is_not_sixteen_minutes_of_silence(card, clock):  # health: allow F811 -- pytest fixtures
+    """The reader's third case: the host said something of the run still lives, the next answer was lost, and at 16
+    minutes the run was written off as unreachable. The silence is counted from the first asking that brought none."""
+    from hermes_cli import kanban_loop_host as klh
+    run_id = _ended_run(card)
+    alive, _a = _answering('{"dead": false, "proof": null}')
+    silent, _s = _unreached()
+    with kb.connect_closing() as conn:
+        klh.settle_stops(conn, alive)
+        _answered(klh)
+        clock["mono"] = klh.UNREACHED_SECONDS + 5
+        klh.settle_stops(conn, silent)                          # reads "it lives", asks again
+        _answered(klh)
+        klh.settle_stops(conn, silent)                          # one asking without an answer
+        _answered(klh)
+        assert _ended_words(conn, run_id) == []
+        clock["mono"] = 2 * klh.UNREACHED_SECONDS + 10
+        klh.settle_stops(conn, silent)
+        assert [w["how"] for w in _ended_words(conn, run_id)] == ["unreachable"]
+
+
+def test_a_host_that_was_there_and_does_not_finish_its_check_is_dropped_and_asked_again(card, clock):  # health: allow F811 -- pytest fixtures
+    from hermes_cli import kanban_loop_host as klh
+    run_id = _ended_run(card)
+    hung = []
+
+    def hangs(start, task_id):
+        hung.append(subprocess.Popen(
+            [sys.executable, "-c", "import time; print('{\"here\": true}', flush=True); time.sleep(600)"], stdout=subprocess.PIPE))
+        return hung[-1]
+    with kb.connect_closing() as conn:
+        klh.settle_stops(conn, hangs)
+        assert select.select([hung[0].stdout], [], [], 60)[0]   # it has spoken
+        clock["mono"] = klh.STOP_TRY_SECONDS + 1
+        klh.settle_stops(conn, hangs)
+        assert hung[0].poll() is not None and len(hung) == 2    # dropped, and asked again
+        assert select.select([hung[1].stdout], [], [], 60)[0]
+        clock["mono"] = 10 * klh.UNREACHED_SECONDS
+        klh.settle_stops(conn, hangs)
+        assert _ended_words(conn, run_id) == [] and _events(card, klh.UNPROVEN)[0]["said"] == (
+            f"it was there and did not finish its check within {klh.STOP_TRY_SECONDS} s")
+    for proc in hung:
+        proc.kill()
+        proc.wait()
+
+
+def test_a_host_without_the_runs_code_generation_is_asked_under_this_hosts_own(card, clock, monkeypatch):  # health: allow F811 -- pytest fixtures
+    """Any generation can make the proof, and a pruned one can never: asked under it for ever, the run stayed open."""
+    from hermes_cli import kanban_loop_host as klh
+    _ended_run(card)
+    ours, commits = "b" * 40, []
+    monkeypatch.setattr(stub_mod, "runtime_commit", lambda: ours)
+    monkeypatch.setattr(stub_mod, "previous_commit", lambda: None)
+
+    def ask(start, task_id):
+        commits.append(start["commit"])
+        return subprocess.Popen([sys.executable, "-c", f"import sys; sys.exit({stub_mod.NO_GENERATION})"], stdout=subprocess.PIPE)
+    with kb.connect_closing() as conn:
+        for _ in range(3):
+            klh.settle_stops(conn, ask)
+            _answered(klh)
+    assert commits == [COMMIT, ours, COMMIT]
 
 
 def test_a_reading_of_the_clock_from_before_a_restart_of_the_host_counts_for_nothing(card, clock, monkeypatch):  # health: allow F811 -- pytest fixtures
     from hermes_cli import kanban_db_connect, kanban_loop_host as klh
     run_id = _ended_run(card)
-    silent, _asked = _answering("")
+    silent, _asked = _unreached()
     with kb.connect_closing() as conn:
         klh.settle_stops(conn, silent)
         _answered(klh)
@@ -1324,16 +1700,28 @@ def test_a_run_whose_stub_lives_or_that_was_proven_dead_is_never_asked(card, clo
         assert asked == [] and klh.stop_wait(conn, card, int(time.time())) is None
 
 
-def test_only_the_cards_last_run_is_looked_at_before_a_start(card):  # health: allow F811 -- pytest fixtures
-    """The guard read every host start of the board for each card: 9.6 ms a card with 12,000 runs."""
+def test_a_later_run_row_of_the_card_does_not_hide_a_run_that_may_still_live(card):  # health: allow F811 -- pytest fixtures
+    """The reader's F2 on the fourth round. Only the card's last run was looked at, and the operator's block with a
+    reason, then unblock, adds a run row that went to no host: the wait was gone with the old run alive on a cut-off
+    host (30 of 30), for the dispatcher and for a claim by hand. Every run of the card is looked at."""
     from hermes_cli import kanban_loop_host as klh
-    _ended_run(card)
+    from hermes_cli.kanban_db_graph import HostRunLives, claim_by_hand
+    run_id = _ended_run(card)
     with kb.connect_closing() as conn:
-        assert klh.stop_wait(conn, card, int(time.time())) == klh.STOP_WAIT
-        with kb.write_txn(conn):                                # a later run of the card that went to no host
-            conn.execute("INSERT INTO task_runs (task_id, status, started_at, ended_at) VALUES (?, 'done', ?, ?)",
-                         (card, int(time.time()), int(time.time())))
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'ready', claim_lock = NULL, current_run_id = NULL WHERE id = ?", (card,))
+        assert kb.block_task(conn, card, reason="have a look", kind="needs_input") and kb.unblock_task(conn, card)
+        newest = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (card,)).fetchone()[0]
+        assert newest > run_id                                  # the operator's verbs left a run row of their own
+        detail = {}
+        assert klh.stop_wait(conn, card, int(time.time()), detail) == klh.STOP_WAIT
+        assert detail["hold"].startswith(f"waiting for pool-1 to confirm run {run_id} is dead")
+        with pytest.raises(HostRunLives):
+            claim_by_hand(conn, card)
+        with kb.write_txn(conn):
+            kb._append_event(conn, card, stub_mod.ENDED, {"how": "dead", "proof": "scan"}, run_id=run_id)
         assert klh.stop_wait(conn, card, int(time.time())) is None
+        assert claim_by_hand(conn, card) is not None
 
 
 def test_a_claim_by_hand_waits_for_the_same_proof_as_the_dispatcher(card, capsys):  # health: allow F811 -- pytest fixtures

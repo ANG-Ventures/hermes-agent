@@ -342,26 +342,28 @@ def newest_run_event(conn: sqlite3.Connection, run_id: int, kind: str) -> dict:
     return _kb._json_dict(row[0]) if row is not None else {}
 
 
+# CROSS JOIN: the runs first, then each one's events by their index. Left to choose, the planner starts from the
+# events of one kind, which is every host start of the board for each card that is asked.
 _OPEN_HOST_RUNS = (
     "SELECT r.id, r.task_id, r.worker_pid, r.worker_started_at, r.claim_lock, s.payload FROM task_runs r "
-    "JOIN task_events s ON s.run_id = r.id AND s.kind = ? WHERE r.ended_at IS NOT NULL "
-    "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.run_id = r.id AND e.kind = ?) AND r.id ")
+    "CROSS JOIN task_events s ON s.run_id = r.id AND s.kind = ? WHERE r.ended_at IS NOT NULL "
+    "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.run_id = r.id AND e.kind = ?) AND ")
 
 
 def open_host_runs(conn: sqlite3.Connection, sent: str, ended: str, *, card: Optional[str] = None,
                    newest: int = 0) -> list:
     """Ended runs with a ``sent`` event (their start went to a pool host) and no ``ended`` one (nothing says they are
-    dead there), each with the ``sent`` payload. Of ``card``: its last run only, so a start costs one run's events
-    however long the board's history is. Else of the board's ``newest`` runs."""
+    dead there), each with the ``sent`` payload, oldest first. Of ``card``: every run of it. Not its last one only: a
+    run row added since (the operator's block or schedule, a review claim) went to no host and would hide the one
+    that may still live there. Else of the board's ``newest`` runs."""
     if card is not None:
-        return conn.execute(_OPEN_HOST_RUNS + "= (SELECT MAX(id) FROM task_runs WHERE task_id = ?)",
-                            (sent, ended, card)).fetchall()
-    return conn.execute(_OPEN_HOST_RUNS + "> (SELECT COALESCE(MAX(id), 0) FROM task_runs) - ?",
+        return conn.execute(_OPEN_HOST_RUNS + "r.task_id = ? ORDER BY r.id", (sent, ended, card)).fetchall()
+    return conn.execute(_OPEN_HOST_RUNS + "r.id > (SELECT COALESCE(MAX(id), 0) FROM task_runs) - ? ORDER BY r.id",
                         (sent, ended, newest)).fetchall()
 
 
 class HostRunLives(RuntimeError):
-    """A claim by hand was refused: the card's last run is not proven dead on its pool host."""
+    """A claim by hand was refused: a run of the card is not proven dead on its pool host."""
     code = STOP_WAIT
 
 

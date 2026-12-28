@@ -830,7 +830,7 @@ _HOST_OWN = {"GIT_AUTHOR_NAME": "Host Worker", "GIT_AUTHOR_EMAIL": "worker@host.
              "GIT_COMMITTER_NAME": "Host Worker", "GIT_COMMITTER_EMAIL": "worker@host.invalid"}
 
 _HOST_LOOP = """
-import json, os, sys, time, types
+import json, os, subprocess, sys, time, types
 sys.path.insert(0, @REPO@)
 import hermes_cli
 from hermes_cli import kanban_loop_remote as r
@@ -852,6 +852,8 @@ def loop():     # in place of the agent: a foreground and a background command t
     seen["marked"] = os.environ.get(mark, "").split() if mark else []
     seen["loop"] = {n: get_secret(n) for n in @NAMES@}
     seen["home"] = os.environ["HERMES_HOME"]
+    seen["bare"] = subprocess.run([sys.executable, "-c", "import os; print(os.environ.get('HERMES_KANBAN_LOOP_FENCE'))"],
+                                  env={"PATH": os.environ["PATH"]}, stdout=subprocess.PIPE, text=True).stdout.strip()
     with open(@OUT@, "w", encoding="utf-8") as f:
         json.dump(seen, f)
 
@@ -915,6 +917,7 @@ def test_a_host_loops_command_keeps_the_hosts_and_the_cards_own_variables(host_l
         assert command["HERMES_KANBAN_WORKSPACE"] == os.environ["HERMES_KANBAN_WORKSPACE"]
         assert command["HERMES_HOME"] == host_loop["home"]
         assert command["HOME"] and command["PATH"]
+        assert command["HERMES_KANBAN_LOOP_FENCE"] == host_loop["bare"] != "None"  # a child given a built environment too
 
 
 def test_a_declared_passthrough_name_still_reaches_a_host_loops_command(monkeypatch):

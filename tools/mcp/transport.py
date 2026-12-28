@@ -964,8 +964,11 @@ def _build_safe_env(user_env: Optional[dict]) -> dict:
         value = get_secret(key)
         if value is not None:
             env[key] = value
-    if "HERMES_KANBAN_DB" in os.environ:
-        env["HERMES_KANBAN_DB"] = os.environ["HERMES_KANBAN_DB"]
+    # The board's location, and the run a pool-host worker loop's processes belong to (kanban_loop_attach.FENCE_ENV):
+    # that host proves the run dead by finding no process that carries its name.
+    for key in ("HERMES_KANBAN_DB", "HERMES_KANBAN_LOOP_FENCE"):
+        if key in os.environ:
+            env[key] = os.environ[key]
     from hermes_constants import get_hermes_home
     env["HERMES_HOME"] = str(get_hermes_home())
     if user_env:

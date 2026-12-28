@@ -59,6 +59,7 @@ logger = logging.getLogger(__name__)
 ROOT = Path(project_root_str())
 HOST_GATE = "/opt/hermes-gate/hooks/gate_portable.py"
 INFRA_EXIT = 126           # in kanban_db.KANBAN_INFRA_EXIT_CODES: requeue, no failure counted
+NO_GENERATION = 96         # a host's exit code for a commit it has no linked environment for (:func:`boot_remote`)
 FREE_LOSSES = 3            # lost loops per card before a loss exits 1 and the normal counter applies
 EXIT_WAIT_SECONDS = 60     # the loop's own teardown after its receipt: silence this long on a live connection ends the wait
 TEARDOWN_SECONDS = 300     # after the receipt: how long this process keeps connecting again for the loop's last output
@@ -380,7 +381,7 @@ def boot_remote(commit: str, entry: str = "hermes_cli.kanban_loop_remote", befor
             f"from {entry} import main; main()")
     return (f'{before}g="$HOME/.hermes-worker/hermes-cli/gen-{commit[:12]}"; '
             f'[ -x "$g/venv/bin/python" ] && [ -f {HOST_GATE} ] || '
-            f'{{ echo "loop host: no linked environment for {commit[:12]}, or no gate" >&2; exit 96; }}; '
+            f'{{ echo "loop host: no linked environment for {commit[:12]}, or no gate" >&2; exit {NO_GENERATION}; }}; '
             f'HERMES_DISABLE_LAZY_INSTALLS=1 exec "$g/venv/bin/python" -P -c {shlex.quote(boot)} "$g/checkout"')
 
 
