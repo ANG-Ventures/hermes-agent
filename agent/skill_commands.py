@@ -1018,7 +1018,11 @@ def build_preloaded_skills_prompt(
 
 def resolve_auto_load_skills(user_config: dict | None = None) -> list[str]:
     """``skills.auto_load`` from *user_config* (else the active profile config), deduplicated;
-    empty when unset, malformed, or the config is unreadable."""
+    empty when unset, malformed, or the config is unreadable. Empty as well in a worker started cut down: its prompt
+    gets no auto-load block, so a skill its card lists must not count as already loaded by one."""
+    from agent.delegation_context import closed_worker
+    if closed_worker():
+        return []
     if user_config is None:
         try:
             from hermes_cli.config import load_config_readonly

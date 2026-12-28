@@ -5,6 +5,7 @@ import logging
 
 import pytest
 
+from agent.redact import redact_sensitive_text
 from tests.plugins.memory.test_mem0_hindsight_backend import _call, _drain, make, stores  # noqa: F401
 
 
@@ -47,6 +48,18 @@ def test_a_new_key_and_the_old_one_again_each_cost_one_retry(stores, make, gate,
                 assert search() == want and search() == want
             assert gate["sent"]()[n:] == [old, new, new]
     assert "hs-key" not in caplog.text
+
+
+def test_the_refreshed_key_is_masked_like_the_first(gate, request, monkeypatch):
+    monkeypatch.setattr("agent.redact_vault_values._CREDENTIAL_REDACTION_VALUES", {})
+    first, second = "e2e" + "5c1d" * 15 + "f", "e2e" + "2b8e" * 15 + "s"   # no vendor prefix: only registration masks them
+    p = request.getfixturevalue("make")("hindsight", hindsight_key_refresh=True, hindsight_api_key=first)
+    assert first not in redact_sensitive_text(f"the value is {first} here", force=True)
+    assert second in redact_sensitive_text(f"the value is {second} here", force=True)
+    gate["key"] = second
+    _file(gate, hindsight_api_key=second)
+    assert "error" not in _call(p, "mem0_search", query="NAS")
+    assert second not in redact_sensitive_text(f"the value is {second} here", force=True)
 
 
 def test_one_retry_at_most_and_none_without_a_new_key(stores, make, gate):  # noqa: F811

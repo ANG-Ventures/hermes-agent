@@ -51,6 +51,17 @@ def _gateway_placement_root_receipt(_hermetic_environment, monkeypatch):
     monkeypatch.setenv("PLACEMENT_ROOT_RECEIPT", TEST_PLACEMENT_ROOT_RECEIPT)
 
 
+@pytest.fixture(autouse=True)
+def _wake_queue_past_boot(monkeypatch):
+    """An empty board-wake queue that gives out slots, as after a gateway's first notifier tick (t_af5e0309).
+    A test of the boot itself replaces it with ``WakeQueue()``."""
+    from gateway import kanban_wake_queue
+
+    queue = kanban_wake_queue.WakeQueue()
+    queue.open()
+    monkeypatch.setattr(kanban_wake_queue, "QUEUE", queue)
+
+
 @pytest.fixture
 def durable_chat_queue(monkeypatch):
     """Chats on the session authority's durable FIFO (``gateway.chat_queue_in_process: false``).

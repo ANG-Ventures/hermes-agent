@@ -49,14 +49,3 @@ def test_a_failed_read_is_off_once_and_not_remembered(home, monkeypatch, caplog)
     assert len([r for r in caplog.records if "unreadable" in r.message]) == 1
     monkeypatch.setattr(kb, "_board_home_config_raw", real)
     assert record_switch.mode("prs") == "shadow"
-
-
-def test_the_turn_switch_is_each_profiles_own(home):
-    profile = home / "profiles" / "worker"
-    profile.mkdir(parents=True)
-    rec.switch(profile, turn_facts="shadow")
-    assert record_switch.mode("turn_facts", profile) == "shadow"
-    assert record_switch.mode("turn_facts", home) == "off"
-    for wrong in (("turn_facts",), ("prs", profile)):
-        with pytest.raises(KeyError):
-            record_switch.mode(*wrong)

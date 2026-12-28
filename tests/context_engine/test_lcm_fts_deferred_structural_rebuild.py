@@ -6,9 +6,9 @@ genuine structural damage (a missing FTS5 shadow table, say) it still rebuilt
 INLINE, holding _LOAD_LOCK and the SQLite write lock for the whole O(rows)
 rebuild: 1696 s on an 11.4 GB fleet snapshot. Every turn and every ingest waited.
 
-Contract now: the load thread issues no ``'rebuild'``. It drops the (unwritable)
+Contract now: the load thread indexes no row. It drops the (unwritable)
 FTS triggers so ingest keeps working, flags ``fts_integrity_failed``, and returns.
-Search falls back to LIKE. A daemon thread rebuilds atomically and recreates the
+Search falls back to LIKE. A daemon thread builds a new index beside it (fts_rebuild.py), swaps it in and recreates the
 triggers; rows ingested during the window end up indexed.
 """
 from __future__ import annotations
@@ -87,7 +87,7 @@ class _Recorder:
         return [
             sql
             for ident, sql in rows
-            if "'rebuild'" in sql
+            if sql.startswith('INSERT INTO "messages_fts_rebuild"(rowid')
             and (on_thread is None or ident == on_thread)
             and (off_thread is None or ident != off_thread)
         ]
@@ -106,7 +106,7 @@ def test_engine_load_defers_structural_rebuild_to_background(tmp_path, monkeypat
     st = MessageStore(db_path=str(db))
     try:
         assert rec.rebuilds(on_thread=loader) == [], (
-            "engine construction issued the O(rows) FTS 'rebuild' on the loading thread"
+            "engine construction indexed rows on the loading thread"
         )
         spec = build_message_fts_spec()
         flag = load_integrity_failed(st._conn, spec)

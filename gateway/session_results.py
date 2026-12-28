@@ -58,9 +58,10 @@ def input_facts(payload, *, principal_id, request_id, wake_kind=None) -> Admissi
 
 
 def turn_facts_mode(store):
-    """``records.turn_facts`` of the profile whose store this is. Reads a file: call it off the owner loop."""
-    from hermes_cli.record_switch import mode
-    return mode('turn_facts', store.scope.profile_dir)
+    """``records.turn_facts`` of the profile whose store this is: ``shadow`` records turns and leaves the queue's order
+    alone, ``on`` also stores who wrote each input. Reads a file: call it off the owner loop."""
+    from hermes_cli.record_switch import profile_mode
+    return profile_mode('turn_facts', store.scope.profile_dir)
 
 
 def admission_facts(store, payload, **who) -> AdmissionFacts | None:

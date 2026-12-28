@@ -2195,6 +2195,7 @@ class GatewayKanbanWatchersMixin:
         from gateway import kanban_notify_suppress as _ns
         from gateway import kanban_notifier_settle as _settle
         from gateway import kanban_wake_defer as _defer
+        from gateway import kanban_wake_queue as _wake_queue
 
         home_cache: _hr.HomeCache = getattr(self, "_kanban_home_cache", None) or _hr.HomeCache()
         self._kanban_home_cache = home_cache
@@ -2219,6 +2220,9 @@ class GatewayKanbanWatchersMixin:
 
         _waiting: list = []  # what is left of a tick after one of its deliveries raised
         while self._running or _waiting:
+            # Boomerang v2 P3b (spec §5.7): open boomerang-wake claims whose child died (a restart empties the
+            # in-process registry) or outlived max_minutes. Before this tick admits a new wake (t_af5e0309).
+            await _wake_queue.reconcile_tick(self)
             try:
                 deliveries, _waiting = _waiting, []
                 _gc_due = time.monotonic() >= _gc_next_at
@@ -3397,15 +3401,6 @@ class GatewayKanbanWatchersMixin:
                 await _owner_wake.tick(self)
             except Exception as exc:
                 logger.warning("kanban owner-wake tick failed: %s", exc)
-            # Boomerang v2 P3b (spec §5.7): open boomerang-wake claims whose child died (a
-            # restart empties the in-process registry, so the first tick after startup
-            # re-surfaces them) or outlived max_minutes. A no-op with no claim file.
-            try:
-                from gateway import kanban_boomerang_wake as _ah_rec
-
-                await _ah_rec.reconcile(self)
-            except Exception as exc:
-                logger.warning("kanban boomerang-wake reconcile failed: %s", exc)
             # t_b7b31563: fire deferred human-owner wakes once the gate clears
             # or their ceiling passes.
             try:

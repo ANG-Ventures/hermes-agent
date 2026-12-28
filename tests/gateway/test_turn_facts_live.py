@@ -13,7 +13,7 @@ import pytest
 
 from gateway.session_contract import SessionRef
 from gateway.session_queue_hold import next_queued
-from gateway.session_results import claimed_turn, input_facts, run_as_claimed, turn_cause
+from gateway.session_results import claimed_turn, input_facts, run_as_claimed, turn_cause, turn_facts_mode
 from persistence.authority.admissions import AdmissionFacts
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
@@ -83,6 +83,7 @@ def test_who_wrote_an_input(payload, principal, request_id, wake, expected):
 def test_a_turn_that_took_a_persons_message_in_is_a_persons(tmp_path):
     _switch(tmp_path, 'shadow')
     store = SimpleNamespace(scope=SimpleNamespace(profile_dir=tmp_path))
+    assert turn_facts_mode(SimpleNamespace(scope=SimpleNamespace(profile_dir=tmp_path / 'profiles' / 'other'))) == 'off'
     wake = {'payload': AUTOMATION, 'principal_id': 'automation:route', 'request_id': 'n', 'author_kind': None}
     person = {'payload': NATIVE, 'principal_id': 'messaging:route', 'request_id': 'm', 'author_kind': None}
     assert turn_cause(store, [wake]) == 'wake'

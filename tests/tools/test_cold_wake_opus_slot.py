@@ -114,6 +114,8 @@ def _dispatched(monkeypatch, runner, *, card=None, wake_child=None):
     claim = {"key": "c1", "task_id": "t_1", "delegation_id": "d1", "home_sid": HOME.session_id, "wake_model": card}
 
     class State:
+        path = ah.state_path()   # the emergency stop is read beside it
+
         def get_claim(self, _key):
             return dict(claim)
 
