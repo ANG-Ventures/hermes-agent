@@ -1,4 +1,4 @@
-"""LCM learns from ``agent.execution`` that a delegate child is calling (docs/ontology/a1-providers-messages-cron.md
+"""LCM learns from the host (``agent.execution``, through the plugin API) that a delegate child is calling (docs/ontology/a1-providers-messages-cron.md
 section 14, slice K1). The frame walk stays for a background review, which has no kind of its own, and for an older host.
 """
 
@@ -11,8 +11,9 @@ import pytest
 
 from agent import execution
 from agent.delegation_context import delegated_child_context
-from gateway.session_context import scoped_current_session_id
-from plugins.context_engine.lcm import aux_session
+from gateway.session_context import scoped_current_session_id, set_current_session_id
+from hermes_state import SessionDB
+from plugins.context_engine.lcm import _ensure_engine_bound_to_session, aux_session
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
 
@@ -86,21 +87,75 @@ def test_a_child_that_rotated_its_session_is_named_by_its_new_id(engine, chat_tu
         assert rotated.call(engine._in_process_auxiliary_session_id_from_stack, 40) == "child-rotated"
 
 
-def test_a_child_is_recognised_on_a_thread_its_agent_is_not_on(engine, chat_turn):
-    seen = []
+def _on_a_worker(fn):
+    """Run *fn* as the host runs a ``post_llm_call`` hook: a thread with the caller's context and no agent on its stack."""
+    out = []
+    worker = threading.Thread(target=contextvars.copy_context().run, args=(lambda: out.append(fn()),))
+    worker.start()
+    worker.join()
+    return out[0]
 
-    def ask():
-        seen.append((engine._in_process_auxiliary_session_id_from_stack(),
-                     engine._in_process_parent_session_id({}, CHILD, False),
-                     engine._in_process_parent_session_id({}, "another-session", False),
-                     engine._in_process_auxiliary_caller_generation(CHILD)))
+
+@pytest.fixture
+def state_db(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.create_session(CHAT, source="cli")
+    db.create_session(CHILD, source="subagent", parent_session_id=CHAT)
+    db.create_session("child-rotated", source="subagent", parent_session_id=CHILD)
+    yield db
+    db.close()
+
+
+@pytest.fixture(params=["gateway_turn", "cli"])
+def chat(request, monkeypatch):
+    """The chat a child starts from. A CLI process enters its execution before the chat has a session id."""
+    if request.param == "gateway_turn":
+        with (execution.enter(execution.started_here("gateway_turn", session_id=CHAT)),
+              scoped_current_session_id(CHAT)):
+            yield
+    else:
+        monkeypatch.setenv("HERMES_SESSION_ID", CHAT)
+        with execution.enter(execution.started_here("cli")):
+            yield
+
+
+def test_the_turn_hook_of_a_child_stores_nothing_and_does_not_rebind(engine, state_db, chat):
+    def hook():
+        _ensure_engine_bound_to_session(engine, CHILD, platform="subagent")
+        engine.ingest([{"role": "user", "content": "the child's row"}])
+        return (engine._in_process_auxiliary_session_id_from_stack(),
+                engine._in_process_parent_session_id({}, "another-session", False),
+                engine._in_process_auxiliary_caller_generation(CHILD))
 
     with delegated_child_context(CHILD):
-        worker = threading.Thread(target=contextvars.copy_context().run, args=(ask,))
-        worker.start()
-        worker.join()
+        assert _on_a_worker(hook) == (CHILD, "", 0)  # no agent object there, so no generation token
 
-    assert seen == [(CHILD, CHAT, "", 0)]  # no agent object there, so no generation token
+    assert engine._session_id == CHAT
+    assert engine._store.get_session_count(CHILD) == engine._store.get_session_count(CHAT) == 0
+
+
+def test_the_turn_hook_of_a_child_that_rotated_names_its_new_id(engine, state_db, chat):
+    with delegated_child_context(CHILD):
+        _child().call(lambda: engine.on_session_start(CHILD, platform="subagent"))
+        set_current_session_id("child-rotated")  # what a compression does
+        assert _on_a_worker(engine._in_process_auxiliary_session_id_from_stack) == "child-rotated"
+        assert _on_a_worker(lambda: engine._in_process_parent_session_id({}, "child-rotated", False)) == CHILD
+
+
+def test_the_turn_hook_of_a_child_stores_nothing_in_the_childs_own_engine(engine, state_db, chat):
+    """What the host does: the child has an engine of its own, bound to the child; the preflight of the child's first call marks it."""
+    engine.on_session_start(CHILD, platform="subagent")
+    with delegated_child_context(CHILD):
+        _child().call(lambda: engine.should_compress_preflight([{"role": "user", "content": "goal"}]))
+        _on_a_worker(lambda: engine.ingest([{"role": "user", "content": "the child's row"}]))
+    assert engine._session_id == CHILD
+    assert engine._store.get_session_count(CHILD) == 0
+
+
+def test_an_engine_bound_to_an_unmarked_child_keeps_its_turns(engine, state_db, chat):
+    engine.on_session_start(CHILD, platform="cli")
+    with delegated_child_context(CHILD):
+        assert _on_a_worker(engine._in_process_auxiliary_session_id_from_stack) == ""
 
 
 @pytest.mark.parametrize("marks", [{"_memory_write_origin": "background_review"},
@@ -121,7 +176,7 @@ def test_the_chats_own_agent_is_not_auxiliary_however_deep(engine, chat_turn):
     assert main.call(engine._in_process_auxiliary_session_id_from_stack, 40) == ""
 
 
-def test_a_host_without_the_record_still_walks(engine, chat_turn, monkeypatch):
-    monkeypatch.setattr(aux_session, "_execution", None, raising=False)
+def test_a_host_that_cannot_say_still_walks(engine, chat_turn, monkeypatch):
+    monkeypatch.setattr(aux_session, "in_delegated_child", None, raising=False)
     with delegated_child_context(CHILD):
         assert _child().call(engine._in_process_auxiliary_session_id_from_stack) == CHILD

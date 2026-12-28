@@ -23,39 +23,35 @@ import weakref
 from pathlib import Path
 from typing import Any, Dict
 
-from .sqlite_util import connect_read
+from .sqlite_util import connect_read, guard_connection
 
 try:
-    from agent import execution as _execution
+    from gateway.session_context import get_session_env
+    from hermes_cli.plugin_session import in_delegated_child
 except ImportError:  # an older host, or none: only the frame walk below can tell who is calling
-    _execution = None
+    in_delegated_child = None
 
 logger = logging.getLogger(__name__)
 
 
-# --- Who is calling, from the host's execution record -----------------------
+# --- Who is calling, from the host -----------------------------------------
 #
-# The record names a delegate child, not the agent object, so the frame walks below stay. They give the generation
-# token (it belongs to an agent object), the session id of a child that rotated since it was entered, and a background
-# review: that one runs under the kind of the turn it reviews, so any kind but ``delegate_child`` proves nothing.
+# The host says that a delegate child runs this code (``agent.execution``, read through the published plugin API) and
+# under which session id, also after a compression gave the child a new one. It names no agent object, so the frame
+# walks below stay. They give the generation token (it belongs to an agent object) and a background review: that one
+# runs under the kind of the turn it reviews, so "not a delegate child" proves nothing.
 _FRAME_LIMIT = 32
 
 
-def _delegate_child() -> "tuple[str, str] | None":
-    """``(session_id, parent session_id)`` of the delegate child that runs this code, ``None`` outside one. Either is
-    ``""`` when the record does not know it."""
-    if _execution is None:
+def _delegate_child() -> "str | None":
+    """Session id of the delegate child that runs this code, ``None`` outside one."""
+    if in_delegated_child is None or not in_delegated_child():
         return None
-    now = _execution.current()
-    if now.kind != "delegate_child":
-        return None
-    # ``parent_id`` is an execution's id; the session is on that execution.
-    parents = [entry.session_id for entry in _execution.lineage() if entry.execution_id == now.parent_id]
-    return now.session_id, parents[-1] if parents else ""
+    return get_session_env("HERMES_SESSION_ID")
 
 
-def _frame_limit(child: "tuple[str, str] | None") -> int:
-    """How far to look for the calling agent: all the way when the record says it is a child."""
+def _frame_limit(child: "str | None") -> int:
+    """How far to look for the calling agent: all the way when the host says it is a child."""
     return _FRAME_LIMIT if child is None else sys.maxsize
 
 
@@ -115,6 +111,7 @@ def explicit_subagent_lineage(session_id: str) -> Dict[str, str]:
 
 class AuxiliarySessionMixin:
     _engine_host: Any = None
+    _state_db_path: Any  # LCMEngine's
 
     def bind_host(self, host: Any) -> None:
         """Keep the ``EngineHost`` of the agent this engine serves (``central_grep`` asks it)."""
@@ -660,9 +657,23 @@ class AuxiliarySessionMixin:
         finally:
             del frame
         # No such agent on this thread's stack.
-        if child is not None and child[0] and (not target_session_id or child[0] == target_session_id):
-            return child[1]
+        if child and (not target_session_id or child == target_session_id):
+            return self._off_stack_child_parent(child)
         return ""
+
+    def _off_stack_child_parent(self, child: str) -> str:
+        """Parent session of a delegate child whose agent is on another thread, from its ``state.db`` row."""
+        try:
+            uri = self._state_db_path().resolve().as_uri() + "?mode=ro"
+            conn = guard_connection(connect_read(uri, uri=True))
+            try:
+                row = conn.execute("SELECT parent_session_id FROM sessions WHERE id = ?", (child,)).fetchone()
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError, ValueError) as exc:  # no database yet, or host DB drift: unknown, as before
+            logger.debug("LCM delegate child parent probe failed: %s", exc)
+            return ""
+        return str(row[0] or "") if row else ""
 
     def _in_process_auxiliary_session_id_from_stack(self) -> str:
         active_ids = self._active_auxiliary_session_ids()
@@ -697,8 +708,8 @@ class AuxiliarySessionMixin:
         finally:
             del frame
         # No such agent on this thread's stack.
-        if child is not None and is_known(*child):
-            return child[0]
+        if child and is_known(child, self._off_stack_child_parent(child)):
+            return child
         return ""
 
     def _is_live_auxiliary_child_session(
