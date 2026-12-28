@@ -826,7 +826,8 @@ def _record_stall_interrupted_backoff(
     """Persist a stall-interrupted cooldown after snapshot restore.
     Must run *after* ``_restore_compressor_attempt_state`` so rollback cannot wipe the new row. Returns True
     when the backoff was recorded."""
-    if not compression_attempt_stalled(commit_fence=commit_fence, started_at=started_at):
+    idle, _ceiling = resolve_context_compression_timeouts()
+    if not compression_attempt_stalled(commit_fence=commit_fence, started_at=started_at, idle_timeout_seconds=idle):
         return False
     compressor = getattr(agent, "context_compressor", None)
     # Same timeout cooldown ladder as summary-LLM timeouts (#62452): avoid re-burning the full idle budget

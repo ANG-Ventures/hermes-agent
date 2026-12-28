@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+import threading
 import time
 from collections.abc import Iterator
 from contextvars import ContextVar
@@ -266,23 +267,33 @@ class HostStages:
 
     def __init__(self, fence: Optional[CompressionCommitFence]) -> None:
         self._fence, self._clock, self._stage = fence, BuildStageClock("compression_stages"), "admission"
+        self._thread = threading.get_ident()  # its CPU clock; parallel summary calls run on others
+        self._waits_lock, self._waits, self._around = threading.Lock(), 0, ""
         if fence is not None:
             fence.stages = self
 
     def enter(self, stage: str, *, waits_for_model: bool = False) -> None:
-        self._clock.lap(self._stage)
+        if threading.get_ident() == self._thread:
+            self._clock.lap(self._stage)
         self._stage = stage
         if self._fence is not None:
             self._fence.touch_local_progress("" if waits_for_model else stage)
 
     @contextlib.contextmanager
     def waiting_for_model(self) -> Iterator[None]:
-        around = self._stage
-        self.enter("summary model", waits_for_model=True)
+        """Until the last of several overlapping calls returns, the attempt waits for a model."""
+        with self._waits_lock:
+            self._waits += 1
+            if self._waits == 1:
+                self._around = self._stage
+                self.enter("summary model", waits_for_model=True)
         try:
             yield
         finally:
-            self.enter(around)
+            with self._waits_lock:
+                self._waits -= 1
+                if not self._waits:
+                    self.enter(self._around)
 
     def finish(self, session: object) -> None:
         self._clock.lap(self._stage)

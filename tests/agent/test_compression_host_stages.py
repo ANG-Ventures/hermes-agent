@@ -15,6 +15,7 @@ import pytest
 
 from agent import conversation_compression as cc
 from agent.compression_facade import _CommitFenceRegistration, _run_under_progress_timeout
+from agent.conversation_compression_deadline import HostStages
 from tests.agent.test_compression_stall_interrupt import _build_agent, _messages
 
 IDLE_SECONDS = 1.0
@@ -109,3 +110,16 @@ def test_retry_that_ends_without_a_summary_does_not_skip_the_next_route(monkeypa
     finally:
         release.set()
     assert (len(fences), result) == (3, summary)
+
+
+def test_attempt_waits_for_a_model_until_the_last_parallel_summary_call_returns():
+    fence = cc.CompressionCommitFence()
+    stages = HostStages(fence)
+    stages.enter("prepare summary")
+    first, second = stages.waiting_for_model(), stages.waiting_for_model()
+    first.__enter__()
+    second.__enter__()
+    first.__exit__(None, None, None)
+    assert fence.local_step == "", "a call that is still silent was taken for the gateway's own work"
+    second.__exit__(None, None, None)
+    assert fence.local_step == "prepare summary"
