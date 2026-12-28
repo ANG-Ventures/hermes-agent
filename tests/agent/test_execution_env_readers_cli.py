@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ import pytest
 from agent import delegation_context as dc
 from agent import execution as ex
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_identity
 from hermes_cli.kanban_db_connect import connect
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -615,6 +617,14 @@ def test_a_guard_refuses_a_process_that_entered_no_execution(rig, guard):
     with dc.non_dispatcher_owned_context():
         assert ex.current().kind == "cron_job"
         assert guard(rig) == refused
+
+
+def test_the_card_an_execution_names_outranks_the_variables(rig):
+    with ex.enter(replace(ex.from_process_env(), kind="nested", task_id=rig.card.id)):
+        assert ex.lineage()[0].kind == "unknown"
+        assert kanban_identity.inherited_card() == rig.card.id
+        rig.mp.setenv(_TASK, "t_other")
+        assert kanban_identity.inherited_card() == rig.card.id
 
 
 def test_a_described_environment_is_still_read(card):

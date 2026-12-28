@@ -37,7 +37,7 @@ def inherited_card() -> Optional[str]:
     (``hermes-acp``, a script that imports our modules) is described from its variables here, so it is refused too.
     Never a grant: only ``owns_card`` is one."""
     undescribed = any(asker.kind == "unknown" for asker in execution.lineage())  # a job started in one names no card
-    return (execution.from_process_env() if undescribed else execution.current()).task_id
+    return execution.current().task_id or (execution.from_process_env().task_id if undescribed else None)
 
 
 def harness_of(session_id: Optional[str]) -> Optional[str]:
