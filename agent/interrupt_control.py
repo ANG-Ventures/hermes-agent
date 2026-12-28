@@ -7,7 +7,8 @@ import contextlib
 import logging
 import threading
 import time
-from typing import Any, Literal, NamedTuple, Optional
+from contextvars import copy_context
+from typing import Any, Callable, Literal, NamedTuple, Optional
 
 from agent.interrupt_compat import request_hard_interrupt
 from agent.route_note_ingest import relabel_route_note_text
@@ -221,7 +222,7 @@ def interrupt_must_wait(agent) -> bool:
     (the interrupt waits it out), or another interrupt is waiting for one with the redirect lock held.
     The interrupt also reaches the agent's children, so theirs count. A hint for a caller that must not
     block (the gateway's event loop): the answer can change before the interrupt is requested."""
-    state = vars(agent)
+    state = getattr(agent, "__dict__", {})
     lock = state.get("_pending_redirect_lock")
     if isinstance(lock, _LOCK_TYPE) and lock.locked():
         return True
@@ -229,6 +230,29 @@ def interrupt_must_wait(agent) -> bool:
     if fence is not None and fence.commit_in_flight:
         return True
     return any(interrupt_must_wait(child) for child in list(state.get("_active_children") or ()))
+
+
+def deliver_off_loop(agent, request: Callable[[], Any], *, wait_s: float = 0.0) -> None:
+    """Run *request*, a hard interrupt of *agent*, for a caller on the gateway's event loop: at once when
+    the agent can take it, else on its own thread, waited for *wait_s* at most. It then lands when the
+    compaction commit in flight ends."""
+    if not interrupt_must_wait(agent):
+        request()
+        return
+
+    def deliver() -> None:
+        try:
+            request()
+        except Exception:  # health: allow BLE001 -- the caller has gone on; nobody else can report it
+            logger.warning("Deferred interrupt failed", exc_info=True)
+
+    thread = threading.Thread(target=copy_context().run, args=(deliver,), name="gateway-stop-interrupt", daemon=True)
+    thread.start()
+    if wait_s:
+        thread.join(wait_s)
+    if thread.is_alive():
+        logger.warning("PHASE=stop_interrupt_deferred session=%s waited=%.2fs: the agent is committing a compaction; "
+                       "it is interrupted when that ends", vars(agent).get("session_id"), wait_s)
 
 
 def _ic_lock(agent, attr: str):

@@ -804,7 +804,7 @@ class GatewayAgentCacheMixin:
         delivered from its own thread when the agent can take it, and the caller goes on (``None`` waits it out).
         Returns the post-bump generation."""
         from contextvars import copy_context
-        from agent.interrupt_control import interrupt_must_wait
+        from agent.interrupt_control import deliver_off_loop
         from gateway.run import _AGENT_PENDING_SENTINEL, _reap_gateway_turn_processes, request_hard_interrupt
         state = self._peek_session_state(session_key)
         running_agent = state.turn.agent if state else None
@@ -817,16 +817,10 @@ class GatewayAgentCacheMixin:
                                      session_key, exc_info=True):
                     request_hard_interrupt(running_agent, interrupt_reason, tool_reason=tool_reason)
 
-            if wait_s is None or not interrupt_must_wait(running_agent):
+            if wait_s is None:
                 _request()
             else:
-                requester = threading.Thread(
-                    target=copy_context().run, args=(_request,), name="gateway-stop-interrupt", daemon=True)
-                requester.start()
-                requester.join(wait_s)
-                if requester.is_alive():
-                    logger.warning("PHASE=stop_interrupt_deferred key=%s waited=%.1fs: the agent is committing a "
-                                   "compaction; it is interrupted when that ends", session_key, wait_s)
+                deliver_off_loop(running_agent, _request, wait_s=wait_s)
             _process_task_id = getattr(running_agent, "_gateway_turn_process_task_id", "")
             _process_baseline = getattr(running_agent, "_gateway_turn_process_baseline", None)
         # Bump the generation BEFORE scheduling the reap thread and capture the post-bump value:

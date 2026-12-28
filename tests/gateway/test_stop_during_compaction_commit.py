@@ -5,6 +5,7 @@ compaction commit with the agent's redirect lock held. The /stop that followed t
 event loop: no platform message was read or sent for 40 s.
 """
 
+import asyncio
 import threading
 import time
 
@@ -77,3 +78,55 @@ def test_stop_returns_during_a_commit_and_the_agent_is_interrupted_when_it_ends(
     finish.set()
     commit.join(10)
     _wait_for(lambda: agent._interrupt_requested and agent._hard_interrupt_requested.is_set())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returned", [False, True])
+async def test_the_authority_stop_before_it_does_not_hold_the_loop_either(tmp_path, monkeypatch, returned):
+    """A busy /stop, a web Stop and an API stop reach ``SessionAuthority.interrupt`` first, on the same loop.
+    ``returned``: the turn is over and only the child it left behind (a background review) is stopped."""
+    from gateway import session_finite
+    from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    parent, agent = _CommittingAgent(), _CommittingAgent()
+    if returned:
+        parent._active_children.append(agent)
+    else:
+        parent = agent
+    running, settle, committed = asyncio.Event(), asyncio.Event(), threading.Event()
+
+    async def execute(authority, ref, row):
+        authority.adopted[ref.session_id] = (row["generation"], parent)
+        running.set()
+        await asyncio.wait_for(settle.wait(), 20)
+        return "done"
+
+    monkeypatch.setattr(session_finite, "execute_finite_admission", execute)
+    fence = agent._active_compression_commit_fence
+    assert fence.begin_commit()
+
+    def _finish() -> None:
+        if not committed.is_set():
+            committed.set()
+            fence.finish_commit()
+
+    with db:
+        await _submit(authority, "turn")
+        await asyncio.wait_for(running.wait(), 10)
+        monkeypatch.setattr(authority, "_execution_returned", lambda ref, generation: returned)
+        stopped = []
+        # Without the fix the Stop returns only once the commit ends; this timer ends it so the test cannot hang.
+        timer = threading.Timer(5, _finish)
+        timer.start()
+        await authority.interrupt(ACTOR, REF, authority._handle(REF).execution_generation, on_stopped=stopped.append)
+
+        assert not committed.is_set(), "the Stop waited for the compaction commit on the event loop"
+        assert stopped == [not returned]
+        assert not agent._interrupt_requested  # never published into a running commit
+        timer.cancel()
+        _finish()
+        await asyncio.to_thread(_wait_for, lambda: agent._interrupt_requested and agent._hard_interrupt_requested.is_set())
+        monkeypatch.undo()
+        settle.set()
+        await asyncio.wait_for(authority.sessions["s"].task, 10)
