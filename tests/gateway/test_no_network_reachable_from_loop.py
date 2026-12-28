@@ -92,6 +92,8 @@ NETWORK_SINK_DOTTED = frozenset({
     "httpx.request",
     "socket.create_connection",
     "request.urlopen",
+    "lane_door.get",
+    "lane_door.post",
 })
 NOQA_TOKEN = "# noqa: network-on-loop"
 
@@ -110,14 +112,15 @@ REACHABLE_BASELINE = frozenset({
     # rows below, via resolve_runtime_provider>_get_model_config>
     # _auto_detect_local_model, present on fork/main too). Measured against
     # fork/main c14e059f8f2: 17 sites before, 18 after; none newly reachable.
+    # t_2ec276a6: the same five chains end in agent/fork_ext/lane_door.py (get, urlopen), which sends for them.
     # Parity slice 2 (v0.23.0): four rows follow their coroutine out of run_turn.py; two are gone.
-    "gateway/run_inbound.py _inbound_model_context_length -> requests.get",
-    "gateway/run_startup.py _start_log_startup_environment -> open_credentialed_url",
+    "gateway/run_inbound.py _inbound_model_context_length -> lane_door.get",
+    "gateway/run_startup.py _start_log_startup_environment -> urlopen",
     "gateway/run_startup.py _start_recover_previous_run -> urlopen",
-    "gateway/run_background.py _run_background_task_inner -> requests.get",
-    "gateway/slash_commands_goals.py _handle_refine_command -> requests.get",
+    "gateway/run_background.py _run_background_task_inner -> lane_door.get",
+    "gateway/slash_commands_goals.py _handle_refine_command -> lane_door.get",
     "gateway/slash_commands_login.py _run_login -> urlopen",
-    "gateway/slash_commands_status.py _handle_status_command -> requests.get",
+    "gateway/slash_commands_status.py _handle_status_command -> lane_door.get",
     # Not blocking: the websockets client's own async create_connection, matched by name.
     "gateway/relay/ws_transport.py create_connection -> create_connection",
 })

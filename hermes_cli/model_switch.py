@@ -14,8 +14,9 @@ from dataclasses import dataclass, field
 from typing import Any, Collection, NamedTuple, Optional
 
 from hermes_cli.providers import (
-    LLAMACPP_ALIASES, ProviderDef, custom_provider_aliases, custom_provider_ids, determine_api_mode, get_label,
+    LLAMACPP_ALIASES, bare_custom_provider_def, custom_provider_aliases, custom_provider_ids, determine_api_mode, get_label,
     host_mandated_api_mode, is_aggregator, normalize_provider, overlay_profile_id, resolve_provider_full)
+from agent.fork_ext.relay_headers import LoopbackLaneRefused, require_loopback_lane
 from hermes_cli import provider_seam
 from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider
 from agent.models_dev import (
@@ -90,16 +91,6 @@ def _models_config_is_allowlist(value: Any, discovered: bool = False) -> bool:
     if isinstance(value, (list, tuple)):
         return bool(_declared_model_ids(value))
     return False  # None, dict (per-model metadata), or anything else
-
-
-def _bare_custom_provider_def(current_base_url: str) -> Optional[ProviderDef]:
-    """ProviderDef for a direct ``model.provider: custom`` endpoint."""
-    base_url = _clean(current_base_url)
-    if not base_url:
-        return None
-    return ProviderDef(
-        id="custom", name="Custom endpoint", transport="openai_chat", api_key_env_vars=(),
-        base_url=base_url, is_aggregator=False, auth_type="api_key", source="model-config")
 
 
 # --- Non-agentic model warning
@@ -458,9 +449,8 @@ def resolve_startup_model_route(
 
 
 _AGGREGATOR_VENDOR_NAMESPACES = {
-    # Common OpenRouter / aggregator vendor namespaces.  When the current
-    # provider is an aggregator, ``vendor:model`` is legacy shorthand for
-    # ``vendor/model`` and must not be stolen by inline provider parsing.
+    # Common OpenRouter / aggregator vendor namespaces.  When the current provider is an aggregator, ``vendor:model``
+    # is legacy shorthand for ``vendor/model`` and must not be stolen by inline provider parsing.
     "anthropic",
     "cohere",
     "deepseek",
@@ -631,12 +621,10 @@ def resolve_startup_model_arg(
         )
         if inline is not None:
             provider, model = inline
-            # A VENDOR namespace (`anthropic/…`, `openai/…`, `deepseek/…`) is a
-            # model-id prefix, not a provider switch — the target provider strips
-            # it in _normalize_model_for_provider. Hijacking it here would route
-            # `-m anthropic/claude-opus-4.6` away from the configured provider
-            # instead of stripping to `claude-opus-4.6` (regressed the
-            # foreign-provider-prefix incident guard).
+            # A VENDOR namespace (`anthropic/…`, `openai/…`, `deepseek/…`) is a model-id prefix, not a provider switch
+            # — the target provider strips it in _normalize_model_for_provider. Hijacking it here would route `-m
+            # anthropic/claude-opus-4.6` away from the configured provider instead of stripping to `claude-opus-4.6`
+            # (regressed the foreign-provider-prefix incident guard).
             head = raw.split("/", 1)[0].split(":", 1)[0].strip().lower()
             if is_known_vendor_namespace(head):
                 return None, raw_model
@@ -1466,6 +1454,8 @@ def _apply_direct_alias_endpoint(st: _Switch, da: DirectAlias) -> None:
             req, explicit = direct_alias_runtime_request(da)
             alias_runtime = resolve_runtime_provider(
                 requested=req, explicit_api_key=explicit, explicit_base_url=da.base_url, target_model=st.new_model)
+        except LoopbackLaneRefused:
+            raise
         except Exception:
             alias_runtime = {}
         st.base_url = alias_runtime.get("base_url", "") or da.base_url
@@ -1563,7 +1553,7 @@ def _route_explicit_provider(st: _Switch) -> Optional[ModelSwitchResult]:
     endpoint when none was typed, then resolve the alias on the TARGET provider."""
     pdef = resolve_provider_full(st.explicit_provider, st.user_providers, st.custom_providers)
     if pdef is None and st.explicit_provider.strip().lower() == "custom":
-        pdef = _bare_custom_provider_def(st.current_base_url)
+        pdef = bare_custom_provider_def(st.current_base_url)
     if pdef is None:
         return st.fail(_unknown_provider_message(st.explicit_provider))
 
@@ -1583,6 +1573,7 @@ def _route_explicit_provider(st: _Switch) -> Optional[ModelSwitchResult]:
                 f"Provider '{pdef.name}' has no base URL configured. "
                 f"Specify a model: /model <model-name> --provider {st.explicit_provider}")
         from hermes_cli.runtime_provider import _auto_detect_local_model
+        require_loopback_lane(pdef.base_url, st.target_provider)
         st.new_model = _auto_detect_local_model(pdef.base_url)
         if not st.new_model:
             return st.fail_on_target(
@@ -1793,6 +1784,8 @@ def _creds_for_switched_provider(st: _Switch) -> Optional[ModelSwitchResult]:
             # the resolver read from disk belongs to the previous host, so this one is probed keyless.
             moved = not ukey and _saved_entry_on_other_origin(entry_name, user_pdef.base_url)
             st.api_key, st.base_url = "" if moved else st.api_key or ukey, st.base_url or user_pdef.base_url
+        except LoopbackLaneRefused:  # never this fallback: it keeps the refused URL and its key for the /models probe
+            raise
         except Exception:
             st.api_key, st.base_url, st.api_mode = ukey, user_pdef.base_url, ""
         # The entry's own headers, not the resolver's: it reads the on-disk copy, which an unsaved
@@ -1807,8 +1800,12 @@ def _creds_for_switched_provider(st: _Switch) -> Optional[ModelSwitchResult]:
         # the session endpoint is kept in all three cases.
         key, url = st.current_api_key, st.current_base_url
         if st.current_provider != "custom":
-            with suppress(Exception):
+            try:
                 st.resolve_runtime(requested="custom")
+            except LoopbackLaneRefused:
+                raise
+            except Exception:  # health: allow BLE001 -- nothing configured: the session endpoint is kept, as above
+                logger.debug("bare custom did not resolve", exc_info=True)
             if st.base_url and not _fell_back_to_openrouter_default(st):
                 key, url = st.api_key, st.base_url
         st.api_key, st.base_url = key, url
@@ -1825,6 +1822,8 @@ def _creds_for_switched_provider(st: _Switch) -> Optional[ModelSwitchResult]:
         alias_url = da.base_url if da is not None and _resolves_to_custom(st.target_provider) else None
         try:
             st.resolve_runtime(requested=st.target_provider, explicit_base_url=alias_url or None)
+        except LoopbackLaneRefused:  # a base URL to change, not a login to add
+            raise
         except Exception as e:
             if st.target_provider.strip().lower() in LLAMACPP_ALIASES:
                 # A local-runtime alias has no credential to add: the seam's own message ("server
@@ -1866,6 +1865,8 @@ def _creds_for_current_provider(st: _Switch) -> None:
     else:
         try:
             st.resolve_runtime(requested=st.current_provider)
+        except LoopbackLaneRefused:
+            raise
         except Exception:
             pass
         # Bare ``custom``/``local`` sessions whose base_url is session-only (not a trusted config
@@ -1959,6 +1960,8 @@ def _resolve_switch_credentials(st: _Switch) -> Optional[ModelSwitchResult]:
     if mandated_mode is not None and st.api_mode != "codex_app_server":
         st.api_mode = mandated_mode
     st.api_mode = st.api_mode or determine_api_mode(st.target_provider, st.base_url, allow_network=st.probe_catalog)
+    if st.base_url:  # whichever branch or alias set it, before the validation step sends the key to it
+        require_loopback_lane(st.base_url, st.target_provider)
     return None
 
 
@@ -2065,14 +2068,8 @@ def _refuse_unknown_slash_prefix(st: _Switch) -> Optional[ModelSwitchResult]:
 
 
 def _opencode_api_mode(provider: str, model: str, api_key: str) -> str:
-    # Re-derive api_mode from the effective model rather than the persisted api_mode: the opencode providers
-    # serve both anthropic_messages and chat_completions models, so the previous session's mode must not
-    # leak across /model switches. Refs #16878.
-    # opencode-zen/go must always re-derive api_mode from the target model (not the stale persisted
-    # api_mode), because the same provider serves both anthropic_messages (e.g. minimax-m2.7) and
-    # chat_completions (e.g. deepseek-v4-flash) and switching models via /model would otherwise carry the
-    # previous mode forward, stripping /v1 from base_url for chat_completions models and 404'ing. Refs
-    # #16878.
+    # Never the persisted api_mode: one provider serves anthropic_messages (minimax-m2.7) and chat_completions
+    # (deepseek-v4-flash) models, and the old mode would strip /v1 from base_url and 404 (#16878).
     from hermes_cli.models import opencode_model_api_mode
     return opencode_model_api_mode(provider, model)
 
@@ -2215,10 +2212,13 @@ def switch_model(
                 st.unknown_slash_prefix = _head
 
     route = _route_explicit_provider if st.explicit_provider else _route_from_model_input
-    for step in (route, _resolve_switch_credentials, _validate_switch, _refuse_unknown_slash_prefix):
-        fail = step(st)
-        if fail is not None:
-            return fail
+    try:
+        for step in (route, _resolve_switch_credentials, _validate_switch, _refuse_unknown_slash_prefix):
+            fail = step(st)
+            if fail is not None:
+                return fail
+    except LoopbackLaneRefused as exc:
+        return st.fail_on_target(str(exc))
     return _build_switch_result(st)
 
 

@@ -308,11 +308,13 @@ def _should_probe_ollama_vision(provider: str, base_url: str, api_key: str | Pro
     if not base_url:
         return False
     try:
+        from agent.fork_ext.relay_headers import naming_route
         from agent.model_metadata import detect_local_server_type
         from agent.process_transport import is_local_server
 
         # Forward the key: an unauthorized probe can never produce a positive verdict.
-        return is_local_server(base_url, provider) and detect_local_server_type(base_url, api_key=api_key) == "ollama"
+        with naming_route(provider, base_url=base_url):
+            return is_local_server(base_url, provider) and detect_local_server_type(base_url, api_key=api_key) == "ollama"
     except Exception:
         return False
 

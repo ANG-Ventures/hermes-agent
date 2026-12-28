@@ -215,17 +215,31 @@ def _probe_anthropic() -> ProbeResult:
         headers = {"anthropic-version": "2023-06-01", **({"Authorization": f"Bearer {key}", "anthropic-beta": ",".join(_COMMON_BETAS + _OAUTH_ONLY_BETAS)}
                                                          if is_oauth else {"x-api-key": key})}
         url = "https://api.anthropic.com/v1/models"
-        r = httpx.get(url, headers=headers, timeout=10)
+        r = httpx.get(url, headers=headers, timeout=10)  # lane-door: ok -- api.anthropic.com
         # OAuth subscriptions without 1M context reject with 400 "long context beta is not yet available";
         # retry once with that beta stripped so doctor doesn't falsely report Anthropic as unreachable.
         if is_oauth and r.status_code == 400 and "long context beta" in r.text.lower() and "not yet available" in r.text.lower():
             headers["anthropic-beta"] = ",".join([b for b in _COMMON_BETAS if b != _CONTEXT_1M_BETA] + list(_OAUTH_ONLY_BETAS))
-            r = httpx.get(url, headers=headers, timeout=10)
+            r = httpx.get(url, headers=headers, timeout=10)  # lane-door: ok -- api.anthropic.com
     except Exception as e:
         return _row(name, "warn", f"({e})")
     return _row(name, *{200: ("ok",), 401: ("fail", "(invalid API key)")}.get(r.status_code, ("warn", "(couldn't verify)")))
 
 
+def _naming_its_profile(check):
+    """Name a row's route to the lane guard. A row carries the profile's display name; a static row has no profile, so
+    it is known by its address."""
+    @functools.wraps(check)
+    def named(pname, *row):
+        from agent.fork_ext.relay_headers import naming_route
+        from providers import list_providers
+        profile = next((p.name for p in list_providers() if pname in (getattr(p, "display_name", ""), p.name)), None)
+        with naming_route(profile):
+            return check(pname, *row)
+    return named
+
+
+@_naming_its_profile
 def _probe_apikey_provider(pname, env_vars, default_url, base_env, supports_health_check) -> ProbeResult:
     key = next((k for k in (os.getenv(ev, "") for ev in env_vars) if k), "")
     if not key:
@@ -235,6 +249,7 @@ def _probe_apikey_provider(pname, env_vars, default_url, base_env, supports_heal
         return _row(pname, "ok", "(key configured)", label=label)
     try:
         import httpx
+        from agent.fork_ext import lane_door
         base, url, headers = _apikey_request(key, base_env, default_url)
         if base.rstrip("/").endswith("/anthropic"):
             # Anthropic-only gateway (no OpenAI-compat sibling, so no /models): probe the route the runtime uses.
@@ -244,7 +259,7 @@ def _probe_apikey_provider(pname, env_vars, default_url, base_env, supports_heal
             if r.status_code == 403:
                 return _row(pname, "fail", "(access denied)", [f"Check {env_vars[0]} in .env"], label=label)
         else:
-            r = httpx.get(url, headers=headers, timeout=10)
+            r = lane_door.get(url, headers=headers, timeout=10)
         if pname == "Alibaba/DashScope" and not base and r.status_code == 401:
             r = httpx.get("https://dashscope.aliyuncs.com/compatible-mode/v1/models", headers=headers, timeout=10)
     except Exception as e:
@@ -258,8 +273,8 @@ def _anthropic_messages_probe(base: str, key: str):
     """POST ``<base>/v1/messages`` with ``max_tokens=1`` exactly as the Anthropic adapter would: same
     auth family (Bearer for Azure Foundry, else x-api-key) and the same ``api-version`` query. Azure
     Foundry's ``/anthropic`` route 404s on ``GET /models`` even when chat works (#66756)."""
-    import httpx
     from agent.anthropic_adapter import _base_client_kwargs
+    from agent.fork_ext import lane_door
     from agent.anthropic_endpoints import _requires_bearer_auth
     normalized, kwargs = _base_client_kwargs(base, None)
     auth = {"Authorization": f"Bearer {key}"} if _requires_bearer_auth(normalized) else {"x-api-key": key}
@@ -270,7 +285,7 @@ def _anthropic_messages_probe(base: str, key: str):
     headers.update(get_custom_provider_extra_headers(base))
     model = str(_model_cfg().get("default") or "").strip() or "claude-sonnet-4-5"
     body = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]}
-    return httpx.post(normalized + "/v1/messages", headers=headers, params=kwargs.get("default_query"), json=body, timeout=10)
+    return lane_door.post(normalized + "/v1/messages", headers=headers, params=kwargs.get("default_query"), json=body, timeout=10)
 
 
 def _model_cfg() -> dict:
@@ -311,6 +326,8 @@ def _apikey_request(key: str, base_env, default_url) -> tuple:
     if base_url_host_matches(base, "api.kimi.com") and base.rstrip("/").endswith("/coding"):
         base = base.rstrip("/") + "/v1"
     url = (base.rstrip("/") + "/models") if base else default_url
+    from agent.fork_ext.relay_headers import require_loopback_lane
+    require_loopback_lane(url)
     headers = {"Authorization": f"Bearer {key}", "User-Agent": hermes_user_agent()}
     if base_url_host_matches(base, "api.kimi.com"):
         headers["User-Agent"] = "claude-code/0.1.0"

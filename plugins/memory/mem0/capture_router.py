@@ -443,8 +443,9 @@ class BridgeExtractor:
     @staticmethod
     def _default_http(url: str, body: bytes, headers: Dict[str, str], timeout: float) -> str:
         require_model_endpoint(url, "capture call")
+        from agent.fork_ext import lane_door
         req = urllib.request.Request(url, data=body, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with lane_door.urlopen(req, timeout=timeout) as r:
             return r.read().decode("utf-8")
 
     def _call(self, url: str, secret_ref: str, model: str, system_prompt: str,

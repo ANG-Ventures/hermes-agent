@@ -722,7 +722,7 @@ def eligibility_url(base_url: str, *, model: str, session: Optional[str] = None,
 def fetch_eligibility(base_url: str, *, model: str, session: Optional[str] = None,
                       user: Optional[str] = None,
                       timeout: float = ELIGIBILITY_TIMEOUT_S,
-                      opener: Callable[..., Any] = urllib.request.urlopen) -> Optional[Eligibility]:
+                      opener: Callable[..., Any] = urllib.request.urlopen) -> Optional[Eligibility]:  # lane-door: ok -- no key
     """One GET, 500 ms timeout. Unreachable / error -> None (fail closed)."""
     try:
         with opener(eligibility_url(base_url, model=model, session=session, user=user),

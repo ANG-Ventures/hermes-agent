@@ -1,0 +1,94 @@
+"""THE door: every credentialed request that may go to a relay lane gets its client, opener or SDK object here (t_2ec276a6).
+
+A loopback-only relay lane's caller key never leaves this machine. ``relay_headers.require_loopback_lane`` decides whether
+a route is such a lane; this module is what a call site uses instead of httpx, urllib or an SDK constructor, so the
+decision and the transport cannot come apart. For a lane, what comes back ignores the environment's proxies, follows no
+redirect and connects to 127.0.0.1 or ::1 only; a lane whose URL is on another host raises
+:class:`~agent.fork_ext.relay_headers.LoopbackLaneRefused` before anything is built. For every other route it is the
+ordinary client with the caller's own arguments.
+
+A plugin imports this module, never ``relay_headers`` (it is in ``hermes_cli/data/plugin_api.json``).
+
+Pass ``provider`` when the call site knows the route's name. Code that is handed only a URL is named by the
+``naming_route`` its caller opened, else by the address. ``scripts/check_lane_door.py`` fails on a call site in the
+provider packages that builds its transport another way.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from agent.fork_ext import relay_headers as rh
+from agent.fork_ext.relay_headers import LoopbackLaneRefused, require_loopback_lane  # noqa: F401 -- a plugin's import
+
+
+def http_client(url: Any, provider: Any = None, *, async_mode: bool = False, **kwargs: Any) -> Any:
+    """``httpx.Client(**kwargs)`` (or the async one) for requests to ``url``."""
+    import httpx
+
+    cls = httpx.AsyncClient if async_mode else httpx.Client
+    if not rh.require_loopback_lane(url, provider):
+        return cls(**kwargs)
+    from agent.fork_ext.loopback_transport import pin_to_loopback
+
+    return pin_to_loopback(cls(**{**kwargs, "trust_env": False, "follow_redirects": False}))
+
+
+def _send(method: str, url: str, provider: Any, kwargs: dict[str, Any]) -> Any:
+    import httpx
+
+    if not rh.require_loopback_lane(url, provider):
+        return getattr(httpx, method)(url, **kwargs)
+    of_client = {name: kwargs.pop(name) for name in ("timeout", "verify") if name in kwargs}
+    kwargs.pop("follow_redirects", None)
+    with http_client(url, provider, **of_client) as client:
+        return client.request(method.upper(), url, **kwargs)
+
+
+def get(url: str, provider: Any = None, **kwargs: Any) -> Any:
+    """``httpx.get``."""
+    return _send("get", url, provider, kwargs)
+
+
+def post(url: str, provider: Any = None, **kwargs: Any) -> Any:
+    """``httpx.post``."""
+    return _send("post", url, provider, kwargs)
+
+
+def urlopen(request: Any, provider: Any = None, *, timeout: float, ssl_context: Any = None) -> Any:
+    """``urllib_security.open_credentialed_url``: that opener keeps its own proxy and redirect policy for every other
+    endpoint. A lane's request never meets it, nor an opener the application installed."""
+    if rh.require_loopback_lane(request.full_url, provider):
+        from agent.fork_ext.loopback_transport import loopback_opener
+
+        return loopback_opener(ssl_context).open(request, timeout=timeout)
+    from hermes_cli import urllib_security
+
+    tls = {} if ssl_context is None else {"ssl_context": ssl_context}
+    return urllib_security.open_credentialed_url(request, timeout=timeout, **tls)
+
+
+def openai_http_client(url: Any, provider: Any = None, **kwargs: Any) -> Any:
+    """The keepalive ``http_client`` an OpenAI-wire SDK client for ``url`` is given; None where the SDK's own default is
+    to be used, which a lane never is. ``kwargs`` are ``build_keepalive_http_client``'s."""
+    if lane := rh.require_loopback_lane(url, provider):
+        try:
+            return rh.loopback_openai_http_client(lane, url, **kwargs)
+        except (ImportError, AttributeError) as exc:   # a version-skewed install: callers read these as "use the default"
+            raise RuntimeError(f"{lane}: could not build a direct HTTP client for its relay") from exc
+    from agent.process_bootstrap import build_keepalive_http_client
+
+    return build_keepalive_http_client(str(url or ""), **kwargs)
+
+
+def sdk_client(sdk_class: Any, /, provider: Any = None, requested_provider: Any = None, **kwargs: Any) -> Any:
+    """``sdk_class(**kwargs)``: the one place an OpenAI or Anthropic SDK client is constructed. The last check: a lane's
+    client must have been given an HTTP client of this door, whoever built its arguments."""
+    key = kwargs.get("api_key") or kwargs.get("auth_token")
+    lane = rh.require_loopback_lane(kwargs.get("base_url"), provider, requested_provider, api_key=key) \
+        if kwargs.get("base_url") else ""
+    if lane:
+        from agent.fork_ext.loopback_transport import is_pinned
+
+        if not is_pinned(kwargs.get("http_client")):
+            raise RuntimeError(f"{lane}: its client was not built for the relay on this machine; nothing was sent")
+    return sdk_class(**kwargs)

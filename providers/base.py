@@ -809,8 +809,14 @@ class ProviderProfile:
         import json
         import urllib.request
 
-        from hermes_cli.urllib_security import open_credentialed_url
+        from agent.fork_ext import lane_door
+        from agent.fork_ext.relay_headers import require_loopback_lane
 
+        try:
+            require_loopback_lane(url, self.name)
+        except ValueError as exc:
+            logger.warning("fetch_models(%s): %s", self.name, exc)
+            return None
         req = urllib.request.Request(url)
         if api_key:
             req.add_header("Authorization", f"Bearer {api_key}")
@@ -823,7 +829,7 @@ class ProviderProfile:
             req.add_header(k, v)
 
         try:
-            with open_credentialed_url(req, timeout=timeout) as resp:
+            with lane_door.urlopen(req, self.name, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode())
             items = data if isinstance(data, list) else data.get("data", [])
             from hermes_cli.chat_catalog import chat_catalog_ids

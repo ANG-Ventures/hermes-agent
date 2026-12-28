@@ -233,6 +233,12 @@ def probe_ollama_local_models(
     root = _root_for_ollama_native_api(base_url or _get_ollama_base_url())
     if not root:
         return None
+    from agent.fork_ext.relay_headers import LoopbackLaneRefused, require_loopback_lane
+    try:
+        require_loopback_lane(root)
+    except LoopbackLaneRefused as exc:  # not cached: an entry under its own name may dial this address
+        logger.debug("Ollama probe: %s", exc)
+        return None
     cache_key = _ollama_probe_cache_key(root, headers)
     failure_key = f"{cache_key}|timeout:{float(timeout):.3f}"
     cached = _OLLAMA_LOCAL_MODELS_CACHE.get(cache_key)
@@ -592,7 +598,7 @@ def ollama_model_supports_thinking(
     """Tri-state: True if an Ollama (Cloud or local) model advertises ``thinking`` in native
     ``/api/show`` ``capabilities`` (authoritative; OpenAI-compat ``/v1/models`` omits it), False
     when the probe succeeded without it, None when it failed (caller treats as "don't emit")."""
-    import httpx
+    from agent.fork_ext import lane_door
 
     server_url = (base_url or "").strip().rstrip("/")
     server_url = server_url.removesuffix("/v1")
@@ -603,7 +609,7 @@ def ollama_model_supports_thinking(
     from agent.command_token_source import materialize_probe_api_key
     token = materialize_probe_api_key(api_key)
     try:
-        with httpx.Client(timeout=timeout, headers={"Authorization": f"Bearer {token}"} if token else {}) as client:
+        with lane_door.http_client(server_url, timeout=timeout, headers={"Authorization": f"Bearer {token}"} if token else {}) as client:
             resp = client.post(f"{server_url}/api/show", json={"name": bare_model})
             if resp.status_code != 200:
                 return None

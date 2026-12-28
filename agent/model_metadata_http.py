@@ -70,18 +70,24 @@ def resolve_verify(base_url: str = ""):
     )
 
 
-def lane_client_policy(base_url: str) -> dict:
-    """``httpx.Client`` kwargs for a probe of *base_url*: gemini-elr is dialed directly, since a probe carries
-    its caller key. ``{}`` (the environment's proxy policy) for every other endpoint."""
-    from agent.fork_ext.relay_headers import gemini_elr_lane
+def names_its_route(lookup):
+    """``get_model_context_length`` with its route named to the lane guard: the probes below it are given only a URL."""
+    @functools.wraps(lookup)
+    def named(model, base_url="", api_key="", config_context_length=None, provider="", custom_providers=None,
+              requested_provider=""):
+        from agent.fork_ext.relay_headers import naming_route
 
-    return {"trust_env": False, "follow_redirects": False} if gemini_elr_lane(base_url) else {}
+        with naming_route(provider, requested_provider, base_url):
+            return lookup(model, base_url, api_key, config_context_length, provider, custom_providers, requested_provider)
+
+    return named
 
 
 @contextmanager
 def stream(url: str, *, headers=None, params=None, timeout=10.0, verify=None):
     import httpx
     from agent.deadline import DeadlineExpired, run_bounded_sync
+    from agent.fork_ext import lane_door
     from hermes_cli.urllib_security import url_origin
 
     origin = url_origin(url)
@@ -103,11 +109,12 @@ def stream(url: str, *, headers=None, params=None, timeout=10.0, verify=None):
     if isinstance(timeout, tuple):
         connect, read = timeout
         timeout = httpx.Timeout(read, connect=connect)
-    with httpx.Client(
+    with lane_door.http_client(
+        url,
         verify=resolve_verify() if verify is None else verify,
         timeout=timeout,
+        follow_redirects=True,
         event_hooks={"request": [scope_credentials]},
-        **{"follow_redirects": True, **lane_client_policy(url)},
     ) as client:
         def fetch():
             response = client.send(client.build_request("GET", url, headers=headers, params=params), stream=True)

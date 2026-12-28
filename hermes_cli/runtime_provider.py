@@ -648,10 +648,10 @@ def _auto_detect_local_model(base_url: str) -> str:
     if not base_url:
         return ""
     try:
-        import requests
+        from agent.fork_ext import lane_door
         url = base_url.rstrip("/")
-        resp = requests.get((url if url.endswith("/v1") else url + "/v1") + "/models", timeout=(2, 3))
-        if resp.ok:
+        resp = lane_door.get((url if url.endswith("/v1") else url + "/v1") + "/models", timeout=3, follow_redirects=True)
+        if resp.is_success:
             models = resp.json().get("data", [])
             if len(models) == 1 and models[0].get("id", ""):
                 return models[0]["id"]
