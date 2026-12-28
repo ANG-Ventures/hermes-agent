@@ -239,6 +239,14 @@ def test_passive_is_not_a_turn(rig, monkeypatch):
     assert rig.states() == [("delivered",)]
 
 
+def test_structured_board_overrides_rendered_claim():
+    from gateway import kanban_wake_freshness as fresh
+    text = ("[obligations] card t_aaa has 1 open decision(s); claim one to hold it:\n"
+            "- ob_abc (open): choose\n  claim: hermes kanban --board default obligation claim ob_abc")
+    _, meta = fresh.obligation_wake(text, board="ops", detail=dict(card_id="t_aaa", obligation_ids=["ob_abc"]))
+    assert [row["board"] for row in meta[fresh.OBLIGATION_META_KEY]["rows"]] == ["ops"]
+
+
 def test_structured_control_preserves_claim_rows():
     from gateway import kanban_wake_freshness as fresh
     ids = ["ob_abc", "ob_def"]

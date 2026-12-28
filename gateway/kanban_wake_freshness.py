@@ -48,6 +48,7 @@ def obligation_wake(text: str, *, now: Optional[float] = None, detail=None, boar
         tagged, parsed = obligation_wake(text, now=now)
         meta = parsed.get(OBLIGATION_META_KEY)
         if (meta and meta["task_id"] == detail["card_id"]
+                and all(r["board"] == (board or "default") for r in meta["rows"])
                 and {r["id"] for r in meta["rows"]} == set(detail["obligation_ids"])):
             return tagged, parsed
         return text, {OBLIGATION_META_KEY: {
