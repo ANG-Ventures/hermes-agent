@@ -1197,6 +1197,17 @@ def claim_unseen_events_for_sub(
                 return cursor, cursor, []
             recipient = wake.get("recipient")
             if recipient:
+                for alias in wake.get("aliases", ()):
+                    # Keep the original receipt and attempt count unless the
+                    # survivor already has this cause. Preserve the id, generation
+                    # and lease so an in-flight holder can still settle its claim.
+                    for old in wakes.open_for(conn, recipient=alias, task_id=task_id):
+                        if old.state == "deferred":
+                            continue
+                        moved = conn.execute("UPDATE OR IGNORE owed_wakes SET recipient=? WHERE id=?",
+                                             (recipient, old.id))
+                        if not moved.rowcount and not (old.state == "claimed" and old.claim_expires > time.time()):
+                            wakes.settle(conn, old.id, expected_gen=old.gen, state="dropped", outcome="merged duplicate")
                 for ev in events:
                     if ev.kind in wake["kinds"]:
                         wakes.owe(conn, task_id=task_id, cause_event_id=ev.id, recipient=recipient, trigger=ev.kind)
@@ -1237,6 +1248,18 @@ def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=
                 else:
                     waiting = True
             return held, waiting
+        if action == "reconcile":
+            # JSON was fsynced before the defer CAS. Complete that exact transition
+            # after a crash; a newer generation belongs to a different delivery.
+            owned = False
+            for wid, gen, _ in refs:
+                row = conn.execute("SELECT state, gen FROM owed_wakes WHERE task_id=? AND id=?",
+                                   (task_id, wid)).fetchone()
+                if row and tuple(row) == ("claimed", gen - 1):
+                    owned |= wakes.defer(conn, wid, expected_gen=gen - 1, not_before=0, reason="pending")
+                elif row and tuple(row) == ("deferred", gen):
+                    owned = True
+            return owned
         for wid, gen, _ in refs:
             if action == "deferred":
                 wakes.defer(conn, wid, expected_gen=gen, not_before=0, reason=reason)

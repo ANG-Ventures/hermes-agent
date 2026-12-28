@@ -82,7 +82,7 @@ from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
-from hermes_cli.kanban_identity import audit_author, harness_made, harness_of
+from hermes_cli.kanban_identity import ask_once, audit_author, harness_made, harness_of
 from hermes_cli.kanban_run_activity import run_heartbeat_stale
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
@@ -3823,12 +3823,12 @@ class OrchestratorHomeRequired(ValueError):
 # Set by cron/scheduler_script.py on every script-job child (HERMES_CRON_SCRIPT
 # is also set there when the gh shim is installed).
 CRON_JOB_ID_ENV = "HERMES_CRON_JOB_ID"
-# Set by ``kanban.run_slash`` for a ``/kanban`` typed in the CLI or TUI (never
-# the gateway, which is classified first). Not ``HERMES_INTERACTIVE``: agent
-# subprocesses (-q runs, workers) inherit that env flag.
-HAND_TYPED_SLASH: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "kanban_hand_typed_slash", default=False
-)
+from hermes_cli.kanban_slash_surface import FORWARDED_GATEWAY_SLASH, HAND_TYPED_SLASH  # noqa: E402
+
+
+def asked_from_gateway() -> bool:
+    """This call comes from a gateway chat: this process is the gateway, or serves a ``/kanban`` one forwarded."""
+    return _process_is_gateway() or FORWARDED_GATEWAY_SLASH.get()
 
 
 def classify_create_origin() -> str:
@@ -3837,7 +3837,7 @@ def classify_create_origin() -> str:
         return CREATE_ORIGIN_WORKER
     if any((os.environ.get(v) or "").strip() for v in (CRON_JOB_ID_ENV, "HERMES_CRON_SCRIPT")):
         return CREATE_ORIGIN_CRON
-    if _process_is_gateway():
+    if asked_from_gateway():
         return CREATE_ORIGIN_GATEWAY
     if HAND_TYPED_SLASH.get():
         return CREATE_ORIGIN_HAND  # a typed CLI/TUI ``/kanban`` (the TUI slash worker's stdin is a pipe)
@@ -6397,6 +6397,7 @@ def _insert_task_row(conn, fields):
     _kbn.record_home(conn, fields['id'])
 
 
+@ask_once()
 def create_task(
     conn: sqlite3.Connection,
     *,
@@ -6579,13 +6580,12 @@ def create_task(
     validate_route_provider(model_override, provider_override, pin_sub_reason=pin_sub_reason)
     model_override, provider_override = resolved
     validate_route_provider(model_override, provider_override, pin_sub_reason=pin_sub_reason)
-    from hermes_cli.model_policy import personal_seat_pin_reason_error
+    from hermes_cli.model_policy import (
+        personal_seat_pin_reason_error, require_flagship_authority, validate_worker_model)
 
     seat_error = personal_seat_pin_reason_error(model_override, provider_override, pin_sub_reason)
     if seat_error:
         raise ValueError(seat_error)
-    from hermes_cli.model_policy import require_flagship_authority, validate_worker_model
-
     # Flagship authority is judged ONCE, here, before any write (t_9e7ba884).
     flagship_override_author, _raw_flagship_reason = require_flagship_authority(
         flagship_override_reason, flagship_override_author,

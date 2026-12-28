@@ -420,24 +420,41 @@ def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> Any:
                 conn.close()
 
 
-def _wake_plan(sub: dict) -> dict:
-    from hermes_cli import conversations, record_switch
+def _wake_mode(sub):
+    from hermes_cli import record_switch
 
-    cid = sub.get("conversation_id")
-    if not cid or sub.get("delivery_mode") not in _kbn().NOTIFY_WAKE_MODES:
-        return {}
-    mode = record_switch.mode("owed_wakes")
+    if sub.get("conversation_id") and sub.get("delivery_mode") in _kbn().NOTIFY_WAKE_MODES:
+        return record_switch.mode("owed_wakes")
+    return "off"
+
+
+def _wake_candidates(conn, sub, mode):
+    from hermes_cli import kanban_wakes
+
+    if mode != "on":
+        return []
+    return sorted({r.recipient for r in kanban_wakes.open_for(conn, task_id=sub["task_id"])
+                   if r.state != "deferred"})
+
+
+def _wake_plan(sub, mode, candidates):
+    # Only the gateway owns conversations. Resolve both the subscription and
+    # outstanding recipients before the board takes its writer lock.
+    from hermes_cli import conversations
+
     if mode == "off":
         return {}
+    cid = sub["conversation_id"]
     chat = conversations.get(cid)
     plan = dict(mode=mode, original=cid, delivery_mode=sub["delivery_mode"], kinds=_WAKE_KINDS)
     if chat and chat.state == "live":
         plan.update(recipient=chat.conversation_id, key=chat.session_key, sid=chat.current_session_id)
+        plan["aliases"] = [c for c in candidates if c != chat.conversation_id and
+                           (target := conversations.get(c)) and target.conversation_id == chat.conversation_id]
     return plan
 
 
-def _claim_batch(conn, sub, how):
-    wake = _wake_plan(sub)
+def _claim_batch(conn, sub, how, wake):
     result = _kbn().claim_unseen_events_for_sub(
         conn, **_sub_key(sub), kinds=TERMINAL_KINDS, **how, **({"wake": wake} if wake else {}))
     return (*result, wake)
@@ -482,15 +499,8 @@ async def finish_wakes(d, action, ids=None, reason=None):
 
 async def finish_pending(row, action):
     if row.get("wake_refs"):
-        await asyncio.to_thread(sub_op, row["board"], "notifier_wakes", row["sub"], action=action,
-                                refs=row["wake_refs"])
-
-
-def _has_wake_debt(conn, sub):
-    from hermes_cli import kanban_wakes, record_switch
-
-    return (sub.get("conversation_id") and record_switch.mode("owed_wakes") == "on"
-            and any(r.state != "deferred" for r in kanban_wakes.open_for(conn, task_id=sub["task_id"])))
+        return await asyncio.to_thread(sub_op, row["board"], "notifier_wakes", row["sub"], action=action,
+                                       refs=row["wake_refs"])
 
 
 def _has_news(conn: Any, sub: dict) -> bool:
@@ -510,8 +520,11 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> lis
                     _kbn().purge_stale_done_notify_subs(conn, max_age_days=gc_days)
                 for sub in _kbn().list_notify_subs(conn, notifier_profiles=set(profiles), include_unowned=include_unowned):
                     news = _has_news(conn, sub)
-                    if news or sub.get("open_claim") or _has_wake_debt(conn, sub):
-                        out.append({"board": slug, "sub": sub, "news": news})
+                    mode = _wake_mode(sub)
+                    candidates = _wake_candidates(conn, sub, mode)
+                    if news or sub.get("open_claim") or candidates:
+                        out.append({"board": slug, "sub": sub, "news": news,
+                                    "wake_mode": mode, "candidates": candidates})
     return out
 
 
@@ -532,12 +545,10 @@ def home_claim(items: list) -> list[dict]:
             sub = next((s for s in _kbn().list_notify_subs(conns[board], item["task_id"]) if _sub_key(s) == key), None)
             if not sub:
                 continue
-            from hermes_cli.conversations import ConversationStoreUnavailable
-            try:
-                old_cursor, cursor, events, wake = _claim_batch(conns[board], sub, how)
-            except ConversationStoreUnavailable as exc:
-                logger.warning("kanban notifier: keeping %s for conversation retry: %s", sub["task_id"], exc)
-                continue
+            wake = item.get("wake") or {}
+            if wake.get("mode", "off") != _wake_mode(sub):
+                continue  # switch changed, or an old gateway cannot resolve this row
+            old_cursor, cursor, events, wake = _claim_batch(conns[board], sub, how, wake)
             if events:
                 task = kb.get_task(conns[board], item["task_id"])
                 out.append({"i": i, "wake": wake, "old_cursor": old_cursor, "cursor": cursor, "events": [asdict(ev) for ev in events],
@@ -903,8 +914,18 @@ class _Collector:
                               gc_days=self.gc_retention_days if self.gc_due else 0)
             wanted = [{**item, "how": how} for item in pending if self._routable(item["sub"]) and (
                 how := self._claim_how(item["board"], item["sub"], lambda item=item: item["news"])) is not None]
-            claimed = at_home("notify-claim", pointer, items=[
-                {"board": item["board"], **_sub_key(item["sub"]), "how": item["how"]} for item in wanted]) if wanted else []
+            from hermes_cli.conversations import ConversationStoreUnavailable
+            requests, resolved = [], []
+            for item in wanted:
+                try:
+                    wake = _wake_plan(item["sub"], item.get("wake_mode", "off"), item.get("candidates", ()))
+                except ConversationStoreUnavailable as exc:
+                    logger.warning("kanban notifier: keeping %s for conversation retry: %s", item["sub"]["task_id"], exc)
+                    continue
+                requests.append({"board": item["board"], **_sub_key(item["sub"]), "how": item["how"], "wake": wake})
+                resolved.append(item)
+            wanted = resolved
+            claimed = at_home("notify-claim", pointer, items=requests) if requests else []
         except KanbanBoardAway as exc:
             logger.debug("kanban notifier: the board's home did not answer: %s", exc)
             return self.deliveries
@@ -1126,7 +1147,9 @@ class _Collector:
         how = self._claim_how(slug, sub, lambda: _has_news(conn, sub)) if self._routable(sub) else None
         if how is None:
             return None
-        old_cursor, cursor, events, wake = _claim_batch(conn, sub, how)
+        mode = _wake_mode(sub)
+        plan = _wake_plan(sub, mode, _wake_candidates(conn, sub, mode))
+        old_cursor, cursor, events, wake = _claim_batch(conn, sub, how, plan)
         if not events:
             return None
         # The cursor has moved: from here a failure puts it back or delivers with less.

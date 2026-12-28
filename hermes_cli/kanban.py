@@ -56,6 +56,7 @@ from hermes_cli.kanban_parser import (
 )
 from hermes_cli.kanban_pr_freshness import DraftPrError
 from hermes_cli.kanban_branch_base import StaleBaseError
+from hermes_cli import kanban_close_receipts
 from hermes_cli.kanban_open_pr import ClosedUnmergedPrError, RoutedPrOpenError
 from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
@@ -583,7 +584,7 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
     marks = verb_marks(target)
     if not marks:
         return int(handler(args) or 0)
-    want_json, buf = getattr(args, "json", False), io.StringIO()
+    want_json, buf = getattr(args, "json", False) or getattr(args, "as_json", False), io.StringIO()
     with contextlib.redirect_stdout(buf) if want_json else contextlib.nullcontext():
         rc = int(handler(args) or 0)
     targets = [getattr(args, n, None) for n in ("task_id", "parent_id", "child_id")]
@@ -1118,21 +1119,21 @@ def _cmd_create(args: argparse.Namespace) -> int:
         return kvi.refuse("create", "title is empty")
     from hermes_cli import kanban_requires_words as _krw
     unknown_ok = (getattr(args, "requires_unknown_ok", None) or "").strip()
-    if unknown_ok and kb._process_is_gateway():  # operator flag: not from a gateway chat (Prism b882bd7e5b1c)
+    if unknown_ok and kb.asked_from_gateway():  # operator flag: not from a gateway chat (Prism b882bd7e5b1c)
         return _err("kanban create: --requires-unknown-ok is an operator CLI flag; run it from a terminal", 2)
     unknown = _krw.refusal(args.body)
     if unknown and not unknown_ok:
         return _err(f"kanban create: {unknown}", 2)
     from hermes_cli import kanban_studio_browser_pin as _ksbp
     studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
-    if studio_pin_ok and kb._process_is_gateway():  # operator flag, as --requires-unknown-ok
+    if studio_pin_ok and kb.asked_from_gateway():  # operator flag, as --requires-unknown-ok
         return _err("kanban create: --studio-pin-ok is an operator CLI flag; run it from a terminal", 2)
     studio_pin = _ksbp.refusal(args.body)
     if studio_pin and not studio_pin_ok:
         return _err(f"kanban create: {studio_pin}", 2)
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
-    if retired_ok and (kb._process_is_gateway() or WEB_CHAT_SURFACE.get()
+    if retired_ok and (kb.asked_from_gateway() or WEB_CHAT_SURFACE.get()
                         or (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0")):  # operator flag; not gateway/web chat
         return _err("kanban create: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
     retired = _krr.refusal(args.body)
@@ -3812,15 +3813,14 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     no_receipt = False
     with kbc.connect_closing() as conn:
         for tid in ids:
-            # Goal-mode judge gate (mirrors tools/kanban_tools.py). Apply it
-            # to every terminal handoff so request-review cannot bypass the
-            # acceptance contract that protects complete.
-            # A superseded close has no work for the judge to grade; gating it
-            # would push the worker back into exiting silently.
-            gate_err = None if (superseded_by is not None or external is not None) else _goal_gate_error(
-                conn, tid, (summary or args.result or "").strip(), "completion",
-                "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
-                "Provide evidence matching the task's acceptance criteria.")
+            # An operator's close waits for the handback's follow-ups. Then the goal-mode judge gate (mirrors
+            # tools/kanban_tools.py), on every terminal handoff so request-review cannot bypass the acceptance
+            # contract. A superseded close has no work to grade; gating it would make the worker exit silently.
+            gate_err = kanban_close_receipts.refusal(tid, _profile_author()) or (
+                None if (superseded_by is not None or external is not None) else _goal_gate_error(
+                    conn, tid, (summary or args.result or "").strip(), "completion",
+                    "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
+                    "Provide evidence matching the task's acceptance criteria."))
             if gate_err:
                 print(gate_err, file=sys.stderr)
                 failed.append(tid)
@@ -4006,19 +4006,19 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             "--no-boomerang-wake)", 2)
     from hermes_cli import kanban_requires_words as _krw
     unknown_ok = (getattr(args, "requires_unknown_ok", None) or "").strip()
-    if unknown_ok and kb._process_is_gateway():  # operator flag: not from a gateway chat (Prism b882bd7e5b1c)
+    if unknown_ok and kb.asked_from_gateway():  # operator flag: not from a gateway chat (Prism b882bd7e5b1c)
         return _err("kanban edit: --requires-unknown-ok is an operator CLI flag; run it from a terminal", 2)
     unknown = _krw.refusal(body) if body is not None else None
     if unknown and not unknown_ok:
         return _err(f"kanban edit: {unknown}", 2)
     from hermes_cli import kanban_studio_browser_pin as _ksbp
     studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
-    if studio_pin_ok and kb._process_is_gateway():  # operator flag, as on create
+    if studio_pin_ok and kb.asked_from_gateway():  # operator flag, as on create
         return _err("kanban edit: --studio-pin-ok is an operator CLI flag; run it from a terminal", 2)
     studio_pin = _ksbp.refusal(body) if body is not None else None
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
-    if retired_ok and (kb._process_is_gateway() or WEB_CHAT_SURFACE.get()
+    if retired_ok and (kb.asked_from_gateway() or WEB_CHAT_SURFACE.get()
                         or (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0")):  # operator flag, as on create
         return _err("kanban edit: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
     retired = _krr.refusal(body) if body is not None else None

@@ -14,8 +14,6 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
 
-from utils.urls import is_unrouted_base_url
-
 from ..core.artifacts import SessionArtifacts
 from ..core.errors import Conflict
 from ..core.identity import JsonValue, SessionId
@@ -161,6 +159,9 @@ _ROUTE_KEYS = ("provider", "base_url", "api_mode")
 
 
 def _route(members: Mapping[str, JsonValue], *, keep_falsy: bool) -> GatewayRuntime:
+    # Not at load: `persistence` is a neutral import, and `utils` brings ruamel and an old updater's cached module.
+    from utils.urls import is_unrouted_base_url
+
     picked = {
         key: value
         for key in _ROUTE_KEYS

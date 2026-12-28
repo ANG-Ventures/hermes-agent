@@ -11,7 +11,9 @@ Contract:
   * Files are sourced by ``/bin/sh`` in order, with the process's current env
     (profile home and agent marker already set). Missing files are skipped.
   * Only the DIFF is applied: keys the files add, change or unset. Shell
-    bookkeeping (PWD, SHLVL, ``_`` ...) is ignored.
+    bookkeeping (PWD, SHLVL, ``_`` ...) is ignored. So are the launch-only names
+    (``hermes_constants.LAUNCH_ONLY_ENV_KEYS``: which card, which home), as in a
+    ``.env``: each is logged once and never enters the overlay.
   * Fail-open: a timeout, non-zero exit or unreadable output leaves the env
     untouched and logs a warning. Process start never fails because of it.
   * The applied diff is remembered so a spawn site that must NOT carry it
@@ -28,6 +30,9 @@ import os
 import subprocess
 import sys
 from typing import Dict, List, MutableMapping, Optional, Tuple
+
+from hermes_cli.env_loader import _warn_launch_only_key
+from hermes_constants import is_launch_only_env_key
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +58,8 @@ def _inherited_overlay(env: MutableMapping[str, str]) -> Dict[str, Tuple[Optiona
     if not isinstance(raw, dict):
         return {}
     return {str(k): (None if v is None else str(v), env.get(str(k)))
-            for k, v in raw.items() if v is None or isinstance(v, str)}
+            for k, v in raw.items()
+            if (v is None or isinstance(v, str)) and not is_launch_only_env_key(str(k))}
 
 
 def configured_files(cfg: Optional[dict]) -> List[str]:
@@ -140,6 +146,9 @@ def apply_process_env_files(
     target = os.environ if env is None else env
     inherited = _inherited_overlay(target)
     diff = compute_overlay(configured_files(cfg), target)
+    for key in sorted(filter(is_launch_only_env_key, diff)):
+        _warn_launch_only_key("agent.process_env_files", key)
+        del diff[key]
     for key, (_old, new) in diff.items():
         if new is None:
             target.pop(key, None)

@@ -6,6 +6,7 @@ import pytest
 
 from cron import jobs as cj
 from cron import runtime_state as rs
+from tests.cron._kill_rig import _kill_at_every_step
 
 J = "jjjjjjjjjjjj"
 K = "kkkkkkkkkkkk"
@@ -106,6 +107,12 @@ def test_unreadable_pause_raises(store):
             rs.read_records(conn)
 
 
+@pytest.fixture(autouse=True)
+def _env_file_carries_the_settings(monkeypatch):
+    """These tests set the switches with ``setenv``; test_restore_leftovers.py has the ``.env`` rule."""
+    monkeypatch.setattr("cron.env_settings.launch_only_settings", lambda *_: [])
+
+
 @pytest.fixture
 def live(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -188,6 +195,7 @@ os.environ['HERMES_CRON_OVERRIDES'] = 'only'
 cj._save_split_unlocked = lambda *a, **kw: os._exit(31)
 cj.pause_job(sys.argv[2])
 """
+    (live.parent.parent / ".env").write_text("HERMES_CRON_OVERRIDES=only\nHERMES_CRON_DEFINITIONS_ONLY=1\n")
     proc = subprocess.run([sys.executable, "-c", child, str(live.parent.parent), J],
                           stdin=subprocess.DEVNULL, timeout=30)
     assert proc.returncode == 31
@@ -782,69 +790,6 @@ def test_kill_before_the_rename_keeps_runtime_when_no_record_changes(live, tmp_p
 
     seen = _kill_at_every_step(tmp_path, "only", "1", "prune", [], [J], seed, observe)
     assert seen == sorted(seen, reverse=True) and seen.count("old") >= 2 and seen[-1] == "new"
-
-
-_KILL_CHILD = """
-import os, sys
-os.environ['HERMES_HOME'], mode, at = sys.argv[1], sys.argv[2], int(sys.argv[3])
-import json
-from cron import jobs as cj
-from cron import runtime_state as rs
-os.environ['HERMES_CRON_OVERRIDES'] = mode
-step = 0
-def write(fn):
-    def run(*a, **kw):
-        global step
-        out = fn(*a, **kw)
-        step += 1
-        if step == at:
-            os._exit(31)
-        return out
-    return run
-import contextlib
-real = rs.transaction
-@contextlib.contextmanager
-def transaction(cron_dir):
-    with real(cron_dir) as conn:
-        yield conn
-    write(lambda: None)()
-rs.transaction = transaction
-cj.atomic_replace = write(cj.atomic_replace)
-from cron import store_pair as pair
-pair._restore_db = write(pair._restore_db)
-if sys.argv[4] in ("full", "json"):
-    from pathlib import Path
-    home = Path(sys.argv[1])
-    pair.restore(home / "backup", home)
-elif sys.argv[4] == "remove":
-    cj.remove_job(json.loads(sys.argv[6])[0])
-elif sys.argv[4] != "repair":
-    cj.save_jobs(json.loads(sys.argv[5]), replace=True, removed_ids=json.loads(sys.argv[6]),
-                 prune_runtime=sys.argv[4] == "prune")
-else:
-    cj.load_jobs()
-"""
-
-
-def _kill_at_every_step(tmp_path, mode, definitions_only, op, supplied, removed, seed, observe):
-    """``observe`` after a kill behind each committed write of *op*; the last entry is the full run."""
-    import os
-    import subprocess
-    import sys
-    seen = []
-    for step in range(1, 30):
-        home = tmp_path / f"{op}-{step}"
-        seed(home)
-        proc = subprocess.run(
-            [sys.executable, "-c", _KILL_CHILD, str(home), mode, str(step), op, json.dumps(supplied),
-             json.dumps(removed)],
-            stdin=subprocess.DEVNULL, timeout=60, capture_output=True, text=True,
-            env={**os.environ, "HERMES_CRON_DEFINITIONS_ONLY": definitions_only, "HERMES_HOME": str(home)})
-        assert proc.returncode in (0, 31), proc.stderr
-        seen.append(observe(home))
-        if proc.returncode == 0:
-            return seen
-    raise AssertionError("the operation never finished")
 
 
 @pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "1"), ("both", "0")])

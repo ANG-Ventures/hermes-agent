@@ -43,7 +43,7 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
         profile = profile_name_for_home(home)
         payload: dict = {"session_id": primary if primary in ids else ids[0], "reason": reason, "profile": profile}
         if len(ids) > 1:
-            payload["deleted_ids"] = ids
+            payload["deleted_ids"] = list(ids)  # a callback may edit its list; the engine cleanup below reads ours
         if sessions_dir is not None:
             payload["sessions_dir"] = str(sessions_dir)
         rebind = profile is not None and os.path.realpath(home) != os.path.realpath(get_hermes_home())
@@ -51,11 +51,22 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
         token = set_hermes_home_override(home) if rebind else None
         try:
             invoke_hook("on_session_delete", **payload)
+            if reason == "delete":
+                _forget_in_context_engine(ids)
         finally:
             if token is not None:
                 reset_hermes_home_override(token)
     except Exception:
         logger.warning("on_session_delete dispatch failed", exc_info=True)
+
+
+def _forget_in_context_engine(ids: list[str]) -> None:
+    """A chat the user deleted also leaves the context engine's own store. The other reasons keep it there: an archived chat can come back, a repaired one lives on in another profile, and a retention prune only trims ``state.db``."""
+    try:
+        from plugins.context_engine import forget_sessions
+        forget_sessions(ids)
+    except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
+        logger.warning("the context engine still holds the text of %d deleted session(s): %s", len(ids), exc)
 
 
 def remove_session_files(sessions_dir: Optional[Path], session_ids: Sequence[str]) -> None:

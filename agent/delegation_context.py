@@ -16,6 +16,7 @@ from contextvars import ContextVar, Token
 from typing import Callable, Iterator, Mapping, MutableMapping, TypeVar, overload
 
 from agent import execution
+from hermes_constants import DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS
 from hermes_scope import _STATE as _SCOPE_STATE, current_state
 
 _log = logging.getLogger(__name__)
@@ -33,8 +34,6 @@ _DELEGATION_ROOT: ContextVar[str] = ContextVar("hermes_delegation_root", default
 # child session id -> tree root, written by the builder (see register_delegation_root).
 _ROOT_BY_CHILD: dict[str, str] = {}
 _ROOT_BY_CHILD_LOCK = threading.Lock()  # builders of different sessions run at once
-
-DELEGATED_CHILD_ENV_MARKER = "HERMES_DELEGATED_CHILD_CONTEXT"
 
 # Records WHICH process the dispatcher's Kanban grant belongs to. See
 # ``owns_kanban_worker_authority`` — this is the anchor that makes worker
@@ -54,13 +53,6 @@ KANBAN_OWNER_PID_PENDING = "pending"
 KANBAN_DECOMPOSES_ENV = "HERMES_KANBAN_DECOMPOSES"
 # "closed" on a worker started cut down (hermes_cli.kanban_worker_loadout). Reset at every spawn, read by closed_worker().
 KANBAN_LOADOUT_ENV = "HERMES_KANBAN_LOADOUT"
-
-KANBAN_ENV_KEYS: tuple[str, ...] = (
-    "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK",
-    "HERMES_KANBAN_GOAL_MODE", "HERMES_KANBAN_GOAL_MAX_TURNS",
-    # Fork worker identity: exit-status sidecar path and the non-transitive owner pid (#586).
-    "HERMES_KANBAN_EXIT_FILE", KANBAN_OWNER_PID_ENV,
-)
 
 
 _LOGGED_MISMATCHES: set[tuple[str, str, str]] = set()
@@ -411,6 +403,17 @@ def explicit_board_intent_is_pinned() -> bool:
     if os.environ.get(DELEGATED_CHILD_ENV_MARKER):
         return True
     return bool((os.environ.get("HERMES_KANBAN_TASK") or "").strip())
+
+
+def given_with_the_card(name: str) -> bool:
+    """Whether *name* is a ``HERMES_KANBAN_*`` variable this process holds below a card: the dispatcher's board and
+    workspace pins, which no ``.env`` load may replace. (``KANBAN_ENV_KEYS`` never come from a ``.env`` at all.) Without
+    a card these are ordinary settings, and the ``.env`` wins over the shell. Reads the variables only: it runs while
+    the environment is loaded, before any config may be read. Any letter case, as ``is_launch_only_env_key``: on Windows
+    ``hermes_kanban_db=`` sets ``HERMES_KANBAN_DB``."""
+    name = name.upper()
+    return (name.startswith("HERMES_KANBAN_") and name in os.environ
+            and bool(os.environ.get("HERMES_KANBAN_TASK") or os.environ.get(DELEGATED_CHILD_ENV_MARKER)))
 
 
 def owned_kanban_task() -> str:

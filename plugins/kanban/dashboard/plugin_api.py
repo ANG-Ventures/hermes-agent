@@ -35,7 +35,7 @@ from hermes_cli.kanban_identity import safe_comment_provenance
 from hermes_constants import get_hermes_home
 from hermes_cli.web_read_coalescing import coalesced_read
 from hermes_cli import kanban_db_connect as kbc
-from hermes_cli.kanban_coordinator import away as _board_away, board_events, board_route_class
+from hermes_cli.kanban_coordinator import away as _board_away, board_events, board_live, board_route_class
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_db_dispatch as kbd
@@ -51,7 +51,7 @@ log = logging.getLogger(__name__)
 
 # Board routes are answered on the board's home while the board is away; these are about this computer.
 router = APIRouter(route_class=board_route_class(__file__, "/api/plugins/kanban", (
-    "/config", "/model-options", "/profiles", "/workflow", "/orchestration", "/projects", "/estimate", "/boards/import")))
+    "/config", "/model-options", "/profiles", "/workflow", "/orchestration", "/projects", "/estimate", "/boards/import"), not_sent=("/boards/*/export",)))
 
 _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
 
@@ -1961,18 +1961,12 @@ def _ws_board(raw: Optional[str]) -> Optional[str]:
 
 
 def _ws_board_live(normed: Optional[str]) -> Optional[str]:
-    """Require an already-normalised slug to name a *live* board.
-
-    A stale dashboard tab can keep its old board slug around after the board
-    was archived or deleted; the event stream must reject it instead of handing
-    it to ``connect(board=slug)``, which would resurrect an empty board (#43243).
-    Returns ``None`` when the board is unknown/archived.
-    """
-    if not normed or normed == kanban_db.DEFAULT_BOARD:
-        return normed
+    """An already-normalised slug when it names a *live* board, else ``None``. A stale tab can keep the slug of a
+    board that was archived or deleted; handing it to ``connect(board=slug)`` would resurrect an empty board
+    (#43243). With the board away its home is asked (``board_live``), so this can block and can raise."""
     try:
-        return _resolve_board(normed)
-    except HTTPException:
+        return normed if not normed or normed == kanban_db.DEFAULT_BOARD or board_live(normed) else None
+    except ValueError:      # a board.json whose archived flag is neither true nor false: not live
         return None
 
 
@@ -2034,7 +2028,12 @@ async def stream_events(ws: WebSocket):
     # Board is pinned at the handshake; the UI opens a new WS on board change
     # rather than reconciling two cursors mid-stream.
     raw_board = _ws_board(ws.query_params.get("board"))
-    board = _ws_board_live(raw_board)
+    try:
+        board = await asyncio.to_thread(_ws_board_live, raw_board)
+    except RuntimeError as exc:     # KanbanBoardAway: the board's home did not answer, the client tries again
+        log.warning("Kanban event stream: %s", exc)
+        await ws.close(code=http_status.WS_1013_TRY_AGAIN_LATER)
+        return
     if raw_board is not None and board is None:
         # Stale tab: the slug names an archived or deleted board. Close the
         # stream instead of connecting, which would resurrect the board (#43243).

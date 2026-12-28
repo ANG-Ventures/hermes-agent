@@ -200,6 +200,12 @@ class PendingWakes:
             # clock: the owner has been waiting since then.
             "first_seen": float(existing["first_seen"]) if existing else now,
         }
+        if existing and existing.get("wake_refs") and not wake_refs:
+            # A switch rollback must not orphan the recorded part of this batch.
+            row["wake_refs"] = existing["wake_refs"]
+            row["sub"]["conversation_id"] = existing["sub"]["conversation_id"]
+            if "_wake_key" in existing["sub"]:
+                row["session_key"] = row["sub"]["_wake_key"] = existing["sub"]["_wake_key"]
         if wake_refs:
             row["sub"]["conversation_id"] = sub["conversation_id"]
             if "_wake_key" in sub:
@@ -534,6 +540,11 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         sub_profile = row.get("sub_profile") or None
         age = now - float(row.get("first_seen") or now)
         try:
+            if not on and row.get("wake_refs") and not await finish_pending(row, "reconcile"):
+                # On rollback the JSON mirror may already have been settled.
+                state.rows.pop(key, None)
+                dirty = True
+                continue
             if recorded:
                 drop = await asyncio.to_thread(kanban_wakes.gateway_op, "evaluate", row["board"], row=row)
             else:
@@ -589,6 +600,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                     adapter, text=text, session_id=row.get("session_key") or "", source=source,
                     wake_kind=KANBAN,
                     metadata={**wake_meta(sub=kanban_wake_sub(row.get("kinds") or ()), card_id=task_id),
+                              **({"gateway_session_key": sub["_wake_key"]} if "_wake_key" in sub else {}),
                               _fresh.META_KEY: [_fresh.card_entry(
                         row.get("board") or None, task_id, row.get("kinds") or (),
                         row.get("event_ts"), text,

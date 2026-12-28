@@ -642,12 +642,30 @@ def test_a_board_with_a_linear_checkpoint_is_writable_on_the_new_home(hosts, tmp
     assert cp.read(cp._path((b / "kanban.db").resolve())) == witness
 
 
+def test_a_slash_that_names_a_file_here_is_not_sent_to_the_boards_home(hosts, tmp_path):
+    _a, task = _board_on_b_stale_copy_on_a(hosts)
+    note = tmp_path / "note.md"             # one path, both computers (they share this disk): b would open it as its own
+    note.write_text("typed on a")
+    hosts("a")
+    for rest in (f"--board default attach {task} {note}", f"--board default create 'from a file' --assignee alpha --body-file {note}",
+                 f"--board default edit {task} --body-file {note}",
+                 f"--board default request-changes {task} 'fix it' --coverage @{note}"):      # Prism 8237cba17b4a
+        answer = kco.run_slash(rest)
+        assert f"{note} is a file of this computer" in answer and "nothing was sent" in answer, answer
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        assert [t.title for t in kb.list_tasks(conn)] == ["lives on b"] and "typed on a" not in (kb.get_task(conn, task).body or "")
+        assert kb.list_attachments(conn, task) == []
+
+
 def test_only_the_argument_that_names_the_file_is_replaced():
     swap = kco._with_file
     assert swap(["create", "n.md", "--body-file", "n.md"], "--body-file", "n.md", "/t/n.md") == \
         ["create", "n.md", "--body-file", "/t/n.md"]
     assert swap(["complete", "t", "--js=@f", "--result", "@f"], "--json", "@f", "@/t/f") == \
         ["complete", "t", "--js=@/t/f", "--result", "@f"]
+    assert swap(["request-changes", "t", "@f", "--coverage", "@f"], "--coverage", "@f", "@/t/f") == \
+        ["request-changes", "t", "@f", "--coverage", "@/t/f"]
     assert swap(["attach", "t", "r.txt", "--name", "r.txt"], "", "r.txt", "/t/r.txt") == \
         ["attach", "t", "/t/r.txt", "--name", "r.txt"]
 
@@ -665,7 +683,14 @@ def test_a_card_is_created_from_the_old_home_as_it_was_before(hosts, monkeypatch
         (a.parent / home / "profiles" / "alpha" / "config.yaml").write_text("{}\n")
     monkeypatch.setenv("HERMES_SESSION_ID", "20261226_000000_chat")
     monkeypatch.setattr(kt, "_persisted_session_id", lambda sid: sid or None)      # a's state.db has the session
-    made = json.loads(create({"title": "from a chat", "assignee": "alpha", "board": "default"}))
+    from gateway import session_context
+    # the chat the turn runs in, bound as a gateway turn binds it: in this process only, not in its environment
+    session_context.set_session_vars(platform="discord", chat_id="c7", chat_type="dm", thread_id="th1",
+                                     session_id="20261226_000000_chat")
+    try:
+        made = json.loads(create({"title": "from a chat", "assignee": "alpha", "board": "default"}))
+    finally:
+        session_context.reset_session_vars()
     named = json.loads(create({"title": "for another chat", "assignee": "alpha", "board": "default",
                                "session_id": "20261225_000000_other"}))
     monkeypatch.setattr(kt, "_persisted_session_id", lambda sid: None)
@@ -690,6 +715,11 @@ def test_a_card_is_created_from_the_old_home_as_it_was_before(hosts, monkeypatch
     with kbc.connect_closing() as conn:
         assert kb.get_task(conn, made["task_id"]).session_id == "20261226_000000_chat", made
         assert kb.get_task(conn, named["task_id"]).session_id == "20261225_000000_other", named
+        from hermes_cli import kanban_db_notify as kbn
+        # the chat that asked is subscribed, as with the board here; a create from no chat subscribes none
+        assert [(s["platform"], s["chat_id"], s["thread_id"]) for s in kbn.list_notify_subs(conn, made["task_id"])] == \
+            [("discord", "c7", "th1")]
+        assert kbn.list_notify_subs(conn, named["task_id"]) == []
     kco.write_pointer(b, kco.Pointer(kco.AWAY, "c-host", "c", REMOTE_CMD, 2))
     hosts("a")
     assert "not forwarded again" in registry.get_entry("kanban_show").handler({"task_id": task})
@@ -752,6 +782,56 @@ def test_slash_typed_in_a_chat_is_answered_by_the_boards_home(hosts):
     kco.write_pointer(hosts("b"), kco.Pointer(kco.AWAY, "c-host", "c", REMOTE_CMD, 2))
     hosts("a")
     assert "not forwarded again" in kco.run_slash("--board default list")
+
+
+OPERATOR_FLAGS = ("--requires-unknown-ok", "--studio-pin-ok", "--retired-repo-ok")
+
+
+def _cards(hosts, home: str) -> dict:
+    hosts(home)
+    with kbc.connect_closing() as conn:
+        return {t.title: t for t in kb.list_tasks(conn)}
+
+
+def test_a_chat_cannot_pass_operator_flags_through_the_boards_home(hosts, monkeypatch):
+    from hermes_cli import kanban
+    _a, task = _board_on_b_stale_copy_on_a(hosts)
+    hosts("a")
+    typed = {flag: f"--board default create 'chat {flag}' --assignee alpha {flag} why" for flag in OPERATOR_FLAGS}
+    edits = {flag: f"--board default edit {task} --body changed {flag} why" for flag in OPERATOR_FLAGS}
+    # a terminal on a: the operator's flags are the operator's
+    assert "operator CLI flag" not in kco.run_slash("--board default create 'terminal' --assignee alpha --retired-repo-ok why")
+
+    with monkeypatch.context() as gateway:      # its own context: undoing the fixture's would end the two hosts
+        gateway.setattr(kb, "_process_is_gateway", lambda: True)        # a is the running gateway; b's process is not
+        for flag in OPERATOR_FLAGS:
+            for verb, rest in (("create", typed[flag]), ("edit", edits[flag])):
+                assert f"kanban {verb}: {flag} is an operator CLI flag" in kco.run_slash(rest, chat_admin=False), rest
+        made = kco.run_slash("--board default create 'from the chat' --assignee alpha", session_id="sess-a",
+                             chat_admin=False)
+    assert kco.away() is not None                                       # still a, with the board on b
+
+    token = kanban.WEB_CHAT_SURFACE.set(True)                           # the browser web chat on a
+    try:
+        assert "kanban create: --retired-repo-ok is an operator CLI flag" in kco.run_slash(typed["--retired-repo-ok"])
+        assert "kanban edit: --retired-repo-ok is an operator CLI flag" in kco.run_slash(edits["--retired-repo-ok"])
+    finally:
+        kanban.WEB_CHAT_SURFACE.reset(token)
+
+    cards = _cards(hosts, "b")
+    assert sorted(cards) == ["from the chat", "lives on b", "terminal"]      # nothing a chat sent with a flag was made
+    assert cards["lives on b"].body != "changed"
+    with kbc.connect_closing() as conn:
+        minted = {title: next(e.payload["minted_by"]["class"] for e in kb.list_events(conn, cards[title].id)
+                              if e.kind == "created") for title in ("from the chat", "terminal")}
+    assert made.split()[1] == cards["from the chat"].id
+    assert minted == {"from the chat": "gateway", "terminal": "hand"}
+
+
+def test_the_boards_home_runs_no_slash_from_a_surface_it_does_not_know(hosts):
+    _board_on_b_stale_copy_on_a(hosts)
+    answer = kco.at_home("slash", kco.away(hosts("a")), rest="--board default create 'x' --assignee alpha", surface="tv")
+    assert "is not known on the board's home" in answer and "x" not in _cards(hosts, "b")
 
 
 # What the delivery loop decides with and only the board can say (gateway.kanban_watchers_notifier.board_facts).
@@ -920,7 +1000,7 @@ def test_the_dashboard_loads_from_a_plugins_directory_outside_the_project(hosts,
     assert client.get("/api/plugins/kanban/config").status_code == 200
 
 
-def test_the_dashboard_shows_and_writes_the_board_on_its_home(hosts):
+def test_the_dashboard_shows_and_writes_the_board_on_its_home(hosts, tmp_path):
     plugin, client = _dashboard(REPO / "plugins" / "kanban" / "dashboard" / "plugin_api.py")
     _a, task = _board_on_b_stale_copy_on_a(hosts)
 
@@ -943,6 +1023,12 @@ def test_the_dashboard_shows_and_writes_the_board_on_its_home(hosts):
     assert list(tail._fetch(0)) == at_home["events"] and tail._conn is None
     # a board whose slug begins like a path of this computer ("/boards/import") is still a board: asked at its home
     assert client.patch("/api/plugins/kanban/boards/imported", json={"name": "renamed on a"}).status_code == 200
+    # an export writes its archive where it runs: neither this computer (no board) nor its home (not the asker's disk)
+    there = tmp_path / "picked-on-a.tar.gz"
+    refused = client.post("/api/plugins/kanban/boards/default/export", json={"output": str(there)})
+    assert refused.status_code == 409 and "is not sent there" in refused.json()["detail"] and not there.exists()
+    named_import = client.post("/api/plugins/kanban/boards/import/export", json={"output": str(there)})
+    assert named_import.status_code == 409 and not there.exists()       # a board named "import" is no exception
     said = client.post(f"/api/plugins/kanban/tasks/{task}/comments?board=default", json={"body": "typed on a"})
     assert said.status_code == 200, said.text
     sent = client.post(f"/api/plugins/kanban/tasks/{task}/attachments?board=default", files={"file": ("n.bin", b"\x00bytes")})
@@ -952,6 +1038,38 @@ def test_the_dashboard_shows_and_writes_the_board_on_its_home(hosts):
     with kbc.connect_closing() as conn:
         assert [(c.author, c.body) for c in kb.list_comments(conn, task)] == [("Ada", "typed on a")]
     assert kb.read_board_metadata("imported")["name"] == "renamed on a"
+
+
+def test_the_event_stream_asks_the_boards_home_which_boards_are_live(hosts, monkeypatch):
+    """Prism f48d78eb5129: the socket checked a named board against the copy the board left behind, so it closed a
+    board made on the home after the move as a stale tab (1008: the page stops), and let one removed there through."""
+    from starlette.websockets import WebSocketDisconnect
+    plugin, client = _dashboard(REPO / "plugins" / "kanban" / "dashboard" / "plugin_api.py")
+    monkeypatch.setattr(plugin, "_ws_upgrade_authorized", lambda ws: True)
+    monkeypatch.setattr(plugin, "_AWAY_POLL_SECONDS", 0.05)
+    a = hosts("a")
+    kb.create_board("left-behind", name="Only in the copy on a")
+    kco.write_pointer(a, kco.Pointer(kco.AWAY, "b-host", "b", REMOTE_CMD, 1))
+    hosts("b")
+    kb.create_board("made-after", name="Made on b after the move")
+    with kbc.connect_closing(board="made-after") as conn:
+        task = kb.create_task(conn, title="on the new board", assignee="alpha")
+    live = {slug: plugin._ws_board_live(slug) for slug in ("made-after", "left-behind", "default")}
+    assert live == {"made-after": "made-after", "left-behind": None, "default": "default"}
+
+    def closed(slug: str) -> int:
+        with pytest.raises(WebSocketDisconnect) as gone, client.websocket_connect(
+                f"/api/plugins/kanban/events?board={slug}&since=0") as ws:
+            ws.receive_json()
+        return gone.value.code
+    hosts("a")
+    assert {slug: plugin._ws_board_live(slug) for slug in live} == live     # the home's answer, not the copy's
+    with client.websocket_connect("/api/plugins/kanban/events?board=made-after&since=0") as ws:
+        assert task in {e["task_id"] for e in ws.receive_json()["events"]}
+    assert closed("left-behind") == 1008
+    assert not (a / "kanban" / "boards" / "made-after").exists()            # asked, never made here
+    kco.write_pointer(a, kco.Pointer(kco.AWAY, "b-host", "b", "false", 1))      # a home that does not answer
+    assert closed("made-after") == 1013                                     # no answer: the page tries again
 
 
 def test_a_home_the_board_moved_to_starts_no_card_on_itself(hosts, monkeypatch):
@@ -1078,6 +1196,17 @@ def test_a_home_that_died_between_its_receipt_and_its_pointer_still_answers_take
     kco.pack(b, final=True, token="two")
     kco.point(b, state=kco.AWAY, home="c-host", epoch=2, token="two")
     assert kco.settle(b, "one")["taken"] is True                # also after the board moved on
+
+
+def test_a_home_the_earlier_unpack_took_without_a_receipt_still_answers_taken(hosts):
+    # Before the receipt file, unpack wrote the HERE pointer of its move first. A home left in that state is
+    # writable; a "not taken" would put the board back on the old home as well (Prism 00ab714125ea).
+    b = hosts("b")
+    kco.write_pointer(b, kco.Pointer(kco.HERE, "b-host", "", "", 3, 1, "one"))
+    assert not kco._accepted(b).exists()
+    assert kco.settle(b, "one") == {"taken": True, "epoch": 3, "dbs": {}}
+    assert kco.settle(b, "another") == {"taken": False} and kco.settle(b, "") == {"taken": False}
+    assert kco.read_pointer(b).state == kco.HERE
 
 
 @needs_rsync

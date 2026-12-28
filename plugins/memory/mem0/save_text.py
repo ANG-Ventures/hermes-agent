@@ -132,6 +132,17 @@ _DELETE_SCHEMA: dict[str, Any] = {
 }
 
 
-def destructive_schemas(by_fact: bool) -> list[dict[str, Any]]:
+def destructive_schemas(by_fact: bool, *, atomic: bool = False) -> list[dict[str, Any]]:
     note = _FACT_IDS_NOTE if by_fact else ""
+    if atomic:
+        def single(schema, description, fields):
+            props = schema["parameters"]["properties"]
+            return {"name": schema["name"], "description": description + note, "parameters": {
+                "type": "object", "properties": {k: props[k] for k in fields},
+                "required": ["memory_id"], "additionalProperties": False}}
+        return [single(_FORGET_SCHEMA, "Hide one memory from recall without erasing it. Prefer this to deletion. "
+                       "restore=true takes a document id only and restores ALL eligible forgotten facts in it, not scrubbed facts.",
+                       ("memory_id", "reason", "restore")),
+                single(_DELETE_SCHEMA, "IRREVERSIBLE: erase one memory, including archived content. Prefer memory_forget for obsolete information.",
+                       ("memory_id",))]
     return [{**s, "description": s["description"] + note} for s in (_FORGET_SCHEMA, _DELETE_SCHEMA)]
