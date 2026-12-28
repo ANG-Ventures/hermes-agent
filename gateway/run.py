@@ -7156,6 +7156,8 @@ class GatewayRunner(
             str(rebuilt.get(k) or "").rstrip("/") != str(override.get(k) or "").rstrip("/") for k in ("provider", "base_url")
         ):
             return
+        if override.get("owns_credentials") and rebuilt.get("api_key") != override.get("api_key"):
+            return  # a direct alias's own key at its provider's URL: the pin rebuilds with the provider's key
         state = self._peek_session_state(session_key)
         if state is not None and state.conversation.model_override == override:
             state.conversation.model_override = None

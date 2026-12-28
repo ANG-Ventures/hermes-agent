@@ -2050,11 +2050,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             except Exception:
                 logger.debug(
                     "api_server failed to rehydrate session /model override for %s", session_key, exc_info=True)
-            override = runner._session_model_overrides.get(session_key)
-            if isinstance(override, dict):
-                return dict(override)
-            pinned = runner._session_model_choice(session_key)  # the chat's pin, credentials resolved now
-            return pinned if pinned.get("api_key") else None
+            override = runner._session_model_choice(session_key)  # memory, else the chat's pin resolved now
+            return override if override.get("api_key") or runner._held_model_override(session_key) else None
         except Exception:
             return None
 

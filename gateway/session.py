@@ -779,8 +779,8 @@ class SessionEntry:
         result["reasoning_override"] = self.reasoning_override
         if self._model_override_identity_invalid:
             result["model_override_identity"] = {}
-        elif self.model_override_identity and chat_pin_address(self.session_key, self.origin) is None:
-            # No chat to pin it to: this old copy is still the only one there is.
+        elif self.model_override_identity:
+            # Not pinned yet (or no chat to pin it to): this old copy is still the only one there is.
             result["model_override_identity"] = sanitize_model_override_identity(self.model_override_identity)
         result["last_served_identity"] = self.last_served_identity
         result["route_known"] = self.route_known
@@ -2699,12 +2699,13 @@ class SessionStore(
         for entry in sorted(entries.values(), key=lambda e: e.updated_at, reverse=True):
             key = self._chat_pin_key(entry.session_key, entry)
             if key and sanitize_model_override_identity(entry.model_override_identity):
-                seeds.append((key, entry.model_override_identity))
+                seeds.append((key, entry))
         if not seeds:
             return
         pins = ChatModelPins(self.sessions_dir)
-        for key, identity in seeds:  # INSERT OR IGNORE: an explicit pin written meanwhile wins
-            pins.set(*key, identity, seed=True)
+        for key, entry in seeds:  # INSERT OR IGNORE: an explicit pin written meanwhile wins
+            pins.set(*key, entry.model_override_identity, seed=True)
+            entry.model_override_identity = None  # only now: until the pin is written the row keeps its copy
 
     @staticmethod
     def _legacy_alias_canonical_key(session_key: str) -> Optional[str]:
@@ -2912,13 +2913,11 @@ class SessionStore(
         key = self._chat_pin_key(session_key)
         if not key:
             return False, None
-        found = ChatModelPins(self.sessions_dir).get(*key)
         entry = self._entries.get(session_key)
-        if not found[0] and entry is not None and entry.model_override_identity:
+        if entry is not None and entry.model_override_identity:
             # A route that joined the index after the load (a held row, a recovered state.db): seed it now.
             self._seed_chat_model_pins({session_key: entry})
-            found = ChatModelPins(self.sessions_dir).get(*key)
-        return found
+        return ChatModelPins(self.sessions_dir).get(*key)
 
     def lookup_chat_model_pin(self, source: SessionSource):
         """Read the destination's pin independently of the emitting session."""

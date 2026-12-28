@@ -130,6 +130,26 @@ class TestPickThePinCannotRebuild:
         assert _pin(tmp_path)[1]["model"] == "adhoc-model"
         assert runner._held_model_override(KEY) == (self.PICK if held else None)
 
+    def test_an_alias_with_its_own_key_at_the_providers_url_is_held(self, tmp_path):
+        runner, pick = _boot(tmp_path), {**self.PICK, "owns_credentials": True}
+        rebuilt = {**self.PICK, "api_key": "provider-key"}
+        with patch.object(gateway_run.GatewayRunner, "_reresolve_model_override_credentials", return_value=rebuilt):
+            runner._set_session_model_override(KEY, pick)
+        assert runner._held_model_override(KEY) == pick
+
+
+def test_a_one_turn_model_runs_in_a_chat_with_another_pin(tmp_path):
+    ChatModelPins(tmp_path).set(*CHAT, CHOSEN)
+    runner = _boot(tmp_path)
+    conversation = runner._session_state(KEY).conversation
+    runner._claim_one_turn_restore(KEY)  # what `/model --once` does
+    conversation.model_override = {"model": "once", "provider": "openai", "api_key": "k", "base_url": "https://once/v1"}
+    assert _turn_model(runner) == "once"
+    runner._restore_session_model_override(KEY, conversation.one_turn_restore)
+    conversation.one_turn_restore = None
+    assert _turn_model(runner) == "chosen"
+    assert _pin(tmp_path) == (True, CHOSEN)
+
 
 class TestSeed:
     """A route written before the pin store was the only one is pinned once, from the newest copy."""
@@ -142,6 +162,15 @@ class TestSeed:
         runner.session_store.persist()
         row = json.loads((tmp_path / "sessions.json").read_text())[KEY]
         assert not row.get("model_override_identity") and not row.get("model_override")
+
+    def test_a_row_that_joins_late_keeps_its_copy_until_it_is_pinned(self, tmp_path):
+        store = _boot(tmp_path).session_store
+        late = _entry("agent:main:discord:c2:c2")
+        late.model_override_identity = OLDER
+        store._entries[late.session_key] = late
+        assert SessionEntry.from_dict(late.to_dict()).model_override_identity == OLDER  # saved before any lookup
+        assert store.get_chat_model_pin(late.session_key) == (True, OLDER)
+        assert not late.to_dict().get("model_override_identity")
 
     def test_a_cleared_pin_is_not_undone_by_a_copy(self, tmp_path):
         ChatModelPins(tmp_path).set(*CHAT, None)
