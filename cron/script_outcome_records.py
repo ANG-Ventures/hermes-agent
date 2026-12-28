@@ -393,10 +393,13 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
             + (f"\n\nstderr:\n{stderr}" if stderr else "")
             + "\n"
         )
-        # Save the output BEFORE grading the run: with the owner dead the record holds the only
-        # copy, so a failed save keeps it and grades nothing; the next pass retries both
-        # (Prism 90a59cadf99a). Grading first would count the run twice on that retry.
+        # Save the ledger columns and the output BEFORE grading the run: with the owner dead the
+        # record holds the only copy, so a failed save keeps it and grades nothing; the next pass
+        # retries all three (Prism 90a59cadf99a). Grading first would count the run twice on that retry.
         try:
+            with run_outcome.scope(job_id, execution_id):
+                run_outcome.note(outcome)
+                record_settled_outcome(execution_id)
             save_job_output(job_id, doc)
         except Exception:
             logger.warning("Job '%s': could not save settled output; script outcome %s kept for "
@@ -412,8 +415,6 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
                                                       last_run_at=finished_iso)
             else:
                 applied = mark_job_run(job_id, success, error)
-            if applied:
-                record_settled_outcome(execution_id)
         if not applied:
             discard(base)
             return SKIPPED

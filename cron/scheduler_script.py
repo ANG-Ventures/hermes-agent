@@ -548,6 +548,13 @@ def _job_for_text(job_id: Optional[str]) -> Optional[dict]:
         return None
 
 
+def _refire_allowed(job_id: Optional[str]) -> bool:
+    """Whether cron will accept the one re-fire of this run, which is not counted yet."""
+    from cron.jobs import restart_refire_refusal
+
+    return restart_refire_refusal(_job_for_text(job_id), run_counted=False) is None
+
+
 def drain_kill_followup(job: Optional[dict], *, refire: bool) -> str:
     """One sentence for a drain-killed run: whether and when the job runs again (t_fa0b5cff)."""
     if refire:
@@ -1037,7 +1044,7 @@ def _run_job_script(
             with _sched._script_procs_lock:
                 _withheld = _skew_key in _sched._refire_spent_withheld_job_ids
             return RunOutcome(
-                "cut_off", proc.returncode, "code_skew", not _withheld, stdout, stderr,
+                "cut_off", proc.returncode, "code_skew", not _withheld and _refire_allowed(job_id), stdout, stderr,
                 drain_kill_followup(_job_for_text(job_id), refire=not _withheld))
         outcome = run_outcome.from_exit(proc.returncode, stdout, stderr, findings_rc=findings_rc)
         if (
@@ -1052,7 +1059,8 @@ def _run_job_script(
                 _refire = _killed_key not in _sched._refire_withheld_job_ids
                 if _refire:
                     _sched._restart_killed_job_ids.add(_killed_key)
-            return replace(outcome, kind="cut_off", cut_by="shutdown", refire=_refire)
+            return replace(
+                outcome, kind="cut_off", cut_by="shutdown", refire=_refire and _refire_allowed(job_id))
         return outcome
     except Exception as exc:
         return RunOutcome("not_started" if proc is None else "failed",

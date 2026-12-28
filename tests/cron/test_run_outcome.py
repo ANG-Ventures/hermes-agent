@@ -7,6 +7,7 @@ the expected strings below are written out, not built from ``sentence``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import threading
@@ -162,7 +163,7 @@ def test_an_older_ledger_gets_the_columns_and_keeps_its_rows(env):
 @pytest.mark.parametrize("counted", [True, False], ids=["recovery-counted-it", "not-counted"])
 def test_a_script_that_outlived_the_gateway_gets_the_same_outcome(env, counted):
     from cron import script_outcome_records as records
-    from cron.executions import create_execution, give_up_execution
+    from cron.executions import create_execution, give_up_execution, ledger_path
     from cron.jobs import mark_job_run
 
     job = _job(env, "exit 0", findings_rc=[4, 5])
@@ -176,6 +177,15 @@ def test_a_script_that_outlived_the_gateway_gets_the_same_outcome(env, counted):
     give_up_execution(row["id"], reason="owner gone")
     if counted:
         mark_job_run(job["id"], False, "Interrupted: the scheduler process exited", status="unknown")
+
+    # A ledger that cannot be written keeps the exit record, the only copy, and grades nothing yet.
+    before = _stored(job["id"])[0].get("last_error")
+    with contextlib.closing(sqlite3.connect(ledger_path())) as conn:
+        conn.execute("CREATE TRIGGER refuse BEFORE UPDATE OF exit_code ON executions "
+                     "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        assert records.settle() == 0
+        conn.execute("DROP TRIGGER refuse")
+    assert Path(f"{base}.rc").exists() and _stored(job["id"])[0].get("last_error") == before
 
     assert records.settle() == 1
     got, stored = _stored(job["id"])
@@ -270,10 +280,17 @@ def test_cancel_text_tells_an_operator_from_a_lost_claim(env):
     assert (outcome.kind, outcome.cut_by) == ("cancelled", None)
 
 
-@pytest.mark.parametrize("withheld", [False, True])
-def test_shutdown_cut_text(env, withheld):
+@pytest.mark.parametrize("withheld, fields, refire", [
+    (False, {}, True),
+    (True, {}, False),
+    (False, {"restart_requeue_count": 1}, False),
+    (False, {"repeat": {"times": 2, "completed": 1}}, False),
+], ids=["accepted", "withheld", "re-fire-spent", "final-repetition"])
+def test_shutdown_cut_text(env, withheld, fields, refire):
     import cron.scheduler as sched
+    from cron.jobs import mark_job_run, request_restart_requeue
 
+    job_id = _job(env, "exit 0", **fields)["id"]
     started, release = env / "started", env / "release"
 
     def stop():
@@ -282,37 +299,43 @@ def test_shutdown_cut_text(env, withheld):
         release.touch()
 
     if withheld:
-        sched._refire_withheld_job_ids.add(sched._inflight_key("j1"))
+        sched._refire_withheld_job_ids.add(sched._inflight_key(job_id))
     stopper = threading.Thread(target=stop)
     stopper.start()
     _ok, text, outcome = _run(
         env, f"echo half; touch '{started}'\nwhile [ ! -f '{release}' ]; do sleep 0.05; done\nkill -TERM $$",
-        job_id="j1")
+        job_id=job_id)
     stopper.join(60)
     assert text == ("Script exited with code -15\nKilled by gateway shutdown mid-run; eligible for one re-fire "
                     "after restart.\nstdout:\nhalf")
     assert (outcome.kind, outcome.exit_code, outcome.cut_by) == ("cut_off", -15, "shutdown")
-    assert outcome.refire is (not withheld)
+    assert outcome.refire is refire
+    if not withheld:  # what is stored is what cron then does
+        mark_job_run(job_id, False, text)
+        assert request_restart_requeue(job_id, "test") is refire
 
 
-@pytest.mark.parametrize("spent, followup", [
-    (False, SKEW_REFIRE),
-    (True, "It will NOT be re-fired (its one re-fire is already spent on a failing streak); next scheduled "
-           "run: unknown."),
-])
-def test_code_skew_cut_text(env, spent, followup):
+@pytest.mark.parametrize("spent, fields, followup, refire", [
+    (False, {}, SKEW_REFIRE, True),
+    (False, {"restart_requeue_count": 1}, SKEW_REFIRE, False),  # today's text; cron refuses the re-fire
+    (True, {}, "It will NOT be re-fired (its one re-fire is already spent on a failing streak); next scheduled "
+               "run: {next_run_at}.", False),
+], ids=["accepted", "refused", "withheld"])
+def test_code_skew_cut_text(env, spent, fields, followup, refire):
     import cron.scheduler as sched
 
-    key = sched._inflight_key("j1")
+    job = _job(env, "exit 0", **fields)
+    job_id = job["id"]
+    key = sched._inflight_key(job_id)
     sched._skew_interrupted_job_ids.add(key)
     if spent:
         sched._refire_withheld_job_ids.add(key)
         sched._refire_spent_withheld_job_ids.add(key)
-    ok, text, outcome = _run(env, "echo out; echo err >&2; exit 0", job_id="j1")
+    ok, text, outcome = _run(env, "echo out; echo err >&2; exit 0", job_id=job_id)
     assert (ok, text) == (False, "Script interrupted by the cron script runner's code-skew drain (exit 0). "
-                                 f"{followup}\nstderr:\nerr")
+                                 f"{followup.format(**job)}\nstderr:\nerr")
     assert (outcome.kind, outcome.exit_code, outcome.cut_by, outcome.refire) == (
-        "cut_off", 0, "code_skew", not spent)
+        "cut_off", 0, "code_skew", refire)
 
 
 # --- rules and stored form ----------------------------------------------------------------------
@@ -333,6 +356,7 @@ def test_findings_follows_the_rule_the_streak_uses(code, declared, stderr):
 OUTCOMES = [
     RunOutcome("failed", 3, stdout="out\nmore", stderr="err"),
     RunOutcome("deferred", 76, stdout="Script exited with code 3"),
+    RunOutcome("failed", 3, stdout="a\nstderr:\nb\nstdout:\nc", stderr="err"),
     RunOutcome("failed", 4, detail="(read from elsewhere)"),
     RunOutcome("cut_off", -15, "shutdown", True, stdout="half"),
     RunOutcome("cut_off", 0, "code_skew", True, stderr="err", detail=SKEW_REFIRE),

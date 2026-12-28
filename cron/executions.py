@@ -769,13 +769,10 @@ def finish_execution(
 
 def record_settled_outcome(execution_id: str) -> None:
     """Add the outcome of a script that outlived its owner to the attempt's row, whose status stays what
-    recovery wrote. The row may be pruned already. Best-effort: the job is graded by the caller either way."""
-    try:
-        with _transaction() as conn:
-            conn.execute("UPDATE executions SET outcome_kind=?, exit_code=?, cut_by=? WHERE id=?",
-                         (*run_outcome.execution_columns(execution_id), execution_id))
-    except (sqlite3.Error, OSError):
-        logger.warning("Execution %s: script outcome not stored on its row", execution_id, exc_info=True)
+    recovery wrote. The row may be pruned already. Raises when the ledger cannot be written."""
+    with _transaction() as conn:
+        conn.execute("UPDATE executions SET outcome_kind=?, exit_code=?, cut_by=? WHERE id=?",
+                     (*run_outcome.execution_columns(execution_id), execution_id))
 
 
 def record_missed_occurrences(

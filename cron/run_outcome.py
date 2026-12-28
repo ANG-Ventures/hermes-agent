@@ -41,7 +41,8 @@ _OWNER_LOST_REASON = "cron fire ownership was lost"  # cancellation.cancel_reaso
 @dataclass(frozen=True)
 class RunOutcome:
     """``exit_code``: negative = killed by that signal, None = no exit status of the script's own.
-    ``refire``: the runner promised one more run. ``stdout``/``stderr``: already redacted, in memory only.
+    ``refire``: the runner asked for one more run and cron accepts it. ``stdout``/``stderr``: already redacted,
+    in memory only.
     ``detail``: the whole text when ``exit_code`` is None, else what follows the exit clause on its line."""
 
     kind: str
@@ -114,7 +115,8 @@ def _split_text(text: str) -> tuple[str, list[str], str, str]:
     parts: dict[str, list[str]] = {"head": [], "stdout": [], "stderr": []}
     current = "head"
     for line in rest:
-        if line in ("stdout:", "stderr:"):
+        # stderr is written before stdout, so a "stderr:" line inside stdout is the script's own output.
+        if (line == "stdout:" and current != "stdout") or (line == "stderr:" and current == "head"):
             current = line[:-1]
         else:
             parts[current].append(line)
