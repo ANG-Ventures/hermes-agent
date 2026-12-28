@@ -3994,10 +3994,10 @@ def orchestrator_create_refusal(
     if not orch:
         return None
     caller = str(caller_sid).strip()
-    home, _ = _resolve_birth_session(
+    home, *_ = _resolve_birth_session(
         conn, caller, parents, creator_task_id=creator_task_id,
         caller_over_foreign_parent=caller_over_foreign_parent)
-    lineage_home, _ = _resolve_birth_session(conn, None, parents, creator_task_id=creator_task_id)
+    lineage_home, *_ = _resolve_birth_session(conn, None, parents, creator_task_id=creator_task_id)
     if not is_unhomed(lineage_home) and home == lineage_home:
         return None
     return (f"this session has an orchestrator ({orch}): pass --session {orch}, "
@@ -4012,8 +4012,8 @@ def _resolve_birth_session(
     explicit: bool = False,
     creator_task_id: Optional[str] = None,
     caller_over_foreign_parent: bool = False,
-) -> tuple[str, Optional[str]]:
-    """THE home a new card is born with, plus the ``origin:`` line it inherits.
+) -> tuple[str, Optional[str], Optional[str]]:
+    """THE home a new card is born with, plus the ``origin:`` line it inherits and the card it inherits both from.
 
     0. ``explicit`` (the caller NAMED the session, e.g. ``create --session``):
        that session wins over every parent.
@@ -4037,7 +4037,7 @@ def _resolve_birth_session(
         # unhomed; falling through would inherit the PARENT's home and stamp
         # the child with a session the caller refused (C6, #1118).
         sid = str(session_id).strip() if session_id else ""
-        return (sid or UNHOMED_SESSION), None
+        return (sid or UNHOMED_SESSION), None, None
     worker_tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     creator_tid = (str(creator_task_id).strip() if creator_task_id else "")
     caller_sid = (str(session_id).strip() if session_id else "")
@@ -4050,7 +4050,7 @@ def _resolve_birth_session(
             home = (row["session_id"] or "").strip() if row is not None else ""
             if home and not is_unhomed(home):
                 if home not in home_ids(caller_sid):
-                    return caller_sid, None
+                    return caller_sid, None, None
                 break
     for tid in (
         *(parents or ()),
@@ -4062,11 +4062,11 @@ def _resolve_birth_session(
         ).fetchone()
         home = (row["session_id"] or "").strip() if row is not None else ""
         if home and not is_unhomed(home):
-            return home, _origin_line(row["body"])
+            return home, _origin_line(row["body"]), tid
     if worker_tid:
-        return UNHOMED_SESSION, None
+        return UNHOMED_SESSION, None, None
     sid = (str(session_id).strip() if session_id else "")
-    return (sid or UNHOMED_SESSION), None
+    return (sid or UNHOMED_SESSION), None, None
 UNHOMED_BACKFILL_COMMENT = (
     "origin: unknown (pre-stamp or cron) \u00b7 homed-by triage -- this card "
     "had no home session; stamped '" + UNHOMED_SESSION + "' so no chat session "
@@ -6694,7 +6694,7 @@ def create_task(
         creator_task_id=creator_task_id,
         caller_over_foreign_parent=not home_with_parent,
     )
-    session_id, inherited_origin = birth
+    session_id, inherited_origin, home_from = birth
     # ``require_home`` (the ``hermes kanban create`` CLI and the
     # ``kanban_create`` tool): a caller with NO session identity and no homed
     # parent/worker lineage would mint an ``unhomed`` card that no session can
@@ -6883,7 +6883,7 @@ def create_task(
                 )
                 if rebirth != birth:
                     birth = rebirth
-                    session_id, inherited_origin = rebirth
+                    session_id, inherited_origin, home_from = rebirth
                     body = stamp_origin_body(
                         unstamped_body,
                         inherited_origin
@@ -7100,6 +7100,7 @@ def create_task(
                     'goal_mode': 1 if goal_mode else 0,
                     'goal_max_turns': int(goal_max_turns) if goal_max_turns is not None else None,
                     'session_id': session_id,
+                    **_kbn.inherited_home(conn, home_from),
                     'completion_contract': completion_contract,
                     'brain': brain,
                     'workspace_of': workspace_of,
@@ -24212,7 +24213,8 @@ def backfill_notify_sub_user_ids(
                            scope_id = CASE
                                WHEN scope_id IS NULL OR scope_id = ''
                                THEN COALESCE(NULLIF(?, ''), scope_id)
-                               ELSE scope_id END
+                               ELSE scope_id END,
+                           conversation_id = NULL
                      WHERE task_id = ? AND platform = ?
                        AND chat_id = ? AND thread_id = ?
                        AND (user_id IS NULL OR user_id = '' OR user_id = ?)
@@ -24229,6 +24231,7 @@ def backfill_notify_sub_user_ids(
                 )
                 if cursor.rowcount:
                     results.append(change["result"])
+                    _kbn.record_home(conn, identity["task_id"])
                     continue
 
                 # Another writer changed or deleted the row after the scan. The

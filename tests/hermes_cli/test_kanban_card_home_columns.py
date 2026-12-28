@@ -158,6 +158,35 @@ def test_children_name_their_parents_chat(conn):
         assert subs(conn, tid) == {"A": a}
 
 
+def test_children_keep_their_parents_chat_when_its_session_runs_elsewhere_by_now(home, conn, monkeypatch):
+    a = chat("A", "s1")
+    root = card(conn, "s1", triage=True)
+    subscribe(conn, root, "A")
+    chat("A", "s-new")
+    b = chat("B", "s1")   # /resume of s1 in another chat
+    linked = kb.create_task(conn, title="linked", assignee="worker", parents=[root])
+    made = kb.create_task(conn, title="made", assignee="worker", creator_task_id=root)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", root)
+    fanned = kb.create_task(conn, title="fanned", assignee="coder")
+    monkeypatch.delenv("HERMES_KANBAN_TASK")
+    named = card(conn, "s1", title="named", parents=[root])   # the caller names the session: where it runs now
+    (part,) = kanban_db_graph.decompose_triage_task(conn, root, root_assignee="lead", children=[{"title": "part"}])
+    for tid in (linked, made, fanned, part):
+        assert home_of(conn, tid) == ("conversation", a, None), kb.get_task(conn, tid).title
+    assert subs(conn, linked) == subs(conn, made) == subs(conn, part) == {"A": a}
+    assert home_of(conn, named) == ("conversation", b, None)
+    rec.switch(home, conversations="shadow", card_homes="off")
+    assert home_of(conn, kb.create_task(conn, title="off", assignee="worker", parents=[root])) == (None, None, None)
+
+
+def test_a_child_of_a_card_without_a_recorded_chat_goes_by_the_session(home, conn):
+    rec.switch(home, conversations="shadow", card_homes="off")
+    root = card(conn, "s1")
+    rec.switch(home, conversations="shadow", card_homes="shadow")
+    a = chat("A", "s1")
+    assert home_of(conn, kb.create_task(conn, title="b", assignee="worker", parents=[root])) == ("conversation", a, None)
+
+
 def test_a_card_in_a_rolled_back_transaction_leaves_nothing(conn, caplog):
     chat("A", "s1")
     with pytest.raises(RuntimeError, match="undo"), kb.write_txn(conn):
@@ -284,6 +313,31 @@ def test_a_subscription_that_learns_its_user_moves_to_their_conversation(conn):
         conn.execute("UPDATE kanban_notify_subs SET conversation_id = ?", (shared,))
     subscribe(conn, tid, "A", user_id="U1")
     assert subs(conn, tid) == {"A": own}
+
+
+def test_a_subscription_that_learns_its_user_drops_another_members_conversation(conn):
+    one = chat("A", "s1", participant="U1")
+    tid = card(conn, "operator:apollo")
+    subscribe(conn, tid, "A")
+    assert subs(conn, tid) == {"A": one}
+    subscribe(conn, tid, "A", user_id="U2")   # U2 has no conversation there yet
+    assert subs(conn, tid) == {"A": None}
+    assert kbn.backfill_homes(conn, apply=True)[0]["wakes_without"] == 1
+    subscribe(conn, tid, "A", user_id="U1")   # the row keeps the user it names
+    assert subs(conn, tid) == {"A": None}
+
+
+def test_a_repaired_subscription_goes_by_the_user_it_now_names(conn):
+    """``hermes kanban notify-repair`` fills the same holes as a second subscribe."""
+    one = chat("A", "s1", participant="U1")
+    tid = card(conn, "operator:apollo")
+    subscribe(conn, tid, "A")
+    assert subs(conn, tid) == {"A": one}
+    (done,) = kb.backfill_notify_sub_user_ids(conn, lambda row: {"user_id": "U2"})
+    assert done["action"] == "backfilled" and subs(conn, tid) == {"A": None}
+    two = chat("A", "s3", participant="U2")
+    kbn.backfill_homes(conn, apply=True)
+    assert subs(conn, tid) == {"A": two}
 
 
 def test_a_retargeted_subscription_drops_the_old_chats_conversation(home, conn):
