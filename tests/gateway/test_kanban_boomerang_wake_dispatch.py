@@ -27,6 +27,7 @@ from gateway.session import SessionSource, SessionStore
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_notify as kbn
 from hermes_state import SessionDB
+from tests.gateway._kanban_wake_tick import tick as _tick
 
 CHAT = "1553876718639390760"
 HUMAN = "117431298246705156"
@@ -130,25 +131,6 @@ def _reconcile(env, **kw) -> int:
         ah._INFLIGHT.clear()   # the tasks of the loop before
         return await ah.reconcile(env["runner"], **kw), await asyncio.gather(*ah._INFLIGHT.values())
     return asyncio.run(go())[0]
-
-
-def _tick(env) -> list:
-    runner, mp = env["runner"], env["monkeypatch"]
-    runner._running = True
-    real_sleep = asyncio.sleep
-
-    async def fake_sleep(delay):
-        if delay == 5:
-            return None
-        runner._running = False
-        await real_sleep(0)
-
-    mp.setattr(asyncio, "sleep", fake_sleep)
-    try:
-        asyncio.run(runner._kanban_notifier_watcher(interval=1))
-    finally:
-        mp.setattr(asyncio, "sleep", real_sleep)
-    return env["adapter"].handled
 
 
 def _card(env, *, auto=True, title="card", **kw) -> str:
