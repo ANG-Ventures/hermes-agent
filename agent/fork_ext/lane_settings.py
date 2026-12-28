@@ -87,6 +87,23 @@ def holds_key_of(lane, name, api_key) -> bool:
     return str(api_key).strip() in keys - {"", "no-key-required"}
 
 
+def pool_holds_key_of(lane, api_key) -> bool:
+    """``api_key`` is a key ``hermes auth add`` stored for ``lane``. Reads the store as it is: no seeding, no refresh.
+    True for a store that cannot be read: the key may be the lane's."""
+    from hermes_cli.auth import read_credential_pool
+
+    key = api_key.strip() if isinstance(api_key, str) else ""
+    if not key:
+        return False
+    try:
+        pools = read_credential_pool()
+    except OSError:   # logged there
+        return True
+    return any(
+        isinstance(row, dict) and str(row.get("access_token") or "").strip() == key and rh._named_route(slot)[0] == lane
+        for slot, rows in pools.items() if isinstance(rows, list) for row in rows)
+
+
 def lane_set_to(origin) -> str:
     """The loopback-only lane whose variable or config entry points at ``origin`` right now, else ``""``."""
     for lane in sorted(rh._LOOPBACK_ONLY_LANES):

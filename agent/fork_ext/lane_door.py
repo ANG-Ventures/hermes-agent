@@ -25,7 +25,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agent.fork_ext import relay_headers as rh
-from agent.fork_ext.relay_headers import LoopbackLaneRefused, require_loopback_lane  # noqa: F401 -- a plugin's import
+from agent.fork_ext.relay_headers import LoopbackLaneRefused, log_only, require_loopback_lane  # noqa: F401 -- callers' imports
 
 
 def http_client(url: Any, provider: Any = None, *, async_mode: bool = False, **kwargs: Any) -> Any:

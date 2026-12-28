@@ -873,11 +873,13 @@ def naming_route(provider, requested_provider=None, base_url=None, *, api_key=No
     """Name the route everything inside belongs to. A bare ``custom`` clears an outer name: it is another route.
 
     An unnamed route takes ``requested_provider``'s name. When that is a lane and ``base_url`` is known, only a route
-    with the lane's address or its key takes it: an unnamed fallback at another vendor still carries the lane's name."""
+    with the lane's address or its key takes it: an unnamed fallback at another vendor still carries the lane's name.
+    At another lane's address it is that lane."""
     name = _own_name(provider)
-    if not name and (name := _own_name(requested_provider)) and base_url and _named_route(requested_provider)[0]:
-        if _asked_lane(base_url, requested_provider, False, api_key) is None and not _lane_at(_relay_origin(base_url)):
-            name = ""
+    if not name and (name := _own_name(requested_provider)) and base_url and (lane := _named_route(requested_provider)[0]):
+        from agent.fork_ext.lane_settings import pool_holds_key_of
+        if _asked_lane(base_url, requested_provider, False, api_key) is None and not pool_holds_key_of(lane, api_key):
+            name = _lane_at(_relay_origin(base_url))
     token = _route_name.set((name, _relay_origin(base_url) if base_url else ""))
     try:
         yield
@@ -930,11 +932,16 @@ def _loopback_lane(base_url, provider, requested_provider, just_resolved, api_ke
     return _lane_at(_relay_origin(base_url) if base_url else "")
 
 
+def log_only() -> bool:
+    """The kill switch of ``lane_door`` is on."""
+    # health: allow HX002 -- t_4d9b1fb6: an incident switch, read from the process so it works while config.yaml cannot be read
+    return env_var_enabled("HERMES_LANE_DOOR_LOG_ONLY")
+
+
 def refusal_only_logged(lane, host, reason) -> bool:
     """The kill switch of ``lane_door`` (its docstring says what it lifts): True when a refusal must not stop the call.
     Never for gemini-elr, whose side paths were guarded before the door."""
-    # health: allow HX002 -- t_4d9b1fb6: an incident switch, read from the process so it works while config.yaml cannot be read
-    if lane == "gemini-elr" or not env_var_enabled("HERMES_LANE_DOOR_LOG_ONLY"):
+    if lane == "gemini-elr" or not log_only():
         return False
     logger.warning("lane door: %s at %r would be refused (%s); HERMES_LANE_DOOR_LOG_ONLY is set, so the call goes on",
                    lane, host, reason)

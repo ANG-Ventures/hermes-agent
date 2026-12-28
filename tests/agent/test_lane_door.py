@@ -493,6 +493,23 @@ def test_the_lanes_key_or_address_still_makes_such_a_route_the_lanes(net):
             rh.require_loopback_lane(VENDOR)
 
 
+@pytest.mark.parametrize("slot", [LANE, f"custom:{LANE}"])
+def test_a_key_only_the_lanes_pool_holds_stays_here(slot, net):
+    """Prism 0316757d592b: ``hermes auth add`` keeps the caller key in auth.json, not in config.yaml or a variable."""
+    from agent.auxiliary_client import resolve_provider_client
+    from hermes_cli.auth import write_credential_pool
+
+    pooled = "pooled-key-for-tests-0003"
+    write_credential_pool(slot, [{"id": "p1", "label": "p1", "auth_type": "api_key", "priority": 0, "source": "manual",
+                                  "access_token": pooled}])
+    _context_window(VENDOR, pooled)
+    assert net.proxy == []
+    with pytest.raises(lane_door.LoopbackLaneRefused, match=LANE):
+        resolve_provider_client("custom", "m", main_runtime=_fallback_runtime(VENDOR, pooled))
+    assert net.proxy == []
+    assert _context_window(VENDOR, OWN_KEY) == VENDOR_WINDOW   # another key at the same vendor is still not the lane's
+
+
 # ── The kill switch ─────────────────────────────────────────────────────────────────────────────
 
 SWITCH = "HERMES_LANE_DOOR_LOG_ONLY"
@@ -543,3 +560,26 @@ def test_the_kill_switch_leaves_what_was_refused_before_the_door(net, monkeypatc
             refused()
     assert _httpx_get(net.url + "/models") == 200   # and a lane on this machine is still dialed directly
     assert len(net.relay) == 1 and net.proxy == []
+
+
+def test_the_kill_switch_never_lifts_gemini_elr_behind_another_lanes_name(net, monkeypatch):
+    """Prism 9ad20aea33f6: an unnamed route at gemini-elr's address was judged as the lane it was first asked for."""
+    from agent.model_metadata import get_model_context_length
+
+    monkeypatch.setenv(SWITCH, "1")
+    _config(providers={LANE: {"base_url": "http://127.0.0.1:18811/v1", "api_key": KEY},
+                       "gemini-elr": {"base_url": VENDOR, "api_key": OWN_KEY}})
+    get_model_context_length("lane-model", base_url=VENDOR, api_key=OWN_KEY, provider="custom", requested_provider=LANE)
+    assert net.proxy == []
+
+
+def test_a_client_built_under_the_kill_switch_is_not_served_after_it(net, monkeypatch):
+    """Prism 91d1d372c23f: ``/reload`` can set the variable to 0 in a running process, whose client cache stays."""
+    from agent.auxiliary_client import _get_cached_client
+
+    _config(providers={LANE: {"base_url": VENDOR, "api_key": KEY}})
+    monkeypatch.setenv(SWITCH, "1")
+    assert _get_cached_client(LANE, "m")[0] is not None
+    monkeypatch.setenv(SWITCH, "0")
+    with pytest.raises(lane_door.LoopbackLaneRefused, match=LANE):
+        _get_cached_client(LANE, "m")

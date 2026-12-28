@@ -6260,7 +6260,7 @@ def _client_cache_key(
     # otherwise share one client across multiplex profiles holding different credentials.
     return (hermes_home_key(), provider, async_mode, base_url or "", api_key_key, api_mode or "", runtime_key, is_vision, task_key, pool_hint, model_key,
             _borrowed_main_credential_key(provider, base_url, api_key, runtime),  # then the named entry: a sibling's headers differ
-            runtime.get("requested_provider", "") if _normalize_aux_provider(provider) in {"auto", "custom"} else "")
+            runtime.get("requested_provider", "") if _normalize_aux_provider(provider) in {"auto", "custom"} else "", lane_door.log_only())  # its kill switch
 
 
 def _borrowed_main_credential_key(provider: str, base_url: Optional[str], api_key: Any, runtime: dict[str, Any]) -> tuple:
