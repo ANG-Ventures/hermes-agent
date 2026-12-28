@@ -899,7 +899,7 @@ def retire_superseded(provider: Mem0MemoryProvider, client: HindsightClient, old
             why = f"hiding it failed: {str(e)[:120]}"
             if left := getattr(e, "maybe_hidden", None):
                 why += (f". The old memory {entry['id']} may be partly hidden: memory_forget with restore=true and "
-                        "that id brings it back")
+                        "that id brings it back, with any other fact of it that was ever forgotten")
                 failed = {"outcome": "partial", "rows": 1, "facts_unknown": left}
         provider._ledger_append({**entry, **failed, "error": why})
         if failed["outcome"] == "partial":
