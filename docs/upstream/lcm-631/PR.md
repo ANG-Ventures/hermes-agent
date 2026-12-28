@@ -60,7 +60,7 @@ The same run with the plugin replaced by this PR before turn 9: 72 rows, then 90
     message.
   - A summary or objective this engine wrote is skipped as today, unless the host folded an unknown message into it.
   - The text matcher says "stored" but the id is unknown: store it, unless a stored row without an id has the same text
-    and lies between the rows of the messages around it.
+    and lies between the rows of the messages around it. Such a row answers for one message only.
   - What follows the first unknown message is stored with it, also when its ids are known. The store only appends, and a
     compaction maps messages to rows in ascending order: one missing message put alone at the end would leave every
     message after it without a row. So a gap costs one ordered copy of the messages behind it, and the next re-bind
@@ -91,10 +91,10 @@ session opened by a compaction knows its parent's rows.
 six as they are and is meant to replace it.
 
 ## Validation
-- [x] Focused validation: `pytest tests/test_rebind_host_uid.py tests/test_first_cold_followup.py -q` -> `44 passed`
+- [x] Focused validation: `pytest tests/test_rebind_host_uid.py tests/test_first_cold_followup.py -q` -> `47 passed`
 - [x] Default validation:
   - [x] `pytest tests/test_lcm_core.py tests/test_lcm_engine.py tests/test_packaging_install.py -q` (part of the full run below)
-  - [x] `pytest -q` -> `3148 passed, 12 xfailed`; `main` on the same machine: `3124 passed, 12 xfailed`
+  - [x] `pytest -q` -> `3151 passed, 12 xfailed`; `main` on the same machine: `3124 passed, 12 xfailed`
   - [x] `scripts/validate_release.sh --full --keep-going` -> `PASS: release validation full`
   - [x] `git diff --check origin/main...HEAD && git diff --check && git diff --cached --check` -> clean
   - [x] `ruff check .` (0.15.13) -> `All checks passed!`
@@ -114,21 +114,21 @@ FAILED test_replaying_real_compacted_context_twice_appends_nothing
 FAILED test_replay_over_already_duplicated_store_appends_nothing
 FAILED test_new_turn_repeating_stored_tail_is_still_appended
 FAILED test_new_turn_after_clean_replay_is_appended
-4 failed, 1 passed, 19 deselected
+4 failed, 1 passed, 22 deselected
 ```
 
 With this PR:
 
 ```
-5 passed, 19 deselected
+5 passed, 22 deselected
 ```
 
 The file exactly as filed in the issue, without ids: `4 failed, 1 passed` on `main` and with this PR, with the same four counts.
 That is the "no id" behaviour above.
 
-The other 19 tests cover a gap in the store and the order after it, repeated messages, changed text, folded messages,
+The other 22 tests cover a gap in the store and the order after it, repeated messages, changed text, folded messages,
 ignored messages, old messages and rows without an id, a session opened by a compaction, a branch, and a failed lookup. On
-`main` 17 of them fail.
+`main` 20 of them fail.
 
 ## Notes
 - **Ten expectations in `tests/test_first_cold_followup.py` change.** They asserted that without a valid close receipt the
@@ -140,6 +140,11 @@ ignored messages, old messages and rows without an id, a session opened by a com
   - `test_invalid_close_receipt_cannot_suppress_or_refresh`, all six cases
 - **Existing stores.** Duplicates already stored stay. A session that text cannot match (for example a compacted one) gets
   one more copy of its replayed messages, now with ids, and none after that. I did not loosen the text rules to avoid it.
+  Where the same words were stored several times without an id, that copy can come on the second re-bind instead.
+- **How an old row gets its id.** Its text must occur once on each side between two messages known by id, in the same order.
+  If a host deleted such a message and put a new one with the same words in the same place, the old row would get the new
+  id. The words are stored, but not twice. Without this rule a message stored before the host saved it (the newest user
+  message during a `compress()`) would cost a copy of the messages after it.
 - **First open of an existing database** adds two columns, which rewrites no rows, and builds two partial indexes, which reads
   the `messages` table once each. On a very large store that open takes longer.
 - **Not covered:** a message kept live over more than eight compactions that each open a new session is stored once more.

@@ -1,4 +1,4 @@
-From c4fe062ea3c23b808e62b76bd38c56396b5854b9 Mon Sep 17 00:00:00 2001
+From 65a4ed2400915d69427d5f9b0ab3d205ca422bd0 Mon Sep 17 00:00:00 2001
 From: Kyzcreig <9063726+Kyzcreig@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 03:20:00 -0800
 Subject: [PATCH] fix(reconcile): decide by the host's message_uid what a
@@ -21,12 +21,12 @@ Refs #631
  CHANGELOG.md                      |   3 +
  db_bootstrap.py                   |   6 +-
  engine.py                         |  14 +-
- host_uid.py                       | 113 +++++++++
- reconcile.py                      | 137 +++++++++++
+ host_uid.py                       | 115 +++++++++
+ reconcile.py                      | 139 ++++++++++
  store.py                          |  16 +-
  tests/test_first_cold_followup.py |  15 +-
- tests/test_rebind_host_uid.py     | 394 ++++++++++++++++++++++++++++++
- 8 files changed, 682 insertions(+), 16 deletions(-)
+ tests/test_rebind_host_uid.py     | 413 ++++++++++++++++++++++++++++++
+ 8 files changed, 705 insertions(+), 16 deletions(-)
  create mode 100644 host_uid.py
  create mode 100644 tests/test_rebind_host_uid.py
 
@@ -120,10 +120,10 @@ index 6be4b3f..a238858 100644
                  volatile_placeholder = self._is_volatile_ignored_quarantine_placeholder(
 diff --git a/host_uid.py b/host_uid.py
 new file mode 100644
-index 0000000..6a249a7
+index 0000000..5fddbb3
 --- /dev/null
 +++ b/host_uid.py
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,115 @@
 +"""Which of the host's messages are already stored, by the host's ``message_uid``.
 +
 +The host mints ``message_uid`` when it first saves a message and keeps it on every copy of that message, also over a
@@ -233,12 +233,14 @@ index 0000000..6a249a7
 +
 +
 +def only_match(messages: Mapping[int, Hashable], rows: Mapping[int, Hashable]) -> Dict[int, int]:
-+    """Pairs of keys whose text occurs once on each side."""
++    """Pairs of keys whose text occurs once on each side. None at all when they are in another order there: then
++    place proves nothing, and a row out of order would hide the messages after it."""
 +    count, stored = Counter(messages.values()), Counter(rows.values())
 +    place = {text: store_id for store_id, text in rows.items()}
-+    return {idx: place[text] for idx, text in messages.items() if count[text] == 1 == stored[text]}
++    pairs = {idx: place[text] for idx, text in sorted(messages.items()) if count[text] == 1 == stored[text]}
++    return pairs if list(pairs.values()) == sorted(pairs.values()) else {}
 diff --git a/reconcile.py b/reconcile.py
-index 02ef769..fee65f8 100644
+index 02ef769..fbc6d4d 100644
 --- a/reconcile.py
 +++ b/reconcile.py
 @@ -20,9 +20,11 @@ from __future__ import annotations
@@ -261,7 +263,7 @@ index 02ef769..fee65f8 100644
  
  
  class ReconcileMixin:
-@@ -944,6 +947,140 @@ class ReconcileMixin:
+@@ -944,6 +947,142 @@ class ReconcileMixin:
          )
          return 0
  
@@ -337,14 +339,16 @@ index 02ef769..fee65f8 100644
 +            elif idx in scaffold:
 +                # A message the host folded into an engine row is a person's words, so its id decides.
 +                is_new = not seen.issuperset(own[1:]) or (idx >= cursor and idx > last_known)
-+            elif idx in dropped or (not own and idx > last_known):
++            elif idx in dropped:
 +                is_new = idx >= cursor and idx > last_known
 +            elif own:
 +                # The text matcher may say "stored" of a repeated message. Believe it only where a row without an id
 +                # could be this one.
 +                is_new = idx >= cursor or not is_legacy_row(idx)
 +            else:
-+                is_new = idx >= cursor and not is_legacy_row(idx)
++                # Ask also when the answer is known, so that no later message with the same text gets this one's row.
++                has_row = is_legacy_row(idx)
++                is_new = idx >= cursor and (idx > last_known or not has_row)
 +            if is_new:
 +                to_store.append(idx)
 +                seen.update(own)
@@ -529,10 +533,10 @@ index 8f2d08c..89bd050 100644
          with _bound_engine(config, db.parent) as reader:
 diff --git a/tests/test_rebind_host_uid.py b/tests/test_rebind_host_uid.py
 new file mode 100644
-index 0000000..9d4c15f
+index 0000000..81873a5
 --- /dev/null
 +++ b/tests/test_rebind_host_uid.py
-@@ -0,0 +1,394 @@
+@@ -0,0 +1,413 @@
 +"""Re-binding an existing session must not store the replayed messages again (#631).
 +
 +A host re-bind (restart, session switch) replays the post-compaction active context
@@ -868,6 +872,25 @@ index 0000000..9d4c15f
 +        n1 = _rows(tmp_path)
 +        _rebind_ingest(tmp_path, live)
 +        assert _rows(tmp_path) == n1
++
++    @pytest.mark.parametrize("last", [[{"role": "assistant", "content": "done"}], []])
++    def test_a_row_answers_for_one_message_only(self, tmp_path, last):
++        system, ok, *last = _saved([{"role": "system", "content": "s"}, {"role": "user", "content": "ok"}, *last])
++        unsaved = [{"role": "user", "content": "ok"}, {"role": "assistant", "content": "wait"}]
++        _engine(tmp_path)._ingest_messages([system, *unsaved, ok, *last])
++        [again] = _new(ok)
++        _rebind_ingest(tmp_path, [system, *unsaved, again, *last])
++        # The row without an id is the first "ok", so the second one is not stored yet.
++        assert _query(tmp_path, "SELECT COUNT(*) FROM messages WHERE host_uid = ?", (again["message_uid"],)) == [(1,)]
++
++    def test_no_id_is_given_to_rows_in_another_order(self, tmp_path):
++        start, x, y, end = _saved([{"role": "user", "content": text} for text in ("start", "x", "y", "end")])
++        _engine(tmp_path)._ingest_messages([start, *_without_ids([x, y]), end])
++        live = [start | {"content": "changed by the host"}, y, x, end]
++        _rebind_ingest(tmp_path, live)
++        assert _query(tmp_path, "SELECT content, host_uid FROM messages ORDER BY store_id") == [
++            ("start", start["message_uid"]), ("x", None), ("y", None), ("end", end["message_uid"]),
++            *((m["content"], m["message_uid"]) for m in live[1:])]
 +
 +    def test_existing_database_gets_the_columns(self, tmp_path):
 +        path = tmp_path / "lcm.db"
