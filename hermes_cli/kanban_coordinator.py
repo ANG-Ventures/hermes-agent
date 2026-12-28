@@ -1232,7 +1232,13 @@ def _serve_reader(payload: dict) -> int:
         return 1
     _as_caller({"env": payload.get("env")})
     module, _, name = READERS[str(payload["reader"])].partition(":")
-    with contextlib.redirect_stdout(sys.stderr):
+    route = contextlib.nullcontext()
+    if payload["reader"] in ("slash", "slash-created"):
+        from gateway.session_context import scoped_session_key
+
+        # _forwarded_env already carries the invoking route, not the remote process's turn.
+        route = scoped_session_key(os.environ.get("HERMES_SESSION_KEY", ""))
+    with route, contextlib.redirect_stdout(sys.stderr):
         answer = getattr(importlib.import_module(module), name)(**payload["kwargs"])
     print(json.dumps(answer))
     return 0
