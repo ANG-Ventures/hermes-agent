@@ -274,6 +274,19 @@ def test_pending_survives_rollback(rig):
     assert rig.states() == [("delivered",)]
 
 
+def test_rollback_wake_survives_stale_pending_receipt(rig):
+    rig.tick(paused=True)
+    # Crash after settlement, before the pending file was rewritten.
+    rig.sql("UPDATE owed_wakes SET state='delivered', gen=gen+1")
+    rec.switch(rig.home, owed_wakes="off")
+    with kbc.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, rig.tid, "review_requested", {"summary": "second"})
+    rig.tick(paused=True)
+    assert asyncio.run(defer.tick(rig.runner())) == 1
+    assert len(rig.adapter.handled) == 1
+    assert asyncio.run(defer.tick(rig.runner())) == 0
+
+
 def test_pending_already_settled(rig):
     rig.tick(paused=True)
     rig.sql("UPDATE owed_wakes SET state='delivered', gen=gen+1")
