@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from agent.notice_text import NoticeKind, NoticeText
+
 logger = logging.getLogger(__name__)
 
 # Allow-list gating (Invariant I8 / §5.5). Statuses that ALWAYS represent a real
@@ -223,7 +225,7 @@ def _format_no_change_close(
             "moved to external storage) but folded no messages, so context is "
             "otherwise unchanged."
         )
-    return f"{head}\n{detail}"
+    return NoticeText(f"{head}\n{detail}", NoticeKind.COMPACTION)
 
 
 def _format_compaction_announce(
@@ -369,7 +371,7 @@ def _format_compaction_announce(
     elif degraded:
         line += "\nSummary: unavailable — summarizer degraded this pass; raw store is intact."
 
-    return line
+    return NoticeText(line, NoticeKind.COMPACTION)
 
 
 def _append_subsplit_lines(lines, *, tool_count, tool_tokens, other_count, other_tokens, other_desc):

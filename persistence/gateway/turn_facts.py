@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -34,6 +35,11 @@ class TurnFactsRepository(Protocol):
 
     def stop(self, *, turn_id: str, cause: str, restart_id: str | None = None) -> bool:
         """Record only the first stop, including its optional restart identity."""
+        ...
+
+    def stop_running(self, *, turns: Sequence[tuple[str, int]], cause: str, restart_id: str | None = None) -> int:
+        """``stop`` for the unfinished turn of each ``(session id, generation)``, all in one transaction. A turn that
+        ended, was never recorded or already has a cause is left alone. How many took the cause."""
         ...
 
     def finish(self, *, turn_id: str, user_row: int | None, reply_row: int | None) -> bool: ...
