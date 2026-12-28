@@ -550,7 +550,9 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             ),
         }
         if route:
-            call_kwargs.update(route)
+            # A complete route: never fill its missing endpoint/key from auxiliary.compression.
+            from agent.auxiliary_task_config import authoritative_auxiliary_task
+            call_kwargs.update(route, task=authoritative_auxiliary_task("compression"))
         else:
             apply_lcm_model_route(call_kwargs, model)
         if timeout is not None:
