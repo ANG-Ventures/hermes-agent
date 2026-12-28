@@ -830,7 +830,7 @@ def test_heartbeat_extends_claim_expires(worker_env):
 
 
 def _expire_claim(conn, tid):
-    conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
+    conn.execute("UPDATE task_runs SET claim_expires = 1 WHERE task_id = ? AND ended_at IS NULL", (tid,))
     conn.commit()
 
 

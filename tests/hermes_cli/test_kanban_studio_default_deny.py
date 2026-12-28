@@ -237,9 +237,9 @@ def test_once_override_releases_one_run_then_asks_again(operator):
 
 
 def _spawn_run(conn, tid, host=None):
-    """One run on ``host`` (None = a Studio start) and its ``spawned`` event."""
+    """One ended run on ``host`` (None = a Studio start) and its ``spawned`` event."""
     with kb.write_txn(conn):
-        run_id = conn.execute("INSERT INTO task_runs (task_id, status, started_at, host) VALUES (?, 'running', 1, ?)",
+        run_id = conn.execute("INSERT INTO task_runs (task_id, status, started_at, ended_at, host) VALUES (?, 'done', 1, 1, ?)",
                               (tid, host or "studio")).lastrowid
         kb._append_event(conn, tid, "spawned", {"pid": 1}, run_id=run_id)
 

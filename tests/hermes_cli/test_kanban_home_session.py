@@ -870,9 +870,6 @@ EXECUTION_LANE = {
         "change status, assignee, priority or the claim"),
     "release_stale_claims": "reaper",
     # Upstream sibling-module writers the facade-only scan never saw (2026-10-01 sync).
-    "_backfill_legacy_inflight_runs": (
-        "callers: kanban_db_connect._migrate_add_optional_columns (schema "
-        "migration at connect time); rewrites legacy run rows, no chat path"),
     "inherit_creator_origin": (
         "callers: create_task / decompose child insert, inside the creation txn; "
         "COALESCEs session_id onto the NEW card only, never re-homes an existing one"),

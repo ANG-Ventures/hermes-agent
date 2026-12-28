@@ -51,8 +51,8 @@ def _card(conn, title, *, body="", status=None, result=None, block=None, run_md=
         conn.execute("INSERT INTO task_events(task_id, kind, payload, created_at) VALUES (?,?,?,?)",
                      (tid, "blocked", json.dumps({"reason": reason}), 1))
     if run_md is not None:
-        conn.execute("INSERT INTO task_runs(task_id, profile, status, started_at, summary, metadata) "
-                     "VALUES (?,?,?,?,?,?)", (tid, "w", "done", 1, "s", json.dumps(run_md)))
+        conn.execute("INSERT INTO task_runs(task_id, profile, status, started_at, ended_at, summary, metadata) "
+                     "VALUES (?,?,?,?,?,?,?)", (tid, "w", "done", 1, 1, "s", json.dumps(run_md)))
     conn.commit()
     return tid
 

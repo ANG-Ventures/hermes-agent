@@ -1867,6 +1867,7 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     _rebuild_drifted_tables(conn)
     # After the rebuild: a rebuilt kanban_notify_subs drops extra indexes.
     _kb._ensure_single_waker_index(conn)
+    _krs.enforce_one_open_run(conn, _kb._stamp_no_worker_class)   # after the rebuild too
     # Per-tick reads (t_f6296902): spawned events of the last 24 h, open runs on closed cards and
     # rate-limited closes. After the rebuild, which drops a table's indexes, and only over columns
     # a legacy table actually has (same reason as the ``tasks`` indexes above).
@@ -1954,55 +1955,45 @@ def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:
     """One-shot backfill: tasks 'running' before runs existed carried
     claim_lock / claim_expires / worker_pid on the task row; synthesize a
     matching task_runs row so end-run / heartbeat have something to write.
-    write_txn serializes against concurrent dispatchers, and the per-row
-    UPDATE uses ``current_run_id IS NULL`` as a CAS guard so a racing claim
-    can't produce an orphaned row."""
+    write_txn serializes against concurrent dispatchers."""
     with write_txn(conn, allow_nested=True):
         inflight = conn.execute(
-            "SELECT id, assignee, claim_lock, claim_expires, worker_pid, "
+            "SELECT id, assignee, claim_lock, claim_expires, worker_pid, worker_started_at, "
             "       max_runtime_seconds, last_heartbeat_at, started_at "
             "FROM tasks "
             "WHERE status = 'running' AND current_run_id IS NULL"
         ).fetchall()
         for row in inflight:
+            unlinked = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND ended_at IS NULL",
+                                    (row["id"],)).fetchone()[0]
+            if unlinked is not None:   # a second open run is refused: the card gets its pointer back
+                conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (unlinked, row["id"]))
+                continue
             started = row["started_at"] or int(time.time())
             cur = conn.execute(
                 """
                 INSERT INTO task_runs (
                     task_id, profile, status,
-                    claim_lock, claim_expires, worker_pid,
+                    claim_lock, claim_expires, worker_pid, worker_started_at,
                     max_runtime_seconds, last_heartbeat_at,
                     started_at
-                ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row["id"], row["assignee"], row["claim_lock"],
-                    row["claim_expires"], row["worker_pid"],
+                    row["claim_expires"], row["worker_pid"], row["worker_started_at"],
                     row["max_runtime_seconds"], row["last_heartbeat_at"],
                     started,
                 ),
             )
-            # CAS: only install the pointer if nothing claimed the task
-            # since our SELECT (belt-and-suspenders under write_txn). On
-            # failure mark the orphan run row reclaimed so it doesn't
-            # look in-flight.
-            upd = conn.execute(
-                "UPDATE tasks SET current_run_id = ? "
-                "WHERE id = ? AND current_run_id IS NULL",
-                (cur.lastrowid, row["id"]),
-            )
-            if upd.rowcount != 1:
-                conn.execute(
-                    "UPDATE task_runs SET status = 'reclaimed', "
-                    "    outcome = 'reclaimed', ended_at = ? "
-                    "WHERE id = ?",
-                    (int(time.time()), cur.lastrowid),
-                )
+            conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (cur.lastrowid, row["id"]))
 
 # Legacy DBs used a ``TEXT PRIMARY KEY`` id (nullable ``TEXT last_event_id``
 # for ``kanban_notify_subs``); the additive migrations can't change a column
 # type, so drift requires a rebuild. Each entry pairs the canonical CREATE
-# TABLE with the indexes DROP TABLE takes down with it.
+# TABLE with the indexes DROP TABLE takes down with it. ``idx_runs_one_open`` and the claim
+# triggers of ``task_runs`` are not listed: ``enforce_one_open_run`` puts them back after the
+# rebuild, because a board with two open runs for one card must open without the index.
 # ``test_rebuilt_schema_matches_fresh`` guards this against SCHEMA_SQL drift.
 # The current schema uses ``INTEGER PRIMARY KEY AUTOINCREMENT`` / ``INTEGER NOT NULL DEFAULT 0``. ``CREATE
 # TABLE IF NOT EXISTS`` skips existing tables regardless of schema and ``_add_column_if_missing`` only adds
