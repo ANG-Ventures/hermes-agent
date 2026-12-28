@@ -66,7 +66,8 @@ class Walk:
 
     def look(self) -> tuple:
         b = self.b
-        return b.held, len(b.said()), len(b.fake.comments), b.local, b.issue, b.fake.issues[b.iid]["state"], b.state
+        return b.held, len(b.said()), len(b.fake.comments), b.local, b.issue, b.fake.issues[b.iid]["state"], b.state, \
+            b.fake.http.count("WriteBatch")   # an idle sync sends nothing
 
     def do(self, *argv: str, readable: bool = True) -> None:
         """One command; the hold is said again only for other fields, and nothing refused leaves."""

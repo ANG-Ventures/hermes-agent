@@ -8,7 +8,8 @@ import sys
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_out as lo
+from hermes_cli import kanban_backend_setting as settings, kanban_db as kb
+from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo
 from hermes_cli import kanban_linear_mask as km, kanban_linear_person as person, kanban_linear_transport as lt
 from tests.hermes_cli.linear_fake import ME, OTHER_TEAM, PERSON, TOO_MANY, Clock
 from tests.hermes_cli.test_kanban_linear_b2 import _id, _linear_home
@@ -27,12 +28,19 @@ OLD, AGENT, HUMAN = "alpha card", "alpha card two", "bravo card"
 HOLD = "On hold: "
 
 
+def lift(monkeypatch):
+    """``person_edits`` is refused beside the split index and beside masked texts (t_9ff7880c). The code for both is still
+    there, and so are its tests: this is what turning them on together again would do."""
+    monkeypatch.setattr(settings, "person_edits", lambda entry: settings._switch(entry, settings.PERSON_EDITS_KEY))
+
+
 class Board:
-    """One card, confirmed in Linear at priority 75 (bucket 2). ``split``: the profile the real boards have."""
+    """One card, confirmed in Linear at priority 75 (bucket 2). ``split``: the profile the default board has."""
 
     def __init__(self, tmp_path, monkeypatch, *, split=False, on=True, send="deferred", comments=1, extra=""):
         self.tmp_path, self.monkeypatch, self.split = tmp_path, monkeypatch, split
         if split:
+            lift(monkeypatch)
             self.fake = _split_board(tmp_path, monkeypatch, [comments], extra=(KEY if on else "") + extra,
                                      authors=("lane-a",))
             self.card = "t_00000000"

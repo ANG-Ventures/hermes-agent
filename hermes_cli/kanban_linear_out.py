@@ -1591,7 +1591,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             if not held_priority and "initial_priority" in first:
                 baseline.pop("priority", None)
             if getattr(transport, "person_edits", False):
-                found, baseline = person.release(conn, card, reason, first, found, state, baseline, stands,
+                found, baseline = person.release(conn, transport, card, reason, first, found, state, baseline, stands,
                                                  before if whole else local)
                 person.settle_ack(conn, first, {"status", *baseline})
             elif first.get("ack_issue"):
@@ -1604,8 +1604,8 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             if stands == "agent" and cap.enrollment(conn) is not None:
                 mark_card(conn, card)   # sent by the next flush even when no local edit is pending (an inbound hold)
             if stands == "person":
-                conn.execute("UPDATE tasks SET title = ?, body = ?, priority = CASE WHEN ? THEN ? ELSE priority END "
-                             "WHERE id = ?", (found["title"], found["body"], held_priority, live["priority"], card))
+                conn.execute("UPDATE tasks SET title = ?, body = ?, priority = CASE WHEN ? THEN ? ELSE priority END WHERE id = ?",
+                             (found["title"], found["body"], held_priority and "priority" in baseline, live["priority"], card))
             person.refuse_to_strand(conn, transport, card, reason, state, stands)
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
     return found
