@@ -291,6 +291,17 @@ def test_a_pool_that_lists_no_word_keeps_its_guard_when_its_row_goes(registry, l
         assert _NEW not in lf.pools() or change is nothing                                    # a grant still ends
 
 
+def test_a_row_that_writes_out_its_default_harness_guards_both_spellings(registry, home):
+    """lane_of reads claude-baprs as claude-bapr, so the guard is asked for a name no row spells."""
+    home.write_table(pools=[*_TABLE["pools"], {"name": "claude-baprs", "relay": "http://127.0.0.1:18899", "path": "/v1",
+                                               "capabilities": ["seat_receipt"]}])
+    for change in (lambda: None, home.table.unlink):
+        change()
+        for name in ("claude-baprs", "claude-bapr"):
+            with pytest.raises(rh.LoopbackLaneRefused, match="claude-bapr"):
+                rh.require_loopback_lane("https://relay.example.com/v1", name)
+
+
 def test_the_loopback_guard_knows_every_spelling_that_gets_a_pools_headers(registry, home):
     """claude-aprs is claude-apr with its default harness written out; no provider plugin has that alias."""
     assert _headers_sent("claude-aprs", _RELAY["claude-apr"]) == _headers_sent("claude-apr")
@@ -377,6 +388,22 @@ def test_the_registered_relay_answers_only_when_no_url_is_given(registry, monkey
     for url in ("https://example.com", "http://127.0.0.1:18899/anthropic", "no-scheme.example.com"):
         assert rh.receipt_relay_class(name, url) == ""
         assert not rh.messages_call_keeps_receipt(name, url)
+
+
+def test_each_profile_home_judges_a_url_by_its_own_relays(registry, tmp_path, monkeypatch):
+    """One process serves many homes, and their registries may put claude-apr on different ports."""
+    from hermes_constants import get_hermes_home
+
+    first, second = tmp_path, tmp_path / "second"
+    second.mkdir()
+    (second / "plugins").symlink_to(first / "plugins")                      # one table, so both ask for the same pools
+    port = {first: 18899, second: 18900}
+    monkeypatch.setattr(rh, "_provider_base_url", lambda name: (
+        f"http://127.0.0.1:{port[get_hermes_home()]}/v1" if name == "claude-apr" else None))
+    for bound in (first, second, first):             # the memo of one home is warm when the next one asks
+        monkeypatch.setenv("HERMES_HOME", str(bound))
+        for home_, number in port.items():
+            assert rh.receipt_relay_class(_ENTRY, f"http://127.0.0.1:{number}/v1") == ("seat" if home_ is bound else "")
 
 
 # ── the expensive-model warning ───────────────────────────────────────────

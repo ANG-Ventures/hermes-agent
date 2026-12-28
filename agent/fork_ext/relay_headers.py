@@ -15,6 +15,7 @@ from agent.duet_receipt import PROVIDER as DUET_PROVIDER   # one spelling of the
 from agent.duet_receipt import note_shim
 from agent.lane_facts import WITHOUT_A_TABLE, ever_pools, lane_of, pool_words, pools
 from agent.relay_lanes import SEAT_PIN_RE, _LANE_RE
+from hermes_constants import hermes_home_key
 
 
 # t_7a8dead1: CLIProxyAPI answers a model call with ``X-Cpa-Trace-Id: <UTC time>-<login index>-<request id>``;
@@ -154,7 +155,8 @@ def _row_lists(provider, capability) -> Optional[bool]:
 # request's relay origin, read from the registry entries of the pools whose row lists the
 # word; a pin that dials its own box never shares one.
 _AFFINITY_ORIGIN_TTL_S = 60.0
-_origins_cache: "dict[frozenset, tuple[float, frozenset[str]]]" = {}
+# By profile home too: each home's registry gives its lanes their own addresses.
+_origins_cache: "dict[tuple[str, frozenset], tuple[float, frozenset[str]]]" = {}
 
 # t_ffb9bf3e (owner: forks on every Claude lane; probe t_e28fcebd; rulings 2026-12-09 18:33): two lanes
 # off the affinity relays whose fork reads the parent's cache. claude-apx-N is a direct seat proxy: ONE
@@ -266,8 +268,8 @@ def _relay_origins_of(names: frozenset) -> frozenset:
     """Origins (scheme://host:port) of the relays the pooled ``names`` dial."""
     import time
 
-    now = time.monotonic()
-    cached = _origins_cache.get(names)
+    now, key = time.monotonic(), (hermes_home_key(), names)
+    cached = _origins_cache.get(key)
     if cached is not None and now - cached[0] < _AFFINITY_ORIGIN_TTL_S:
         return cached[1]
     origins = set()
@@ -280,7 +282,7 @@ def _relay_origins_of(names: frozenset) -> frozenset:
         if origin:
             origins.add(origin)
     out = frozenset(origins)
-    _origins_cache[names] = (now, out)
+    _origins_cache[key] = (now, out)
     return out
 
 
