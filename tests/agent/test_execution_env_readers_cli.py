@@ -692,7 +692,8 @@ _MAY_NAME_IT = {
     "agent/execution.py": ("the one reader", {"from_process_env"}),
     "agent/delegation_context.py": (
         "the predicates' old answers, until records.executions is on everywhere; and " + _STARTS,
-        {"<module>", "_env_grant_is_ours", "explicit_board_intent_is_pinned", "owned_kanban_task",
+        {"_env_grant_is_ours", "explicit_board_intent_is_pinned", "given_with_the_card",
+         "owned_kanban_task",
          "delegated_child_subprocess_env", "scrub_kanban_env"}),
     "agent/transports/codex_app_server.py": (_STARTS, {"CodexAppServerClient.__init__"}),
     "agent/turn_lineage.py": ("the lineage tag guards against a nested process: it stays", {"<module>", "_carries_marker"}),
@@ -719,6 +720,7 @@ _MAY_NAME_IT = {
         "<module>", "find_ruled_parent", "is_dispatched_worker", "park_event_payload", "resolve_worker_assignee",
         "ruled_mint_event_payload"}),
     "hermes_cli/main.py": (_BOOT, {"_chat_runs_at_gateway", "_set_process_title"}),
+    "hermes_constants.py": ("the list of a card's variables, which no .env may set", {"<module>"}),
 }
 
 
@@ -750,7 +752,7 @@ def _names_it(texts: dict[str, str]) -> dict[str, set[str]]:
 
 
 def test_only_the_named_places_name_the_task_variable():
-    files = [_REPO / "cli.py", *(path for root in ("agent", "cron", "gateway", "hermes_cli", "plugins")
+    files = [_REPO / "cli.py", _REPO / "hermes_constants.py", *(path for root in ("agent", "cron", "gateway", "hermes_cli", "plugins")
                                  for path in (_REPO / root).rglob("*.py"))]
     texts = {path.relative_to(_REPO).as_posix(): path.read_text(encoding="utf-8") for path in files}
     assert _names_it(texts) == {name: places for name, (_reason, places) in _MAY_NAME_IT.items()}
@@ -773,7 +775,7 @@ def test_a_text_that_only_mentions_it_is_no_reader():
 
 @pytest.mark.parametrize("guard", [_trusts_the_launch_dir, _asap_refused_at_once, _judge_fault_refuses_the_handoff,
                                    _detached_work_reaches_the_session, _write_is_forwarded, _shows_the_override,
-                                   _base_check_reads_the_card],
+                                   _base_check_reads_the_card, _bridge_purpose],
                          ids=lambda guard: guard.__name__.strip("_"))
 def test_a_guard_refuses_a_process_that_entered_no_execution(rig, guard):
     """A script that imports our modules, under a worker: its variables still refuse it, also in a cron job it starts."""

@@ -206,6 +206,53 @@ def test_the_processes_of_a_batch_run_are_below_the_card_and_never_own_it(clean,
         'POOL ["nested", false, "t_1", 7, false, false]'
 
 
+# What an agent of the pool can do to the card, on a real board. Importing run_agent loads the profile's .env, as the
+# pool's own task does.
+_POOL_ACTS = """
+import json, os, time
+from types import SimpleNamespace
+def act():
+    import run_agent
+    from tools import kanban_tools as kt
+    agent = SimpleNamespace(session_id="s", _session_db=None)
+    agent._persist_session_activity_if_due = lambda: None
+    run_agent.AIAgent._touch_activity(agent, "calling the model")
+    while kt._auto_heartbeat.busy:
+        time.sleep(0.05)
+    card = os.environ["HERMES_KANBAN_TASK"]
+    return [json.loads(kt._handle_comment({"task_id": card, "body": "from the pool"})),
+            json.loads(kt._handle_complete({"task_id": card, "summary": "from the pool"}))]
+"""
+
+
+@pytest.mark.parametrize("dotenv", ["", f"{dc.KANBAN_OWNER_PID_ENV}=\n"], ids=["plain", "blank-stamp"])
+def test_a_batch_pool_cannot_write_the_card_whatever_the_dotenv_says(clean, tmp_path, dotenv):
+    from contextlib import closing
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+
+    clean.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    clean.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    kb.init_db()
+    with closing(connect()) as conn:
+        card = kb.claim_task(conn, kb.create_task(conn, title="x", assignee="default"))
+        before = (kb.get_task(conn, card.id), kb.list_comments(conn, card.id), kb.list_events(conn, card.id))
+    (tmp_path / ".env").write_text(dotenv, encoding="utf-8")
+    (tmp_path / "pool_acts.py").write_text(_POOL_ACTS, encoding="utf-8")
+    batch = _BATCH.replace("started.apply(current)", "started.apply(current); acts = started.apply(pool_acts.act)")
+    start = (f"import multiprocessing; multiprocessing.set_start_method('spawn')\n"
+             f"sys.path.insert(0, {str(tmp_path)!r}); import pool_acts\n"
+             + batch.replace('print("POOL",', 'print("ACTS", json.dumps(acts), flush=True); print("POOL",'))
+    said = _state(start, mark="ACTS ", **{
+        **_DISPATCHED, "HERMES_KANBAN_TASK": card.id, "HERMES_KANBAN_RUN_ID": str(card.current_run_id),
+        "HERMES_KANBAN_CLAIM_LOCK": card.claim_lock})
+    with closing(connect()) as conn:
+        after = (kb.get_task(conn, card.id), kb.list_comments(conn, card.id), kb.list_events(conn, card.id))
+    assert after == before, said
+    assert said.count("does not own") == 2, said
+
+
 def test_the_worker_client_keeps_its_card_after_it_drops_the_variables(clean, tmp_path):
     """The owner it may start must not inherit them; the client itself is still the worker of that card."""
     card = {**_DISPATCHED, "HERMES_KANBAN_CLAIM_LOCK": "x", "HERMES_KANBAN_DB": str(tmp_path / "kanban.db")}
@@ -304,6 +351,26 @@ def test_a_fault_in_describing_a_managed_worker_does_not_stop_its_start(clean):
     done = subprocess.run([sys.executable, "-c", f"{_BOOT_FAULT}\n{_MANAGED}", "tui", "null"], cwd=_REPO_ROOT,
                           capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
     assert 'REPORT ["unknown", false, null, false, false, ""]' in done.stdout, done.stderr[-3000:]
+
+
+@pytest.mark.parametrize("changed_by", ["dotenv", "code"])
+def test_a_comment_names_the_run_of_the_card_the_process_entered(clean, tmp_path, changed_by):
+    from hermes_cli.env_loader import load_hermes_dotenv
+    from hermes_cli.kanban_identity import resolve_comment_provenance
+
+    other = {"HERMES_KANBAN_TASK": "t_2", "HERMES_KANBAN_RUN_ID": "8"}
+    for name, value in {**_DISPATCHED, dc.KANBAN_OWNER_PID_ENV: str(os.getpid())}.items():
+        clean.setenv(name, value)
+    ex.enter_process_from_env()
+    if changed_by == "dotenv":
+        (tmp_path / ".env").write_text("".join(f"{k}={v}\n" for k, v in other.items()), encoding="utf-8")
+        load_hermes_dotenv(hermes_home=tmp_path)
+    else:
+        for name, value in other.items():
+            clean.setenv(name, value)
+    assert resolve_comment_provenance("t_1")[0] == 7
+    assert resolve_comment_provenance("t_2")[0] is None
+    assert resolve_comment_provenance("t_2", env=other)[0] == 8  # a described environment answers for itself
 
 
 def test_a_delegate_child_is_a_child_of_what_started_it(worker):

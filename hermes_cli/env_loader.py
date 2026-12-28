@@ -33,6 +33,7 @@ from pm.environments import remember_inherited_path
 from utils import atomic_replace, mkstemp_beside
 from hermes_cli.config_env_refs import process_env_key, refs_read_from
 from hermes_cli.env_inherit import inherit_patterns, never_inherited, warn_once
+from agent.delegation_context import given_with_the_card
 from hermes_cli.profile_env import global_env_snapshot, is_global_env, is_process_home, load_env_file
 
 logger = logging.getLogger(__name__)
@@ -1075,8 +1076,8 @@ def _load_dotenv_with_fallback(
             current = os.environ.get(name)
             record = _DOTENV_PUBLISHED.get(name)
             ours = record is not None and current == record[1]
-            if name in _SPAWN_CREDENTIAL_KEYS and current and not ours:
-                continue  # parent-minted per-process credential: .env must not split it from the parent
+            if not ours and (given_with_the_card(name) or (name in _SPAWN_CREDENTIAL_KEYS and current)):
+                continue  # a card's pin, or a parent-minted credential: .env must not split it from the parent
             # Ours and untouched since → keep the original baseline; anything else is a newer outside value.
             baseline = record[0] if ours else current
             if name == "PATH":
@@ -1085,11 +1086,10 @@ def _load_dotenv_with_fallback(
             _DOTENV_PUBLISHED[name] = (baseline, value, load_pass)
             if value.strip():
                 _release_bridge_claim(name)
-    # Every key this file defines, for the launch-residue strip: dotenv never unsets, so a key later
-    # removed from the launch .env stays in os.environ and a re-parse of the file no longer names it.
-    # Managed keys are recorded separately: they are administrator policy, not launch-profile residue.
-    # Launch-only keys are recorded nowhere: they were never published, so a leftover file entry must
-    # not strip the launch value from a routed child either (#135200).
+    # Every key this file defines, for the launch-residue strip: dotenv never unsets, so a key later removed from
+    # the launch .env stays in os.environ and a re-parse of the file no longer names it. Managed keys are recorded
+    # separately: they are administrator policy, not launch-profile residue. Launch-only keys are recorded nowhere:
+    # never published, so a leftover file entry must not strip the launch value from a routed child (#135200).
     (_MANAGED_DOTENV_KEYS if managed else _LOADED_DOTENV_KEYS).update(
         name for name, _value in assignments if not is_launch_only_env_key(name))
     _sanitize_loaded_credentials()  # httpx encodes headers as ASCII
