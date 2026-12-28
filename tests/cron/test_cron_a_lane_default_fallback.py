@@ -10,6 +10,7 @@ import pytest
 
 from cron import jobs
 from cron.scheduler import _resolve_job_fallback_chain
+from hermes_cli.config import load_config_readonly
 from hermes_constants import get_hermes_home
 
 pytestmark = pytest.mark.usefixtures("lane_names")
@@ -88,9 +89,21 @@ def test_configured_lanes_replace_the_default(tmp_path, served, value, lanes):
     assert [e["provider"] for e in walked] == (lanes or ["claude-alr"])
 
 
-@pytest.mark.parametrize("value", ["claude-elr", "[{provider: claude-elr}]", "['']"])
+@pytest.mark.parametrize("value", ["claude-elr", "[{provider: claude-elr}]", "['']", "[Auto]"])
 def test_malformed_lanes_refuse_the_create(tmp_path, served, value):
     """A typo must not bring the default relay back."""
     _configure(value)
     with pytest.raises(ValueError, match="cron.a_lane_fallback_providers"):
         _create(tmp_path, model=MODEL, provider="claude-alr")
+
+
+@pytest.mark.parametrize("read_before", [False, True])
+def test_unreadable_config_refuses_the_create(tmp_path, served, read_before):
+    """Broken YAML recovers to the built-in defaults elsewhere; here that would store our relay."""
+    _configure("[claude-elr")
+    if read_before:  # a recovered read is cached, and must not satisfy the strict one
+        load_config_readonly()
+    with pytest.raises(ValueError, match="cron.a_lane_fallback_providers"):
+        _create(tmp_path, model=MODEL, provider="claude-alr")
+    with jobs.use_cron_store(tmp_path / "cron"):
+        assert jobs.load_jobs() == []

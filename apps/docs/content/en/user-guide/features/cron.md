@@ -1371,7 +1371,7 @@ cron:
   a_lane_fallback_providers: [claude-dtlr, claude-btpr]  # default
 ```
 
-The list is read when the job is created, so a change does not touch existing jobs. A lane that does not serve the job's model is left out.
+The list is read when the job is created, so a change does not touch existing jobs. If `config.yaml` cannot be parsed, or the value is not a list of provider names (`auto` is not one), the job is refused instead of getting the default lanes. A lane that does not serve the job's model is left out.
 
 Before this rule, a pinned job whose provider failed could run on the first working `fallback_providers` entry instead, with a one-line notice in its output. If you relied on that, unpin the job (`hermes cron edit <job_id> --unpin`) and set the model through `cron.model` instead.
 

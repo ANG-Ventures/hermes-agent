@@ -5258,16 +5258,26 @@ def _next_run_or_reject_past_oneshot(
 # which lane-fallback-census pages (t_6c0138c7; hand fixes t_a23f5558, t_edf30aab, t_c10eb59a).
 # The lanes are ``cron.a_lane_fallback_providers``: a client install must not get our relays.
 def _a_lane_fallback_providers() -> list[str]:
-    """The configured lanes, ``[]`` for none. A malformed value raises: reading it as the default
-    would send the job to a relay the config meant to exclude."""
-    from hermes_cli.config import cfg_get, load_config_readonly
+    """The configured lanes, ``[]`` for none. A malformed value or an unreadable config.yaml raises:
+    reading either as the default would store a relay the config meant to exclude. ``auto`` is
+    refused because the runtime resolves it to whatever provider the profile has, not a named lane."""
+    from hermes_cli.config import cfg_get
+    from hermes_cli.config_store import ConfigLayer, ConfigStore, OnReadError
 
-    lanes = cfg_get(load_config_readonly(), "cron", "a_lane_fallback_providers")
+    try:
+        config = ConfigStore.active().read(ConfigLayer.MERGED, on_error=OnReadError.RAISE, readonly=True)
+    except Exception as exc:
+        raise ValueError(
+            "config.yaml cannot be read, so cron.a_lane_fallback_providers is unknown and the job was not "
+            f"created; fix the file first ({type(exc).__name__})") from exc
+    lanes = cfg_get(config, "cron", "a_lane_fallback_providers")
     if lanes is None:
         return []
-    if not isinstance(lanes, list) or not all(isinstance(lane, str) and lane.strip() for lane in lanes):
+    if not isinstance(lanes, list) or not all(
+            isinstance(lane, str) and lane.strip().lower() not in ("", "auto") for lane in lanes):
         raise ValueError(
-            f"cron.a_lane_fallback_providers in config.yaml must be a list of provider names ([] = none), got {lanes!r}")
+            "cron.a_lane_fallback_providers in config.yaml must be a list of provider names, "
+            "without 'auto' ([] = none)")
     return [lane.strip() for lane in lanes]
 
 
