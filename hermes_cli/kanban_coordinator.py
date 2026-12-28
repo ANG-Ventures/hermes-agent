@@ -76,6 +76,12 @@ SIDECARS = ("kanban.db.linear-checkpoint.json", "kanban.db.mint-cap.jsonl")
 # What a forwarded call carries from the caller's environment: who is calling, never which card it works.
 FORWARDED_ENV = ("KANBAN_OPERATOR_TOKEN", "HERMES_SESSION_ID", "HERMES_PROFILE", "HERMES_SESSION_SOURCE",
                  "HERMES_TENANT", "HERMES_CRON_JOB_ID", "HERMES_KANBAN_WEB_CHAT")
+# The chat a call is made from (what ``tools.kanban_tools._resolve_notify_target`` reads): a card created through
+# the board's home subscribes that chat, as it does with the board here. Bound per turn in a gateway, so read
+# through the session context, not this process's environment.
+CHAT_ENV = tuple("HERMES_SESSION_" + name for name in (
+    "PLATFORM", "CHAT_ID", "CHAT_TYPE", "THREAD_ID", "USER_ID", "USER_ID_ALT", "SCOPE_ID", "PARENT_CHAT_ID",
+    "MESSAGE_ID", "PROFILE", "KEY"))
 # Verbs that are one request and one answer about the board, with every input in argv, stdin or a carried file.
 # Only these are sent to the board's home. Any other verb works on the files or processes of the computer it is typed
 # on (a dispatcher, a workspace sweep, an export to a local path, a stream), so away from the board it is refused
@@ -89,6 +95,7 @@ FORWARDED_VERBS = frozenset({
     "log", "runs", "heartbeat", "context", "assignees", "obligation", "home-lint"})
 LOCAL_VERBS = frozenset({"clone", "base-check"})     # git on this computer; they read no board
 CARRIED_MAX = 25 * 1024 * 1024                      # one --body-file or attached file sent with a forwarded call
+AT_PATH_FLAGS = {"--json": "json_input", "--coverage": "coverage"}     # flag -> argparse dest; the value may be @PATH
 # rsync rules under kanban/boards, each anchored to a board's own directory: an attachment may have any name.
 _BOARD_DIRS = ("/*", "/_archived/*")
 # The boards' own files: not the databases (copied by backup), the attachments, or what is this computer's own.
@@ -808,7 +815,9 @@ def _take(src: End, dst: End, new_host: str, token: str, back: tuple, remote_cmd
 
 def _forwarded_env() -> dict:
     from hermes_cli.profiles import current_profile_name
+    from gateway.session_context import get_session_env
     env = {k: os.environ[k] for k in FORWARDED_ENV if os.environ.get(k)}
+    env.update({k: str(v) for k in CHAT_ENV if (v := get_session_env(k, ""))})
     # `-p` and a gateway turn's profile are not in this environment; the far side would answer as its own profile.
     return {**env, "HERMES_PROFILE": current_profile_name() or env.get("HERMES_PROFILE", "")}
 
@@ -828,9 +837,9 @@ def _as_caller(payload: dict) -> None:
     kb.HAND_TYPED_SLASH.set(bool(payload.get("hand")))
     vouched_sessions = frozenset(payload.get("sessions") or ())
     kanban_identity.external_server = bool(payload.get("external_server"))
-    for name in (*FORWARDED_ENV, "HERMES_PROFILE_NAME", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
+    for name in (*FORWARDED_ENV, *CHAT_ENV, "HERMES_PROFILE_NAME", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
         os.environ.pop(name, None)
-    os.environ.update({k: env[k] for k in FORWARDED_ENV if env.get(k)})
+    os.environ.update({k: env[k] for k in (*FORWARDED_ENV, *CHAT_ENV) if env.get(k)})
     execution.enter_process_from_env()  # it was entered from this computer's own variables
 
 
@@ -867,14 +876,21 @@ def _send(pointer: Pointer, verb: str, payload: dict, *, capture: bool) -> subpr
                 capture=capture, stdin=json.dumps(payload) + "\n")
 
 
-def _carried(args: argparse.Namespace) -> list[dict]:
-    """The files of this computer a forwarded verb names: ``--body-file``, ``--json @PATH`` and ``attach``'s path."""
-    structured = str(getattr(args, "json_input", None) or "")
-    named = {"--body-file": getattr(args, "body_file", None), "--json": structured if structured.startswith("@") else None,
+def _named_files(args: argparse.Namespace) -> dict:
+    """``{option: token}`` for the files of this computer a verb names: ``--body-file``, ``--json @PATH``,
+    ``request-changes --coverage @PATH`` and ``attach``'s path (option ``""``)."""
+    at_path = {flag: value if (value := str(getattr(args, dest, None) or "")).startswith("@") else None
+               for flag, dest in AT_PATH_FLAGS.items()}
+    named = {"--body-file": getattr(args, "body_file", None), **at_path,
              "": getattr(args, "path", None) if args.kanban_action == "attach" else None}
+    return {option: token for option, token in named.items() if token and token != "-"}
+
+
+def _carried(args: argparse.Namespace) -> list[dict]:
+    """The files of this computer a forwarded verb names, with their bytes."""
     files = []
-    for option, token in ((o, t) for o, t in named.items() if t and t != "-"):
-        path = Path(token[1:] if token == structured else token).expanduser()
+    for option, token in _named_files(args).items():
+        path = Path(token[1:] if option in AT_PATH_FLAGS else token).expanduser()
         if path.stat().st_size > CARRIED_MAX:
             raise MoveRefused(f"{token} is over {CARRIED_MAX} bytes; it is not sent to the board's home")
         files.append({"option": option, "token": token, "name": path.name, "b64": base64.b64encode(path.read_bytes()).decode()})
@@ -1037,6 +1053,12 @@ def run_slash_created(rest: str, *, session_id: Optional[str] = None, chat_admin
         text, made = slash_created_here(rest, session_id=session_id, chat_admin=chat_admin,
                                         chat_admin_key=chat_admin_key)
         return text, made
+    # Only the text goes: a path in it would be opened on the board's home, where it is another file or none.
+    files = _named_files(kanban._slash_parser()[0].parse_args(kanban._slash_tokens(rest)))
+    if files:
+        return (f"kanban: {action}: {', '.join(files.values())} is a file of this computer and /kanban sends only "
+                f"its text to the board's home ({pointer.home}), so nothing was sent. In a terminal here, "
+                f"`hermes kanban {action} ...` carries the file."), None
     from hermes_cli.kanban_read import READ_ACTIONS
     refusal = _not_forwarded(pointer, action, reads=action in READ_ACTIONS and action != "placement-holds")
     if refusal:
@@ -1060,10 +1082,12 @@ def _plugins_dir() -> Path:
     return bundled_plugins_dir().resolve()
 
 
-def board_route_class(plugin_file: str, mount: str, this_computer: tuple) -> type:
+def board_route_class(plugin_file: str, mount: str, this_computer: tuple, not_sent: tuple = ()) -> type:
     """The route class of a dashboard plugin's board router. While the board is away, a request is answered by the
     same router on the board's home; paths under ``this_computer`` (relative to ``mount``) are about the computer the
-    dashboard runs on and stay here."""
+    dashboard runs on and stay here. A path matching one of the ``not_sent`` patterns reads the board and writes a
+    file where it runs: away from the board it is refused (409), never run on either computer."""
+    from fnmatch import fnmatchcase
     from fastapi.responses import JSONResponse, Response
     from fastapi.routing import APIRoute
     file, plugins = Path(plugin_file).resolve(), _plugins_dir()
@@ -1078,7 +1102,14 @@ def board_route_class(plugin_file: str, mount: str, this_computer: tuple) -> typ
                 path = request.scope["path"]
                 path = path[path.find(mount):] if mount in path else mount + path
                 sub = path[len(mount):]
-                if _served or any(sub == p or sub.startswith(p + "/") for p in this_computer) or away() is None:
+                if _served or away() is None:
+                    return await local(request)
+                if any(fnmatchcase(sub, pattern) for pattern in not_sent):   # first: a board may be named like a local path
+                    home = away()
+                    return JSONResponse({"detail": f"{home.line() if home else 'the board is away'}; {sub} writes a "
+                                                   "file on the computer that holds the board, so it is not sent "
+                                                   "there. Run it on that computer."}, status_code=409)
+                if any(sub == p or sub.startswith(p + "/") for p in this_computer):
                     return await local(request)
                 if not rel:
                     return JSONResponse({"detail": f"the board is away and {file} is not below the bundled plugins "

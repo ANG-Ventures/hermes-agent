@@ -51,7 +51,7 @@ log = logging.getLogger(__name__)
 
 # Board routes are answered on the board's home while the board is away; these are about this computer.
 router = APIRouter(route_class=board_route_class(__file__, "/api/plugins/kanban", (
-    "/config", "/model-options", "/profiles", "/workflow", "/orchestration", "/projects", "/estimate", "/boards/import")))
+    "/config", "/model-options", "/profiles", "/workflow", "/orchestration", "/projects", "/estimate", "/boards/import"), not_sent=("/boards/*/export",)))
 
 _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
 
