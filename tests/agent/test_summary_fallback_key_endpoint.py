@@ -125,6 +125,19 @@ def test_refusal_routes_keep_the_entrys_transport(wire):
     assert lcm["api_mode"] == builtin["api_mode"] == "anthropic_messages"
 
 
+@pytest.mark.parametrize("name", ["or", "openrouter"])
+@pytest.mark.parametrize("path, before", PATHS)
+def test_openrouter_key_ignores_a_named_entry_the_router_never_reads(wire, monkeypatch, path, before, name):
+    """The router's OpenRouter branch runs before the named lookup, so ``providers.openrouter`` supplies no URL
+    and the pool row's would be used (ee68d411be20, second form)."""
+    row = SimpleNamespace(runtime_api_key="KEY-POOL", runtime_base_url="https://pool.example/v1")
+    monkeypatch.setattr(aux, "_select_pool_entry", lambda *_a, **_kw: (True, row))
+    sent = wire({"provider": name, "model": "backup-model", "api_key": "KEY-B"},
+                providers={"openrouter": {"base_url": "https://named.example/v1"}})
+    path()
+    assert sent == [*before, (OPENROUTER, "KEY-B", "backup-model")]
+
+
 @pytest.mark.parametrize("path, before", PATHS)
 def test_url_without_a_key_on_a_builtin_provider_is_skipped(wire, caplog, path, before):
     """The provider's stored key never goes to the entry's URL; the next entry is used instead."""

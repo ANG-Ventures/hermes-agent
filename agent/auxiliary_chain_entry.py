@@ -31,9 +31,11 @@ def own_route_entry(entry: dict[str, Any], label: str) -> Optional[dict[str, Any
     base_url = str(entry.get("base_url") or "").strip()
     if key:
         own_urls = {"openrouter": aux.OPENROUTER_BASE_URL, "anthropic": aux._ANTHROPIC_DEFAULT_BASE_URL}
-        # The router's lookup order: a ``providers:`` entry under the raw or canonical name supplies its own URL.
+        # As the router does: a provider with its own branch (OpenRouter) never reads ``providers:``; for the
+        # others an entry there, under the raw or canonical name, supplies its own URL.
         name = aux._normalize_aux_provider(provider)
-        named = aux._named_custom_provider_present(provider) or aux._named_custom_provider_present(name)
+        named = name not in aux._EXPLICIT_PROVIDER_BRANCHES and (
+            aux._named_custom_provider_present(provider) or aux._named_custom_provider_present(name))
         own_url = base_url or (None if named else own_urls.get(name))
         return {**entry, "api_key": key, **({"base_url": own_url} if own_url else {})}
     if (base_url and provider not in aux._LOCAL_SERVER_ALIASES
