@@ -19,6 +19,7 @@ from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, _conf
 from tests.hermes_cli.test_kanban_linear_split_index import CHECKPOINT, SPLIT, _cold
 from tests.hermes_cli.test_kanban_linear_split_index import _board as _split_board
 from tests.hermes_cli.test_kanban_linear_w5 import cli
+from tests.waiting import wait_until
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 A, B, C = "t_00000000", "t_00000001", "t_00000002"
@@ -403,7 +404,8 @@ def test_reenrolled_board_and_attribution_upgrade_still_certify(fake, tmp_path, 
 
 
 def test_every_sync_confirms_while_writers_never_stop(fake, tmp_path, monkeypatch):
-    wrote = []
+    """Each sync waits for the writer, not for a time: writes land before it, while it sends, and after it."""
+    wrote, during = [], []
 
     def write(stop):
         with contextlib.closing(kb.connect()) as conn:
@@ -415,12 +417,21 @@ def test_every_sync_confirms_while_writers_never_stop(fake, tmp_path, monkeypatc
                     kb.edit_task(conn, card, title=f"alpha card {len(wrote)}")
                 wrote.append(card)
                 stop.wait(0.01)
+
+    def more(n):
+        goal = len(wrote) + n
+        wait_until(lambda: len(wrote) >= goal or not writer.is_alive(), timeout=60, what=f"{n} more writes")
+        assert len(wrote) >= goal, "the writer died"
+        return n
     for _ in range(5):
         stop = threading.Event()
         writer = threading.Thread(target=write, args=(stop,))
         writer.start()
         try:
+            more(1)
+            _during_send(fake, monkeypatch, lambda: during.append(more(4)))
             step = cli("linear-sync")
+            more(2)                                                           # an edit and a comment
         finally:
             stop.set()
             writer.join()
@@ -429,4 +440,4 @@ def test_every_sync_confirms_while_writers_never_stop(fake, tmp_path, monkeypatc
         rebuilt, _, _ = _cold(tmp_path, monkeypatch)
         assert rebuilt["exit"] == 0 and "staged=3" in rebuilt["stdout"], rebuilt
         shutil.rmtree(tmp_path / "blank")
-    assert len(wrote) > 20
+    assert during == [4] * 5
