@@ -43,6 +43,7 @@ from agent.conversation_compression_archive import MERGED_DURABLE_ROWS, RETIRED_
 from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from agent.interrupt_compat import request_hard_interrupt
 from agent.message_metadata import ABSORBED_MESSAGE_UIDS, MERGED_TURN_PREFIX, MESSAGE_UID, ORIGIN, copy_identity_fields, is_compaction_scaffolding, replay_metadata_fields
+from agent.notice_text import NoticeKind, notice_kind
 from agent.turn_context import compression_made_progress
 from agent.session_activity import ActivityProvenance, AwakeIdleMeter
 from hermes_cli.config import cfg_get
@@ -110,6 +111,10 @@ _TELEGRAM_NOISY_STATUS_RE = re.compile(
     rf"|{re.escape(COMPACTION_DONE_STATUS)}|{re.escape(COMPRESSION_REFUSED_WOULD_GROW_WARNING)}"
     r")",
     re.IGNORECASE | re.DOTALL)
+# A stamped line needs no wording match. COMPACTION_PROGRESS is in neither set: the below-threshold
+# maintenance line is shown, the routine ones are not, so the words still decide it.
+_SHOWN_NOTICE_KINDS = frozenset({NoticeKind.ROUTE_CHANGE, NoticeKind.COMPACTION})
+_HIDDEN_NOTICE_KINDS = frozenset({NoticeKind.RETRY, NoticeKind.AUXILIARY_FAILURE})
 
 _HYGIENE_COOLDOWN_LADDER_MULTIPLIERS = (1, 3, 9)
 # Ceiling on an escalated cooldown (cf. _RECONNECT_BACKOFF_CAP): base × ladder can reach 9h ≈ "compaction off".
@@ -731,12 +736,14 @@ def _prepare_gateway_status_message(platform: Any, event_type: str, message: str
         return None
     if _gateway_surface_passes_raw_text(platform):
         return text
-    if hidden_outside_dm(chat_type, str(message or "")) or is_terminal_failure_status(message):
+    kind = notice_kind(message)
+    if (kind in _HIDDEN_NOTICE_KINDS or hidden_outside_dm(chat_type, str(message or ""))
+            or is_terminal_failure_status(message)):
         return None
 
     text = _redact_gateway_user_facing_secrets(text)
     # Opt-in `compression.progress_notices` lets ROUTINE (template-derived) progress through; other noise stays.
-    if _TELEGRAM_NOISY_STATUS_RE.search(text) and not (
+    if kind not in _SHOWN_NOTICE_KINDS and _TELEGRAM_NOISY_STATUS_RE.search(text) and not (
         _gateway_compression_progress_notices_enabled() and _COMPRESSION_PROGRESS_STATUS_RE.search(text)
     ):
         return None
@@ -3961,19 +3968,6 @@ def _footer_context_tokens(agent_result: dict) -> int:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     return agent_result.get("last_prompt_tokens", 0) or 0
-
-def _is_model_route_change_status(message: str) -> bool:
-    """Return whether ``message`` is a durable route/effort announcement.
-
-    The warning prefix is matched with an optional U+FE0F variation selector:
-    the emitter uses emoji presentation (``⚠️``) so the notice renders as the
-    warning emoji on chat surfaces, but a bare ``⚠`` must keep matching so an
-    older/plain-text producer is never silently dropped by this gate.
-    """
-    text = str(message or "").lstrip()
-    if text.startswith(("🔄 Model fallback", "🔄 Model recovery", "🔀 Model switched")):
-        return True
-    return text.startswith("⚠️ replying on ") or text.startswith("⚠ replying on ")
 
 def _executor_drain_timeout() -> float:
     """Return the bounded executor-drain timeout (seconds) for shutdown."""
