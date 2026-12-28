@@ -3358,19 +3358,19 @@ def _cmd_claim_unheld(args: argparse.Namespace) -> int:
                 return 1
             claim, kw = kb.claim_review_task, {"session_ref": session_ref, "operator_claim": True}
         else:
-            claim, kw = kb.claim_task, {}
+            from hermes_cli.kanban_db_graph import claim_by_hand     # refused while the last run may live on a pool host
+            claim, kw = claim_by_hand, {}
         try:
             task = kb.gated_claim(conn, args.task_id, claim, ttl_seconds=args.ttl, **kw)
         except RuntimeError as exc:
-            if str(getattr(exc, "code", "")).startswith("linear_"):   # kanban_linear_out.LinearOutRefused
+            if str(getattr(exc, "code", "")).startswith(("linear_", "loop_host_")):   # LinearOutRefused, HostRunLives
                 return _err(str(exc))
             raise
         if task is None:
             existing = kb.SqliteRecordStore(conn).get_task(args.task_id)
             if existing is None:
                 return _err(f"no such task: {args.task_id}")
-            return _err(f"cannot claim {args.task_id}: status={existing.status} "
-                        f"lock={existing.claim_lock or '(none)'}")
+            return _err(f"cannot claim {args.task_id}: status={existing.status} lock={existing.claim_lock or '(none)'}")
         workspace = kbw.resolve_workspace(task)
         kbw.set_workspace_path(conn, task.id, str(workspace))
     print(f"Claimed {task.id}\nWorkspace: {workspace}")

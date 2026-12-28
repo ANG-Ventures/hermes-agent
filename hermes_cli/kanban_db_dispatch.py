@@ -1238,7 +1238,7 @@ def _terminate_reclaimed_worker(
         info["terminated"] = not _worker_alive(pid, started_at)
         return info
 
-    for _ in range(10):
+    for _ in range(_klh.term_polls(conn, run_id)):
         if not _kb._pid_alive(pid):
             info["terminated"] = True
             _kb._reap_terminated_worker_session(

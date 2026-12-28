@@ -35,6 +35,12 @@ t_80e24f69). The line
 holds only a start whose loop would run on this host: while it holds, the tick asks the allocator for a host loop on the
 hosts that run it and on no other (:func:`candidate_hosts`), and with none open the card waits :data:`NO_LOOP_HOST`.
 
+A loop outlives its stub's connection, so a stub that dies without the host's proof that its run is dead leaves a run
+behind. The card's next run starts (:func:`stop_wait`) only when the host has PROVEN that run dead, every process of it
+gone, which :func:`settle_stops` asks of it every tick; or when the host cannot be reached and :data:`UNREACHED_SECONDS`
+have passed on this host's monotonic clock since the stub was first seen dead: the loop ends itself after 15 minutes on
+its own. No shorter wait opens it, and no wall clock is compared on either side.
+
 A native lane with ``foreign_lane.pool_host: true`` (cc-worker, t_2bdd2c0b) has no agent loop here either: its lane
 runs on whatever pool host its card is placed on, from that host's skills mirror. So it is a host loop on every pool
 host, whatever the card's line, the switch and the readiness table say, and counts as one stub.
@@ -43,10 +49,14 @@ host, whatever the card's line, the switch and the readiness table say, and coun
 from __future__ import annotations
 
 import copy
+import dataclasses
+import functools
+import json
 import re
 import sqlite3
+import subprocess
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, TypeVar, cast
 from urllib.parse import urlsplit
 
 from hermes_cli.kanban_dispatch_defaults import ADMIT_ANY
@@ -61,6 +71,11 @@ NO_LOOP_HOST = "no_loop_host"       # placement_waits code: the line holds, and 
 RESOURCES_OFF_FILE = "worker-loop-resources.off"  # in the same state dir; hermes-home's allocator reads it too
 OLD_MAX_STUBS = 70                  # the count that file brings back
 STUB_GIB = 0.25                     # one stub here: 63 live ones measured 2026-12-27, 0.15 median, 0.22 max
+OWED = "loop_host_stop_owed"        # on an ended run: its stub was first seen dead, at this reading of this boot's monotonic clock
+STOP_WAIT = "loop_host_stop_unconfirmed"    # respawn-guard reason: the card's last run is not proven dead on its host
+STOP_TRY_SECONDS = 30               # one connection that asks a host to end a run and prove it is given this long
+UNREACHED_SECONDS = 16 * 60         # a host that cannot be asked: this long after the stub was seen dead its loop has ended itself
+RECENT_RUNS = 5000                  # :func:`settle_stops` looks at this many newest runs: days of them
 FALLBACK_MINUTES_DEFAULT = 10
 _LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t\r]*$", re.MULTILINE)
 _GREEN = re.compile(r"^Green in every column: (.*) \(\d+ of \d+\)$", re.MULTILINE)
@@ -438,7 +453,7 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
 def requeue_refused(conn: sqlite3.Connection) -> None:
     """Make every card ready again whose stub ended because the host refused the loop. No agent ran and the next run goes
     to another host, so nothing is waited for: no failure, no cooldown. Runs before the crash sweep, which would book
-    the stub's exit code as ``infra_unavailable``."""
+    the stub's exit code as ``infra_unavailable``. Then, in the same place of the tick, :func:`settle_stops`."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_dispatch import _record_task_failure
     from hermes_cli.kanban_loop_stub import REFUSED
@@ -454,6 +469,7 @@ def requeue_refused(conn: sqlite3.Connection) -> None:
             conn, task.id, f"{said.get('host')} refused the worker loop (rc {said.get('rc')}); the next run "
             "leaves that host out. No failure counted.", outcome="reclaimed", infrastructure=True, release_claim=True, end_run=True,
             expected_run_id=run_id)
+    settle_stops(conn)
 
 
 def other_hold(cache: dict) -> Optional[str]:
@@ -626,3 +642,168 @@ def held_reason(held: str, host_loop: Callable[..., bool], plan: Any, row: Any, 
                 if is_load_wait(held) and other_hold(cache) is None else "")
     return (f"{ADMIT_FULL_LOOP}: new agent starts are held on the Studio, {held}, and this card's agent loop would run on "
             f"the Studio; {way}{override}")
+
+
+# -- a run whose stub is gone -------------------------------------------------------------------------------------
+
+_Guard = TypeVar("_Guard", bound=Callable[..., Optional[str]])
+
+
+@dataclasses.dataclass
+class _Ask:
+    """What this process knows of asking one run's host: the open connection and when it was made, and how the last
+    one that ended came out (``silent``: no answer; ``alive``: the host answered, and something of the run lives)."""
+    proc: Optional[subprocess.Popen] = None
+    since: float = 0.0
+    last: Optional[str] = None
+
+
+_asking: dict[tuple[str, int], _Ask] = {}       # (board file, run id) -> the asking of its host
+
+
+def term_polls(conn: Optional[sqlite3.Connection], run_id: Optional[int]) -> int:
+    """Half-second polls a worker gets between SIGTERM and SIGKILL: ten, and for the stub of a loop on a pool host
+    enough for that host to end the run and prove it (``kanban_loop_stub.STOP_WAIT_SECONDS``) and two seconds more."""
+    from hermes_cli.kanban_db_graph import run_has_event
+    from hermes_cli.kanban_loop_stub import SENT, STOP_WAIT_SECONDS
+    stub = conn is not None and run_id is not None and run_has_event(conn, run_id, SENT)
+    return (STOP_WAIT_SECONDS + 2) * 2 if stub else 10
+
+
+def _stub_dead_for(conn: sqlite3.Connection, run: Any) -> Optional[float]:
+    """Seconds, on this host's monotonic clock, since the stub of ended ``run`` was first seen dead here; None while
+    it lives (it has the host end the run itself, and the terminal reap ends it). The first sight is written on the
+    run with that clock's reading and this boot's id, so a restarted dispatcher counts on. A reading of another
+    boot, whose clock began again, counts for nothing: the wait starts again."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import _boot_id
+    from hermes_cli.kanban_db_dispatch import _worker_alive
+    from hermes_cli.kanban_db_graph import newest_run_event
+    if run["worker_pid"] and str(run["claim_lock"] or "").startswith(kb._host_prefix()) \
+            and _worker_alive(run["worker_pid"], run["worker_started_at"]):
+        return None
+    now, boot = time.monotonic(), _boot_id()
+    said = newest_run_event(conn, run["id"], OWED)
+    if said.get("boot") == boot and type(said.get("mono")) in (int, float) and said["mono"] <= now:
+        return now - said["mono"]
+    with kb.write_txn(conn, allow_nested=True):      # the guard may ask inside a caller's transaction
+        kb._append_event(conn, run["task_id"], OWED, {"mono": now, "boot": boot}, run_id=run["id"])
+    return 0.0
+
+
+def _unsettled(conn: sqlite3.Connection, **which: Any) -> list:
+    """Ended runs whose start went to a pool host and that nothing has said dead (``open_host_runs``)."""
+    from hermes_cli.kanban_db_graph import open_host_runs
+    from hermes_cli.kanban_loop_stub import ENDED, SENT
+    return open_host_runs(conn, SENT, ENDED, **which)
+
+
+def stop_wait(conn: sqlite3.Connection, task_id: str, now: int, detail: Optional[dict] = None) -> Optional[str]:
+    """:data:`STOP_WAIT` while the card's last run may still have a process on a pool host: its start went there, and
+    its run has no word that the host proved it dead or stayed unreachable past the loop's own end
+    (:func:`settle_stops` and the stub write that). No time alone opens this. ``now``, the wall clock, only tells the
+    card when the wait ends at the latest."""
+    from hermes_cli import kanban_db as kb
+    for run in _unsettled(conn, card=task_id):
+        dead_for = _stub_dead_for(conn, run)
+        if detail is not None:
+            host = kb._json_dict(run["payload"]).get("host")
+            latest = "" if dead_for is None else time.strftime(
+                ", or until %H:%M if it cannot be reached", time.localtime(now + max(UNREACHED_SECONDS - dead_for, 0) + 60))
+            detail["hold"] = f"waiting for {host} to confirm run {run['id']} is dead{latest}"
+        return STOP_WAIT
+    return None
+
+
+def after_stop_wait(guard: _Guard) -> _Guard:
+    """The respawn guard behind :func:`stop_wait`: asked before every start of a card, from every lane."""
+    @functools.wraps(guard)
+    def checked(conn: sqlite3.Connection, task_id: str, **how: Any) -> Optional[str]:
+        return stop_wait(conn, task_id, int(time.time()), how.get("detail")) or guard(conn, task_id, **how)
+    return cast(_Guard, checked)
+
+
+def _ask_stop(start: dict, task_id: str) -> Optional[subprocess.Popen]:
+    """Open one connection that has the host of ``start`` end that run and prove it; None when it cannot be made."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
+    from hermes_cli.kanban_loop_attach import FENCE
+    from hermes_cli.kanban_loop_stub import boot_remote, host_ssh_argv
+    from hermes_cli.kanban_worker_pool import load_pool
+    fence, commit = str(start.get("fence")), str(start.get("commit"))
+    host = next((h for h in load_pool(kb.kanban_home() / "fleet", kanban_cfg=_root_kanban_cfg())[0]
+                 if h.name == start.get("host")), None)
+    if host is None or not FENCE.fullmatch(fence) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return None
+    remote = boot_remote(commit, entry="hermes_cli.kanban_loop_attach", before=f"export HERMES_KANBAN_TASK={task_id}; ")
+    try:
+        proc = subprocess.Popen(host_ssh_argv(host, remote), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps({"fence": fence, "stop": True}).encode() + b"\n")
+        proc.stdin.close()
+    except OSError:
+        return None
+    return proc
+
+
+def _answer(proc: subprocess.Popen) -> Optional[dict]:
+    """The host's word, from an ended connection that asked it to end a run: ``dead`` true with the ``proof``, or
+    false; None when it gave none."""
+    assert proc.stdout is not None
+    for line in reversed((proc.stdout.read() or b"").splitlines()):
+        try:
+            said = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(said, dict) and "dead" in said:
+            return said
+    return None
+
+
+def _drop(proc: Optional[subprocess.Popen]) -> None:
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+        proc.wait()
+
+
+def settle_stops(conn: sqlite3.Connection, ask: Callable[[dict, str], Optional[subprocess.Popen]] = _ask_stop) -> None:
+    """For every ended run whose stub is dead and that nothing has said dead: have its host end it and prove it, once
+    a tick, without waiting (a connection is read on a later tick; the dispatcher never waits for a host). The run is
+    settled, and its card's next run may start, by one of two words written on it. ``dead``, with the host's proof
+    that no process of it is left. Or ``unreachable``: the last asking brought no answer at all, and
+    :data:`UNREACHED_SECONDS` have passed on this host's monotonic clock since the stub was first seen dead, by when
+    the loop has ended itself. A host that answers that something of the run still lives is asked again, for as long
+    as it takes."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_loop_stub import ENDED
+    board = conn.execute("PRAGMA database_list").fetchone()[2]
+    before = {key: _asking.pop(key) for key in [k for k in _asking if k[0] == board]}
+    for run in _unsettled(conn, newest=RECENT_RUNS):
+        dead_for = _stub_dead_for(conn, run)
+        if dead_for is None:
+            continue
+        state, said = before.pop((board, run["id"]), None) or _Ask(), None
+        if state.proc is not None and state.proc.poll() is not None:
+            said, state.proc = _answer(state.proc), None
+            state.last = "silent" if said is None else "alive"
+        elif state.proc is not None and time.monotonic() - state.since > STOP_TRY_SECONDS:
+            _drop(state.proc)
+            state.proc, state.last = None, "silent"
+        word = None
+        if said is not None and said.get("dead"):
+            word = {"how": "dead", "proof": said.get("proof")}
+        elif state.last == "silent" and dead_for > UNREACHED_SECONDS:
+            word = {"how": "unreachable", "seconds": int(dead_for)}
+        if word is not None:
+            _drop(state.proc)
+            with kb.write_txn(conn):
+                kb._append_event(conn, run["task_id"], ENDED, {**word, "by": "dispatcher"}, run_id=run["id"])
+            continue
+        if state.proc is None:
+            state.proc, state.since = ask(kb._json_dict(run["payload"]), run["task_id"]), time.monotonic()
+            if state.proc is None:      # no such pool host any more, or no ssh: it cannot be asked
+                state.last = "silent"
+        _asking[board, run["id"]] = state
+    for state in before.values():       # its run is settled, or its stub is back
+        _drop(state.proc)

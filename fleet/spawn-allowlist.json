@@ -115,11 +115,19 @@
    "expires": "2027-05-31"
   },
   {
-   "path": "hermes_cli/kanban_loop_stub.py",
-   "scope": "main",
+   "path": "hermes_cli/kanban_loop_host.py",
+   "scope": "_ask_stop",
    "kind": "ssh",
    "count": 1,
-   "reason": "the one connection of a `loop: host` worker (t_bae4dadb), places no new work: the dispatcher booked this card on this host before it started the stub, and holds that reservation until the run ends. Same registration as the per-tool-call worker ssh (terminal_backends/ssh.py)",
+   "reason": "tells a pool host to stop the loop of a run whose stub died (t_49ce70da); it places no work, it ends work the dispatcher booked there",
+   "expires": "2027-05-31"
+  },
+  {
+   "path": "hermes_cli/kanban_loop_stub.py",
+   "scope": "main.connect",
+   "kind": "ssh",
+   "count": 1,
+   "reason": "the connection of a `loop: host` worker (t_bae4dadb), made again when it drops (t_49ce70da), places no new work: the dispatcher booked this card on this host before it started the stub, and holds that reservation until the run ends. Same registration as the per-tool-call worker ssh (terminal_backends/ssh.py)",
    "expires": "2027-05-31"
   },
   {

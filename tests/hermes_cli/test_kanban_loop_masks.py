@@ -11,7 +11,7 @@ import pytest
 from agent import redact_home_files
 from hermes_cli import kanban_loop_stub as stub_mod
 
-from tests.hermes_cli.test_kanban_loop_host import card
+from tests.hermes_cli.test_kanban_loop_host import attach_argv, card
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home
 
 pytestmark = pytest.mark.platforms("linux", "macos")
@@ -32,12 +32,12 @@ def loop():     # in place of the agent: a command that prints what the board's 
     with open(@OUT@, "w", encoding="utf-8") as f:
         json.dump({"start": start, "out": out}, f)
 
-def read_start(self, _real=r.Link.read_start):
+def read_start(self, _real=r.Spool.read_start):
     global start
     start = _real(self)
     return start
 
-r.Link.read_start, r.check_ready = read_start, lambda start: None
+r.Spool.read_start, r.check_ready = read_start, lambda start: None
 hermes_cli.main = types.SimpleNamespace(main=loop)
 r.main()
 """
@@ -58,7 +58,7 @@ def test_a_host_loop_masks_the_roots_credentials_and_never_receives_them(card, h
     for name, value in {"REPO": REPO, "HOME": host_home, "PRINTED": printed, "OUT": out}.items():
         script.write_text((script.read_text(encoding="utf-8") if script.exists() else _LEAK_LOOP)
                           .replace(f"@{name}@", repr(str(value))), encoding="utf-8")
-    monkeypatch.setattr(stub_mod, "ssh_argv", lambda *a: [sys.executable, str(script)])
+    monkeypatch.setattr(stub_mod, "ssh_argv", lambda *a: attach_argv(script, host_home))
     monkeypatch.setattr(sys, "argv", ["stub"])
     monkeypatch.setattr(redact_home_files, "_RECHECK_S", 0.0)      # this process looked at the home before they were written
     monkeypatch.setattr(redact_home_files, "_DUE", {})

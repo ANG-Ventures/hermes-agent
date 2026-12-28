@@ -4,7 +4,7 @@ import sqlite3
 import time
 from typing import Any, Optional
 from hermes_cli import kanban_db as _kb
-from hermes_cli.kanban_loop_host import BOOKED
+from hermes_cli.kanban_loop_host import BOOKED, STOP_WAIT, stop_wait
 
 
 def inherit_creator_origin(
@@ -329,3 +329,46 @@ def running_host_loops(conn: sqlite3.Connection) -> int:
     return conn.execute(
         "SELECT COUNT(DISTINCT t.id) FROM tasks t JOIN task_events e ON e.run_id = t.current_run_id WHERE t.status = "
         "'running' AND e.task_id = t.id AND e.kind IN (?, 'loop_host_started')", (BOOKED,)).fetchone()[0]
+
+
+def run_has_event(conn: sqlite3.Connection, run_id: int, kind: str) -> bool:
+    return conn.execute("SELECT 1 FROM task_events WHERE run_id = ? AND kind = ?", (run_id, kind)).fetchone() is not None
+
+
+def newest_run_event(conn: sqlite3.Connection, run_id: int, kind: str) -> dict:
+    """Payload of the run's newest event of ``kind``; empty when it has none."""
+    row = conn.execute("SELECT payload FROM task_events WHERE run_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+                       (run_id, kind)).fetchone()
+    return _kb._json_dict(row[0]) if row is not None else {}
+
+
+_OPEN_HOST_RUNS = (
+    "SELECT r.id, r.task_id, r.worker_pid, r.worker_started_at, r.claim_lock, s.payload FROM task_runs r "
+    "JOIN task_events s ON s.run_id = r.id AND s.kind = ? WHERE r.ended_at IS NOT NULL "
+    "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.run_id = r.id AND e.kind = ?) AND r.id ")
+
+
+def open_host_runs(conn: sqlite3.Connection, sent: str, ended: str, *, card: Optional[str] = None,
+                   newest: int = 0) -> list:
+    """Ended runs with a ``sent`` event (their start went to a pool host) and no ``ended`` one (nothing says they are
+    dead there), each with the ``sent`` payload. Of ``card``: its last run only, so a start costs one run's events
+    however long the board's history is. Else of the board's ``newest`` runs."""
+    if card is not None:
+        return conn.execute(_OPEN_HOST_RUNS + "= (SELECT MAX(id) FROM task_runs WHERE task_id = ?)",
+                            (sent, ended, card)).fetchall()
+    return conn.execute(_OPEN_HOST_RUNS + "> (SELECT COALESCE(MAX(id), 0) FROM task_runs) - ?",
+                        (sent, ended, newest)).fetchall()
+
+
+class HostRunLives(RuntimeError):
+    """A claim by hand was refused: the card's last run is not proven dead on its pool host."""
+    code = STOP_WAIT
+
+
+def claim_by_hand(conn: sqlite3.Connection, task_id: str, **kw: Any) -> Optional[Any]:
+    """``claim_task`` for ``hermes kanban claim``, behind the wait every start by the dispatcher is behind
+    (``kanban_loop_host.stop_wait``): never beside a run of the card that may still live on a pool host."""
+    detail: dict = {}
+    if stop_wait(conn, task_id, int(time.time()), detail):
+        raise HostRunLives(f"cannot claim {task_id}: {STOP_WAIT}, {detail.get('hold')}")
+    return _kb.claim_task(conn, task_id, **kw)
