@@ -352,12 +352,20 @@ class _Fold:
 _Rows = dict[int, tuple]
 #: What makes a message row the same message in the home file and in a session's file. Not its id alone: a
 #: ``state.db`` put back from before a heat numbers its next messages from its old counter, so it gives an id the
-#: file holds to another message, of the same session too.
-_SAME_MESSAGE = "SELECT id, message_uid, role, timestamp FROM messages WHERE session_id = ?"
+#: file holds to another message, of the same session too. And its content: a user row is rewritten in place
+#: (``set_user_message_content``), and which side holds the later text cannot be told, so neither is written over.
+_SAME_MESSAGE = "SELECT id, message_uid, role, timestamp, content FROM messages WHERE session_id = ?"
+
+
+def _messages(conn: sqlite3.Connection, session_id: str) -> _Rows:
+    """A session's messages by id (``_SAME_MESSAGE``), the content as a digest."""
+    return {row[0]: (*row[1:4], hashlib.sha256(repr(row[4]).encode()).digest())
+            for row in conn.execute(_SAME_MESSAGE, (session_id,))}
 
 
 def _only_in_file(ids: _Rows, home: _Rows) -> set[int]:
-    """The ids of the file's messages the home file does not hold: not at that id, or another message there."""
+    """The ids of the file's messages the home file does not hold: not at that id, or another message or other
+    content there."""
     return {row_id for row_id, same in ids.items() if home.get(row_id) != same}
 
 
@@ -380,19 +388,25 @@ def _kept(conn: sqlite3.Connection, path: Path, session_id: str) -> Optional[tup
         raise
     except sqlite3.Error as exc:
         raise SessionFileRefused("in_use", f"{path} cannot be read now ({exc}); it stays where it is") from exc
-    with closing(reader):
+    def read(what: Callable[[], T]) -> Optional[T]:
         try:
-            generation = session_file.block_of(reader)
-            ids = {row[0]: tuple(row[1:]) for row in reader.execute(_SAME_MESSAGE, (session_id,))}
+            return what()
         except sqlite3.Error as exc:
             if session_file.damage(exc) is not None:
                 return None
             raise SessionFileRefused("in_use", f"{path} cannot be read now ({exc}); it stays where it is") from exc
-    if (conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_id_blocks'").fetchone()
-            and conn.execute("SELECT 1 FROM session_id_blocks WHERE first_id = ? AND session_id = ?",
-                             (generation, session_id)).fetchone()):
-        return None
-    home = {row[0]: tuple(row[1:]) for row in conn.execute(_SAME_MESSAGE, (session_id,))}
+
+    with closing(reader):
+        if (generation := read(lambda: session_file.block_of(reader))) is None:
+            return None
+        # Before the messages are read: a leftover is the common case, and its text is not gone through.
+        if (conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_id_blocks'").fetchone()
+                and conn.execute("SELECT 1 FROM session_id_blocks WHERE first_id = ? AND session_id = ?",
+                                 (generation, session_id)).fetchone()):
+            return None
+        if (ids := read(lambda: _messages(reader, session_id))) is None:
+            return None
+    home = _messages(conn, session_id)
     return (generation, ids, home) if _only_in_file(ids, home) else None
 
 
@@ -434,8 +448,8 @@ def _adopt(conn: sqlite3.Connection, session_id: str, path: Path, found: os.stat
     if mine := _only_in_file(home, ids):
         raise SessionFileRefused("differs", (
             f"{path} holds {len(only)} message(s) of session {session_id!r} that state.db does not have, and "
-            f"state.db holds {len(mine)} the file does not ({len(mine & only)} of them under an id the file gave "
-            f"another message), so neither is the whole session; {discard}"))
+            f"state.db holds {len(mine)} the file does not ({len(mine & only)} of them under an id where the file "
+            f"holds another message or other content), so neither is the whole session; {discard}"))
     last = generation + SESSION_ID_BLOCK - 1
     # The file's rows below its block were the home file's own when it was heated; the home file was put back
     # from before some of them and may have numbered another session's rows alike since. A fold would refuse on
@@ -680,7 +694,7 @@ def _file_ids(path: Path, session_id: str) -> Optional[_Rows]:
     """The messages a session's file holds, by id; None when it is not there or cannot be read now."""
     try:
         with closing(session_file.open_reader(path, session_id)) as reader:
-            return {row[0]: tuple(row[1:]) for row in reader.execute(_SAME_MESSAGE, (session_id,))}
+            return _messages(reader, session_id)
     except (sqlite3.Error, SessionFileMissing, SessionFileDamaged, SessionFileRefused):
         return None
 
@@ -747,7 +761,7 @@ def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
                     "may be on a volume that is not mounted; nothing was changed. If this home was copied or restored "
                     "to another volume, `--discard-file` releases the session"))
         aside[:] = [] if found is None or found.st_size else [(found.st_dev, found.st_ino)]
-        ids = {row[0]: tuple(row[1:]) for row in conn.execute(_SAME_MESSAGE, (session_id,))}
+        ids = _messages(conn, session_id)
         if not dry_run:
             if found is not None and found.st_size:
                 wal = session_file.look(Path(f"{path}-wal"))

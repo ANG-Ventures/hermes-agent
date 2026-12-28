@@ -126,6 +126,38 @@ def test_a_snapshot_that_leaves_state_db_out_leaves_the_session_files_out(home, 
     assert "1 session file(s) NOT captured" in capsys.readouterr().out
 
 
+def test_a_snapshot_that_leaves_a_session_file_out_leaves_state_db_out(home, capsys):
+    """Prism 2da717a58633: a session file over the size cap was skipped and the ``state.db`` that names it was
+    taken; restored after a fold and a sweep, the registry named a file that was not there."""
+    _heated(home, "in the file " * 200_000)
+    cap = session_file.path_for(home, "one").stat().st_size - 1
+    assert (home / "state.db").stat().st_size <= cap
+    snapshot = create_quick_snapshot(hermes_home=home, max_file_size=cap)
+    manifest = json.loads((home / "state-snapshots" / snapshot / "manifest.json").read_text(encoding="utf-8"))
+    assert "state.db" not in manifest["files"] and _rel(home) not in manifest["files"]
+    assert manifest["failed_dbs"] == ["state.db"] and manifest["oversized_skipped"] == [_rel(home)]
+    assert not (home / "state-snapshots" / snapshot / "state.db").exists()
+    assert "state.db and the session files NOT captured" in capsys.readouterr().out
+
+
+def test_a_restore_puts_back_a_kept_file_where_no_file_is(home):
+    """Prism 41b410af18db: after a restore from before a heat the session's file is one ``state.db`` does not
+    name, and it holds the only copy of the turns since. A later snapshot took it, and its restore left it out."""
+    before = create_quick_snapshot(hermes_home=home, label="before")
+    _heated(home, "only in the file")
+    assert restore_quick_snapshot(before, hermes_home=home) is True
+    persistence_assembly.close_all_stores()
+    later = create_quick_snapshot(hermes_home=home, label="later")
+    path = session_file.path_for(home, "one")
+    for side in ("", "-wal", "-shm"):
+        path.with_name(path.name + side).unlink(missing_ok=True)
+    assert restore_quick_snapshot(later, hermes_home=home) is True
+    assert _file_texts(home) == ["before the heat", "only in the file"]
+    _store, door = _opened(home)
+    assert door.heat_session("one").status == "adopted" and door.fold_session("one").status == "folded"
+    assert _texts(home) == ["before the heat", "only in the file"]
+
+
 def test_a_restore_that_does_not_restore_state_db_leaves_the_live_session_files(home):
     _heated(home, "in the file")
     snapshot = create_quick_snapshot(hermes_home=home)

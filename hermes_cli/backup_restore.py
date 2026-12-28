@@ -416,6 +416,20 @@ def quick_snapshot_entries(state_files, home: Path, manifest):
         logger.warning("Quick snapshot left out %d session file(s): state.db was not captured", len(session_files))
 
 
+def drop_split_session_unit(manifest: dict, staging_dir: Path, missed) -> list[str]:
+    """Take ``state.db`` and the session files back out of a snapshot when a session file is in ``missed`` (over the
+    size cap, a failed copy); ``["state.db"]`` then, to be reported as not captured. Its ``state.db`` may name the
+    missing file, and restored it would have the registry name a file that is not there, or an unrelated later one."""
+    if "state.db" not in manifest or not any(is_session_file(rel) for rel in missed):
+        return []
+    for rel in [rel for rel in manifest if rel == "state.db" or is_session_file(rel)]:
+        (staging_dir / rel).unlink(missing_ok=True)
+        del manifest[rel]
+    print("  ⚠ Snapshot: state.db and the session files NOT captured: a session file was not, "
+          "and they are restored only together")
+    return ["state.db"]
+
+
 def is_session_file(rel: str) -> bool:
     """Whether a quick-snapshot entry is one of :func:`quick_session_files`."""
     parts = Path(rel).parts
@@ -469,9 +483,9 @@ def session_files_restorable(files, entry_paths, home: Path) -> bool:
 def restore_session_files(files, entry_paths, home: Path, *, state_restored: bool) -> tuple[int, bool]:
     """Restore the session files of a snapshot AFTER its ``state.db``; ``(how many, whether one that was due was
     not restored)``. They are one unit with that ``state.db``: when it was not restored (not in the snapshot, or
-    refused) no session file is, since each live file holds turns the live ``state.db`` lacks. Only the files the
-    restored ``state.db`` names are put back: any other is what a fold left behind, its rows are in ``state.db``,
-    and the live file at its path may be a later heat's."""
+    refused) no session file is, since each live file holds turns the live ``state.db`` lacks. A file the restored
+    ``state.db`` names is put back. Any other only where no file is: it is what a fold left behind, or a file kept
+    after an earlier restore (the only copy of its turns), and the live file at its path may be a later heat's."""
     from persistence.core.admin import AdminUnsupported
     from persistence_assembly import open_profile_repair, profile_scope
 
@@ -486,9 +500,9 @@ def restore_session_files(files, entry_paths, home: Path, *, state_restored: boo
     named = set() if isinstance(admin, AdminUnsupported) else set(admin.sessions_in_files())
     restored, failed = 0, False
     for rel in rels:
-        if Path(rel).stem not in named:
-            continue
         src, dst = entry_paths(rel)
+        if Path(rel).stem not in named and os.path.lexists(dst):
+            continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         if _restore_snapshot_entry(rel, src, dst):
             restored += 1

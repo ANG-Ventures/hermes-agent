@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import weakref
 from typing import Any, Mapping, Optional
 
 from persistence import SessionId
@@ -15,7 +14,6 @@ from persistence.core.errors import SessionFileRefused
 
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder, set_token_delta_applier
-from .._schema_ddl import has_session_file_tables
 from ._store.sessions import get_recent_session_model_route
 from ._store.usage import (
     _LAST_TURN_COUNTERS, _LAST_TURN_FLAGS, _USAGE_UNKNOWN_FLAGS,
@@ -26,18 +24,6 @@ from ._errors import refusals
 from ._store.retirement import FILE_STORES
 
 __all__ = ["SQLiteUsageRepository"]
-
-#: Whether a store has ``sessions.file_state``, read once for each store that is not under ``sqlite-sessions``: a
-#: profile set back to ``sqlite`` with a session still in its file keeps the column and the guards.
-_FILE_STATE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-
-
-def _has_file_state(holder: StoreHolder) -> bool:
-    if holder in FILE_STORES:
-        return True
-    if holder not in _FILE_STATE:
-        _FILE_STATE[holder] = holder._read_retrying_ioerr(has_session_file_tables)
-    return _FILE_STATE[holder]
 
 
 def _apply_usage_delta(holder: StoreHolder, session_id: str, kwargs: dict[str, Any]) -> None:
@@ -160,7 +146,7 @@ class SQLiteUsageRepository:
         with refusals(session_id=session_id):
             # Raised here, as a message or a tool attempt of such a session is: the queue's writer can only log, and
             # the store's guards would refuse the delta there and it would be dropped.
-            if _has_file_state(holder) and holder._read_one(
+            if holder in FILE_STORES and holder._read_one(
                     "SELECT 1 FROM sessions WHERE id = ? AND file_state IS NOT NULL", (session_id,)) is not None:
                 raise SessionFileRefused("state", (
                     f"session {session_id!r} is in a file of its own and state.db does not take its usage; "

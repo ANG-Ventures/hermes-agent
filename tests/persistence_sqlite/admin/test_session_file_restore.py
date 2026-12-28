@@ -205,6 +205,21 @@ def test_a_heat_is_refused_when_state_db_gave_an_id_of_the_file_to_another_messa
     assert at.door.sweep_session_files(now=time.time() + 40 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0}
 
 
+def test_a_heat_is_refused_when_state_db_holds_other_content_for_a_message_of_the_file(at):
+    """Prism cd76e9be9765: a user row rewritten in place after the restore keeps its id, uid, role and timestamp,
+    so the heat named the file again and the fold wrote the file's older text over the rewrite."""
+    _restored_before_the_heat(at)
+    with closing(sqlite3.connect(at.home / "state.db")) as conn:
+        row_id = conn.execute("SELECT id FROM messages WHERE session_id = 'one'").fetchone()[0]
+    assert at.store.messages.set_user_message_content("one", row_id, "rewritten after the restore")
+    with pytest.raises(SessionFileRefused) as refused:
+        at.door.heat_session("one")
+    assert refused.value.reason == "differs" and at.state() is None and at.shards() == ["one.db"]
+    assert at.texts() == ["rewritten after the restore"]
+    held = at.door.release_session_file("one", dry_run=True, discard_file=True)
+    assert (held.file_rows, held.only_in_file, held.only_in_store) == (6, 6, 1)
+
+
 def test_a_delete_by_the_restored_state_db_does_not_trash_the_only_copy(at, caplog, tmp_path):
     """Prism 939136cda597: to the restored ``state.db`` the session is old, open and empty, so the automatic prune
     deletes it, and the cleanup after a delete moved its file to the trash, where the sweep deleted it a day
@@ -328,9 +343,10 @@ def test_usage_for_a_session_in_its_file_is_raised_and_not_dropped(at):
             ("one", 7), ("two", 5)]
 
 
-def test_usage_is_still_raised_after_the_provider_is_set_back_with_the_session_in_its_file(at):
-    """Prism bcb89d3a73c8: the check asked whether the store was opened under ``sqlite-sessions``. Under ``sqlite``
-    the guards are still there for a session left in its file, and the delta was queued, refused and dropped."""
+def test_usage_under_the_default_provider_for_a_session_left_in_its_file_is_logged_and_the_rest_counted(at, caplog):
+    """Under ``sqlite`` a turn runs no statement for the pieces (operator ruling on t_6bd54766, pinned in
+    ``test_sqlite_sessions_provider``), so the delta of a session left in its file is refused by the guards on the
+    queue's thread and said there. Nothing else is lost, and a fold makes the session count again."""
     from tests.fixtures.storage_seed import seed_usage
 
     seed_session(at.store, "two", "telegram")
@@ -339,9 +355,12 @@ def test_usage_is_still_raised_after_the_provider_is_set_back_with_the_session_i
     persistence_assembly.close_all_stores()
     (at.home / "config.yaml").write_text("persistence:\n  provider: sqlite\n", encoding="utf-8")
     at.open()
-    with pytest.raises(SessionFileRefused) as refused:
+    with caplog.at_level(logging.WARNING, logger="hermes_state"):
         seed_usage(at.store, "one", model="m1", input_tokens=5)
-    assert refused.value.reason == "state"
-    seed_usage(at.store, "two", model="m1", input_tokens=5)
+        seed_usage(at.store, "two", model="m1", input_tokens=5)
+    assert [record for record in caplog.records if "apply failed (session=one)" in record.getMessage()]
+    assert at.door.fold_session("one").status == "folded"
+    seed_usage(at.store, "one", model="m1", input_tokens=7)
     with closing(sqlite3.connect(at.home / "state.db")) as conn:
-        assert conn.execute("SELECT session_id, input_tokens FROM session_model_usage").fetchall() == [("two", 5)]
+        assert conn.execute("SELECT session_id, input_tokens FROM session_model_usage ORDER BY session_id").fetchall() == [
+            ("one", 7), ("two", 5)]

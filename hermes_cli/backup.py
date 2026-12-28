@@ -52,8 +52,8 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file, _snapshot_epochs_restorable, is_session_file, quick_snapshot_entries, restore_session_files,
-    session_files_restorable,
+    _is_store_file, _snapshot_epochs_restorable, drop_split_session_unit, is_session_file, quick_snapshot_entries,
+    restore_session_files, session_files_restorable,
     _print_replaced_data_warnings,
     _restore_auth_json,
     _restore_snapshot_entry,
@@ -2128,6 +2128,7 @@ def _create_quick_snapshot_locked(
         except (OSError, PermissionError) as exc:
             logger.warning("Could not snapshot %s: %s", rel, exc)
 
+    failed_dbs += drop_split_session_unit(manifest, staging_dir, failed_dbs + oversized_skipped)
     if failed_dbs:
         # Critical: update path used to log-and-continue with exit 0, so a
         # missing state.db backup looked like a successful pre-update snapshot
