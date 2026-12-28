@@ -21,6 +21,7 @@ from gateway.kanban_wake_disposition import AUTO, Disposition
 from gateway.session import SessionSource
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_notify as kbn
+from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from tests.waiting import async_wait_until
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
     _REAL_ALIVE, _REAL_RUN_ENTRY, HUMAN, _card, _claimed_entry, _claims, _config, _kill, _mechanical_card, _reconcile,
@@ -984,6 +985,66 @@ def test_a_state_file_that_cannot_be_read_is_not_taken_for_an_empty_one(children
     assert state.path.read_bytes() == before
 
 
+def test_an_unreadable_state_file_stops_no_owner_wake_and_is_paged_once(children, monkeypatch):
+    """Cards without boomerang wake have nothing in that file, and their owner's turn is their only wake."""
+    state, pages, read = ah.BoomerangWakeState(), [], Path.read_bytes
+    state.claim("k", {"key": "k", "task_id": "t_1", "state": ah.STATE_CLAIMED, "queued_at": 1.0})
+    before = state.path.read_bytes()
+    monkeypatch.setattr("gateway.shutdown_forensics.start_page", lambda *a: pages.append(a) or True)
+    cards = [_card(children, title=f"q{i}", auto=False) for i in range(2)]
+    for tid in cards:
+        with kb.connect_closing() as conn, kb.write_txn(conn):
+            kb._append_event(conn, tid, "blocked", {"reason": "which region?", "kind": "needs_input"})
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))
+
+    def unreadable(path):
+        if path == state.path:
+            raise PermissionError(13, "Permission denied")
+        return read(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", unreadable)
+        for _ in range(3):
+            _tick(children)
+    assert [sum(tid in turn.text for turn in children["adapter"].handled) for tid in cards] == [1, 1]
+    [(producer, key, _text)] = pages
+    assert producer == wq._PAGER and "unreadable" in key
+    assert state.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_a_child_that_meets_the_stop_wakes_only_a_home_the_gateway_allows(executor, monkeypatch, tmp_path, allowed):
+    """The child asks from inside its home's profile scope; the gateway's own ``wake_owner_profiles`` decides."""
+    card, turns = _card(executor, title="card"), []
+    moved = executor["runner"].session_store.get_or_create_session(SessionSource(
+        platform=Platform.DISCORD, chat_id="1553876718639390764", chat_type="group", user_id=HUMAN, profile="worker"))
+
+    async def deliver_turn(_runner, home, _text, _cards):
+        turns.append(home.session_key)
+        return True
+
+    monkeypatch.setattr("gateway.kanban_owner_wake.deliver_turn", deliver_turn)
+    ours, theirs = (["default", "worker"], ["default"]) if allowed else (["default"], ["default", "worker"])
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"kanban": {"wake_owner_profiles": ours}}))
+    (tmp_path / "worker").mkdir()
+    (tmp_path / "worker" / "config.yaml").write_text(json.dumps({"kanban": {"wake_owner_profiles": theirs}}))
+    key, state = ah.claim_key(None, card, 101), ah.BoomerangWakeState()
+    entry = {"key": key, "board": None, "task_id": card, "event_id": 101, "kind": "mechanical_wake", "row": "mechanical_wake",
+             "state": ah.STATE_CLAIMED, "delegation_id": "del-x", "wake_text": "job 7 failed", "route": {},
+             "home_sid": executor["group"].session_id, "path": "owner-wake", "claimed_at": time.time()}
+    state.claim(key, entry)
+    with kb.connect_closing() as conn:
+        kb.set_task_session(conn, card, moved.session_key)
+    token = set_hermes_home_override(tmp_path / "worker")
+    try:
+        asyncio.run(wq.stopped(executor["runner"], entry, state, retry=False))
+    finally:
+        reset_hermes_home_override(token)
+    assert turns == ([moved.session_key] if allowed else [])
+    assert ah.BoomerangWakeState().get_claim(key)["outcome"] == ("owner_review" if allowed else "dropped")
+    assert len(_comments(card)) == (not allowed)
+
+
 def test_a_first_tick_reads_the_state_file_a_few_times_however_many_wait(children, monkeypatch):
     """A read of the whole file per waiting wake made it 126 s with 2,000 of them. The gateway was down for hours: a
     slot of the process before does not make its wake overdue."""
@@ -999,9 +1060,18 @@ def test_a_first_tick_reads_the_state_file_a_few_times_however_many_wait(childre
             "slot_at": 1000.0 if i < 3 else None} for i in range(60)}})
     calls.clear()
 
+    published, waits = [], []
+    children["runner"]._dispatch_runtime_status_write = lambda **kw: published.append(kw)
+
+    async def wait_written(*args):
+        waits.append(args)
+
+    monkeypatch.setattr(wq, "_record_wait", wait_written)   # the claim on disk says it already
+
     async def boot():
         await wq.reconcile_tick(children["runner"])
         cost = len(calls)
+        assert len(published) == 1 and not waits
         assert [t.entry["key"] for t in wq.QUEUE._waiting] == [f"k{i}" for i in range(1, 60)]
         assert {c["state"] for c in _claims().values()} == {ah.STATE_CLAIMED}
         assert not any(c["slot_at"] for c in _claims().values())

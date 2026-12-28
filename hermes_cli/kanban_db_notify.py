@@ -11,6 +11,7 @@ import threading
 import time
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 from typing import Callable
@@ -1097,16 +1098,17 @@ class OpenClaim:
     old_cursor: int
     new_cursor: int
     at: int
+    tries: int      # how many gateways have claimed the batch, this one included
     claimant: str
 
     def __str__(self) -> str:
-        return f"{self.old_cursor}:{self.new_cursor}:{self.at}:{self.claimant}"
+        return f"{self.old_cursor}:{self.new_cursor}:{self.at}:{self.tries}:{self.claimant}"
 
     @classmethod
     def parse(cls, raw: Optional[str]) -> Optional[OpenClaim]:
         try:
-            old, new, at, claimant = str(raw or "").split(":", 3)
-            return cls(int(old), int(new), int(at), claimant)
+            old, new, at, tries, claimant = str(raw or "").split(":", 4)
+            return cls(int(old), int(new), int(at), int(tries), claimant)
         except ValueError:
             return None
 
@@ -1120,7 +1122,9 @@ def claim_unseen_events_for_sub(
     thread_id: Optional[str] = None,
     kinds: Optional[Iterable[str]] = None,
     claimant: Optional[str] = None,
-    abandoned: Optional[str] = None,
+    tries: int = 1,
+    take_over: Optional[str] = None,
+    only_with_news: bool = False,
 ) -> tuple[int, int, list[Event]]:
     """Atomically claim unseen events for one subscription.
 
@@ -1131,29 +1135,62 @@ def claim_unseen_events_for_sub(
     events, then leave the cursor or call :func:`rewind_notify_cursor` on
     delivery failure.
 
-    ``claimant``: recorded with the cursor move as the row's :class:`OpenClaim`, until the caller advances or
-    rewinds. ``abandoned``: the row's ``open_claim`` as the caller read it, when its claimant is gone; if the row
-    still has it, that batch is claimed again with whatever is new.
+    ``claimant`` (and ``tries``): recorded with the cursor move as the row's :class:`OpenClaim`, until the caller
+    advances or rewinds. While a row has one, nothing of it is claimed: a second claim would erase the only record of
+    the first batch. ``take_over`` is the ``open_claim`` the caller read and may take: its batch is claimed again
+    together with whatever is new (``only_with_news``: only when something is), and one the cursor has left (older
+    code went past it) is cleared.
     """
     key = _sub_key(task_id, platform, chat_id, thread_id)
+    unseen = partial(unseen_events_for_sub, conn, task_id=task_id, platform=platform, chat_id=chat_id,
+                     thread_id=thread_id, kinds=kinds)
     with _kb.write_txn(conn):
-        left = OpenClaim.parse(abandoned)
-        if left is not None:
-            conn.execute("UPDATE kanban_notify_subs SET last_event_id = ?, open_claim = NULL " + _SUB_KEY_WHERE
-                         + " AND open_claim = ? AND last_event_id = ?",
-                         (left.old_cursor, *key, abandoned, left.new_cursor))
-        old_cursor = _notify_cursor(conn, task_id, platform, chat_id, thread_id)
-        if old_cursor is None:
+        row = conn.execute("SELECT last_event_id, open_claim FROM kanban_notify_subs " + _SUB_KEY_WHERE, key).fetchone()
+        if row is None:
             return 0, 0, []
-        new_cursor, events = unseen_events_for_sub(
-            conn, task_id=task_id, platform=platform, chat_id=chat_id,
-            thread_id=thread_id, kinds=kinds,
-        )
+        old_cursor = int(row["last_event_id"])
+        if row["open_claim"] is not None:
+            if row["open_claim"] != take_over:
+                return old_cursor, old_cursor, []
+            left = OpenClaim.parse(take_over)
+            if left is not None and left.new_cursor == old_cursor:
+                if only_with_news and not unseen()[1]:
+                    return old_cursor, old_cursor, []
+                old_cursor = left.old_cursor
+            conn.execute("UPDATE kanban_notify_subs SET last_event_id = ?, open_claim = NULL " + _SUB_KEY_WHERE,
+                         (old_cursor, *key))
+        new_cursor, events = unseen()
         if not events:
             return old_cursor, old_cursor, []
-        claim = OpenClaim(old_cursor, new_cursor, int(time.time()), claimant) if claimant else None
+        claim = OpenClaim(old_cursor, new_cursor, int(time.time()), tries, claimant) if claimant else None
         _cas_cursor(conn, key, new_cursor, old_cursor, claim)
         return old_cursor, new_cursor, events
+
+
+def give_up_claim(
+    conn: sqlite3.Connection, *, task_id: str, platform: str, chat_id: str, thread_id: Optional[str] = None,
+    claim: str, kinds: Iterable[str],
+) -> None:
+    """End the batch of ``claim`` as failed: the cursor stays behind it and a comment on the card names its events, in
+    one write. Nothing when the row has another claim by now."""
+    key, left, kind_list = _sub_key(task_id, platform, chat_id, thread_id), OpenClaim.parse(claim), list(kinds)
+    if left is None:
+        return
+    with _kb.write_txn(conn):
+        if not conn.execute("UPDATE kanban_notify_subs SET open_claim = NULL " + _SUB_KEY_WHERE
+                            + " AND open_claim = ? AND last_event_id = ?", (*key, claim, left.new_cursor)).rowcount:
+            return
+        rows = conn.execute(
+            "SELECT id, kind FROM task_events WHERE task_id = ? AND id > ? AND id <= ? "
+            f"AND kind IN ({','.join('?' * len(kind_list))}) ORDER BY id",
+            (task_id, left.old_cursor, left.new_cursor, *kind_list)).fetchall()
+        named = ", ".join(f"{row['id']} ({row['kind']})" for row in rows)
+        _kb.add_comment(
+            conn, task_id, "kanban-notifier",
+            f"Notification given up: {left.tries} gateway processes ended while they delivered this card's events "
+            f"{named} to {platform}:{chat_id}. "
+            "The line may have posted up to that many times; no wake is owed from here for these events. "
+            "Later events are delivered as usual.")
 
 
 def _cas_cursor(conn: sqlite3.Connection, key: tuple, new_cursor: int, expected: int,

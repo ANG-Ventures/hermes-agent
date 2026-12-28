@@ -4,7 +4,12 @@ The notifier moves a subscription's cursor before it delivers. ``Killed`` ends t
 SIGKILL there would (no handler of the loop catches it); a second runner is the next gateway.
 """
 
+import asyncio
+import os
 import sqlite3
+import subprocess
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -113,7 +118,7 @@ def _claimed_by(tid, claimant, at=None):
         assert events
         if at is not None:
             conn.execute("UPDATE kanban_notify_subs SET open_claim = ? WHERE task_id = ?",
-                         (str(kbn.OpenClaim(old, new, at, claimant)), tid))
+                         (str(kbn.OpenClaim(old, new, at, 1, claimant)), tid))
 
 
 def test_a_claim_is_taken_over_only_from_a_gateway_that_is_gone(one_board, monkeypatch):
@@ -173,15 +178,225 @@ def test_a_batch_left_on_a_board_that_is_away_is_delivered_by_the_next(one_board
     assert (chat.count(tid), len(chat.wakes)) == (1, 1)
 
 
-def test_a_claim_older_code_moved_past_is_not_replayed(one_board, monkeypatch):
+def test_a_claim_older_code_moved_past_is_not_replayed(one_board, monkeypatch, caplog):
     """A rollback in between: the older gateway delivers later events and leaves ``open_claim`` as it was."""
+    idle = _card(("status", {"status": "seen"}))   # nothing new after it: cleared all the same
+    _claimed_by(idle, "h|1:1.0")
     tid = _card(("status", {"status": "first"}))
     _claimed_by(tid, "h|1:1.0")
     with kbc.connect() as conn:
         kb._append_event(conn, tid, "status", {"status": "second"})
         conn.execute("UPDATE kanban_notify_subs SET last_event_id = (SELECT MAX(id) FROM task_events)")
         kb._append_event(conn, tid, "status", {"status": "third"})
-    monkeypatch.setattr(kwn, "_claimant_gone", lambda _claim: True)
+    monkeypatch.setattr(kwn, "_claimant_lives", lambda _claim: False)
+    chat = Chat()
+    with caplog.at_level("INFO"):
+        _run_ticks(monkeypatch, chat, 4)
+    assert [chat.count(s) for s in ("seen", "first", "second", "third")] == [0, 0, 0, 1]
+    assert not any(_open_claims())
+    said = [r.getMessage() for r in caplog.records if "is not at its cursor" in r.getMessage()]
+    assert len(said) == 2 and not any("delivering them again" in r.getMessage() for r in caplog.records)
+
+
+def _gateway_no(monkeypatch, n):
+    """From here on this process is gateway ``n`` of this computer, and every one before it is dead."""
+    monkeypatch.setattr(kwn, "claimant_id", lambda: f"{kwn._claim_host()}|{n}:1.0")
+    monkeypatch.setattr(gateway_status, "is_boot_id_alive", lambda boot_id: boot_id == f"{n}:1.0")
+
+
+def _comments(tid):
+    with kbc.connect() as conn:
+        return [c.body for c in kb.list_comments(conn, tid) if c.author == "kanban-notifier"]
+
+
+@pytest.mark.parametrize("away", [False, True])
+def test_a_batch_that_kills_every_gateway_is_given_up_and_holds_nothing_up(one_board, monkeypatch, away):
+    ahead, poison, behind = (_card(("status", {"status": s})) for s in ("ready", "poison", "ready"))
+    pages, lines, ends = [], [], []
+    monkeypatch.setattr("gateway.shutdown_forensics.start_page", lambda *a: pages.append(a) or True)
+    if away:
+        _board_away(monkeypatch)
+
+    class Fragile(Chat):
+        async def send(self, chat_id, text, metadata=None):
+            lines.append(text)
+            if poison in text:
+                raise Killed
+
+    for n in range(1, 7):
+        _gateway_no(monkeypatch, n)
+        try:
+            _run_ticks(monkeypatch, Fragile(), 6)
+            ends.append("ok")
+        except Killed:
+            ends.append("killed")
+    assert ends == ["killed"] * kwn.MAX_CLAIMS + ["ok"] * 3
+    assert [sum(tid in line for line in lines) for tid in (ahead, poison, behind)] == [1, kwn.MAX_CLAIMS, 1]
+    [said] = _comments(poison)
+    assert f"{_events(poison)[-1]} (status)" in said and not _comments(ahead) + _comments(behind)
+    assert len(pages) == 1 and poison in pages[0][2] and not any(_open_claims())
+
+    with kbc.connect() as conn:   # the card itself goes on
+        kb._append_event(conn, poison, "status", {"status": "later"})
     chat = Chat()
     _run_ticks(monkeypatch, chat, 1)
-    assert [chat.count(s) for s in ("first", "second", "third")] == [0, 0, 1]
+    assert chat.count("later") == 1
+
+
+def _events(tid):
+    with kbc.connect() as conn:
+        return [e.id for e in kb.list_events(conn, tid) if e.kind in kwn.TERMINAL_KINDS]
+
+
+def test_batches_that_were_beside_two_kills_go_out_one_by_one(one_board, monkeypatch):
+    """Two gateways died with three batches open: which one did it is not known, so each gets its last try alone."""
+    cards = [_card(("status", {"status": "ready"})) for _ in range(3)]
+    for n in (1, 2):
+        _gateway_no(monkeypatch, n)
+        _killed_at(monkeypatch, settle, "unfinished", lambda: _run_ticks(monkeypatch, Chat(), 2))
+    claimed, real = [], kwn._notifier_collect
+
+    def collect(*args, **kwargs):
+        got = real(*args, **kwargs)
+        claimed.append(len(got))
+        return got
+
+    monkeypatch.setattr("gateway.kanban_watchers._notifier_collect", collect)
+    _gateway_no(monkeypatch, 3)
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 8)
+    assert [chat.count(tid) for tid in cards] == [1, 1, 1] and max(claimed) == 1
+    assert not any(_open_claims()) and not any(map(_comments, cards))
+
+
+def test_a_put_back_the_board_keeps_refusing_is_no_dead_gateway(one_board, monkeypatch):
+    tid = _card(("status", {"status": "ready"}))
+    failures = [1] * (kwn.MAX_CLAIMS + 2)
+    chat = Chat(fail=lambda _text: bool(failures))
+
+    def rewind(*_args, **_kwargs):
+        failures.pop()
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(kbn, "rewind_notify_cursor", rewind)
+    _run_ticks(monkeypatch, chat, kwn.MAX_CLAIMS + 1)
+    assert failures and [kbn.OpenClaim.parse(c).tries for c in _open_claims()] == [1]
+    _run_ticks(monkeypatch, chat, 3)
+    assert chat.count(tid) == 1 and not _comments(tid)
+
+
+def test_a_claim_made_after_the_row_was_read_is_not_overwritten(one_board):
+    tid = _card(("status", {"status": "first"}))
+    _claimed_by(tid, "h|1:1.0")
+    before = _open_claims()
+    with kbc.connect() as conn:
+        kb._append_event(conn, tid, "status", {"status": "second"})
+        assert kbn.claim_unseen_events_for_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1",
+                                               kinds=kwn.TERMINAL_KINDS, claimant="h|2:1.0")[2] == []
+    assert _open_claims() == before
+
+
+@pytest.mark.parametrize("claimant, at", [("other-host|99:1.0", None), ("here|1234:5.0", 1)])
+def test_news_on_a_card_with_an_open_claim_take_its_batch_along(one_board, monkeypatch, claimant, at):
+    """A claimant on another computer, or one here that has hung for an hour: it cannot be told to be gone. Its batch
+    waits for that, but a newer event does not erase it."""
+    monkeypatch.setattr(kwn, "_claim_host", lambda: "here")
+    monkeypatch.setattr(gateway_status, "is_boot_id_alive", lambda boot_id: boot_id == "1234:5.0")
+    tid = _card(("status", {"status": "first"}))
+    _claimed_by(tid, claimant, at)
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 2)
+    assert not chat.lines and all(_open_claims())
+    with kbc.connect() as conn:
+        kb._append_event(conn, tid, "status", {"status": "second"})
+    _run_ticks(monkeypatch, chat, 2)
+    assert [chat.count(s) for s in ("first", "second")] == [1, 1] and not any(_open_claims())
+
+
+def test_news_wait_for_a_live_gateway_here_that_is_still_delivering(one_board, monkeypatch):
+    monkeypatch.setattr(kwn, "_claim_host", lambda: "here")
+    alive = ["1234:5.0"]
+    monkeypatch.setattr(gateway_status, "is_boot_id_alive", lambda boot_id: boot_id in alive)
+    tid = _card(("status", {"status": "first"}))
+    _claimed_by(tid, "here|1234:5.0")
+    with kbc.connect() as conn:
+        kb._append_event(conn, tid, "status", {"status": "second"})
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 2)
+    assert not chat.lines
+    alive.clear()
+    _run_ticks(monkeypatch, chat, 2)
+    assert [chat.count(s) for s in ("first", "second")] == [1, 1]
+
+
+def test_a_computer_whose_hostname_changed_is_the_same_computer(monkeypatch):
+    names = {"Mac-Studio": "mac-studio", "mac-studio-m3u": "mac-studio"}
+    monkeypatch.setattr("gateway.slash_host.fleet_host_id", lambda name: (True, names.get(name)))
+    seen = []
+    for hostname in ("Mac-Studio.local", "mac-studio-m3u", "unlisted.lan"):
+        monkeypatch.setattr("socket.gethostname", lambda hostname=hostname: hostname)
+        kwn._claim_host.cache_clear()
+        seen.append(kwn.claimant_id().split("|")[0])
+    kwn._claim_host.cache_clear()
+    assert seen == ["mac-studio", "mac-studio", "unlisted"]
+
+
+def test_a_live_claimant_without_a_start_time_is_not_gone():
+    """psutil could not read the start time when the claim was made."""
+    def lives(pid):
+        return kwn._claimant_lives(kbn.OpenClaim(1, 2, 1, 1, f"{kwn._claim_host()}|{pid}:"))
+
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait()
+    assert lives(os.getpid()) and not lives(ended.pid)
+
+
+def test_a_board_made_before_open_claim_gets_the_column(one_board, monkeypatch):
+    tid = _card(("status", {"status": "ready"}))
+    with kbc.connect() as conn:
+        path = conn.execute("PRAGMA database_list").fetchone()[2]
+        conn.execute("ALTER TABLE kanban_notify_subs DROP COLUMN open_claim")
+    monkeypatch.setattr(kbc, "_INITIALIZED_PATHS", set())
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 1)
+    assert chat.count(tid) == 1
+    with sqlite3.connect(path) as raw:
+        assert "open_claim" in {row[1] for row in raw.execute("PRAGMA table_info(kanban_notify_subs)")}
+
+
+def test_a_chat_move_during_a_delivery_does_not_repeat_the_batch(one_board, monkeypatch):
+    """The batch is settled under the old chat's key; its claim must not go along to the new one."""
+    tid = _card(("status", {"status": "ready"}))
+
+    class Moving(Chat):
+        async def send(self, chat_id, text, metadata=None):
+            await super().send(chat_id, text, metadata)
+            with kbc.connect() as conn:
+                kbn.retarget_notify_subs(conn, platform="telegram", from_chat_ids=["chat-1"], to_chat_id="chat-2")
+
+    chat = Moving()
+    _run_ticks(monkeypatch, chat, 3)
+    assert chat.count(tid) == 1
+
+
+def test_a_claimed_event_does_not_keep_the_wake_of_a_new_one_with_its_kind(monkeypatch):
+    """Read again after a kill the first event has no child to start (its retry is spent); the second one's child owns
+    the kind's wake."""
+    async def owned(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(ah, "dispatch_or_warn", owned)
+    first, second = (SimpleNamespace(id=i, kind="crashed", created_at=0) for i in (1, 2))
+    d = {"events": [first, second], "auto": {2: object()}, "suppressed": {1: "boomerang-claimed"}}
+    task = SimpleNamespace(session_id="s")
+    assert asyncio.run(ah.notifier_dispatch(None, d, {}, None, task, {"crashed"}, "text")) == set()
+
+
+@pytest.mark.parametrize("platform, withheld", [("telegram", {1, 2}), ("api_server", {2})])
+def test_a_block_stays_the_own_wake_of_a_subscriber_that_is_no_chat(monkeypatch, platform, withheld):
+    """The claim on a block belongs to the card's chat (``dispatch_or_warn``)."""
+    monkeypatch.setattr(ah.wake_queue, "claim_outcomes", lambda *_a: {1: None, 2: None})
+    d = {"sub": {"task_id": "t", "platform": platform, "chat_id": "c"},
+         "events": [SimpleNamespace(id=1, kind="blocked"), SimpleNamespace(id=2, kind="crashed")]}
+    asyncio.run(settle.withhold_claimed(d))
+    assert set(d["suppressed"]) == withheld

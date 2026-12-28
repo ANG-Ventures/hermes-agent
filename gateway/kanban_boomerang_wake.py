@@ -4356,13 +4356,14 @@ def _owner_all_answered(kb: Any, conn: Any, task: Any, item: dict, memo: dict) -
 
 
 async def owner_wake_filter(runner: Any, card: dict, items: list, entry: Any, *, dispatch_on: bool) -> list:
-    """Owner-wake: items minus the ones a claim owns (already claimed by the notifier: the
-    second path finds the claim and does nothing; or dispatched here when ``dispatch_on``)."""
-    state = BoomerangWakeState()
-    if state.path.exists():
-        keys = {int(i["event_id"]): claim_key(card["board"], card["task_id"], i["event_id"]) for i in items}
-        claimed = {eid for eid, k in keys.items() if await asyncio.to_thread(state.has_claim, k)}
-        items = [i for i in items if int(i["event_id"]) not in claimed]
+    """Owner-wake: items minus those a claim owns (the notifier's, or one dispatched here when ``dispatch_on``)."""
+    try:
+        claimed = await asyncio.to_thread(wake_queue.claim_outcomes, card["board"], card["task_id"],
+                                          [int(i["event_id"]) for i in items])
+    except OSError as exc:   # ``read_state`` paged it; a wake too many, never none for every card
+        logger.warning("kanban boomerang-wake: claims of %s not read, its owner is woken: %s", card["task_id"], exc)
+        return items
+    items = [i for i in items if int(i["event_id"]) not in claimed]
     if not items or not dispatch_on:
         return items
     cands = await asyncio.to_thread(_owner_candidates, card["board"], card["task_id"], items)

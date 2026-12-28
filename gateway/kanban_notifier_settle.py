@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Iterator
 
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
@@ -108,7 +109,9 @@ async def settle(runner: Any, d: dict) -> None:
 async def withhold_claimed(d: dict) -> None:
     """Before the batch's wake is built: an event whose wake a boomerang claim owns already wakes nobody here, however
     the card reads now. It has one when the batch was claimed, dispatched and then not settled (a kill, a put-back).
-    An event whose dispatch failed is the session's own wake."""
+    An event whose dispatch failed is the session's own wake, and so is a block for a subscription that is no chat
+    (``dispatch_or_warn``): the claim belongs to the card's chat, and this wake is all the subscriber gets."""
+    from gateway import kanban_owner_wake as owner_wake
     from gateway import kanban_wake_queue as wake_queue
 
     try:
@@ -116,7 +119,11 @@ async def withhold_claimed(d: dict) -> None:
     except OSError as exc:   # as for a claim that cannot be written: the wake goes out
         logger.warning("kanban notifier: wake claims of %s not read: %s", d["sub"]["task_id"], exc)
         return
+    chat = owner_wake.is_chat_origin(SimpleNamespace(origin=SimpleNamespace(**d["sub"])))
+    blocks = set() if chat else {ev.id for ev in d["events"] if ev.kind == "blocked"}
     for event_id, outcome in outcomes.items():
+        if event_id in blocks:
+            continue
         if outcome == "dispatch_failed":
             (d.get("auto") or {}).pop(event_id, None)
         else:

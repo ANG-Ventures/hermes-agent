@@ -34,6 +34,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
+from gateway.kanban_watchers_common import _run_in_fresh_context
+
 logger = logging.getLogger(__name__)
 
 # limit-reason: 48 h of 4,202 wakes, 4.2 live on average and 11 at p90: 10 adds a 0 s median and p90 wait at normal load
@@ -396,8 +398,9 @@ def _owner_gate(runner: Any, claim: dict, home: dict) -> Optional[str]:
     live = ah.resolve_home(getattr(runner, "session_store", None), home["home_sid"], home["route"])
     if live is None:
         return None   # no session to wake: the turn's delivery says so
-    profile = ow.owner_profile_of(runner, live)
-    return None if profile in ow.resolve_settings()[1] else f"its home's profile {profile!r} is not an operator profile"
+    # The gateway's own policy, as the owner-wake scan reads it: a child asks from inside its home's profile scope.
+    profile, allowed = _run_in_fresh_context(lambda: (ow.owner_profile_of(runner, live), ow.resolve_settings()[1]))
+    return None if profile in allowed else f"its home's profile {profile!r} is not an operator profile"
 
 
 @dataclass(frozen=True)
@@ -625,15 +628,40 @@ async def drain(runner: Any, state: Any) -> None:
 
 # --- a damaged state file ----------------------------------------------------------------
 
+_UNREADABLE: set[Path] = set()   # paged, and not read since
+
+
+def _page_unreadable(path: Path, exc: OSError) -> None:
+    if path in _UNREADABLE:
+        return
+    _UNREADABLE.add(path)
+    from gateway.shutdown_forensics import start_page
+
+    try:
+        version = path.stat().st_mtime_ns   # nobody writes it meanwhile: a restart pages under the same key
+    except OSError:
+        version = 0
+    fault = (f"wake state file {path} cannot be read ({type(exc).__name__}, errno {exc.errno}). Until it can, no "
+            "boomerang-wake child starts and every wake goes to its session; the file is left as it is")
+    logger.error("kanban boomerang-wake: %s", fault)
+    if not start_page(_PAGER, f"{path.stem}.unreadable-{version}{path.suffix}", f"⚠️ boomerang-wake: {fault}."):
+        logger.error("kanban boomerang-wake: the unreadable state file %s was not paged", path)
+
+
 def read_state(path: Path) -> tuple[dict, Optional[str]]:
     """``(wake state, sha256 of the bytes read)`` of the file ``path``; ``({}, None)`` when there is no such file. One
-    that is there and cannot be read raises: read as empty, the next write would erase the waiting wakes in it.
+    that is there and cannot be read is paged once and raises: read as empty, the next write would erase the waiting
+    wakes in it.
     A file that is no JSON object is moved aside, logged and paged once: the wakes that waited in it are not run, and
     the next write must not erase the only record of them. A failed move raises, for the same reason."""
     try:
         blob = path.read_bytes()
     except FileNotFoundError:
         return {}, None
+    except OSError as exc:
+        _page_unreadable(path, exc)
+        raise
+    _UNREADABLE.discard(path)
     try:
         data = json.loads(blob.decode("utf-8-sig"))
         if isinstance(data, dict):
