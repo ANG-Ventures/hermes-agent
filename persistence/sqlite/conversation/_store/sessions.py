@@ -1993,13 +1993,13 @@ def delete_session_if_empty(holder: StoreHolder, session_id: str, sessions_dir: 
                 """,
             (session_id,),
         ).fetchone()
-        if eligible is None:
+        from persistence.sqlite.conversation._store.retirement import FILE_STORES, _in_files, retire_sessions
+        if eligible is None or (holder in FILE_STORES and _in_files(conn, [session_id])):  # in a file: its rows are there
             return False
         # Same BEGIN IMMEDIATE transaction as the check above: retire the ledger rows
         # (ON DELETE RESTRICT) and delete without re-evaluating eligibility. Housekeeping, not
         # a user delete: its fence ages out at the horizon (an untitled row is never a Bot Chat).
-        from persistence.sqlite.conversation._store.retirement import FILE_STORES, retire_sessions
-        retire_sessions(conn, [session_id], expiring=[session_id], media_root=media_root, files=holder in FILE_STORES)
+        retire_sessions(conn, [session_id], expiring=[session_id], media_root=media_root)
         conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         _delete_unreferenced_system_prompts(conn)
         return True

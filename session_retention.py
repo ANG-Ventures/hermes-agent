@@ -80,6 +80,13 @@ def remove_session_stores(store, session_ids: Sequence[str]) -> None:
         logger.warning("the session files of %d deleted session(s) were not moved to the trash: %s", len(session_ids), exc)
 
 
+def session_gone(store, gone, *, primary: Optional[str] = None) -> None:
+    """What the canonical ``session.mutate`` owes after a commit that made sessions go (``MutationOutcome.gone``): the plugin hook, and for a delete the SQLite file of each deleted session, which would otherwise stay readable in its shard. The retired media is the caller's, after its projections."""
+    emit_session_deleted(store.scope.profile_dir, gone.session_ids, reason=gone.reason, primary=primary)
+    if gone.reason == "delete":
+        remove_session_stores(store, gone.session_ids)
+
+
 def sweep_session_stores(store) -> None:
     """The one caller of the session-file sweep: each automatic maintenance pass trashes the files no session names and deletes what has been in the trash for a day."""
     try:

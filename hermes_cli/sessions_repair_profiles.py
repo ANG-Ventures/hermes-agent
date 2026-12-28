@@ -496,6 +496,10 @@ class _MoveBatch:
         # Deleting a row detaches its children still in the source; a child that did not move
         # must find its parent there on the next run.
         awaited = {p["session"].get("parent_session_id") for p in ordered if p["session"]["id"] in self._errors}
+        # And a child that was refused before it was read (it is in a file of its own, or gained ledger rows).
+        for sid in self._errors.keys() - payloads.keys():
+            if (row := src_db.export_session_row(sid)) is not None:
+                awaited.add(row["session"].get("parent_session_id"))
         for payload in ordered:
             sid = payload["session"]["id"]
             if sid not in result or sid in awaited or "copied_incomplete" in result[sid]:

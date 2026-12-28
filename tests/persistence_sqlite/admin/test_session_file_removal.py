@@ -3,6 +3,7 @@ has, or had, a file of its own."""
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import sqlite3
@@ -12,11 +13,12 @@ from contextlib import closing
 import pytest
 
 import persistence_assembly
+from persistence.authority.runtime import SessionGone
 from persistence.core.errors import SessionFileRefused
 from persistence.sqlite.admin import session_file
-from session_retention import after_sessions_removed, prune_with_cleanup, run_auto_prune_and_vacuum
+from session_retention import after_sessions_removed, prune_with_cleanup, run_auto_prune_and_vacuum, session_gone
 from tests.fixtures.storage_seed import seed_messages, seed_session
-from tests.persistence_sqlite.admin.test_session_files import _files, _registry, _seeded
+from tests.persistence_sqlite.admin.test_session_files import _files, _home, _registry, _seeded
 from tests.persistence_sqlite.conftest import profile_home
 
 INSERT = "INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES ('one', 'user', ?, 9.0, ?)"
@@ -113,6 +115,68 @@ def test_a_sweep_leaves_a_session_in_a_file_out_and_says_how_many(real, tmp_path
     with closing(sqlite3.connect(home / "state.db")) as conn:
         assert conn.execute("SELECT id, file_state FROM sessions").fetchall() == [("one", "file")]
     assert _shards(home) == ["one.db"] and door.fold_session("one").status == "folded"
+
+
+def test_the_canonical_delete_moves_the_file_too_and_an_archive_leaves_it(real, tmp_path):
+    """Prism 455e19b56f71: the gateway's ``session.mutate`` delete fired the hook and collected media, and left the
+    transcript readable in its shard; with ``sessions.auto_prune: false`` no sweep ever came for it."""
+    home, store, door = real
+    for session_id in ("one", "two"):
+        door.heat_session(session_id)
+        door.fold_session(session_id)
+    session_gone(store, SessionGone(("two",), "archive"), primary="two")
+    assert _shards(home) == ["one.db", "two.db"]
+    session_gone(store, SessionGone(store.sessions.delete("one", media_root=str(tmp_path)), "delete"), primary="one")
+    assert _shards(home) == ["two.db"] and _trash(home) == ["one"]
+
+
+def test_an_empty_session_cleanup_leaves_a_session_in_its_file(real, tmp_path):
+    """Prism 3a6056004623: the quit-time cleanup of one empty session read the stale home rows of a session in a
+    file, found none, gave the file up and deleted the session with the messages its file held."""
+    home, store, door = real
+    seed_session(store, "fresh", "telegram")
+    door.heat_session("fresh")
+    with closing(sqlite3.connect(session_file.path_for(home, "fresh"))) as conn:
+        conn.execute(INSERT.replace("'one'", "'fresh'"), ("only in the file", "u1"))
+        conn.commit()
+    assert store.sessions.is_empty_candidate("fresh") is False
+    assert store.sessions.delete_if_empty("fresh", media_root=str(tmp_path)) == ()
+    assert _shards(home) == ["fresh.db"] and door.fold_session("fresh").status == "folded"
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE session_id = 'fresh'").fetchone()[0] == 1
+
+
+def test_the_file_at_the_name_of_a_deleted_id_is_kept_while_an_id_of_another_case_is_in_it(backend, scope_a):
+    """Prism d98227936f54: on a volume that folds case two ids that differ in case only are one path, and the
+    cleanup after the delete of one moved the live file of the other to the trash. The link stands in for that
+    volume: one file under both names."""
+    def shard(name: str) -> str:
+        return hashlib.sha256(name.encode()).hexdigest()[:2]
+
+    lower = next(f"s{index}" for index in range(100_000) if shard(f"s{index}") == shard(f"S{index}"))
+    admin = _seeded(backend, scope_a, lower)
+    admin.heat_session(lower)
+    path = session_file.path_for(_home(scope_a), lower)
+    alias = path.with_name(f"{lower.upper()}.db")
+    os.link(path, alias)
+    assert admin.remove_session_files([lower.upper()]) == 0
+    assert admin.sweep_session_files(now=time.time() + 10 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0}
+    assert alias.exists() and admin.fold_session(lower).status == "folded"
+
+
+def test_a_sweep_goes_on_past_a_file_it_cannot_move(real, monkeypatch):
+    """Prism 9be58ee9bc5a: one refused file ended the pass before the rest were trashed and before anything in
+    the trash was deleted, on every pass for as long as that file stayed as it was."""
+    home, _store, door = real
+    for session_id in ("one", "two"):
+        door.heat_session(session_id)
+        door.fold_session(session_id)
+    first = sorted((home / "sessions").glob("??/*.db"))[0]
+    monkeypatch.setattr(session_file, "has_live_connection", lambda path: str(path) == str(first))
+    done = door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_GRACE_S)
+    assert done == {"trashed": 1, "deleted": 0} and _shards(home) == [first.name]
+    done = door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)
+    assert done == {"trashed": 0, "deleted": 1} and _trash(home) == []
 
 
 # ── G: a cross-profile move does not take the stale rows of a session in a file ──

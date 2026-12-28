@@ -602,6 +602,13 @@ def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
     return released
 
 
+def _named(conn: sqlite3.Connection, session_id: str) -> bool:
+    """Whether the registry names the file at the path of ``session_id`` as a session's: this one's, or that of an
+    id that differs in case only, which a volume that folds case keeps at the same path."""
+    return conn.execute("SELECT 1 FROM sessions WHERE lower(id) = lower(?) AND file_state IS NOT NULL",
+                        (session_id,)).fetchone() is not None
+
+
 def trash_removed(admin: AdminFile, session_ids: Iterable[str]) -> int:
     """Move the file of each session that was deleted into ``.trash/``, where the sweep deletes it ``TRASH_KEEP_S``
     later; how many. The file a fold left in its shard and the file a deleted session was in when it was deleted
@@ -621,8 +628,7 @@ def trash_removed(admin: AdminFile, session_ids: Iterable[str]) -> int:
         return 0
 
     def unnamed(conn: sqlite3.Connection, session_id: str, path: Path) -> int:
-        row = conn.execute("SELECT file_state FROM sessions WHERE id = ?", (session_id,)).fetchone()
-        if (row is not None and row[0] is not None) or session_file.look(path) is None:
+        if _named(conn, session_id) or session_file.look(path) is None:
             return 0
         session_file.to_trash(path)
         return 1
@@ -653,9 +659,8 @@ def sweep(admin: AdminFile, *, now: Optional[float] = None) -> dict[str, int]:
         return -1.0 if found is None else now - found.st_mtime
 
     def unnamed(conn: sqlite3.Connection, path: Path) -> bool:
-        row = (conn.execute("SELECT file_state FROM sessions WHERE id = ?", (path.stem,)).fetchone()
-               if "file_state" in _columns(conn, "sessions") else None)  # an unprepared store names no file
-        if (row is not None and row[0] is not None) or age(path) < 0:
+        # An unprepared store names no file.
+        if ("file_state" in _columns(conn, "sessions") and _named(conn, path.stem)) or age(path) < 0:
             return False
         grace = session_file.TRASH_GRACE_S if session_file.retired(path, path.stem) else session_file.TRASH_KEEP_S
         if age(path) <= grace:
@@ -663,16 +668,26 @@ def sweep(admin: AdminFile, *, now: Optional[float] = None) -> dict[str, int]:
         session_file.to_trash(path)
         return True
 
+    def old(path: Path) -> bool:
+        """Whether a file in ``.trash/`` is the sweep's to delete now."""
+        return (".damaged" not in path.name and ".released" not in path.name
+                and not path.name.endswith(("-wal", "-shm")) and age(path) > session_file.TRASH_KEEP_S)
+
     named = set(sessions_in_files(admin))
     with admin._writer("sweep_session_files") as holder:
         for path in sorted(sessions.glob("[0-9a-f][0-9a-f]/*.db")):
-            if path.stem not in named and age(path) > session_file.TRASH_GRACE_S:
-                # Under the home file's write lock: no heat registers the file while it is looked at and moved.
-                done["trashed"] += holder._execute_write(lambda conn, path=path: unnamed(conn, path))
+            try:
+                if path.stem not in named and age(path) > session_file.TRASH_GRACE_S:
+                    # Under the home file's write lock: no heat registers the file while it is looked at and moved.
+                    done["trashed"] += holder._execute_write(lambda conn, path=path: unnamed(conn, path))
+            except SessionFileRefused as exc:  # one file that cannot be looked at or is open here: the rest still go
+                logger.warning("the sweep left %s where it is: %s", path, exc)
     for path in (sessions / ".trash").iterdir():
-        if (".damaged" not in path.name and ".released" not in path.name and not path.name.endswith(("-wal", "-shm"))
-                and age(path) > session_file.TRASH_KEEP_S):
-            for side in ("", "-wal", "-shm"):
-                path.with_name(path.name + side).unlink(missing_ok=True)
-            done["deleted"] += 1
+        try:
+            if old(path):
+                for side in ("", "-wal", "-shm"):
+                    path.with_name(path.name + side).unlink(missing_ok=True)
+                done["deleted"] += 1
+        except SessionFileRefused as exc:
+            logger.warning("the sweep left %s where it is: %s", path, exc)
     return done

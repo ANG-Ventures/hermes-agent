@@ -694,6 +694,36 @@ def test_a_failing_row_moves_alone_and_its_lineage_waits_with_it(homes, monkeypa
     assert not any(f["kind"] == "wrong_store" for f in _report()["findings"])
 
 
+def test_a_child_in_a_file_of_its_own_keeps_its_parent_in_the_source(homes, monkeypatch):
+    """Prism 5fa428d26cb9: a child whose rows are in a session file is refused before it is read, so nothing made
+    its parent wait: the parent moved, its source row was deleted, and the child's link to it was cleared for good."""
+    from persistence_assembly import open_profile_repair
+
+    monkeypatch.setattr("hermes_cli.sessions_cmd_repair_profiles.default_snapshot", lambda store: "snap")
+    root = _store(homes["default"])
+    try:
+        _session(root, "par", "agent:acme:telegram:dm:240", profile="acme")
+        _session(root, "kid", "agent:acme:telegram:dm:240", profile="acme", parent="par")
+    finally:
+        root.close()
+    door = open_profile_repair(profile_scope(home=homes["default"]), read_only=False)
+    door.prepare_session_files()
+    door.heat_session("kid")
+    assert _run(apply=True) == 1
+    root = _store(homes["default"])
+    try:
+        assert session_row(root, "kid")["parent_session_id"] == "par" and session_row(root, "par") is not None
+    finally:
+        root.close()
+    door.fold_session("kid")
+    assert _run(apply=True) == 0
+    acme = _store(homes["acme"])
+    try:
+        assert session_row(acme, "kid")["parent_session_id"] == "par"
+    finally:
+        acme.close()
+
+
 def _admit(path: Path, sid: str, status: str) -> None:
     conn = sqlite3.connect(path)
     try:
