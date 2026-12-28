@@ -11,11 +11,15 @@ live first (t_589fb988).
 from __future__ import annotations
 
 import re
+import hashlib
 import sqlite3
 from pathlib import Path
 from typing import Any
 
 ARCHIVE_NAME = "kanban-archive.db"
+# kanban_text_archive (t_881a366b): the board's table of cards whose text is here, the archive's table of their bodies,
+# and what every short body left on the board contains.
+TEXT_TABLE, BODIES, STUB_MARK = "kanban_text_archived", "task_bodies", "[retention-stub"
 _COMMENT_COLS = ("id", "author", "body", "created_at", "run_id")
 _RUN_COLS = ("id", "profile", "status", "outcome", "summary", "error", "started_at", "ended_at")
 
@@ -112,6 +116,38 @@ def full_rows(conn: sqlite3.Connection, table: str, task_id: str, *, live_ids=()
         raise ArchiveUnreadable("%s: %s: %s" % (ARCHIVE_NAME, type(exc).__name__, exc)) from exc
     finally:
         arch.close()
+
+
+def full_body(conn: sqlite3.Connection, task_id: str, body: str | None) -> str | None:
+    """``body`` as the card had it before :mod:`hermes_cli.kanban_text_archive`, or the fleet's retention job, moved it.
+    Only bytes that match the digest on the board are returned; an archive that does not have them, or cannot be read, is
+    named under the short body."""
+    if not body or STUB_MARK not in body or not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (TEXT_TABLE,)).fetchone():
+        return body
+    held = conn.execute(f"SELECT body_sha256 FROM {TEXT_TABLE} WHERE task_id = ?", (task_id,)).fetchone()
+    if held is None or held[0] is None:
+        return body
+    try:
+        arch = _connect_ro(conn)
+        if arch is None:
+            raise ArchiveUnreadable(f"{ARCHIVE_NAME} is missing")
+        try:
+            row = arch.execute(f"SELECT CAST(body AS BLOB), stub FROM {BODIES} WHERE task_id = ?", (task_id,)).fetchone()
+        finally:
+            arch.close()
+        if row is not None and row[1] != body:
+            return body   # edited since by a writer that did not restore it first
+        if row is None or hashlib.sha256(row[0]).hexdigest() != held[0]:
+            raise ArchiveUnreadable(f"{ARCHIVE_NAME} does not hold its exact text")
+        return row[0].decode("utf-8")
+    except (ArchiveUnreadable, sqlite3.Error) as exc:
+        return f"{body}\n[archived body unreadable: {exc}]"
+
+
+def whole_task(conn: sqlite3.Connection, task: Any) -> Any:
+    task.body = full_body(conn, task.id, task.body)
+    return task
 
 
 def runs_with_archive(conn: sqlite3.Connection, task_id: str) -> list:

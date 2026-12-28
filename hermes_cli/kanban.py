@@ -715,7 +715,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "archive", "dispatch", "admit", "studio-override", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review", "sendback",
-    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret", "records",
+    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret", "records", "text-archive",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -5884,7 +5884,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                               - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set()) - {kbs.PARTS_KEY}
                               - {kbs.PERSON_RELATIONS_KEY, kbs.PERSON_EDITS_KEY}
                               - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY,
-                                 kbs.REENROL_KEY, kbs.DRIFT_CHECK_KEY, kbs.MASKED_TEXTS_KEY, *kbs.HISTORY_KEYS})
+                                 kbs.REENROL_KEY, kbs.DRIFT_CHECK_KEY, kbs.TEXT_ARCHIVE_KEY, kbs.MASKED_TEXTS_KEY, *kbs.HISTORY_KEYS})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -6307,7 +6307,7 @@ _HANDLERS = {
     "linear-unenrol": _cmd_linear_unenrol, "linear-release": _cmd_linear_release,
     "linear-watch": _lazy_handler("hermes_cli.kanban_linear_watch", "verb"),
     "linear-secrets": _cmd_linear_secrets, "linear-release-secret": _cmd_linear_release_secret,
-    "records": _cmd_records,
+    "records": _cmd_records, "text-archive": _lazy_handler("hermes_cli.kanban_text_archive", "verb"),
 }
 
 
@@ -6341,7 +6341,7 @@ Read-only commands are safe while an agent is running.\
 # Verbs a chat surface may not run (Apollo ruling, t_af2197c9): the board-wide dispatch pause and the board-wide
 # Linear operator verbs (t_87c7b92b) run from a shell, or from chat only by a sender on the gateway's admin list.
 _CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume", "linear-sync", "linear-watch", "records",
-                                      "linear-unenrol", "linear-release", "linear-secrets", "linear-release-secret"})
+                                      "linear-unenrol", "linear-release", "linear-secrets", "linear-release-secret", "text-archive"})
 
 
 def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from") -> str:

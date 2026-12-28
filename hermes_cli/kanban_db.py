@@ -84,6 +84,7 @@ from hermes_cli import kanban_records_schema as _krs
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
 from hermes_cli.kanban_identity import ask_once, audit_author, harness_made, harness_of
 from hermes_cli.kanban_run_activity import run_heartbeat_stale
+from hermes_cli.kanban_text_archive import bring_back, restore as restore_text
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
 
@@ -7109,12 +7110,10 @@ def create_task(
                     'card_origin': card_origin,
                     'next_eligible_at': int(until) if until is not None else None,
                 })
+                bring_back(conn, *parents)
                 for pid in parents:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO task_links "
-                        "(parent_id, child_id, kind) VALUES (?, ?, ?)",
-                        (pid, task_id, parents_kind),
-                    )
+                    conn.execute("INSERT OR IGNORE INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?)",
+                                 (pid, task_id, parents_kind))
                 # mirror into the legacy column (Prism 921e843952a6)
                 write_card_boomerang_wake(conn, task_id, 1 if boomerang_wake else 0)
                 from hermes_cli import kanban_continuation as _kcont_create
@@ -7415,8 +7414,9 @@ def _inherit_notify_subs(
 
 
 def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
+    from hermes_cli.kanban_archive_read import whole_task
     row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    return Task.from_row(row) if row else None
+    return whole_task(conn, Task.from_row(row)) if row else None
 
 # ``VALID_SORT_ORDERS`` is re-exported from ``kanban_constants``.
 
@@ -8732,11 +8732,10 @@ def link_tasks(
         if kind == LINK_KIND_BLOCKS:
             from hermes_cli import kanban_after_merge as _am
             _am.refuse_close_condition_deadlock(conn, parent_id, child_id)
+        bring_back(conn, parent_id)
         conn.execute(
             "INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?) "
-            "ON CONFLICT(parent_id, child_id) DO UPDATE SET kind = excluded.kind",
-            (parent_id, child_id, kind),
-        )
+            "ON CONFLICT(parent_id, child_id) DO UPDATE SET kind = excluded.kind", (parent_id, child_id, kind))
         # Only a blocking edge demotes a ready child. A derived-from edge is
         # provenance: the child stays dispatchable. If child was ready but parent
         # is not yet terminal, demote child to todo (archived counts as terminal,
@@ -13717,12 +13716,10 @@ def edit_task(
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
-        assignments = []
-        params = []
-        for field, value in (("title", title), ("body", body), ("priority", priority)):
-            if value is not None:
-                assignments.append(f"{field} = ?")
-                params.append(value)
+        if body is not None:
+            restore_text(conn, [task_id])   # the archived original goes back first; this edit then replaces it
+        given = [(k, v) for k, v in (("title", title), ("body", body), ("priority", priority)) if v is not None]
+        assignments, params = [f"{k} = ?" for k, _ in given], [v for _, v in given]
         if result is not None:
             assignments.append("result = ?")
             params.append(result)
@@ -17010,6 +17007,7 @@ def reopen_task(
                                           reason=reason, run_id=int(candidate_run["id"]) if candidate_run else None)
             except ValueError as exc:
                 return False, str(exc)
+        bring_back(conn, task_id)
         upd = conn.execute(
             "UPDATE tasks "
             "   SET status = ?, result = NULL, completed_at = NULL, "
@@ -17501,6 +17499,7 @@ def invalidate_descendants_for_parent_reopen(
                     conn, row["id"], outcome="reclaimed", status="todo",
                     summary=f"ancestor {task_id} reopened",
                 )
+            bring_back(conn, row["id"])
             # consecutive_failures = 0: deliberate operator reset — see
             # docstring for why this diverges from reopen_review_task.
             conn.execute(

@@ -842,7 +842,7 @@ def _minimal_argv(parser: argparse.ArgumentParser) -> list[str]:
             return argv + [name, *_minimal_argv(sub)]
         if action.option_strings:
             if action.required:
-                argv += [action.option_strings[0], str(next(iter(action.choices)) if action.choices else "x")]
+                argv += [action.option_strings[0], str(next(iter(action.choices)) if action.choices else 1 if action.type is int else "x")]
             continue
         if action.nargs in ("?", "*", argparse.REMAINDER) or action.dest == "help":
             continue

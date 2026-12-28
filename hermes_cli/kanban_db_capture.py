@@ -56,6 +56,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Optional
 
 from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_archive_read import TEXT_TABLE
 
 KINDS = ("card", "comment", "link")
 CARD_COLUMNS = ("title", "body", "status", "assignee", "priority")
@@ -214,6 +215,13 @@ def refresh_linear_exclusions(conn: sqlite3.Connection) -> None:
     included card (a reopen, a new prerequisite). Inside the caller's write transaction."""
     if has_linear_exclusion_table(conn):
         conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card NOT IN ({LINEAR_EXCLUDED_SELECT})")
+        # A card is whole before it is sent. The text archive's own triggers restore it at the write that brings it into
+        # scope; this is for a scope that changed without one (a new enrollment).
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (TEXT_TABLE,)).fetchone():
+            from hermes_cli.kanban_text_archive import restore
+
+            restore(conn, [r[0] for r in conn.execute(f"SELECT task_id FROM {TEXT_TABLE} WHERE task_id NOT IN "
+                                                      "(SELECT card FROM kanban_linear_out_excluded)")])
 
 
 def seed_linear_exclusions(conn: sqlite3.Connection, *, keep_sent: bool = False) -> None:

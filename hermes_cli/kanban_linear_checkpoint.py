@@ -467,6 +467,8 @@ def bind_writer(conn, db):
             raise
 
     conn.create_function("hermes_linear_checkpoint_dirty", 2, dirty)
+    from hermes_cli.kanban_text_archive import bind   # the other functions the board's own triggers call
+    bind(conn, db)
 
 
 def name_refusal(conn, exc):

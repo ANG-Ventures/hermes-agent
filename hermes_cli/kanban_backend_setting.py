@@ -264,6 +264,17 @@ def reenrol_continues(entry: Any) -> bool:
     return _switch(entry, REENROL_KEY)
 
 
+TEXT_ARCHIVE_KEY = "local_text_archive"
+
+
+def local_text_archive(entry: Any) -> bool:
+    """t_881a366b: ``hermes kanban text-archive run`` may move the comments and body text of long-closed cards that Linear
+    does not hold to ``kanban-archive.db`` (:mod:`hermes_cli.kanban_text_archive`). Off: it moves nothing. A process that
+    runs older code, or no runtime code, can still write every other card; it is refused when it reopens or links such a
+    card."""
+    return _switch(entry, TEXT_ARCHIVE_KEY)
+
+
 DRIFT_CHECK_KEY = "drift_check"
 
 
@@ -309,7 +320,7 @@ def compact_enrollment(entry: Any) -> bool:
 def check_switches(entry: Any) -> None:
     """ValueError for a malformed switch of a board's entry, before ``linear-sync`` opens the board."""
     for check in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, reenrol_continues,
-                  drift_check, masked_texts, comment_parts, person_edits):
+                  drift_check, masked_texts, comment_parts, person_edits, local_text_archive):
         check(entry)
 
 
@@ -429,6 +440,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         masked = masked_texts(entry)
         merges = person_edits(entry)
         parts = comment_parts(entry)
+        text_archive = local_text_archive(entry)
     except ValueError:
         if strict:
             raise
@@ -456,6 +468,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({PARTS_KEY: True} if parts else {})
             | ({REENROL_KEY: True} if continues else {})
             | ({DRIFT_CHECK_KEY: True} if drift else {})
+            | ({TEXT_ARCHIVE_KEY: True} if text_archive else {})
             | ({MASKED_TEXTS_KEY: True} if masked else {})
             | {k: entry[k] for k in HISTORY_KEYS if k in entry}
             | ({PERSON_EDITS_KEY: True} if merges else {})
