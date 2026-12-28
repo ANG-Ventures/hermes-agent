@@ -48,7 +48,8 @@ def mirror_to_session(
     assistant-role mirror replays as a real turn and yields assistant→assistant
     pairs that break strict-alternation providers, while a user-role mirror
     collapses safely via the consecutive-user merge.
-    Returns True if mirrored, False if no matching session or error. Never raises.
+    Returns True if mirrored, False if no matching session or error. Never raises. False too, with the message
+    written and a line owed to the chat, when the chat runs on a pool computer (``placement.sessions: fabric``).
 
     ``role`` defaults to ``"assistant"`` — correct for the interactive ``send_message`` mirror, where the
     mirrored text is the agent's own outgoing reply (a genuine assistant turn). See #2221.
@@ -65,16 +66,28 @@ def mirror_to_session(
         # Before the write: a chat pinned before its first message must not be placed without this message. A
         # marker with no message errs safe (the chat is not placed); a message with no marker is the fault, so a
         # marker that cannot be written fails the mirror (the warning below, and False to the sender).
+        written = False
         try:
-            host_pin.note_mirrored(get_hermes_home(), session_id)
+            with host_pin.writing_outside_a_turn(get_hermes_home(), session_id) as outside:
+                _append_to_sqlite(session_id, {
+                    "role": role, "content": message_text, "timestamp": datetime.now().isoformat(),
+                    "mirror": True, "mirror_source": source_label,
+                })
+                written = True
         except OSError as error:
-            logger.warning("Mirror: not written into session %s: its fabric marker could not be written: %s",
+            if not written:
+                logger.warning("Mirror: not written into session %s: its fabric marker could not be written: %s",
+                               session_id, error)
+                return False
+            logger.warning("Mirror: written into session %s, and its fabric marker could not be written: %s",
                            session_id, error)
             return False
-        _append_to_sqlite(session_id, {
-            "role": role, "content": message_text, "timestamp": datetime.now().isoformat(),
-            "mirror": True, "mirror_source": source_label,
-        })
+        if outside.unseen_on is not None:
+            # The chat runs on a pool computer, which reads its own store and the central copy: it never sees
+            # this message. Not "mirrored" to the sender, and the chat's next reply says so (``fabric-unseen``).
+            logger.warning("Mirror: session %s is on %s, which does not have this message; its next reply says so",
+                           session_id, outside.unseen_on or "a pool computer")
+            return False
         logger.debug("Mirror: wrote to session %s (from %s)", session_id, source_label)
         return True
     except Exception as e:

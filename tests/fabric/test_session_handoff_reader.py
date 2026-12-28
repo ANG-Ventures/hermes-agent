@@ -1,0 +1,579 @@
+"""The hand-over as the independent reader of hermes-agent#1876 ran it (card t_985ae043; its report and probes are
+attached to the card): thirteen findings at head 2f45f2d0, each replayed here on the real gateway stub, session
+host, lease client, holder link, sync loop, pull and receiver (``handoff_rig``), and through ``gateway.fabric_turn``
+where the gateway's own send decides. F1 to F13 are the reader's numbers. The model is skill
+``verify-session-placement``; a test names its configuration."""
+import asyncio
+import contextlib
+import errno
+import os
+import threading
+
+import pytest
+
+from fabric.session import stub
+from fabric.sync import pull
+from gateway import fabric_turn, host_pin, mirror, slash_host
+from persistence import PermanentStoreError
+from persistence.core.errors import CorruptStoreError
+from tests.fabric.handoff_rig import Computer
+from tests.fabric.test_session_handoff_unsaid import (
+    _compact, _new_chat_with_a_placed_file, _transcript, go, moved_without_the_last_messages)
+from tests.fabric.test_session_host import ALICE, SID, Runner
+from tests.fabric.test_session_placement_paths import Gateway
+from tests.fixtures.storage_seed import seed_session
+
+FLIGHT = "your flight is at 07:40"
+
+
+def deliver(text=FLIGHT):
+    """A cron delivery into the chat (``send_message`` and a webhook take the same call)."""
+    return mirror.mirror_to_session("discord", "123", text, role="user", session_id=SID)
+
+
+def sent_turns(computer):
+    return [message for process in computer.procs for message in process.sent if message["op"] == "turn"]
+
+
+def a_chat_with_no_placed_file(stack, monkeypatch):
+    """The profile never placed a chat: no placed file, and a delivery writes no marker."""
+    monkeypatch.setenv("HERMES_HOME", str(stack.home))
+    from persistence_assembly import open_persistence, profile_scope
+    store = open_persistence(profile_scope(home=stack.home))
+    seed_session(store, SID, "discord", system_prompt="sys")
+    return store
+
+
+def while_the_grant_is_waited_for(monkeypatch, happens):
+    """*happens* runs after the coordinator granted the turn and before it is sent: inside the wait that can be
+    ten minutes on a busy computer."""
+    admit, did = host_pin.admit, []
+
+    def waited(*found, **more):
+        granted = admit(*found, **more)
+        did.append(happens())
+        return granted
+    monkeypatch.setattr(host_pin, "admit", waited)
+    return did
+
+
+# ---- F2, F3, F7: the marker is asked at the last step before a turn is sent, on every path that sends one
+
+
+async def _first_message_of_a_profile(stack, monkeypatch):
+    store = a_chat_with_no_placed_file(stack, monkeypatch)
+    return store, dict(has_history=False)
+
+
+async def _chat_pinned_before_its_first_message(stack, monkeypatch):
+    store = _new_chat_with_a_placed_file(stack, monkeypatch)
+    return store, dict(has_history=False)
+
+
+@pytest.mark.parametrize("chat", [_first_message_of_a_profile, _chat_pinned_before_its_first_message],
+                         ids=lambda chat: chat.__name__)
+def test_a_delivery_while_a_first_turn_waits_for_its_grant_is_history(tmp_path, monkeypatch, chat):
+    """F2, F3, F7; model `delivery-in-the-grant-wait`. The marker was read once, before the wait for the grant
+    and the process, and not at all for a chat with no entry; in a profile that never placed a chat no marker is
+    written. The delivery landed in the wait, the turn was sent, and host-a answered without it, unsaid."""
+    async def steps(stack):
+        store, turn = await chat(stack, monkeypatch)
+        a = Computer(stack, "host-a")
+        did = while_the_grant_is_waited_for(monkeypatch, deliver)
+        with pytest.raises(stub.HostUnavailable, match="before it was pinned"):
+            await stack.say("host-a", "when is my flight?", grew=lambda: bool(_transcript(store)), **turn)
+        assert did == [True] and _transcript(store) == [FLIGHT]                 # delivered, and the gateway's
+        assert sent_turns(a) == [] and stack.hosts.where(SID, stack.home) is None
+        assert stub.was_placed(stack.home).get(SID) is None                     # it has history: not new any more
+    go(tmp_path, monkeypatch, steps)
+
+
+async def _on_the_same_computer(stack):
+    return "host-a", "host-a"
+
+
+async def _on_another_computer(stack):
+    stack.computers["host-a"].copy_now()
+    Computer(stack, "host-b")
+    return "host-b", "a pool computer"      # it left host-a with its word: on no computer while the grant is waited for
+
+
+@pytest.mark.parametrize("move", [_on_the_same_computer, _on_another_computer], ids=lambda move: move.__name__)
+def test_a_delivery_while_a_placed_chats_turn_waits_for_its_grant_is_said(tmp_path, monkeypatch, move):
+    """F2 on the paths of a chat that is on a pool computer already (the same one again, and a move), with F6:
+    the delivery cannot reach that computer, so the sender is not told "mirrored" and the reply says so."""
+    async def steps(stack):
+        store = _new_chat_with_a_placed_file(stack, monkeypatch)
+        Computer(stack, "host-a")
+        await stack.say("host-a", "m1", has_history=False)
+        pin, named = await move(stack)
+        did = while_the_grant_is_waited_for(monkeypatch, deliver)
+        answered = await stack.say(pin, "when is my flight?")
+        assert did == [False] and _transcript(store) == [FLIGHT]
+        assert answered["final_response"] and FLIGHT not in str(stack.computers[pin].procs[-1].reads)
+        assert f"1 message was delivered into this chat while it ran on {named}" in answered["owed_line"]
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_first_pinned_message_counts_the_transcript_again(tmp_path, monkeypatch):
+    """F3. The transcript was read (empty), a delivery wrote into it, and then the chat was noted as new without
+    a look: every later message was placed without the delivery."""
+    async def steps(stack):
+        store = a_chat_with_no_placed_file(stack, monkeypatch)
+        assert deliver() is True
+        assert stack.hosts.gateway_only(stack.home, SID, False, lambda: bool(_transcript(store))) is True
+        assert stub.was_placed(stack.home).get(SID) is None
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_delivery_that_overlaps_the_profiles_first_placement_finds_it_afterwards(tmp_path, monkeypatch):
+    """F7. The delivery looked for the placed file before there was one and wrote no marker; its message landed
+    after the chat was placed on host-a. It looks again after its write: the chat is on host-a, which does not
+    have the message, and the next reply says so."""
+    async def steps(stack):
+        a_chat_with_no_placed_file(stack, monkeypatch)
+        Computer(stack, "host-a")
+        append, placed = mirror._append_to_sqlite, []
+
+        async def place():
+            placed.append(await stack.say("host-a", "m1", has_history=False))
+
+        def after_the_chat_was_placed(*found):
+            asyncio.run_coroutine_threadsafe(place(), loop).result(60)
+            append(*found)
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(mirror, "_append_to_sqlite", after_the_chat_was_placed)
+        assert await asyncio.to_thread(deliver) is False
+        assert placed[0]["final_response"] and host_pin.was_mirrored(stack.home, SID) is True
+        assert "delivered into this chat while it ran on host-a" in (await stack.say("host-a", "m2"))["owed_line"]
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_every_turn_that_is_sent_was_looked_at_last(tmp_path, monkeypatch):
+    """The operator's rule for F2 and F3: one function asks for the marker and writes the place, and every path
+    that sends a turn to a pool computer goes through it right before the send. The paths: a first message, the
+    same computer again, a move, a move back (with a pull), and a gateway that restarted."""
+    async def steps(stack):
+        from tests.fabric.test_session_host import holder
+        a, b = Computer(stack, "host-a"), Computer(stack, "host-b")
+        order = []
+
+        def watch(hosts):
+            look = hosts._write_place
+
+            async def looked(home, session_id, host, grew):
+                await look(home, session_id, host, grew)
+                order.append(("looked", host))
+            hosts._write_place = looked
+        watch(stack.hosts)
+        for computer in (a, b):
+            process = computer.process
+
+            def started(connect=False, process=process, name=computer.name):
+                one = process(connect)
+                send = one.send
+
+                def sent(message):
+                    if message["op"] == "turn":
+                        order.append(("sent", name))
+                    send(message)
+                one.send = sent
+                return one
+            computer.process = started
+        await stack.say("host-a", "m1", has_history=False)
+        await stack.say("host-a", "m2")
+        a.copy_now()
+        await stack.say("host-b", "m3")
+        b.copy_now()
+        await stack.say("host-a", "m4")
+        a.copy_now()
+        for computer in (a, b):
+            for process in computer.procs:
+                process.cut()
+        stack.restarted(holder(stack.home))
+        watch(stack.hosts)
+        stack.now[0] += 1000
+        await stack.say("host-b", "m5")
+        turns = [name for what, name in order if what == "sent"]
+        assert turns == ["host-a", "host-a", "host-b", "host-a", "host-b"]
+        assert order == [(what, name) for name in turns for what in ("looked", "sent")]
+    go(tmp_path, monkeypatch, steps)
+
+
+# ---- F6: a delivery into a chat that a pool computer holds
+
+
+def test_a_delivery_into_a_chat_on_a_pool_computer_is_not_mirrored_and_the_next_reply_says_so(tmp_path, monkeypatch, caplog):
+    """F6; model `mirror-unseen`. The ordinary case once the switch is on: the mirror answered True, the sender
+    was told "mirrored", host-a never saw the message, and no reply said so."""
+    async def steps(stack):
+        store = _new_chat_with_a_placed_file(stack, monkeypatch)
+        a = Computer(stack, "host-a")
+        await stack.say("host-a", "m1", has_history=False)
+        with caplog.at_level("WARNING", logger="gateway.mirror"):
+            assert deliver() is False and deliver("gate B12") is False
+        assert "does not have this message" in caplog.text
+        assert _transcript(store) == [FLIGHT, "gate B12"]                       # the gateway's record keeps them
+        undelivered = await stack.say("host-a", "when is my flight?", delivered=False)
+        assert FLIGHT not in str(a.procs[-1].reads)
+        line = "2 messages were delivered into this chat while it ran on host-a, which does not have them"
+        assert line in undelivered["owed_line"]
+        assert line in (await stack.say("host-a", "and the gate?"))["owed_line"]         # owed until it was delivered
+        assert (await stack.say("host-a", "thanks"))["owed_line"] == ""                  # then said once
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_delivery_noted_while_a_reply_was_on_its_way_stays_owed(tmp_path):
+    """The reply that said one delivery was delivered after a second one was noted: only the first is used up."""
+    (tmp_path / host_pin.PLACED_FILE).write_text('{"%s": "host-a"}' % SID)
+    with host_pin.writing_outside_a_turn(tmp_path, SID):
+        pass
+    told = stub.to_say(tmp_path, SID, "host-a")
+    with host_pin.writing_outside_a_turn(tmp_path, SID):
+        pass
+    stub.said(tmp_path, SID, told, "host-a")
+    assert stub.to_say(tmp_path, SID, "host-a") == [stub.UNSEEN + "host-a"]
+
+
+# ---- F4, F1(a): a line is owed until the message that carried it was delivered
+
+
+def the_gateway(stack, monkeypatch, config=None, delivers=True, current=lambda: True):
+    """``gateway.fabric_turn`` on the stack: the turn path a message takes, and the chat's adapter."""
+    import gateway.run
+    monkeypatch.setattr(gateway.run, "_load_gateway_config", lambda: stack.config if config is None else config)
+    monkeypatch.setattr(gateway.run, "_get_channel_override", lambda found, *_a, **_k: found)
+    monkeypatch.setenv("HERMES_HOME", str(stack.home))
+    runner = Runner(stack.store, stack.hosts)
+    runner.delivers, runner.sent = delivers, []
+    runner._run_still_current_fn = lambda *_a: current
+
+    def message(pin, text, history=({"role": "user", "content": "earlier"},)):
+        if pin:
+            host_pin.set_session_pin(stack.store, stack.key, pin)
+        else:
+            host_pin.clear(stack.store, stack.key)
+        return fabric_turn.run_off_host(
+            runner, history=list(history), event_message_id=None, scheduled_heartbeat=False, message=text,
+            source=ALICE, session_id=SID, session_key=stack.key, run_generation=1, context_prompt="")
+    return runner, message
+
+
+async def owed_a_line_on_host_b(stack):
+    """host-a was left without its word, and host-b's first turn gave no reply: the line is owed."""
+    _a, b, _there = await moved_without_the_last_messages(stack, b_replies=False)
+    b.copy_now()
+    b.procs[-1].silent = False
+    assert stub.left_silent(stack.home, SID) == ["host-a"]
+
+
+def test_the_owed_line_reaches_the_owner_with_the_reply_and_is_then_owed_no_more(tmp_path, monkeypatch):
+    """The owner's line of a reply from a pool computer: sent to the chat before the reply, once."""
+    async def steps(stack):
+        await owed_a_line_on_host_b(stack)
+        runner, message = the_gateway(stack, monkeypatch)
+        reply = await message("host-b", "m4")
+        assert reply["final_response"] == "host-b answers: m4"
+        assert runner.sent == [("123", "(host-a did not answer when this chat left it: its last messages may be "
+                                "missing from what host-b read.)")]
+        assert stub.left_silent(stack.home, SID) == []
+        await message("host-b", "m5")
+        assert len(runner.sent) == 1
+    go(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("why", ["the send failed", "the run is no longer current", "the gateway died before it sent"])
+def test_a_line_that_was_not_delivered_stays_owed(tmp_path, monkeypatch, why):
+    """F4; model `line-used-up-undelivered`. The line was deleted when the reply was made, before the gateway
+    sent it: a reply the gateway discarded, a send that failed and a gateway that died in between each lost the
+    line for good."""
+    async def steps(stack):
+        await owed_a_line_on_host_b(stack)
+        now, done = [True], stack.hosts._done
+
+        def done_then_stopped(found):       # the owner's stop lands after the reply's frame passed
+            now[0] = why != "the run is no longer current"
+            done(found)
+        stack.hosts._done = done_then_stopped
+        runner, message = the_gateway(stack, monkeypatch, delivers=why != "the send failed", current=lambda: now[0])
+        if why == "the gateway died before it sent":
+            async def died(*_found, **_more):
+                raise SystemExit
+            with monkeypatch.context() as dying, pytest.raises(SystemExit):
+                dying.setattr(fabric_turn, "_say_owed", died)
+                await message("host-b", "m4")
+        else:
+            assert (await message("host-b", "m4"))["final_response"]
+        assert bool(runner.sent) is (why == "the send failed")
+        assert stub.left_silent(stack.home, SID) == ["host-a"]
+        stack.hosts._done, now[0] = done, True
+        runner.delivers, runner.sent = True, []                                 # the next message, delivered
+        await message("host-b", "m5")
+        assert "host-a did not answer" in runner.sent[0][1] and stub.left_silent(stack.home, SID) == []
+    go(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("switch", ["on, the pin cleared", "off"])
+def test_the_message_that_takes_the_chat_to_the_gateway_runs_and_carries_the_line(tmp_path, monkeypatch, switch):
+    """F1(a), F4(a); model `gateway-reply-drops-warning`. That message was refused once with the line, also with
+    placement switched off, and a message that was stopped used the line up. Nothing is refused now: the line
+    goes out before the turn that runs here, and is owed until that send succeeded."""
+    async def steps(stack):
+        await owed_a_line_on_host_b(stack)
+        config = None if switch != "off" else {}
+        stopped, stop = the_gateway(stack, monkeypatch, config, current=lambda: False)
+        assert await stop("", "m4") is None and stopped.sent == []              # it runs here; nothing was said
+        assert stub.to_say(stack.home, SID, "") == ["host-a"]
+        runner, message = the_gateway(stack, monkeypatch, config)
+        assert await message("", "m5") is None
+        assert runner.sent == [("123", "(host-a did not answer when this chat left it: its last messages may be "
+                                "missing.)")]
+        assert stub.to_say(stack.home, SID, "") == [] and await message("", "m6") is None and len(runner.sent) == 1
+    go(tmp_path, monkeypatch, steps)
+
+
+# ---- F5: only "this store stamps no versions" reads as nothing unsent
+
+
+@pytest.mark.parametrize("error", [CorruptStoreError("database disk image is malformed"),
+                                   PermanentStoreError("no such column: x")], ids=["damaged", "any other failure"])
+def test_a_store_that_cannot_be_read_at_the_pull_keeps_its_rows(tmp_path, monkeypatch, error):
+    """F5; model `unreadable-store-replaced`. Every failure of the store read as "it stamps no versions, nothing
+    is unsent": the pull then replaced host-a's last two messages, which were in no other store, and no line
+    was said."""
+    async def steps(stack):
+        a, b, _there = await moved_without_the_last_messages(stack)
+        b.copy_now()
+        a.up = True                                                             # back, its last rows not sent
+        admin = type(pull.open_profile_repair(pull.profile_scope(home=a.home), read_only=True))
+        reader = admin.session_copy_reader
+
+        @contextlib.contextmanager
+        def unreadable(self, marks=()):
+            if "host-a" in str(self.db_path):
+                raise error
+            with reader(self, marks) as found:
+                yield found
+        with monkeypatch.context() as patched:
+            patched.setattr(admin, "session_copy_reader", unreadable)
+            back = await stack.say("host-a", "what is the code word?")
+        assert back["failed"] and not back["final_response"]
+        assert "the code word is BANANA" in a.rows()
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_pull_does_not_go_on_without_its_lock(tmp_path, monkeypatch):
+    """The reader's rank 3: a lock file that cannot be opened let the pull in beside the loop. The loop, which
+    only reads a home it may not write, still goes on."""
+    import builtins
+    real = builtins.open
+
+    def failing(path, *found, **more):
+        if str(path).endswith(pull.LOCK_FILE):
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real(path, *found, **more)
+    monkeypatch.setattr(builtins, "open", failing)
+    with pytest.raises(OSError):
+        with pull.home_lock(tmp_path, pulls=True):
+            pytest.fail("the pull went on without the lock")
+    with pull.home_lock(tmp_path):
+        pass
+
+
+# ---- F9, F1(b): a file of the hand-over that cannot be looked at holds the chat, and only that chat
+
+
+def _no_look_at_the_placed_file(monkeypatch):
+    lstat = os.lstat
+
+    def failing(path, *found, **more):
+        if str(path).endswith(host_pin.PLACED_FILE):
+            raise OSError(errno.EIO, "Input/output error")
+        return lstat(path, *found, **more)
+    monkeypatch.setattr(os, "lstat", failing)
+
+
+def test_a_placed_file_that_cannot_be_looked_at_is_not_never_placed(tmp_path, monkeypatch):
+    """F9. Switched back off while host-a holds the chat, and the look at the placed file fails: that read as
+    "this profile never placed a chat", and the gateway ran the chat beside host-a."""
+    async def steps(stack):
+        a = Computer(stack, "host-a")
+        await stack.say("host-a", "m1", has_history=False)
+        runner, message = the_gateway(stack, monkeypatch, config={})
+        _no_look_at_the_placed_file(monkeypatch)
+        with pytest.raises(OSError):
+            host_pin.placed_once(stack.home)
+        refused = await message("", "m2")
+        assert refused is not None and "cannot be looked at" in refused["final_response"]
+        assert not any(sent["op"] == "end" for sent in a.procs[-1].sent)       # host-a still has it, untouched
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_an_owed_lines_file_that_cannot_be_opened_holds_the_placed_chat_and_no_other(tmp_path, monkeypatch):
+    """F1(b). A folder where the owed-lines file goes: every message of every chat of the profile raised, also
+    in chats that were never placed. The chat on host-a is held with a line and stays there; a chat that was
+    never placed runs here as before."""
+    async def steps(stack):
+        a = Computer(stack, "host-a")
+        await stack.say("host-a", "m1", has_history=False)
+        (stack.home / stub.SILENT_FILE).mkdir()
+        for config in (None, {}):
+            runner, message = the_gateway(stack, monkeypatch, config)
+            held = await message("", "m2")
+            assert held is not None and "cannot be read" in held["final_response"] and "Nothing ran" in held["final_response"]
+            assert stub.was_placed(stack.home)[SID] == "host-a" and stack.hosts.where(SID) == "host-a"
+            assert not any(sent["op"] == "end" for sent in a.procs[-1].sent)
+        other = fabric_turn.run_off_host(
+            runner, history=[], event_message_id=None, scheduled_heartbeat=False, message="hello",
+            source=ALICE, session_id="another-session", session_key=stack.key, run_generation=1, context_prompt="")
+        assert await other is None
+    go(tmp_path, monkeypatch, steps)
+
+
+# ---- F10, F11
+
+
+def test_a_place_that_cannot_be_written_leaves_the_chat_where_it_was(tmp_path, monkeypatch):
+    """F10. The disk was full when the place was written: the computer was remembered as the chat's place
+    before the write, a raw error escaped, nothing was sent, and the chat then refused to leave a computer that
+    never had it."""
+    async def steps(stack):
+        a = Computer(stack, "host-a")
+        note = stub.note_placed
+
+        def full(home, session_id, host, name=stub.PLACED_FILE):
+            if host == "host-a" and name == stub.PLACED_FILE:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return note(home, session_id, host, name)
+        monkeypatch.setattr(stub, "note_placed", full)
+        with pytest.raises(stub.HostUnavailable, match="could not be written"):
+            await stack.say("host-a", "m1", has_history=False)
+        assert sent_turns(a) == [] and stack.hosts._where == {} and not stack.hosts._turns
+        monkeypatch.setattr(stub, "note_placed", note)
+        assert await stack.say("", "m2") is None                               # nothing to leave: it runs here
+    go(tmp_path, monkeypatch, steps)
+
+
+def _lands_between_a_read_and_its_write(monkeypatch, does):
+    """*does* starts on another thread right after the first read of the owed lines, as a hold's thread can."""
+    read, others = stub.left_silent, []
+
+    def between(home, session_id):
+        found = read(home, session_id)
+        if not others:
+            others.append(threading.Thread(target=does))
+            others[0].start()
+            others[0].join(1.0)     # with the lock it waits for the write; without, it finishes here
+        return found
+    monkeypatch.setattr(stub, "left_silent", between)
+    return others
+
+
+@pytest.mark.parametrize("writer", [lambda home: stub._owes_nothing(home, SID, "host-a"),
+                                    lambda home: stub._owe(home, SID, "host-c")],
+                         ids=["a computer that says it left", "a second silent leave"])
+def test_a_line_owed_while_another_note_is_between_its_read_and_its_write_is_kept(tmp_path, monkeypatch, writer):
+    """F11, and the lock of `_owe` that no test held. A line that became owed between the read and the write of
+    another note of the same chat was written over."""
+    stub._owe(tmp_path, SID, "host-a")
+    others = _lands_between_a_read_and_its_write(
+        monkeypatch, lambda: stub._owe(tmp_path, SID, stub.REPLACED + "host-b"))
+    writer(tmp_path)
+    others[0].join(20)
+    monkeypatch.undo()
+    assert stub.REPLACED + "host-b" in stub.left_silent(tmp_path, SID)
+
+
+# ---- the hunks of #1876 whose revert left every test green
+
+
+def test_the_place_of_a_turn_is_written_on_the_loop(tmp_path, monkeypatch):
+    """A write on another thread can be overtaken by the owner's stop, which is then answered while the file
+    still names a computer that is sent nothing."""
+    async def steps(stack):
+        Computer(stack, "host-a")
+        note, wrote = stub.note_placed, []
+
+        def noted(home, session_id, host, name=stub.PLACED_FILE):
+            if host == "host-a":
+                wrote.append(threading.get_ident())
+            return note(home, session_id, host, name)
+        monkeypatch.setattr(stub, "note_placed", noted)
+        await stack.say("host-a", "m1", has_history=False)
+        assert wrote == [threading.get_ident()]
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_host_says_that_the_next_message_is_refused_when_the_markers_cannot_be_read(tmp_path, monkeypatch):
+    """`/host` and `/host host-a` say what the pinned message will be told."""
+    import gateway.run
+    from types import SimpleNamespace
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    config = {"placement": {"sessions": "fabric"}, "fabric": {"coordinator": {"url": "http://127.0.0.1:9"}}}
+    monkeypatch.setattr(gateway.run, "_load_gateway_config", lambda: config)
+    monkeypatch.setattr(slash_host, "fleet_host_id", lambda name: (True, name))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    async def run():
+        store = SessionStore(tmp_path / "sessions", GatewayConfig())
+        entry = store.get_or_create_session(ALICE)
+        gateway_, command = Gateway(store), lambda args: SimpleNamespace(source=ALICE, get_command_args=lambda: args)
+        assert "applies from the next message" in await gateway_._handle_host_command(command("host-a"))
+        stub.note_placed(tmp_path, entry.session_id, stub.FRESH)                # pinned before its first message
+        store.append_to_transcript(entry.session_id, {"role": "user", "content": "refused before it ran"})
+        (tmp_path / host_pin.MIRRORED_DIR).write_text("")                       # a file where the folder goes
+        for args in ("", "host-a"):
+            said = await gateway_._handle_host_command(command(args))
+            assert "will be refused" in said and "cannot be read" in said
+    asyncio.run(run())
+
+
+def test_a_purge_of_the_tails_takes_their_summary_trees(tmp_path, monkeypatch):
+    """A tail's filed summary tree outlived the tail: nothing could list or delete it afterwards."""
+    async def steps(stack):
+        a, b = Computer(stack, "host-a"), Computer(stack, "host-b")
+        await stack.say("host-a", "m1", has_history=False)
+        a.copy_now()
+        a.procs[-1].cut()
+        a.up = False
+        stack.now[0] += 100
+        _compact(a, "A: BANANA is the code word")
+        b.process(connect=True)
+        await stack.say("host-b", "m3")
+        a.up = True
+        a.copy_now()
+        _compact(b, "B's own summary")
+        b.copy_now()
+        a.copy_now()
+        trees = lambda: stack.central._conn.execute("SELECT count(*) FROM copy_tail_lcm").fetchone()[0]
+        assert trees() == 1
+        now = stack.central._now_ms
+        stack.central._now_ms = lambda: now() + 2 * 86400_000
+        assert stack.central.purge_tails(86400_000) >= 1 and trees() == 0
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_what_the_receiver_filed_is_for_the_pull_and_not_for_the_store(tmp_path, monkeypatch):
+    """The receiver's answer names the tails it filed, for the pull's own count. The store's import is given
+    the conversation, and none of the pull's own fields."""
+    async def steps(stack):
+        a, b, _there = await moved_without_the_last_messages(stack)
+        b.copy_now()
+        a.up = True
+        a.copy_now()
+        open_repair, given = pull.open_profile_repair, []
+
+        def recording(*found, **more):
+            admin = open_repair(*found, **more)
+            imported = admin.import_moved_session
+
+            def imports(payload, **how):
+                given.append(set(payload))
+                return imported(payload, **how)
+            admin.import_moved_session = imports
+            return admin
+        monkeypatch.setattr(pull, "open_profile_repair", recording)
+        back = await stack.say("host-a", "what is the code word?")
+        assert back["final_response"] and given and not given[-1] & {"filed", "position", "lcm"}
+    go(tmp_path, monkeypatch, steps)

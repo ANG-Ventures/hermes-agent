@@ -32,8 +32,8 @@ import time
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional
 
-from persistence import PermanentStoreError, StoreReplaced
-from persistence.core.admin import SessionCopyDelta, SessionCopyMarks, SessionCopyWentBack
+from persistence import StoreReplaced
+from persistence.core.admin import SessionCopyDelta, SessionCopyMarks, SessionCopyUnprepared, SessionCopyWentBack
 
 from .._backend import translated
 from .._holder import StoreHolder
@@ -203,7 +203,7 @@ class SQLiteSessionCopyReader:
         self._holder, self.marks = holder, marks
         self._file = _file(holder)
         if not holder._read_retrying_ioerr(prepared):
-            raise PermanentStoreError(f"{holder.db_path} is not prepared for the session copy")
+            raise SessionCopyUnprepared(f"{holder.db_path} is not prepared for the session copy")
 
     @contextmanager
     def _snapshot(self) -> Iterator[sqlite3.Connection]:
@@ -215,7 +215,7 @@ class SQLiteSessionCopyReader:
             conn.execute("BEGIN")
             try:
                 if not prepared(conn):
-                    raise PermanentStoreError(f"{self._holder.db_path} is not prepared for the session copy")
+                    raise SessionCopyUnprepared(f"{self._holder.db_path} is not prepared for the session copy")
                 self._look(conn)
                 yield conn
             finally:

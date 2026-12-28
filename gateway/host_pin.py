@@ -20,16 +20,24 @@ Nothing in the turn path calls this module yet; the session placement cards do.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import stat
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 from gateway.chat_host_pins import ChatHostPins, clean_host
 
 logger = logging.getLogger(__name__)
+
+try:
+    import fcntl
+except ImportError:     # Windows: no chat is placed from a gateway there
+    fcntl = None  # type: ignore[assignment]
 
 LOCAL, FABRIC = "local", "fabric"
 SESSION, CHAT, PROFILE = "session", "chat", "profile"
@@ -56,6 +64,13 @@ MIRRORED_DIR = "fabric-mirrored"
 
 #: ``PLACED_FILE`` as it was found when it could not be read: moved aside, and the placed file starts empty.
 PLACED_DAMAGED = PLACED_FILE + ".damaged"
+#: In the profile home: a file per session (named as its marker) with one line per message that was written into
+#: the gateway's transcript while the chat was on a pool computer: that computer's name, "" when it is not known.
+#: The computer never sees such a message, so the chat's next reply says so (``fabric.session.stub``).
+UNSEEN_DIR = "fabric-unseen"
+#: The lock of a placed profile's home between a message written into a transcript outside a turn (any process)
+#: and the gateway's last look before it sends a turn to a pool computer.
+MIRROR_LOCK = "fabric-mirror.lock"
 
 
 class MarkersUnreadable(OSError):
@@ -73,8 +88,59 @@ def _is_absent(path: Path) -> bool:
 
 
 def placed_once(home: Path) -> bool:
-    """Whether this profile ever placed a chat: its placed file, or that file moved aside as unreadable."""
-    return (home / PLACED_FILE).is_file() or (home / PLACED_DAMAGED).is_file()
+    """Whether this profile ever placed a chat: its placed file, or that file moved aside as unreadable. False
+    only when both were looked for and are not there: a look that fails raises ``OSError``, and is never read as
+    "never placed" (a pool computer may be in a turn of the chat)."""
+    return not (_is_absent(home / PLACED_FILE) and _is_absent(home / PLACED_DAMAGED))
+
+
+@contextmanager
+def mirror_lock(home: Path) -> Iterator[None]:
+    """Held by one process at a time for *home*: around the marker and the message of a delivery, and around the
+    gateway's last look for a marker and its note of the computer a turn is sent to. With it one of the two is
+    first: the look finds the marker, or the delivery finds the computer. Raises ``OSError`` when the lock cannot
+    be taken."""
+    if fcntl is None:
+        yield
+        return
+    with open(home / MIRROR_LOCK, "a+b") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        yield
+
+
+def _unseen_file(home: Path, session_id: str) -> Path:
+    return home / UNSEEN_DIR / hashlib.sha256(session_id.encode()).hexdigest()
+
+
+def note_unseen(home: Path, session_id: str, host: str) -> None:
+    """Under ``mirror_lock``: a message is written into the gateway's transcript of *session_id* while the chat is
+    on *host* ("" for a pool computer that is not known). Raises ``OSError`` when it cannot be noted."""
+    path = _unseen_file(home, session_id)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as held:
+        held.write(host + "\n")
+
+
+def unseen(home: Path, session_id: str) -> list[str]:
+    """The computers ``note_unseen`` noted for the session and no reply has said, one per message, oldest first.
+    Raises ``OSError`` when that cannot be read (nothing there is [])."""
+    try:
+        return _unseen_file(home, session_id).read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def said_unseen(home: Path, session_id: str, count: int) -> None:
+    """A reply said the first *count* of ``unseen``: they are owed no more. One noted since stays."""
+    with mirror_lock(home):
+        left = unseen(home, session_id)[count:]
+        path = _unseen_file(home, session_id)
+        if left:
+            fresh = path.with_name(path.name + ".new")
+            fresh.write_text("".join(name + "\n" for name in left), encoding="utf-8")
+            os.replace(fresh, path)
+        else:
+            path.unlink(missing_ok=True)
 
 
 def _mirrored_file(home: Path, session_id: str) -> Path:
@@ -87,10 +153,60 @@ def note_mirrored(home: Path, session_id: str) -> None:
     profile that never placed a chat. A file of its own per session: the writer may be another process than the
     gateway (cron, the CLI), and the placed file has one writer."""
     # Only "neither file is there" skips the marker: a placed file that cannot be looked at is not "never placed".
-    if not (_is_absent(home / PLACED_FILE) and _is_absent(home / PLACED_DAMAGED)):
+    if placed_once(home):
         marker = _mirrored_file(home, session_id)
         marker.parent.mkdir(mode=0o700, exist_ok=True)
         marker.touch()
+
+
+class Outside:
+    """What ``writing_outside_a_turn`` found. ``unseen_on``: the pool computer the chat is on, which never sees
+    the message ("" for one that cannot be named); None when the chat is the gateway's and the message is its
+    history."""
+    unseen_on: Optional[str] = None
+
+
+@contextmanager
+def writing_outside_a_turn(home: Path, session_id: str) -> Iterator[Outside]:
+    """Around one message that something other than a turn writes into the gateway's transcript of *session_id*
+    (``gateway.mirror``, `/merge`, the messages a restart recovers); ``Outside.unseen_on`` is final after it.
+
+    In a profile that placed a chat, under ``mirror_lock``: the marker first (``note_mirrored``), then, for a chat
+    on a pool computer, ``note_unseen``, then the caller's write. ``OSError`` before the write when one of them
+    cannot be written. In a profile that never placed a chat nothing is written before the caller's write, and the
+    look is made again after it: a first placement that began meanwhile either saw the message in the transcript
+    (``SessionHosts`` counts its rows again before it sends a turn) or is found here."""
+    found = Outside()
+    if placed_once(home):
+        with mirror_lock(home):
+            _note_outside(home, session_id, found)
+            yield found
+        return
+    yield found
+    if placed_once(home):
+        with mirror_lock(home):
+            _note_outside(home, session_id, found)
+
+
+def _note_outside(home: Path, session_id: str, found: Outside) -> None:
+    note_mirrored(home, session_id)
+    found.unseen_on = _on_pool_computer(home, session_id)
+    if found.unseen_on is not None:
+        note_unseen(home, session_id, found.unseen_on)
+
+
+def _on_pool_computer(home: Path, session_id: str) -> Optional[str]:
+    """The computer the placed file names for the session; "" for one that left its computer (the next one pulls
+    the copy, which lacks what the gateway holds) and for a placed file that is gone or cannot be read as notes;
+    None for a chat that is the gateway's. Under ``mirror_lock``. ``OSError`` for a file that cannot be opened."""
+    try:
+        noted = json.loads((home / PLACED_FILE).read_text(encoding="utf-8-sig"))
+    except (FileNotFoundError, ValueError):     # moved aside as damaged: where the chat is cannot be told
+        return ""
+    place = noted.get(session_id) if isinstance(noted, dict) else LEFT
+    if place in (None, "", FRESH):      # never placed, ran here since, or pinned before its first message
+        return None
+    return "" if place == LEFT else str(place)
 
 
 def was_mirrored(home: Path, session_id: str) -> bool:

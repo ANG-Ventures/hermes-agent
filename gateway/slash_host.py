@@ -248,8 +248,6 @@ class GatewayHostCommandMixin:
         from hermes_constants import get_hermes_home
         home, config = get_hermes_home(), _load_gateway_config()
         switched_on = host_pin.sessions_mode(config) == host_pin.FABRIC
-        # A gateway that restarted has made none yet, and a chat the placed file names can still be forced.
-        hosts = session_hosts(self) if host_pin.placed_once(home) else None
 
         def placed(read: Callable[[], Any], unknown: Any = None) -> Any:
             """What *read* finds in the placed file. Switched off, one that cannot be opened answers *unknown*,
@@ -261,6 +259,9 @@ class GatewayHostCommandMixin:
                     raise
                 logger.warning("/host: the placed file of %s cannot be opened; answered without it", home)
                 return unknown
+        # A gateway that restarted has made none yet, and a chat the placed file names can still be forced. A
+        # placed file that cannot be looked at is not "never placed".
+        hosts = session_hosts(self) if placed(lambda: host_pin.placed_once(home), True) else None
 
         def running_on(session_key: str) -> str:
             entry = store.entry_for(session_key)

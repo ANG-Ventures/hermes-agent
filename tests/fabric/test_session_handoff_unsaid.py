@@ -135,10 +135,9 @@ def test_the_message_that_takes_the_chat_to_the_gateway_carries_an_owed_line(tmp
         _a, b, _there = await moved_without_the_last_messages(stack, b_replies=False)
         b.copy_now()
         assert stub.left_silent(stack.home, SID) == ["host-a"]
-        with pytest.raises(stub.HostUnavailable, match="host-a did not answer when this chat left it"):
-            await stack.say("", "m4")
-        assert stub.left_silent(stack.home, SID) == [] and stub.was_placed(stack.home)[SID] == stub.RAN_HERE
-        assert await stack.say("", "m4 again") is None                          # said once: it runs here now
+        assert await stack.say("", "m4") is None                                # nothing is refused: it runs here
+        assert stub.was_placed(stack.home)[SID] == stub.RAN_HERE
+        assert stub.to_say(stack.home, SID, "") == ["host-a"]                   # and is owed until it was delivered
     go(tmp_path, monkeypatch, steps)
 
 
@@ -300,7 +299,7 @@ def test_a_reply_the_gateway_discards_does_not_use_up_the_line(tmp_path, monkeyp
             stopped.append(1)
             done(message)
         stack.hosts._done = done_then_stopped
-        discarded = await stack.say("host-b", "m3", cancelled=lambda: bool(stopped))
+        discarded = await stack.say("host-b", "m3", cancelled=lambda: bool(stopped), delivered=False)
         assert discarded["final_response"] and discarded["left_silent"] == "host-a"
         assert stub.left_silent(stack.home, SID) == ["host-a"]
         stack.hosts._done = done
@@ -366,9 +365,8 @@ def test_a_chat_that_left_its_computer_runs_here_with_the_line_of_a_lost_file(tm
             await stack.say("host-b", "m2")                                     # no such computer
         assert stub.was_placed(stack.home)[SID] == stub.LEFT
         (stack.home / stub.SILENT_FILE).write_text("{cut sho")
-        with pytest.raises(stub.HostUnavailable, match="could not be read"):
-            await stack.say("", "m3")
-        assert await stack.say("", "m3 again") is None                          # said once: it runs here now
+        assert await stack.say("", "m3") is None
+        assert "could not be read" in stub.owed_line(stub.to_say(stack.home, SID, ""))
     go(tmp_path, monkeypatch, steps)
 
 
