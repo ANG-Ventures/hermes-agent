@@ -123,12 +123,14 @@ m.main()
 _BATCH = """
 import multiprocessing, runpy
 from pathlib import Path
+from agent.delegation_context import is_dispatcher_owned_worker_context, owns_kanban_worker_authority
 from agent.execution import current
 start_pool = multiprocessing.Pool
 def pool(**how):
     with start_pool(**how) as started:
         now = started.apply(current)
-    print("POOL", json.dumps([now.kind, now.owns_card, now.task_id, now.run_id]), flush=True)
+        may_act = [started.apply(owns_kanban_worker_authority), started.apply(is_dispatcher_owned_worker_context)]
+    print("POOL", json.dumps([now.kind, now.owns_card, now.task_id, now.run_id, *may_act]), flush=True)
     sys.argv = ["x", "nested"]
     report()
 multiprocessing.Pool = pool
@@ -187,7 +189,8 @@ def test_a_process_given_a_card_without_an_owner_stamp_owns_it(clean, start):
 
 @pytest.mark.parametrize("start", [pytest.param(_ACP, id="hermes-acp"), pytest.param(_BATCH, id="batch-runner")])
 @pytest.mark.parametrize(("owner", "expected"), [
-    (dc.KANBAN_OWNER_PID_PENDING, '["dispatched_worker", true, "t_1", 7]'), ("1", '["nested", false, "t_1", 7]')])
+    (dc.KANBAN_OWNER_PID_PENDING, '["dispatched_worker", true, "t_1", 7]'),
+    ("", '["dispatched_worker", true, "t_1", 7]'), ("1", '["nested", false, "t_1", 7]')])
 def test_a_process_below_a_card_says_which(clean, start, owner, expected):
     """Started by a worker's shell (*owner* is another pid), or as the first process of a grant."""
     assert _state(start, **{**_DISPATCHED, dc.KANBAN_OWNER_PID_ENV: owner}) == f"REPORT {expected}"
@@ -197,10 +200,11 @@ def test_a_process_below_a_card_says_which(clean, start, owner, expected):
     "spawn", *(pytest.param(how, marks=pytest.mark.platforms("posix")) for how in ("fork", "forkserver"))])
 @pytest.mark.parametrize("owner", [dc.KANBAN_OWNER_PID_PENDING, "1", ""])
 def test_the_processes_of_a_batch_run_are_below_the_card_and_never_own_it(clean, owner, method):
-    """The agents run in the pool. A grant with no owner stamp counts for whoever reads it: only the batch run may."""
+    """The agents run in the pool. A grant with no owner stamp counts for whoever reads it: only the batch run may.
+    The last two are the predicates, which read the variables while ``records.executions`` is off, as it is here."""
     start = f"import multiprocessing; multiprocessing.set_start_method({method!r})\n{_BATCH}"
     assert _state(start, mark="POOL ", **{**_DISPATCHED, dc.KANBAN_OWNER_PID_ENV: owner}) == \
-        'POOL ["nested", false, "t_1", 7]'
+        'POOL ["nested", false, "t_1", 7, false, false]'
 
 
 def test_the_worker_client_keeps_its_card_after_it_drops_the_variables(clean, tmp_path):
