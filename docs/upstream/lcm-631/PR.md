@@ -3,9 +3,9 @@
 
 ## Summary
 - Store the host's `message_uid`, and the ids of messages it folded into that one, next to each row in `messages`.
-- On a re-bind of an existing session, ask by id which messages are stored. Known ids are skipped, unknown ids are
-  stored, wherever they stand in the list. The text matcher still runs first and still decides for a message without an
-  id, and for the whole batch when the ids cannot be read.
+- On a re-bind of an existing session, ask by id which messages are stored, and append from the first one that is not.
+  The text matcher still runs first and still decides for a message without an id, and for the whole batch when the ids
+  cannot be read.
 - Rows stored before this change get their id where text and place prove which message they are.
 - Only the re-bind path changes. A live session keeps using its cursor.
 
@@ -59,8 +59,13 @@ The same run with the plugin replaced by this PR before turn 9: 72 rows, then 90
   - One id of a folded message is not stored: store the message whole. A second copy of old text is better than a lost
     message.
   - A summary or objective this engine wrote is skipped as today, unless the host folded an unknown message into it.
-  - The text matcher says "stored" but the id is unknown: store it, unless a later stored row without an id could be it.
-- `engine.py`: the re-bind calls it, and the store loop steps over the messages known by id. A verified closed compaction
+  - The text matcher says "stored" but the id is unknown: store it, unless a stored row without an id has the same text
+    and lies between the rows of the messages around it.
+  - What follows the first unknown message is stored with it, also when its ids are known. The store only appends, and a
+    compaction maps messages to rows in ascending order: one missing message put alone at the end would leave every
+    message after it without a row. So a gap costs one ordered copy of the messages behind it, and the next re-bind
+    knows them all.
+- `engine.py`: the re-bind calls it, and the store loop steps over this engine's own rows in that copy. A verified closed compaction
   view (#722) still comes first and is not touched. When a compaction opens a new session, its parent is noted in
   `metadata`, because the raw rows stay with the parent.
 - `db_bootstrap.py`: the shape check knows the two columns. `SCHEMA_VERSION` stays 5.
@@ -79,18 +84,18 @@ None of these had merged when I wrote this. I ran the five cases of #631 on each
 | #734 (`900201c`) | 4 failed, 1 passed | 4 failed, 1 passed | Records evidence for the plain-text tail of a compacted chat, a narrower case. Overlaps in `engine.py`. |
 
 What ids decide and #695 does not, on the tests here (their messages carry no host time, which #695 would use if present):
-a repeated pair that is new is stored, a message folded into another or into a summary is neither lost nor doubled, and a
+a repeated pair that is new is stored, a message folded into another or into a summary is not lost, and a
 session opened by a compaction knows its parent's rows.
 
 #633 is my earlier fix on text alone. It reverses six tests that ask for a duplicate over a loss. This PR leaves those
 six as they are and is meant to replace it.
 
 ## Validation
-- [x] Focused validation: `pytest tests/test_rebind_host_uid.py tests/test_first_cold_followup.py -q` -> `42 passed`
+- [x] Focused validation: `pytest tests/test_rebind_host_uid.py tests/test_first_cold_followup.py -q` -> `44 passed`
 - [x] Default validation:
   - [x] `pytest tests/test_lcm_core.py tests/test_lcm_engine.py tests/test_packaging_install.py -q` (part of the full run below)
-  - [x] `pytest -q` -> `3145 passed, 1 skipped, 12 xfailed`; `main` on the same machine: `3123 passed, 1 skipped, 12 xfailed`
-  - [ ] `scripts/validate_release.sh --full --keep-going` -> every gate passed except `pytest low fd`, see Notes
+  - [x] `pytest -q` -> `3148 passed, 12 xfailed`; `main` on the same machine: `3124 passed, 12 xfailed`
+  - [x] `scripts/validate_release.sh --full --keep-going` -> `PASS: release validation full`
   - [x] `git diff --check origin/main...HEAD && git diff --check && git diff --cached --check` -> clean
   - [x] `ruff check .` (0.15.13) -> `All checks passed!`
 - [ ] Workflow validation: not run, no workflow changes.
@@ -109,25 +114,26 @@ FAILED test_replaying_real_compacted_context_twice_appends_nothing
 FAILED test_replay_over_already_duplicated_store_appends_nothing
 FAILED test_new_turn_repeating_stored_tail_is_still_appended
 FAILED test_new_turn_after_clean_replay_is_appended
-4 failed, 1 passed, 17 deselected
+4 failed, 1 passed, 19 deselected
 ```
 
 With this PR:
 
 ```
-5 passed, 17 deselected
+5 passed, 19 deselected
 ```
 
 The file exactly as filed in the issue, without ids: `4 failed, 1 passed` on `main` and with this PR, with the same four counts.
 That is the "no id" behaviour above.
 
-The other 17 tests cover a gap in the store, repeated messages, changed text, folded messages, ignored messages, rows from
-before the ids, a session opened by a compaction, a branch, and a failed lookup. On `main` 15 of them fail.
+The other 19 tests cover a gap in the store and the order after it, repeated messages, changed text, folded messages,
+ignored messages, old messages and rows without an id, a session opened by a compaction, a branch, and a failed lookup. On
+`main` 17 of them fail.
 
 ## Notes
 - **Ten expectations in `tests/test_first_cold_followup.py` change.** They asserted that without a valid close receipt the
-  replayed tail is stored again. The ids now prove those messages without the receipt, so only messages with an unknown id
-  are stored. What those tests say about the receipt and the close result is unchanged and still passes:
+  replayed tail is stored again. The ids now prove those messages without the receipt, so the append starts at the first
+  message with an unknown id. What those tests say about the receipt and the close result is unchanged and still passes:
   - `test_first_ingest_after_compacted_session_reopen[fresh-saved-looking-uid]`
   - `test_first_close_flush_refuses_unproven_save[stale-receipt]` and `[changed-uid]`
   - `test_close_only_reopen_refuses_changed_saved_uid`
@@ -137,8 +143,5 @@ before the ids, a session opened by a compaction, a branch, and a failed lookup.
 - **First open of an existing database** adds two columns, which rewrites no rows, and builds two partial indexes, which reads
   the `messages` table once each. On a very large store that open takes longer.
 - **Not covered:** a message kept live over more than eight compactions that each open a new session is stored once more.
-- **`pytest low fd`** failed once on `tests/test_db_bootstrap_fts.py::test_background_scan_flags_corruption_without_rebuilding`.
-  It is a timing test: a second low-fd run with this PR passed in full, and the test also failed on `main` in two of
-  two low-fd runs on the same busy machine. Its file alone passed 15 of 15 times on both.
 
 Refs #631
