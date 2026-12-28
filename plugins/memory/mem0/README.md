@@ -294,8 +294,9 @@ The following destructive-tool behavior applies with `hindsight_atomic_delete` *
   text, with or without the ` | When: ...` details), or one saved statement (what was saved, or its facts joined as a
   search returns them), which goes with all its facts. Several matches, none, or the joined facts of a captured turn
   change nothing, and the reply says so (`not_retired`). The hidden fact's reason is `[FORGOTTEN] superseded_by:<id of
-  the new document>`; `memory_forget` with `restore` and the id in `retired` brings it back. Each one counts as a forget
-  against `max_forget_per_hour`.
+  the new document>` (through the store's retire route also ` retired_by:<agent>`); `memory_forget` with `restore` and the id in `retired` brings it back. Each one counts as a forget
+  against `max_forget_per_hour`. When a hide fails or gets no answer, every fact that it may have hidden is set back; if that
+  fails too, `not_retired` and the ledger (`partial`) say that the old memory may be partly hidden, with its id.
 - **Saves** are acknowledged at once and extracted in the background: a new fact is not recallable in the same second.
   **Recall returns a save word for word**: the extraction still writes facts from it (`infer=false` is mem0's and does nothing
   here), but `fleet_saved_text`, on in production since 2026-12-26, shows the saved text in their place (748 of 749 saves in

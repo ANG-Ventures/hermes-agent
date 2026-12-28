@@ -25,6 +25,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from tools.context import is_interrupted
 
 from . import (_FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only,
@@ -58,6 +59,7 @@ _RETIRE_MAX = 500       # POST /ext/fleet/retire takes at most this many facts
 _RETIRE_TIMEOUT_S = 120.0   # it moves them one after the other
 # Words that it refuses as a ``note``: read again without its typed row, they would mean something else.
 _NOT_A_NOTE = re.compile(r"superseded_by:|.*\[(?:SCRUBBED|secret-scrubbed)\]", re.S)
+_RETIRED_BY = re.compile(r"[\w.:+-]{1,100}")   # what it takes as a name; it refuses the whole request for any other
 _FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fleet_curate.py's own form)
 
 
@@ -204,9 +206,16 @@ class HindsightClient(_DirectRestMem0Client):
             key = str(now.get("hindsight_api_key") or "").strip()
             if not key or key == sent or target(now, self._user_id) != self._target:
                 return ""
+            # Masked for the profile that owns the file. A save thread has no profile bound, so in a gateway that serves
+            # several this would otherwise mask the key for the profile the process was started as.
+            home = self._key_file.parent   # ty: ignore[missing-union-attribute]
+            own = set_hermes_home_override(home)  # health: allow HX016 -- one in-memory registration, which reads the home and nothing else of the profile
+            try:
+                register_credential_redaction_value("mem0.hindsight_api_key", key)
+            finally:
+                reset_hermes_home_override(own)
         except Exception:   # not there, or half written: the 401 stands, and the next one reads again
             return ""
-        register_credential_redaction_value("mem0.hindsight_api_key", key)
         return key
 
     # ---- transport ---------------------------------------------------------
@@ -546,9 +555,12 @@ class HindsightClient(_DirectRestMem0Client):
 
     def _hide(self, facts: List[dict], **why: str) -> Optional[List[str]]:
         """Forget these facts of one document in one request, with a ``note`` or the ``successor`` that replaced them; see
-        ``_retire_route`` for the answer. Not asked for what the route refuses and one PATCH a fact can do."""
+        ``_retire_route`` for the answer. Not asked for what the route refuses and one PATCH a fact can do. The store keeps
+        this agent's name with it (``retired_by``)."""
         if not facts or len(facts) > _RETIRE_MAX or _NOT_A_NOTE.match(why.get("note", "")):
             return None
+        if _RETIRED_BY.fullmatch(self._agent_id):
+            why["retired_by"] = self._agent_id
         return self._retire_route(facts[0]["document_id"], facts, "retired", fact_ids=[f["id"] for f in facts],
                                   kind="forgotten", **{k: v for k, v in why.items() if v})
 
@@ -814,10 +826,23 @@ class HindsightClient(_DirectRestMem0Client):
 
     def retire(self, facts: List[dict], by: str) -> int:
         """Forget ``facts``, all of one document, and record the document that replaced them.
-        ``memory_forget`` restores them. All or none: raises when one could not be hidden."""
+        ``memory_forget`` restores them. All or none: raises when one could not be hidden, and the error has
+        ``maybe_hidden``, the ids of those that could not be set back either."""
         self._drop_queued(facts[0]["document_id"], erase=False)
+        done: List[dict] = []
         try:
             hidden = self._hide(facts, successor=by)
+            if hidden is not None:
+                return len(hidden)
+            for at, f in enumerate(facts):
+                try:
+                    if self._set_state(f, {"state": "invalidated", "reason": f"{_FORGOTTEN_PREFIX} superseded_by:{by}"}):
+                        done.append(f)
+                except Exception as e:
+                    # ``restore``: only proof that this one was not hidden keeps it out of what is set back.
+                    e.facts = self._split(facts, done, at, e, restore=True)   # ty: ignore[unresolved-attribute]
+                    raise
+            return len(done)
         except Exception as e:
             # Not the route's own restore: that brings back whatever a forget ever hid in this document.
             back = e.facts["changed"] + e.facts["unknown"]   # ty: ignore[unresolved-attribute]
@@ -827,20 +852,8 @@ class HindsightClient(_DirectRestMem0Client):
                     back.pop(0)
             except Exception:   # the store is down: hundreds of facts would each wait for their own timeout
                 logger.exception("hindsight: these facts may stay hidden after a failed correction: %s", ", ".join(back))
+            e.maybe_hidden = back   # ty: ignore[unresolved-attribute]
             raise
-        if hidden is not None:
-            return len(hidden)
-        done: List[dict] = []
-        try:
-            for f in facts:
-                if self._set_state(f, {"state": "invalidated",
-                                       "reason": f"{_FORGOTTEN_PREFIX} superseded_by:{by}"}):
-                    done.append(f)
-        except Exception:
-            for f in done:
-                self._set_state(f, {"state": "valid"})
-            raise
-        return len(done)
 
     def _none_kept(self, doc: str) -> None:
         if self._facts(document_id=doc, state="invalidated")[0]:
@@ -865,6 +878,33 @@ class HindsightClient(_DirectRestMem0Client):
                 except Exception as e:
                     logger.error("hindsight: a fact of %s is live again after a failed delete: %s", doc, e)
             raise
+
+
+def retire_superseded(provider: Mem0MemoryProvider, client: HindsightClient, old: list, why: str, saved: list) -> Dict[str, Any]:
+    """Forget what a stored correction replaces; the reply's fields. The correction is stored by
+    now, so a failure here is reported and never raised."""
+    if old and not saved:
+        why = "no fact could be extracted from the new one"
+    elif old:
+        entry = {"op": "forget", "mode": "supersedes", "id": old[0]["document_id"], "by": saved[0]["id"]}
+        failed: Dict[str, Any] = {"outcome": "fail"}
+        try:
+            provider._ledger_append({**entry, "outcome": "pending"})
+            if n := client.retire(old, saved[0]["id"]):
+                provider._ledger_append({**entry, "rows": 1, "facts": n, "outcome": "ok"})
+                return {"result": "Fact stored. The fact it replaces is forgotten (memory_forget restores it).",
+                        "retired": {"id": entry["id"], "facts": n}}
+            why = "it was already gone"
+        except Exception as e:  # health: allow BLE001 -- the correction is stored; the reply and the ledger carry the failure
+            why = f"hiding it failed: {str(e)[:120]}"
+            if left := getattr(e, "maybe_hidden", None):
+                why += (f". The old memory {entry['id']} may be partly hidden: memory_forget with restore=true and "
+                        "that id brings it back, with any other fact of it that was ever forgotten")
+                failed = {"outcome": "partial", "rows": 1, "facts_unknown": left}
+        provider._ledger_append({**entry, **failed, "error": why})
+        if failed["outcome"] == "partial":
+            return {"result": f"Fact stored. The fact it replaces was not retired: {why}.", "not_retired": why}
+    return {"result": f"Fact stored. Nothing was retired: {why}.", "not_retired": why}
 
 
 class RecallClient(_DirectRestMem0Client):
