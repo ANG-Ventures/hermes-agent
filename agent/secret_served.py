@@ -231,7 +231,7 @@ def _lists_moved(held: dict) -> bool:
         return True
 
 
-def _list_sig(path):
+def _list_sig(path) -> tuple[int, int] | None:
     """The signature of a served list, None when there is none."""
     try:
         st = os.stat(path)

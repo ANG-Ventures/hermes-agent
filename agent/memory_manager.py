@@ -129,8 +129,8 @@ def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) ->
     hand-off is then masked everywhere in it, so a key detected in a tool result is also caught where the
     model repeats it bare in prose. Never mutates the caller's objects: unchanged values come back as-is,
     changed containers as shallow copies. One value in → one value out; several → a tuple. The files that name
-    the exact values to mask are asked once per hand-off, not once per string, and the hand-off is scrubbed again when one of them
-    changed meanwhile (``on_one_reading``).
+    the exact values to mask are asked once per hand-off, not once per string, and the hand-off is
+    scrubbed again when a served list changed meanwhile (``on_one_reading``).
 
     ``unsent`` is part of the same turn but goes to no provider (the transcript, when none takes it). It is
     not returned; it only teaches: a key detected there is still masked in ``values``. Only a token that
