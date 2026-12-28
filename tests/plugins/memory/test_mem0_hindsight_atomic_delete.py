@@ -105,6 +105,60 @@ def test_a_busy_store_is_asked_again_with_the_same_key(stores, make, monkeypatch
     assert len(keys) == 3 and keys[0] and len(set(keys)) == 1 and len(_ledger(home)) == 1
 
 
+@TOOLS
+def test_busy_does_not_retarget_a_new_save(stores, make, monkeypatch, tool):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    hs.retain({"document_id": "d", "content": OLD})
+    monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", 0.02)
+
+    def answer(body, real):
+        if body["action"] in ("hide", "erase") and len(_sent(hs)) == 1:
+            hs.retain({"document_id": "d", "content": NEW})
+            return 409, {"detail": "not applied: busy"}
+        return real()
+    _on(monkeypatch, hs, answer)
+    out = _call(p, tool, memory_id="d")
+    first, second = _sent(hs)
+    assert first == second and len(_asked(hs, "inspect")) == 1
+    assert "changed" in out["error"] and hs.live("d") == [NEW]
+
+
+@pytest.mark.parametrize("curate", [False, True])
+def test_capture_scrub_uses_the_original_document_delete(stores, make, curate):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_atomic_delete=True, hindsight_curate=curate)
+    hs.retain({"document_id": "d", "content": OLD})
+    p._get_client().update("d", metadata={"forgotten": True, "capture_scrubbed": True})
+    assert not hs.docs and not hs.facts and not hs.receipts
+    assert [method for method, *_ in hs.calls] == ["GET", "DELETE", "GET"]
+
+
+@pytest.mark.parametrize("guard", ["version", "link"])
+def test_guarded_save_refuses_the_batch_before_any_drop(stores, make, guard):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_atomic_delete=True, hindsight_curate=True)
+    hs.retain({"document_id": "d", "content": OLD + "\n" + NEW})
+    a, b = ["fact:" + fid for fid in hs.facts]
+    pipe = p._get_capture_pipeline()
+    for doc in ("d", "other"):
+        assert pipe.enqueue_conclude(doc, {"text": NEW})
+    versions, links = ({b: "v"}, {}) if guard == "version" else ({}, {b: a})
+    out = json.loads(p._get_client().change_all(p, "delete", ["other", a, b], versions, links, {}))
+    assert "NOT applied" in out["error"] and not _sent(hs)
+    assert _rows(pipe._queue) == [("d", "pending"), ("other", "pending")]
+
+
+def test_partial_failure_names_the_refused_change(stores, make):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_atomic_delete=True, hindsight_curate=True)
+    for doc in ("first", "second"):
+        hs.retain({"document_id": doc, "content": OLD})
+    out = json.loads(p._get_client().change_all(p, "delete", ["first", "second"], {"second": "old"}, {}, {}))
+    assert out["deleted"] == 1 and "first" not in hs.docs and hs.live("second") == [OLD]
+    assert "second" in out["error"] and "earlier changes still took effect" in out["error"]
+
+
 def test_the_wait_ends_before_another_attempt(stores, make, monkeypatch):
     """Each refusal takes 0.2 s of a 0.3 s wait: the second one is the last."""
     _, hs, _ = stores
@@ -135,6 +189,8 @@ def test_a_fact_that_goes_while_the_store_is_busy_is_not_found(stores, make, mon
     def answer(body, real):
         if body["action"] == "inspect":
             return real()
+        if not hs.facts:
+            return real()   # a retry of the mutation now gets the store's 404
         hs.facts.clear()
         return 409, {"detail": "not applied: busy"}
     _on(monkeypatch, hs, answer)
@@ -171,6 +227,33 @@ def test_a_window_that_opens_during_the_call_holds_nothing(stores, make, monkeyp
     assert "is not held" in _call(p, "memory_forget", memory_id="d")["error"] and not hindsight_hold.held() and not hs.calls
 
 
+def test_window_closing_during_hold_cannot_journal_a_delete(stores, make, monkeypatch):
+    p = make("hindsight", hindsight_atomic_delete=True)
+    checks = iter([True, False])
+    monkeypatch.setattr(p, "_window_open", lambda: next(checks))
+    assert "is not held" in p._hold("memory_delete", {"memory_id": "d"})["error"]
+    assert not hindsight_hold.held()
+
+
+@pytest.mark.parametrize("during", ["inspect", "erase"])
+def test_maintenance_stops_the_next_send(stores, make, monkeypatch, during):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    hs.retain({"document_id": "d", "content": OLD})
+    monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", 0.02)
+
+    def answer(body, real):
+        if body["action"] == during and len(_asked(hs, during)) == 1:
+            monkeypatch.setattr(p, "_window_open", lambda: True)
+            if during == "erase":
+                return 409, {"detail": "not applied: busy"}
+        return real()
+    _on(monkeypatch, hs, answer)
+    out = _call(p, "memory_delete", memory_id="d")
+    assert "is not held" in out["error"] and len(_sent(hs)) == int(during == "erase")
+    assert hs.live("d") == [OLD] and not hindsight_hold.held()
+
+
 def test_one_held_before_the_switch_is_set_aside_not_replayed(stores, make):
     _, hs, _ = stores
     hs.retain({"document_id": "d", "content": OLD})
@@ -191,19 +274,27 @@ def test_a_caller_that_dies_leaves_nothing_behind(stores, make, monkeypatch, too
     hs.retain({"document_id": "d", "content": OLD})
     pipe = p._get_capture_pipeline()
     assert pipe.enqueue_conclude("d", {"text": OLD})
-    before, real = _files(home), hindsight_backend.HindsightClient._curation
+    p._ledger_append({"op": "delete", "outcome": "ok", "rows": 1})
+    before, ledger = _files(home), p._ledger_path().read_bytes()
+    real = hindsight_backend.HindsightClient._curation
+
+    def no_record():
+        assert _files(home) == before and not _rows(pipe._queue)
+        assert p._ledger_path().read_bytes() == ledger
 
     def dies(self, mid, action, **fields):
         if action != "inspect":
             if when == "after":
                 real(self, mid, action, **fields)
+            no_record()   # before SystemExit unwinds any finally blocks
             raise SystemExit
         return real(self, mid, action, **fields)
     with monkeypatch.context() as m:
         m.setattr(hindsight_backend.HindsightClient, "_curation", dies)
         with pytest.raises(SystemExit):
             _call(p, tool, memory_id="d")
-    assert _files(home) == before and not _rows(pipe._queue) and len(hs.receipts) == int(when == "after")
+    no_record()
+    assert len(hs.receipts) == int(when == "after")
     hs.calls.clear()
     pipe._queue.reap(now=time.time() + 600)
     _drain(pipe)
@@ -216,16 +307,16 @@ def test_the_queued_save_is_gone_before_anything_is_sent(stores, make, monkeypat
     _, hs, home = stores
     p = make("hindsight", hindsight_atomic_delete=True)
     pipe, seen = p._get_capture_pipeline(), []
-    for doc in ("a", "b"):
+    for doc in ("a", "b", "other"):
         assert pipe.enqueue_conclude(doc, {"text": OLD})
 
     def answer(body, real):
         seen.append(_rows(pipe._queue))
-        _drain(pipe)   # a worker that runs now finds nothing to send
         return real()
     _on(monkeypatch, hs, answer)
     out = _call(p, tool, memory_ids=["a", "b"])
-    assert seen and not any(seen) and not hs.docs
+    assert seen and all(rows == [("other", "pending")] for rows in seen)
+    assert _rows(pipe._queue) == [("other", "pending")] and not hs.docs
     assert all(r["queued_save_dropped"] and r["outcome"] in ("deleted", "forgotten") for r in out["results"])
     assert [(r["outcome"], r["rows"]) for r in _ledger(home)] == [("ok", 1)] * 2
 

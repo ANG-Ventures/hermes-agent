@@ -597,9 +597,12 @@ def test_atomic_document_delete_never_restores(stores, make, curate, scrub):
     p = make("hindsight", hindsight_atomic_delete=True, hindsight_curate=curate)
     if scrub:
         next(iter(hs.facts.values()))["metadata"]["capture_scrubbed"] = "true"
-        assert _call(p, "memory_forget", memory_id="d")["forgotten"] == 1
-    else:
-        assert _call(p, "memory_delete", memory_id="d")["deleted"] == 1
+        out = _call(p, "memory_forget", memory_id="d")
+        assert out["forgotten"] == 0 and "forget cannot be undone here; use memory_delete" in out["error"]
+        assert hs.live("d") == ["two"] and len(hs.facts) == 2 and not hs.receipts
+        assert [body["action"] for _, _, body, *_ in hs.calls] == ["inspect"]
+        hs.calls.clear()
+    assert _call(p, "memory_delete", memory_id="d")["deleted"] == 1
     assert not hs.docs and not hs.facts
     assert [body["action"] for _, _, body, *_ in hs.calls] == ["inspect", "erase"]
 
@@ -1838,23 +1841,17 @@ def test_forget_and_delete_refuse_while_the_write_is_being_sent(stores, make):
 
 
 @pytest.mark.parametrize("atomic", [False, True])
-def test_a_secret_in_an_extracted_fact_erases_the_document(stores, make, monkeypatch, atomic):
+def test_a_secret_in_an_extracted_fact_erases_the_document(stores, make, atomic):
     _, hs, _ = stores
     p = make("hindsight", hindsight_atomic_delete=atomic)
-    real = hs.handle
-    if atomic:
-        monkeypatch.setattr(hs, "handle", lambda method, path, *a: (409, {"detail": "not applied: busy"})
-                            if path == "/ext/fleet/memory-delete" and a[0]["action"] == "erase" else real(method, path, *a))
-    else:
-        hs.no_route = "DELETE"  # an unknown route is not "already deleted"
+    hs.no_route = "DELETE"  # an unknown route is not "already deleted"
     p.sync_turn(f"the token is {SECRET}", "noted", session_id="s")
     _drain(p._get_capture_pipeline())
     assert p._get_capture_pipeline()._queue.counts()["pending"] == 1 and hs.docs
     hs.no_route = None
-    monkeypatch.setattr(hs, "handle", real)
     _drain(p._get_capture_pipeline())
     assert hs.docs == {} and hs.facts == {} and p._get_capture_pipeline()._queue.counts()["done"] == 1
-    assert not (atomic and any(c[0] == "PATCH" for c in hs.calls))   # nothing archived is made live to be erased
+    assert not any(path == "/ext/fleet/memory-delete" for _, path, *_ in hs.calls)
 
 
 def test_a_forget_that_fails_says_so(stores, make):

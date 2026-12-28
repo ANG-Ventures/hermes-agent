@@ -481,15 +481,12 @@ class HindsightClient(_DirectRestMem0Client):
                     raise
             pause = min(pause * 2, 4.0)
 
-    def change(self, mid, action, limits, doc="", **terms) -> dict:
+    def change(self, mid, action, limits, doc, not_now, **terms) -> dict:
         """Inspect, send one keyed ``hide`` or ``erase``, return its receipt. ``doc``: the document the caller took ``mid`` to be of."""
         self._require_writable()
         key = str(uuid.uuid4())   # one for the call, however often a busy store is asked
-        return self._until_free(lambda: self._change_once(mid, action, key, limits, doc, dict(terms)), limits)
-
-    def _change_once(self, mid, action, key, limits, doc, terms) -> dict:
         try:
-            snap = self._curation(mid, "inspect")
+            snap = self._until_free(lambda: self._curation(mid, "inspect"), limits)
         except Exception as e:
             if getattr(e, "rejected", False) or getattr(e, "not_applied", False):
                 raise
@@ -498,11 +495,17 @@ class HindsightClient(_DirectRestMem0Client):
             raise NotApplied("not applied: incomplete inspection")
         if doc and snap["document_id"] != doc:
             raise Changed
-        if snap.get("hard"):
-            action = "erase"
+        if action == "hide" and snap.get("hard"):
+            raise NotApplied("not applied: this memory holds a scrubbed secret; forget cannot be undone here; use memory_delete")
         if action == "erase":
             terms.pop("reason", None)
-        mark, began = {"operation_key": key, "generation": snap["generation"], "action": action}, time.monotonic()
+        mark = {"operation_key": key, "generation": snap["generation"], "action": action}
+        return self._until_free(lambda: self._change_once(mid, mark, limits, not_now, terms), limits)
+
+    def _change_once(self, mid, mark, limits, not_now, terms) -> dict:
+        if why := not_now():
+            raise NotApplied(why)
+        key, began = mark["operation_key"], time.monotonic()
         if is_interrupted():   # the only look: once the request is sent, the store decides
             raise NotApplied("not applied: the call was stopped")
         try:
@@ -533,15 +536,20 @@ class HindsightClient(_DirectRestMem0Client):
             return None
         return {"operation_key": mark["operation_key"], **{k: answer[k] for k in kinds}}
 
-    def _cancel_queued(self, docs: Dict[str, bool]) -> set:
+    def _cancel_queued(self, docs: Dict[str, bool], guarded: set) -> set:
         """Take the saves of these documents that wait on this machine out of the queue: all in one transaction, or none and an
         exception. ``docs``: document -> whether a captured turn may go too. Returns the documents that had one."""
-        if not docs or not os.path.exists(path := default_queue_path()):
+        if not (docs or guarded) or not os.path.exists(path := default_queue_path()):
             return set()
         self._require_writable()   # the queue holds other profiles' saves too
         conn, dropped = sqlite3.connect(path, timeout=30.0, isolation_level=None), set()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            # A second id can name the same document. Check every confirmed version and link before any drop.
+            for doc in guarded:
+                if conn.execute("SELECT 1 " + self._QUEUED + "status IN ('pending','inflight')",
+                                {"doc": doc, "target": self._target}).fetchone():
+                    raise Changed(_QUEUED_HERE, doc)
             for doc, turns in docs.items():
                 row = conn.execute("SELECT status, kind " + self._QUEUED + "status IN ('pending','inflight')",
                                    {"doc": doc, "target": self._target}).fetchone()   # idem_key is the primary key
@@ -572,7 +580,8 @@ class HindsightClient(_DirectRestMem0Client):
             for mid, doc in docs.items():
                 if doc and not terms[mid]:   # else a save that waits is not what was shown: it stays, and the change is refused
                     free[doc] = free.get(doc, False) or op == "delete" and doc == mid   # a turn goes with its whole document only
-            dropped = self._until_free(lambda: self._cancel_queued(free), limits)
+            guarded = {doc for mid, doc in docs.items() if doc and terms[mid]}
+            dropped = self._until_free(lambda: self._cancel_queued(free, guarded), limits)
         except Exception as e:
             failure = e if getattr(e, "not_applied", False) else NotApplied(f"not applied: {str(e)[:100]}")
         for mid in ids:
@@ -583,7 +592,7 @@ class HindsightClient(_DirectRestMem0Client):
             if failure and rows:
                 row["outcome"] = "skipped"
             else:
-                failure = self._change_row(row, doc, op, success, limits, failure, terms[mid], reason)
+                failure = self._change_row(row, doc, op, success, limits, failure, terms[mid], reason, provider._not_now)
             rows.append(row)
             if row["outcome"] != "skipped" or "queued_save_dropped" in row:
                 self._note(provider, {"op": op, "mode": mode, **forced, **({"document_id": doc} if doc and doc != mid else {}), **row}, success)
@@ -593,6 +602,8 @@ class HindsightClient(_DirectRestMem0Client):
             why = row["error"].removeprefix("not applied").lstrip(",: ")
             info["error"] = (("A save of it that waited on this machine is dropped. " if "queued_save_dropped" in row else "")
                              + (_UNCONFIRMED if row["outcome"] == "unconfirmed" else f"The change was NOT applied: {why}"))
+            if any(r["outcome"] == success for r in rows):
+                info["error"] = f"For {row['id']}: {info['error']} The earlier changes still took effect."
         else:
             provider._record_success()
         if links or "linked" in info:
@@ -601,7 +612,7 @@ class HindsightClient(_DirectRestMem0Client):
         return json.dumps({"tool": f"memory_{op}", "mode": mode, "results": rows, **({"irreversible": True} if op == "delete" else {}),
                            success: sum(r["outcome"] == success for r in rows), **info})
 
-    def _change_row(self, row, doc, op, success, limits, failure, terms, reason) -> Optional[Exception]:
+    def _change_row(self, row, doc, op, success, limits, failure, terms, reason, not_now) -> Optional[Exception]:
         """Fill in one id's result. Returns what ends the call, or None."""
         try:
             if failure:
@@ -612,7 +623,7 @@ class HindsightClient(_DirectRestMem0Client):
                 raise (KeptLive if terms.get("linked") else Changed)(_QUEUED_HERE, doc)
             if time.monotonic() >= limits["until"]:
                 raise NotApplied("not applied: this call ran out of time")
-            row.update(self.change(row["id"], "erase" if op == "delete" else "hide", limits, doc,
+            row.update(self.change(row["id"], "erase" if op == "delete" else "hide", limits, doc, not_now,
                                    reason=(reason or "superseded").replace("\n", " ")[:120], **terms))
             changed = any(row.get(k) for k in ("facts", "erased", "queued_dropped", "queued_save_dropped"))
             row["outcome"] = success if changed else "nothing_changed" if row["stored"] else "not_found"
@@ -687,15 +698,10 @@ class HindsightClient(_DirectRestMem0Client):
         meta = metadata or {}
         if self._atomic_delete and meta.get("forgotten") is True and not meta.get("capture_scrubbed"):
             raise NotApplied("not applied: change_all does this")
-        if self._atomic_delete and meta.get("capture_scrubbed"):
-            if meta.get("forgotten") is False:
-                raise NotApplied("not applied: cannot restore a scrubbed secret")
-            self.change(memory_id, "erase", {"wait": 0.0})   # the capture worker: it has the turn, and tries again by itself
-            return {}
         if meta.get("capture_scrubbed"):
             # Invalidating would keep the secret in the archive and in the document's own text.
             if self._is_fact(memory_id):
-                return self.delete(memory_id)
+                return self._delete_unkeyed(memory_id)
             self._delete_document(memory_id)
             return self._none_kept(memory_id)
         # A fact id: that fact alone, and only from the state a document's facts are read in below.
@@ -766,6 +772,9 @@ class HindsightClient(_DirectRestMem0Client):
         was found as a replaced one; the store refuses it when it is live (KeptLive)."""
         if self._atomic_delete:
             raise NotApplied("not applied: change_all does this")
+        return self._delete_unkeyed(memory_id, limits, version, linked)
+
+    def _delete_unkeyed(self, memory_id, limits=None, version="", linked=False):
         if self._curate:
             fact = self._fact(memory_id) if self._is_fact(memory_id) else None
             if self._is_fact(memory_id) and not fact:

@@ -2005,7 +2005,7 @@ class Mem0MemoryProvider(MemoryProvider):
         """The reply when an open Hindsight window took this write, None when it must go to the store."""
         if not self._window_open():
             return None
-        if tool in ("memory_forget", "memory_delete") and (why := self._not_now()):   # it opened during the call
+        if tool in ("memory_forget", "memory_delete") and (why := self._not_now(window_open=True)):   # it opened during the call
             return {"error": why}
         from . import hindsight_hold
         return hindsight_hold.hold({
@@ -3066,14 +3066,14 @@ class Mem0MemoryProvider(MemoryProvider):
     def _deletes_atomically(self) -> bool:
         return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_atomic_delete", False))
 
-    def _not_now(self) -> str:
+    def _not_now(self, *, window_open=False) -> str:
         """Why a forget, delete or restore is refused before it starts: with ``hindsight_atomic_delete`` none is held or replayed."""
         if not self._deletes_atomically():
             return ""
         if self._replay_at is not None:   # held before the switch was on; a 4xx: the replay sets it aside
             return "refused (HTTP 409): a held forget, delete or restore is not replayed. It was NOT applied: run it again."
         return ("the Hindsight maintenance window is open. The change was NOT applied and is not held: run it again when the "
-                "window has closed.") if self._window_open() else ""
+                "window has closed.") if window_open or self._window_open() else ""
 
     def _curates(self) -> bool:
         return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_curate", False))
