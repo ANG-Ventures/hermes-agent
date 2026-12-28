@@ -9,6 +9,7 @@ import threading
 
 import pytest
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
+from tests.gateway.fixtures.rotating_compaction import rotating_pythonpath
 from tests.gateway.test_session_mutation_model import CatalogModel
 from tests.waiting import async_wait_until
 
@@ -67,7 +68,7 @@ def run_compress_case(tmp_path, mode, in_place):
         name: {'id': name, 'name': name, 'limit': {'context': 1000000, 'output': 4000}}
         for name in ('original', 'summary')}}}))
     env = child_env()
-    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
+    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=rotating_pythonpath(tmp_path, root),
         OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
 
     async def run(desc):
