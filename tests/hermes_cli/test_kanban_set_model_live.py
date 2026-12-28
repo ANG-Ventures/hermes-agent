@@ -22,6 +22,8 @@ from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_worker_route as kwr
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):

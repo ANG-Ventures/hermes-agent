@@ -55,3 +55,21 @@ def kanban_pins(monkeypatch) -> None:
     live-root refusal (``PYTEST_CURRENT_TEST``) still stops any pin that reaches the real board.
     """
     monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — the opt-out fixture itself
+
+
+@pytest.fixture
+def execution_from_env(monkeypatch) -> None:
+    """The process is what ``HERMES_KANBAN_*`` says at each question, as if it had been started with it.
+
+    A real process enters its execution once, at boot, from the variables it was started with. A test that plays a
+    worker sets those variables later, in the running test process, so the boot is repeated at each question. Work
+    entered on top (a delegate child, a cron job, a turn) is left as it was entered.
+    """
+    from agent import execution
+
+    entered = execution.current
+
+    def current() -> execution.Execution:
+        return entered() if execution._ENTERED.get() else execution.from_process_env()
+
+    monkeypatch.setattr(execution, "current", current)

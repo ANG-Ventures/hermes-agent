@@ -138,7 +138,7 @@ def _fake_cli() -> _FakeCLI:
     return cli
 
 
-def test_dispatcher_env_reaches_chat_q_agent_identity(monkeypatch, tmp_path):
+def test_dispatcher_env_reaches_chat_q_agent_identity(monkeypatch, tmp_path, execution_from_env):
     """The real dispatcher env must identify the agent built by ``chat -q``."""
     env = _capture_spawn_env(monkeypatch, tmp_path)
     assert env["HERMES_KANBAN_TASK"] == "t_identity"

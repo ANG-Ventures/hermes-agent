@@ -27,6 +27,8 @@ import pytest
 
 from cli import HermesCLI
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 # Captured at import: a test may monkeypatch ``cli.HermesCLI`` with a double before reading it.
 _REAL_START_PRELOADED_SKILLS = HermesCLI.start_preloaded_skills
 
