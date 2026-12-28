@@ -2550,7 +2550,7 @@ def reload_env() -> int:
     dropped = {key for key in set(map(process_env_key, known)) - env_vars.keys() - inherited - source_held  # keep launch-*
                if key in before and not is_launch_only_env_key(key) and not loader.launch_supplied(key)}
     staged = {key: value for key, value in os.environ.items() if key not in dropped}
-    for key in (k for k in env_vars if not is_launch_only_env_key(k)):  # launch-only: never from .env (#135200)
+    for key in (k for k in env_vars if not is_launch_only_env_key(k) and not loader.given_with_the_card(k)):  # #135200
         loader.disown_launch_value(key)  # .env names it, even at the launch value: deleting the line drops it
         staged[key] = env_vars[key]
     # config.yaml owns terminal.*: settled before publishing, no lookup sees a stale backend. No-op for a routed home.

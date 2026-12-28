@@ -43,7 +43,7 @@ from .temporal_parse import created_at_in_window, parse_temporal_window
 from . import conclude_gate, config_schema, confirmation
 from . import gbrain_recall
 from .turn_search import _TurnSearch
-from . import history_hint, learned_date, owner_rule, save_text, tool_names
+from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, tool_names
 from .rerank_guard import (
     RERANK_BUILTIN,
     RERANK_OFF,
@@ -1793,11 +1793,10 @@ class Mem0MemoryProvider(MemoryProvider):
     # paraphrase from a value flip (2026-06-27 calibration: both land 0.6-0.99), which is why a
     # near-match is returned to the reviewer to decide rather than guessed at here.
 
-    def _bgr_threshold(self) -> float:
-        try:
-            return float((self._config or {}).get("dedup_cosine_threshold", 0.95))
-        except (TypeError, ValueError):
-            return 0.95
+    def _bgr_repeats(self, fact: str, stored: str, score: float) -> bool:
+        cfg = self._config or {}
+        keep = self._truthy(cfg.get("review_keep_new_specifics", False))
+        return near_duplicate.is_repeat(fact, stored, score, cfg, keep_new_specifics=keep)
 
     def _bgr_dated_status(self, fact: str) -> bool:
         from .dated_status import is_dated_status
@@ -1891,13 +1890,13 @@ class Mem0MemoryProvider(MemoryProvider):
                 hit = [h for h in hit if h["id"] not in {f["document_id"] for f in old}]
             if hit:
                 out = {"result": "Already stored (exact match); nothing written.", "verdict": "deduped_exact"}
-                from .hindsight_backend import NOT_FOUND
+                from .hindsight_backend import NOT_FOUND, retire_superseded
                 if again and why != NOT_FOUND:  # not found = hidden by the earlier run
-                    out.update(self._retire_superseded(client, old, why, hit))
+                    out.update(retire_superseded(self, client, old, why, hit))
             else:
                 matched, score = self._bgr_nearest(client, fact)
                 # A replayed fact has no reviewer to ask "is yours a correction?": it is stored.
-                if not supersedes and matched and score >= self._bgr_threshold() and self._replay_at is None:
+                if not supersedes and matched and self._replay_at is None and self._bgr_repeats(fact, matched, score):
                     out = {"result": "A near-identical fact is already stored; nothing written. If yours changes "
                                      "or corrects it, call again with supersedes=<the stored text>. If yours adds "
                                      "something it lacks, call again with only that part.",
@@ -1922,7 +1921,8 @@ class Mem0MemoryProvider(MemoryProvider):
                                        **({"wait": True} if old else {}))
                     out = {"result": "Fact stored.", "verdict": "stored_supersedes" if supersedes else "stored"}
                     if retires:
-                        out.update(self._retire_superseded(client, old, why, saved["results"]))
+                        from .hindsight_backend import retire_superseded
+                        out.update(retire_superseded(self, client, old, why, saved["results"]))
                     if matched:
                         out.update(matched=matched, score=round(score, 3))
             self._record_success()
@@ -1936,25 +1936,6 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _supersedes_retires(self) -> bool:
         return self._backend == "hindsight" and self._truthy((self._config or {}).get("supersedes_retires", False))
-
-    def _retire_superseded(self, client, old: list, why: str, saved: list) -> Dict[str, Any]:
-        """Forget what a stored correction replaces; the reply's fields. The correction is stored by
-        now, so a failure here is reported and never raised."""
-        if old and not saved:
-            why = "no fact could be extracted from the new one"
-        elif old:
-            entry = {"op": "forget", "mode": "supersedes", "id": old[0]["document_id"], "by": saved[0]["id"]}
-            try:
-                self._ledger_append({**entry, "outcome": "pending"})
-                if n := client.retire(old, saved[0]["id"]):
-                    self._ledger_append({**entry, "rows": 1, "facts": n, "outcome": "ok"})
-                    return {"result": "Fact stored. The fact it replaces is forgotten (memory_forget restores it).",
-                            "retired": {"id": entry["id"], "facts": n}}
-                why = "it was already gone"
-            except Exception as e:
-                why = f"hiding it failed: {str(e)[:120]}"
-            self._ledger_append({**entry, "outcome": "fail", "error": why})
-        return {"result": f"Fact stored. Nothing was retired: {why}.", "not_retired": why}
 
     # -- Durable queue for foreground memory_conclude (store unreachable) ----------------------------
 

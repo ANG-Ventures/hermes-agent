@@ -82,7 +82,7 @@ from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
-from hermes_cli.kanban_identity import audit_author, harness_made, harness_of
+from hermes_cli.kanban_identity import ask_once, audit_author, harness_made, harness_of
 from hermes_cli.kanban_run_activity import run_heartbeat_stale
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
@@ -6398,6 +6398,7 @@ def _insert_task_row(conn, fields):
     _krs.record_card_origin(conn, fields, facts)
 
 
+@ask_once()
 def create_task(
     conn: sqlite3.Connection,
     *,
@@ -6580,13 +6581,12 @@ def create_task(
     validate_route_provider(model_override, provider_override, pin_sub_reason=pin_sub_reason)
     model_override, provider_override = resolved
     validate_route_provider(model_override, provider_override, pin_sub_reason=pin_sub_reason)
-    from hermes_cli.model_policy import personal_seat_pin_reason_error
+    from hermes_cli.model_policy import (
+        personal_seat_pin_reason_error, require_flagship_authority, validate_worker_model)
 
     seat_error = personal_seat_pin_reason_error(model_override, provider_override, pin_sub_reason)
     if seat_error:
         raise ValueError(seat_error)
-    from hermes_cli.model_policy import require_flagship_authority, validate_worker_model
-
     # Flagship authority is judged ONCE, here, before any write (t_9e7ba884).
     flagship_override_author, _raw_flagship_reason = require_flagship_authority(
         flagship_override_reason, flagship_override_author,
