@@ -458,6 +458,27 @@ def first_time(store: MessageStore, *key: str) -> bool:
 class HostUidMixin:
     """The part of ``ReconcileMixin`` that goes by id alone: whether the ids decide a call, the binding, the row map."""
 
+    def _is_deleted_chat(self: LCMEngine, session_id: str, messages: List[Dict[str, Any]]) -> bool:
+        """Whether the host saved this chat once and has no row for it now. Only the host's mark on a saved message
+        proves the save: a message gets its id before that, and the save can fail. Without a bound store, or when the
+        read fails, the answer is no: a deleted chat stored again is better than a lost one."""
+        store = getattr(self, "_persistence", None)
+        if store is None or not any(msg.get("_db_persisted") for msg in messages):
+            return False
+        try:
+            deleted = store.sessions.list_row(session_id) is None
+        except Exception as exc:  # health: allow BLE001 -- any backend's error means the same: not known
+            logger.warning("LCM could not ask if session=%s was deleted, its last messages are stored: %s",
+                           session_id, type(exc).__name__)
+            return False
+        if deleted:
+            logger.info("LCM does not store the end of session=%s: the chat was deleted", session_id)
+        return deleted
+
+    def _ingest_ended_session(self: LCMEngine, session_id: str, messages: List[Dict[str, Any]]) -> None:
+        if not self._is_deleted_chat(session_id, messages):
+            self._ingest_messages(messages)
+
     def _may_hold_unbound_rows(self: LCMEngine, places: List[Optional[int]]) -> bool:
         """In a session that has stored rows without an id: whether an unknown id may be one of theirs. ``places`` has
         the stored row of each live row, or None. Both are in the same order, so a stored copy of an unknown row that

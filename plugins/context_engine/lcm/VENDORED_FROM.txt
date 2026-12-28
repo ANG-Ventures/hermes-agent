@@ -75,6 +75,9 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
   - A deleted chat leaves lcm.db (t_2adbaa81, 2026-12-28): `forget_sessions` in __init__.py, called by the host after a
     delete. command.py `_delete_clean_candidates_atomically` and dag.py `stage_delete_session_scope` take `keep_shared`:
     a node that also summarizes another chat stays. Canary: tests/context_engine/test_lcm_session_delete.py.
+    Rest of it (t_6d3ad903, 2026-12-28), same canary: externalize.py `remove_externalized_payloads` removes the chat's
+    payload files; host_uid.py `_is_deleted_chat` keeps engine.py `on_session_end` from storing it again; config.py
+    `database_path_for`, used by engine.py, keeps LCM_DATABASE_PATH to the launch profile.
   - A lock, an interrupt or a full disk is no sign of index damage (t_01b29a43): sqlite_util.py
     `says_nothing_about_the_data`, used by fts_index.py, fts_integrity.py and command.py. Same canary.
   - A refused write leaves no transaction open (t_18e89bb6): sqlite_util.py `_no_half_open_transaction`, inside
