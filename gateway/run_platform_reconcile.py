@@ -257,6 +257,16 @@ def _unreadable_receipt(profile: str, error: Exception, states: dict, installed=
 _UNREAD_RETRY_MAX_TICKS = 32
 
 
+def unread_retry_step(state: Optional[tuple], signature) -> tuple:
+    """``(read again on this tick, the state to keep)`` for a config whose last read failed; the state is
+    ``(that signature, ticks between two retries, ticks left to skip)``. See ``_unread_retry_due``."""
+    last, gap, skip = state or (None, 0, 0)
+    if last == signature and skip:
+        return False, (signature, gap, skip - 1)
+    gap = min(gap * 2, _UNREAD_RETRY_MAX_TICKS) if last == signature else 1
+    return True, (signature, gap, gap - 1)
+
+
 def load_platform_config_strict():
     """The live reconcile's ONE config read: the startup loader's fallback to ``.env`` /
     ``gateway.json`` on a YAML failure would read as "every YAML-only platform is gone"."""
@@ -532,13 +542,8 @@ class GatewayPlatformReconcileMixin:
         can fail for a moment (too many open files): the edit it missed would never be applied, and a gateway
         whose Discord goes through a holder would stay on its own connection. One that stays broken is not read
         on every tick: on the 1st, 2nd, 4th, 8th ... tick after the failure, then every ``_UNREAD_RETRY_MAX_TICKS``."""
-        last, gap, skip = self._unread_retry or (None, 0, 0)
-        if last == signature and skip:
-            self._unread_retry = (signature, gap, skip - 1)
-            return False
-        gap = min(gap * 2, _UNREAD_RETRY_MAX_TICKS) if last == signature else 1
-        self._unread_retry = (signature, gap, gap - 1)
-        return True
+        due, self._unread_retry = unread_retry_step(self._unread_retry, signature)
+        return due
 
     async def _remember_discord_holder(self) -> Any:
         """Keep the holder the running config's own read named for the gateway's next start (a file write, off
@@ -810,8 +815,14 @@ class GatewayPlatformReconcileMixin:
         from gateway.run import _profile_runtime_scope
         if self._multiplex_on():
             invalidate_env_file_cache(home / ".env")
+            from gateway.platforms._shared import launch_bridge_reload
+            from hermes_constants import get_routing_process_hermes_home, hermes_home_key
+            launch = hermes_home_key(home) == hermes_home_key(get_routing_process_hermes_home())
             with _profile_runtime_scope(home):
-                fresh = load_platform_config_strict()
+                # An adapter built from this read takes it as its gate baseline, and no event reads the edit
+                # again: the read itself publishes the launch profile's YAML-held grants and lists.
+                with launch_bridge_reload(launch):
+                    fresh = load_platform_config_strict()
                 wanted = [(p, c) for p, c in fresh.platforms.items() if self._primary_platform_wanted(p, c)]
                 prints = {p: (c, platform_build_print(p, c, home)) for p, c in wanted}
         else:

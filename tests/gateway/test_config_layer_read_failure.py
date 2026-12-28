@@ -250,3 +250,68 @@ async def test_an_edit_to_the_managed_file_reaches_a_served_profile(_home, tmp_p
         assert adapter.disconnect_calls == 1
     finally:
         await _drain_background_tasks(runner)
+
+
+@pytest.mark.asyncio
+async def test_a_managed_edit_whose_read_failed_reaches_a_served_profile_with_no_second_edit(
+        _home, tmp_path, monkeypatch):
+    """Prism db2dfc974c27: the administrator turns a platform off and the reload of that edit cannot parse the
+    managed file (EMFILE). The profile keeps its adapter, and the same edit is read again with no other write:
+    on the 1st, 2nd, 4th, 8th cycle after it while the read still fails, and applied when it works."""
+    from tests.gateway.test_multiplex_secondary_connect_parallel import _drain_background_tasks
+    runner = await _secondary(tmp_path, monkeypatch, TELEGRAM_IN_YAML)
+    _write(_home.managed, {"timezone": "UTC"})
+    parse = managed_scope._parse_managed_config
+
+    def out_of_descriptors(target):  # the signature's own read of the file works
+        raise OSError(errno.EMFILE, "Too many open files", str(target))
+    try:
+        assert await runner._start_secondary_profile_adapters() == 1
+        runner._running = True
+        await runner.reconcile_served_profiles(reason="watcher")
+        adapter = runner._profile_adapters["alpha"][Platform.TELEGRAM]
+
+        _write(_home.managed, {"platforms": {"telegram": {"enabled": False}}})
+        monkeypatch.setattr(managed_scope, "_parse_managed_config", out_of_descriptors)
+        cycles = [await runner.reconcile_served_profiles(reason="watcher") for _cycle in range(11)]
+        assert [number for number, cycle in enumerate(cycles) if cycle.get("unreadable")] == [0, 1, 2, 4, 8]
+        assert runner._profile_adapters["alpha"][Platform.TELEGRAM] is adapter and adapter.disconnect_calls == 0
+
+        monkeypatch.setattr(managed_scope, "_parse_managed_config", parse)
+        for _cycle in range(8):
+            await runner.reconcile_served_profiles(reason="watcher")
+        assert Platform.TELEGRAM not in runner._profile_adapters.get("alpha", {})
+        assert adapter.disconnect_calls == 1
+    finally:
+        await _drain_background_tasks(runner)
+
+
+def test_a_multiplexed_host_rebuilt_on_a_managed_edit_drops_the_grant_that_edit_revoked(_home):
+    """Prism c5ca96b756b3: the administrator revokes ``allow_all_users`` and changes a platform setting in one
+    edit. The watcher's read of it (the host's, under its bound scope) builds the replacement adapter, whose
+    baseline is then the edit: no event reads it again. That same read must take the grant out of the gate env."""
+    import tui_gateway.launch_profile_policy as launch_policy
+    from agent.secret_scope import reset_multiplex_context, set_multiplex_context
+    from gateway.platforms._shared import platform_gate_env
+    from gateway.run import _profile_runtime_scope
+    from gateway.run_platform_reconcile import GatewayPlatformReconcileMixin
+
+    home = _home.user.parent
+    _write(_home.user, {"platforms": {"discord": {"enabled": True}}})
+    _write(_home.managed, {"allow_all_users": True})
+    _connected()
+    assert os.environ.get(ALLOW_ALL) == "true"
+    launch_policy.capture_launch_env()  # activation freezes the env with the grant in it
+    multiplexed = set_multiplex_context(True)
+    try:
+        _write(_home.managed, {"allow_all_users": False, "discord": {"reply_prefix": "[ops]"}})
+        runner = SimpleNamespace(_multiplex_on=lambda: True, _primary_platform_wanted=lambda platform, config: True)
+        fresh = GatewayPlatformReconcileMixin._read_primary_platforms(runner, home, [])[0]
+        replacement = SimpleNamespace(platform=Platform.DISCORD, name="discord", config=fresh.platforms[Platform.DISCORD])
+        mark_live_gate_baseline(replacement)
+        assert _refresh(replacement) is False  # nothing left for an event to read
+        with _profile_runtime_scope(home):
+            assert platform_gate_env(ALLOW_ALL) == ""
+    finally:
+        reset_multiplex_context(multiplexed)
+    assert os.environ.get(ALLOW_ALL) is None

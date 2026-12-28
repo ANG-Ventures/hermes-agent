@@ -175,9 +175,11 @@ The messaging gateway is the exception: it does not apply a user's `config.yaml`
 the managed `config.yaml` that goes with it. If the managed file is there and cannot be read
 or parsed when the gateway starts, the gateway still starts, logs an error, and runs on `.env`
 and `gateway.json` values only: platforms and access grants that only `config.yaml` sets (for
-example `allow_all_users: true`) stay off until the file reads: the gateway reads again every
-30 seconds, for every profile it serves, and starts them then. A running gateway that cannot
-read it keeps the settings it last loaded and reads again on the next message. An edit to the
+example `allow_all_users: true`) stay off until the file reads: the gateway reads again by
+itself, for every profile it serves (after 30 seconds, then 1, 2, 4 ... minutes, at most 16
+minutes apart), and starts them then.
+A running gateway that cannot read it keeps the settings it last loaded and reads again on the
+next message and on the same schedule, with no second edit. An edit to the
 managed `config.yaml` reaches the platforms of every served profile within 30 seconds.
 
 ## Security model and limitations (v1)

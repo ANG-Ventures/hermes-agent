@@ -26,7 +26,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from gateway.run_platform_reconcile import GatewayPlatformReconcileMixin
+from gateway.run_platform_reconcile import GatewayPlatformReconcileMixin, unread_retry_step
 from gateway.run_shutdown import _log_suppressed
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from utils import file_cache_version
@@ -127,6 +127,7 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
     _profile_probe_timeout_warned: Optional[set[str]] = None
     _hook_consent_signatures: Optional[dict[str, Optional[tuple]]] = None
     _single_profile_blocker_logged: Optional[str] = None
+    _profile_unread_retries: Optional[dict] = None  # profile -> its ``unread_retry_step`` state
 
     # ── state helpers ─────────────────────────────────────────────────────────────────────────────
 
@@ -294,15 +295,28 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             candidates = [n for n in live if n in known and n != active and n not in added]
             live_signatures = (await asyncio.to_thread(
                 lambda: {n: profile_serve_signature(live[n]) for n in candidates}) if candidates else {})
-            # A profile running on the start's fallback (its config.yaml was not applied: it, or the managed
-            # layer over it, could not be read) is read again every cycle with no edit to wait for, as the
-            # primary is (``_primary_config_was_not_read``).
-            configs = getattr(self, "_profile_configs", None) or {}
-            changed = [n for n in candidates if live_signatures[n] not in (sigs.get(n), unreadable.get(n))
-                       or getattr(configs.get(n), "yaml_unreadable", False)]
+            changed = [n for n in candidates
+                       if self._profile_read_due(n, live_signatures[n], sigs.get(n), unreadable.get(n))]
             current = {n: h for n, h in live.items() if n in known or n == active}
             return await self._apply_profile_changes(
                 current, added, removed, changed, reason=reason, live=live, result=result)
+
+    def _profile_read_due(self, name: str, signature, applied, unreadable) -> bool:
+        """Whether this cycle reads served profile *name* again: its files changed, or its last read failed
+        (a reload that kept the adapters it had, or the start's fallback: its config.yaml, or the managed layer
+        over it, could not be read). A failed read is read again with no edit to wait for, as the primary's is
+        (``_unread_retry_due``): the edit it missed would otherwise never be applied."""
+        retries = self._profile_unread_retries
+        if retries is None:
+            retries = self._profile_unread_retries = {}
+        if signature not in (applied, unreadable):
+            return True
+        config = (getattr(self, "_profile_configs", None) or {}).get(name)
+        if signature != unreadable and not getattr(config, "yaml_unreadable", False):
+            retries.pop(name, None)
+            return False
+        due, retries[name] = unread_retry_step(retries.get(name), signature)
+        return due
 
     async def _apply_profile_changes(self, current, added, removed, changed, *, reason,
                                      live=None, result=None):

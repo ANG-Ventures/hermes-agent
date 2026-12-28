@@ -520,6 +520,22 @@ def refresh_live_gate_extra(adapter: Any, keys: Iterable[str], on_reload: Option
             return _reload_live_gate_extra(adapter, keys, version, on_reload, launch=launch)
 
 
+@contextlib.contextmanager
+def launch_bridge_reload(launch: bool):
+    """The platform reconcile's checked reload of the LAUNCH profile's own config under its bound scope
+    (*launch* False, any other home's: nothing changes). As in ``_reload_live_gate_extra``: the load
+    bridges the profile's YAML lists into the process env, and when it worked the installed launch
+    mapping takes them."""
+    token = _LAUNCH_GATE_RELOAD.set(launch)
+    try:
+        yield
+    finally:
+        _LAUNCH_GATE_RELOAD.reset(token)
+    if launch:
+        from tui_gateway.launch_profile_policy import follow_launch_bridged_env
+        follow_launch_bridged_env()
+
+
 def _reload_live_gate_extra(adapter: Any, keys: Iterable[str], version: tuple,
                             on_reload: Optional[Callable[[], None]], launch: bool = False) -> bool:
     from gateway.config import PlatformConfig, load_gateway_config
