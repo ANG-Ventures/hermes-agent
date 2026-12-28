@@ -35,7 +35,9 @@ def test_append_writes_one_json_line_per_mutation(journal_env):
     assert kanban_journal.append("b1", "t_a", "commented", {"author": "ace"}) is True
 
     path = jdir / "b1.jsonl"
-    lines = path.read_text(encoding="utf-8").strip().splitlines()
+    lines = path.read_text(encoding="utf-8").split("\n")
+    assert lines[::2] == ["", "", ""]       # a write starts with a newline: it ends what a torn write left
+    lines = lines[1::2]
     assert len(lines) == 2
     first = json.loads(lines[0])
     assert first["board"] == "b1"
@@ -83,9 +85,33 @@ def test_reader_skips_a_torn_trailing_line(journal_env):
     path = jdir / "b1.jsonl"
     with path.open("a", encoding="utf-8") as fh:
         fh.write('{"ts": 1.0, "kind": "trunc')  # torn, no newline
-    entries = list(kanban_journal.read_entries("b1"))
-    assert len(entries) == 1
-    assert entries[0]["payload"] == {"n": 1}
+    kanban_journal.append("b1", "t_a", "created", {"n": 2})     # it does not run into the next line
+    assert [e["payload"] for e in kanban_journal.read_entries("b1")] == [{"n": 1}, {"n": 2}]
+
+
+def test_reader_gives_the_commit_order_and_leaves_older_lines_in_place(journal_env):
+    kanban_journal, jdir = journal_env
+    s = 10**9
+    rows = [(None, "old1"), (None, "old2"), (102 * s, "c"), (101 * s, "b"), (None, "old3"), (103 * s, "d"),
+            (103 * s, "e"), (500 * s, "f"), (104 * s, "too late to sort")]
+    jdir.mkdir()
+    (jdir / "b1.jsonl").write_text("".join(
+        json.dumps({"ts": 1.0, "kind": kind, **({"seq": seq} if seq else {})}) + "\n" for seq, kind in rows))
+    assert [e["kind"] for e in kanban_journal.read_entries("b1")] == [
+        "old1", "old2", "b", "c", "old3", "d", "e", "too late to sort", "f"]
+
+
+def test_reader_does_not_hold_the_lines_from_before_seq(journal_env):
+    """The default board has 2 GB of them."""
+    kanban_journal, jdir = journal_env
+    jdir.mkdir()
+    path = jdir / "b1.jsonl"
+    path.write_text(json.dumps({"ts": 1.0, "kind": "old"}) + "\n")
+    entries = kanban_journal.read_entries("b1")
+    with path.open("a") as handle:      # the reader has not come this far when it gives the first line
+        first = next(entries)
+        handle.write(json.dumps({"ts": 1.0, "kind": "added"}) + "\n")
+    assert [first["kind"], *(e["kind"] for e in entries)] == ["old", "added"]
 
 
 def test_append_is_concurrency_safe(journal_env):
@@ -108,7 +134,7 @@ def test_append_is_concurrency_safe(journal_env):
     for t in threads:
         t.join()
     assert not errors
-    lines = (jdir / "b1.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    lines = [line for line in (jdir / "b1.jsonl").read_text(encoding="utf-8").splitlines() if line]
     assert len(lines) == 100
     for line in lines:
         json.loads(line)  # every line is whole
