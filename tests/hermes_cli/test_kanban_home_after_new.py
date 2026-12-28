@@ -46,6 +46,48 @@ def test_chat_owns_card(home, scenario):
                 kb.check_home_session(conn, tid, "block")
         assert tid in {t.id for t in kb.list_tasks(conn, session_ids=[fresh.session_id])}
         assert tid not in {t.id for t in kb.list_tasks(conn, session_ids=[other.session_id])}
+        from hermes_cli import kanban_board_read, kanban_session_closeout, kanban_work_obligations
+
+        assert kanban_home_route.HomeCache().get("default", tid, old)[1].target.chat_id == fresh.origin.chat_id
+        for session, mine in ((fresh.session_id, True), (other.session_id, False)):
+            assert kanban_work_obligations.is_home_session(conn, tid, session) is mine
+            cards, _ = kanban_board_read.board_tasks(
+                conn, equals={}, include_archived=False, q="", home="this", viewer_home=frozenset([session]),
+                worker_created=set(), done_limit=1)
+            assert (tid in {t.id for t in cards}) is mine
+            assert kanban_session_closeout.header_counts(home, [session])[1] == int(mine)
         index.resync()
         assert tid in {r["id"] for r in index.open_cards([fresh.session_id])}
         assert tid not in {r["id"] for r in index.open_cards([other.session_id])}
+
+
+def test_unreadable_store_keeps_legacy_guard(home, monkeypatch):
+    from tests.hermes_cli.test_kanban_card_home_columns import chat
+
+    rec.switch(home, conversations="on", card_homes="on")
+    chat("A", "old")
+    with kb.connect_closing() as conn:
+        tid = card(conn, "old")
+        assert home_of(conn, tid)[1]
+        monkeypatch.setattr(conversations, "conversations_db_path", lambda: home / "absent.db")
+        with kb.mutation_actor(session_ids=["old"], profile="reader"):
+            assert kb.check_home_session(conn, tid, "block") is None
+        with kb.mutation_actor(session_ids=["other"], profile="reader"):
+            with pytest.raises(kb.ForeignSessionMutationError):
+                kb.check_home_session(conn, tid, "block")
+        assert not (home / "absent.db").exists()
+
+
+def test_on_ignores_body_identity_and_keeps_operator_gate(home):
+    from hermes_cli import kanban_overlap
+
+    rec.switch(home, conversations="on", card_homes="on")
+    assert kanban_overlap.origin_session("origin: discord · session 20260930_180500_aaaaaa1", "real") == "real"
+    with kb.connect_closing() as conn:
+        tid = card(conn, "operator:default")
+        assert home_of(conn, tid)[0] == "operator"
+        with kb.mutation_actor(session_ids=["s"], profile="default"):
+            assert kb.check_home_session(conn, tid, "block") is None
+        with kb.mutation_actor(session_ids=["s"], profile="reader"):
+            with pytest.raises(kb.ForeignSessionMutationError):
+                kb.check_home_session(conn, tid, "block")

@@ -758,7 +758,7 @@ def test_P2_index_busy_wait_fits_inside_the_ceiling(mod):
 def test_I5_index_timeout_names_stage(mod, home, monkeypatch, caplog):
     _card(_board(home), "t_home0001", session_id=SID)
     monkeypatch.setattr(mod, "BUDGET_S", 0.2)
-    monkeypatch.setattr(mod, "query_cards", lambda ids: time.sleep(1) or [])
+    monkeypatch.setattr(mod, "query_cards", lambda ids, **kw: time.sleep(1) or [])
     with caplog.at_level("INFO", logger=mod.logger.name):
         t = time.monotonic()
         assert mod.on_pre_llm_call(session_id=SID) is None

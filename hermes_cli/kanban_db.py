@@ -4049,7 +4049,8 @@ def _resolve_birth_session(
             ).fetchone()
             home = (row["session_id"] or "").strip() if row is not None else ""
             if home and not is_unhomed(home):
-                if home not in home_ids(caller_sid):
+                typed = typed_home_match(conn, tid, [caller_sid])
+                if typed is False or (typed is None and home not in home_ids(caller_sid)):
                     return caller_sid, None, None
                 break
     for tid in (
@@ -4441,16 +4442,18 @@ def conversation_ids(session_ids: Iterable[str]) -> Optional[frozenset[str]]:
 
 
 def home_filter(lineage: Iterable[str], *, callers: Optional[Iterable[str]] = None,
-                operator: Optional[bool] = None) -> tuple[str, list[str]]:
+                operator: Optional[bool] = None, typed_only: bool = False) -> tuple[str, list[str]]:
     """Shared WHERE for tasks and the home index. Never expand a caller's chat via a legacy ancestor."""
     legacy = list(lineage)
     sessions = legacy if callers is None else list(callers)
     chats = conversation_ids(sessions)
-    stamp = f"session_id IN ({','.join('?' * len(legacy))})"
-    if chats is None:
+    stamp = "NULL" if typed_only else f"session_id IN ({','.join('?' * len(legacy))})"
+    if _kbn.homes_mode() != "on":
         return stamp, legacy
     if operator is None:
         operator = any(session_owner_profile(s) in OPERATOR_PROFILES for s in sessions)
+    if chats is None:
+        return f"(CASE WHEN home_kind = 'operator' THEN {int(operator)} ELSE {stamp} END)", legacy
     match = f"home_conversation_id IN ({','.join('?' * len(chats))})"
     return (f"(CASE WHEN home_kind = 'operator' THEN {int(operator)} "
             f"WHEN home_conversation_id IS NOT NULL THEN {match} ELSE {stamp} END)",
@@ -4465,14 +4468,14 @@ def typed_home_match(conn: sqlite3.Connection, task_id: str, callers: Sequence[s
     row = conn.execute("SELECT home_kind, home_conversation_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if not row:
         return None
-    if row[0] == "operator":
-        if actor:
-            return bool(_actor_profiles(actor) & OPERATOR_PROFILES)
-        return any(session_owner_profile(s) in OPERATOR_PROFILES for s in callers)
-    if not row[1]:
+    if row[0] != "operator" and not row[1]:
         return None
-    chats = conversation_ids(callers)
-    return None if chats is None else row[1] in chats
+    operator = None
+    if actor:
+        operator = row[0] == "operator" and bool(_actor_profiles(actor) & OPERATOR_PROFILES)
+    clause, params = home_filter((), callers=callers, operator=operator, typed_only=True)
+    result = conn.execute(f"SELECT {clause} FROM tasks WHERE id = ?", (*params, task_id)).fetchone()
+    return None if not result or result[0] is None else bool(result[0])
 
 
 def home_lineage(
@@ -5704,10 +5707,11 @@ def needs_input_page_candidates(
             (DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
         ))
     out: list[dict] = []
+    typed = _kbn.homes_mode() == "on"
     for row in rows:
         priority = int(row["priority"] or 0)
         sid = row["session_id"]
-        if _kbn.homes_mode() == "on":
+        if typed:
             from gateway.kanban_watchers_home import session_home_target
             from hermes_cli import conversations
 
@@ -5754,7 +5758,7 @@ def needs_input_page_candidates(
             "priority": priority,
             "kind": row["block_kind"],
             "reason": reason or "(no reason given)",
-            "channel": None if _kbn.homes_mode() == "on" else channel,
+            "channel": None if typed else channel,
             "session_id": sid,
         })
     return out
