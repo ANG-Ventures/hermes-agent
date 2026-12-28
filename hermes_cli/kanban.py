@@ -468,8 +468,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
                 return recovered
         # init_db is idempotent (one sqlite_master SELECT when tables exist) and prevents
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
-        try:   # linear-sync --dry-run and linear-secrets open their board read-only: no init or migration here
-            if not read_only and action != "linear-secrets" and not (
+        try:   # linear-sync --dry-run, linear-secrets, comment-archive open their board themselves: no init or migration here
+            if not read_only and action not in ("linear-secrets", "comment-archive") and not (
                     action == "linear-sync" and getattr(args, "dry_run", False)):
                 with kb.connect_closing():
                     pass
@@ -566,8 +566,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 # --- Linear backend (kanban.backend.boards.<slug>: linear) ---
 
 def _dispatch_verb(action: str, args: argparse.Namespace) -> int:
-    """THE one place a ``_HANDLERS`` verb runs: all but ``linear-watch``, which writes no board, through :func:`_run_linear_verb`."""
-    return _HANDLERS[action](args) if action == "linear-watch" else _run_linear_verb(action, args, _HANDLERS[action])
+    """THE one place a ``_HANDLERS`` verb runs: all but those with nothing for Linear through :func:`_run_linear_verb`."""
+    return _HANDLERS[action](args) if action in ("linear-watch", "comment-archive") else _run_linear_verb(action, args, _HANDLERS[action])
 
 
 def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
@@ -715,7 +715,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "archive", "dispatch", "admit", "studio-override", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review", "sendback",
-    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret", "records",
+    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret", "records", "comment-archive",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -6307,7 +6307,7 @@ _HANDLERS = {
     "linear-unenrol": _cmd_linear_unenrol, "linear-release": _cmd_linear_release,
     "linear-watch": _lazy_handler("hermes_cli.kanban_linear_watch", "verb"),
     "linear-secrets": _cmd_linear_secrets, "linear-release-secret": _cmd_linear_release_secret,
-    "records": _cmd_records,
+    "records": _cmd_records, "comment-archive": _lazy_handler("hermes_cli.kanban_comment_archive", "verb"),
 }
 
 
@@ -6341,7 +6341,7 @@ Read-only commands are safe while an agent is running.\
 # Verbs a chat surface may not run (Apollo ruling, t_af2197c9): the board-wide dispatch pause and the board-wide
 # Linear operator verbs (t_87c7b92b) run from a shell, or from chat only by a sender on the gateway's admin list.
 _CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume", "linear-sync", "linear-watch", "records",
-                                      "linear-unenrol", "linear-release", "linear-secrets", "linear-release-secret"})
+                                      "linear-unenrol", "linear-release", "linear-secrets", "linear-release-secret", "comment-archive"})
 
 
 def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from") -> str:

@@ -646,9 +646,8 @@ class GatewaySlashCommandsMixin(
         # sync store call on the event loop, never get_or_create).
         invoking_session_id = None
         try:
-            _entry = await self.async_session_store.entry_for(
-                self._session_key_for_source(event.source)
-            )
+            route_key = self._session_key_for_source(event.source)
+            _entry = await self.async_session_store.entry_for(route_key)
             invoking_session_id = getattr(_entry, "session_id", None) or None
         except Exception as exc:
             logger.warning(
@@ -695,10 +694,13 @@ class GatewaySlashCommandsMixin(
             chat_admin, admin_key = False, "allow_admin_from"
 
         try:
-            output, task_id = await asyncio.to_thread(
-                run_slash_created, text, session_id=invoking_session_id, chat_admin=chat_admin,
-                chat_admin_key=admin_key,
-            )
+            from gateway.session_context import scoped_session_key
+
+            with scoped_session_key(route_key if invoking_session_id else ""):
+                output, task_id = await asyncio.to_thread(
+                    run_slash_created, text, session_id=invoking_session_id, chat_admin=chat_admin,
+                    chat_admin_key=admin_key,
+                )
         except Exception as exc:  # pragma: no cover - defensive
             return t("gateway.kanban.error_prefix", error=exc)
 

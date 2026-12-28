@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import time
 from typing import Optional
 
+from hermes_cli import kanban_archive_read as kar
 from hermes_cli import kanban_db
 from hermes_cli import kanban_diagnostics as kd
 
@@ -20,9 +22,21 @@ _COMPLETED_KEY = ("CASE WHEN typeof(completed_at) IN ('integer', 'real') THEN co
                   "ELSE CAST(strftime('%s', completed_at) AS INTEGER) END")
 
 
+def card_comments(conn: sqlite3.Connection, task_id: str) -> list[kanban_db.Comment]:
+    """The card's comments, those moved to the archive included. When the archive cannot give them, the live ones and a
+    last line that says so: the drawer still opens, and does not look as if there were no more."""
+    try:
+        return kar.comments_with_archive(conn, task_id)
+    except kar.ArchiveUnreadable as exc:
+        live = kanban_db.list_comments(conn, task_id)
+        return [*live, kanban_db.Comment(id=0, task_id=task_id, author="kanban", created_at=int(time.time()),
+                                         body=f"Older comments of this card are not shown: {exc}")]
+
+
 def board_tasks(
     conn: sqlite3.Connection, *, equals: dict[str, Optional[str]], include_archived: bool, q: str,
     home: Optional[str], viewer_home: frozenset[str], worker_created: set[str], done_limit: int,
+    viewer_filter: Optional[tuple[str, list[str]]] = None,
 ) -> tuple[list[kanban_db.Task], int]:
     """``(cards in dispatch order, done cards matching in total)``: every matching open card plus the newest
     ``done_limit`` done ones. The filters run here because the client only holds part of the done column."""
@@ -35,10 +49,13 @@ def board_tasks(
         # ``unhomed`` is the stored form of "no home session"; Task.from_row reads it as None.
         where += " AND TRIM(COALESCE(session_id, '')) IN ('', ?)"
         params.append(kanban_db.UNHOMED_SESSION)
-    elif home in ("this", "worker"):
-        col, wanted = ("session_id", viewer_home) if home == "this" else ("id", worker_created)
-        where += f" AND {col} IN ({_placeholders(list(wanted))})"
-        params.extend(wanted)
+    elif home == "this":
+        clause, values = viewer_filter or kanban_db.home_filter(viewer_home)
+        where += f" AND {clause}"
+        params.extend(values)
+    elif home == "worker":
+        where += f" AND id IN ({_placeholders(list(worker_created))})"
+        params.extend(worker_created)
     if q:
         match, needle = "{} LIKE ? ESCAPE '\\'", "%" + re.sub(r"([\\%_])", r"\\\1", q) + "%"
         if not q.isascii():  # LIKE folds ASCII case only; the Python call per row is slower, so only when needed

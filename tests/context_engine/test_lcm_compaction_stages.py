@@ -17,6 +17,7 @@ import pytest
 
 from agent import auxiliary_client as aux
 from agent.compression_facade import _run_under_progress_timeout, _CommitFenceRegistration
+from agent.context_compressor import DETERMINISTIC_SUMMARY_ROUTE, pin_summary_route, take_deterministic_summary_pin
 from agent.conversation_compression import CompressionCommitFence
 from agent.conversation_compression_deadline import HostStages, compression_deadline_scope
 from plugins.context_engine.lcm import reconcile
@@ -26,11 +27,13 @@ from plugins.context_engine.lcm.engine import LCMEngine
 from tests.waiting import wait_until
 
 IDLE_SECONDS = 2.0
+BACKUPS = tuple({"label": name, "model": name, "timeout": IDLE_SECONDS} for name in ("b1", "b2"))
 
 
 def _answer(monkeypatch, before=lambda _prompt: None):
     """Every provider call answers with a short summary, after ``before(prompt)``."""
     def call_llm(**kw):
+        kw.get("route_info", {}).update(provider="lane", model="summarizer")  # as call_llm does before it sends
         before(kw["messages"][0]["content"])
         message = SimpleNamespace(content="a finished summary")
         return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")])
@@ -52,15 +55,14 @@ def engine(tmp_path, monkeypatch):
     engine.shutdown()
 
 
-def _messages():
-    return [{"role": "user" if i % 2 == 0 else "assistant", "content": f"message {i} " + "word " * 40}
+def _messages(words=40):
+    return [{"role": "user" if i % 2 == 0 else "assistant", "content": f"message {i} " + "word " * words}
             for i in range(60)]
 
 
-def _compress(engine, messages, monkeypatch):
+def _compress(engine, messages, monkeypatch, routes=BACKUPS):
     """One host attempt around ``engine.compress``: (result, attempts run, warnings shown)."""
-    monkeypatch.setattr("agent.conversation_compression._stall_retry_routes",
-                        lambda _escalate: [{"label": name, "model": name, "timeout": IDLE_SECONDS} for name in ("b1", "b2")])
+    monkeypatch.setattr("agent.conversation_compression._stall_retry_routes", lambda _escalate: [dict(r) for r in routes])
     attempts, warnings = [], []
     agent = SimpleNamespace(context_compressor=engine, _emit_warning=warnings.append, _cached_system_prompt="kept")
 
@@ -150,18 +152,55 @@ def test_silence_around_the_summary_call_is_not_the_models(engine, monkeypatch):
     assert "own step 'prepare summary'" in warnings[0]
 
 
-def test_silent_summary_call_still_blames_the_model_and_retries(engine, monkeypatch):
+def _skips(caplog):
+    return [r.getMessage() for r in caplog.records if "stall retry skipped" in r.getMessage()]
+
+
+def test_silent_summary_call_blames_the_model_and_is_not_asked_again(engine, monkeypatch, caplog):
+    """LCM does not read the route a retry pins, so the retry would ask the silent route again (t_5f4f39ef)."""
     release = threading.Event()
-    _answer(monkeypatch, lambda _prompt: release.wait(10))
+    asked = []
+    _answer(monkeypatch, lambda prompt: asked.append(prompt) or release.wait(10))
+    messages = _messages()
     try:
-        _result, attempts, warnings = _compress(engine, _messages(), monkeypatch)
+        (result, prompt), attempts, warnings = _compress(
+            engine, messages, monkeypatch, (BACKUPS[0], DETERMINISTIC_SUMMARY_ROUTE))
+        assert (len(asked), len(attempts)) == (1, 1)
     finally:
         release.set()
-    assert len(attempts) == 3
+    assert result is messages and prompt == "kept"
     assert "no output from the summary model" in warnings[0]
+    [skip] = _skips(caplog)
+    assert "t_5f4f39ef" in skip and "engine=lcm" in skip and "stalled route=lane/summarizer" in skip
+
+
+def test_lcm_asks_its_model_under_the_model_free_pin_too(engine, monkeypatch):
+    """So the skipped retry loses no model-free summary. Once LCM honours this pin, the skip must let it through."""
+    asked = []
+    _answer(monkeypatch, asked.append)
+    with pin_summary_route(dict(DETERMINISTIC_SUMMARY_ROUTE)):
+        engine.compress(_messages(), current_tokens=190_000)
+        assert asked and take_deterministic_summary_pin(), "LCM read the model-free pin"
+
+
+def test_over_window_fail_open_still_gets_the_model_free_summary(engine, monkeypatch, caplog):
+    """When LCM itself fails above the window, the built-in compressor stands in for it, and that one reads the pin."""
+    release, asked = threading.Event(), []
+    engine.context_length = 64_000
+    monkeypatch.setattr(engine, "_compress_lossless", lambda *_a, **_kw: 1 / 0)
+    monkeypatch.setattr("agent.context_compressor.call_llm", lambda **kw: asked.append(kw) or release.wait(10))
+    messages = _messages(words=3_100)  # about the 190,000 tokens the request reports
+    try:
+        (result, prompt), attempts, warnings = _compress(
+            engine, messages, monkeypatch, (BACKUPS[0], DETERMINISTIC_SUMMARY_ROUTE))
+    finally:
+        release.set()
+    assert (len(asked), len(attempts), prompt, warnings) == (1, 2, "compacted", [])
+    assert len(result) < len(messages) and not _skips(caplog)
 
 
 def test_retry_that_got_its_summary_and_then_stalled_is_the_last_one(engine, monkeypatch):
+    engine.reads_pinned_summary_route = True  # the retry loop's own rule, for an engine that is retried
     release = threading.Event()
     _silent_once(monkeypatch, release, lambda _prompt: True)
     monkeypatch.setattr(engine, "_maybe_condense", lambda **_kw: release.wait(10))
@@ -186,7 +225,7 @@ def _silent_once(monkeypatch, release, is_silent):
     return silent
 
 
-def test_silent_condensation_model_is_retried(engine, monkeypatch):
+def test_silent_condensation_model_is_named_as_the_stall(engine, monkeypatch, caplog):
     for n in range(3):
         engine._dag.add_node(SummaryNode(session_id="s1", depth=0, summary=f"older {n}", token_count=5,
                                          source_token_count=50, source_ids=[], source_type="messages", created_at=1.0))
@@ -196,10 +235,11 @@ def test_silent_condensation_model_is_retried(engine, monkeypatch):
         (_result, prompt), attempts, warnings = _compress(engine, _messages(), monkeypatch)
     finally:
         release.set()
-    assert (silent, prompt, len(attempts), warnings) == ([True], "compacted", 2, [])
+    assert (silent, prompt, len(attempts)) == ([True], "kept", 1)
+    assert "no output from the summary model" in warnings[0] and len(_skips(caplog)) == 1
 
 
-def test_silent_model_in_a_later_leaf_pass_is_retried(engine, monkeypatch):
+def test_silent_model_in_a_later_leaf_pass_is_named_as_the_stall(engine, monkeypatch, caplog):
     engine._config.dynamic_leaf_chunk_enabled = True
     engine._config.dynamic_leaf_chunk_max = 1000
     engine.threshold_tokens = 1
@@ -210,4 +250,5 @@ def test_silent_model_in_a_later_leaf_pass_is_retried(engine, monkeypatch):
         (_result, prompt), attempts, warnings = _compress(engine, _messages(), monkeypatch)
     finally:
         release.set()
-    assert (silent, prompt, len(attempts), warnings) == ([True], "compacted", 2, [])
+    assert (silent, prompt, len(attempts)) == ([True], "kept", 1)
+    assert "no output from the summary model" in warnings[0] and len(_skips(caplog)) == 1

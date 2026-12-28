@@ -305,6 +305,15 @@ LATER_LINE_EDITS = (
     # upstream e51a2ebe5cd + 1ef24e4c870 redact a new card's title and body; which store call receives them is unchanged
     ("tools/kanban_tools.py", 'title=_redact(str(title).strip()), body=_redact_opt(args.get("body")),',
      'title=str(title).strip(), body=args.get("body"),'),
+    # #2014 strips the model id it compares the stored override with; the store read slice 1 routed, one line up, is
+    # unchanged
+    ("tools/kanban_tools.py", 'in (model_override.strip(), model_override.strip().partition("/")[2]) else {}),',
+     'in (model_override, model_override.partition("/")[2]) else {}),'),
+    # #2036 passes `unblock --start-beside` on to unblock_task; the line sits right above the store call slice 1 routed,
+    # which is unchanged
+    ("hermes_cli/kanban.py",
+     'expect = {k: getattr(args, k, None) for k in ("expect_block_event", "expect_last_comment", "start_beside")}',
+     'expect = {k: getattr(args, k, None) for k in ("expect_block_event", "expect_last_comment")}'),
 )
 
 _MARK = 37  # conflict-marker width; no source line starts with 37 '<', '|', '=' or '>'

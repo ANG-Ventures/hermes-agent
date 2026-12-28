@@ -231,7 +231,11 @@ def test_I2_grep_gate_single_query_filters_on_session_id(mod):
     idx = (REPO / "hermes_cli" / "kanban_home_index.py").read_text()
     body = idx[idx.index("def open_cards"):]
     selects = re.findall(r"FROM cards WHERE[^\n]*", body)
-    assert len(selects) == 1 and "session_id IN" in selects[0]
+    assert len(selects) == 1 and "WHERE {clause}" in selects[0]
+    assert "clause, ids = kanban_db.home_filter(session_ids," in body
+    from hermes_cli import kanban_db
+    clause, params = kanban_db.home_filter([SID])
+    assert "session_id IN" in clause and params == [SID]
 
 
 def test_I8_read_only_uri_never_immutable(mod, home):
@@ -754,7 +758,7 @@ def test_P2_index_busy_wait_fits_inside_the_ceiling(mod):
 def test_I5_index_timeout_names_stage(mod, home, monkeypatch, caplog):
     _card(_board(home), "t_home0001", session_id=SID)
     monkeypatch.setattr(mod, "BUDGET_S", 0.2)
-    monkeypatch.setattr(mod, "query_cards", lambda ids: time.sleep(1) or [])
+    monkeypatch.setattr(mod, "query_cards", lambda ids, **kw: time.sleep(1) or [])
     with caplog.at_level("INFO", logger=mod.logger.name):
         t = time.monotonic()
         assert mod.on_pre_llm_call(session_id=SID) is None
