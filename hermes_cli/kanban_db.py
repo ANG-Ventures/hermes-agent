@@ -17268,8 +17268,6 @@ def unblock_task(
 ) -> bool:
     """Transition ``blocked``/``scheduled`` to its safe resumable phase.
 
-    ``start_beside``: the run the operator lets the next one start beside unproven (``kanban_loop_host.question_block``).
-
     ``comment`` = ``(author, body, run_id, session_ref)``: a status comment
     written in the SAME transaction as the transition, and only when it
     lands. A respawned worker can then never read the thread between the
@@ -17287,6 +17285,7 @@ def unblock_task(
     whose authorization decision depends on tags embedded in those fields.
     ``expect_card_digest`` is the same pin as :func:`card_text_digest` of ``(title, body)``,
     for a caller that persists the decision and should not store the text (t_2f7fd11c).
+    ``start_beside``: the run the operator lets the next one start beside unproven; only the block that asks about it.
 
     Defensively closes any stale ``current_run_id`` pointer before flipping
     status. In the common path (``block_task`` closed the run already) this
@@ -17305,9 +17304,11 @@ def unblock_task(
             row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None or card_text_digest(row[0], row[1]) != expect_card_digest:
                 return False
-        if (expect_block_event is not None or expect_last_comment is not None) and not (
-            _unblock_expectation_holds(conn, task_id, expect_block_event, expect_last_comment)
-        ):
+        if start_beside is not None:
+            from hermes_cli.kanban_loop_host import question_block
+            expect_block_event = question_block(conn, task_id, start_beside)
+        if (expect_block_event is not None or expect_last_comment is not None) and not _unblock_expectation_holds(
+                conn, task_id, expect_block_event, expect_last_comment):
             return False
         resume_status = (
             _resume_status_from_events(conn, task_id)
@@ -17351,7 +17352,7 @@ def unblock_task(
                 conn, task_id, c_author, c_body,
                 run_id=c_run_id, session_ref=c_session_ref,
             )
-        said = {} if new_status == resume_status == "ready" else {"status": new_status, "resume_status": resume_status}
+        said: dict = {} if new_status == resume_status == "ready" else {"status": new_status, "resume_status": resume_status}
         if start_beside is not None:
             said["start_beside"] = start_beside
         _append_event(conn, task_id, "unblocked", said or None)
