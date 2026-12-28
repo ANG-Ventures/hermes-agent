@@ -32,6 +32,7 @@ class ContextEngine(ABC):
     protect_first_n: int = 3
     protect_last_n: int = 6
     emit_automatic_compaction_status: bool = True
+    reads_pinned_summary_route: bool = False
     emit_automatic_compaction_announce: bool | None = None
 ```
 

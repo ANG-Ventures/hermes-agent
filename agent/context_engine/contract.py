@@ -537,6 +537,9 @@ class ContextEngine(ABC):
     # False keeps successful automatic compaction passes silent (routine background
     # maintenance); warnings, errors and manual /compress still surface.
     emit_automatic_compaction_status: bool = True
+    # True when compress() sends its summary to the route the host pins (``pin_summary_route``). The host
+    # retries a stalled summary on a pinned fallback route only then; otherwise it logs and skips the retry.
+    reads_pinned_summary_route: bool = False
 
     # The fork's persistent in-chat compaction ANNOUNCE (the "🗜️ Context
     # compacted … ↩ recover with …" line) is a DIFFERENT rail from the transient

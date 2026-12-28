@@ -247,11 +247,30 @@ def note_local_progress(stage: str | None = None) -> None:
         fence.stages.enter(stage)
 
 
-def waiting_for_summary_model() -> contextlib.AbstractContextManager[None]:
+def waiting_for_summary_model(route_info: dict[str, str] | None = None) -> contextlib.AbstractContextManager[None]:
     """Around every provider call a context engine makes while it compacts. A timeout inside it is the model's, so
-    the host tries its fallback; the same silence outside it is the gateway's own work."""
+    the host tries its fallback; the same silence outside it is the gateway's own work. *route_info* is the dict the
+    call gives ``call_llm``, which keeps the route it is asking in it."""
     fence = _active_fence.get()
-    return contextlib.nullcontext() if fence is None or fence.stages is None else fence.stages.waiting_for_model()
+    if fence is None or fence.stages is None:
+        return contextlib.nullcontext()
+    return fence.stages.waiting_for_model(route_info)
+
+
+def skips_stall_retry(agent: Any, fence: CompressionCommitFence | None) -> bool:
+    """True, with one WARNING, when a model stalled and the engine does not read the route a stall retry pins: the
+    retry would ask the route that just stalled again. Counting these lines decides whether LCM gets its own route
+    retry (t_5f4f39ef)."""
+    from agent.context_engine import ContextEngine
+
+    engine = agent.context_compressor if agent is not None else None
+    if fence is None or fence.stalled_step or not isinstance(engine, ContextEngine) or engine.reads_pinned_summary_route:
+        return False
+    logger.warning(
+        "Compression stall retry skipped (t_5f4f39ef): engine=%s does not read a pinned summary route; "
+        "stalled route=%s, silent for %.0fs", engine.name,
+        (fence.stages.asked_routes() if fence.stages is not None else "") or "unknown", fence.seconds_since_progress())
+    return True
 
 
 def stall_cause(local_step: str) -> str:
@@ -269,6 +288,7 @@ class HostStages:
         self._fence, self._clock, self._stage = fence, BuildStageClock("compression_stages"), "admission"
         self._thread = threading.get_ident()  # its CPU clock; parallel summary calls run on others
         self._waits_lock, self._waits, self._around = threading.Lock(), 0, ""
+        self._routes: list[dict[str, str]] = []  # ``route_info`` of the calls in flight
         if fence is not None:
             fence.stages = self
 
@@ -280,9 +300,11 @@ class HostStages:
             self._fence.touch_local_progress("" if waits_for_model else stage)
 
     @contextlib.contextmanager
-    def waiting_for_model(self) -> Iterator[None]:
+    def waiting_for_model(self, route_info: dict[str, str] | None = None) -> Iterator[None]:
         """Until the last of several overlapping calls returns, the attempt waits for a model."""
+        route = {} if route_info is None else route_info
         with self._waits_lock:
+            self._routes.append(route)
             self._waits += 1
             if self._waits == 1:
                 self._around = self._stage
@@ -292,8 +314,15 @@ class HostStages:
         finally:
             with self._waits_lock:
                 self._waits -= 1
+                if self._fence is None or not self._fence.is_cancelled:  # the watchdog reads them after it cancels
+                    self._routes = [asked for asked in self._routes if asked is not route]
                 if not self._waits:
                     self.enter(self._around)
+
+    def asked_routes(self) -> str:
+        """``provider/model`` of each call in flight, or in flight when the attempt was cancelled."""
+        with self._waits_lock:
+            return ", ".join(sorted({f"{r['provider']}/{r.get('model', '')}" for r in self._routes if r.get("provider")}))
 
     def finish(self, session: object) -> None:
         self._clock.lap(self._stage)
