@@ -433,10 +433,15 @@ def test_hindsight_kill_turns_a_leg_off_without_a_restart(stores, make):
     _call(p, "memory_search", query="where is the NAS")
     p.queue_prefetch("where is the NAS in the house")
     p._prefetch_future.result(timeout=10)
-    assert [(b.get("use_rerank"), b.get("use_keywords")) for b in _recalls(hs)] == [(False, None)] * 2
+    assert [b.get("skip_legs") for b in _recalls(hs)] == [["rerank"]] * 2
     (home / "mem0.json").write_text(json.dumps({**cfg, "hindsight_kill": {"keyword": True}}))
     _call(p, "memory_search", query="where is the NAS")
-    assert (_recalls(hs)[-1].get("use_rerank"), _recalls(hs)[-1].get("use_keywords")) == (None, False)
+    assert _recalls(hs)[-1]["skip_legs"] == ["keyword"]
+    # either of these hands the whole search to the store's stock engine, not just one leg less
+    assert not any({"use_rerank", "use_keywords"} & set(b) for b in _recalls(hs))
+    (home / "mem0.json").write_text(json.dumps(cfg))
+    _call(p, "memory_search", query="where is the NAS")
+    assert "skip_legs" not in _recalls(hs)[-1]
 
 
 def test_hindsight_search_filters_by_tag_or_refuses(stores, make):
