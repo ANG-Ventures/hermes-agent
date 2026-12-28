@@ -959,7 +959,8 @@ ENV_OVERRIDES = "HERMES_CRON_OVERRIDES"
 
 
 class OverridesModeRefused(RuntimeError):
-    """``HERMES_CRON_OVERRIDES=only`` without the definitions-only mirror: nothing is read or written."""
+    """``HERMES_CRON_OVERRIDES`` cannot be honoured (``only`` without the definitions-only mirror, or a setting that
+    is not in the profile's ``.env``): nothing is read or written."""
 
 
 _BAD_MODE_WARNED: set = set()
@@ -975,10 +976,21 @@ def _use_0(key: Any, why: str) -> str:
 def overrides_mode() -> str:
     """``0`` (default), ``both`` or ``only``. The json kill switch folds outstanding records first. ``only``
     without definitions-only mode refuses in the owner's process; another profile's process takes the
-    store as switched off."""
+    store as switched off. The owner's process also refuses ``both`` or ``only`` when its ``.env`` does not carry
+    the setting (or the definitions-only one): any other process would read the store as ``0`` and fold the
+    records away."""
     raw = _store_setting(ENV_OVERRIDES).strip().lower()
     if raw in ("", "0"):
         return "0"
+    if raw in ("both", "only") and enabled():  # not under the json kill switch, which folds them anyway
+        from cron.env_settings import launch_only_settings
+        from cron.jobs import _current_cron_store
+
+        home = _current_cron_store().cron_dir.parent
+        if missing := launch_only_settings(home, (ENV_OVERRIDES, ENV_DEFINITIONS_ONLY)):
+            raise OverridesModeRefused(
+                f"{ENV_OVERRIDES}={raw} needs {' and '.join(missing)} in {home}/.env with the value this process has; "
+                "another process reads them only there. Nothing was read or written")
     if raw == "both":
         return raw
     if raw == "only":
@@ -1243,13 +1255,46 @@ def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str,
     }
 
 
+# What a restore swaps with jobs.json beside the runtime rows.
+_RESTORED_TABLES = ("job_override", "job_local", "job_retired", "occurrences")
+
+
+def restorable_rows(conn: sqlite3.Connection) -> Dict[str, List[tuple]]:
+    return {t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in ("job_runtime", *_RESTORED_TABLES)}
+
+
+def _put_rows(conn: sqlite3.Connection, tables: Dict[str, List[Any]]) -> None:
+    for table, rows in tables.items():
+        conn.execute(f"DELETE FROM {table}")
+        for row in rows:
+            conn.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(row))})", row)
+
+
+def stage_restored_rows(conn: sqlite3.Connection, gen: str, shown: Dict[str, List[tuple]]) -> None:
+    """Swap the rows of a database about to be restored for *shown* (``restorable_rows`` of the live one, {}: none)
+    and stage its own as generation *gen* (caller owns the transaction)."""
+    restored, (rows, unreadable) = restorable_rows(conn), _rows_and_unreadable(conn)
+    if unreadable:
+        logging.getLogger(__name__).warning("cron restore: unreadable runtime row(s) of job(s) %s not restored",
+                                            ", ".join(unreadable))
+    shown = {table: shown.get(table, []) for table in restored}
+    _put_rows(conn, shown)
+    changed = {t: restored[t] for t in _RESTORED_TABLES if restored[t] != shown[t]}
+    stage_pending(conn, gen, rows, {row[0] for row in shown["job_runtime"]} - rows.keys(),
+                  records={"restored": changed} if changed else None)
+
+
 def _apply_replacement(conn: sqlite3.Connection, plan: Dict[str, Any], now: str) -> None:
     """Write ``plan_replacement`` (caller owns the transaction; the new jobs.json is in place)."""
-    if plan.get("json_restore"):
+    if "restored" in plan or plan.get("json_restore"):
         # Read-only decisions replay in memory. Live recovery must still hold the jobs lock.
         from cron.jobs import _destructive_ok
         if conn.execute("PRAGMA database_list").fetchone()[2] and not _destructive_ok():
             raise RuntimeError("cron restore recovery requires the jobs lock")
+        if "restored" in plan:
+            _put_rows(conn, plan["restored"])
+            mark_due(conn)
+            return
         conn.execute("DELETE FROM job_runtime")
         conn.execute("DELETE FROM pending_runtime")
         conn.execute("DELETE FROM mirror_state WHERE k != 'overrides_live'")

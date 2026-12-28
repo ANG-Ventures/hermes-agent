@@ -1372,6 +1372,26 @@ hermes cloud undo --agent my-cloud --transfer <the id the transfer printed>
 hermes cloud transfer --replace --new my-agent --yes
 ```
 
+## `hermes lcm`
+
+```bash
+hermes lcm bind-stored [--session ID | --all] [--apply]
+```
+
+Available when `context.engine` is `lcm`. Gives messages that `lcm.db` stored before the host's message ids their id, so
+a resume finds them by id instead of by text. A resume does this by itself, except for a session with more than 20,000
+rows since its last compaction and for one with a message the host merged from several; this command searches those.
+
+It prints one line per session with counts, never text: `rows` stored, `bound` (given an id, or that would be),
+`unproven` (stored by their text, but more than one row fits or none does) and `new` (live messages the store does not
+have). An unproven message is never guessed at.
+
+| Option | Description |
+|--------|-------------|
+| `--session ID` | Only this session, also if a resume would search it. |
+| `--all` | Also the sessions whose next resume would search them. |
+| `--apply` | Write the ids. Without it the store is opened read-only. Back up `lcm.db` first. |
+
 ## `hermes logs`
 
 ```bash

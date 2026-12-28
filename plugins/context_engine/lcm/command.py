@@ -1843,8 +1843,8 @@ def _doctor_retention_text(engine) -> str:
     return "\n".join(lines)
 
 
-def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[str, int]:
-    """Delete cleanup candidates in one SQLite transaction.
+def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, keep_shared: bool = False) -> dict[str, int]:
+    """Delete cleanup candidates in one SQLite transaction (``keep_shared``: see ``stage_delete_session_scope``).
 
     All LCM tables live in the same SQLite database, but the store, DAG, and
     lifecycle helpers use separate connections and commit internally. Cleanup
@@ -1869,7 +1869,7 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
 
     try:
         conn.execute("BEGIN IMMEDIATE")
-        SummaryDAG.stage_delete_session_scope(conn, session_ids)
+        SummaryDAG.stage_delete_session_scope(conn, session_ids, keep_shared=keep_shared)
         scope_table = SummaryDAG.DELETE_SESSION_SCOPE_TABLE
         # Capture the store_ids about to be deleted so their raw-history chunks
         # can be archived in this same transaction (chunks map to messages by
@@ -1877,15 +1877,12 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
         deleted_store_ids = [
             int(row[0])
             for row in conn.execute(
-                f"SELECT store_id FROM messages WHERE EXISTS ("
-                f"SELECT 1 FROM {scope_table} AS scope "
-                "WHERE scope.session_id = messages.session_id)"
+                f"SELECT store_id FROM messages WHERE session_id IN (SELECT session_id FROM {scope_table})"
             ).fetchall()
         ]
         msg_cur = conn.execute(
-            f"DELETE FROM messages WHERE EXISTS ("
-            f"SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
+            # IN, not a correlated EXISTS: that one reads every message of the store under the writer lock.
+            f"DELETE FROM messages WHERE session_id IN (SELECT session_id FROM {scope_table})"
         )
         archive_chunks = getattr(engine, "_archive_chunks_for_messages", None)
         if callable(archive_chunks) and deleted_store_ids:

@@ -2985,20 +2985,20 @@ def _register_plugin_cli_commands(subparsers) -> None:
     if not _plugin_cli_discovery_needed():
         return
     try:
+        from plugins.context_engine import discover_engine_cli_commands
         from plugins.memory import discover_plugin_cli_commands
         from hermes_cli.plugins import discover_plugins, get_plugin_manager
         from hermes_cli.left_core_migration import recover_for_command
 
         recover_for_command(_first_positional_argv())
         seen_plugin_commands = set()
-        for cmd_info in discover_plugin_cli_commands():
+        for cmd_info in [*discover_plugin_cli_commands(), *discover_engine_cli_commands()]:
             _attach_plugin_cli_command(subparsers, cmd_info)
             seen_plugin_commands.add(cmd_info["name"])
 
         discover_plugins()
         # The invoked platform may still be a deferred entry; import it so its
-        # register_cli_command side effect runs before we read _cli_commands.
-        # See #54678.
+        # register_cli_command side effect runs before we read _cli_commands (#54678).
         _resolve_deferred_platform_cli_command(_first_positional_argv())
         for cmd_info in get_plugin_manager()._cli_commands.values():
             if cmd_info["name"] not in seen_plugin_commands:

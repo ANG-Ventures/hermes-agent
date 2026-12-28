@@ -72,6 +72,9 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     table: dag.py `search` now honours the flag too, and store.py `_search_like` reads `search_content` when
     encryption is on.
     Canary: tests/context_engine/test_lcm_fts_rebuild_beside.py.
+  - A deleted chat leaves lcm.db (t_2adbaa81, 2026-12-28): `forget_sessions` in __init__.py, called by the host after a
+    delete. command.py `_delete_clean_candidates_atomically` and dag.py `stage_delete_session_scope` take `keep_shared`:
+    a node that also summarizes another chat stays. Canary: tests/context_engine/test_lcm_session_delete.py.
   - A lock, an interrupt or a full disk is no sign of index damage (t_01b29a43): sqlite_util.py
     `says_nothing_about_the_data`, used by fts_index.py, fts_integrity.py and command.py. Same canary.
   - A refused write leaves no transaction open (t_18e89bb6): sqlite_util.py `_no_half_open_transaction`, inside
@@ -114,6 +117,9 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     Origin (t_5204e295, 2026-12-28): compaction.py `CompactionMixin._emit_row` runs before reconcile.py's and puts the
     host's `origin` on a user row the engine writes: `summary`, or `context_note` for a kept objective or a note. A
     refresh that drops it leaves those rows without one; canary tests/agent/test_origin_producers.py fails.
+    Offline binding (t_7597abfa, 2026-12-28): bind_stored.py and cli.py (`hermes lcm bind-stored`, both fork-only) bind the
+    sessions a resume leaves out. engine.py `_ingest_messages_unlogged` asks `_payloads_from` where to save payload
+    files from, so a dry run saves none. Canary: tests/context_engine/test_lcm_bind_stored.py.
   - Who is calling (t_d3e1a848, 2026-12-27): aux_session.py asks the host first, if it can answer: `in_delegated_child`
     and `get_session_env` of the plugin API (`_delegate_child`, `_frame_limit`); on a hook thread the parent comes
     from the owner of the child's own engine (`bind_host`, `_HOSTED_ENGINES`, `_off_stack_child_parent`).

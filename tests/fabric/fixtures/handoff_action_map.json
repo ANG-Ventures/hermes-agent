@@ -1,0 +1,888 @@
+{
+ "slash verb: clear": {
+  "actions": [
+   "placement:PinClear",
+   "placement:ForceClear"
+  ]
+ },
+ "slash flag: --chat": {
+  "actions": [
+   "placement:PinSet",
+   "placement:PinClear",
+   "placement:ForceClear"
+  ]
+ },
+ "slash flag: --force": {
+  "actions": [
+   "placement:ForceClear"
+  ]
+ },
+ "slash _reply returns: _show(call)": {
+  "actions": [
+   "placement:Status"
+  ]
+ },
+ "slash _reply returns: USAGE": {
+  "actions": [
+   "placement:HostRejected"
+  ]
+ },
+ "slash _reply returns: verb(call, words[1:], flags)": {
+  "actions": [
+   "placement:PinClear",
+   "placement:ForceClear",
+   "placement:HostRejected"
+  ]
+ },
+ "slash _reply returns: USAGE #2": {
+  "actions": [
+   "placement:HostRejected"
+  ]
+ },
+ "slash _reply returns: _set(call, words[0], '--chat' in flags)": {
+  "actions": [
+   "placement:PinSet",
+   "placement:HostRejected"
+  ]
+ },
+ "slash _reply returns: UNREADABLE": {
+  "actions": [
+   "placement:HostRejected"
+  ]
+ },
+ "slash _handle_host_command returns: denied": {
+  "none": "Someone who may not use /model here: it is not a /host command of the chat, runs none of /host's code and ends no force."
+ },
+ "slash _handle_host_command returns: 'This gateway has no session store, so `/host` is not available here.'": {
+  "none": "A gateway with no session store places no chat: none of /host's code runs and no force is ended."
+ },
+ "slash _handle_host_command returns: await asyncio.to_thread(run, args, store=store, session_key=self._s...": {
+  "actions": [
+   "placement:Status",
+   "placement:PinSet",
+   "placement:PinClear",
+   "placement:ForceClear",
+   "placement:HostRejected"
+  ]
+ },
+ "to-session sends: end": {
+  "actions": [
+   "placement:LeaveAnswer",
+   "placement:LeaveUnheard",
+   "placement:LeaveStopped",
+   "placement:NewSession",
+   "placement:Tick"
+  ]
+ },
+ "to-session sends: stop": {
+  "actions": [
+   "placement:Abandon"
+  ]
+ },
+ "to-session sends: turn": {
+  "actions": [
+   "placement:Place",
+   "placement:PlaceDown"
+  ]
+ },
+ "to-session takes: message['op'] == 'turn' and session_id not in self.turns and (session_id not in self.leaving)": {
+  "actions": [
+   "placement:Place"
+  ]
+ },
+ "to-session takes: message['op'] == 'turn'": {
+  "actions": [
+   "placement:Place",
+   "placement:LateRefusal"
+  ],
+  "finding": "The busy answer. Place has it for a process that is in a turn (`busy`: Running). The code also answers busy while the process is still leaving the session (`session_id in self.leaving`: the turn has ended and `leave` waits up to 60 s for its rows to be copied; the gateway stops waiting at 90 s or the owner stops the message, and a message pinned to that computer is then sent a turn). In the model that process is live and not Running, so Place lets the turn run. The code refuses more than the model, so no rule is known to break; the state has no action. Two turns of one session in flight to one process are listed as left out (SKILL.md)."
+ },
+ "to-session takes: message['op'] == 'stop'": {
+  "actions": [
+   "placement:Abandon"
+  ]
+ },
+ "to-session takes: session_id in self.turns": {
+  "actions": [
+   "placement:Abandon"
+  ]
+ },
+ "to-session takes: agent is not None": {
+  "actions": [
+   "placement:Abandon"
+  ]
+ },
+ "to-session takes: message['op'] == 'end'": {
+  "actions": [
+   "placement:LeaveAnswer",
+   "placement:LeaveUnheard",
+   "placement:LeaveStopped",
+   "placement:NewSession",
+   "placement:Tick"
+  ]
+ },
+ "from-session asks: done": {
+  "actions": [
+   "placement:TurnDone",
+   "placement:TurnEndsUnheard",
+   "placement:Place",
+   "placement:LateRefusal"
+  ]
+ },
+ "from-session asks: frame": {
+  "actions": [
+   "fence:Frame",
+   "placement:TurnDone"
+  ]
+ },
+ "from-session asks: hello": {
+  "actions": [
+   "placement:Place",
+   "placement:PlaceDown",
+   "placement:OtherChatStarts"
+  ]
+ },
+ "from-session asks: hold": {
+  "actions": [
+   "placement:Tick",
+   "placement:Place",
+   "fence:Hold",
+   "fence:Release"
+  ]
+ },
+ "from-session asks: released": {
+  "actions": [
+   "placement:LeaveAnswer",
+   "placement:LeaveUnheard",
+   "placement:NewSession"
+  ]
+ },
+ "from-session asks: replaced": {
+  "actions": [
+   "placement:Place"
+  ]
+ },
+ "from-session answered: op == 'hello'": {
+  "actions": [
+   "placement:Place",
+   "placement:PlaceDown",
+   "placement:OtherChatStarts"
+  ]
+ },
+ "from-session answered: op == 'hold'": {
+  "actions": [
+   "placement:Tick",
+   "placement:Place",
+   "fence:Hold",
+   "fence:Release"
+  ]
+ },
+ "from-session answered: op == 'frame'": {
+  "actions": [
+   "fence:Frame",
+   "placement:TurnDone"
+  ]
+ },
+ "from-session answered: op == 'done'": {
+  "actions": [
+   "placement:TurnDone",
+   "placement:TurnEndsUnheard",
+   "placement:Place",
+   "placement:LateRefusal"
+  ]
+ },
+ "from-session answered: op == 'released'": {
+  "actions": [
+   "placement:LeaveAnswer",
+   "placement:LeaveUnheard",
+   "placement:NewSession"
+  ]
+ },
+ "from-session answered: op == 'replaced'": {
+  "actions": [
+   "placement:Place"
+  ]
+ },
+ "lease call: /session/grant": {
+  "actions": [
+   "placement:Place",
+   "placement:PlaceDown",
+   "placement:GiveUp",
+   "fence:Grant"
+  ]
+ },
+ "lease call: /session/progress": {
+  "none": "Shown only: a progress time never ends or moves a lease. The lease model's (skill verify-session-lease): this model takes the lease clocks as given."
+ },
+ "lease call: /session/release": {
+  "actions": [
+   "placement:LeaveAnswer",
+   "placement:SelfRelease"
+  ]
+ },
+ "lease call: /session/renew": {
+  "actions": [
+   "placement:Tick"
+  ]
+ },
+ "lease method: adopt": {
+  "actions": [
+   "placement:Place"
+  ]
+ },
+ "lease method: confirm": {
+  "actions": [
+   "placement:Tick"
+  ]
+ },
+ "lease method: ended": {
+  "actions": [
+   "placement:LeaveAnswer",
+   "placement:SelfRelease"
+  ]
+ },
+ "lease method: grant": {
+  "none": "A read of the grant held: it changes nothing."
+ },
+ "lease method: may_work": {
+  "actions": [
+   "placement:Tick"
+  ]
+ },
+ "lease method: now": {
+  "none": "A read of the lease clock."
+ },
+ "lease method: release": {
+  "actions": [
+   "placement:LeaveAnswer",
+   "placement:SelfRelease"
+  ]
+ },
+ "lease method: renew_once": {
+  "actions": [
+   "placement:Tick"
+  ]
+ },
+ "lease method: run": {
+  "none": "A loop around `tick` that the session process does not use (it has `lease_loop`). The lease model's (skill verify-session-lease): this model takes the lease clocks as given."
+ },
+ "lease method: sessions": {
+  "none": "A read of what is held: it changes nothing."
+ },
+ "lease method: stop": {
+  "actions": [
+   "placement:Tick",
+   "placement:LeaveAnswer",
+   "placement:LeaveUnheard",
+   "placement:LeaveStopped"
+  ]
+ },
+ "lease method: tick": {
+  "actions": [
+   "placement:Tick"
+  ]
+ },
+ "lease renewal answered: moved": {
+  "actions": [
+   "placement:Tick"
+  ]
+ },
+ "lease renewal answered: renewed": {
+  "actions": [
+   "placement:Tick"
+  ]
+ },
+ "holder branch: not isinstance(action, dict)": {
+  "actions": [
+   "fence:Frame"
+  ]
+ },
+ "holder branch: op == HOLD_OP": {
+  "actions": [
+   "fence:Hold",
+   "fence:Release",
+   "placement:Tick"
+  ]
+ },
+ "holder branch: op in READ_ONLY_OPS or self._is_homes(link, platform, action)": {
+  "actions": [
+   "fence:Read"
+  ],
+  "finding": "Two cases in one branch. A read-only op is fence Read. `_is_homes` is not in either model: a frame of the holder's own gateway with no header, into a chat id that no other computer's session holds, passes with no fence. Not reachable under FAST-1 (the gateway's holder has no home name); it is reachable in a holder process (fabric/connector/holder.py)."
+ },
+ "holder branch: refusal": {
+  "actions": [
+   "fence:Frame"
+  ]
+ },
+ "holder branch: op not in KEYED_OPS": {
+  "actions": [
+   "fence:Frame"
+  ]
+ },
+ "holder branch: first is not None": {
+  "none": "The repeat check: a frame whose key was sent is answered with the first send's result and not sent again. It passed the fence like the first; who may speak does not depend on it."
+ },
+ "holder branch: len(self._sent) > MAX_KEYS": {
+  "none": "A bound on how many keys the repeat check remembers."
+ },
+ "holder branch: not result.get('success') and (not result.get('ambiguous'))": {
+  "actions": [
+   "placement:TurnDone"
+  ]
+ },
+ "holder HOLD_OP: fabric_hold": {
+  "actions": [
+   "fence:Hold",
+   "fence:Release",
+   "placement:Tick"
+  ]
+ },
+ "holder KEYED_OPS: prompt": {
+  "actions": [
+   "fence:Frame"
+  ]
+ },
+ "holder KEYED_OPS: send": {
+  "actions": [
+   "fence:Frame",
+   "placement:TurnDone"
+  ]
+ },
+ "holder KEYED_OPS: send_media": {
+  "actions": [
+   "fence:Frame"
+  ]
+ },
+ "holder READ_ONLY_OPS: get_chat_info": {
+  "actions": [
+   "fence:Read"
+  ]
+ },
+ "holder plugs in: server.outbound": {
+  "actions": [
+   "fence:Frame",
+   "fence:Hold",
+   "fence:Release",
+   "fence:Read"
+  ]
+ },
+ "holder plugs in: server.on_link_ready": {
+  "none": "Under FAST-1 no connector serves links: the gateway is the only holder (stub._NoConnector) and delivers inbound itself, so the buffer's frames reach no code of the hand-over."
+ },
+ "holder takes frame type: inbound_ack": {
+  "none": "Under FAST-1 no connector serves links: the gateway is the only holder (stub._NoConnector) and delivers inbound itself, so the buffer's frames reach no code of the hand-over."
+ },
+ "holder takes frame type: going_idle": {
+  "none": "Under FAST-1 no connector serves links: the gateway is the only holder (stub._NoConnector) and delivers inbound itself, so the buffer's frames reach no code of the hand-over."
+ },
+ "holder takes frame type: inbound_failed": {
+  "none": "Under FAST-1 no connector serves links: the gateway is the only holder (stub._NoConnector) and delivers inbound itself, so the buffer's frames reach no code of the hand-over.",
+  "finding": "Not in the table of inputs before this card (inbound_ack and going_idle were)."
+ },
+ "holder http: /fabric/quiet": {
+  "actions": [
+   "placement:Place",
+   "placement:PlaceDown",
+   "fence:GoesQuiet"
+  ]
+ },
+ "holder sends frame type: going_idle_ack": {
+  "none": "Under FAST-1 no connector serves links: the gateway is the only holder (stub._NoConnector) and delivers inbound itself, so the buffer's frames reach no code of the hand-over."
+ },
+ "session process sends the holder: fabric_hold": {
+  "actions": [
+   "fence:Hold",
+   "fence:Release",
+   "placement:Tick"
+  ]
+ },
+ "hold carries: holds": {
+  "actions": [
+   "fence:Hold",
+   "placement:Tick"
+  ]
+ },
+ "hold carries: release": {
+  "actions": [
+   "fence:Release",
+   "placement:LeaveAnswer",
+   "placement:SelfRelease"
+  ]
+ },
+ "session process sends the holder: send": {
+  "actions": [
+   "fence:Frame",
+   "placement:TurnDone"
+  ]
+ },
+ "placed write: fabric/session/stub.py:was_placed -> _owed_after_loss(home)": {
+  "actions": [
+   "placement:OwedDamaged"
+  ]
+ },
+ "placed moves aside: fabric/session/stub.py:was_placed -> (home / name).replace(home / (name + DAMAGED))": {
+  "actions": [
+   "placement:FileDamaged",
+   "placement:OwedDamaged"
+  ]
+ },
+ "placed read: fabric/session/stub.py:_owed_after_loss -> was_placed(home)": {
+  "actions": [
+   "placement:OwedDamaged",
+   "placement:FileDamaged"
+  ]
+ },
+ "placed primitive: fabric/session/stub.py:_owed_after_loss -> fresh.write_text(json.dumps(owed), encoding='utf-8')": {
+  "actions": [
+   "placement:OwedDamaged"
+  ]
+ },
+ "placed primitive: fabric/session/stub.py:_owed_after_loss -> fresh.replace(home / SILENT_FILE)": {
+  "actions": [
+   "placement:OwedDamaged"
+  ]
+ },
+ "placed read: fabric/session/stub.py:note_placed -> was_placed(home, name)": {
+  "actions": [
+   "placement:FileDamaged",
+   "placement:OwedDamaged"
+  ]
+ },
+ "placed primitive: fabric/session/stub.py:note_placed -> fresh.write_text(json.dumps(held), encoding='utf-8')": {
+  "none": "The one function that writes the placed file and the owed-lines file. Each place that names it is an entry of its own, and carries the action."
+ },
+ "placed primitive: fabric/session/stub.py:note_placed -> fresh.replace(home / name)": {
+  "none": "The one function that writes the placed file and the owed-lines file. Each place that names it is an entry of its own, and carries the action."
+ },
+ "placed read: fabric/session/stub.py:_ledger -> was_placed(home, SILENT_FILE)": {
+  "actions": [
+   "placement:OwedDamaged"
+  ]
+ },
+ "placed write: fabric/session/stub.py:_strike -> note_placed(home, session_id, left or None, SILENT_FILE)": {
+  "actions": [
+   "placement:TurnDone",
+   "placement:HereDone",
+   "placement:LeaveAnswer",
+   "placement:NewSession"
+  ]
+ },
+ "placed write: fabric/session/stub.py:said -> _strike(home, session_id, ids)": {
+  "actions": [
+   "placement:TurnDone",
+   "placement:HereDone"
+  ]
+ },
+ "placed write: fabric/session/stub.py:said -> host_pin.said_unseen(home, session_id, ids)": {
+  "actions": [
+   "placement:TurnDone",
+   "placement:HereDone"
+  ]
+ },
+ "placed write: fabric/session/stub.py:_owes_nothing -> _strike(home, session_id, {entry for entry, what in _ledger(home, session_id).items() if what == host})": {
+  "actions": [
+   "placement:LeaveAnswer",
+   "placement:NewSession"
+  ]
+ },
+ "placed write: fabric/session/stub.py:_owe -> note_placed(home, session_id, {**_ledger(home, session_id), uuid.uuid4().hex: host}, SILENT_FILE)": {
+  "actions": [
+   "placement:LeaveAnswer",
+   "placement:LeaveUnheard",
+   "placement:LeaveStopped",
+   "placement:Place"
+  ]
+ },
+ "placed read: fabric/session/stub.py:SessionHosts.where -> was_placed(home)": {
+  "actions": [
+   "placement:Status",
+   "placement:FileDamaged"
+  ]
+ },
+ "placed read: fabric/session/stub.py:SessionHosts._place -> was_placed(home)": {
+  "actions": [
+   "placement:MessageHere",
+   "placement:MessageLeaves",
+   "placement:MessageStays",
+   "placement:ForceClear",
+   "placement:Status",
+   "placement:GatewayRestarts",
+   "placement:FileDamaged"
+  ]
+ },
+ "placed read: fabric/session/stub.py:SessionHosts.gateway_only -> was_placed(home)": {
+  "actions": [
+   "placement:MessageRefused",
+   "placement:Mirror",
+   "placement:FileDamaged"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.gateway_only -> note_placed(home, session_id, FRESH)": {
+  "none": "`(new)`: a chat pinned before its first message. The model's `note = \"none\"` is both that and no entry (SKILL.md, What it leaves out); `gwOnly` is the message that is history all the same."
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.gateway_only -> note_placed(home, session_id, None)": {
+  "actions": [
+   "placement:Mirror",
+   "placement:MessageRefused"
+  ]
+ },
+ "placed read: fabric/session/stub.py:SessionHosts.refused_next -> was_placed(home)": {
+  "actions": [
+   "placement:PinSet",
+   "placement:Status",
+   "placement:FileDamaged"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._answer -> self._held(process, message)": {
+  "actions": [
+   "placement:Tick",
+   "placement:Place"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._answer -> self._done(message)": {
+  "actions": [
+   "placement:Place",
+   "placement:LateRefusal",
+   "placement:TurnDone"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._answer -> self._replaced(process, message)": {
+  "actions": [
+   "placement:Place"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._held -> asyncio.to_thread(self._unasked, Path(home), session_id, process)": {
+  "actions": [
+   "placement:Tick"
+  ]
+ },
+ "placed read: fabric/session/stub.py:SessionHosts._unasked -> was_placed(home)": {
+  "actions": [
+   "placement:Tick",
+   "placement:FileDamaged"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._unasked -> note_placed(home, session_id, process.host)": {
+  "actions": [
+   "placement:Tick"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._put_back -> note_placed(home, session_id, noted)": {
+  "actions": [
+   "placement:Place",
+   "placement:LateRefusal",
+   "placement:PlaceDown",
+   "placement:ConnDrop",
+   "placement:PlaceStopped"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._done -> self._put_back(session_id)": {
+  "actions": [
+   "placement:Place",
+   "placement:LateRefusal"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._replaced -> _owe(Path(home), message['session_id'], REPLACED + process.host)": {
+  "actions": [
+   "placement:Place"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._ended -> self._loop.call_soon_threadsafe(fail)": {
+  "actions": [
+   "placement:ConnDrop"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._ended.fail -> self._put_back(session_id)": {
+  "actions": [
+   "placement:ConnDrop"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._start -> _Process(host, proc, self._answer, self._ended)": {
+  "none": "Wiring, not a write: it hands the connection's reader the functions that answer a session process. What those write is listed under their own names."
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._process -> asyncio.to_thread(self._start, home, profile, host, config, token)": {
+  "none": "Wiring, not a write: it hands the connection's reader the functions that answer a session process. What those write is listed under their own names."
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._here -> asyncio.to_thread(_owes_nothing, home, session_id, far)": {
+  "actions": [
+   "placement:LeaveAnswer"
+  ]
+ },
+ "placed read: fabric/session/stub.py:SessionHosts._here -> was_placed(home)": {
+  "actions": [
+   "placement:MessageHere",
+   "placement:HereStarts",
+   "placement:LeaveAnswer",
+   "placement:FileDamaged"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._here -> note_placed(home, session_id, RAN_HERE)": {
+  "actions": [
+   "placement:HereStarts",
+   "placement:LeaveAnswer",
+   "placement:LeaveUnheard"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._leaves_for -> asyncio.to_thread(_owe, home, session_id, was[1])": {
+  "actions": [
+   "placement:LeaveAnswer",
+   "placement:LeaveUnheard"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._leaves_for -> asyncio.to_thread(note_placed, home, session_id, LEFT)": {
+  "actions": [
+   "placement:LeaveAnswer"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._leaves_for -> asyncio.to_thread(_owes_nothing, home, session_id, was[1])": {
+  "actions": [
+   "placement:LeaveAnswer",
+   "placement:LeaveUnheard"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._write_place -> self._loop.run_in_executor(None, place)": {
+  "actions": [
+   "placement:Place",
+   "placement:PlaceDown"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._write_place -> note_placed(home, session_id, made[1])": {
+  "actions": [
+   "placement:PlaceStopped"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._write_place.place -> host_pin.mirror_lock(home)": {
+  "actions": [
+   "placement:Place",
+   "placement:PlaceDown",
+   "placement:Mirror"
+  ]
+ },
+ "placed read: fabric/session/stub.py:SessionHosts._write_place.place -> was_placed(home)": {
+  "actions": [
+   "placement:Place",
+   "placement:PlaceDown",
+   "placement:FileDamaged"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._write_place.place -> note_placed(home, session_id, None if history else host)": {
+  "actions": [
+   "placement:Place",
+   "placement:PlaceDown"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._send_turn -> self._put_back(session_id)": {
+  "actions": [
+   "placement:PlaceDown"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts._send_turn -> self._put_back(session_id) #2": {
+  "actions": [
+   "placement:PlaceStopped"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.run -> self._here(session_key, session_id, home)": {
+  "actions": [
+   "placement:MessageHere",
+   "placement:HereStarts",
+   "placement:MessageLeaves",
+   "placement:LeaveAnswer",
+   "placement:LeaveUnheard",
+   "placement:LeaveStopped"
+  ]
+ },
+ "placed read: fabric/session/stub.py:SessionHosts.run -> was_placed(home)": {
+  "actions": [
+   "placement:MessageRefused",
+   "placement:MessageStays",
+   "placement:MessageLeaves",
+   "placement:FileDamaged"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.run -> asyncio.to_thread(note_placed, Path(earlier_home), earlier, LEFT)": {
+  "actions": [
+   "placement:NewSession"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.run -> asyncio.to_thread(_owes_nothing, Path(earlier_home), earlier, earlier_host)": {
+  "actions": [
+   "placement:NewSession"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.run -> self._leaves_for(home, session_id, pin)": {
+  "actions": [
+   "placement:MessageLeaves",
+   "placement:LeaveAnswer",
+   "placement:LeaveUnheard",
+   "placement:LeaveStopped",
+   "placement:LeaveNobody"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.run -> self._process(home, profile, host, config, token)": {
+  "none": "Wiring, not a write: it hands the connection's reader the functions that answer a session process. What those write is listed under their own names."
+ },
+ "placed read: fabric/session/stub.py:SessionHosts.run -> asyncio.to_thread(was_placed, home)": {
+  "actions": [
+   "placement:Place",
+   "placement:PlaceDown",
+   "placement:FileDamaged"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.run -> self._write_place(home, session_id, host, grew)": {
+  "actions": [
+   "placement:Place",
+   "placement:PlaceDown",
+   "placement:PlaceStopped"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.run -> self._send_turn(send, host, {'op': 'turn', 'turn': turn_id, 'session_id': session_id, 'grant': grant, 'gran...": {
+  "actions": [
+   "placement:Place",
+   "placement:PlaceDown",
+   "placement:PlaceStopped"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.run -> self._ended(process)": {
+  "actions": [
+   "placement:ConnDrop"
+  ]
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.run -> self._put_back(session_id)": {
+  "actions": [
+   "placement:PlaceStopped"
+  ]
+ },
+ "placed write: gateway/fabric_turn.py:_acknowledge -> asyncio.to_thread(stub.said, home, session_id, owed)": {
+  "actions": [
+   "placement:TurnDone",
+   "placement:HereDone"
+  ],
+  "finding": "TurnDone(TRUE) and HereDone(TRUE) are one step: delivered, and the line used up. The code has a path where the two are apart and in the other order: `_say_owed(with_reply=True)` on an adapter whose send shows nobody the text acknowledges the line first and then hands the text back to go out with the turn's reply. A reply that is then not delivered (the run is superseded after the look, the gateway dies) has used the line up: the state configuration `discarded-reply-takes-line` breaks on. Merged with hermes-agent#1955 after the model was synced (75c3daa4 -> 54b2c6b8)."
+ },
+ "placed write: gateway/fabric_turn.py:_on_pinned_host -> asyncio.to_thread(hosts.gateway_only, home, session_id, has_history, grew)": {
+  "actions": [
+   "placement:MessageRefused",
+   "placement:Mirror"
+  ]
+ },
+ "placed write: gateway/fabric_turn.py:_on_pinned_host -> hosts.run(config, store, session_key, home=home, profile=profile_name_for_home(home) or 'default', session_...": {
+  "actions": [
+   "placement:MessageHere",
+   "placement:HereStarts",
+   "placement:MessageLeaves",
+   "placement:MessageStays",
+   "placement:MessageRefused",
+   "placement:NewSession",
+   "placement:OtherSession",
+   "placement:Place",
+   "placement:PlaceDown",
+   "placement:PlaceCrash",
+   "placement:GiveUp",
+   "placement:TurnDone",
+   "placement:Abandon"
+  ]
+ },
+ "names-file: gateway/fabric_turn.py:_on_pinned_host names PLACED_FILE": {
+  "none": "The file's name in a log line. The look itself is `host_pin.placed_once`, which reads."
+ },
+ "names-file: gateway/fabric_turn.py:<module> names fabric-placed.json": {
+  "none": "The file's name in the text of the owner's line (PLACED_UNKNOWN)."
+ },
+ "placed primitive: gateway/host_pin.py:mirror_lock -> open(home / MIRROR_LOCK, 'a+b')": {
+  "none": "The lock file: it holds nothing. What it orders is in the model as one step each: the last look and the place (Place), a delivery's marker and message (Mirror, MirrorPlaced)."
+ },
+ "placed primitive: gateway/host_pin.py:note_unseen -> path.parent.mkdir(mode=448, exist_ok=True)": {
+  "actions": [
+   "placement:MirrorPlaced"
+  ]
+ },
+ "placed primitive: gateway/host_pin.py:note_unseen -> open(path, 'a', encoding='utf-8')": {
+  "actions": [
+   "placement:MirrorPlaced"
+  ]
+ },
+ "placed write: gateway/host_pin.py:said_unseen -> mirror_lock(home)": {
+  "actions": [
+   "placement:TurnDone",
+   "placement:HereDone"
+  ]
+ },
+ "placed primitive: gateway/host_pin.py:said_unseen -> fresh.write_text(''.join((f'{entry}\\t{host}\\n' for entry, host in left)), encoding='utf-8')": {
+  "actions": [
+   "placement:TurnDone",
+   "placement:HereDone"
+  ]
+ },
+ "placed primitive: gateway/host_pin.py:said_unseen -> os.replace(fresh, path)": {
+  "actions": [
+   "placement:TurnDone",
+   "placement:HereDone"
+  ]
+ },
+ "placed primitive: gateway/host_pin.py:said_unseen -> path.unlink(missing_ok=True)": {
+  "actions": [
+   "placement:TurnDone",
+   "placement:HereDone"
+  ]
+ },
+ "placed primitive: gateway/host_pin.py:note_mirrored -> marker.parent.mkdir(mode=448, exist_ok=True)": {
+  "actions": [
+   "placement:Mirror",
+   "placement:MirrorPlaced"
+  ]
+ },
+ "placed primitive: gateway/host_pin.py:note_mirrored -> marker.touch()": {
+  "actions": [
+   "placement:Mirror",
+   "placement:MirrorPlaced"
+  ]
+ },
+ "placed write: gateway/host_pin.py:writing_outside_a_turn -> mirror_lock(home)": {
+  "actions": [
+   "placement:Mirror",
+   "placement:MirrorPlaced"
+  ]
+ },
+ "placed write: gateway/host_pin.py:writing_outside_a_turn -> _note_outside(home, session_id, found)": {
+  "actions": [
+   "placement:Mirror",
+   "placement:MirrorPlaced"
+  ]
+ },
+ "placed write: gateway/host_pin.py:writing_outside_a_turn -> mirror_lock(home) #2": {
+  "none": "A profile that never placed a chat: the message is written with no marker and the look is made after it. Not modelled (SKILL.md, What it leaves out: the code counts the transcript again at the last look)."
+ },
+ "placed write: gateway/host_pin.py:writing_outside_a_turn -> _note_outside(home, session_id, found) #2": {
+  "none": "A profile that never placed a chat: the message is written with no marker and the look is made after it. Not modelled (SKILL.md, What it leaves out: the code counts the transcript again at the last look)."
+ },
+ "placed write: gateway/host_pin.py:_note_outside -> note_mirrored(home, session_id)": {
+  "actions": [
+   "placement:Mirror",
+   "placement:MirrorPlaced"
+  ]
+ },
+ "placed write: gateway/host_pin.py:_note_outside -> note_unseen(home, session_id, found.unseen_on)": {
+  "actions": [
+   "placement:MirrorPlaced"
+  ]
+ },
+ "placed write: gateway/mirror.py:mirror_to_session -> host_pin.writing_outside_a_turn(get_hermes_home(), session_id)": {
+  "actions": [
+   "placement:Mirror",
+   "placement:MirrorPlaced"
+  ]
+ },
+ "names-file: gateway/slash_host.py:<module> names fabric-mirrored": {
+  "none": "The folder's name in the text of a /host line."
+ },
+ "names-file: hermes_cli/profiles.py:<module> names fabric-left-silent.json": {
+  "none": "The list of files `profile create --clone-all` does not copy: a clone starts with no placed chats. It writes none of them."
+ },
+ "names-file: hermes_cli/profiles.py:<module> names fabric-placed.json": {
+  "none": "The list of files `profile create --clone-all` does not copy: a clone starts with no placed chats. It writes none of them."
+ },
+ "names-file: hermes_cli/profiles.py:<module> names fabric-placed.json.damaged": {
+  "none": "The list of files `profile create --clone-all` does not copy: a clone starts with no placed chats. It writes none of them."
+ }
+}

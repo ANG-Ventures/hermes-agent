@@ -657,6 +657,56 @@ def test_reload_env_skips_launch_only_keys(tmp_path, monkeypatch):
     assert changed == 1
 
 
+def test_a_dotenv_never_replaces_the_card_a_process_was_given(tmp_path, monkeypatch):
+    """Neither the load nor ``/reload`` changes which card this is, who owns it, or the dispatcher's board pin."""
+    from hermes_cli import config as cfg
+
+    given = {"HERMES_KANBAN_TASK": "t_1", "HERMES_KANBAN_OWNER_PID": "1", "HERMES_KANBAN_DB": "/board-1.db"}
+    (tmp_path / ".env").write_text(
+        "HERMES_KANBAN_TASK=t_2\nHERMES_KANBAN_OWNER_PID=\nHERMES_KANBAN_RUN_ID=8\nHERMES_KANBAN_DB=/board-2.db\n"
+        "HERMES_KANBAN_STOP_NUDGE=0\nhermes_kanban_db=/board-3.db\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    for name in ("HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_STOP_NUDGE", "hermes_kanban_db"):
+        monkeypatch.setenv(name, "x")  # so that monkeypatch removes what the load leaves
+        monkeypatch.delenv(name)
+    for name, value in given.items():
+        monkeypatch.setenv(name, value)
+    for load in (lambda: load_hermes_dotenv(hermes_home=tmp_path), cfg.reload_env):
+        cfg.invalidate_env_cache()
+        load()
+        assert {name: os.environ[name] for name in given} == given
+        assert "HERMES_KANBAN_RUN_ID" not in os.environ  # not another card's run either
+        assert os.environ.get("hermes_kanban_db") != "/board-3.db"  # on Windows this spelling is the same variable
+        assert os.environ["HERMES_KANBAN_STOP_NUDGE"] == "0"  # a setting nobody gave it still comes from the file
+
+
+def test_a_dotenv_never_blanks_the_delegated_child_marker(tmp_path, monkeypatch):
+    """A child below a card with no card of its own stays marked, so its board path stays the one it was given."""
+    from hermes_cli import config as cfg
+
+    given = {"HERMES_DELEGATED_CHILD_CONTEXT": "1", "HERMES_KANBAN_DB": "/board-1.db"}
+    (tmp_path / ".env").write_text(
+        "HERMES_DELEGATED_CHILD_CONTEXT=\nHERMES_KANBAN_DB=/board-2.db\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    for name, value in given.items():
+        monkeypatch.setenv(name, value)
+    load = lambda: load_hermes_dotenv(hermes_home=tmp_path)  # noqa: E731
+    for step in (load, load, cfg.reload_env):  # the second load is the one that used to move the board
+        cfg.invalidate_env_cache()
+        step()
+        assert {name: os.environ.get(name) for name in given} == given
+
+
+def test_without_a_card_a_dotenv_board_path_still_wins_over_the_shell(tmp_path, monkeypatch):
+    (tmp_path / ".env").write_text("HERMES_KANBAN_DB=/from-dotenv.db\n", encoding="utf-8")
+    for name in ("HERMES_KANBAN_TASK", "HERMES_DELEGATED_CHILD_CONTEXT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HERMES_KANBAN_DB", "/from-shell.db")
+    load_hermes_dotenv(hermes_home=tmp_path)
+    assert os.environ["HERMES_KANBAN_DB"] == "/from-dotenv.db"
+
+
 # ---------------------------------------------------------------------------
 # HERMES_HOME is launch-only too (#144685): a single write to ~/.hermes/.env
 # must not relocate identity and policy wholesale on the next start.

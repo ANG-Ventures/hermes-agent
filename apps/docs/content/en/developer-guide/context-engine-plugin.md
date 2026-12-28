@@ -36,6 +36,7 @@ Each context engine lives in `plugins/context_engine/<name>/`:
 plugins/context_engine/lcm/
 ├── __init__.py      # exports the ContextEngine subclass
 ├── plugin.yaml      # metadata (name, description, version)
+├── cli.py           # optional, bundled engines only: register_cli(parser) and <name>_command(args) add `hermes <name>`
 └── ...              # any other modules your engine needs
 ```
 
@@ -119,6 +120,10 @@ Hermes calls `bind_host(host)` once on each agent's engine instance, after const
 `on_turn_snapshot(turn)` receives a finalized `TurnSnapshot` with message rows, usage, turn and task IDs, call count, and exit information. This hook is independent of the existing `on_turn_complete`. Both turn and compaction snapshots freeze nested lists as tuples and dictionaries as read-only mappings. Opaque runtime objects become `None`.
 
 When an agent starts a compaction attempt, Hermes calls `on_compaction_started(CompactionStarted)` before it calls your `compress()`: the attempt id, the owner, the trigger (`"auto"`, `"manual"`, `"overflow"`, ...), the approximate token count, the focus topic and the input rows as read-only mappings. Exactly one `on_compaction_ended(CompactionEnded)` follows for that attempt; match them by `attempt_id`, because a timed-out attempt can end after its retry has started. `committed` is `True` when the agent kept your rows as `session_id`'s history and `False` when it discarded them (your `compress()` raised, made no progress, the attempt was cancelled or superseded). For a manual `/compress` whose host commits its own history transaction, the event waits until that transaction commits or rolls back. Hermes logs and ignores an exception from either hook.
+
+### Deleted chats
+
+An engine instance exists only while an agent does, so a process that just deletes a chat (`hermes sessions delete`) has none to notify. A bundled engine with its own store defines a module-level `forget_sessions(session_ids, hermes_home)` in its `__init__.py`; Hermes calls it for the engine `context.engine` names, after a delete commits. An engine you install yourself registers the [`on_session_delete`](../user-guide/features/hooks.md#on_session_delete) hook as a general plugin instead.
 
 ### Session storage
 

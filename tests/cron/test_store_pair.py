@@ -18,6 +18,12 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _env_file_carries_the_settings(monkeypatch):
+    """These tests set the switches with ``setenv``; test_restore_leftovers.py has the ``.env`` rule."""
+    monkeypatch.setattr("cron.env_settings.launch_only_settings", lambda *_: [])
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     h = tmp_path / "home"
@@ -1220,15 +1226,25 @@ def test_override_records_are_in_the_backup_and_the_restore(home, tmp_path, monk
     assert cj.clear_retired_job(b, by="ace", why="w") and cj.get_job(b)["name"] == "b"
 
 
-@pytest.mark.parametrize("env", ["HERMES_CRON_DEFINITIONS_ONLY=1\nHERMES_CRON_OVERRIDES=only\n", ""])
-@pytest.mark.parametrize("leg", ["capture", "capture_definitions", "dashboard"])
+_ONLY_ENV = "HERMES_CRON_DEFINITIONS_ONLY=1\nHERMES_CRON_OVERRIDES=only\n"
+
+
+# No dashboard case without the switch: that store is in mode 0, where a load folds the records.
+@pytest.mark.parametrize(
+    ("leg", "env"),
+    [
+        ("capture", _ONLY_ENV),
+        ("capture", ""),
+        ("capture_definitions", _ONLY_ENV),
+        ("capture_definitions", ""),
+        ("dashboard", _ONLY_ENV),
+    ],
+)
 def test_another_profiles_process_leaves_its_records_alone(tmp_path, monkeypatch, env, leg):
     """t_a2471a11: profile p runs in ``only``; this process belongs to the default profile, switch unset."""
     from cron import jobs as cj
     from cron import store_pair
 
-    if leg == "dashboard" and not env:
-        pytest.skip("a store whose profile does not set the switch is in mode 0")
     _, pdir = _profile(tmp_path, monkeypatch)
     launch = os.environ["HERMES_HOME"]
     monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
