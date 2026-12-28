@@ -6763,14 +6763,15 @@ def admit_once(
             # Asked again under the lock: a tick may have taken its turn since the first look.
             if held and not tick_is_waiting(db_path):
                 window = _kbc.TickLockWindow(db_path, enabled=narrow_lock_enabled())
-                result = _dispatch_once_locked(
-                    conn, spawn_fn=spawn_fn, board=board, max_spawn=max_spawn,
-                    failure_limit=failure_limit, default_assignee=default_assignee,
-                    max_in_progress_per_profile=max_in_progress_per_profile,
-                    spillover=spillover, entry="admit", only_task=task_id,
-                    force_host=host, skip_host_admission=True, admission_event=admission_event,
-                    admit_floor=admit_floor, lock_window=window, studio_loop=studio_loop,
-                )
+                with _tick_scope():     # the card's model route is resolved once, not once per host (t_64d384ee)
+                    result = _dispatch_once_locked(
+                        conn, spawn_fn=spawn_fn, board=board, max_spawn=max_spawn,
+                        failure_limit=failure_limit, default_assignee=default_assignee,
+                        max_in_progress_per_profile=max_in_progress_per_profile,
+                        spillover=spillover, entry="admit", only_task=task_id,
+                        force_host=host, skip_host_admission=True, admission_event=admission_event,
+                        admit_floor=admit_floor, lock_window=window, studio_loop=studio_loop,
+                    )
                 _note_tick_lock(result, window, board=board, entry="admit")
                 return result
         if time.monotonic() >= deadline:
@@ -7910,16 +7911,6 @@ def _dispatch_once_locked(
             )
         return _defer_on_capacity(conn, result, task_id, payload, book, dry_run)
 
-    def note_lane_route(claimed, source):
-        """Record the lane-override route on the run (in-memory only on the
-        card) so a rate-limited close is charged to the pool that served it."""
-        if source is None or not claimed.provider_override:
-            return
-        with _kbc.write_txn(conn):
-            _kb._append_event(conn, claimed.id, "dispatch_lane_route", {
-                "provider": claimed.provider_override, "model": claimed.model_override,
-            }, run_id=claimed.current_run_id)
-
     def apply_dispatch_fallback(claimed, selection):
         if selection is None:
             return
@@ -7934,16 +7925,6 @@ def _dispatch_once_locked(
         with _kbc.write_txn(conn):
             _kb._append_event(conn, claimed.id, "dispatch_provider_fallback", event,
                           run_id=claimed.current_run_id)
-
-    def fallback_route_source(source, selection):
-        if selection[1].get("reason") == "pool_shed":
-            return (f"pool-shed({source}; {selection[1]['pool']} eligible "
-                    f"{selection[1]['eligible']}, priority <= {selection[1]['max_priority']})")
-        skipped = selection[1].get("fallback_skipped")
-        if not skipped:
-            return f"dispatch-fallback(capped {source})"
-        return (f"dispatch-fallback(capped {source}; "
-                f"skipped {_kb._format_skipped_rungs(skipped)})")
 
     try:
         from hermes_cli.config import load_config as _load_dispatch_config
@@ -8224,8 +8205,10 @@ def _dispatch_once_locked(
     _start_held: Optional[str] = None       # the start line's reason, once it held a row of this tick
     _lw.mark("route")
     _cap_excl_on = _kce.enabled(_root_kanban_cfg())  # kanban.placement.capability_block_excludes_host (t_ab345afe)
-    for row_index, row in enumerate(ready_rows):
-        _hold_lock()        # every decision below runs under the board lock (t_f60f502f)
+    # A tick decides each row with the board lock handed back and starts it under the lock (t_64d384ee).
+    _turns = ReadyTurns(conn, ready_rows, active=_lw.active and not _admit, release=_release_lock, hold=_hold_lock,
+                        budget=lambda: (spawn_budget, local_budget))
+    for row_index, row in _turns:
         route, route_arg = row_route.get(row["id"], ("local", None))
         if record_only is not None:
             result.placement_waits[row["id"]] = (
@@ -8340,9 +8323,7 @@ def _dispatch_once_locked(
                     result.placement_waits[row["id"]] = (
                         f"{_pr.PER_PROFILE_CAP} ({row_assignee} {current}/{_row_cap})")
                 continue
-        if flagship_refused(row["id"], row_assignee):
-            continue
-        if invalid_pin_refused(row["id"]):
+        if flagship_refused(row["id"], row_assignee) or invalid_pin_refused(row["id"]):
             continue
         # Respawn guard: refuse to re-spawn when useful work is already
         # in-flight/recent, or when the last failure is a deterministic
@@ -8415,6 +8396,8 @@ def _dispatch_once_locked(
                 # t_681a9c5e: a carry started before the refusal leaves nothing on the pool host
                 _drop_refused_carry(conn, row, spillover, board,
                                     next((r for t, r in result.workspace_refused if t == row["id"]), "refused"))
+            continue
+        if not _turns.settle(row):      # takes the lock: from here to the claim the host slot is booked once
             continue
         _door_passed.add(row["id"])
         if admit_floor is not None:
@@ -8611,11 +8594,7 @@ def _dispatch_once_locked(
             _pause_held_at_claim(conn, result, exc)
             claimed = None
         except RuntimeError as exc:   # kanban_linear_out.LinearOutRefused: booked as claim_rejected by the claim
-            code = str(getattr(exc, "code", ""))
-            if not code.startswith("linear_"):
-                raise
-            detail = getattr(exc, "detail", "")
-            result.claim_refusals[row["id"]] = f"{code} ({detail})" if detail else code
+            result.claim_refusals[row["id"]] = claim_refusal(exc)
             claimed = None
         if claimed is None:
             if placed_host is not None:
@@ -8637,7 +8616,7 @@ def _dispatch_once_locked(
             route_source = _kb.apply_lane_model_override(
                 claimed, _lane_override_for(claimed.assignee), now=_tick_now,
             )
-            note_lane_route(claimed, route_source)
+            note_lane_route(conn, claimed, route_source)
             route_source = route_source or (
                 "card-override" if claimed.model_override else "profile-default")
             route_source = _kb._pin_route_source(claimed, route_source)
@@ -9226,11 +9205,7 @@ def _dispatch_once_locked(
                 spillover.release(_review_origin_host, _review_rid)
             continue
         except RuntimeError as exc:   # kanban_linear_out.LinearOutRefused: booked as claim_rejected by the claim
-            code = str(getattr(exc, "code", ""))
-            if not code.startswith("linear_"):
-                raise
-            detail = getattr(exc, "detail", "")
-            result.claim_refusals[row["id"]] = f"{code} ({detail})" if detail else code
+            result.claim_refusals[row["id"]] = claim_refusal(exc)
             claimed = None
         if claimed is None:
             if _review_origin_host is not None:
@@ -9243,7 +9218,7 @@ def _dispatch_once_locked(
         review_route_source = _kb.apply_lane_model_override(
             claimed, _lane_override_for(claimed.assignee), now=_tick_now,
         )
-        note_lane_route(claimed, review_route_source)
+        note_lane_route(conn, claimed, review_route_source)
         review_route_source = review_route_source or (
             "card-override" if claimed.model_override else "profile-default")
         review_route_source = _kb._pin_route_source(claimed, review_route_source)
@@ -10685,6 +10660,8 @@ from hermes_cli import kanban_db_default_assignee as _kbda
 from hermes_cli import kanban_db_workspace as _kbw
 from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli.kanban_dispatch_turn import TICK_LOCK_WAIT_S, skipped_tick, tick_is_waiting, tick_lock
+from hermes_cli.kanban_tick_steps import scope as _tick_scope
+from hermes_cli.kanban_ready_turns import ReadyTurns, claim_refusal, fallback_route_source, note_lane_route
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
 # ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it
 # keeps ``kanban_db_dispatch.check_respawn_guard`` patchable for tests. The window

@@ -467,15 +467,13 @@ def effective_provider(task) -> str | None:
     try:
         from hermes_cli.profiles import resolve_profile_env  # unimportable = unknown provider, not a dead tick
         home = resolve_profile_env(task.assignee)
-
-        def read():
-            token = set_hermes_home_override(home)
-            try:
-                model = load_config().get("model", {})
-                return model.get("provider") if isinstance(model, dict) else None
-            finally:
-                reset_hermes_home_override(token)
-        return tick_memo(("profile_provider", str(home)), read)     # a failed read is not kept: the next card reads again
+        token = set_hermes_home_override(home)
+        try:
+            # Once per profile and dispatcher tick (t_64d384ee). A read that raised is not kept.
+            model = tick_memo(("profile_model_section", str(home)), lambda: load_config().get("model", {}))
+            return model.get("provider") if isinstance(model, dict) else None
+        finally:
+            reset_hermes_home_override(token)
     except (Exception, ConfigBackendUnavailable):  # the latter is a SystemExit: it would end the tick
         return None
 
@@ -644,18 +642,14 @@ def available_profile_fallback(
     from hermes_cli.config_backend import ConfigBackendUnavailable
     from hermes_cli.fallback_config import get_fallback_chain
     from hermes_cli.profiles import resolve_profile_env
-    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
 
     try:
-        home = resolve_profile_env(task.assignee)
-
-        def read():
-            token = set_hermes_home_override(home)
-            try:
-                return get_fallback_chain(load_config())
-            finally:
-                reset_hermes_home_override(token)
-        chain = tick_memo(("profile_fallback_chain", str(home)), read)
+        token = set_hermes_home_override(resolve_profile_env(task.assignee))
+        try:
+            chain = tick_memo(("profile_fallback_chain", str(get_hermes_home())), lambda: get_fallback_chain(load_config()))
+        finally:
+            reset_hermes_home_override(token)
     except (Exception, ConfigBackendUnavailable):  # the latter is a SystemExit: it would end the tick
         return None
     from types import SimpleNamespace
