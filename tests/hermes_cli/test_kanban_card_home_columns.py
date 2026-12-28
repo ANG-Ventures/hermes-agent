@@ -230,6 +230,14 @@ def test_in_a_chat_with_a_conversation_per_member_the_subscriber_decides(conn):
     assert subs(conn, own) == {"A": one}         # the card's home settles it
 
 
+def test_a_named_subscriber_gets_their_own_conversation_not_the_shared_one(conn):
+    chat("A", "s-shared")
+    own = chat("A", "s1", participant="U1")
+    tid = card(conn, "operator:apollo")
+    subscribe(conn, tid, "A", user_id="U1")
+    assert subs(conn, tid) == {"A": own}
+
+
 def test_a_retargeted_subscription_drops_the_old_chats_conversation(home, conn):
     chat("A", "s1")
     b = chat("B", "s2")

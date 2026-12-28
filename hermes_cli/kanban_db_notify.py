@@ -1425,21 +1425,23 @@ def home_of(session_id: Optional[str], *, create: bool = True) -> CardHome:
 
 def _sub_conversation(sub: Mapping[str, Any], chats: Iterable[Conversation], home_id: Optional[str]) -> Optional[str]:
     """The one conversation at a subscription's address, else None: #logs is a chat that nobody talks in. Where each
-    member of a chat has a conversation of their own, the row's user decides, or the card's home."""
+    member of a chat has a conversation of their own, the card's home decides, else the row's user: a wake goes to that
+    member's own conversation, not to one that the chat shares."""
     platform = str(sub["platform"]).lower()
     chat, thread = str(sub["chat_id"]), str(sub["thread_id"] or "")
     if platform == "discord" or thread == chat:   # a Discord thread is a chat, as in conversations._describe
         chat, thread = thread or chat, ""
     users = {str(u) for u in (sub["user_id"], sub["user_id_alt"]) if u}
     profile, scope = sub["notifier_profile"], sub["scope_id"]
-    found = [c.conversation_id for c in chats
+    found = [c for c in chats
              if (c.platform, c.chat_id, c.thread_id) == (platform, chat, thread)
              and (not profile or c.profile == profile)
              and (not scope or not c.scope_id or c.scope_id == scope)
              and (not users or not c.participant_id or c.participant_id in users)]
-    if home_id in found:
+    if any(c.conversation_id == home_id for c in found):
         return home_id
-    return found[0] if len(found) == 1 else None
+    found = [c for c in found if c.participant_id in users] or found
+    return found[0].conversation_id if len(found) == 1 else None
 
 
 def record_home(conn: sqlite3.Connection, *task_ids: str) -> None:
