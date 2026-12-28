@@ -75,6 +75,27 @@ def test_the_wait_of_a_begin_immediate_is_not_counted_as_a_hold(tmp_path):
     assert rec["held_s"] >= 0.4 and rec["waited_s"] == 0.0
 
 
+def test_a_drain_waits_for_the_record_another_thread_took(tmp_path, monkeypatch):
+    """The watchdog has taken the last record and not written it yet: the exit drain must not return before it is."""
+    conn, real, taken = _plain(tmp_path / "lcm.db"), lockowners._write_record, threading.Event()
+
+    def slow_write(hold, **fields):
+        if fields["state"] == "released":
+            taken.set()
+            _hold(0.3)
+        real(hold, **fields)
+
+    monkeypatch.setattr(lockowners, "_write_record", slow_write)
+    conn.execute("BEGIN IMMEDIATE")
+    _hold(0.2)
+    conn.commit()
+    watchdog = threading.Thread(target=lockowners._publish_deferred)
+    watchdog.start()
+    assert taken.wait(5)
+    assert len(_records(tmp_path / "lcm.db")) == 1
+    watchdog.join()
+
+
 def test_a_temp_table_write_neither_takes_the_lock_nor_is_recorded(tmp_path):
     conn, other = _plain(tmp_path / "lcm.db"), _plain(tmp_path / "lcm.db", timeout=0.1)
     conn.execute("CREATE TEMP TABLE scratch(a)")
