@@ -7626,7 +7626,7 @@ def _dispatch_once_locked(
         available_profile_fallback, capped_provider, configured_min_eligible,
         configured_box_health, configured_pool_health_urls, configured_probes,
         configured_pool_shed, configured_pool_spawns_per_eligible, effective_provider,
-        pool_budget_eligible, pool_key, pool_route, shed_priority,
+        names_seat, pool_budget_eligible, pool_key, pool_route, shed_priority,
         configured_pool_relay_capacity, relay_free_slots, forget_relay_health,
     )
     health_probes = configured_probes()
@@ -7843,7 +7843,7 @@ def _dispatch_once_locked(
         # card) is not out of quota: the card works "as if the seat was in the pool". It rides its
         # family pool when that pool is admissible, else the profile ladder below; it never waits.
         fable_reserved = payload.get("reason") == "fable_reserved"
-        if task.pin_sub_reason and is_sub_pin_route(task.model_override, route_provider):
+        if (card_pinned and names_seat(task)) or (task.pin_sub_reason and is_sub_pin_route(task.model_override, route_provider)):
             # A deliberate pin (t_957ca870) bypasses the pool, not the
             # governors: a capped / cooling / circuit-open pinned sub WAITS. It
             # never drifts onto the profile ladder; only --pin-sub-fallback lets
