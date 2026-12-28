@@ -45,12 +45,16 @@ def home_online_notice_owed(home_told: bool | None = None) -> bool:
 
 
 def write_planned_restart_marker(
-    *, via_service: bool = False, detached: bool = False, home_told: bool | None = None
+    *, via_service: bool = False, detached: bool = False, home_told: bool | None = None,
+    quiet_homes: tuple = (),
 ) -> None:
     """Record that the running gateway is going down FOR A RESTART; never blocks the restart.
 
     Writes nothing when no online notice is owed (:func:`home_online_notice_owed`). It does not remove a
     marker either: the stopping gateway leaves one behind when it did tell a home chat goodbye.
+
+    ``quiet_homes`` are the home targets a quiet drain told nothing while another home was told. They are
+    recorded as already settled (``delivered_targets``), so the boot replay skips them.
 
     One writer for both restart kinds: the gateway's own in-band shutdown (``via_service`` /
     ``detached`` from its shutdown context) and the CLI, which has no in-band path of its own.
@@ -69,6 +73,7 @@ def write_planned_restart_marker(
                 "requested_at": time.time(),
                 "via_service": bool(via_service),
                 "detached": bool(detached),
+                "delivered_targets": [list(target) for target in quiet_homes],
             },
             indent=None,
         )

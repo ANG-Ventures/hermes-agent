@@ -2216,7 +2216,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             with _log_suppressed(logging.DEBUG, "Failed to write planned restart notification marker: %s"):
                 write_planned_restart_marker(
                     via_service=bool(self._restart_via_service), detached=bool(self._restart_detached),
-                    home_told=home_told_goodbye(self),
+                    home_told=home_told_goodbye(self), quiet_homes=self._homes_kept_quiet,
                 )
         settle_home_online_notice_debt(self)
         if self._restart_requested and self._restart_via_service:

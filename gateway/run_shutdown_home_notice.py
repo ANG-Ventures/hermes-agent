@@ -79,7 +79,7 @@ def settle_home_online_notice_debt(runner) -> None:
         except OSError:
             logger.debug("Could not drop the planned-restart marker after a quiet stop", exc_info=True)
     elif told and not runner._restart_requested:
-        write_planned_restart_marker(home_told=True)
+        write_planned_restart_marker(home_told=True, quiet_homes=runner._homes_kept_quiet)
     if told and getattr(runner, "_home_notice_loop_checked", False):
         # The loop cap counts goodbyes users saw, not stops that tried (a cycle with no adapter up).
         from gateway import restart_loop_guard as rlg
@@ -93,6 +93,7 @@ class GatewayHomeShutdownNoticeMixin:
     # Set by the signal handler when SIGTERM is a planned ``--replace`` takeover (gateway/run_bootstrap.py).
     _planned_takeover_shutdown: bool = False
     _home_shutdown_notice: Optional[str] = None
+    _homes_kept_quiet: tuple = ()  # homes a quiet drain told nothing while another home got a task's notice
     _home_notice_loop_checked: bool = False  # this stop was linked into the notice chain
 
     def _home_shutdown_notice_muted_by_loop(self) -> bool:
@@ -127,15 +128,26 @@ class GatewayHomeShutdownNoticeMixin:
                 return "restart loop (gateway.restart_loop_guard)"
         return None
 
-    def _home_got_active_session_notice(self, delivered: set) -> bool:
-        """True when the active-session pass already told a home chat (a task was running there)."""
+    def _settle_active_session_notices(self, delivered: set) -> None:
+        """A home chat the active-session pass told (a task was running there) is owed "online".
+
+        Under a quiet drain only that home is: the others were told nothing, so they are recorded and the
+        next boot leaves them alone.
+        """
+        from gateway.run_notifications import _served_notice_target_key
         from gateway.run_shutdown import _delivery_target_key
-        return any(
-            _delivery_target_key(platform.value, cfg.home_channel.chat_id, cfg.home_channel.thread_id,
-                                 profile=profile) in delivered
-            for profile, platform, cfg in self._served_home_channel_configs()
-            if cfg.home_channel and cfg.home_channel.chat_id
-        )
+        told, untold = [], []
+        for profile, platform, cfg in self._served_home_channel_configs():  # ty: ignore[missing-attribute]
+            home = cfg.home_channel
+            if home and home.chat_id:
+                chat = _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
+                (told if chat in delivered else untold).append(
+                    _served_notice_target_key(profile, platform.value, home.chat_id, home.thread_id))
+        if not told:
+            return
+        if self._home_shutdown_notice == HOME_NOTICE_QUIET:
+            self._homes_kept_quiet = tuple(untold)
+        self._home_shutdown_notice = HOME_NOTICE_SENT
 
     async def _send_shutdown_notices(
         self, chats: dict[tuple, list], notified: set, delivered: set, *, home_skip_reason: Optional[str]
@@ -147,8 +159,7 @@ class GatewayHomeShutdownNoticeMixin:
         """
         self._queue_home_channel_notices(chats, notified, skip_reason=home_skip_reason)
         await _send_at_once(chats, notified)
-        if self._home_got_active_session_notice(delivered):
-            self._home_shutdown_notice = HOME_NOTICE_SENT
+        self._settle_active_session_notices(delivered)
 
     def _queue_home_channel_notices(
         self, chats: dict[tuple, list], notified: set, *, skip_reason: Optional[str]

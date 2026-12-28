@@ -12,11 +12,11 @@ import pytest
 
 from gateway import drain_control
 from gateway import run as gateway_run
-from gateway.config import HomeChannel, Platform
+from gateway.config import HomeChannel, Platform, PlatformConfig
 from gateway.restart_notice import planned_restart_marker_path, write_planned_restart_marker
 from hermes_cli import gateway as gateway_cli
 from hermes_cli import gateway_windows
-from tests.gateway.restart_test_helpers import make_restart_runner
+from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_runner
 
 HOME_CHAT = "home-42"
 ONLINE = "Gateway online"
@@ -127,6 +127,40 @@ async def test_home_chat_told_by_its_running_task_is_still_owed_online(home, mon
 
     assert len([chat for chat, *_ in adapter.sent_calls if chat == HOME_CHAT]) == 1
     assert await _boot_online_notices(monkeypatch) == 1
+
+
+def _add_idle_home(runner):
+    """A second home chat, on its own platform and adapter, with no task running in it."""
+    adapter = RestartTestAdapter()
+    adapter.platform = Platform.DISCORD
+    runner.config.platforms[Platform.DISCORD] = PlatformConfig(
+        enabled=True, token="***",
+        home_channel=HomeChannel(platform=Platform.DISCORD, chat_id="idle-home", name="Idle"))
+    runner.adapters = {**runner.adapters, Platform.DISCORD: adapter}
+    return adapter
+
+
+@RESTARTS
+@pytest.mark.parametrize("quiet", [True, False], ids=["quiet", "not-quiet"])
+@pytest.mark.asyncio
+async def test_only_the_home_chat_that_was_told_is_owed_online(home, monkeypatch, restart, quiet):
+    """One busy home must not make a quiet restart noisy in the homes it told nothing."""
+    drain_control.write_drain_request(principal="nas", suppress_notification=quiet)
+    runner, _adapter = _runner()
+    idle_stop = _add_idle_home(runner)
+    _run_task_in_home_chat(runner)
+
+    await restart(runner, home, monkeypatch)
+
+    booted, busy_boot = _runner()
+    idle_boot = _add_idle_home(booted)
+    await booted._replay_pending_planned_restart_notification()
+
+    assert len(idle_stop.sent) == (0 if quiet else 1)
+    assert [text for text in idle_boot.sent if ONLINE in text] == idle_boot.sent
+    assert len(idle_boot.sent) == (0 if quiet else 1)
+    assert len([text for text in busy_boot.sent if ONLINE in text]) == 1
+    assert not planned_restart_marker_path().exists()
 
 
 @pytest.mark.asyncio
