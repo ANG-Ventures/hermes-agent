@@ -132,6 +132,9 @@ def gateway_op(action, board=None, **args):
     pointer = coordinator.away()
     if pointer is not None:
         return coordinator.at_home("gateway-wakes", pointer, board=board, action=action, **args)
+    if action == "boom_read":
+        with db.connect_closing(board=board, readonly=True) as conn:
+            return _boom_read(conn, **args)
     if action == "scan":
         from gateway import kanban_owner_wake as owner
         state = owner.WakeState(owner.state_path(), snapshot=args["snapshot"])
@@ -151,6 +154,8 @@ def gateway_op(action, board=None, **args):
             home = kanban_db_notify.inherited_home(conn, task_id) if kanban_db_notify.homes_mode() == "on" else {}
             return {**dict(row), "subs": kanban_db_notify.list_notify_subs(conn, task_id), **home}
     with kb.pin_first_board_resolution(), db.connect_closing(board=board or None) as conn, kb.write_txn(conn):
+        if action == "boom_write":
+            return _boom_write(conn, **args)
         if action == "evaluate":
             return pending.evaluate(conn, args["row"])
         if action == "identity":
@@ -187,6 +192,7 @@ def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=())
     ids = {i for i, _ in events}
     wanted = {wid: gen for wid, gen, _ in refs}
     rows = [r for r in open_for(conn, task_id=task_id, recipient=recipient)
+            if r.holder != "boomerang"
             if (r.id in wanted if action == "take" else
                 r.cause_event_id in ids and (r.state != "deferred" or r.reason == "owner-only"))]
     if action == "take":
@@ -264,3 +270,85 @@ def _import_pending(conn, *, row, profile):
     if state == "owed":
         _save_pending(conn, row=row, profile=profile, refs=[[wid, gen, attempts]])
     return row
+
+
+def _boom_read(conn, *, profile, event=None):
+    # Read only the hot set on a tick. Closed claims are fetched by event, never by archive scan.
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='boomerang_imports'").fetchone():
+        return None
+    marker = conn.execute("SELECT boards FROM boomerang_imports WHERE profile=?", (profile,)).fetchone()
+    if not marker:
+        return None
+    where = "task_id=? AND cause_event_id=?" if event else "state IN ('claimed','deferred','delivered','dead')"
+    rows = conn.execute("SELECT id,gen,attempts,detail FROM owed_wakes WHERE holder='boomerang' AND "
+                        + where + " AND json_extract(detail,'$.gateway_profile')=?", (*(event or ()), profile))
+    return [json.loads(marker[0]), [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in rows]]
+
+
+def _boom_recipient(conn, task, entry):
+    home = conn.execute("SELECT home_conversation_id FROM tasks WHERE id=?", (task,)).fetchone()
+    if home and home[0]:
+        return home[0]
+    route = entry.get('route') or {}
+    sub = conn.execute("SELECT conversation_id FROM kanban_notify_subs WHERE task_id=? AND platform=? "
+                       "AND chat_id=? AND thread_id=?", (task, route.get('platform'), route.get('chat_id'),
+                                                        route.get('thread_id') or '')).fetchone()
+    return sub and sub[0]
+
+
+def _boom_write(conn, *, profile, boot, changes, importing=False, boards=None, shadow=False):
+    # Per board, the marker and the last imported delegation commit together. A partially
+    # completed multi-board import resumes at the first unmarked board, before dispatch.
+    conn.execute("CREATE TABLE IF NOT EXISTS boomerang_imports (profile TEXT PRIMARY KEY, boards TEXT, counts TEXT)")
+    if importing and conn.execute("SELECT 1 FROM boomerang_imports WHERE profile=?", (profile,)).fetchone():
+        return
+    counts = dict(open=0, handbacks=0, dead_letters=0)
+    for task, event, ref, detail in changes:
+        claim_data = detail.get('claim') or {}
+        pending, dead = detail['handbacks'], detail['dead_letters']
+        sample = claim_data or next(iter(pending.values() or dead.values()), {})
+        phase = claim_data.get('state', 'terminal')
+        status = ('deferred' if phase == 'deferred' else 'claimed' if phase != 'terminal' else
+                  'delivered' if pending else 'dead' if dead else 'handled')
+        counts['open'] += phase != 'terminal'
+        counts['handbacks'] += len(pending)
+        counts['dead_letters'] += len(dead)
+        if ref:
+            wid, gen = ref
+        else:
+            held = detail.pop('held', None)
+            if held:
+                wid, gen, _ = held
+                if not conn.execute("SELECT 1 FROM owed_wakes WHERE id=? AND gen=? AND task_id=? AND "
+                                    "cause_event_id=? AND holder_boot_id=? AND state='claimed' "
+                                    "AND holder IN ('owner_wake','notifier')", (wid, gen, task, event, boot)).fetchone():
+                    raise RuntimeError('wake handoff lost')
+            else:
+                cid = _boom_recipient(conn, task, sample)
+                if not cid:
+                    if not importing or phase != 'terminal' or pending:
+                        raise RuntimeError(f'no conversation for boomerang {task}/{event}')
+                    # Historical dead letters can outlive both card and conversation. Never route them.
+                    cid = 'retired:' + profile
+                wid, _ = owe(conn, task_id=task, cause_event_id=event, recipient=cid,
+                             trigger=sample.get('kind') or 'boomerang')
+                gen, state, holder, owner, old = conn.execute(
+                    'SELECT gen,state,holder,holder_boot_id,detail FROM owed_wakes WHERE id=?', (wid,)).fetchone()
+                if not (state == 'owed' or (state == 'claimed' and owner == boot and holder in ('owner_wake','notifier'))
+                        or ((importing or shadow) and holder == 'boomerang' and
+                            json.loads(old)['gateway_profile'] == profile)):
+                    raise RuntimeError(f'boomerang wake already owned: {wid}')
+        detail['gateway_profile'] = profile
+        # A notifier/owner handoff is still attempt one. Only a fresh child increments it.
+        attempt = detail.pop('attempts')
+        due = int(sample['claimed_at']) if status == 'deferred' else None
+        if not _cas(conn, wid, gen,
+                    "holder='boomerang', holder_boot_id=?, state=?, attempts=max(attempts,?), "
+                    "claim_expires=?, not_before=?, delegation_id=?, outcome=?, detail=?",
+                    (boot, status, attempt, 9223372036854775807 if status == 'claimed' else None,
+                     due, sample.get('delegation_id'), sample.get('outcome'), _json(detail)), '1'):
+            raise RuntimeError('stale boomerang generation')
+    if not shadow:
+        conn.execute("INSERT INTO boomerang_imports VALUES (?,?,?) ON CONFLICT(profile) DO UPDATE "
+                     "SET boards=excluded.boards WHERE excluded.boards IS NOT NULL",
+                     (profile, _json(boards), _json(counts)))
