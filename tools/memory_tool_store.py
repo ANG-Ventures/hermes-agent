@@ -133,7 +133,7 @@ def _rendered_file_error(path: Path, target: str) -> dict[str, Any]:
         f"Refusing to write {path.name}: it is a RENDERED pointer file (first line 'POINTER FILE'), "
         f"rebuilt from {_RENDERED_SOURCES['user' if target == 'user' else 'memory']} by "
         f"scripts/memory-md-render.py. An in-place edit drifts it from its render. Nothing was changed. "
-        f"Save a durable fact with mem0_conclude instead; a pointer line belongs in the template, "
+        f"Save a durable fact with memory_conclude instead; a pointer line belongs in the template, "
         f"then re-render with `scripts/memory-md-render.py --all --apply`"
         f"{' --user' if target == 'user' else ''}.")}
 

@@ -14,22 +14,22 @@ import pytest
 from plugins.memory.mem0 import _BREAKER_THRESHOLD, Mem0MemoryProvider, hindsight_hold, window
 from tests.plugins.memory.test_mem0_hindsight_backend import _call, _chain, make, stores  # noqa: F401
 
-READS = {"mem0_profile", "mem0_search"}
+READS = {"memory_profile", "memory_search"}
 OLD, NEW, HID, UPS = "the NAS is at .10", "the NAS is at .20", "the DNS is AdGuard", "the UPS is a PR3000"
 # case -> (tool, what the agent asks for, the one write the store must then receive)
 WRITES = {
-    "conclude": ("mem0_conclude", {"conclusion": UPS}, ("POST", None)),
-    "remember": ("mem0_remember", {"fact": UPS}, ("POST", None)),
-    "supersede": ("mem0_remember", {"fact": NEW, "supersedes": OLD}, ("POST", None)),
-    "forget": ("mem0_forget", {"memory_id": "live", "reason": "moved"}, ("PATCH", "invalidated")),
-    "restore": ("mem0_forget", {"memory_id": "gone", "restore": True}, ("PATCH", "valid")),
-    "delete": ("mem0_delete", {"memory_id": "live"}, ("DELETE", None)),
+    "conclude": ("memory_conclude", {"conclusion": UPS}, ("POST", None)),
+    "remember": ("memory_remember", {"fact": UPS}, ("POST", None)),
+    "supersede": ("memory_remember", {"fact": NEW, "supersedes": OLD}, ("POST", None)),
+    "forget": ("memory_forget", {"memory_id": "live", "reason": "moved"}, ("PATCH", "invalidated")),
+    "restore": ("memory_forget", {"memory_id": "gone", "restore": True}, ("PATCH", "valid")),
+    "delete": ("memory_delete", {"memory_id": "live"}, ("DELETE", None)),
 }
 
 
 def _use(p, tool, args):
-    # mem0_remember is dispatched by tools/mem0_remember_tool.py, straight to the provider.
-    return p.remember(**args) if tool == "mem0_remember" else _call(p, tool, **args)
+    # memory_remember is dispatched by tools/mem0_remember_tool.py, straight to the provider.
+    return p.remember(**args) if tool == "memory_remember" else _call(p, tool, **args)
 
 
 def _writes(hs):
@@ -57,7 +57,7 @@ def test_every_tool_that_writes_is_covered_here(make):  # noqa: F811
     from tools import mem0_remember_tool  # noqa: F401
     from tools.registry import registry
     names = {s["name"] for s in make("hindsight").get_tool_schemas()}
-    names |= {n for n in registry.get_all_tool_names() if n.startswith("mem0_")}
+    names |= {n for n in registry.get_all_tool_names() if n.startswith("memory_")}
     assert names - READS == {tool for tool, _, _ in WRITES.values()}
 
 
@@ -86,16 +86,30 @@ def test_a_held_write_says_held_and_reaches_the_store_once(opened, case, capsys)
         assert _writes(hs) == [write]
 
 
+@pytest.mark.parametrize("case", WRITES)
+def test_a_write_held_under_its_old_tool_name_is_replayed(opened, case, capsys):
+    p, hs = opened
+    tool, args, write = WRITES[case]
+    _use(p, tool, args)
+    journal = hindsight_hold._journal()
+    old = journal.read_text().replace(f'"{tool}"', f'"{tool.replace("memory_", "mem0_")}"')
+    assert '"mem0_' in old
+    journal.write_text(old)
+    assert _close() == 0
+    assert "applied=1 rejected=0 still_held=0" in capsys.readouterr().out
+    assert _writes(hs) == [write]
+
+
 def test_the_replayed_writes_do_what_the_tools_promise_in_order(opened, stores):  # noqa: F811
     p, hs = opened
     home = stores[2]
     hs.retain({"document_id": "wrong", "content": "a wrong fact"})
     said = time.time()
     p.remember(NEW, supersedes=OLD)
-    _call(p, "mem0_conclude", conclusion=UPS)
+    _call(p, "memory_conclude", conclusion=UPS)
     for case in ("forget", "restore"):
         _use(p, *WRITES[case][:2])
-    _call(p, "mem0_delete", memory_id="wrong")
+    _call(p, "memory_delete", memory_id="wrong")
     assert _writes(hs) == [] and p.remember(UPS)["verdict"] == "held"
     assert _close() == 0
     assert _writes(hs) == [WRITES[c][2] for c in ("supersede", "conclude", "forget", "restore", "delete")]
@@ -112,18 +126,18 @@ def test_the_replayed_writes_do_what_the_tools_promise_in_order(opened, stores):
 
 def test_a_write_made_during_the_replay_waits_its_turn(opened, monkeypatch):
     p, hs = opened
-    _call(p, "mem0_forget", memory_id="live")
+    _call(p, "memory_forget", memory_id="live")
     real, late = hs.handle, []
 
     def handle(method, *a):
         if method == "PATCH" and not late:
-            late.append(_call(p, "mem0_forget", memory_id="live", restore=True))
+            late.append(_call(p, "memory_forget", memory_id="live", restore=True))
         return real(method, *a)
     monkeypatch.setattr(hs, "handle", handle)
     assert _close() == 0
     assert late[0]["held"] is True
     assert _writes(hs) == [("PATCH", "invalidated"), ("PATCH", "valid")] and hs.live("live") == [OLD]
-    assert _call(p, "mem0_forget", memory_id="live")["forgotten"] == 1  # the window is over: straight to the store
+    assert _call(p, "memory_forget", memory_id="live")["forgotten"] == 1  # the window is over: straight to the store
 
 
 def test_a_write_held_just_before_the_window_ends_is_not_left_behind(opened, monkeypatch):
@@ -133,7 +147,7 @@ def test_a_write_held_just_before_the_window_ends_is_not_left_behind(opened, mon
     def replay():
         out = real()
         if not calls:  # the journal was empty, and the flag is still up
-            _call(p, "mem0_forget", memory_id="live")
+            _call(p, "memory_forget", memory_id="live")
         calls.append(out)
         return out
     monkeypatch.setattr(hindsight_hold, "replay", replay)
@@ -144,13 +158,13 @@ def test_a_write_held_just_before_the_window_ends_is_not_left_behind(opened, mon
 @pytest.mark.parametrize("status", [401, 503])
 def test_nothing_passes_a_row_the_store_did_not_take(opened, capsys, status):
     p, hs = opened
-    _call(p, "mem0_forget", memory_id="live")
+    _call(p, "memory_forget", memory_id="live")
     p.remember(OLD)
     hs.fail_status = status
     assert _close() == 1
     out = capsys.readouterr().out
     assert "applied=0 rejected=0 still_held=2 stopped: " in out and "still open" in out
-    assert _call(p, "mem0_conclude", conclusion=UPS)["held"] is True
+    assert _call(p, "memory_conclude", conclusion=UPS)["held"] is True
     hs.fail_status = None
     hs.calls.clear()
     assert _close() == 0
@@ -166,8 +180,8 @@ def test_unknown_delete_requires_reconciliation(stores, make, monkeypatch, capsy
     doc = "private-document"
     hs.retain({"document_id": doc, "content": OLD})
     assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
-    assert _call(p, "mem0_delete", memory_id=doc)["held"]
-    assert _call(p, "mem0_conclude", conclusion=UPS)["held"]
+    assert _call(p, "memory_delete", memory_id=doc)["held"]
+    assert _call(p, "memory_conclude", conclusion=UPS)["held"]
     real = hs.handle
 
     def lost(method, path, *a):
@@ -197,7 +211,7 @@ def test_a_failure_on_this_machine_is_not_blamed_on_the_store(opened, capsys, mo
     import agent.secret_scope as scope
     from hermes_constants import get_hermes_home
     p, _ = opened
-    _call(p, "mem0_forget", memory_id="live")
+    _call(p, "memory_forget", memory_id="live")
     home = get_hermes_home()
 
     def broken(*a):
@@ -213,8 +227,8 @@ def test_a_failure_on_this_machine_is_not_blamed_on_the_store(opened, capsys, mo
 
 def test_a_row_that_can_never_land_is_set_aside_and_kept(opened, capsys, monkeypatch):
     p, hs = opened
-    _call(p, "mem0_forget", memory_id="live")
-    _call(p, "mem0_conclude", conclusion=UPS)
+    _call(p, "memory_forget", memory_id="live")
+    _call(p, "memory_conclude", conclusion=UPS)
     with hindsight_hold._journal().open("a") as f:
         f.write("{half a li\n")
     real = hs.handle
@@ -228,17 +242,17 @@ def test_a_row_that_can_never_land_is_set_aside_and_kept(opened, capsys, monkeyp
 def test_a_refused_change_is_refused_now_and_held_ids_count_against_the_cap(opened):
     p, _ = opened
     p._destructive_cfg.update(max_forget_per_hour=1, max_bulk=1)
-    assert "velocity" in _call(p, "mem0_forget", memory_ids=["live", "gone"])["error"]
-    assert "soft review cap" in _call(p, "mem0_delete", memory_ids=["live", "gone"])["error"]
+    assert "velocity" in _call(p, "memory_forget", memory_ids=["live", "gone"])["error"]
+    assert "soft review cap" in _call(p, "memory_delete", memory_ids=["live", "gone"])["error"]
     assert "secret" in p.remember("the key is ghp_" + "a1B2" * 8)["error"]
     assert hindsight_hold.held() == []
-    assert _call(p, "mem0_forget", memory_id="live")["held"] is True
-    assert "velocity exceeded: 1/1" in _call(p, "mem0_forget", memory_id="gone")["error"]
+    assert _call(p, "memory_forget", memory_id="live")["held"] is True
+    assert "velocity exceeded: 1/1" in _call(p, "memory_forget", memory_id="gone")["error"]
     p._destructive_enabled = False
-    assert "Unknown tool" in _call(p, "mem0_delete", memory_id="live")["error"]
+    assert "Unknown tool" in _call(p, "memory_delete", memory_id="live")["error"]
 
 
-@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+@pytest.mark.parametrize("tool", ["memory_forget", "memory_delete"])
 def test_a_confirmed_by_filter_change_is_held_as_its_ids(opened, tool):
     p, hs = opened
     p._destructive_cfg["unscoped_ratio"] = 0.9
@@ -256,9 +270,9 @@ def test_a_confirmed_linked_delete_is_held_as_its_ids(stores, make):  # noqa: F8
     p = make("hindsight", pin_user_id=True, hindsight_curate=True, max_bulk=2)
     assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
     args = {"memory_id": "new", "delete_linked": True, "force": True}
-    dry = _call(p, "mem0_delete", **args)
+    dry = _call(p, "memory_delete", **args)
     assert dry["count"] == 3 and hindsight_hold.held() == []
-    out = _call(p, "mem0_delete", **args, confirm_token=dry["confirm_token"])
+    out = _call(p, "memory_delete", **args, confirm_token=dry["confirm_token"])
     assert out["held"] is True and out["linked"] == 2 and len(hs.docs) == 3
     hs.retain({"document_id": "later", "content": "x"})   # joined the chain after it was confirmed
     hs.links["new"]["ids"].insert(0, "later")
@@ -272,8 +286,8 @@ def _held_linked_delete(hs, p):
     _chain(hs)
     assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
     args = {"memory_id": "new", "delete_linked": True}
-    token = _call(p, "mem0_delete", **args)["confirm_token"]
-    assert _call(p, "mem0_delete", **args, confirm_token=token)["held"] is True
+    token = _call(p, "memory_delete", **args)["confirm_token"]
+    assert _call(p, "memory_delete", **args, confirm_token=token)["held"] is True
 
 
 def test_a_held_linked_delete_of_a_memory_that_changed_since_deletes_nothing(stores, make, capsys):  # noqa: F811
@@ -295,7 +309,7 @@ def test_a_held_linked_delete_still_leaves_what_is_live(stores, make, capsys):  
     p = make("hindsight", pin_user_id=True, hindsight_curate=True)
     assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
     args = {"memory_id": "new", "delete_linked": True}
-    assert _call(p, "mem0_delete", **args, confirm_token=_call(p, "mem0_delete", **args)["confirm_token"])["held"] is True
+    assert _call(p, "memory_delete", **args, confirm_token=_call(p, "memory_delete", **args)["confirm_token"])["held"] is True
     assert _close() == 0
     assert "applied=1 rejected=0" in capsys.readouterr().out and list(hs.docs) == ["old-1"]
 
@@ -308,7 +322,7 @@ def test_a_held_delete_by_id_takes_the_memory_as_it_was(stores, make, capsys, mo
     p = make("hindsight", pin_user_id=True, hindsight_curate=True)
     assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
     for doc in ("live", "other"):
-        assert _call(p, "mem0_delete", memory_id=doc)["held"] is True
+        assert _call(p, "memory_delete", memory_id=doc)["held"] is True
     real = hs.handle
 
     def handle(method, path, body, params):
@@ -329,8 +343,8 @@ def test_a_held_delete_after_a_held_forget_of_the_same_memory_is_applied(stores,
     hs.retain({"document_id": "live", "content": OLD})
     p = make("hindsight", pin_user_id=True, hindsight_curate=True)
     assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
-    _call(p, "mem0_forget", memory_id="live")
-    _call(p, "mem0_delete", memory_id="live")
+    _call(p, "memory_forget", memory_id="live")
+    _call(p, "memory_delete", memory_id="live")
     assert ["versions" in json.loads(row)["args"] for row in hindsight_hold.held()] == [False, False]
     assert _close() == 0 and hs.docs == {}
 
@@ -342,8 +356,8 @@ def test_a_held_delete_by_filter_of_a_fact_that_changed_since_deletes_nothing(st
     p = make("hindsight", pin_user_id=True, hindsight_curate=True, max_bulk=1)
     assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
     for text in ("fact 1", "fact 2"):   # 11 facts each, over the soft cap
-        token = _call(p, "mem0_delete", filter=text)["confirm_token"]
-        assert _call(p, "mem0_delete", filter=text, confirm_token=token, force=True)["held"] is True
+        token = _call(p, "memory_delete", filter=text)["confirm_token"]
+        assert _call(p, "memory_delete", filter=text, confirm_token=token, force=True)["held"] is True
     hs.version[next(f"fact:{k}" for k, f in hs.facts.items() if f["text"] == "fact 1")] = "written anew"
     assert _close() == 1
     assert "applied=1 rejected=1 still_held=0" in capsys.readouterr().out
@@ -359,8 +373,8 @@ def test_a_held_forget_by_filter_of_a_fact_that_changed_since_hides_nothing(stor
     p = make("hindsight", pin_user_id=True, hindsight_curate=True)
     assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
     for text in ("fact 1", "fact 2"):
-        token = _call(p, "mem0_forget", filter=text)["confirm_token"]
-        assert _call(p, "mem0_forget", filter=text, confirm_token=token)["held"] is True
+        token = _call(p, "memory_forget", filter=text)["confirm_token"]
+        assert _call(p, "memory_forget", filter=text, confirm_token=token)["held"] is True
     hs.version[next(f"fact:{k}" for k, f in hs.facts.items() if f["text"] == "fact 1")] = "restored since"
     assert _close() == 1
     assert "applied=1 rejected=1 still_held=0" in capsys.readouterr().out
@@ -393,9 +407,9 @@ def test_a_write_that_cannot_be_held_says_it_was_not_applied(opened, monkeypatch
 
 def test_dry_run_names_verbs_and_counts_and_changes_nothing(opened, make, stores, capsys):  # noqa: F811
     p, hs = opened
-    _call(p, "mem0_forget", memory_ids=["live", "gone"])
+    _call(p, "memory_forget", memory_ids=["live", "gone"])
     for text in (NEW, UPS):
-        _call(p, "mem0_conclude", conclusion=text)
+        _call(p, "memory_conclude", conclusion=text)
     before = hindsight_hold.held()
     capsys.readouterr()
     assert _close("--dry-run") == 0
@@ -422,7 +436,7 @@ def test_a_row_is_replayed_under_the_profile_that_made_it(opened, stores):  # no
     try:
         q = Mem0MemoryProvider()
         q.initialize("s")
-        assert _call(q, "mem0_forget", memory_id="live")["held"] is True
+        assert _call(q, "memory_forget", memory_id="live")["held"] is True
     finally:
         reset_hermes_home_override(token)
     assert len(hindsight_hold.held()) == 1  # one journal for the machine
@@ -514,11 +528,11 @@ def test_the_mem0_window_does_not_hold_hindsight_writes_and_the_other_way_round(
     mem0, hs, _ = stores
     h = make("hindsight")
     assert window.main(["open", "--minutes", "5"]) == 0  # as before this window existed
-    assert _call(h, "mem0_conclude", conclusion=UPS) == {"result": "Fact stored."}
+    assert _call(h, "memory_conclude", conclusion=UPS) == {"result": "Fact stored."}
     assert "hindsight" not in json.dumps(window.status(queue_path="/nonexistent"))
     window.window_flag_path().unlink()
     assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
-    assert _call(make(), "mem0_conclude", conclusion=UPS) == {"result": "Fact stored."}
+    assert _call(make(), "memory_conclude", conclusion=UPS) == {"result": "Fact stored."}
     assert len(_writes(hs)) == 1 and hindsight_hold.held() == []
     with pytest.raises(SystemExit):
         window.main(["close", "--dry-run"])
@@ -526,9 +540,9 @@ def test_the_mem0_window_does_not_hold_hindsight_writes_and_the_other_way_round(
 
 def test_a_window_that_ran_out_is_reported(opened, make, caplog, capsys):  # noqa: F811
     p, hs = opened
-    _call(p, "mem0_forget", memory_id="live")
+    _call(p, "memory_forget", memory_id="live")
     window.write_flag(hindsight_hold.flag_path(), minutes=-1, reason="t")
-    assert _call(p, "mem0_conclude", conclusion=UPS) == {"result": "Fact stored."}
+    assert _call(p, "memory_conclude", conclusion=UPS) == {"result": "Fact stored."}
     assert window.main(["status", "--check", "--queue", "/nonexistent"]) == 2
     out = capsys.readouterr().out
     assert "hindsight_window_flag_expired" in out and "hindsight_journal_unreplayed" in out

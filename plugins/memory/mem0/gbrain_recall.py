@@ -1,7 +1,7 @@
 """gbrain document-recall leg for the mem0 plugin (Phase 2b, 2026-07-08).
 
 The only document leg (the qmd leg was retired 2026-08-28): when the `mem0_gbrain`
-config block sets `enabled: true`, the prefetch + mem0_search document lanes call the
+config block sets `enabled: true`, the prefetch + memory_search document lanes call the
 warm gbrain serve (loopback MCP-over-HTTP, OAuth 2.1 client_credentials).
 
 Design:

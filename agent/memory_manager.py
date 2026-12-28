@@ -26,7 +26,7 @@ from agent.memory_context import StreamingContextScrubber, build_memory_context_
 from agent.memory_cron_retention import CronRunRetention
 from session_rules.turns import sanitize_context
 from agent.memory_manager_tools import (inject_memory_provider_tools, memory_provider_tools_enabled,
-                                        memory_provider_tools_exposed, normalize_tool_schema)
+                                        memory_provider_tools_exposed, normalize_tool_schema, resolve_memory_tool_alias)
 from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, SessionMemory, ctx_bound, spawn_context_thread
 from agent.redact import redact_for_egress
 from session_rules.turns import extract_user_instruction_from_skill_message
@@ -361,7 +361,7 @@ class MemoryManager:
 
         Called at ``add_provider`` time AND again after ``initialize`` (via
         ``initialize_all``): a provider may GATE tools behind config that only
-        resolves in ``initialize()`` (e.g. mem0's ``mem0_forget``/``mem0_delete``
+        resolves in ``initialize()`` (e.g. mem0's ``memory_forget``/``memory_delete``
         appear in ``get_tool_schemas()`` only once ``destructive_tools_enabled``
         is read at init). Indexing solely at registration would advertise those
         tools in the schema while the routing table resolves them to "Unknown
@@ -776,6 +776,7 @@ class MemoryManager:
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         """Route a tool call to its provider; returns a JSON string (tool_error on failure)."""
+        tool_name = resolve_memory_tool_alias(tool_name, self._tool_to_provider) or tool_name
         provider = self._tool_to_provider.get(tool_name)
         if provider is None:
             return tool_error(f"No memory provider handles tool '{tool_name}'")

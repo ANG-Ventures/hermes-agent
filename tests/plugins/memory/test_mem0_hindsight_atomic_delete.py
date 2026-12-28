@@ -75,7 +75,7 @@ def test_ordinary_forget_boundary(stores, make, monkeypatch, atomic, race):
             _drain(pipe)
         return m
     monkeypatch.setattr(client, "inspect" if atomic else "get", read_then_drain)
-    result = _call(p, "mem0_forget", memory_id=doc)
+    result = _call(p, "memory_forget", memory_id=doc)
     _drain(pipe)
     assert seen and not pipe._queue.counts()["pending"]
     assert result["forgotten"] == 1 and result["results"][0]["queued_save_dropped"] and not hs.live(doc)
@@ -89,11 +89,11 @@ def test_lost_ack_consumes_last_slot_once(stores, make, monkeypatch, step):
     for doc in ("d", "other"):
         hs.retain({"document_id": doc, "content": OLD})
     _fail_at(monkeypatch, hs, step)
-    result = _call(p, "mem0_delete", memory_id="d")
+    result = _call(p, "memory_delete", memory_id="d")
     assert result["deleted"] == int(step != "unknown")
     assert bool(result.get("delete_unknown")) == (step == "unknown")
     assert p._velocity_count("delete") == 1 and len(hs.docs) == 1
-    assert "velocity" in _call(p, "mem0_delete", memory_id="other")["error"]
+    assert "velocity" in _call(p, "memory_delete", memory_id="other")["error"]
     assert _deletes(hs) == ["d"] and _ledger(home)[0]["operation_key"] in hs.receipts
 
 
@@ -103,13 +103,13 @@ def test_server_queue_ack_survives_local_failure(stores, make, monkeypatch):
     assert p._get_capture_pipeline().enqueue_conclude("d", {"text": OLD})
     hs.waiting.add("d")
     _fail_at(monkeypatch, hs, "queue locked")
-    out = _call(p, "mem0_delete", memory_id="d")
+    out = _call(p, "memory_delete", memory_id="d")
     assert not hs.waiting and _deletes(hs) == ["d"]
     assert out["deleted"] == 1 and out["results"][0]["queued_dropped"] == _ledger(home)[-1]["queued_dropped"] == 1
     assert not out["results"][0].get("queued_save_dropped")
 
 
-@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+@pytest.mark.parametrize("tool", ["memory_forget", "memory_delete"])
 @pytest.mark.parametrize("when", ["before", "after", "unknown", "refuse"])
 def test_held_crash_or_loss_recovers_by_key_only(stores, make, monkeypatch, tool, when):
     _, hs, _ = stores
@@ -163,7 +163,7 @@ def test_no_failure_after_a_delete_was_sent_sends_the_held_turn(stores, make, mo
     queue = _queued_turn(p)
     with monkeypatch.context() as m:
         _fail_at(m, hs, step)
-        out = _call(p, "mem0_delete", memory_id="d")
+        out = _call(p, "memory_delete", memory_id="d")
     assert _deletes(hs) == ["d"]
     if step in ("queue locked", "ledger", "reset"):   # the store's answer is known, and that is what the reply says
         assert out["deleted"] == 1 and "error" not in out
@@ -177,13 +177,13 @@ def test_no_failure_after_a_delete_was_sent_sends_the_held_turn(stores, make, mo
     assert not any(method == "POST" and path.endswith("/memories") for method, path, *_ in hs.calls)
 
 
-@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+@pytest.mark.parametrize("tool", ["memory_forget", "memory_delete"])
 def test_failed_release_after_refusal_returns_only_copy_on_reap(stores, make, monkeypatch, tool):
     _, hs, home = stores
     p = make("hindsight", hindsight_atomic_delete=True)
     pipe = p._get_capture_pipeline()
     assert pipe.enqueue_conclude("d", {"text": OLD})
-    if tool == "mem0_forget":
+    if tool == "memory_forget":
         hs.retain({"document_id": "d", "content": NEW, "metadata": {"capture_scrubbed": "true"}})
     real, connect = hs.handle, sqlite3.connect
 
@@ -196,7 +196,7 @@ def test_failed_release_after_refusal_returns_only_copy_on_reap(stores, make, mo
         m.setattr(sqlite3, "connect", locked)
         m.setattr(hs, "handle", lambda method, path, *a: (422, {}) if path == _DELETE_ROUTE and a[0]["action"] == "erase" else real(method, path, *a))
         out = _call(p, tool, memory_id="d")
-    assert p._velocity_count(tool.removeprefix("mem0_")) == 0
+    assert p._velocity_count(tool.removeprefix("memory_")) == 0
     assert _deletes(hs) == ["d"] and "422" in out["error"]
     assert not out["results"][0].get("queued_save_dropped")
     queue = capture_queue.CaptureQueue(pipe._queue.db_path)
@@ -229,13 +229,13 @@ def test_a_hold_that_ran_out_does_not_claim_a_drop(stores, make, monkeypatch):
         return real(method, path, *a)
 
     monkeypatch.setattr(hs, "handle", expire)
-    out = _call(p, "mem0_delete", memory_id="d")
+    out = _call(p, "memory_delete", memory_id="d")
     assert out["deleted"] == 1 and out["results"][0]["queued_save_unresolved"] and _rows(queue) == [("dead", OLD)]
     assert not any(r.get("queued_save_dropped") for r in [*out["results"], *_ledger(home)])
 
 
 # ---- the outside read of fab2e081, one test per finding
-@pytest.mark.parametrize("tool,fact", [("mem0_forget", True), ("mem0_delete", True), ("mem0_forget", False)])
+@pytest.mark.parametrize("tool,fact", [("memory_forget", True), ("memory_delete", True), ("memory_forget", False)])
 def test_only_a_document_delete_cancels_a_captured_turn(stores, make, quick, tool, fact):
     """8523cfb2a3bf. The turn is the whole document: it is sent, and the change is asked for again."""
     _, hs, _ = stores
@@ -245,8 +245,8 @@ def test_only_a_document_delete_cancels_a_captured_turn(stores, make, quick, too
     out = _call(p, tool, memory_id="fact:" + next(iter(hs.facts)) if fact else "d")
     assert "still being written" in out["results"][0]["error"] and "NOT applied" in out["error"]
     assert _rows(queue) == [("pending", OLD)] and not _deletes(hs)
-    assert p._velocity_count(tool.removeprefix("mem0_")) == 0
-    assert _call(p, "mem0_delete", memory_id="d")["results"][0]["queued_save_dropped"] and not _rows(queue)
+    assert p._velocity_count(tool.removeprefix("memory_")) == 0
+    assert _call(p, "memory_delete", memory_id="d")["results"][0]["queued_save_dropped"] and not _rows(queue)
 
 
 def test_a_torn_ledger_line_does_not_hide_the_next_reservation(stores, make, monkeypatch):
@@ -258,16 +258,16 @@ def test_a_torn_ledger_line_does_not_hide_the_next_reservation(stores, make, mon
     write = os.write
     with monkeypatch.context() as m:
         m.setattr(os, "write", lambda fd, data: write(fd, data[:len(data) // 2]) if b"operation_key" in data else write(fd, data))
-        assert "NOT applied" in _call(p, "mem0_delete", memory_id="a")["error"] and not _deletes(hs)
+        assert "NOT applied" in _call(p, "memory_delete", memory_id="a")["error"] and not _deletes(hs)
     assert not p._ledger_path().read_bytes().endswith(b"\n")
-    assert _call(p, "mem0_delete", memory_id="b")["deleted"] == 1 and p._velocity_count("delete") == 1
+    assert _call(p, "memory_delete", memory_id="b")["deleted"] == 1 and p._velocity_count("delete") == 1
 
 
-@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+@pytest.mark.parametrize("tool", ["memory_forget", "memory_delete"])
 def test_a_window_filled_to_the_cap_drains(stores, make, tool):
     """0d863ff899b0, which did not occur: a replay counts no held ids (_window_open is False in one). It stays so."""
     _, hs, _ = stores
-    op = tool.removeprefix("mem0_")
+    op = tool.removeprefix("memory_")
     p = make("hindsight", hindsight_atomic_delete=True, **{f"max_{op}_per_hour": 2})
     p._destructive_cfg[f"max_{op}_per_hour"] = 2
     for doc in ("a", "b", "c"):
@@ -281,13 +281,13 @@ def test_a_window_filled_to_the_cap_drains(stores, make, tool):
     assert "velocity" in _call(p, tool, memory_id="c")["error"] and hs.live("c")
 
 
-@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+@pytest.mark.parametrize("tool", ["memory_forget", "memory_delete"])
 def test_a_busy_store_is_asked_again_with_the_same_key(stores, make, monkeypatch, tool):
     """345e548a299b, by the tool: one reservation, however often it is asked."""
     _, hs, home = stores
     monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", 0.02)
     p = make("hindsight", hindsight_atomic_delete=True)
-    p._destructive_cfg[f"max_{tool.removeprefix('mem0_')}_per_hour"] = 1
+    p._destructive_cfg[f"max_{tool.removeprefix('memory_')}_per_hour"] = 1
     hs.retain({"document_id": "d", "content": OLD})
     hs.writing.add("d")
     real = hs.handle
@@ -300,10 +300,10 @@ def test_a_busy_store_is_asked_again_with_the_same_key(stores, make, monkeypatch
     monkeypatch.setattr(hs, "handle", ends)
     assert _call(p, tool, memory_id="d")["results"][0]["facts"] == 1 and len(_deletes(hs)) == 3
     assert len({b["operation_key"] for _, _, b, *_ in hs.calls if b and "operation_key" in b}) == 1
-    assert p._velocity_count(tool.removeprefix("mem0_")) == 1
+    assert p._velocity_count(tool.removeprefix("memory_")) == 1
 
 
-@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+@pytest.mark.parametrize("tool", ["memory_forget", "memory_delete"])
 def test_a_held_delete_outlives_a_busy_store(stores, make, tool):
     """345e548a299b, by the replay: it stays held, in its place, and the next close applies it."""
     _, hs, _ = stores
@@ -328,17 +328,17 @@ def test_a_save_that_could_not_be_cancelled_is_not_called_not_found(stores, make
     assert queue.enqueue_conclude("d", {"text": OLD})
     with monkeypatch.context() as m:
         _fail_at(m, hs, "queue locked")
-        out = _call(p, "mem0_delete", memory_id="d")
+        out = _call(p, "memory_delete", memory_id="d")
     row = out["results"][0]
     assert (row["outcome"], row["stored"], row["queued_save_unresolved"]) == ("fail", False, True)
     assert "could not be cancelled" in out["error"] and _ledger(home)[-1]["outcome"] == "fail"
     assert "refused" not in row and _rows(queue._queue) == [("inflight", OLD)]
     queue._queue.reap(now=time.time() + 600)
     assert _rows(queue._queue) == [("dead", OLD)]
-    assert _call(p, "mem0_delete", memory_id="d")["results"][0]["outcome"] == "not_found"
+    assert _call(p, "memory_delete", memory_id="d")["results"][0]["outcome"] == "not_found"
 
 
-@pytest.mark.parametrize("tool", ["mem0_delete", "mem0_forget"])
+@pytest.mark.parametrize("tool", ["memory_delete", "memory_forget"])
 def test_rejected_batch_keeps_only_refused_ids(stores, make, monkeypatch, tool):
     _, hs, _ = stores
     p = make("hindsight", hindsight_atomic_delete=True)

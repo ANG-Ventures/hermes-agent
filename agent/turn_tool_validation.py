@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent import turn_retry_receipt
+from agent.memory_manager_tools import resolve_memory_tool_alias
 from agent.message_metadata import append_message
 from agent.message_sanitization import (
     _set_provider_tool_id,
@@ -343,7 +344,8 @@ def validate_tool_calls(
             if _route_deferred_call(agent, tc):
                 repaired_ids.add(id(tc))
                 continue
-            repaired = agent._repair_tool_call(tc.function.name)
+            renamed = resolve_memory_tool_alias(tc.function.name, agent.valid_tool_names)
+            repaired = agent._repair_tool_call(renamed or tc.function.name)
             if repaired:
                 agent._vprint(f"{agent.log_prefix}🔧 Auto-repaired tool name: '{tc.function.name}' -> '{repaired}'",
                               force=True, diagnostic=True)

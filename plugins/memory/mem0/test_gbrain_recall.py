@@ -327,7 +327,7 @@ def test_flag_off_is_inert_no_gbrain_call(monkeypatch):
     assert out == "## Mem0 Memory\n- fact one"  # exactly the legacy render
     # explicit tool path also inert
     assert p._gbrain_pointers("q", limit=3, deadline_s=1.0) == []
-    reply = json.loads(p.handle_tool_call("mem0_search", {"query": "local dns split"}))
+    reply = json.loads(p.handle_tool_call("memory_search", {"query": "local dns split"}))
     assert "docs" not in reply
 
 
@@ -355,7 +355,7 @@ def test_gbrain_search_docs_key(monkeypatch):
                           "docid": "gbrain:7"}],
     )
     p = _provider(gbrain_enabled=True, mem0_rows=[{"memory": "m", "score": 0.9}])
-    reply = json.loads(p.handle_tool_call("mem0_search", {"query": "local dns split"}))
+    reply = json.loads(p.handle_tool_call("memory_search", {"query": "local dns split"}))
     assert reply["docs"][0]["file"] == "s/p"
     assert reply["results"][0]["memory"] == "m"
 

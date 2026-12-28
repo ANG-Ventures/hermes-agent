@@ -1,4 +1,4 @@
-"""The prompt block and mem0_conclude's description name the capture mode that is live (t_60e00b8b)."""
+"""The prompt block and memory_conclude's description name the capture mode that is live (t_60e00b8b)."""
 
 import json
 import os
@@ -34,9 +34,9 @@ def _provider(home, **extra):
 
 
 def _texts(p):
-    """What the model is told: the prompt block, and mem0_conclude's description if it is offered."""
+    """What the model is told: the prompt block, and memory_conclude's description if it is offered."""
     offered = {s["name"]: s["description"] for s in p.get_tool_schemas()}
-    return [p.system_prompt_block()] + [offered[n] for n in ("mem0_conclude",) if n in offered]
+    return [p.system_prompt_block()] + [offered[n] for n in ("memory_conclude",) if n in offered]
 
 
 @pytest.mark.parametrize("extra,said,not_said", [
@@ -56,7 +56,7 @@ def test_each_mode_gives_its_text(home, extra, said, not_said):
 def test_read_only_gives_its_text_and_no_save_tool(home):
     texts = _texts(_provider(home, capture="auto", read_only=True))
     assert len(texts) == 1 and "read-only" in texts[0]
-    assert ON not in texts[0] and "mem0_conclude" not in texts[0]
+    assert ON not in texts[0] and "memory_conclude" not in texts[0]
 
 
 def test_a_flip_of_the_live_flag_changes_the_next_block(home, monkeypatch):
@@ -66,3 +66,16 @@ def test_a_flip_of_the_live_flag_changes_the_next_block(home, monkeypatch):
     assert all(OFF in t for t in _texts(p))
     monkeypatch.setenv("MEM0_CAPTURE", "auto")  # the env var wins over the file, as for a capture
     assert all(ON in t for t in _texts(p))
+
+
+def test_tool_descriptions_name_the_fleet_store_and_no_product():
+    from plugins.memory.mem0 import PROFILE_SCHEMA, SEARCH_SCHEMA, save_text
+    from tools.mem0_remember_tool import REMEMBER_SCHEMA
+    schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, REMEMBER_SCHEMA, save_text.conclude_schema(True), save_text.conclude_schema(False),
+               save_text._FORGET_SCHEMA, save_text._DELETE_SCHEMA]
+    for s in schemas:
+        text = json.dumps(s).lower()
+        assert "fleet memory store" in text, s["name"]
+        assert "mem0" not in text and "hindsight" not in text, s["name"]
+    for s in (REMEMBER_SCHEMA, save_text.conclude_schema(True)):
+        assert "word for word" in s["description"] and "can be lost" not in s["description"]

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import window
+from .tool_names import current_name
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +87,7 @@ def held_ids(tool: str, agent_id: str) -> int:
     for line in held():
         with contextlib.suppress(ValueError):
             e = json.loads(line)
-            if (e["tool"], e["agent_id"]) == (tool, agent_id) and not e["args"].get("restore"):
+            if (current_name(e["tool"]), e["agent_id"]) == (tool, agent_id) and not e["args"].get("restore"):
                 n += len(e["args"].get("memory_ids") or []) - int(bool(e.get("pending")))  # already charged in the ledger
     return n
 
@@ -211,16 +212,16 @@ def _apply(entry: Dict[str, Any], save: Callable[[Dict[str, Any]], None]) -> str
     ``save``: rewrites the row. An atomic delete counts as unknown on disk from before it is sent until its reply says
     otherwise, so a process that dies in between leaves no row that the next close would send again."""
     from .capture_drain import _classify_add_error
-    tool, args = entry["tool"], entry["args"]
+    tool, args = current_name(entry["tool"]), entry["args"]
     errors: List[Exception] = []
     try:
         with _profile(entry["home"]):
             p = _provider(entry)
-            if tool == "mem0_conclude":
+            if tool == "memory_conclude":
                 if not p._queued_conclude_landed(args):
                     p._land_queued_conclude(args)
                 return ""
-            once = tool in ("mem0_delete", "mem0_forget") and not args.get("restore") and p._deletes_atomically()
+            once = tool in ("memory_delete", "memory_forget") and not args.get("restore") and p._deletes_atomically()
             if entry.get("delete_unknown"):
                 if not once or not (pending := entry.get("pending")):
                     raise DeleteUnknown
@@ -231,7 +232,7 @@ def _apply(entry: Dict[str, Any], save: Callable[[Dict[str, Any]], None]) -> str
                 except Exception:
                     raise DeleteUnknown from None
                 result = client.finish(receipt, pending["document_id"], pending["lease"])
-                client.record(p, pending, client.outcome(pending["id"], "deleted" if tool == "mem0_delete" else "forgotten", result))
+                client.record(p, pending, client.outcome(pending["id"], "deleted" if tool == "memory_delete" else "forgotten", result))
                 args["memory_ids"] = args["memory_ids"][1:]
                 if not args["memory_ids"]:
                     return ""
@@ -245,7 +246,7 @@ def _apply(entry: Dict[str, Any], save: Callable[[Dict[str, Any]], None]) -> str
                     entry.update(delete_unknown=True, pending=record)
                     save(entry)
                 p._mark_operation = checkpoint
-            out = p.remember(**args) if tool == "mem0_remember" else json.loads(p.handle_tool_call(tool, args))
+            out = p.remember(**args) if tool == "memory_remember" else json.loads(p.handle_tool_call(tool, args))
         if out.get("delete_unknown") or (entry.get("delete_unknown") and "results" not in out):
             raise DeleteUnknown
         if once and out.get("error") and "results" in out:
@@ -303,7 +304,7 @@ def replay() -> Tuple[int, int, int, str, Counter]:
                 _replaying().unlink(missing_ok=True)
                 return applied, rejected, 0, "", kept
             for i, line in enumerate(rows):
-                entry = None
+                entry: Dict[str, Any] = {}
                 try:
                     entry = _parse(line)
                     if why := _apply(entry, partial(_save, rows[i + 1:])):
@@ -315,7 +316,7 @@ def replay() -> Tuple[int, int, int, str, Counter]:
                     return applied, rejected, len(held()), DELETE_UNKNOWN, kept
                 except Rejected as e:
                     logger.error("hindsight window replay: a row was set aside in %s: %s", REJECTED_NAME, e)
-                    _append(_rejected(), line if entry is None else json.dumps(entry, ensure_ascii=False))
+                    _append(_rejected(), line if not entry else json.dumps(entry, ensure_ascii=False))
                     rejected += 1
                 except Exception as e:
                     return applied, rejected, len(held()), _why(e), kept
@@ -347,7 +348,7 @@ def dry_run() -> int:
             e = _parse(line)
             if e.get("delete_unknown"):
                 problems[DELETE_UNKNOWN] += 1
-            verb = e["tool"].removeprefix("mem0_") if not e["args"].get("restore") else "restore"
+            verb = current_name(e["tool"]).removeprefix("memory_") if not e["args"].get("restore") else "restore"
             ids = len(e["args"].get("memory_ids") or []) or int(bool(e["args"].get("memory_id")))
             key = (verb, e["agent_id"], e["target"].partition("#")[2])
             try:

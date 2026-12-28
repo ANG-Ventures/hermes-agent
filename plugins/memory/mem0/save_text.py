@@ -1,4 +1,4 @@
-"""What the model is told about saving (the prompt block and mem0_conclude's schema, by the live capture mode), forgetting and
+"""What the model is told about saving (the prompt block and memory_conclude's schema, by the live capture mode), forgetting and
 deleting."""
 
 from __future__ import annotations
@@ -12,9 +12,9 @@ _READ_ONLY = (
 # Keyed by whether turns are captured now. The gate keeps only part of a captured turn, so ON still asks for saves.
 _BLOCK_WHEN = {
     True: "Auto-capture is ON: turns are captured automatically, but only in part. "
-          "Use mem0_conclude for a durable fact that must be stored now.",
+          "Use memory_conclude for a durable fact that must be stored now.",
     False: "Auto-capture is OFF: turns are not saved, so what must persist across sessions, save "
-           "deliberately with mem0_conclude.",
+           "deliberately with memory_conclude.",
 }
 _CONCLUDE_WHEN = {
     True: "Auto-capture is ON and keeps part of each turn; use this for a fact that must be stored now.",
@@ -25,29 +25,28 @@ _CONCLUDE_WHEN = {
 def prompt_block(user_id: str, *, read_only: bool, capturing: bool) -> str:
     state = "Active, read-only" if read_only else "Active"
     head = (
-        "# Mem0 Memory\n"
+        "# Fleet Memory\n"
         f"{state}. User: {user_id}.\n"
-        "Recall with mem0_search; mem0_profile for an overview. "
+        "Recall with memory_search; memory_profile for an overview. "
     )
     if read_only:
         return head + _READ_ONLY
     return head + _BLOCK_WHEN[capturing] + (
         " When you learn something durable about the user or "
         "their environment — a preference, a standing decision or correction, an account/device/topology fact, a "
-        "long-lived plan or constraint — save it with mem0_conclude in that turn, proactively, "
+        "long-lived plan or constraint — save it with memory_conclude in that turn, proactively, "
         "without being asked. Do NOT save work-narration, status, or transient state."
     )
 
 
-# Not "verbatim": on ``backend: hindsight`` a save is rewritten into facts (README "Saves"). Card t_93ecfcc0 changes that
-# behaviour; when it is live, this text and mem0_remember's can promise it again.
+# "Word for word" on ``backend: hindsight`` is its recall setting ``fleet_saved_text`` (README "Saves"): on in production.
 def conclude_schema(capturing: bool) -> dict[str, Any]:
     return {
-        "name": "mem0_conclude",
+        "name": "memory_conclude",
         "description": (
-            "Deliberately store ONE durable fact about the user or their stable environment. The store may "
-            "rewrite it into one or more facts, so it can come back in other words and an exact id, path "
-            "or number can be lost. " + _CONCLUDE_WHEN[capturing] + " Save proactively "
+            "Deliberately store ONE durable fact about the user or their stable environment in the "
+            "fleet memory store. A search returns it word for word, so put exact ids, paths and numbers in it. "
+            + _CONCLUDE_WHEN[capturing] + " Save proactively "
             "the moment you learn something durable; do not wait to be asked.\n"
             "SAVE when you learn: a preference or taste; a standing decision or directive; a correction "
             "to something previously believed; an account / device / service / credential pointer "
@@ -81,16 +80,16 @@ _FACT_IDS_NOTE = (
 )
 
 _FORGET_SCHEMA: dict[str, Any] = {
-    "name": "mem0_forget",
+    "name": "memory_forget",
     "description": (
-        "SOFT, REVERSIBLE REDACTION. Mark a memory obsolete so it stops surfacing in recall, "
+        "SOFT, REVERSIBLE REDACTION. Mark a memory in the fleet memory store obsolete so it stops surfacing in recall, "
         "WITHOUT destroying it (it can be restored). This is the SAFE DEFAULT for "
-        "'this is no longer true / superseded'. Prefer this over mem0_delete unless "
+        "'this is no longer true / superseded'. Prefer this over memory_delete unless "
         "data must genuinely not exist. By-id (read-before-forget); a gated by-filter "
         "path requires a dry-run then a confirm_token. restore=true un-forgets.\n"
         "CAVEAT (self-host): forget = reversible REDACTION, not erasure. The original "
         "content stays in the shared store as plaintext. For anything that must "
-        "genuinely NOT EXIST (secrets, wrong/sensitive data), use mem0_delete — it is the "
+        "genuinely NOT EXIST (secrets, wrong/sensitive data), use memory_delete — it is the "
         "only true removal."
     ),
     "parameters": {
@@ -109,11 +108,11 @@ _FORGET_SCHEMA: dict[str, Any] = {
 }
 
 _DELETE_SCHEMA: dict[str, Any] = {
-    "name": "mem0_delete",
+    "name": "memory_delete",
     "description": (
-        "HARD, IRREVERSIBLE. Physically remove a memory from the shared store — it "
+        "HARD, IRREVERSIBLE. Physically remove a memory from the fleet memory store — it "
         "CANNOT be restored. Use ONLY for wrong/sensitive data that must not exist; "
-        "for 'no longer true' prefer mem0_forget (reversible). By-id (read-before-"
+        "for 'no longer true' prefer memory_forget (reversible). By-id (read-before-"
         "delete); a gated by-filter path requires a dry-run then a confirm_token and "
         "is capped. delete_linked also removes the superseded chain (counted); when "
         "there is one, a dry-run and a confirm_token come first."

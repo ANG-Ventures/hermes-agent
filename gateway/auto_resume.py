@@ -38,7 +38,7 @@ from typing import Any, Callable, Iterable
 
 from agent.message_metadata import UNANSWERED_VOICE_NOTE_KEY  # noqa: F401  (re-exported)
 from hermes_cli.config import cfg_get
-from session_rules.recovery import DANGLING_NOTICES, is_projected_orphan
+from session_rules.recovery import DANGLING_NOTICES, RENAMED_MEMORY_TOOLS, is_projected_orphan
 from session_rules.tool_outcomes import is_unfinished_tool_result
 
 logger = logging.getLogger(__name__)
@@ -136,8 +136,8 @@ _READ_ONLY_TOOLS = frozenset(
         "lcm_grep",
         "lcm_load_session",
         "lcm_status",
-        "mem0_profile",
-        "mem0_search",
+        "memory_profile",
+        "memory_search",
         "read_file",
         "search_files",
         "session_search",
@@ -171,7 +171,7 @@ _MUTATING_TOOLS = frozenset(
         "kanban_heartbeat",
         "kanban_link",
         "memory",
-        "mem0_conclude",
+        "memory_conclude",
         "patch",
         "process",
         "skill_manage",
@@ -422,7 +422,8 @@ def _tool_name(call: Any) -> tuple[str | None, str | None]:
     name = function.get("name")
     if not isinstance(name, str) or not name.strip():
         return None, call_id
-    return name.strip(), call_id
+    name = name.strip()
+    return RENAMED_MEMORY_TOOLS.get(name, name), call_id  # the interrupted process may have run the old names
 
 
 def assess_interrupted_turn(

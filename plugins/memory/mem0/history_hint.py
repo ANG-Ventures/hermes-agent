@@ -1,8 +1,8 @@
-"""Identifier detector plus an lcm_grep hint for mem0_search (default off; card t_1d8d5081).
+"""Identifier detector plus an lcm_grep hint for memory_search (default off; card t_1d8d5081).
 
 The capture gate keeps durable facts and deliberately drops work narration (PR numbers, SHAs,
 card ids), so mem0 cannot answer "what happened on PR 1320". The session store (LCM) can, through
-its own ``lcm_grep`` tool. When the switch is on and a ``mem0_search`` query carries an
+its own ``lcm_grep`` tool. When the switch is on and a ``memory_search`` query carries an
 identifier, the result gains one additive key, ``history_hint``, naming the identifiers and
 telling the model to call ``lcm_grep`` with them. This module reads no session text: lcm_grep
 searches the store under the normal tool-result path and its masking (operator ruling 3 on
