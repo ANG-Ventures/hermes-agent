@@ -31,10 +31,8 @@ def deliver(job: dict, target: str, send: Callable[[dict], Optional[str]]) -> tu
     """Send the alert to *target*; when that reached nobody, to the first home channel that takes it.
 
     Returns ``(error, where the alert went)``, the second "" when the alert must be sent again next
-    run. A list that reached one chat counts as sent, error or not: neither home nor the next run
-    repeats it there. A lone target with an error may have shown the alert, so it is only retried."""
-    from cron.scheduler_delivery import _resolve_delivery_targets
-
+    run. Each destination is its own send, so its own result says whether the alert landed there: one
+    that took it is never sent a repeat, and a send that only may have landed is retried next run."""
     alert_job = {
         "id": f"{job.get('id', 'cron')}-fallback-alert",
         "name": f"{job.get('name', job.get('id', '?'))} · fallback alert",
@@ -44,13 +42,20 @@ def deliver(job: dict, target: str, send: Callable[[dict], Optional[str]]) -> tu
         # An alert about the run is not part of the chat it lands in.
         "attach_to_session": False,
     }
-    # _deliver_result writes its bookkeeping onto the dict it is given: send copies.
-    attempt = dict(alert_job)
-    error = send(attempt)
-    if not error:
-        return None, target
-    if not attempt.get("last_delivery_reached_none"):
-        return error, target if len(_resolve_delivery_targets(alert_job)) > 1 else ""
+    errors, landed, may_have_landed = [], False, False
+    for part, reaches_a_chat in _destinations(alert_job):
+        # _deliver_result writes its bookkeeping onto the dict it is given: send copies.
+        attempt = dict(alert_job, deliver=part)
+        if part_error := send(attempt):
+            errors.append(part_error)
+            may_have_landed |= not attempt.get("last_delivery_reached_none")
+        else:
+            landed |= reaches_a_chat
+    error = "; ".join(errors) or None
+    if landed or not error:
+        return error, target
+    if may_have_landed:
+        return error, ""
     for home in _other_homes(alert_job):
         if not (home_error := send(dict(alert_job, deliver=home))):
             logger.warning("Job '%s': fallback alert not delivered to %s (%s); sent to the %s home channel",
@@ -58,6 +63,25 @@ def deliver(job: dict, target: str, send: Callable[[dict], Optional[str]]) -> tu
             return None, home
         error = f"{error}; {home} home channel: {home_error}"
     return error, ""
+
+
+def _destinations(alert_job: dict) -> list[tuple[str, bool]]:
+    """The parts of ``deliver`` to send one by one, and whether each names a chat (``local`` does
+    not). ``all`` is one part per saved home channel, those of an unloaded plugin included so their
+    error is reported; a part that adds no new chat is left out."""
+    from cron.delivery_outcome import _target_key
+    from cron.scheduler_delivery import _ROUTING_TOKENS, _expand_routing_tokens, _resolve_delivery_targets
+    from cron.scheduler_delivery_unloaded import _unloaded_home_platforms
+
+    parts, seen = [], set()
+    for raw in filter(None, (piece.strip() for piece in alert_job["deliver"].split(","))):
+        unloaded = _unloaded_home_platforms() if raw.lower() in _ROUTING_TOKENS else []
+        for part in [*_expand_routing_tokens(raw), *unloaded] or [raw]:
+            keys = {_target_key(t) for t in _resolve_delivery_targets(dict(alert_job, deliver=part))}
+            if not keys or keys - seen:
+                parts.append((part, bool(keys)))
+            seen |= keys
+    return parts
 
 
 def _other_homes(alert_job: dict) -> list[str]:

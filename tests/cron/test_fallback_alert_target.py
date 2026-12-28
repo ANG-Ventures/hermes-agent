@@ -29,11 +29,11 @@ def install(tmp_path, monkeypatch):
     for name in ("DISCORD_BOT_TOKEN", "DISCORD_HOME_CHANNEL", "TELEGRAM_HOME_CHANNEL"):
         monkeypatch.delenv(name, raising=False)
 
-    def write_config(cron=None, home_channel=True):
+    def write_config(cron=None, home_channel=True, **platforms):
         telegram = {"enabled": True, "token": "123:test"}
         if home_channel:
             telegram["home_channel"] = {"platform": "telegram", "chat_id": HOME_CHAT, "name": "Home"}
-        (home / "config.yaml").write_text(json.dumps({"platforms": {"telegram": telegram}, "cron": cron or {}}))
+        (home / "config.yaml").write_text(json.dumps({"platforms": {"telegram": telegram, **platforms}, "cron": cron or {}}))
 
     from gateway.platform_registry import platform_registry
     from hermes_cli.plugins import discover_plugins
@@ -136,6 +136,42 @@ def test_single_target_that_may_have_landed_is_sent_again_next_run(install, monk
     _alert()
     _alert()
     assert attempts == ["telegram:777", "telegram:777"]
+
+
+def test_skipped_home_does_not_repeat_the_alert_where_it_landed(install, caplog):
+    """A home whose plugin is not loaded is reported, and does not hide that the other chat has it."""
+    sends, write_config, _ = install
+    write_config(cron={"fallback_alert_deliver": "all"}, no_such_plugin={
+        "enabled": True, "home_channel": {"platform": "no_such_plugin", "chat_id": "1", "name": "Home"}})
+    _alert()
+    _alert()
+    assert sends == [HOME_CHAT]
+    assert "no_such_plugin" in caplog.text
+
+
+def test_list_that_no_chat_confirmed_is_sent_again_next_run(install, monkeypatch):
+    """One refusal and one lost answer: two destinations, but no proof the alert arrived."""
+    _, write_config, _ = install
+    write_config(cron={"fallback_alert_deliver": "telegram:777,telegram:888"})
+    attempts = []
+
+    def none_confirmed(job, *_a, **_kw):
+        attempts.append(job["deliver"])
+        job["last_delivery_reached_none"] = "telegram:888" not in job["deliver"] or None
+        return "refused" if job["last_delivery_reached_none"] else "timed out"
+
+    monkeypatch.setattr(sched, "_deliver_result", none_confirmed)
+    _alert()
+    first = list(attempts)
+    _alert()
+    assert first and attempts == first * 2
+
+
+def test_aliases_of_one_chat_get_one_alert(install):
+    sends, write_config, _ = install
+    write_config(cron={"fallback_alert_deliver": f"all,telegram,telegram:{HOME_CHAT},local"})
+    _alert()
+    assert sends == [HOME_CHAT]
 
 
 def test_target_without_the_word_origin_resolves_like_the_jobs_deliver(install):
