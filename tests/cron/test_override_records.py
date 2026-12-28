@@ -1874,6 +1874,8 @@ def test_kill_at_each_restore_or_remove_write(live, tmp_path, monkeypatch, op, m
             assert job is None
         elif op == "json":
             assert job is None or not job["enabled"]
+            if job is not None:
+                assert _table(home / "cron/jobs.json", "job_override")
         else:
             assert job is None or job["last_run_at"]
         return job is None

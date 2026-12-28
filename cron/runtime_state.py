@@ -1217,7 +1217,10 @@ def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str,
 def _apply_replacement(conn: sqlite3.Connection, plan: Dict[str, Any]) -> None:
     """Write ``plan_replacement`` (caller owns the transaction; the new jobs.json is in place)."""
     if plan.get("json_restore"):
-        # Only the generation named by the new file commits a json-only restore.
+        # Read-only decisions replay in memory. Live recovery must still hold the jobs lock.
+        from cron.jobs import _destructive_ok
+        if conn.execute("PRAGMA database_list").fetchone()[2] and not _destructive_ok():
+            raise RuntimeError("cron restore recovery requires the jobs lock")
         conn.execute("DELETE FROM job_runtime")
         conn.execute("DELETE FROM pending_runtime")
         conn.execute("DELETE FROM mirror_state")

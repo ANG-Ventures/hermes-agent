@@ -333,6 +333,42 @@ def _discard(dest: Path) -> None:
 
 # --- restore -------------------------------------------------------------------------------
 
+def _stage_restore(cj, db_src: Path, rollback: Path, data) -> Path:
+    kept = _rs.retirement_rows(rollback)
+    if not any(kept.values()):
+        return db_src
+    stage = rollback.parent / "incoming"
+    stage.mkdir()
+    if not _copy_db(db_src, stage / DB_NAME):
+        raise PairRefused(f"could not stage {db_src}")
+    try:
+        with _rs.transaction(stage) as conn:
+            # A pending replacement in the backup must not clear a newer retirement.
+            gen = data.get("runtime_gen") if isinstance(data, dict) else None
+            for pending in dict.fromkeys([*_rs.published_gens(conn), gen if isinstance(gen, str) else None]):
+                if pending and pending in _rs.pending_gens(conn):
+                    _rs.apply_pending(conn, pending)
+            if cj._destructive_ok():
+                _rs.put_retirement_rows(conn, kept)
+            else:
+                raise PairRefused("lost cron lock staging restore")
+    finally:
+        _rs.release_anchor(stage)
+    return stage / DB_NAME
+
+
+def _restore_json(cj, jobs_file: Path, data) -> None:
+    gen = os.urandom(16).hex()
+    doc = data if isinstance(data, dict) else {"jobs": data}
+    raw = json.dumps(dict(doc, runtime_gen=gen), indent=2, ensure_ascii=False).encode()
+    with cj._gen_owner_lock(gen):
+        with cj._runtime_txn(lands=False) as conn:
+            _rs.stage_pending(conn, gen, {}, records={"json_restore": True})
+        _publish_jobs(cj, jobs_file, raw)
+        with cj._runtime_txn() as conn:
+            _rs.apply_pending(conn, gen)
+
+
 def restore(src: Path, home: Path, *, db_failed: bool = False,
             root: Optional[Path] = None) -> List[str]:
     """Restore the pair in directory *src* onto *home*'s live store as ONE unit, under the store
@@ -386,26 +422,7 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                     raise PairRefused(f"could not copy the live {db_file} aside before the "
                                       "restore; nothing restored")
                 if has_db and had_db:
-                    kept = _rs.retirement_rows(rollback)
-                    if any(kept.values()):
-                        stage = Path(tmp) / "incoming"
-                        stage.mkdir()
-                        if not _copy_db(db_src, stage / DB_NAME):
-                            raise PairRefused(f"could not stage {db_src}")
-                        db_src = stage / DB_NAME
-                        try:
-                            with _rs.transaction(stage) as conn:
-                                # A pending replacement in the backup must not clear a newer retirement.
-                                gen = data.get("runtime_gen") if isinstance(data, dict) else None
-                                for pending in dict.fromkeys([*_rs.published_gens(conn), gen]):
-                                    if pending and pending in _rs.pending_gens(conn):
-                                        _rs.apply_pending(conn, pending)
-                                if cj._destructive_ok():
-                                    _rs.put_retirement_rows(conn, kept)
-                                else:
-                                    raise PairRefused("lost cron lock staging restore")
-                        finally:
-                            _rs.release_anchor(stage)
+                    db_src = _stage_restore(cj, db_src, rollback, data)
                 # Prism 21c9d75bea4a: BOTH halves are set aside before either is touched, and an
                 # interrupt anywhere after the first write puts BOTH back, never the db alone.
                 old_jobs = jobs_file.read_bytes() if _regular_member(jobs_file, "restore") else None
@@ -422,15 +439,7 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                             raise PairRefused(f"{db_src} failed its integrity check or could not "
                                               "be restored; live store unchanged")
                     elif touches_db:
-                        gen = os.urandom(16).hex()
-                        doc = data if isinstance(data, dict) else {"jobs": data}
-                        raw = json.dumps(dict(doc, runtime_gen=gen), indent=2, ensure_ascii=False).encode()
-                        with cj._gen_owner_lock(gen):
-                            with cj._runtime_txn(lands=False) as conn:
-                                _rs.stage_pending(conn, gen, {}, records={"json_restore": True})
-                            _publish_jobs(cj, jobs_file, raw)
-                            with cj._runtime_txn() as conn:
-                                _rs.apply_pending(conn, gen)
+                        _restore_json(cj, jobs_file, data)
                     if has_db or not touches_db:
                         _publish_jobs(cj, jobs_file, raw)
                 except BaseException:
@@ -494,7 +503,7 @@ def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path, *,
 
 def remove(home: Path) -> None:
     """Remove *home*'s store, BOTH halves, under its lock (``hermes import --keep-host`` of an archive
-    that carries no cron store). A stray copy beside the db is kept."""
+    that carries no cron store). Keep retirements in an empty store and leave stray copies alone."""
     from cron import jobs as cj
 
     live = Path(home) / CRON_DIR
@@ -505,7 +514,11 @@ def remove(home: Path) -> None:
             raise PairRefused("remove requires the cross-process cron lock")
         if _regular_member(live / DB_NAME, "remove"):
             try:
-                kept = _rs.retirement_rows(live / DB_NAME)
+                # WAL readers can succeed while another writer owns the store.
+                with contextlib.closing(sqlite3.connect(
+                        f"{(live / DB_NAME).resolve().as_uri()}?mode=rw", uri=True, timeout=1)) as check:
+                    check.execute("BEGIN IMMEDIATE")
+                    kept = _rs.retirement_rows(live / DB_NAME)
             except sqlite3.Error as exc:
                 if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB:
                     raise PairRefused(f"cannot check cron retirements: {exc}") from exc

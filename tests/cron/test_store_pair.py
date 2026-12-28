@@ -1291,7 +1291,8 @@ def test_remove_without_a_retirement_deletes_both_halves(home):
     assert not (home / "cron" / "runtime_state.db").exists() and not (home / "cron" / "jobs.json").exists()
 
 
-def test_remove_refuses_locked_database(home):
+@pytest.mark.parametrize("journal", ["wal", "delete"])
+def test_remove_refuses_locked_database(home, journal):
     from cron import store_pair
 
     db = home / "cron/runtime_state.db"
@@ -1299,6 +1300,7 @@ def test_remove_refuses_locked_database(home):
     jobs.write_text('{"jobs": []}')
     conn = sqlite3.connect(db)
     try:
+        assert conn.execute(f"PRAGMA journal_mode={journal}").fetchone()[0] == journal
         conn.execute("CREATE TABLE sample(x)")
         conn.execute("BEGIN EXCLUSIVE")
         with pytest.raises(store_pair.PairRefused):
