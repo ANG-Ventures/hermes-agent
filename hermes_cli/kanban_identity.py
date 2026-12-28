@@ -48,9 +48,10 @@ def audit_author(session_ids: Iterable[str], profile: Optional[str]) -> str:
 
 def harness_made(conn: sqlite3.Connection, task_id: str) -> bool:
     """Whether an external session created the card, by the session its ``created`` event was stamped with."""
-    row = conn.execute("SELECT actor_session_id FROM task_events WHERE task_id = ? AND kind = 'created' ORDER BY id LIMIT 1",
-                       (task_id,)).fetchone()
-    return bool(row and _harness_named(row[0]))
+    from hermes_cli.kanban_db import list_events
+
+    created = next((event for event in list_events(conn, task_id) if event.kind == "created"), None)
+    return bool(created and _harness_named(created.actor_session_id))
 
 
 def resolve_kanban_worker_chat_identity(
