@@ -25,7 +25,10 @@ _REAL_STORE_POOL = "hermes-sqlite-store"  # the SQLite store's own executor
 
 
 def _store(**repositories):
+    from hermes_constants import get_hermes_home
+    from persistence import ProfileScope
     store = types.SimpleNamespace(executor=ThreadPoolExecutor(max_workers=2, thread_name_prefix=_STORE_POOL),
+                                  scope=ProfileScope(profile_dir=get_hermes_home(), name="default"),
                                   **repositories)
     store.aio = AwaitableStore(store)
     return store

@@ -221,10 +221,12 @@ async def operation(authority, name, params, actor=None):
                 commit_local_session, authority_persistence(authority), epoch=authority.epoch, receipt=ref))
             ref = restore_local_session(authority, ref['session_id'])
         from gateway.session_authority import admission_row
+        from gateway.session_results import admission_facts
         store = authority_persistence(authority)
         receipt = await tracked_write(authority, lambda: admission_row(store.admissions.admit(
             epoch=authority.epoch, principal_id=actor.subject, session_id=ref.session_id, request_id=request_id,
-            payload={'text': params['extra_prompt'] or ''}, gate=authority.gate_refusal())[0]),
+            payload={'text': params['extra_prompt'] or ''}, gate=authority.gate_refusal(),
+            facts=admission_facts(store, {}, principal_id=actor.subject, request_id=request_id))[0]),
             then=partial(authority._admitted, ref, None), ordered=True, after=partial(authority._schedule_admitted, ref))
         return {'session_id': ref.session_id, 'admission_id': receipt.admission_id}
     if set(params) != {'session_id', 'admission_id'} or name not in {'status', 'cancel'}:

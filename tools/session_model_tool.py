@@ -22,10 +22,10 @@ routing and are refused.
 import concurrent.futures
 import contextlib
 import json
-import os
 import re
 import sys
 
+from agent import execution
 from gateway.inbound_record import LEAD
 from tools.registry import registry, tool_error
 
@@ -94,7 +94,7 @@ def _refusal() -> str | None:
         pass
     if get_session_env("HERMES_CRON_SESSION", "") == "1":
         return "session_model is not available to cron jobs: a job's model is set on the job (cronjob model field)."
-    if os.environ.get("HERMES_KANBAN_TASK"):
+    if execution.current().task_id:
         return "session_model is not available to kanban workers: the card's model routing decides the worker's model."
     if _runner() is None:
         return "session_model works only in a gateway chat session; in the CLI use /model and /reasoning."

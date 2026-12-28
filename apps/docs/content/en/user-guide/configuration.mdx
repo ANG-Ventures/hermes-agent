@@ -250,6 +250,15 @@ records:
 
 The JSON file is written in every mode, so you can switch back to `"off"` at any time.
 
+`records.turn_facts` is per profile too. It keeps one row for each turn that runs through the durable queue, in that profile's `state.db`: who caused the turn, its question and reply, when it started and ended, and the id its agent ran under. Chats that use the in-process queue (`gateway.chat_queue_in_process: true`, the default) write no rows yet:
+
+```yaml
+records:
+  turn_facts: "off"
+```
+
+`"shadow"` writes these rows and changes nothing else. `"on"` also stores who wrote each queued message, and that changes the queue: a person's message runs before waiting automation, and a session holds at most 8 waiting automation messages. A row that fails to write never stops a message or a reply.
+
 `records.executions` is separate: each profile's own `config.yaml` sets it. It chooses how Hermes decides whether the running code is a card's worker or something that worker started:
 
 ```yaml
