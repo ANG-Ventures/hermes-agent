@@ -12,8 +12,7 @@ Design (spec D-5/D-8/D-10/D-13):
   inflight row to pending; it increments attempts ONLY if a model_verdict=fault was recorded
   (an environmental/no-verdict crash does NOT burn the retry budget — D-10).
 - A row that a delete holds is inflight too, with model_verdict = held_by_delete(...). Only that
-  delete gives it back; when its lease expires the reaper removes it (one that hindsight_atomic_delete holds: sets it
-  aside as dead) and writes a ledger line.
+  delete gives it back; when its lease expires the reaper removes it and writes a ledger line.
 - Idempotency: enqueue of a duplicate idem_key is a no-op (INV-5); the WRITE path (the drain
   worker) is responsible for the exactly-once reconcile against the store by idem_key.
 - Durability: WAL mode + synchronous=NORMAL; a committed enqueue survives a process crash
@@ -31,7 +30,6 @@ import hashlib
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import sqlite3
 import time
@@ -112,29 +110,15 @@ def conclude_idem_key(user_id: str, agent_id: str, text: str, host: str = "") ->
 _DELETE = "delete:"  # how the model_verdict of a row that a delete holds starts
 
 
-def held_by_delete(ledger: Any, agent_id: str, *, atomic: bool = False) -> str:
+def held_by_delete(ledger: Any, agent_id: str) -> str:
     """The model_verdict of a row that a delete holds, with what the reaper needs if that process dies:
     the file is shared by every profile, so the reaper may be another one than the caller's."""
-    return _DELETE + json.dumps({"ledger": str(ledger), "agent_id": agent_id, **({"atomic": True} if atomic else {})})
-
-
-def _refusal(path: str, key: str, until: float) -> Path:
-    # No text or ID on disk. The deadline is the queue's lease token, not the time the reaper ran.
-    token = hashlib.sha256(f"{float(until).hex()}:{key}".encode()).hexdigest()
-    return Path(path).with_name(f"delete-refused-{token}")
-
-
-def record_refusal(path: str, key: str, until: float) -> None:
-    """SQLite could not release the hold. An empty, lease-specific file is the release instruction."""
-    try:
-        _refusal(path, key, until).touch(mode=0o600, exist_ok=False)
-    except OSError as e:
-        logger.error("cannot record a refused delete; reconcile the held save manually: %s", e)
+    return _DELETE + json.dumps({"ledger": str(ledger), "agent_id": agent_id})
 
 
 def append_ledger(path: Any, record: Dict[str, Any]) -> None:
-    """Append one JSONL record to a destructive ledger (0o600) and fsync. After a line that a full disk cut off it starts a
-    new one: joined to that fragment, the record would be unreadable, and what it charges to the hourly cap lost."""
+    """Append one JSONL record to a destructive ledger (0o600) and fsync. After a line that was cut off it starts a new one:
+    joined to that fragment, the record could not be read."""
     newfile = not os.path.exists(path)
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
     try:
@@ -143,10 +127,8 @@ def append_ledger(path: Any, record: Dict[str, Any]) -> None:
                 os.fchmod(fd, 0o600)
             except OSError:
                 pass
-        torn = os.fstat(fd).st_size and os.lseek(fd, -1, os.SEEK_END) >= 0 and os.read(fd, 1) != b"\n"
-        data = (("\n" if torn else "") + json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-        if os.write(fd, data) != len(data):
-            raise OSError("short destructive ledger write")
+        cut = os.fstat(fd).st_size and os.lseek(fd, -1, os.SEEK_END) >= 0 and os.read(fd, 1) != b"\n"
+        os.write(fd, (("\n" if cut else "") + json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -414,21 +396,18 @@ class CaptureQueue:
         this process still holds. Returns counts."""
         now = time.time() if now is None else now
         counts = {"requeued_env": 0, "requeued_fault": 0, "dead": 0, "dropped": 0}
-        consumed: List[Path] = []
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
-                "SELECT idem_key, attempts, model_verdict, leased_until FROM capture_queue "
+                "SELECT idem_key, attempts, model_verdict FROM capture_queue "
                 "WHERE status='inflight' AND leased_until IS NOT NULL AND leased_until<?",
                 (now,),
             ).fetchall()
             for r in rows:
                 if r["idem_key"] in exclude:
                     continue
-                if (r["model_verdict"] or "").startswith(_DELETE) and json.loads(r["model_verdict"][len(_DELETE):]).get("atomic"):
-                    counts[self._reap_atomic(conn, r, now, consumed)] += 1
-                elif (r["model_verdict"] or "").startswith(_DELETE):
+                if (r["model_verdict"] or "").startswith(_DELETE):
                     self._drop_held(conn, r["idem_key"], r["model_verdict"], now)
                     counts["dropped"] += 1
                 elif r["model_verdict"] == "fault":
@@ -456,11 +435,6 @@ class CaptureQueue:
                     )
                     counts["requeued_env"] += 1
             conn.execute("COMMIT")
-            for marker in consumed:  # never lose a release instruction on rollback
-                try:
-                    marker.unlink(missing_ok=True)
-                except OSError as e:
-                    logger.warning("could not remove a consumed refusal marker: %s", e)
             return counts
         except Exception:
             try:
@@ -470,24 +444,6 @@ class CaptureQueue:
             raise
         finally:
             conn.close()
-
-    def _reap_atomic(self, conn: sqlite3.Connection, row: sqlite3.Row, now: float, consumed: List[Path]) -> str:
-        """The store refused the delete (the marker): the row goes back. Otherwise the caller died before it had written down
-        an answer: neither send the only copy, which could bring the memory back, nor destroy it."""
-        key, by = row["idem_key"], json.loads(row["model_verdict"][len(_DELETE):])
-        if (marker := _refusal(self.db_path, key, row["leased_until"])).exists():
-            conn.execute("UPDATE capture_queue SET status='pending', leased_until=NULL, model_verdict=NULL WHERE idem_key=?", (key,))
-            consumed.append(marker)
-            return "requeued_env"
-        logger.error("a delete hold expired without a recorded answer; the queued save is set aside (dead)")
-        try:
-            append_ledger(by["ledger"], {"ts": now, "agent_id": by["agent_id"], "op": "delete", "mode": "id", "id": key,
-                                         "outcome": "unknown", "error": "delete hold expired: reconcile the dead save"})
-        except OSError as e:  # e.g. that profile is gone; the row must still never be sent
-            logger.error("no ledger line for the expired delete hold: %s", e)
-        conn.execute("UPDATE capture_queue SET status='dead', leased_until=NULL, updated_at=?, "
-                     "last_error='delete outcome unknown: reconcile before requeue' WHERE idem_key=?", (now, key))
-        return "dead"
 
     @staticmethod
     def _drop_held(conn: sqlite3.Connection, key: str, held: str, now: float) -> None:

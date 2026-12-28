@@ -220,7 +220,7 @@ On `backend: hindsight` (`hindsight_backend.py`):
 - **Forget and delete** drop a write of that memory, for this bank on this host, that is still queued, so it cannot come
   back, and answer "still being written" while one is being sent. A forget says so (`queued_save_dropped`, with `facts`,
   the count of live facts it hid), also when nothing was live or stored yet; `nothing_changed` means no live fact and no
-  waiting save. On the legacy path by document id it drops the save before it asks the store: in an outage the reply is a failure that says the
+  waiting save. By document id it drops the save before it asks the store: in an outage the reply is a failure that says the
   save is dropped and the stored copy is not forgotten, and it counts against the hourly cap. When only some facts of a
   document could be hidden, the outcome is `partial`, and `facts_hidden`, `facts_not_hidden` and `facts_unknown` name them;
   the same call again finishes it, `restore: true` undoes it, and it counts once. With `hindsight_curate` the restore of a
@@ -232,35 +232,31 @@ On `backend: hindsight` (`hindsight_backend.py`):
   stored text (the by-filter preview too).
   A delete by document id also takes a save that is not stored yet: from this machine's queue (`queued_save_dropped`), with
   `hindsight_curate` also from the store's own (`queued_dropped`), where a save waits some seconds after it is acknowledged. In
-  an outage the legacy path drops a waiting save as a forget does, says that a stored copy was not deleted, and counts it; not for a
+  an outage it drops a waiting save as a forget does, says that a stored copy was not deleted, and counts it; not for a
   memory that `delete_linked` added or that was confirmed in one version. "not_found" means that it is in none of these places.
   A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves
   in its archive.
-  **`hindsight_atomic_delete: true`** (off by default) replaces those legacy paths. Upgrade every worker sharing
-  the queue, including the window CLI, and enable the store's `HINDSIGHT_API_FLEET_CURATE` before the client.
-  Explicit document IDs work without `hindsight_curate`. Fact IDs and filters require it: never infer document
-  selection from two list pages. Restore and supersession are separate operations, not deletes.
-
-  The plugin first holds a save of the memory that is queued here, so no worker sends it meanwhile, then inspects one
-  snapshot and sends one keyed hide or erase to `/ext/fleet/memory-delete`. The store checks that snapshot under lock,
-  makes the change and writes its receipt in one transaction. The reply and the ledger are that receipt, plus
-  `queued_save_dropped` (the save held here was cancelled) or `queued_save_unresolved` (it could not be: it stays held, is
-  never sent, and becomes `dead` in the queue after 5 minutes). When that save was all there was, the outcome is `fail`,
-  not `not_found`. Only the delete of a whole document cancels a captured turn. A forget, or a delete of one fact,
-  waits for the turn to be sent and otherwise answers "not applied, retry". A call waits up to 30 s for a write that is on
-  its way, here or in the store, and asks again with the same key. One key takes one slot of the hourly cap, a lost
-  reply too; a definite refusal gives it back.
-
-  On a lost answer the plugin asks the same route for `action: receipt` with that key. A missing receipt is **unknown**,
-  not permission to repeat: check the store and the ledger (`operation_key` in the `pending` line) before another
-  command. When the caller dies, or the outcome stays unknown, the held save becomes `dead` with `delete outcome unknown:
-  reconcile before requeue`; it is neither sent nor destroyed. When SQLite was locked as a refused delete gave the save
-  back, a `delete-refused-*` file beside the queue tells the reaper to do it. A captured turn whose facts carry a secret
-  has its document erased by the same keyed call, archived facts included; nothing is made live first. As without the
-  switch, a turn whose erase was cut off is sent and scrubbed again. Counts cover the store's transaction, not its later
-  graph, vector or file maintenance. This does not fence new commands, other hosts or a writer past its own lease.
-  Before switching it off let holds end and reconcile `dead` saves; the document-only path then makes archived facts live
-  again before it deletes them.
+- **`hindsight_atomic_delete: true`** (off by default) replaces the paths above for forget and delete. The store makes the change
+  and keeps the record of it; the plugin keeps nothing. Set the store's `HINDSIGHT_API_FLEET_CURATE` first. Document ids work
+  without `hindsight_curate`; fact ids and filters need it.
+  - One call inspects the memory, sends one `hide` or `erase` with a key to `/ext/fleet/memory-delete`, and reports the answer.
+    The store compares what was inspected under lock and writes the change and its receipt in one transaction. A store that is
+    still writing the memory says so and changes nothing; it is asked again, with the same key, for up to 30 s per call.
+  - When the answer is lost, the receipt is looked up by that key for what is left of the 30 s. If there is none by then the
+    outcome is `unconfirmed`: nothing more is sent, now or later. Run it again; what is gone already is then "not_found".
+  - A save of the memory that waits in this machine's queue is removed first, for all ids of the call in one transaction. If that
+    cannot be done the whole call is refused and nothing is sent. **Limit:** when the store then refuses or is down, that save is
+    gone and the stored copy is not; the reply says both. Only the delete of a whole document removes a captured turn; a forget,
+    or the delete of one fact, waits for the turn to be sent.
+  - The hourly cap counts what was changed, once the answer is there, with one ledger line per id. **Limit:** calls that run at
+    the same time can go over it by their number, and an `unconfirmed` one is not counted: it is a rail, not an invariant.
+  - A cancelled call is looked at once, right before the request. After that the store decides, and the reply says what it did.
+  - **Limit:** no forget, delete or restore is held during a maintenance window or replayed after it: it is refused, run it again.
+    mem0 had no offline forget either. Saves are held as before. One that was held before this switch was turned on is set aside
+    in `hindsight-window-rejected.jsonl`.
+  - Restore and the retirement by a correction are not keyed: they change the state of each fact, as without the switch. A captured
+    turn whose facts carry a secret has its document erased by the same keyed request; the capture worker tries again by itself.
+  - It does not guard against a new command, another machine's queue, or the store's maintenance after the transaction.
 - **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's
   text, which this plugin does not scan: the store's own credential scan (mem0-selfhost-deploy) must cover it first.
 - **An outage**: automatic recall injects nothing and logs one line, `memory_search` answers "store is DOWN", saves and
@@ -631,12 +627,7 @@ Hourly caps, bulk caps and the secret check apply when a call is held, with the 
 
 `close` replays in the order the calls were made, each under the profile that made it, and keeps holding new writes until
 nothing is left, so none overtakes a held one. It stops at the first row the store does not take (exit 1, window still
-open, nothing passes that row). For an outage before sending, fix the store and retry. For **delete outcome unknown**,
-`replay` and `close` check the receipt for the first unresolved ID, even after a crash. They continue with
-only the unsent suffix if it committed, otherwise stop. `--dry-run` reports the barrier without asking the store.
-A definite refusal keeps only unfinished IDs. Never clear the mark without reconciling the ledger, held row
-and later saves; a new save can reuse the ID.
-A row the store refuses for good (HTTP 4xx) or that
+open, nothing passes that row): fix the store and run it again. A row the store refuses for good (HTTP 4xx) or that
 cannot be read goes to `hindsight-window-rejected.jsonl`, exit 1. A save keeps the date it was said. A fact from
 `memory_remember` is skipped at the replay only when the same text is already stored; the near-duplicate skip is off,
 because no reviewer is there to answer it. With `supersedes_retires`, a held correction hides the old fact at the

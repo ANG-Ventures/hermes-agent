@@ -395,7 +395,7 @@ def main(argv: Optional[List[str]] = None, *, add_fn: Optional[AddFn] = None) ->
         print(f"applied={applied} rejected={rejected} still_held={left}" + (f" stopped: {why}" if why else ""))
         for reason, n in sorted(kept.items()):
             print(f"corrections stored, old fact still live: {n} ({reason})")
-        if why and why != hindsight_hold.DELETE_UNKNOWN and hindsight_hold.active():
+        if why and hindsight_hold.active():
             print("the window is still open; run the same command again when the store answers")
         return 1 if rejected or left else 0
     if args.dry_run:

@@ -7,8 +7,8 @@ fsynced) and answer "held". Never opened, a write pays one stat() of a missing f
 ``close`` keeps the flag up until the journal is empty, so a write made during the replay queues behind the held ones.
 The replay runs each call through the provider's own code, under the profile that made it. It stops at the first row
 the store did not take: the window stays open and nothing passes that row. A row that can never land (HTTP 4xx,
-unreadable) is moved to hindsight-window-rejected.jsonl instead. An unknown delete blocks replay until reconciled:
-a later save may have reused the id.
+unreadable) is moved to hindsight-window-rejected.jsonl instead. A crash repeats at most the row it was on, which is
+harmless: a save has a fixed document id, and a forget, restore or delete that is done already changes nothing.
 """
 
 from __future__ import annotations
@@ -20,9 +20,8 @@ import os
 import re
 import time
 from collections import Counter
-from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from . import window
 from .tool_names import current_name
@@ -33,7 +32,6 @@ FLAG_NAME = "hindsight-window.flag"
 JOURNAL_NAME = "hindsight-window-journal.jsonl"
 REJECTED_NAME = "hindsight-window-rejected.jsonl"
 REPLAY_LOCK_NAME = "hindsight-window-replay.lock"
-DELETE_UNKNOWN = "delete outcome unknown: reconcile the held delete with the store and check for a later save before proceeding"
 
 
 class Rejected(Exception):
@@ -42,10 +40,6 @@ class Rejected(Exception):
 
 class NotThisProfile(Exception):
     """The profile that made the call is not set up as it was then."""
-
-
-class DeleteUnknown(Exception):
-    """The held delete may have committed. Do not replay it automatically."""
 
 
 class StoreError(Exception):
@@ -88,7 +82,7 @@ def held_ids(tool: str, agent_id: str) -> int:
         with contextlib.suppress(ValueError):
             e = json.loads(line)
             if (current_name(e["tool"]), e["agent_id"]) == (tool, agent_id) and not e["args"].get("restore"):
-                n += len(e["args"].get("memory_ids") or []) - int(bool(e.get("pending")))  # already charged in the ledger
+                n += len(e["args"].get("memory_ids") or [])
     return n
 
 
@@ -200,17 +194,8 @@ def _provider(entry: Dict[str, Any]):
     return p
 
 
-def _narrow(args, left):
-    args["memory_ids"] = left
-    for field in ("versions", "linked_to"):
-        if field in args:
-            args[field] = {k: v for k, v in args[field].items() if k in left}
-
-
-def _apply(entry: Dict[str, Any], save: Callable[[Dict[str, Any]], None]) -> str:
-    """"", or why a stored correction left the old fact live for good. Raises when the row must stay or be set aside.
-    ``save``: rewrites the row. An atomic delete counts as unknown on disk from before it is sent until its reply says
-    otherwise, so a process that dies in between leaves no row that the next close would send again."""
+def _apply(entry: Dict[str, Any]) -> str:
+    """"", or why a stored correction left the old fact live for good. Raises when the row must stay or be set aside."""
     from .capture_drain import _classify_add_error
     tool, args = current_name(entry["tool"]), entry["args"]
     errors: List[Exception] = []
@@ -221,46 +206,12 @@ def _apply(entry: Dict[str, Any], save: Callable[[Dict[str, Any]], None]) -> str
                 if not p._queued_conclude_landed(args):
                     p._land_queued_conclude(args)
                 return ""
-            once = tool in ("memory_delete", "memory_forget") and not args.get("restore") and p._deletes_atomically()
-            if entry.get("delete_unknown"):
-                if not once or not (pending := entry.get("pending")):
-                    raise DeleteUnknown
-                client = p._get_client()
-                mark = {k: pending[k] for k in ("operation_key", "action", "generation")}
-                try:
-                    receipt = client.lookup(pending["id"], mark)
-                except Exception:
-                    raise DeleteUnknown from None
-                result = client.finish(receipt, pending["document_id"], pending["lease"])
-                client.record(p, pending, client.outcome(pending["id"], "deleted" if tool == "memory_delete" else "forgotten", result))
-                args["memory_ids"] = args["memory_ids"][1:]
-                if not args["memory_ids"]:
-                    return ""
-                entry.pop("delete_unknown")
-                entry.pop("pending")
-                _narrow(args, args["memory_ids"])
-                save(entry)
-            if once:
-                def checkpoint(record, left):
-                    _narrow(args, left)
-                    entry.update(delete_unknown=True, pending=record)
-                    save(entry)
-                p._mark_operation = checkpoint
             out = p.remember(**args) if tool == "memory_remember" else json.loads(p.handle_tool_call(tool, args))
-        if out.get("delete_unknown") or (entry.get("delete_unknown") and "results" not in out):
-            raise DeleteUnknown
-        if once and out.get("error") and "results" in out:
-            _narrow(args, [r["id"] for r in out["results"] if r["outcome"] in ("fail", "skipped")])
-            entry.pop("delete_unknown", None)
-            entry.pop("pending", None)
-            save(entry)
         if (why := str(out.get("not_retired") or "")).startswith("hiding it failed"):
             raise StoreError(why)  # the correction is stored, the old fact still live: the next run hides it
         if out.get("error"):  # one per id when there are ids: a row is rejected only if every failed id was
             errors = [StoreError(r["error"]) for r in out.get("results") or [] if r.get("error")] or [
                 StoreError(out["error"])]
-    except DeleteUnknown:
-        raise
     except Exception as e:
         errors = [e]
     for e in errors:
@@ -285,10 +236,6 @@ def _why(e: Exception) -> str:
     return type(e).__name__
 
 
-def _save(rest: List[str], entry: Dict[str, Any]) -> None:
-    _rewrite(_replaying(), [json.dumps(entry, ensure_ascii=False), *rest])
-
-
 def replay() -> Tuple[int, int, int, str, Counter]:
     """(applied, rejected, still held, why it stopped or "", corrections that retired nothing by reason). Safe to run
     again, and while the window is open."""
@@ -304,19 +251,13 @@ def replay() -> Tuple[int, int, int, str, Counter]:
                 _replaying().unlink(missing_ok=True)
                 return applied, rejected, 0, "", kept
             for i, line in enumerate(rows):
-                entry: Dict[str, Any] = {}
                 try:
-                    entry = _parse(line)
-                    if why := _apply(entry, partial(_save, rows[i + 1:])):
+                    if why := _apply(_parse(line)):
                         kept[why] += 1
                     applied += 1
-                except DeleteUnknown:
-                    # Keep the whole batch and its successors behind the same barrier on the next close.
-                    _save(rows[i + 1:], {**entry, "delete_unknown": True})
-                    return applied, rejected, len(held()), DELETE_UNKNOWN, kept
                 except Rejected as e:
                     logger.error("hindsight window replay: a row was set aside in %s: %s", REJECTED_NAME, e)
-                    _append(_rejected(), line if not entry else json.dumps(entry, ensure_ascii=False))
+                    _append(_rejected(), line)
                     rejected += 1
                 except Exception as e:
                     return applied, rejected, len(held()), _why(e), kept
@@ -346,8 +287,6 @@ def dry_run() -> int:
     for line in held():
         try:
             e = _parse(line)
-            if e.get("delete_unknown"):
-                problems[DELETE_UNKNOWN] += 1
             verb = current_name(e["tool"]).removeprefix("memory_") if not e["args"].get("restore") else "restore"
             ids = len(e["args"].get("memory_ids") or []) or int(bool(e["args"].get("memory_id")))
             key = (verb, e["agent_id"], e["target"].partition("#")[2])

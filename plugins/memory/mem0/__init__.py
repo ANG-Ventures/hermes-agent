@@ -2005,6 +2005,8 @@ class Mem0MemoryProvider(MemoryProvider):
         """The reply when an open Hindsight window took this write, None when it must go to the store."""
         if not self._window_open():
             return None
+        if tool in ("memory_forget", "memory_delete") and (why := self._not_now()):   # it opened during the call
+            return {"error": why}
         from . import hindsight_hold
         return hindsight_hold.hold({
             "tool": tool, "args": args, "home": str(self._hermes_home()), "target": self._host,
@@ -3045,6 +3047,8 @@ class Mem0MemoryProvider(MemoryProvider):
             # so reaching here means "unknown tool" (never a silent enabled-looking no-op).
             if not self._destructive_enabled:
                 return tool_error(f"Unknown tool: {tool_name}")
+            if why := self._not_now():
+                return tool_error(f"{tool_name}: {why}")
             if self._recall_client and (
                     only := [i for i in self._collect_ids(args) if self._recall_client.not_in_mem0(i)]):
                 return tool_error(f"{tool_name}: {', '.join(only)} came from Hindsight and has no mem0 id, so it "
@@ -3061,6 +3065,15 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _deletes_atomically(self) -> bool:
         return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_atomic_delete", False))
+
+    def _not_now(self) -> str:
+        """Why a forget, delete or restore is refused before it starts: with ``hindsight_atomic_delete`` none is held or replayed."""
+        if not self._deletes_atomically():
+            return ""
+        if self._replay_at is not None:   # held before the switch was on; a 4xx: the replay sets it aside
+            return "refused (HTTP 409): a held forget, delete or restore is not replayed. It was NOT applied: run it again."
+        return ("the Hindsight maintenance window is open. The change was NOT applied and is not held: run it again when the "
+                "window has closed.") if self._window_open() else ""
 
     def _curates(self) -> bool:
         return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_curate", False))
@@ -3137,7 +3150,8 @@ class Mem0MemoryProvider(MemoryProvider):
             append_ledger(self._ledger_path(), record)
 
     def _velocity_count(self, op: str) -> int:
-        """Count keyed reservations less refusals, plus legacy successes, across restarts."""
+        """C8d: count trailing-hour terminal `ok` records of an op-type from the
+        DURABLE ledger (not process memory — a restart can't reset the guard)."""
         n = 0
         if self._window_open():
             from . import hindsight_hold
@@ -3146,9 +3160,8 @@ class Mem0MemoryProvider(MemoryProvider):
         if not path.exists():
             return n
         cutoff = time.time() - 3600.0
-        charged = set()
         try:
-            with open(path, "r", encoding="utf-8-sig") as fh:
+            with open(path, "rb") as fh:   # bytes: a line that was cut inside a character hides only itself
                 for line in fh:
                     line = line.strip()
                     if not line:
@@ -3157,19 +3170,13 @@ class Mem0MemoryProvider(MemoryProvider):
                         rec = json.loads(line)
                     except ValueError:
                         continue
-                    if rec.get("op") != op or rec.get("agent_id") != self._agent_id or float(rec.get("ts", 0)) < cutoff:
-                        continue
-                    if key := rec.get("operation_key"):
-                        if rec.get("refused"):
-                            charged.discard(key)
-                        elif rec.get("outcome") == "pending":
-                            charged.add(key)
-                    elif rec.get("outcome") in ("ok", "partial"):
+                    if (isinstance(rec, dict) and rec.get("op") == op and rec.get("outcome") in ("ok", "partial")
+                            and rec.get("agent_id") == self._agent_id
+                            and float(rec.get("ts", 0)) >= cutoff):
                         n += int(rec.get("rows", 1))
         except OSError:
-            if self._deletes_atomically():
-                raise
-        return n + len(charged)
+            return n
+        return n
 
     # --- C3 confirm-token mint-store: random, single-use, TTL, set-hash ------
 
@@ -3406,7 +3413,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if (held := self._hold("memory_forget", keep)) is not None:
             return json.dumps(held)
         if self._deletes_atomically():
-            return client.atomic_batch(self, "forget", ids, versions or {}, {}, forced, reason=reason)
+            return client.change_all(self, "forget", ids, versions or {}, {}, forced, reason=reason)
         results, failure = [], None
         for mid in ids:
             waited, m = {}, None
@@ -3615,7 +3622,7 @@ class Mem0MemoryProvider(MemoryProvider):
             if (answer := self._hold("memory_delete", {**keep, **forced})) is not None:
                 return json.dumps({**note, **answer})
         if self._deletes_atomically():
-            return client.atomic_batch(self, "delete", ids, confirmed, linked_to, forced, note=note)
+            return client.change_all(self, "delete", ids, confirmed, linked_to, forced, note=note)
         results, failure, stored = [], None, None
         limits = self._delete_limits(client)
         for mid in ids:
@@ -3858,7 +3865,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if (held := self._hold("memory_delete", {"memory_ids": ids, **({"versions": versions} if versions else {}), **forced})) is not None:
             return json.dumps(held)
         if self._deletes_atomically():
-            return client.atomic_batch(self, "delete", ids, versions, {}, forced, mode="filter")
+            return client.change_all(self, "delete", ids, versions, {}, forced, mode="filter")
         results, failure = [], None
         limits = self._delete_limits(client)
         for mid in ids:

@@ -4,7 +4,6 @@ Each store is a real local HTTP server, so an outage is a genuine ECONNREFUSED a
 about "no calls" counts requests that reached a socket. Drains are driven by hand.
 """
 
-import errno
 import http.server
 import json
 import logging
@@ -152,9 +151,13 @@ class _Hindsight(_Fake):
 
     def keyed(self, body):
         mid, action, key = body["id"], body["action"], body.get("operation_key")
+        if action != "inspect" and not key:
+            return 400, {"detail": "operation_key required"}
         if action == "receipt" or key in self.receipts:
             return 200, self.receipts.get(key, {"pending": True})
         one = self.facts.get(mid[5:]) if mid.startswith("fact:") else None
+        if mid.startswith("fact:") and not one:
+            return 404, {"detail": "Memory unit not found"}
         doc = one["document_id"] if one else mid
         units = [one] if one else [f for f in self.facts.values() if f["document_id"] == doc]
         original = self.docs.get(doc, {}).get("content", "")
@@ -1596,27 +1599,6 @@ def test_a_queued_write_is_back_when_the_store_says_that_nothing_was_deleted(sto
     assert {out["results"][0].get("queued_save_dropped"), _ledger(stores[2])[-1].get("queued_save_dropped")} == said
 
 
-@pytest.mark.parametrize("failure", [OSError(errno.EHOSTUNREACH, "No route to host"),
-                                     OSError(errno.ENETUNREACH, "Network is unreachable"),
-                                     socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")])
-def test_atomic_delete_cannot_connect_keeps_the_only_copy(stores, make, monkeypatch, failure):
-    _, hs, _ = stores
-    p = make("hindsight", hindsight_atomic_delete=True)
-    pipe = p._get_capture_pipeline()
-    assert pipe.enqueue_conclude("d", {"text": "pending"})
-    connect = socket.create_connection
-
-    def unreachable(*args, **kwargs):
-        if pipe._queue.counts()["inflight"]:
-            raise failure
-        return connect(*args, **kwargs)
-
-    monkeypatch.setattr(socket, "create_connection", unreachable)
-    out = _call(p, "memory_delete", memory_id="d")
-    assert not hs.docs and pipe._queue.counts()["pending"] == 1
-    assert "was NOT applied" in out["error"] and "queued_save_dropped" not in out["results"][0]
-
-
 def test_a_read_only_client_takes_no_queued_write_out(stores, make):
     _, hs, _ = stores
     hs.retain({"document_id": "d", "content": "text"})
@@ -1643,30 +1625,20 @@ def test_a_delete_waits_for_the_turn_this_machine_is_sending(stores, make, quick
     done.join()
 
 
-@pytest.mark.parametrize("curate,answer,atomic", [(True, 502, False), (True, 502, True), (True, None, True),
-                                                  (False, None, True), (False, 503, True), (False, 200, True)])
-def test_a_delete_without_an_answer_does_not_leave_a_write_that_revives_it(stores, make, monkeypatch, curate, answer, atomic):
+def test_a_delete_without_an_answer_does_not_leave_a_write_that_revives_it(stores, make, monkeypatch):
     _, hs, _ = stores
-    p = make("hindsight", hindsight_curate=curate, hindsight_atomic_delete=atomic)
+    p = make("hindsight", hindsight_curate=True)
     hs.stop()
     _call(p, "memory_conclude", conclusion="the NAS is at .10")
     hs.start()
     _call(p, "memory_conclude", conclusion="the NAS is at .10")
     (doc,), real = hs.docs, hs.handle
 
-    def lost_reply(method, path, *a):
-        result = real(method, path, *a)
-        return (answer, None if answer == 200 else {}) if path == "/ext/fleet/memory-delete" and a[0].get("action") != "inspect" else result
-    monkeypatch.setattr(hs, "handle", lost_reply)
-    out = _call(p, "memory_delete", memory_id=doc)
-    assert "may NOT have been applied" in out["error"]
-    assert not hs.docs
-    if atomic:
-        assert out["delete_unknown"] and not out["results"][0].get("queued_save_dropped")
-        assert "check" in out["error"].lower() and "Re-issue" not in out["error"]
-        assert "unknown" in _ledger(stores[2])[-1]["error"]
-    else:
-        assert out["results"][0]["queued_save_dropped"]
+    def applied_then_502(method, path, *a):
+        answer = real(method, path, *a)
+        return (502, {}) if path == "/ext/fleet/memory-delete" else answer
+    monkeypatch.setattr(hs, "handle", applied_then_502)
+    assert "may NOT have been applied" in _call(p, "memory_delete", memory_id=doc)["error"]
     monkeypatch.setattr(hs, "handle", real)
     _drain(p._get_capture_pipeline())
     assert hs.docs == {}

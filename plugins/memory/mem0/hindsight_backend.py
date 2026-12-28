@@ -30,7 +30,7 @@ from tools.context import is_interrupted
 from . import (_FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only,
                register_credential_redaction_value)
 from .capture_pipeline import default_queue_path
-from .capture_queue import KIND_CONCLUDE, conclude_idem_key, held_by_delete, record_refusal
+from .capture_queue import KIND_CONCLUDE, conclude_idem_key, held_by_delete
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +55,7 @@ _DELETE_CALL_S = 300.0  # one tool call starts no delete after this; the tools a
 _QUEUED_HERE = "queued on this machine"   # the state of a save that no worker has sent to the store yet
 _HOLD_S = 300.0         # the queue drops the write that a delete held when no answer came in this time; longer than any one request to the store
 _DELETE_ROUTE = "/ext/fleet/memory-delete"
+_UNCONFIRMED = "Not confirmed: the store did not say whether this was done. Nothing more will be sent. Run it again."
 _FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fleet_curate.py's own form)
 
 
@@ -142,11 +143,8 @@ class Busy(NotApplied):
         super().__init__("not applied, retry: this memory is still being written")
 
 
-class DeleteUnknown(RuntimeError):
-    """A delete may have committed. A blind retry could remove a later save. The queue's
-    hold, the tools' replies and the maintenance replay read ``delete_unknown``."""
-
-    delete_unknown = True
+class Unconfirmed(RuntimeError):
+    """The one keyed request may have been applied, and its receipt was not there within the call's wait."""
 
 
 class RecallBreaker:
@@ -243,6 +241,8 @@ class HindsightClient(_DirectRestMem0Client):
         except urllib.error.HTTPError as e:
             if e.code == 404 and missing_ok and self._object_missing(e):
                 return None
+            if e.code == 404 and path == _DELETE_ROUTE and self._object_missing(e):
+                raise FactGone from None
             if e.code == 409 and (why := {"live": KeptLive, "changed": Changed}.get(self._answer(e).get("reason"))):
                 raise why(str(self._answer(e).get("saves") or ""), doc) from None
             if e.code == 409 and busy_ok:   # /ext/fleet/memory-delete: a worker is writing it, nothing was changed
@@ -455,202 +455,187 @@ class HindsightClient(_DirectRestMem0Client):
     def _saved_text(self, doc: str) -> str:
         return str((self._request("GET", self._doc_path(doc), missing_ok=True) or {}).get("original_text") or "")
 
-    # ---- hindsight_atomic_delete: one keyed change, made by the store in one transaction ----
-    def _curation(self, mid, action, **fields):
-        return self._request("POST", _DELETE_ROUTE, doc=mid, body={"bank_id": self.bank, "id": mid, "action": action, **fields})
-
-    def inspect(self, mid):
-        if mid.startswith(_FACT) and not self._curate:
-            raise NotApplied("not applied: a document id cannot use the fact prefix")
-        snap = self._curation(mid, "inspect")
-        if (not snap.get("generation") or not snap.get("document_id") or type(snap.get("stored")) is not bool
-                or type(snap.get("hard")) is not bool):
-            raise NotApplied("incomplete inspection")
-        return snap
+    # ---- hindsight_atomic_delete: the store makes the change and keeps the truth about it; nothing of it is kept here ----
+    def _curation(self, mid, action, timeout=30.0, **fields):
+        return self._request("POST", _DELETE_ROUTE, doc=mid, timeout=timeout,
+                             body={"bank_id": self.bank, "id": mid, "action": action, **fields})
 
     @staticmethod
-    def _mark(snap, action, key=""):
-        return dict(operation_key=key or str(uuid.uuid4()), generation=snap["generation"], action=action)
+    def _wait(limits, began, pause) -> bool:
+        """Charge the time since ``began`` and one pause to the call's wait. False, without a pause: that is more than is left."""
+        limits["wait"] -= time.monotonic() - began + pause
+        if limits["wait"] <= 0:
+            return False
+        time.sleep(pause)
+        return True
 
-    @staticmethod
-    def _checked(answer, mark):
-        if (not isinstance(answer, dict) or any(answer.get(k) != v for k, v in mark.items())
-                or any(type(answer.get(k)) is not int or answer[k] < 0 for k in ("facts", "queued_dropped"))
-                or any(type(answer.get(k)) is not bool for k in ("stored", "erased"))):
-            raise DeleteUnknown("delete outcome unknown: missing receipt")
-        return {**mark, **{k: answer[k] for k in ("facts", "queued_dropped", "stored", "erased")}}
+    def _until_free(self, step, limits):
+        """``step()``, again while it is ``Busy``, which means that it changed nothing."""
+        pause = _DELETE_POLL_S
+        while True:
+            began = time.monotonic()
+            try:
+                return step()
+            except Busy:
+                if not self._wait(limits, began, pause):
+                    raise
+            pause = min(pause * 2, 4.0)
 
-    def lookup(self, mid, mark):
+    def change(self, mid, action, limits, doc="", **terms) -> dict:
+        """Inspect, send one keyed ``hide`` or ``erase``, return its receipt. ``doc``: the document the caller took ``mid`` to be of."""
+        self._require_writable()
+        key = str(uuid.uuid4())   # one for the call, however often a busy store is asked
+        return self._until_free(lambda: self._change_once(mid, action, key, limits, doc, dict(terms)), limits)
+
+    def _change_once(self, mid, action, key, limits, doc, terms) -> dict:
         try:
-            return self._checked(self._curation(mid, "receipt", operation_key=mark["operation_key"]), mark)
+            snap = self._curation(mid, "inspect")
         except Exception as e:
-            raise DeleteUnknown("delete outcome unknown: no matching receipt") from e
-
-    def send_once(self, mid, mark, **terms):
+            if getattr(e, "rejected", False) or getattr(e, "not_applied", False):
+                raise
+            raise NotApplied(f"not applied: {str(e)[:100]}") from e
+        if not isinstance(snap, dict) or not snap.get("generation") or not snap.get("document_id"):
+            raise NotApplied("not applied: incomplete inspection")
+        if doc and snap["document_id"] != doc:
+            raise Changed
+        if snap.get("hard"):
+            action = "erase"
+        if action == "erase":
+            terms.pop("reason", None)
+        mark, began = {"operation_key": key, "generation": snap["generation"], "action": action}, time.monotonic()
+        if is_interrupted():   # the only look: once the request is sent, the store decides
+            raise NotApplied("not applied: the call was stopped")
         try:
-            return self._checked(self._curation(mid, **mark, **terms), mark)
+            if receipt := self._receipt(self._curation(mid, **mark, **terms), mark):
+                return receipt
         except Exception as e:
             if getattr(e, "rejected", False) or getattr(e, "not_applied", False):
                 raise
             if isinstance(getattr(e.__cause__, "reason", None), (ConnectionRefusedError, socket.gaierror)):
                 raise NotApplied("not applied: no connection to the store") from e
-            return self.lookup(mid, mark)
-
-    def atomic(self, mid, action, reserve, limits, **terms):
-        """One change under one key. ``Busy`` changed nothing: wait for that write as ``delete`` does, then inspect anew and
-        send the same key. A held call (``limits["resend"]`` false) is not sent twice in one replay: the next one does."""
-        self._require_writable()
-        key, pause, sent = str(uuid.uuid4()), _DELETE_POLL_S, []
-
-        def once(mark, *rest):
-            reserve(mark, *rest)
-            sent.append(mark)
-        while True:
-            if is_interrupted():   # the caller was already told that the call is cancelled
-                raise NotApplied("not applied: the call was stopped")
-            began = time.monotonic()
+        while True:   # no answer to go by: only the receipt can say, and nothing is sent again
             try:
-                return self._atomic_now(mid, action, key, once, **terms)
-            except Busy:
-                if limits["wait"] <= 0 or sent and not limits["resend"]:
-                    raise
-            time.sleep(min(pause, max(limits["wait"], _DELETE_POLL_S)))
-            pause = min(pause * 2, 4.0)   # each try that is sent writes a ledger line
-            limits["wait"] -= time.monotonic() - began
-
-    def _atomic_now(self, mid, action, key, reserve, **terms):
-        """A fact's owner lookup is routing only. Its snapshot is taken after fencing delivery. Only the delete of a whole
-        document may cancel a captured turn: for a forget, or one fact of it, the turn is sent first."""
-        doc, fact = mid, self._is_fact(mid)
-        if fact:
-            if not (found := self._fact(mid)):
-                raise FactGone
-            doc = found["document_id"]
-        shown = terms.get("version") or terms.get("linked")   # then a queued write is not what was shown
-        if shown and self.has_queued(doc):
-            raise (KeptLive if terms.get("linked") else Changed)(_QUEUED_HERE, doc)
-        held = 0.0 if shown else self._hold_queued(doc, erase=action == "erase" and not fact)
-        if held is None:
-            raise Busy
-        try:
-            snap = self.inspect(mid)
-            if snap["document_id"] != doc:
-                raise Changed()
-            if action == "hide" and snap["hard"]:
-                action = "erase"
-            if is_interrupted():
-                raise NotApplied("not applied: the call was stopped")
-            mark = self._mark(snap, action, key)
-            reserve(mark, doc, held)
-            if action != "hide":
-                terms.pop("reason", None)
-            result = self.send_once(mid, mark, **terms)
-        except DeleteUnknown:
-            raise   # the held save stays out; the reaper sets it aside
-        except Exception:
-            self._release(doc, held, keep=True)
-            raise
-        return self.finish(result, doc, held)
-
-    def _release(self, doc: str, until: float, *, keep: bool) -> bool:
-        """Put the held save back, or cancel it. False: that could not be done, and the save stays held, never sent."""
-        if not until:
-            return False
-        try:
-            return bool(self._on_queue(doc, ("UPDATE capture_queue SET status='pending', leased_until=NULL, model_verdict=NULL" if keep
-                                             else "DELETE FROM capture_queue")
-                                       + " WHERE idem_key=:doc AND status='inflight' AND leased_until=:until RETURNING 1", until=until))
-        except sqlite3.Error as e:
-            logger.error("hindsight: the queued write that a delete held stays held until its lease ends: %s", e)
-            if keep:   # SQLite may still be locked: tell the reaper beside it, for this exact lease
-                record_refusal(default_queue_path(), doc, until)
-            return False
-
-    def finish(self, result, doc, held):
-        """The store's receipt, and beside it what became of the save that was held here."""
-        if held:
-            result["queued_save_dropped" if self._release(doc, held, keep=False) else "queued_save_unresolved"] = True
-        return result
-
-    def atomic_batch(self, provider, op, ids, versions, links, forced, *, mode="id", reason="", note=None):
-        from . import window
-        from . import _write_failure_text
-        success = "deleted" if op == "delete" else "forgotten"
-        rows, info = [], dict(note or {})
-        held_call = provider._replay_at is not None
-        limits = {**self.delete_limits(), "resend": not held_call}
-        for index, mid in enumerate(ids):
-            entry = {"op": op, "mode": mode, "id": mid, **forced}
-            if mid in links:
-                entry["linked_to"] = links[mid]
-
-            def reserve(mark, doc, held):
-                with window._journal_lock(provider._ledger_path().with_suffix(".lock")):
-                    # A held call was counted when it was held, a second try of this key at its first.
-                    if (not held_call and "operation_key" not in entry
-                            and provider._velocity_count(op) >= provider._destructive_cfg[f"max_{op}_per_hour"]):
-                        raise NotApplied("velocity exceeded")
-                    if time.monotonic() >= limits["until"]:
-                        raise NotApplied("call ran out of time")
-                    entry.update(**mark, document_id=doc, lease=held)
-                    try:
-                        provider._ledger_append({**entry, "outcome": "pending"})
-                        if held_call:
-                            provider._mark_operation(entry, ids[index:])
-                    except OSError as e:
-                        raise NotApplied("not applied: it could not be written down first") from e
-
-            try:
-                terms = provider._terms(mid, versions, links)
-                result = self.atomic(mid, "erase" if op == "delete" else "hide", reserve, limits,
-                                     reason=(reason or "superseded").replace("\n", " ")[:120], **terms)
-                row = self.outcome(mid, success, result)
-                if row["outcome"] == "fail":
-                    info["error"] = row["error"]
-            except FactGone:
-                row = {"id": mid, "outcome": "not_found"}
-            except KeptLive as e:
-                row = {"id": mid, "outcome": "kept_live", "note": str(e), "refused": True}
+                left = limits["wait"] - (time.monotonic() - began)
+                if receipt := self._receipt(self._curation(mid, "receipt", timeout=max(2.0, left), operation_key=key), mark):
+                    return receipt
             except Exception as e:
-                unknown = isinstance(e, DeleteUnknown)
-                why = ("The change may NOT have been applied. Check what is stored and reconcile the receipt before retrying."
-                       if unknown else _write_failure_text(e) if "operation_key" in entry else "The change was NOT applied.")
-                row = {"id": mid, "outcome": "fail", "error": str(e)[:getattr(e, "shown", 120)],
-                       **({"delete_unknown": True} if unknown else {"refused": True})}
-                info.update(error=why, **({"delete_unknown": True} if unknown else {}))
-            if mid in links:
-                row["linked_to"] = links[mid]
-            self.record(provider, entry, row)
+                logger.warning("hindsight: a receipt could not be read: %s", type(e).__name__)
+            if not self._wait(limits, began, _DELETE_POLL_S):
+                raise Unconfirmed(key)
+            began = time.monotonic()
+
+    @staticmethod
+    def _receipt(answer, mark) -> Optional[dict]:
+        """What the change did, when ``answer`` is the receipt of ``mark``."""
+        kinds = {"facts": int, "queued_dropped": int, "stored": bool, "erased": bool}
+        if not isinstance(answer, dict) or any(answer.get(k) != v for k, v in mark.items()) or any(
+                type(answer.get(k)) is not kind for k, kind in kinds.items()):
+            return None
+        return {"operation_key": mark["operation_key"], **{k: answer[k] for k in kinds}}
+
+    def _cancel_queued(self, docs: Dict[str, bool]) -> set:
+        """Take the saves of these documents that wait on this machine out of the queue: all in one transaction, or none and an
+        exception. ``docs``: document -> whether a captured turn may go too. Returns the documents that had one."""
+        if not docs or not os.path.exists(path := default_queue_path()):
+            return set()
+        self._require_writable()   # the queue holds other profiles' saves too
+        conn, dropped = sqlite3.connect(path, timeout=30.0, isolation_level=None), set()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for doc, turns in docs.items():
+                row = conn.execute("SELECT status, kind " + self._QUEUED + "status IN ('pending','inflight')",
+                                   {"doc": doc, "target": self._target}).fetchone()   # idem_key is the primary key
+                if row and (row[0] != "pending" or not turns and row[1] != KIND_CONCLUDE):
+                    raise Busy   # it is being sent, or it is a turn that holds more than what goes
+                if row:
+                    conn.execute("DELETE FROM capture_queue WHERE idem_key=?", (doc,))
+                    dropped.add(doc)
+            conn.execute("COMMIT")
+            return dropped
+        finally:
+            conn.close()   # rolls back what was not committed
+
+    def _document(self, mid) -> Optional[str]:
+        """The document an id is of; None for a fact that is gone."""
+        if str(mid).startswith(_FACT) and not self._curate:
+            raise NotApplied("not applied: a document id cannot use the fact prefix")
+        return (self._fact(mid) or {}).get("document_id") if self._is_fact(mid) else mid
+
+    def change_all(self, provider, op, ids, versions, links, forced, *, mode="id", reason="", note=None) -> str:
+        """The tool's reply to a forget or delete of ``ids``. It stops at the first id that fails."""
+        success = {"delete": "deleted", "forget": "forgotten"}[op]
+        limits, rows, failure, docs, dropped = self.delete_limits(), [], None, {}, set()
+        terms = {mid: provider._terms(mid, versions, links) for mid in ids}
+        try:   # before anything is sent
+            docs = {mid: self._document(mid) for mid in ids}
+            free: Dict[str, bool] = {}
+            for mid, doc in docs.items():
+                if doc and not terms[mid]:   # else a save that waits is not what was shown: it stays, and the change is refused
+                    free[doc] = free.get(doc, False) or op == "delete" and doc == mid   # a turn goes with its whole document only
+            dropped = self._until_free(lambda: self._cancel_queued(free), limits)
+        except Exception as e:
+            failure = e if getattr(e, "not_applied", False) else NotApplied(f"not applied: {str(e)[:100]}")
+        for mid in ids:
+            doc, row = docs.get(mid), {"id": mid, **({"linked_to": links[mid]} if mid in links else {})}
+            if doc in dropped:
+                dropped.discard(doc)
+                row["queued_save_dropped"] = True
+            if failure and rows:
+                row["outcome"] = "skipped"
+            else:
+                failure = self._change_row(row, doc, op, success, limits, failure, terms[mid], reason)
             rows.append(row)
-            if row["outcome"] == "fail":
-                rows.extend({"id": i, "outcome": "skipped"} for i in ids[index + 1:])
-                break
+            if row["outcome"] != "skipped" or "queued_save_dropped" in row:
+                self._note(provider, {"op": op, "mode": mode, **forced, **({"document_id": doc} if doc and doc != mid else {}), **row}, success)
+        info = dict(note or {})
+        if failure:
+            row = next(r for r in rows if "error" in r and r["outcome"] in ("fail", "unconfirmed"))
+            why = row["error"].removeprefix("not applied").lstrip(",: ")
+            info["error"] = (("A save of it that waited on this machine is dropped. " if "queued_save_dropped" in row else "")
+                             + (_UNCONFIRMED if row["outcome"] == "unconfirmed" else f"The change was NOT applied: {why}"))
+        else:
+            provider._record_success()
         if links or "linked" in info:
             info.update(linked_deleted=sum(r["outcome"] == success and r["id"] in links for r in rows),
                         linked_kept=sum(r["outcome"] == "kept_live" for r in rows))
-        if op == "delete":
-            info["irreversible"] = True
-        if "error" not in info:
-            provider._record_success()
-        return json.dumps({"tool": f"memory_{op}", "mode": mode, "results": rows,
+        return json.dumps({"tool": f"memory_{op}", "mode": mode, "results": rows, **({"irreversible": True} if op == "delete" else {}),
                            success: sum(r["outcome"] == success for r in rows), **info})
 
-    @staticmethod
-    def outcome(mid, success, receipt):
-        if receipt["facts"] or receipt["erased"] or receipt["queued_dropped"] or receipt.get("queued_save_dropped"):
-            return {"id": mid, "outcome": success, **receipt}
-        if receipt.get("queued_save_unresolved"):
-            return {"id": mid, "outcome": "fail", **receipt, "error": "The store had nothing to change. A save of this memory that is "
-                    "queued on this machine could not be cancelled: it is held and will not be sent, and is set aside when the hold ends."}
-        return {"id": mid, "outcome": "nothing_changed" if receipt["stored"] else "not_found", **receipt}
+    def _change_row(self, row, doc, op, success, limits, failure, terms, reason) -> Optional[Exception]:
+        """Fill in one id's result. Returns what ends the call, or None."""
+        try:
+            if failure:
+                raise failure
+            if doc is None:
+                raise FactGone
+            if terms and self.has_queued(doc):
+                raise (KeptLive if terms.get("linked") else Changed)(_QUEUED_HERE, doc)
+            if time.monotonic() >= limits["until"]:
+                raise NotApplied("not applied: this call ran out of time")
+            row.update(self.change(row["id"], "erase" if op == "delete" else "hide", limits, doc,
+                                   reason=(reason or "superseded").replace("\n", " ")[:120], **terms))
+            changed = any(row.get(k) for k in ("facts", "erased", "queued_dropped", "queued_save_dropped"))
+            row["outcome"] = success if changed else "nothing_changed" if row["stored"] else "not_found"
+        except FactGone as e:
+            row.update(outcome="not_found", error=str(e))
+        except KeptLive as e:
+            row.update(outcome="kept_live", note=str(e))
+        except Unconfirmed as e:
+            row.update(outcome="unconfirmed", operation_key=str(e), error=_UNCONFIRMED)
+            return e
+        except Exception as e:
+            row.update(outcome="fail", error=str(e)[:getattr(e, "shown", 120)])
+            return e
+        return None
 
     @staticmethod
-    def record(provider, entry, row):
-        ok = row["outcome"] in ("deleted", "forgotten")
+    def _note(provider, row, success) -> None:
+        """One ledger line, once the outcome is known. ``ok`` and ``partial`` (only the save here went) count against the hourly cap."""
+        outcome = "ok" if row["outcome"] == success else "partial" if "queued_save_dropped" in row else row["outcome"]
         try:
-            provider._ledger_append({**entry, **row, "rows": int(ok), "outcome": "ok" if ok else row["outcome"]})
-        except OSError:
-            logger.error("hindsight: missing terminal ledger line; reconcile the pending operation")
+            provider._ledger_append({**row, "rows": int(outcome in ("ok", "partial")), "outcome": outcome})
+        except OSError as e:
+            logger.error("hindsight: no ledger line for a %s: %s", row["op"], e)
 
     def document_exists(self, doc: str) -> bool:
         return self._request("GET", self._doc_path(doc), missing_ok=True) is not None
@@ -699,12 +684,11 @@ class HindsightClient(_DirectRestMem0Client):
         """Forget, restore, or erase a scrubbed secret: the only updates the plugin makes."""
         meta = metadata or {}
         if self._atomic_delete and meta.get("forgotten") is True and not meta.get("capture_scrubbed"):
-            raise NotApplied("use the fenced forget tool")
+            raise NotApplied("not applied: change_all does this")
         if self._atomic_delete and meta.get("capture_scrubbed"):
             if meta.get("forgotten") is False:
                 raise NotApplied("not applied: cannot restore a scrubbed secret")
-            # The capture worker, whose own lease keeps the turn from being sent: a plain erase, no hold.
-            self.send_once(memory_id, self._mark(self.inspect(memory_id), "erase"))
+            self.change(memory_id, "erase", {"wait": 0.0})   # the capture worker: it has the turn, and tries again by itself
             return {}
         if meta.get("capture_scrubbed"):
             # Invalidating would keep the secret in the archive and in the document's own text.
@@ -779,7 +763,7 @@ class HindsightClient(_DirectRestMem0Client):
         """``version``: the one that was confirmed; the store refuses another (Changed). ``linked``: nobody named this memory, it
         was found as a replaced one; the store refuses it when it is live (KeptLive)."""
         if self._atomic_delete:
-            raise NotApplied("use the fenced delete tool")
+            raise NotApplied("not applied: change_all does this")
         if self._curate:
             fact = self._fact(memory_id) if self._is_fact(memory_id) else None
             if self._is_fact(memory_id) and not fact:
@@ -855,7 +839,7 @@ class HindsightClient(_DirectRestMem0Client):
         if not os.path.exists(path := default_queue_path()):
             return 0.0
         from hermes_constants import get_hermes_home
-        mark = held_by_delete(get_hermes_home() / "mem0-destructive-ledger.jsonl", self._agent_id, atomic=self._atomic_delete)
+        mark = held_by_delete(get_hermes_home() / "mem0-destructive-ledger.jsonl", self._agent_id)
         conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
         until = time.time() + _HOLD_S
         try:
