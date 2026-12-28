@@ -63,6 +63,16 @@ def test_a_standing_policy_needs_its_message(stores, make):
     assert doc["content"] == cited and doc["metadata"][owner_rule.SOURCE_KEY] == MSG
 
 
+def test_a_save_that_waits_for_a_decision_is_not_a_rule(stores, make):
+    _, hs, _ = stores
+    p = make("hindsight")
+    waits = "The NAS move waits for Ace's final decision."
+    assert _call(p, "mem0_conclude", conclusion=waits)["result"] == "Fact stored."
+    assert "Nothing was stored" in _call(p, "mem0_conclude", conclusion="Ace's standing rule is that the NAS stays put.")["error"]
+    (doc,) = hs.docs.values()
+    assert doc["content"] == waits and owner_rule.SOURCE_KEY not in doc["metadata"]
+
+
 def test_a_replayed_fact_is_stored(stores, make):
     """It was accepted before the check, and nobody is left to add an id."""
     p = make("hindsight")
@@ -171,7 +181,7 @@ def test_a_correction_may_copy_the_labelled_line(stores, make, label, learned):
     assert out["retired"] == {"id": "old", "facts": 1}
 
 
-# hermes-home's self-test cases at 02ce4f8d320e, less the mem0 id one: a card and a memory judge a sentence alike.
+# hermes-home's self-test cases at b985c05e5547, less the mem0 id one: a card and a memory judge a sentence alike.
 @pytest.mark.parametrize("text, uncited", [
     ("Ace said ship it", 1),
     ("Ace said ship it (Discord msg 1568681380928295105)", 0),
@@ -188,6 +198,12 @@ def test_a_correction_may_copy_the_labelled_line(stores, make, label, learned):
     ("Ace's standing ruling is that the voice system has priority", 1),
     ("Ace's standing ruling is that the voice system has priority (Discord msg 1568681380928295105)", 0),
     ("my standing policy is ALR by default; Apollo's standing policy; the standing policy", 0),
+    ("Wait for Ace's final decision before deploying.", 0),
+    ("it needs Ace's call; pending **Ace's** ruling; without _Ace's_ rule; she waits for\nAce's decision", 0),
+    ("we did not wait: Ace's final decision was to ship", 1),
+    ("it needs a fix; Ace ruled that it waits", 1),
+    ("We implemented Ace's ruling\nas policy across the fleet.\nDiscord 1586311889003217016 documents the fallback.", 1),
+    ("We implemented Ace's\nstanding worker-lane policy.", 1),
     ("see \"Ace's standing-policy.md\" and `Ace's standing policy.md`", 0),
     ("Ace's standing desk has a new motor; that is Ace's to rule", 0),
     ("Ace approved option B (Telegram msg 3944)", 0),
