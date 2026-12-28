@@ -287,6 +287,15 @@ def test_a_text_the_store_has_with_and_without_a_stamp_is_not_proven(rig, stored
     assert r.ids() == [None] * 3
 
 
+def test_a_repeat_older_than_the_rows_nearest_the_end_still_counts(rig):
+    """65 newer rows lie between the first "ok" and the end, more than the 64 the binding read before."""
+    between = [row(None, f"old {i}", "assistant" if i % 2 else "user") for i in range(64)]
+    r = rig().start().send([row(None, "ok"), *between, row(None, "ok"), row("k", "known", "assistant")]).start()
+    live = [row("u", "ok"), row("k", "known", "assistant")]
+    r.engine._bind_stored_rows(live, live, 2)
+    assert "u" not in r.ids()
+
+
 def test_a_prompt_stored_with_a_stamp_is_bound_when_it_is_the_only_one(rig):
     r = rig().start("content").send(without_ids([row(None, "first"), row(None, "yes", "assistant"), row(None, STAMPED)]))
     live = [row("q", "proceed")]
@@ -375,6 +384,17 @@ def test_a_summary_with_a_new_message_merged_in_is_stored(rig, summaries):
     for _ in range(2):
         r.start(**COMPACT).send([merged, *out[1:]])
     assert len(r.query("SELECT 1 FROM messages WHERE content LIKE '%please keep this%'")) == 1
+
+
+def test_a_message_merged_into_a_note_is_stored_when_text_decides(rig):
+    """The session has a row without an id, so the resume goes by text. The note's id must not hide the new words."""
+    r = rig().start().send([row(None, "old"), row("a", "answer", "assistant")])
+    reconcile.host_uid.record_emitted(r.engine._store, SID, "e", "note")
+    note = row("e", "<relevant-memories>note</relevant-memories>\n\nkeep this")
+    record_absorbed_message(note, row("new", "keep this"))
+    for _ in range(2):
+        r.start().send([note])
+    assert len(r.query("SELECT 1 FROM messages WHERE content LIKE '%keep this%'")) == 1
 
 
 def test_a_stub_for_a_missing_tool_result_is_a_note(rig, summaries):
@@ -477,6 +497,32 @@ def test_text_looks_only_between_the_rows_known_by_id(rig):
     r = rig().start().send([row(None, "ok"), row("k", "known", "assistant"), row(None, "ok"), row("e", "end", "assistant"),
                             row(None, "ok")])
     assert mapped(r, [row("k", "[shortened]", "assistant"), row("u", "ok"), row("e", "end", "assistant")]) == [2, 3, 4]
+
+
+@pytest.mark.parametrize("stored, live, want", [("xax", "ax", [2, 3]), ("yxxy", "xy", [2, 4]), ("xyxy", "xy", [1, 2]),
+                                                ("xaxb", "axb", [2, 3, 4]), ("xa", "ax", [2, 1])])
+def test_of_two_copies_of_an_id_the_one_in_order_is_mapped(rig, stored, live, want):
+    r = rig().start()
+    for name in stored:  # past the ingest, which would not store an id twice
+        r.engine._store.append(SID, row(name, name))
+    assert r.ids() == [*stored]
+    assert mapped(r, [row(name, name) for name in live]) == want
+
+
+def test_a_new_row_does_not_take_the_place_of_an_older_one_with_its_text(rig):
+    """The last "ok" is new: the only stored one after "end" is another message's. The first has a stored row."""
+    r = rig().start().send([row("k", "start"), row(None, "ok"), row("e", "end", "assistant"), row("foreign", "ok")])
+    live = [row("k", "start"), row("legacy", "ok"), row("e", "end", "assistant"), row("new", "ok")]
+    assert mapped(r, live) == [1, 2, 3, None]
+
+
+def test_an_id_merged_into_a_row_is_not_the_id_of_that_row(rig):
+    def both(own, other):
+        merged = row(own, f"{own}\n\n{other}")
+        record_absorbed_message(merged, row(other, other))
+        return merged
+    r = rig().start().send([both("a", "b")])
+    assert mapped(r, [both("b", "a")]) == [None] and mapped(r, [both("a", "b")]) == [1]
 
 
 def test_a_merged_row_stored_only_in_parts_is_not_mapped_to_one_of_them(rig):

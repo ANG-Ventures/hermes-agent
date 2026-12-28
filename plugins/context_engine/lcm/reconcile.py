@@ -1181,16 +1181,20 @@ class ReconcileMixin(host_uid.HostUidMixin):
         return row
 
     def _is_emitted_row(self: LCMEngine, msg: Dict[str, Any]) -> bool:
-        """Whether the engine wrote the row into the live context itself, by its id. False says nothing: only mode
-        ``uid`` lists them, and rows from before that are known by their wording."""
-        return bool(emitted := getattr(self, "_emitted_uids", None)) and msg.get("message_uid") in emitted
+        """Whether the engine wrote the whole row into the live context itself, by its id: a row the host merged a
+        message into holds that person's words too. False says nothing: only mode ``uid`` lists them, and rows from
+        before that are known by their wording."""
+        return (bool(emitted := getattr(self, "_emitted_uids", None)) and msg.get("message_uid") in emitted
+                and not msg.get("_absorbed_message_uids"))
 
     def _is_left_out_of_the_store(self: LCMEngine, msg: Dict[str, Any], known: dict[str, host_uid.Known]) -> bool:
         """A row the engine wrote into the live context itself, or one the ignore patterns drop. The host gives it an
         id like any other, and the store never gets that id. An engine row the host merged a new message into is not
         left out: it holds that person's words."""
-        engine_row = self._is_replayed_context_scaffold_message(msg) or self._is_preserved_todo_context_message(msg)
-        return (engine_row and all(uid in known for uid in host_uid.uids_of(msg)[1:])) or self._is_ignored_row(msg)
+        own, *merged = host_uid.uids_of(msg) or [""]
+        engine_row = (own in known and known[own].via == "emitted" or self._is_replayed_context_scaffold_message(msg)
+                      or self._is_preserved_todo_context_message(msg))
+        return (engine_row and all(uid in known for uid in merged)) or self._is_ignored_row(msg)
 
     def _is_ignored_row(self: LCMEngine, msg: Dict[str, Any]) -> bool:
         text = text_content_for_pattern_matching(msg.get("content")) or ""
@@ -1771,12 +1775,16 @@ class ReconcileMixin(host_uid.HostUidMixin):
         if rows is not None:
             messages = [msg for msg in messages if id(msg) in rows.undecided]
             candidates = rows.left_for_text(candidates)
-        active_identity_counts: dict[tuple[Any, ...], int] = {}
+
+        def group(msg: Dict[str, Any]) -> tuple[tuple[Any, ...], Any]:
+            """Messages that compete for the same stored rows: one text, and one place between the rows known by id."""
+            return self._message_replay_identity(msg), rows and rows.span(id(msg))
+
+        active_groups: dict[tuple[Any, ...], list[Dict[str, Any]]] = {}
         for msg in messages:
-            identity = self._message_replay_identity(msg)
-            active_identity_counts[identity] = active_identity_counts.get(identity, 0) + 1
-        stored_identity_counts: dict[tuple[Any, ...], int] = {}
-        stored_cleanup_identity_counts: dict[tuple[Any, ...], int] = {}
+            active_groups.setdefault(group(msg), []).append(msg)
+        stored_identity_places: dict[tuple[Any, ...], list[int]] = {}
+        stored_cleanup_identity_places: dict[tuple[Any, ...], list[int]] = {}
         # Capture each candidate's identity (and its cleanup variant) here - both
         # are already computed for the counts below, so this adds no work. The
         # match-probe loops reuse them instead of recomputing
@@ -1794,7 +1802,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
         # candidates so it never outgrows the live backlog.
         previous_stored_cache = getattr(self, "_stored_row_identity_cache", None) or {}
         next_stored_cache: dict[int, tuple[tuple[Any, ...], tuple[Any, ...], Optional[tuple[Any, ...]]]] = {}
-        for stored in candidates:
+        for place, stored in enumerate(candidates):
             identity, cleanup_identity = self._cached_stored_row_identities(
                 stored,
                 previous_stored_cache,
@@ -1802,11 +1810,9 @@ class ReconcileMixin(host_uid.HostUidMixin):
             )
             stored_identities.append(identity)
             stored_cleanup_identities.append(cleanup_identity)
-            stored_identity_counts[identity] = stored_identity_counts.get(identity, 0) + 1
+            stored_identity_places.setdefault(identity, []).append(place)
             if cleanup_identity is not None:
-                stored_cleanup_identity_counts[cleanup_identity] = (
-                    stored_cleanup_identity_counts.get(cleanup_identity, 0) + 1
-                )
+                stored_cleanup_identity_places.setdefault(cleanup_identity, []).append(place)
         self._stored_row_identity_cache = next_stored_cache
 
         # Lazily memoize raw-placeholder identities: only the placeholder-ref
@@ -1827,29 +1833,27 @@ class ReconcileMixin(host_uid.HostUidMixin):
             "_generated_ignored_active_replay_placeholder_message_ids",
             set(),
         )
-        for identity, active_count in active_identity_counts.items():
-            wanted_cleanup_identity = self._active_cleanup_replay_identity(identity)
-            stored_exact = stored_identity_counts.get(identity, 0)
-            stored_cleanup = 0
-            if wanted_cleanup_identity is not None:
-                stored_cleanup = stored_cleanup_identity_counts.get(wanted_cleanup_identity, 0)
-            stored_available = max(stored_exact, stored_cleanup)
-            if active_count > stored_available:
-                surplus_count = active_count - stored_available
-                for msg in messages:
-                    if surplus_count <= 0:
-                        break
-                    if id(msg) not in generated_placeholder_message_ids:
-                        continue
-                    if self._message_replay_identity(msg) != identity:
-                        continue
-                    generated_surplus_skip_message_ids.add(id(msg))
-                    surplus_count -= 1
-                if surplus_count > 0:
-                    active_surplus_skips[identity] = surplus_count
 
         def allowed(msg: Dict[str, Any], probe_idx: int) -> bool:
             return rows is None or rows.may_be(id(msg), candidates[probe_idx]["store_id"])
+
+        for key, members in active_groups.items():
+            wanted_cleanup_identity = self._active_cleanup_replay_identity(key[0])
+            stored_available = max(
+                sum(any(allowed(msg, place) for msg in members) for place in places)
+                for places in (stored_identity_places.get(key[0], ()),
+                               stored_cleanup_identity_places.get(wanted_cleanup_identity or (), ()))
+            )
+            surplus_count = len(members) - stored_available
+            for msg in members:
+                if surplus_count <= 0:
+                    break
+                if id(msg) not in generated_placeholder_message_ids:
+                    continue
+                generated_surplus_skip_message_ids.add(id(msg))
+                surplus_count -= 1
+            if surplus_count > 0:
+                active_surplus_skips[key] = surplus_count
 
         def find_raw_placeholder_match_index(
             msg: Dict[str, Any],
@@ -1904,12 +1908,11 @@ class ReconcileMixin(host_uid.HostUidMixin):
                         matched_message_ids.add(id(remaining_msg))
                         probe_idx = raw_match_idx + 1
                         continue
-                message_identity = self._message_replay_identity(remaining_msg)
                 if id(remaining_msg) in generated_surplus_skip_message_ids:
                     continue
-                surplus = local_surplus_skips.get(message_identity, 0)
+                surplus = local_surplus_skips.get(key := group(remaining_msg), 0)
                 if surplus > 0:
-                    local_surplus_skips[message_identity] = surplus - 1
+                    local_surplus_skips[key] = surplus - 1
                     continue
                 match_idx = find_message_match_index(remaining_msg, probe_idx)
                 if match_idx is None:
@@ -1959,12 +1962,11 @@ class ReconcileMixin(host_uid.HostUidMixin):
                         probe_idx -= 1
                 if id(msg) in ids_by_message_id:
                     continue
-            message_identity = self._message_replay_identity(msg)
             if id(msg) in generated_surplus_skip_message_ids:
                 continue
-            surplus = active_surplus_skips.get(message_identity, 0)
+            surplus = active_surplus_skips.get(key := group(msg), 0)
             if surplus > 0:
-                active_surplus_skips[message_identity] = surplus - 1
+                active_surplus_skips[key] = surplus - 1
                 continue
             match_idx = find_message_match_index(msg, store_idx)
             if match_idx is not None:
