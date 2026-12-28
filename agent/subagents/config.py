@@ -536,6 +536,7 @@ def _name_owns_endpoint(asked: str, named: dict) -> bool:
     A provider whose address an env var can set owns none: its plugin may read the variable into the declared default
     at import (``router``), and that default outlives the variable, so a mirror cannot be told from the default."""
     from hermes_cli.auth import PROVIDER_REGISTRY  # health: allow PLC0415 -- keep model_tools startup lazy
+    from hermes_cli.auth_constants import OAUTH_BASE_URL_ENV_VARS  # health: allow PLC0415 -- same
     from hermes_constants import OPENROUTER_BASE_URL  # health: allow PLC0415 -- same
     name = asked.strip().lower()
     if name in ("auto", _RUNTIME_PROVIDER_CUSTOM) or name != (named["provider"] or "").strip().lower():
@@ -545,7 +546,7 @@ def _name_owns_endpoint(asked: str, named: dict) -> bool:
     if name not in PROVIDER_REGISTRY:
         return True
     row = PROVIDER_REGISTRY[name]
-    return (not row.base_url_env_var and bool(row.inference_base_url)
+    return (not row.base_url_env_var and name not in OAUTH_BASE_URL_ENV_VARS and bool(row.inference_base_url)
             and _resolver_kept_endpoint(named, row.inference_base_url))
 
 
