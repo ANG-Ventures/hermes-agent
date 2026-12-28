@@ -59,6 +59,15 @@ def same_base_url_origin(a: str, b: str) -> bool:
     return bool(origin[1]) and origin == base_url_origin(b)
 
 
+def is_unrouted_base_url(base_url) -> bool:
+    """True for the refusal address ``http://127.0.0.1:1/unrouted-<lane>``: what a lane provider plugin
+    resolves to while it has no address, so a request is refused here instead of reaching the vendor default.
+
+    It describes one moment, not a route: never save it and never reuse it. Resolve the provider again instead.
+    """
+    return str(base_url or "").strip().lower().startswith("http://127.0.0.1:1/unrouted-")
+
+
 def base_url_host_matches(base_url: str, domain: str) -> bool:
     """True when the base URL's hostname is ``domain`` or a subdomain.
 

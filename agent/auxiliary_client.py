@@ -146,7 +146,7 @@ from agent.auxiliary_unavailable import (
     AuxiliaryClientUnavailable, clear_nous_credential_failure, missing_provider_credentials_message,
     nous_credential_failure_detail, record_nous_credential_failure)
 from hermes_constants import OPENROUTER_BASE_URL, hermes_home_key
-from utils import base_url_host_matches, base_url_hostname, base_url_origin, base_url_path, env_float, is_truthy_value
+from utils import base_url_host_matches, base_url_hostname, base_url_origin, base_url_path, env_float, is_truthy_value, is_unrouted_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -6532,7 +6532,7 @@ def _get_cached_client(
         # next probe dies in _compat_model() on stub attribute access, so check_fns flip to
         # False and vision tools vanish for the process lifetime (#87654).
         return client, model or default_model
-    if client is not None:
+    if client is not None and not is_unrouted_base_url(getattr(client, "base_url", "")):  # else it outlives the outage
         with _client_cache_lock:
             if cache_key not in _client_cache:
                 # FIFO safety-belt eviction. Do NOT close evicted clients: another caller may be
@@ -8572,22 +8572,18 @@ def _aux_recovery_ladder(
     resp, first_err = yield from _ladder_credential_rungs(first_err, route, kwargs, client_is_nous, repairs)
     if first_err is None:
         return resp
-    resp = yield from _ladder_provider_fallback(first_err, route, rung_spent=bool(repairs))
-    if resp is not None:
-        return resp
-    # Connection/timeout errors poison the cached client (closed transport, half-read
-    # stream); evict so the next aux call rebuilds a fresh one.
-    # Reached only when no fallback answered, so the next auxiliary call rebuilds a fresh
-    # client instead of reusing the dead one. ``first_err`` is the narrowed error from the
-    # rungs above, not necessarily the original one. See issue #23432.
-    # Mirror the sync path: drop poisoned clients on connection/timeout so the next aux call rebuilds. See
-    # issue #23432.
+    # Connection/timeout errors poison the cached client (closed transport, half-read stream, or an address its
+    # provider has since replaced): evict it so the next aux call rebuilds a fresh one (#23432). Before the fallback,
+    # not after it: a fallback that answers every time kept the dead client for the life of the process (t_c448fc53).
     if first_err.verdict.error_context.get("transport"):
         try:
             _evict_cached_client_instance(client)
         except Exception:
             logger.debug("Auxiliary%s: cache eviction after connection error failed",
                          tag, exc_info=True)
+    resp = yield from _ladder_provider_fallback(first_err, route, rung_spent=bool(repairs))
+    if resp is not None:
+        return resp
     # The narrowed error is the actionable one (e.g. a 404 "requires credits" from the
     # retry after a healed 401), so surface it rather than the original.
     _note_relay_auxiliary_error(first_err.error, first_err)
