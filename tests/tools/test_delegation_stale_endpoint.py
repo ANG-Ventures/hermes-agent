@@ -5,10 +5,12 @@ resolved it correctly. Every default-route unit compared the two, died with 0 AP
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,7 +21,6 @@ from agent.subagents.config import _name_owns_endpoint, _resolve_delegation_cred
 from tests.integration.test_boomerang_parent_routing_http import endpoints
 from tools.delegate_tool_routing import persist_task_route, recover_route_parent
 from hermes_cli.auth import PROVIDER_REGISTRY
-from hermes_cli.auth_constants import OAUTH_BASE_URL_ENV_VARS
 
 DRIVER = Path(__file__).parent / "fixtures" / "delegation_unit_stale_endpoint.py"
 STALE = "http://127.0.0.1:1/unrouted-lane"
@@ -158,11 +159,34 @@ def test_a_mirror_a_plugin_read_into_its_own_default_stays_pinned(provider, env,
     assert recover_route_parent(SimpleNamespace(base_url="", api_key=None), route, credential_ref=ref).base_url == default
 
 
-@pytest.mark.parametrize("provider", sorted(OAUTH_BASE_URL_ENV_VARS))
-def test_an_oauth_provider_with_a_url_variable_does_not_own_its_default(provider):
-    """Their resolvers read the variable themselves, so the registry row does not declare it."""
+@pytest.mark.parametrize("provider", sorted(n for n, row in PROVIDER_REGISTRY.items() if row.auth_type != "api_key"))
+def test_a_provider_without_an_api_key_row_does_not_own_its_default(provider):
+    """Their resolvers read a URL variable in code, so the registry row does not declare it."""
     default = PROVIDER_REGISTRY[provider].inference_base_url
     assert not _name_owns_endpoint(provider, {"provider": provider, "api_mode": "chat_completions", "base_url": default})
+
+
+@pytest.mark.parametrize("provider,env,default,moved", [
+    ("xai-oauth", "HERMES_XAI_BASE_URL", "https://cli-chat-proxy.grok.com/v1", "https://api.x.ai/v1"),
+    ("xai-oauth", "XAI_BASE_URL", "https://cli-chat-proxy.grok.com/v1", "https://api.x.ai/v1"),
+    ("openai-codex", "HERMES_CODEX_BASE_URL", "https://chatgpt.com/backend-api/codex", "https://gw.example/codex"),
+    ("openrouter", "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1", "https://gw.example/v1")])
+def test_an_override_set_after_the_dispatch_does_not_move_the_unit(provider, env, default, moved, monkeypatch):
+    """Dispatched on the default, so the record must still name it for the unit to see the change."""
+    for name in ("HERMES_XAI_BASE_URL", "XAI_BASE_URL", "HERMES_CODEX_BASE_URL", "OPENROUTER_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    home = Path(os.environ["HERMES_HOME"])
+    (home / "config.yaml").write_text(f"model:\n  provider: {provider}\n  default: m\n")
+    if provider != "openrouter":
+        claims = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + 86400}).encode()).decode().rstrip("=")
+        tokens = {"access_token": f"e30.{claims}.sig", "refresh_token": "unit-test"}
+        (home / "auth.json").write_text(json.dumps({"version": 1, "providers": {provider: {"tokens": tokens}}}))
+    route, ref = _record({"provider": provider, "model": "m"})
+    assert recover_route_parent(SimpleNamespace(base_url="", api_key=None), route, credential_ref=ref).base_url == default
+    monkeypatch.setenv(env, moved)
+    with pytest.raises(ValueError, match=f"dispatched on {default}, .* is now {moved}"):
+        recover_route_parent(None, route, credential_ref=ref)
 
 
 @pytest.mark.parametrize("provider", ["auto", "custom"])
