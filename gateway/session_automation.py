@@ -155,6 +155,9 @@ def _waiting_completion(authority, evt, event):
     from gateway.session_authority import admission_row
     queued = [row for row in authority_persistence(authority).admissions.list(session_id=_route_owner(authority, entry))
               if row.status == 'queued']
+    if any(row.author_kind for row in queued):  # as the store's own check: a person's later prompt runs before it anyway
+        from persistence.authority.admissions import claim_order
+        queued.sort(key=lambda row: claim_order(intent=row.intent, author_kind=row.author_kind, rank=row.rank, seq=row.seq))
     process = str(evt.get('session_id') or '')
     skip = []
     while queued and _queued_tick(queued[-1], process, entry.session_key):

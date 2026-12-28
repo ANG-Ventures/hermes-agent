@@ -182,6 +182,22 @@ async def test_whoever_waits_on_a_wake_a_newer_one_replaced_is_told(tmp_path, mo
         authority.runner.session_store.close_all_db_handles()
 
 
+@pytest.mark.asyncio
+async def test_results_fold_behind_a_person_who_wrote_between_them(tmp_path, monkeypatch, durable_chat_queue):
+    from tests.gateway.test_completion_fold import _discord_session
+    _switch(tmp_path, 'on')
+    authority, human, complete, queued = await _discord_session(tmp_path, monkeypatch)
+    try:
+        await complete('proc_a')
+        await human('queued follow-up')
+        await complete('proc_b')
+        rows = queued()
+        assert [row.author_kind for row in rows] == ['person', 'person', 'wake']
+        assert all(f'{name} finished' in rows[-1].payload['text'] for name in ('proc_a', 'proc_b'))
+    finally:
+        authority.persistence.close()
+
+
 def test_a_retry_is_not_refused_for_queued_wakes(tmp_path, monkeypatch):
     from gateway import session_authorities, slash_commands_session
     from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX
