@@ -5,6 +5,7 @@ from gateway import kanban_home_route, kanban_owner_wake
 from hermes_cli import conversations, kanban_db as kb, kanban_home_index as index
 from tests.gateway.test_conversation_writer import _discord, _open, _settled
 from tests.gateway.test_kanban_owner_wake import env as wake_env
+from tests.hermes_cli.test_kanban_coordinator import hosts
 from tests.hermes_cli.test_kanban_home_lineage import lineage
 from tests.hermes_cli import kanban_records_board as rec
 from tests.hermes_cli.test_kanban_card_home_columns import card, home, home_of, stored
@@ -161,3 +162,55 @@ def test_resumed_comment_reaches_original_chat(wake_env):
     assert asyncio.run(kanban_owner_wake.tick(wake_env["runner"], now=1000.0, state=state)) == 1
     text = _one_turn(wake_env, wake_env["adapter"].handled)
     assert "foreign note" in text and "owner note" not in text
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("remote", [False, True])
+def test_idle_slash_shared_transcript(hosts, remote):
+    from tests.hermes_cli.test_kanban_coordinator import _board_on_b_stale_copy_on_a
+    from tests.gateway.test_kanban_dispatch_pause_chat import _runner, _send
+    from tests.hermes_cli.test_kanban_card_home_columns import chat, key
+
+    _board_on_b_stale_copy_on_a(hosts)
+    rec.switch(hosts("b"), conversations="on", card_homes="on")
+    chat("A", "s-chat")
+    with kb.connect_closing() as conn:
+        tid = card(conn, "s-chat")
+    chat("B", "s-chat")
+    if remote:
+        hosts("a")
+    runner = _runner(None)
+    for name in ("B", "A"):
+        runner._session_key_for_source = lambda source, route=key(name): route
+        reply = _send(runner, "/kanban --board default list --home --json")
+        assert (tid in reply) == (name == "A"), reply
+        reply = _send(runner, f"/kanban block {tid} --kind needs_input 'Need: x. Why: y. How to reply: z.'")
+        assert ("refused block" in reply) == (name == "B"), reply
+        hosts("b")
+        with kb.connect_closing() as conn:
+            assert (kb.get_task(conn, tid).status == "blocked") == (name == "A"), reply
+        if remote:
+            hosts("a")
+
+
+def test_page_recorded_route_survives_shared_session(home, monkeypatch):
+    from gateway import kanban_watchers as watchers
+    from tests.gateway.test_kanban_needs_input_pager import CHAN, ORIGIN
+    from tests.hermes_cli.test_kanban_card_home_columns import chat
+
+    rec.switch(home, conversations="on", card_homes="off")
+    with kb.connect_closing() as conn:
+        tid = card(conn, "shared", priority=1, body=ORIGIN)
+        assert kb.block_task(conn, tid, reason="which option?", kind="needs_input")
+        assert kb.needs_input_page_candidates(conn)[0]["channel"] == CHAN
+        rec.switch(home, conversations="on", card_homes="on")
+        assert not kb.needs_input_page_candidates(conn)
+        chat(CHAN, "shared")
+        kb._kbn.record_home(conn, tid)
+        chat("222222222222222222", "shared")
+        item, = kb.needs_input_page_candidates(conn)
+    sent = []
+    monkeypatch.setattr(watchers, "_alert_notify_script", lambda: "unused")
+    monkeypatch.setattr(watchers, "_notify_send", lambda script, msg, args, **kw: sent.append((args, kw["profile"])) or True)
+    assert watchers._send_needs_input_page("default", item)
+    assert sent == [(["--target", CHAN], "default")]

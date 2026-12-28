@@ -1443,7 +1443,7 @@ class _NeedsInputPager(_GuardStuckNotifier):
                 continue
             gkey = (str(board), _needs_input_reason_text(item),
                     str(item.get("channel") or ""), str(item.get("session_id") or ""),
-                    last is not None)
+                    item.get("recorded_profile", ""), last is not None)
             groups.setdefault(gkey, []).append((board, item, key))
         for gkey, members in groups.items():
             if time.monotonic() >= deadline:
@@ -1562,7 +1562,10 @@ def _send_needs_input_page(board: str, item: dict, still_waiting: bool = False) 
     alerts_ch, logs_ch = _needs_input_channels()
     from gateway.kanban_watchers_home import session_home_target
 
-    if channel is None:
+    if "recorded_profile" in item:
+        # A shared session cannot identify the receiving bot or chat.
+        profile = item["recorded_profile"] or "default"
+    elif channel is None:
         target = session_home_target(item.get("session_id"))
         if target is not None:
             channel, profile = target

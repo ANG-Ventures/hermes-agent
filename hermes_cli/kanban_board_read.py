@@ -20,30 +20,6 @@ _COMPLETED_KEY = ("CASE WHEN typeof(completed_at) IN ('integer', 'real') THEN co
                   "ELSE CAST(strftime('%s', completed_at) AS INTEGER) END")
 
 
-def recorded_homes(conn: sqlite3.Connection, card_ids: list[str], viewer_filter: tuple[str, list[str]]):
-    """Channel labels and ownership for the visible page, resolving each recorded chat once."""
-    recorded, matches = {}, set()
-    from hermes_cli import conversations
-
-    clause, params = viewer_filter
-    chats = {}
-    for tid, cid, mine in conn.execute(
-        f"SELECT id, home_conversation_id, {clause} FROM tasks WHERE id IN ({_placeholders(card_ids)})",
-        [*params, *card_ids],
-    ):
-        if mine:
-            matches.add(tid)
-        if cid:
-            if cid not in chats:
-                try:
-                    chats[cid] = conversations.get(cid)
-                except conversations.ConversationStoreUnavailable:
-                    chats[cid] = None
-            chat = chats[cid]
-            recorded[tid] = (chat.platform, chat.chat_id) if chat else None
-    return recorded, matches
-
-
 def board_tasks(
     conn: sqlite3.Connection, *, equals: dict[str, Optional[str]], include_archived: bool, q: str,
     home: Optional[str], viewer_home: frozenset[str], worker_created: set[str], done_limit: int,

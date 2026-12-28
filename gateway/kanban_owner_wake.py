@@ -1219,9 +1219,10 @@ def read_card(kb: Any, board: str, task_id: str) -> Optional[dict]:
     try:
         from hermes_cli import kanban_db_notify
 
-        extra = ", home_conversation_id" if kanban_db_notify.homes_mode() == "on" else ""
-        row = conn.execute(f"SELECT session_id, body, title, status{extra} FROM tasks WHERE id = ?",
+        row = conn.execute("SELECT session_id, body, title, status FROM tasks WHERE id = ?",
                            (task_id,)).fetchone()
+        if row and kanban_db_notify.homes_mode() == "on":
+            return {**dict(row), **kanban_db_notify.inherited_home(conn, task_id)}
     finally:
         conn.close()
     return dict(row) if row else None

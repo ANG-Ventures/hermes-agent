@@ -6,7 +6,7 @@ every board.  Opening ~78 board databases on the turn path costs 1.5-2.8 s on
 a loaded host (t_11f2cf60), so the turn path reads this ONE index instead and
 the cost moves to writers.
 
-Layout: ``<kanban_home>/kanban/home_index.db``::
+Layout: ``<kanban_home>/kanban/home_index_v2.db``::
 
     cards(board, task_id, session_id, status, title, home_kind, home_conversation_id, last_comment,
           last_activity, ev, updated_at)     -- PK (board, task_id)
@@ -55,7 +55,8 @@ from typing import Any, Iterable, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
-INDEX_FILENAME = "home_index.db"
+# Version the disposable projection rather than altering a live reader’s schema.
+INDEX_FILENAME = "home_index_v2.db"
 # A writer never waits longer than this for the index's own lock.
 WRITE_BUSY_MS = 250
 
@@ -70,6 +71,8 @@ CREATE TABLE IF NOT EXISTS cards (
     session_id    TEXT NOT NULL,
     status        TEXT NOT NULL,
     title         TEXT,
+    home_kind     TEXT,
+    home_conversation_id TEXT,
     last_comment  TEXT,
     last_activity INTEGER,
     ev            INTEGER NOT NULL DEFAULT 0,
@@ -89,6 +92,7 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS homes (
     session_id TEXT PRIMARY KEY,
     ids        TEXT NOT NULL,
+    conversation_id TEXT,
     updated_at REAL NOT NULL
 );
 """
@@ -195,10 +199,6 @@ def _open_rw(path: Path) -> sqlite3.Connection:
     conn.execute(f"PRAGMA busy_timeout = {WRITE_BUSY_MS}")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(_SCHEMA)
-    for table, column in (("cards", "home_kind"), ("cards", "home_conversation_id"), ("homes", "conversation_id")):
-        if column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_cards_chat ON cards(home_conversation_id, status)")
     return conn
 
 

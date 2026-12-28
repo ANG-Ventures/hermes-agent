@@ -4472,6 +4472,43 @@ def home_filter(lineage: Iterable[str], *, callers: Optional[Iterable[str]] = No
             [*chats, *legacy])
 
 
+def recorded_creator_session(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    row = conn.execute("SELECT creator_session_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return row[0] if row else None
+
+
+def recorded_card_chat(board: str, task_id: str) -> Optional[str]:
+    """Read the recorded chat at delivery time, including any rehome."""
+    from contextlib import closing
+
+    with closing(connect_readonly(board=board)) as conn:
+        return _kbn.inherited_home(conn, task_id).get("home_conversation_id")
+
+
+def recorded_homes(conn: sqlite3.Connection, card_ids: list[str], viewer_filter: tuple[str, list[str]]):
+    """Channel labels and ownership for the visible page, resolving each recorded chat once."""
+    recorded, matches = {}, set()
+    from hermes_cli import conversations
+
+    clause, params = viewer_filter
+    chats = {}
+    for tid, cid, mine in conn.execute(
+        f"SELECT id, home_conversation_id, {clause} FROM tasks WHERE id IN ({','.join('?' * len(card_ids))})",
+        [*params, *card_ids],
+    ):
+        if mine:
+            matches.add(tid)
+        if cid:
+            if cid not in chats:
+                try:
+                    chats[cid] = conversations.get(cid)
+                except conversations.ConversationStoreUnavailable:
+                    chats[cid] = None
+            chat = chats[cid]
+            recorded[tid] = (chat.platform, chat.chat_id) if chat else None
+    return recorded, matches
+
+
 def typed_home_match(conn: sqlite3.Connection, task_id: str, callers: Sequence[str], *,
                      actor: Optional[MutationActor] = None) -> Optional[bool]:
     """True/False for a recorded home; None delegates to the caller's legacy rule."""
@@ -5724,7 +5761,7 @@ def needs_input_page_candidates(
         priority = int(row["priority"] or 0)
         sid = row["session_id"]
         if typed:
-            from gateway.kanban_watchers_home import session_home_target
+            from gateway.kanban_watchers_home import recorded_target, session_home_target
             from hermes_cli import conversations
 
             cid = _kbn.inherited_home(conn, row["id"]).get("home_conversation_id")
@@ -5734,7 +5771,9 @@ def needs_input_page_candidates(
                 except conversations.ConversationStoreUnavailable:
                     continue  # retry the page rather than send to a resumed session elsewhere
                 sid = chat.current_session_id if chat else None
-            target = session_home_target(sid)
+                target = recorded_target(chat)
+            else:
+                target = session_home_target(sid)
             channel = target[0] if target else None
         else:
             channel = origin_discord_channel(row["body"])
@@ -5770,7 +5809,8 @@ def needs_input_page_candidates(
             "priority": priority,
             "kind": row["block_kind"],
             "reason": reason or "(no reason given)",
-            "channel": None if typed else channel,
+            "channel": channel,
+            **({"recorded_profile": target[1] if target else None} if typed and cid else {}),
             "session_id": sid,
         })
     return out

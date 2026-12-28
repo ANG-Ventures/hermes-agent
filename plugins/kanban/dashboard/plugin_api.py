@@ -523,7 +523,7 @@ def get_board(
         run_start_map = kanban_db.current_run_started_ats(conn, [t.id for t in tasks])
         recorded = {}
         if kbn.homes_mode() == "on":
-            recorded, matches = kbr.recorded_homes(conn, card_ids, viewer_filter)
+            recorded, matches = kanban_db.recorded_homes(conn, card_ids, viewer_filter)
         else:
             matches = {t.id for t in tasks if t.session_id and t.session_id in viewer_home}
         origins = _session_channel_origins({t.session_id for t in tasks if t.session_id and t.id not in recorded})

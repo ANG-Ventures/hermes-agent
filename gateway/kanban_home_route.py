@@ -163,11 +163,9 @@ class HomeCache:
         if kanban_db_notify.homes_mode() == "on":
             # A merge or backfill does not change the session stamp. Don't reuse a cached route.
             import sqlite3
-            from contextlib import closing
 
             try:
-                with closing(kb.connect_readonly(board=board)) as conn:
-                    cid = kanban_db_notify.inherited_home(conn, task_id).get("home_conversation_id")
+                cid = kb.recorded_card_chat(board, task_id)
                 if cid:
                     chat = recorded_chat(cid)
                     row = chat_row(chat) if chat else None
