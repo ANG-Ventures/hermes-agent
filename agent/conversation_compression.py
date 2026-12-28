@@ -68,7 +68,7 @@ from agent.memory_provider import PRE_COMPRESS_CHECKPOINT_API_VERSION
 from agent.notice_text import NoticeKind, NoticeText
 from storage_user_copy import error_type_name
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_request_tokens_rough
-from agent.session_persistence import origin_parts, record_origin_parts, replace_context_note, settle_origin_spans, stamp_engine_summaries
+from agent.session_persistence import origin_parts, record_origin_parts, replace_context_note, settle_origin_spans
 from agent.session_activity import ActivityProvenance, compaction_persists_session_activity, normalize_activity_provenance
 from agent.usage_anchor import set_usage_anchor
 from process_identity import holder_namespace_token
@@ -3246,7 +3246,6 @@ def _run_summary_dispatch(
 
 def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
     """Strip stale todo snapshots from ``compressed`` and fold the live one in (in place)."""
-    stamp_engine_summaries(compressed)
     todo_snapshot = agent._todo_store.format_for_injection()
     # Non-empty store (even all done) is authoritative: drop the old snapshot. A
     # truly empty store may be un-rehydrated post-compaction: keep the snapshot.

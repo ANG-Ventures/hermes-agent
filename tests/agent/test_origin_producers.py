@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -305,19 +306,24 @@ def test_the_row_kept_when_nothing_a_person_wrote_is_left():
     assert _parts(target) == [("human", "go on"), ("context_note", "the task list")] and ORIGIN not in target
 
 
-def test_the_context_engines_own_summary_row_is_a_summary(tmp_path):
-    """By the mark the engine puts on it (``_lcm_summary``), never by its words."""
-    from agent.conversation_compression import _fold_todo_snapshot
-
-    messages = _bulk_messages()
+def test_the_context_engines_own_rows_say_what_they_are(tmp_path):
+    """By the kind the engine records for a row it writes, never by its words."""
+    engine, messages = _lcm_engine(tmp_path), _bulk_messages()
     pasted = {"role": "user", "content": "[Recent Summary (d0, node 1)]\npasted by a person"}
-    compressed = _lcm_engine(tmp_path).compress([*messages, pasted], current_tokens=count_messages_tokens(messages))
-    joined = {"role": "user", "content": "s\n\nand a question", "_lcm_summary": True, ABSORBED_MESSAGE_UIDS: ["a" * 32]}
-    rows = [*compressed, {"role": "assistant", "content": "x"}, joined]
-    _fold_todo_snapshot(SimpleNamespace(_todo_store=TodoStore(), _repair_message_sequence=lambda rows: None), rows)
+    compressed = engine.compress([*messages, pasted], current_tokens=count_messages_tokens(messages))
     [summary] = [row for row in compressed if row.get("_lcm_summary") is True]
-    assert summary["role"] == "user" and summary[ORIGIN] == "summary"
-    assert [row for row in rows if ORIGIN in row] == [summary]
+    assert summary["role"] == "user" and [row for row in compressed if ORIGIN in row] == [summary]
+    assert summary[ORIGIN] == "summary"
+    for kind in ("objective", "note"):
+        assert engine._emit_row({"role": "user", "content": "x"}, kind)[ORIGIN] == "context_note"
+    assert ORIGIN not in engine._emit_row({"role": "tool", "content": "x"}, "note")
+
+
+def test_a_refresh_of_the_vendored_engine_is_told_about_its_origins():
+    from plugins.context_engine.lcm import compaction
+
+    record = (Path(compaction.__file__).parent / "VENDORED_FROM.txt").read_text(encoding="utf-8")
+    assert "CompactionMixin._emit_row" in record and f"tests/agent/{Path(__file__).name}" in record
 
 
 # ── joined rows, live and stored ──

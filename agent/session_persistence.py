@@ -10,7 +10,6 @@ from contextvars import ContextVar
 
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from agent.compaction_stats import _LCM_SUMMARY_TAG
 from agent.context_compressor import (
     COMPRESSED_SUMMARY_METADATA_KEY, _DB_PERSISTED_MARKER, ContextCompressor,
     _strip_persistence_markers, drop_shadowed_checkpoints,
@@ -210,16 +209,6 @@ def replace_context_note(row: dict, kept: Any, content: Any, note: Optional[str]
     if note or parts is not None:
         record_origin_parts(row, parts)
         settle_origin_spans([row])
-
-
-def stamp_engine_summaries(rows: List[Any]) -> None:
-    """The summary rows a context engine marks as its own (``_lcm_summary``), by that mark. A marked row other text
-    was joined to since is left alone: its spans, or the wording check, say who wrote what."""
-    for row in rows:
-        if (isinstance(row, dict) and row.get("role") == "user" and row.get(_LCM_SUMMARY_TAG) is True
-                and not row.get(ABSORBED_MESSAGE_UIDS) and MERGED_TURN_PREFIX not in row
-                and ORIGIN_SPANS not in (row.get("display_metadata") or {})):
-            stamp_origin(row, "summary")
 
 
 # The agent whose turn runs in this context.
