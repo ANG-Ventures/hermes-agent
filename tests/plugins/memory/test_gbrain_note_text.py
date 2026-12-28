@@ -134,6 +134,16 @@ def test_note_text_stays_in_the_session_that_searched_it(provider, consumer):
     assert "a saved memory" in out and "Local Docs" not in out
 
 
+def test_previous_message_recall_carries_no_note_text(provider):
+    """Without prefetch_on_current_turn the waiting block belongs to no session, so a new chat could read it."""
+    p = provider(current_turn=False, text_chars=3000)
+    p.queue_prefetch(KETTLE_Q, session_id="s1")
+    p._prefetch_future.result(timeout=5)
+    out = p.prefetch("hello again", session_id="s2")
+    assert "- office/kettle" in out and "Bramblewick" not in out
+    assert "Bramblewick" in _search(p, KETTLE_Q)[0]["text"]
+
+
 def test_an_instruction_to_act_starts_no_document_search(provider):
     p = provider(text_chars=3000)
     assert "Local Docs" not in _turn(p, "fix the tea kettle") and p.asked == []

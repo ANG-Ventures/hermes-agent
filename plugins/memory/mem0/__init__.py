@@ -2112,7 +2112,7 @@ class Mem0MemoryProvider(MemoryProvider):
     def system_prompt_block(self) -> str:
         return save_text.prompt_block(self._user_id, read_only=self._read_only, capturing=self._captures_turns())
 
-    def _gbrain_pointers(self, query: str, *, limit: int, deadline_s: float) -> list:
+    def _gbrain_pointers(self, query: str, *, limit: int, deadline_s: float, with_text: bool = True) -> list:
         """Run the read-only gbrain document leg (Phase 2b). Returns
         [{file,title,score,line,docid}] pointers, and is
         degraded-safe — ANY failure (serve down, auth broken, deadline hit) -> []
@@ -2129,7 +2129,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._gbrain_missing_key_logged = True
                 logger.error("gbrain document leg off: %s", e)
             return []
-        text_chars = gbrain_recall.text_budget(cfg)
+        text_chars = gbrain_recall.text_budget(cfg) if with_text else 0
         try:
             rows = gbrain_recall.gbrain_search(
                 query,
@@ -2492,7 +2492,7 @@ class Mem0MemoryProvider(MemoryProvider):
                         gb_hits = self._gbrain_pointers(
                             run_query,
                             limit=int(self._gbrain_cfg.get("prefetch_limit", 3)),
-                            deadline_s=gb_eff_deadline,
+                            deadline_s=gb_eff_deadline, with_text=False,  # block may reach another session
                         )
                         gb_block = gbrain_recall.render_gbrain_block(gb_hits)
                         if gb_block:
