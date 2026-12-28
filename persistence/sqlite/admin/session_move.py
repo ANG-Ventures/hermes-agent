@@ -349,12 +349,25 @@ class _Fold:
         return self.write(flip, passed=False)
 
 
-def _kept(conn: sqlite3.Connection, path: Path, session_id: str) -> Optional[tuple[int, set[int], set[int]]]:
-    """Why the file at ``path``, which no registry row names, is not a leftover: ``(its generation, the message ids
-    it holds, the ids the home file holds of the session)`` when the home file has no record of the heat that made
+_Rows = dict[int, tuple]
+#: What makes a message row the same message in the home file and in a session's file. Not its id alone: a
+#: ``state.db`` put back from before a heat numbers its next messages from its old counter, so it gives an id the
+#: file holds to another message, of the same session too.
+_SAME_MESSAGE = "SELECT id, message_uid, role, timestamp FROM messages WHERE session_id = ?"
+
+
+def _only_in_file(ids: _Rows, home: _Rows) -> set[int]:
+    """The ids of the file's messages the home file does not hold: not at that id, or another message there."""
+    return {row_id for row_id, same in ids.items() if home.get(row_id) != same}
+
+
+def _kept(conn: sqlite3.Connection, path: Path, session_id: str) -> Optional[tuple[int, _Rows, _Rows]]:
+    """Why the file at ``path``, which no registry row names, is not a leftover: ``(its generation, the messages
+    it holds, the messages the home file holds of the session)``, each by id (``_SAME_MESSAGE``), when the home file
+    has no record of the heat that made
     it (its block is not the session's in ``session_id_blocks``: a ``state.db`` put back from before that heat) AND
-    it holds a message the home file does not. Such a file is the only copy of every turn since that heat: no sweep
-    and no heat moves it. None for a leftover (the home file handed out the block of a heat that died and of a file
+    it holds a message the home file does not (``_only_in_file``). Such a file is the only copy of every turn since
+    that heat: no sweep, no heat and no delete of the session moves it. None for a leftover (the home file handed out the block of a heat that died and of a file
     a fold checked in, and holds their rows), for a file that holds nothing and for one that is not a session's
     file. A file that cannot be read now is refused: the caller leaves it where it is."""
     try:
@@ -370,7 +383,7 @@ def _kept(conn: sqlite3.Connection, path: Path, session_id: str) -> Optional[tup
     with closing(reader):
         try:
             generation = session_file.block_of(reader)
-            ids = {row[0] for row in reader.execute("SELECT id FROM messages WHERE session_id = ?", (session_id,))}
+            ids = {row[0]: tuple(row[1:]) for row in reader.execute(_SAME_MESSAGE, (session_id,))}
         except sqlite3.Error as exc:
             if session_file.damage(exc) is not None:
                 return None
@@ -379,11 +392,11 @@ def _kept(conn: sqlite3.Connection, path: Path, session_id: str) -> Optional[tup
             and conn.execute("SELECT 1 FROM session_id_blocks WHERE first_id = ? AND session_id = ?",
                              (generation, session_id)).fetchone()):
         return None
-    home = {row[0] for row in conn.execute("SELECT id FROM messages WHERE session_id = ?", (session_id,))}
-    return (generation, ids, home) if ids - home else None
+    home = {row[0]: tuple(row[1:]) for row in conn.execute(_SAME_MESSAGE, (session_id,))}
+    return (generation, ids, home) if _only_in_file(ids, home) else None
 
 
-def _page_kept(conn: sqlite3.Connection, path: Path, session_id: str, kept: tuple[int, set[int], set[int]]) -> None:
+def _page_kept(conn: sqlite3.Connection, path: Path, session_id: str, kept: tuple[int, _Rows, _Rows]) -> None:
     """Say ONCE, at ERROR, that a file is kept and what to run: the record is a ``state_meta`` row written in the
     caller's write transaction, so every later pass finds it."""
     generation, ids, home = kept
@@ -404,28 +417,31 @@ def _page_kept(conn: sqlite3.Connection, path: Path, session_id: str, kept: tupl
                 "prints what each side holds")
     logger.error("%s holds %d message(s) of session %s that state.db does not have, and state.db has no record of "
                  "the heat that made it (was state.db put back from before it?). The file is kept where it is: no "
-                 "sweep moves or deletes it. %s", path, len(ids - home), session_id, todo)
+                 "sweep moves or deletes it. %s", path, len(_only_in_file(ids, home)), session_id, todo)
 
 
 def _adopt(conn: sqlite3.Connection, session_id: str, path: Path, found: os.stat_result,
-           kept: tuple[int, set[int], set[int]]) -> int:
+           kept: tuple[int, _Rows, _Rows]) -> int:
     """Name a kept file (``_kept``) as the session's again, in the caller's write transaction; how many message rows
-    it holds. Only when the home file holds no message of the session the file lacks (a fold deletes those) and
-    nothing else was given the ids of the file's block. A fold then brings every row of the file home."""
+    it holds. Only when the home file holds no message of the session the file lacks (a fold deletes those), none
+    at an id where the file holds another message (a fold writes the file's row over it) and nothing else was given
+    the ids of the file's block. A fold then brings every row of the file home."""
     generation, ids, home = kept
+    only = _only_in_file(ids, home)
     discard = (f"nothing was changed. `hermes sessions release {session_id} --discard-file` prints what each side "
                "holds; with `--accept-loss` state.db keeps its rows and the file is kept in sessions/.trash as "
                "*.released")
-    if home - ids:
+    if mine := _only_in_file(home, ids):
         raise SessionFileRefused("differs", (
-            f"{path} holds {len(ids - home)} message(s) of session {session_id!r} that state.db does not have, and "
-            f"state.db holds {len(home - ids)} the file does not, so neither is the whole session; {discard}"))
+            f"{path} holds {len(only)} message(s) of session {session_id!r} that state.db does not have, and "
+            f"state.db holds {len(mine)} the file does not ({len(mine & only)} of them under an id the file gave "
+            f"another message), so neither is the whole session; {discard}"))
     last = generation + SESSION_ID_BLOCK - 1
     # The file's rows below its block were the home file's own when it was heated; the home file was put back
     # from before some of them and may have numbered another session's rows alike since. A fold would refuse on
     # the first such id (``differs``) with the session already out of the home file's hands, so it is looked for
     # here, before the registry changes.
-    earlier = sorted(row_id for row_id in ids - home if row_id < generation)
+    earlier = sorted(row_id for row_id in only if row_id < generation)
     taken = any(conn.execute(f"SELECT 1 FROM messages WHERE id IN ({', '.join('?' * len(some))}) LIMIT 1", some).fetchone()
                 for some in (earlier[at:at + 500] for at in range(0, len(earlier), 500)))
     if (taken or conn.execute("SELECT 1 FROM session_id_blocks WHERE first_id = ?", (generation,)).fetchone()
@@ -440,7 +456,7 @@ def _adopt(conn: sqlite3.Connection, session_id: str, path: Path, found: os.stat
     conn.execute(_PUT_POSITION, (session_id, found.st_dev, found.st_ino, 0, None, generation))
     conn.execute("DELETE FROM state_meta WHERE key = ?", (_KEPT_KEY + session_id,))
     logger.warning("session %s: %s, which holds %d message(s) state.db does not have, is its file again", session_id,
-                   path, len(ids - home))
+                   path, len(only))
     return len(ids)
 
 
@@ -660,11 +676,11 @@ def _give_up(admin: AdminFile, session_id: str, path: Path, damaged: Optional[os
                  f"was kept as {kept}" if kept else "another file had taken its place before it could be moved")
 
 
-def _file_ids(path: Path, session_id: str) -> Optional[set[int]]:
-    """The message ids a session's file holds; None when it is not there or cannot be read now."""
+def _file_ids(path: Path, session_id: str) -> Optional[_Rows]:
+    """The messages a session's file holds, by id; None when it is not there or cannot be read now."""
     try:
         with closing(session_file.open_reader(path, session_id)) as reader:
-            return {row[0] for row in reader.execute("SELECT id FROM messages WHERE session_id = ?", (session_id,))}
+            return {row[0]: tuple(row[1:]) for row in reader.execute(_SAME_MESSAGE, (session_id,))}
     except (sqlite3.Error, SessionFileMissing, SessionFileDamaged, SessionFileRefused):
         return None
 
@@ -731,7 +747,7 @@ def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
                     "may be on a volume that is not mounted; nothing was changed. If this home was copied or restored "
                     "to another volume, `--discard-file` releases the session"))
         aside[:] = [] if found is None or found.st_size else [(found.st_dev, found.st_ino)]
-        ids = {row[0] for row in conn.execute("SELECT id FROM messages WHERE session_id = ?", (session_id,))}
+        ids = {row[0]: tuple(row[1:]) for row in conn.execute(_SAME_MESSAGE, (session_id,))}
         if not dry_run:
             if found is not None and found.st_size:
                 wal = session_file.look(Path(f"{path}-wal"))
@@ -746,8 +762,8 @@ def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
         return SessionFileRelease(
             session_id, len(ids), max(ids, default=None), copied[0] if copied else None,
             file_rows=None if in_file is None else len(in_file),
-            only_in_file=None if in_file is None else len(in_file - ids),
-            only_in_store=None if in_file is None else len(ids - in_file))
+            only_in_file=None if in_file is None else len(_only_in_file(in_file, ids)),
+            only_in_store=None if in_file is None else len(_only_in_file(ids, in_file)))
 
     with admin._writer("release_session_file") as holder:
         if dry_run:
@@ -775,7 +791,9 @@ def trash_removed(admin: AdminFile, session_ids: Iterable[str]) -> int:
     """Move the file of each session that was deleted into ``.trash/``, where the sweep deletes it ``TRASH_KEEP_S``
     later; how many. The file a fold left in its shard and the file a deleted session was in when it was deleted
     both hold the whole transcript. Only a file no registry row names, read under the home file's write lock: an id
-    that was made again and heated keeps its file. A home that was never prepared has none and is not opened."""
+    that was made again and heated keeps its file. A file the home file has no record of that holds messages
+    (``_kept``: the session was deleted, or pruned as empty, by a ``state.db`` put back from before its heat) is not
+    moved: it is paged as the sweep pages it. A home that was never prepared has none and is not opened."""
     home = admin.db_path.parent
     if not session_file.made(home / "sessions" / ".trash"):
         return 0
@@ -791,6 +809,9 @@ def trash_removed(admin: AdminFile, session_ids: Iterable[str]) -> int:
 
     def unnamed(conn: sqlite3.Connection, session_id: str, path: Path) -> int:
         if _named(conn, home, session_id) or session_file.look(path) is None:
+            return 0
+        if (kept := _kept(conn, path, session_id)) is not None:
+            _page_kept(conn, path, session_id, kept)
             return 0
         session_file.to_trash(path)
         return 1

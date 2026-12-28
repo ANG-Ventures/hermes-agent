@@ -398,7 +398,22 @@ def quick_session_files(home: Path) -> list[str]:
     every turn since it went there, so a quick snapshot of ``state.db`` alone would lose them on restore. None on
     a home that never had one."""
     return sorted(path.relative_to(home).as_posix() for path in (home / "sessions").glob("[0-9a-f][0-9a-f]/*.db")
-                  if path.is_file())
+                  if path.is_file() and not path.is_symlink())
+
+
+def quick_snapshot_entries(state_files, home: Path, manifest):
+    """What a quick snapshot goes through: ``state_files``, then the session files, which are one unit with
+    ``state.db``. They are left out, and that is said, when ``state.db`` did not reach ``manifest`` (over the size
+    cap, a failed copy): restored without it, an older copy of a file would take the place of the only copy of the
+    turns written since."""
+    yield from state_files
+    session_files = quick_session_files(home)
+    if "state.db" in manifest:
+        yield from session_files
+    elif session_files:
+        print(f"  ⚠ Snapshot: {len(session_files)} session file(s) NOT captured: state.db was not, "
+              "and they are restored only with it")
+        logger.warning("Quick snapshot left out %d session file(s): state.db was not captured", len(session_files))
 
 
 def is_session_file(rel: str) -> bool:
@@ -423,6 +438,63 @@ def _restore_session_file(src: Path, dst: Path) -> bool:
     except (OSError, sqlite3.Error) as exc:
         logger.error("%s", exc)
         return False
+
+
+def _snapshot_epochs_restorable(files, entry_paths) -> bool:
+    """False (logged) when any listed ``state.db`` destination cannot prove its runtime epoch."""
+    for rel in files:
+        entry = entry_paths(rel)
+        if entry and entry[0].exists() and "state.db" in (entry[1].name, entry[1].resolve().name):
+            try:
+                _restore_destination_epoch(entry[1])
+            except OSError as exc:
+                logger.error("%s", exc)
+                return False
+    return True
+
+
+def session_files_restorable(files, entry_paths, home: Path) -> bool:
+    """False (logged), before a restore changes any file, when a session file the snapshot lists is not in it, or
+    its place in the home leads elsewhere (a link): the restored ``state.db`` may name that file, and a link would
+    have the restore write another database under this home's reservation."""
+    for rel in filter(is_session_file, files):
+        entry = entry_paths(rel)
+        if entry is None or not entry[0].is_file() or entry[1].resolve() != home.resolve() / rel:
+            logger.error("Snapshot session file %s is missing from the snapshot, or its place in the home is a link; "
+                         "nothing was restored", rel)
+            return False
+    return True
+
+
+def restore_session_files(files, entry_paths, home: Path, *, state_restored: bool) -> tuple[int, bool]:
+    """Restore the session files of a snapshot AFTER its ``state.db``; ``(how many, whether one that was due was
+    not restored)``. They are one unit with that ``state.db``: when it was not restored (not in the snapshot, or
+    refused) no session file is, since each live file holds turns the live ``state.db`` lacks. Only the files the
+    restored ``state.db`` names are put back: any other is what a fold left behind, its rows are in ``state.db``,
+    and the live file at its path may be a later heat's."""
+    from persistence.core.admin import AdminUnsupported
+    from persistence_assembly import open_profile_repair, profile_scope
+
+    rels = [rel for rel in files if is_session_file(rel)]
+    if not rels:
+        return 0, False
+    if not state_restored:
+        logger.error("The snapshot's %d session file(s) were not restored: its state.db was not, and they belong "
+                     "together. The live session files are as they were", len(rels))
+        return 0, True
+    admin = open_profile_repair(profile_scope(home=home), read_only=True)
+    named = set() if isinstance(admin, AdminUnsupported) else set(admin.sessions_in_files())
+    restored, failed = 0, False
+    for rel in rels:
+        if Path(rel).stem not in named:
+            continue
+        src, dst = entry_paths(rel)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if _restore_snapshot_entry(rel, src, dst):
+            restored += 1
+        else:
+            failed = True
+    return restored, failed
 
 
 def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:

@@ -184,6 +184,49 @@ def test_a_heat_is_refused_when_a_row_the_file_took_along_is_now_another_session
     seed_messages(at.store, "one", {"role": "user", "content": "state.db still takes its turns"})
 
 
+def test_a_heat_is_refused_when_state_db_gave_an_id_of_the_file_to_another_message_of_the_session(at):
+    """Prism e5add394efe4, dbcea5e14cb1: the restored ``state.db`` numbers from its old counter, so a message the
+    session is given after the restore takes the id of one written between the backup and the heat. Both sides
+    then hold that id, the heat named the file again, and the fold wrote the file's row over the new message."""
+    before = at.backup()
+    seed_messages(at.store, "one", {"role": "user", "content": "after the backup"})
+    at.door.heat_session("one")
+    at.write_file(1)
+    at.put_back(before)
+    seed_messages(at.store, "one", {"role": "assistant", "content": "after the restore, under the same id"})
+    with pytest.raises(SessionFileRefused) as refused:
+        at.door.heat_session("one")
+    assert refused.value.reason == "differs" and at.state() is None and at.shards() == ["one.db"]
+    assert at.texts() == ["before the heat", "after the restore, under the same id"]
+    held = at.door.release_session_file("one", dry_run=True, discard_file=True)
+    assert (held.file_rows, held.only_in_file, held.only_in_store) == (3, 2, 1)
+    old = time.time() - 2 * session_file.TRASH_KEEP_S
+    os.utime(at.file(), (old, old))
+    assert at.door.sweep_session_files(now=time.time() + 40 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0}
+
+
+def test_a_delete_by_the_restored_state_db_does_not_trash_the_only_copy(at, caplog, tmp_path):
+    """Prism 939136cda597: to the restored ``state.db`` the session is old, open and empty, so the automatic prune
+    deletes it, and the cleanup after a delete moved its file to the trash, where the sweep deleted it a day
+    later. The sweep's own check never saw it."""
+    from session_retention import after_sessions_removed
+
+    seed_session(at.store, "fresh", "cron")
+    before = at.backup()
+    at.door.heat_session("fresh")
+    at.write_file(2, "fresh")
+    at.put_back(before)
+    removed = at.store.sessions.delete("fresh", media_root=str(tmp_path))
+    with caplog.at_level(logging.ERROR, logger="hermes_state"):
+        after_sessions_removed(at.store, at.home, removed, reason="prune", primary="fresh",
+                               sessions_dir=at.home / "sessions")
+    assert at.shards() == ["fresh.db"] and at.trash() == []
+    assert len(said := _kept_pages(caplog)) == 1 and "2 message(s)" in said[0] and "its only copy" in said[0]
+    old = time.time() - 2 * session_file.TRASH_KEEP_S
+    os.utime(at.file("fresh"), (old, old))
+    assert at.door.sweep_session_files(now=time.time() + 40 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0}
+
+
 def test_the_only_copy_of_a_session_made_after_the_backup_is_kept(at, caplog):
     before = at.backup()
     at.door.heat_session("later", source="telegram")
@@ -283,3 +326,22 @@ def test_usage_for_a_session_in_its_file_is_raised_and_not_dropped(at):
     with closing(sqlite3.connect(at.home / "state.db")) as conn:
         assert conn.execute("SELECT session_id, input_tokens FROM session_model_usage ORDER BY session_id").fetchall() == [
             ("one", 7), ("two", 5)]
+
+
+def test_usage_is_still_raised_after_the_provider_is_set_back_with_the_session_in_its_file(at):
+    """Prism bcb89d3a73c8: the check asked whether the store was opened under ``sqlite-sessions``. Under ``sqlite``
+    the guards are still there for a session left in its file, and the delta was queued, refused and dropped."""
+    from tests.fixtures.storage_seed import seed_usage
+
+    seed_session(at.store, "two", "telegram")
+    at.door.heat_session("one")
+    at.store.close()  # the provider is read when a profile's store is first opened
+    persistence_assembly.close_all_stores()
+    (at.home / "config.yaml").write_text("persistence:\n  provider: sqlite\n", encoding="utf-8")
+    at.open()
+    with pytest.raises(SessionFileRefused) as refused:
+        seed_usage(at.store, "one", model="m1", input_tokens=5)
+    assert refused.value.reason == "state"
+    seed_usage(at.store, "two", model="m1", input_tokens=5)
+    with closing(sqlite3.connect(at.home / "state.db")) as conn:
+        assert conn.execute("SELECT session_id, input_tokens FROM session_model_usage").fetchall() == [("two", 5)]
