@@ -1114,3 +1114,60 @@ def test_a_profile_export_ships_no_retirement_and_no_clearance(records_home, tmp
         jobs = json.loads(tf.extractfile(members["jobs.json"]).read())["jobs"]
     assert [j["id"] for j in jobs] == [back]
     assert "retired.json" not in members and "runtime_state.db" not in members
+
+
+@pytest.mark.parametrize("mode", ["only", "both", "0"])
+@pytest.mark.parametrize("database", [True, False])
+def test_an_export_refuses_an_entry_no_load_has_recorded(records_home, tmp_path, monkeypatch, mode, database):
+    """6a26076408a6: the archive had the job and not the entry that retires it. Mode ``0`` runs the job."""
+    _, cj, rs = records_home
+    profiles, pdir = _profile(tmp_path, monkeypatch)
+    monkeypatch.setattr(rs, "overrides_mode", lambda: "0")
+    with cj.use_cron_store(pdir):
+        jid = _job(cj, "listed", 1)
+    if not database:
+        rs.drop_database(pdir / "cron")
+    (pdir / "cron" / "retired.json").write_text(json.dumps([{"id": jid, "retired_at": "2036-12-25T10:00:00Z"}]))
+    monkeypatch.setattr(rs, "overrides_mode", lambda: mode)
+    before, out = {p.name: p.read_bytes() for p in (pdir / "cron").glob("*.json")}, tmp_path / "export.tar.gz"
+    if mode == "0":
+        profiles.export_profile("p", str(out))
+        with tarfile.open(out) as tf:
+            member = next(m for m in tf.getmembers() if m.name.endswith("cron/jobs.json"))
+            assert [j["id"] for j in json.loads(tf.extractfile(member).read())["jobs"]] == [jid]
+        return
+    with pytest.raises(ValueError, match=f"retires job.*{jid}"):
+        profiles.export_profile("p", str(out))
+    assert not out.exists() and {p.name: p.read_bytes() for p in (pdir / "cron").glob("*.json")} == before
+
+
+@pytest.mark.parametrize("mode", ["both", "0"])
+def test_an_import_refuses_to_drop_a_clear_its_retired_json_needs(records_home, tmp_path, monkeypatch, mode):
+    """ffcdc0fabd69: the first load of the imported profile retired the job again."""
+    _, cj, rs = records_home
+    profiles, _ = _profile(tmp_path, monkeypatch)
+    monkeypatch.setattr(profiles, "get_profile_dir", lambda n: tmp_path / "profiles" / n)
+    src = tmp_path / "src" / "q"
+    (src / "cron").mkdir(parents=True)
+    listed = src / "cron" / "retired.json"
+    with cj.use_cron_store(src):
+        monkeypatch.setattr(rs, "overrides_mode", lambda: "both")
+        jid = _job(cj, "back", 1)
+        cj.load_jobs()
+        listed.write_text(json.dumps([{"id": jid, "retired_at": "2026-12-25T10:00:00Z"}]))
+        assert cj.load_jobs() == [] and cj.clear_retired_job(jid, by="ace", why="w")
+        assert [j["id"] for j in cj.load_jobs()] == [jid]
+
+    def archive():
+        with tarfile.open(tmp_path / "q.tar.gz", "w:gz") as tf:
+            tf.add(src, "q")
+        return str(tmp_path / "q.tar.gz")
+    monkeypatch.setattr(rs, "overrides_mode", lambda: mode)
+    with pytest.raises(ValueError, match=f"lists job.*{jid}"):
+        profiles.import_profile(archive())
+    assert not profiles.get_profile_dir("q").exists()
+    listed.write_text("[]")
+    imported = profiles.import_profile(archive())
+    monkeypatch.setattr(rs, "overrides_mode", lambda: "both")
+    with cj.use_cron_store(imported):
+        assert [j["id"] for j in cj.load_jobs()] == [jid]

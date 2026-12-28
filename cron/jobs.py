@@ -1846,17 +1846,16 @@ def load_jobs() -> list[dict[str, Any]]:
         if not locked:
             with _jobs_lock():
                 return load_jobs()
-        if _destructive_ok():
-            with contextlib.suppress(RuntimeRecordsUnshown):  # applied below, as in sqlite mode
-                export_runtime_to_json(keep_orphans=True)
-                if _runtime_db_path().exists():
-                    # Only rows with no definition and retirements are left (never dropped silently):
-                    # remember the db's identity so later loads do not re-fold it, and say so once.
-                    _note_kill_switch_orphans_only()
-                    _warn_json_mode_with_runtime_db()
-                return load_jobs()  # re-read the folded file
-        else:
+        if not _destructive_ok():
             _warn_degraded_fold_once()
+        elif not missing:  # else only the records define a job here: shown below first, as in sqlite mode
+            with contextlib.suppress(RuntimeRecordsUnshown):  # likewise
+                export_runtime_to_json(keep_orphans=True)
+                # A database still there has only rows with no definition and retirements left (never
+                # dropped silently): remember its identity so later loads do not re-fold it, say so once.
+                _note_kill_switch_orphans_only()
+                _warn_json_mode_with_runtime_db()
+                return load_jobs()  # re-read the folded file
         # R1: the fold retires rows, which a degraded lock forbids, so the database stays. R3:
         # json mode is in effect only once the fold has happened; until then this store is read
         # (and written, see _split_store) exactly as in sqlite mode.
@@ -2148,6 +2147,12 @@ def _new_retirements(records: Optional[_rs.Records]) -> list[dict[str, Any]]:
     return [e for e in _retired_entries()
             if records is None or ((e["id"], e["retired_at"]) not in records.retirements
                                    and e["retired_at"] > records.cleared.get(e["id"], ""))]
+
+
+def _held_back(records: _rs.Records) -> set[str]:
+    """The jobs only a clear keeps running: without its record their ``retired.json`` entry retires them again."""
+    listed = {e["id"] for e in _retired_entries()} & records.cleared.keys()
+    return listed - records.standing - {e["id"] for e in _new_retirements(records)}
 
 
 def _lost_job_ids(data, jobs: list[dict[str, Any]]) -> set[str]:
@@ -3234,6 +3239,11 @@ def _refuse_export_over_records(jobs: list[Any], records: _rs.Records, stored: d
     unreadable = records.unreadable | {jid for jid, _ in records.torn}
     if unreadable or _rs.effective_jobs(listed, records)[1] or (retire and _local_text_differs(listed, records)):
         raise RuntimeRecordsUnshown(unreadable)
+    if retire and not keep_orphans and (held := _held_back(records)):  # --drop-orphans too: nobody asked to lose these
+        raise RuntimeRetireRefused(
+            f"{_rs.RETIRED_NAME} still lists job(s) {', '.join(sorted(held))}, and only the clear recorded in "
+            f"{_rs.DB_NAME} keeps them running; refusing to retire it (nothing written). Take those entries out of "
+            f"{_rs.RETIRED_NAME} first")
     removals = [row for row in stored["job_retired"] if row[3] != "finished"]
     if removals and retire and not (drop_orphans or keep_orphans):
         raise RuntimeRetireRefused(

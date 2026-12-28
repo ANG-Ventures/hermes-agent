@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import stat
 import tempfile
 from pathlib import Path
@@ -466,6 +467,33 @@ def remove(home: Path) -> None:
 
 # --- exports ------------------------------------------------------------------------------
 
+def _refuse_unsettled_retired_file(cron_dir: Path, *, dropped: bool) -> None:
+    """``PairRefused`` when folding the staged store in *cron_dir* changes which jobs run. *dropped*: its
+    ``retired.json`` goes too, so an entry no load has recorded yet would no longer retire a job defined here.
+    Else the file stays without the clears that hold its entries back."""
+    from cron import jobs as cj
+
+    db, records = cron_dir / DB_NAME, _rs.Records()
+    with cj.use_cron_store(cron_dir.parent):
+        if dropped and cj._record_mode() == "0":
+            return  # that mode takes nothing from the file: the job runs
+        if db.is_file() and not db.is_symlink():
+            try:
+                with cj._look() as conn:
+                    records = _rs.read_records(conn, isolate=True)
+            except (sqlite3.Error, RuntimeError):
+                return  # the fold refuses such a database
+        if not dropped:
+            if held := cj._held_back(records):
+                raise PairRefused(f"{RETIRED_NAME} lists job(s) {', '.join(sorted(held))}, which only a clear in "
+                                  f"{DB_NAME} keeps running; take those entries out of {RETIRED_NAME} first")
+            return
+        defined = {str(j.get("id")) for j in cj._peek_jobs_unlocked() or [] if isinstance(j, dict)} | set(records.local)
+        if lost := defined & {e["id"] for e in cj._new_retirements(records)} - records.standing:
+            raise PairRefused(f"{RETIRED_NAME} retires job(s) {', '.join(sorted(lost))}, which are still defined "
+                              f"here; load the store once (`hermes cron list`), then {_KEPT_HINT}")
+
+
 def scrub(staged_root: Path, *, what: str = "export") -> None:
     """Export rule (the secret scrubber skips binaries): every staged ``cron/`` dir with a
     ``runtime_state.db`` is folded into its jobs.json (``PairRefused`` when it cannot be folded in
@@ -475,6 +503,12 @@ def scrub(staged_root: Path, *, what: str = "export") -> None:
     staged_root = Path(staged_root)
     for dirpath, dirnames, filenames in os.walk(staged_root, followlinks=False):
         here = Path(dirpath)
+        drops = what == "export" and pair_home((*here.relative_to(staged_root).parts, JOBS_NAME)) is not None
+        if here.name == CRON_DIR and RETIRED_NAME in filenames:
+            try:
+                _refuse_unsettled_retired_file(here, dropped=drops)
+            except PairRefused as exc:
+                raise PairRefused(f"refusing {what}: {here.relative_to(staged_root)}: {exc}") from exc
         if here.name == CRON_DIR and DB_NAME in filenames and not (here / DB_NAME).is_symlink():
             try:
                 folded = _rs.fold_staged_copy(here)
@@ -486,7 +520,7 @@ def scrub(staged_root: Path, *, what: str = "export") -> None:
                     "cannot be folded in full into readable jobs.json definitions (the database "
                     "would ship unscrubbed); repair cron/jobs.json or run `hermes cron "
                     "runtime-export --to-json --retire` first")
-        if what == "export" and pair_home((*here.relative_to(staged_root).parts, JOBS_NAME)) is not None:
+        if drops:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(here / RETIRED_NAME)
         for name in filenames + [d for d in dirnames if (here / d).is_symlink()]:

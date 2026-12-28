@@ -1686,12 +1686,47 @@ def test_discarded_retirements_do_not_come_back(live, monkeypatch, cleared):
     _mode(monkeypatch, "both")
     _retire(live, (K, "2026-12-25T10:00:00Z"))
     assert [j["id"] for j in cj.load_jobs()] == [J]
-    if cleared:
+    if cleared:  # a2e8c16b9b13: without the clear, the entry still listed would retire K again
         cj.clear_retired_job(K, by="ace", why="w")
+        before = _snapshot(live)
+        with pytest.raises(cj.RuntimeRetireRefused, match=f"still lists job.*{K}"):
+            cj.export_runtime_to_json(retire=True, drop_orphans=True)
+        assert _snapshot(live) == before
+        _retire(live)
     cj.export_runtime_to_json(retire=True, drop_orphans=True)
+    for mode in ("0", "both"):
+        _mode(monkeypatch, mode)
+        assert {j["id"] for j in cj.load_jobs()} == ({J, K} if cleared else {J})
+        assert mode == "both" or not _table(live, "job_retired")
+
+
+def test_retire_keeps_the_clear_of_a_finished_oneshot_that_is_listed(live, monkeypatch):
+    """62ce4db8a715: someone put it back, and an older retired.json entry names it."""
+    _finished(live, monkeypatch)
+    _write(live, _definition(J), _definition(K))
+    cj.clear_retired_job(K, by="ace", why="w")
+    _retire(live, (K, "2026-12-25T10:00:00Z"))
+    _mode(monkeypatch, "both")
+    assert {j["id"] for j in cj.load_jobs()} == {J, K}
+    before = _snapshot(live)
+    with pytest.raises(cj.RuntimeRetireRefused, match=f"still lists job.*{K}"):
+        cj.export_runtime_to_json(retire=True)
+    assert _snapshot(live) == before and {j["id"] for j in cj.load_jobs()} == {J, K}
+
+
+def test_json_kill_switch_without_a_file_shows_the_local_jobs(live, monkeypatch):
+    """7b4ff7475cee: as mode 0 does in sqlite mode; an explicit export stays strict."""
+    cj.pause_job(J, reason="r")
+    cj.save_jobs([*cj.load_jobs(), _definition(K)])
+    live.unlink()
     _mode(monkeypatch, "0")
-    assert {j["id"] for j in cj.load_jobs()} == ({J, K} if cleared else {J})
-    assert not _table(live, "job_retired")
+    with pytest.raises(RuntimeError, match="is missing"):
+        cj.export_runtime_to_json(retire=True)
+    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
+    for _ in range(3):
+        assert [j["id"] for j in cj.load_jobs()] == [K] and set(_file(live)) == {K}
+    _write(live, _definition(J), _definition(K))  # the override waited for its definition
+    assert {j["id"]: j["enabled"] for j in cj.load_jobs()} == {J: False, K: True}
 
 
 @pytest.mark.parametrize("make", [_unshown, _removed, _cleared, _finished, _unreadable])
