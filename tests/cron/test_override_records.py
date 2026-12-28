@@ -110,7 +110,7 @@ def test_unreadable_pause_raises(store):
 def live(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
-    monkeypatch.setattr(rs, "overrides_mode", lambda: "only", raising=False)
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
     path = tmp_path / "cron/jobs.json"
     path.parent.mkdir()
     path.write_text(json.dumps({"jobs": [_definition(J)]}))
@@ -161,7 +161,7 @@ def test_json_store_neither_reads_nor_writes_records(live, monkeypatch):
 
 @pytest.mark.parametrize("published", [False, True])
 def test_failed_save_undo(live, monkeypatch, published):
-    monkeypatch.setattr(rs, "overrides_mode", lambda: "both" if published else "only")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "both" if published else "only")
     save = cj._save_split_unlocked
     def fail(*args, **kwargs):
         if published:
@@ -184,7 +184,7 @@ def test_kill_after_commit(live):
 import os, sys
 os.environ['HERMES_HOME'] = sys.argv[1]
 from cron import jobs as cj
-cj._rs.overrides_mode = lambda: 'only'
+os.environ['HERMES_CRON_OVERRIDES'] = 'only'
 cj._save_split_unlocked = lambda *a, **kw: os._exit(31)
 cj.pause_job(sys.argv[2])
 """
@@ -216,7 +216,7 @@ def _tear_pause(live, jid=J):
 @pytest.mark.parametrize("torn", [False, True])
 @pytest.mark.parametrize("wrap", [lambda jobs: jobs, lambda jobs: {"jobs": {j["id"]: j for j in jobs}}])
 def test_repair_keeps_every_file_job_and_no_record_changes(live, monkeypatch, mode, definitions_only, torn, wrap):
-    monkeypatch.setattr(rs, "overrides_mode", lambda: mode)
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", mode)
     monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
     cj.save_jobs([_definition(J), _definition(K)])
     cj.pause_job(J)
@@ -731,7 +731,7 @@ def test_stray_unreadable_override_does_not_block_a_replace(live):
 
 @pytest.mark.parametrize("mode", ["only", "both"])
 def test_repair_adopts_the_runtime_of_a_hidden_job(live, monkeypatch, mode):
-    monkeypatch.setattr(rs, "overrides_mode", lambda: mode)
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", mode)
     _tear_pause(live)
     ran = {"last_run_at": "2026-01-01T00:00:00Z"}
     live.write_text(json.dumps({"jobs": {J: _definition(J, **ran)}}))
@@ -742,7 +742,7 @@ def test_repair_adopts_the_runtime_of_a_hidden_job(live, monkeypatch, mode):
 
 @pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "1"), ("both", "0")])
 def test_repair_keeps_the_runtime_of_a_hidden_job_only_the_mirror_has(live, monkeypatch, mode, definitions_only):
-    monkeypatch.setattr(rs, "overrides_mode", lambda: mode)
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", mode)
     monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
     ran = {"last_run_at": "2026-01-01T00:00:00Z"}
     _tear_pause(live)
@@ -790,7 +790,7 @@ os.environ['HERMES_HOME'], mode, at = sys.argv[1], sys.argv[2], int(sys.argv[3])
 import json
 from cron import jobs as cj
 from cron import runtime_state as rs
-rs.overrides_mode = lambda: mode
+os.environ['HERMES_CRON_OVERRIDES'] = mode
 step = 0
 def write(fn):
     def run(*a, **kw):
@@ -810,7 +810,15 @@ def transaction(cron_dir):
     write(lambda: None)()
 rs.transaction = transaction
 cj.atomic_replace = write(cj.atomic_replace)
-if sys.argv[4] != "repair":
+from cron import store_pair as pair
+pair._restore_db = write(pair._restore_db)
+if sys.argv[4] in ("full", "json"):
+    from pathlib import Path
+    home = Path(sys.argv[1])
+    pair.restore(home / "backup", home)
+elif sys.argv[4] == "remove":
+    cj.remove_job(json.loads(sys.argv[6])[0])
+elif sys.argv[4] != "repair":
     cj.save_jobs(json.loads(sys.argv[5]), replace=True, removed_ids=json.loads(sys.argv[6]),
                  prune_runtime=sys.argv[4] == "prune")
 else:
@@ -843,7 +851,7 @@ def _kill_at_every_step(tmp_path, mode, definitions_only, op, supplied, removed,
 @pytest.mark.parametrize("op", ["replace", "repair"])
 def test_kill_at_every_step_leaves_the_old_or_the_new_jobs(live, tmp_path, monkeypatch, mode, definitions_only, op):
     """a514ce450c34: a local job the replacement omits outlives every kill before jobs.json is replaced."""
-    monkeypatch.setattr(rs, "overrides_mode", lambda: mode)
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", mode)
     monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
     supplied = [_definition(J, prompt="new"), _definition("fresh")]
     corrupt = json.dumps({"jobs": {J: _definition(J)}}) if op == "repair" else (
@@ -886,7 +894,7 @@ def test_kill_at_every_step_leaves_the_old_or_the_new_jobs(live, tmp_path, monke
     ([_definition(J)], [J]), ({"jobs": {J: _definition(J), "torn-entry": "junk"}}, [J]),
     ({"jobs": "bad"}, []), ({"jobs": [_definition(J), "junk"]}, [J])])
 def test_switch_off_repairs_the_file_as_before(live, monkeypatch, raw, ids):
-    monkeypatch.setattr(rs, "overrides_mode", lambda: "0")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "0")
     live.write_text(json.dumps(raw))
     expected = [_definition(i) for i in ids]
     assert cj.load_jobs() == expected
@@ -900,7 +908,7 @@ def test_switch_off_repairs_the_file_as_before(live, monkeypatch, raw, ids):
 @pytest.mark.parametrize("edit", [{"prompt": "changed"}, {"last_run_at": "2026-02-01T00:00:00Z"}])
 def test_both_keeps_the_file_definition_of_a_quarantined_job(live, monkeypatch, definitions_only, edit):
     monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
-    monkeypatch.setattr(rs, "overrides_mode", lambda: "both")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "both")
     cj.save_jobs([_definition(J), _definition(K)])
     with rs.transaction(live.parent) as conn:
         conn.execute('INSERT INTO job_override(job_id, "group", value_json, at, base_digest) '
@@ -967,7 +975,7 @@ def test_finished_oneshot_keeps_no_definition(live, monkeypatch, local, wedged):
         assert conn.execute("SELECT reason FROM job_retired").fetchall() == [("finished",)]
         assert not rs.read_row(conn, J)
     assert bool(json.loads(live.read_text())["jobs"]) != local
-    monkeypatch.setattr(rs, "overrides_mode", lambda: "both")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "both")
     assert not cj.load_jobs() and not _file(live)
     assert len(_table(live, "job_local")) == (not local), "kept only when it leaves jobs.json: the last copy here"
 
@@ -1006,7 +1014,7 @@ def test_bad_local_and_unreadable_pause_isolate_once(live, caplog, edit):
 
 def _mode(monkeypatch, value):
     """A restart of the scheduler in that mode."""
-    monkeypatch.setattr(rs, "overrides_mode", lambda: value)
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", value)
     cj._defs_cache.clear()
 
 
@@ -1819,3 +1827,55 @@ def test_json_kill_switch_with_records_keeps_every_job_as_it_was(live, monkeypat
     if make in (_removed, _cleared):  # an edit in json mode is not undone by a record left behind
         cj.resume_job(J)
         assert cj.get_job(J)["enabled"] is True
+
+@pytest.mark.parametrize("multiplex", [True, False])
+def test_foreign_only_without_definitions_is_off(live, tmp_path, monkeypatch, caplog, multiplex):
+    from cron import env_settings
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    other = tmp_path / "profiles/p"
+    other.mkdir(parents=True)
+    (other / ".env").write_text("HERMES_CRON_OVERRIDES=only\n")
+    monkeypatch.setattr(env_settings, "is_multiplex_active", lambda: multiplex)
+    token = set_hermes_home_override(other)
+    try:
+        with cj.use_cron_store(other):
+            assert [rs.overrides_mode() for _ in range(2)] == ["0", "0"]
+            assert not rs.definitions_only()
+    finally:
+        reset_hermes_home_override(token)
+    assert sum("HERMES_CRON_DEFINITIONS_ONLY" in r.getMessage() for r in caplog.records) == 1
+
+
+@pytest.mark.parametrize("op", ["full", "json", "remove"])
+@pytest.mark.parametrize("mode", ["only", "both"])
+def test_kill_at_each_restore_or_remove_write(live, tmp_path, monkeypatch, op, mode):
+    from cron import store_pair
+
+    _mode(monkeypatch, mode)
+
+    def seed(home):
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        (home / "cron").mkdir(parents=True)
+        _write(home / "cron/jobs.json", _definition(J), _definition(K))
+        cj.mark_job_run(J, True)
+        if op == "full":
+            store_pair.capture(home, home / "backup")
+            cj.remove_job(J)
+        elif op == "json":
+            cj.pause_job(J)
+            (home / "backup").mkdir()
+            _write(home / "backup/jobs.json", _definition(K))
+
+    def observe(home):
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        job = cj.get_job(J)
+        if op == "full":
+            assert job is None
+        elif op == "json":
+            assert job is None or not job["enabled"]
+        else:
+            assert job is None or job["last_run_at"]
+        return job is None
+
+    assert _kill_at_every_step(tmp_path, mode, "1", op, [], [J], seed, observe)[-1]
