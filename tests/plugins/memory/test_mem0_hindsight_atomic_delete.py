@@ -545,8 +545,12 @@ def test_stalled_lock_holder_cannot_outlast_the_call(agent, store, stores, monke
         polled = capture_queue.poll_lock
 
         def interrupted(attempt, stopped):
-            monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: True)
-            polled(attempt, stopped)
+            def once():
+                got = attempt()
+                if not got:  # interrupted while waiting for this holder, not before
+                    monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: True)
+                return got
+            polled(once, stopped)
         monkeypatch.setattr(capture_queue, "poll_lock", interrupted)
     with contextlib.ExitStack() as held, ThreadPoolExecutor(1) as pool:
         if holder == "thread":
