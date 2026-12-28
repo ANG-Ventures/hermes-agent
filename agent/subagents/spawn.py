@@ -63,6 +63,7 @@ from agent.subagents.registry import (
     child_interrupt_message, get_subagent_attribution, interrupt_subagent, is_spawn_paused, list_active_subagents,
     set_spawn_paused, steer_subagent,
 )
+from tools.delegate_tool_routing import persist_task_route
 from tools.delegate_tool_tasks import (
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
 )
@@ -4043,14 +4044,8 @@ def _build_durable_background_spec(
             built = children[index]
             persisted["route_source"] = getattr(built, "_boomerang_route_source", "delegation-default")
             if isinstance(getattr(built, "_boomerang_parent_route", None), dict):
-                from tools.delegate_tool_routing import persist_route
-                persisted["parent_route"] = persist_route(built)
-                task_routing_cfg = cfg if routing_cfg is None else routing_cfg
-                if (persisted["route_source"] != "live-parent" and task_routing_cfg.get("base_url")):
-                    persisted["credential_ref"] = {"source": "delegation_config"}
-                else:
-                    persisted["credential_ref"] = {"source": "provider",
-                        "provider": persisted["parent_route"]["provider"]}
+                persisted["parent_route"], persisted["credential_ref"] = persist_task_route(
+                    built, creds, cfg if routing_cfg is None else routing_cfg, source=persisted["route_source"])
         if task_images and index < len(task_images) and task_images[index]:
             persisted["images"] = list(task_images[index])
         if task_schemas and index < len(task_schemas) and task_schemas[index] is not None:
