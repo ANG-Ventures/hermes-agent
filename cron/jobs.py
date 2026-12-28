@@ -43,7 +43,7 @@ from cron.jobs_invariants import _validate_job_mode_invariants, validate_pause_o
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
 from cron.jobs_model_pin import _apply_pin_update, _main_model_pin, resolve_model_update
 from cron.jobs_normalize import (
-    _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
+    _jobs_from_id_map, _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
 from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error, script_exit
@@ -1802,7 +1802,7 @@ def load_jobs() -> list[dict[str, Any]]:
             skipped = [k for k, v in jobs.items() if not isinstance(v, dict)]
             if skipped:
                 notes.append(f"Skipping {len(skipped):d} non-dict entr{('y' if len(skipped) == 1 else 'ies')} in id-keyed jobs map: {', '.join(map(repr, skipped))}")
-            jobs = [{**v, "id": v.get("id") or k} for k, v in jobs.items() if isinstance(v, dict)]
+            jobs = _jobs_from_id_map(jobs)
             repair = "id-keyed jobs map flattened to list"
             unmergeable = True
         elif not isinstance(jobs, list):

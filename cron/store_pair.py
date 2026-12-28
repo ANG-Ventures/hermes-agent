@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import IO, Callable, Dict, Iterator, List, Optional, Tuple
 
 from cron import runtime_state as _rs
+from cron.jobs_normalize import _jobs_from_id_map
 
 logger = logging.getLogger(__name__)
 
@@ -333,49 +334,50 @@ def _discard(dest: Path) -> None:
 
 # --- restore -------------------------------------------------------------------------------
 
-def _stage_restore(cj, db_src: Path, rollback: Path, data, history):
+def _stage_restore(cj, db_src: Path, rollback: Path, data, live: Path):
+    """``(database, generation)`` to restore: the database shows the LIVE store's rows and records until jobs.json
+    names the generation, which commits *db_src*'s. A kill before that rename leaves the old store, one after it
+    the restored one (the next load applies the generation)."""
     kept = _rs.retirement_rows(rollback, cj._file_runtime_gen()) if rollback.exists() else {}
-    if not any(kept.values()) and not history:
-        return db_src, None
-    cleanup = None
     stage = rollback.parent / "incoming"
     stage.mkdir()
     if not _copy_db(db_src, stage / DB_NAME):
         raise PairRefused(f"could not stage {db_src}")
+    with _rs.reading(live, settle=True, file_gen=cj._file_runtime_gen()) as conn:
+        shown = _rs.restorable_rows(conn) if conn else {}
+    gen = os.urandom(16).hex()
     try:
         with _rs.transaction(stage) as conn:
             # A pending replacement in the backup must not clear a newer retirement.
-            gen = data.get("runtime_gen") if isinstance(data, dict) else None
-            for pending in dict.fromkeys([*_rs.published_gens(conn), gen if isinstance(gen, str) else None]):
+            named = data.get("runtime_gen") if isinstance(data, dict) else None
+            for pending in dict.fromkeys([*_rs.published_gens(conn), named if isinstance(named, str) else None]):
                 if pending and pending in _rs.pending_gens(conn):
                     _rs.apply_pending(conn, pending)
             if cj._destructive_ok():
                 if any(kept.values()):
                     _rs.put_retirement_rows(conn, kept)
-                # Bridge the interval between DB replacement and file publication. Only the
-                # new file commits removal of these temporary rows, never a snapshot row.
-                missing = {jid: row for jid, row in history.items() if _rs.read_row(conn, jid) is None}
-                if missing:
-                    cleanup = os.urandom(16).hex()
-                    _rs.upsert_rows(conn, missing)
-                    _rs.stage_pending(conn, cleanup, {}, delete_ids=missing)
+                _rs.stage_restored_rows(conn, gen, shown)
             else:
                 raise PairRefused("lost cron lock staging restore")
     finally:
         _rs.release_anchor(stage)
-    return stage / DB_NAME, cleanup
+    return stage / DB_NAME, gen
 
 
-def _save_missing_history(cj, live: Path) -> dict:
+def _save_missing_history(cj, live: Path) -> None:
     with _rs.reading(live, settle=True, file_gen=cj._file_runtime_gen()) as conn:
         records = _rs.read_records(conn, isolate=True) if conn else _rs.Records()
         rows = _rs._rows_of(conn) if conn else {}
-    jobs, _ = _rs.effective_jobs(cj._peek_jobs_unlocked() or [], records)
+    listed = cj._peek_jobs_unlocked()
+    if listed is None:  # an id-keyed map, which only a load repairs; an unreadable file names no job
+        with contextlib.suppress(OSError, ValueError):
+            data = cj._parse_jobs_file(live / JOBS_NAME)[0]
+            if isinstance(data, dict) and isinstance(data.get("jobs"), dict):
+                listed = _jobs_from_id_map(data["jobs"])
+    jobs, _ = _rs.effective_jobs(listed or [], records)
     missing = cj._runtime_from_mirror([j for j in jobs if isinstance(j, dict)], rows)
-    if not missing:
-        return {}
-    adopted = cj._adopt_file_runtime(missing, rows)
-    return {str(j["id"]): adopted[str(j["id"])] for j in missing}
+    if missing:
+        cj._adopt_file_runtime(missing, rows)
 
 
 def _restore_json(cj, jobs_file: Path, data) -> None:
@@ -397,7 +399,8 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
 
     * ``src/jobs.json`` is required (a lone db has no definitions: refused).
     * ``src/runtime_state.db`` present: it replaces the live db (page-level restore, so a live
-      connection sees it), rows AND pending generations; ``jobs.json`` then replaces the file.
+      connection sees it), rows AND pending generations; ``jobs.json`` then replaces the file, and
+      that rename commits the restored rows and records (``_stage_restore``).
     * no db in *src* (json-only snapshot or archive): the live rows, pending generations and
       mirror bookkeeping and non-retired records are cleared once the file lands; its fields are
       adopted on the next load. The file's db-bound keys are dropped (they named another db).
@@ -452,23 +455,19 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                     if not has_db and touches_db:
                         # Don't let the new generation displace a retirement the old file committed.
                         cj._recover_pending_now()
-                    cleanup = None
+                    gen = None
                     if old_mirror is not None:
                         # Before invalidating this cache, preserve history the old store can recover
                         # only from it. Never import mirror definitions or overwrite a database row.
-                        history = _save_missing_history(cj, live)
-                    else:
-                        history = {}
-                    if has_db:
-                        db_src, cleanup = _stage_restore(cj, db_src, rollback, data, history)
-                        if cleanup:
-                            doc = data if isinstance(data, dict) else {"jobs": data}
-                            raw = json.dumps(dict(doc, runtime_gen=cleanup), indent=2, ensure_ascii=False).encode()
+                        _save_missing_history(cj, live)
+                    if has_db and (old_jobs is not None or db_file.exists()):
+                        db_src, gen = _stage_restore(cj, db_src, rollback, data, live)
+                        doc = data if isinstance(data, dict) else {"jobs": data}
+                        raw = json.dumps(dict(doc, runtime_gen=gen), indent=2, ensure_ascii=False).encode()
                     if old_mirror is not None:
                         mirror.unlink()
                     if has_db:
-                        restored_db = (_restore_db(db_src, db_file) if had_db or history
-                                       else _copy_db(db_src, db_file))
+                        restored_db = (_restore_db if db_file.exists() else _copy_db)(db_src, db_file)
                         if not restored_db:
                             raise PairRefused(f"{db_src} failed its integrity check or could not "
                                               "be restored; live store unchanged")
@@ -476,9 +475,9 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                         _restore_json(cj, jobs_file, data)
                     if has_db or not touches_db:
                         _publish_jobs(cj, jobs_file, raw)
-                    if cleanup:
+                    if gen:
                         with cj._runtime_txn() as conn:
-                            _rs.apply_pending(conn, cleanup)
+                            _rs.apply_pending(conn, gen)
                 except BaseException:
                     _roll_back(cj, jobs_file, old_jobs, db_file, rollback if had_db and touches_db
                                else None, created_db=touches_db and not had_db)
