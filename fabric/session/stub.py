@@ -37,7 +37,11 @@ is owed from a silent leave until a reply carried it (``SILENT_FILE``), also whe
 never started; of every computer left so, and never in a reply from the computer it names. Owed beside it: of a computer whose pull replaced
 messages of its own that the conversation does not hold (``REPLACED``), of a chat whose owed lines could not be
 read (``LOST``), and of each message that was written into the gateway's transcript while the chat was on a pool
-computer, which never sees it (``UNSEEN``).
+computer, which never sees it (``UNSEEN``), and of the messages a computer wrote that reached the central copy after
+the chat had moved on and were filed beside the conversation (``LATE``, with how many: ``note_late`` asks the
+central copy at each turn of a chat that was placed, and ``LATE_FILE`` keeps what a line is owed of already).
+**A move that waits is said.** A turn that waits for the computer the chat leaves (its answer, then its lease)
+shows the chat one line after ``WAIT_LINE_AFTER_S``, with how long a computer that does not answer is waited for.
 **What is owed is a ledger, and an entry leaves it in two ways only.** Every owed line is an entry with an id of
 its own (``Owed``), in ``SILENT_FILE`` or the chat's ``host_pin.UNSEEN_DIR`` file. It is *acknowledged*: a message
 that carried it was delivered where a person reads it, and the entries that message held are taken out by their
@@ -95,12 +99,13 @@ import urllib.error
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Collection, Mapping, NamedTuple, Optional
+from typing import Any, Awaitable, Callable, Collection, Mapping, NamedTuple, Optional
 
 import psutil
 
 from fabric.connector.ownership import FENCED, KEYED_OPS, ChatOwnership
 from fabric.lease import STOP_AFTER_S, http_post, sleep_counting_clock
+from fabric.receiver.service import call
 from gateway import host_pin
 
 logger = logging.getLogger(__name__)
@@ -120,6 +125,17 @@ REPLACED, LOST = "replaced:", "(lost)"
 #: What ``all_owed`` holds beside ``SILENT_FILE``'s: ``UNSEEN + host`` per message that was written into the gateway's
 #: transcript while the chat was on *host* (``host_pin.note_unseen``; *host* is "" when it is not known).
 UNSEEN = "unseen:"
+#: In ``SILENT_FILE``: ``LATE + "<count>:<host>"``, *count* messages that *host* wrote reached the central copy after
+#: the chat had moved on, and are filed beside the conversation there (a tail).
+LATE = "late:"
+#: In the profile home: session id -> {"<host> <epoch>": how many rows of that tail a line is owed of already}.
+LATE_FILE = "fabric-late-noted.json"
+LATE_ASK_S = 2.0        # how long a turn's reply waits for the central copy's word on what it filed
+#: A turn that still waits for the computer the chat leaves after this long shows the chat a line.
+WAIT_LINE_AFTER_S = 3.0
+#: The longest a computer that does not answer is waited for: the coordinator grants another one 75 s after its last
+#: renewal, and the asks are 15 s apart at most (``host_pin.admit``); ``LEAVE_WAIT_S`` for one whose process is up.
+SILENT_WAIT_S = 90.0
 RAN_HERE = ""
 #: In ``PLACED_FILE``: the session was placed, its computer confirmed that it left (it stopped there and its rows are
 #: in the central copy; the lease may not be back yet, and the coordinator's own wait then applies), and no turn of
@@ -147,7 +163,8 @@ class HostUnavailable(RuntimeError):
 
 class Owed(NamedTuple):
     """One line the owner is owed. ``id`` is the entry's own, and no later entry gets it; ``what``: a computer
-    the session left without its word, ``REPLACED`` + a computer, ``LOST``, or ``UNSEEN`` + a computer."""
+    the session left without its word, ``REPLACED`` + a computer, ``LOST``, ``UNSEEN`` + a computer, or ``LATE`` +
+    a count and a computer."""
     id: str
     what: str
 
@@ -333,6 +350,44 @@ def _owe(home: Path, session_id: str, host: str) -> None:
         note_placed(home, session_id, {**_ledger(home, session_id), uuid.uuid4().hex: host}, SILENT_FILE)
 
 
+def note_late(config: Mapping[str, Any], home: Path, session_id: str, host: str) -> None:
+    """Owe the chat a line of the messages that reached the central copy beside its conversation since this last
+    looked: per computer that wrote them, how many (``LATE``). The central copy is asked (``fabric.central_copy``'s
+    ``receiver``, for at most ``LATE_ASK_S``); a profile that names none, and a chat that was never on a pool
+    computer, ask nothing. What *host*, the computer the turn ran on, wrote itself is noted and owes no line: its
+    pull replaced those messages, and said so (``REPLACED``). Raises what the ask and the files raise."""
+    copy = (config.get("fabric") or {}).get("central_copy") or {}
+    if not copy.get("receiver") or was_placed(home).get(session_id) in (None, FRESH):
+        return
+    keys = json.loads(Path(copy["keys"]).expanduser().read_text(encoding="utf-8"))
+    key_id = next(iter(keys))
+    tails = call(copy["receiver"], "tails", {"session_id": session_id}, key_id, bytes.fromhex(keys[key_id]),
+                 timeout_s=LATE_ASK_S)
+    with _noting:
+        noted = dict(was_placed(home, LATE_FILE).get(session_id) or {})
+        before, late = dict(noted), {}
+        for tail in tails:
+            name = f"{tail['host']} {tail['epoch']}"
+            if tail["session_id"] != session_id or tail["rows"] <= noted.get(name, 0):
+                continue
+            if tail["host"].lower() != host.lower():
+                late[tail["host"]] = late.get(tail["host"], 0) + tail["rows"] - noted.get(name, 0)
+            noted[name] = tail["rows"]
+        for wrote, count in late.items():       # owed first: a gateway that dies here says the line twice, not never
+            _owe(home, session_id, f"{LATE}{count}:{wrote}")
+        if noted != before:
+            note_placed(home, session_id, noted, LATE_FILE)
+
+
+async def _late(config: Mapping[str, Any], home: Path, session_id: str, host: str) -> None:
+    """``note_late``, for a turn that runs whatever the central copy answers: the next turn asks again."""
+    try:
+        await asyncio.to_thread(note_late, config, home, session_id, host)
+    except Exception:
+        logger.warning("fabric session %s: what the central copy filed beside it could not be noted", session_id,
+                       exc_info=True)
+
+
 def to_say(home: Path, session_id: str, host: str) -> list[Owed]:
     """What a reply of a turn on *host* says is owed. *host* was left without nothing of its own: its name is for
     the others (model ``warning-names-itself``). A read: nothing is taken out here, whether the turn ran or
@@ -369,13 +424,21 @@ def owed_line(owed: Collection[Owed]) -> str:
         lines.append(f"{len(unseen)} message{'s were' if many else ' was'} delivered into this chat while it ran on "
                     f"{hosts}, which does not have {'them' if many else 'it'}: the answers from there are without "
                     f"{'them' if many else 'it'}.")
+    late = [name[len(LATE):].partition(":") for name in whats if name.startswith(LATE)]
+    if late:
+        count = sum(int(rows) for rows, _, _ in late)
+        many = count > 1
+        lines.append(f"{count} message{'s' if many else ''} of this chat written on "
+                     f"{', '.join(dict.fromkeys(name for _, _, name in late))} reached the central copy after the "
+                     f"chat had moved on: {'they are' if many else 'it is'} not in the conversation, and "
+                     f"{'are' if many else 'is'} kept beside it there (`python -m fabric.receiver tails list`).")
     return f"({' '.join(lines)})" if lines else ""
 
 
 def silent_hosts(owed: Collection[Owed]) -> str:
     """The computers in *owed* that the session left without their word."""
     return ", ".join(dict.fromkeys(
-        entry.what for entry in owed if entry.what != LOST and not entry.what.startswith((REPLACED, UNSEEN))))
+        entry.what for entry in owed if entry.what != LOST and not entry.what.startswith((REPLACED, UNSEEN, LATE))))
 
 
 def _unwritten(error: OSError) -> HostUnavailable:
@@ -817,6 +880,23 @@ class SessionHosts:
         finally:
             self._leaving.pop((process.host, session_id), None)
 
+    async def _waits_for(self, home: Path, session_id: str, pin: str,
+                         show: Optional[Callable[[str], Awaitable[Any]]]) -> None:
+        """Beside a turn that asks the chat's computer to give it up: when the turn still waits for that computer
+        after ``WAIT_LINE_AFTER_S``, *show* is given one line that says so, and how long a computer that does not
+        answer is waited for. The wait is not shortened. Cancelled by the turn once it waits no more; a computer
+        that said the session left is waited for no longer, and gets no line."""
+        if show is None:
+            return
+        await asyncio.sleep(WAIT_LINE_AFTER_S)
+        try:
+            place = await asyncio.to_thread(self._place, home, session_id)
+            if place is not None and place[1].lower() != pin.lower():
+                await show(f"(Waiting for {place[1]} to give this chat back. A computer that does not answer is "
+                           f"waited for until its lease has run out: up to {SILENT_WAIT_S:.0f} s.)")
+        except Exception:
+            logger.warning("fabric session %s: the line that it waits was not shown", session_id, exc_info=True)
+
     # ---- a turn ----------------------------------------------------------------------------------------------------
 
     async def _here(self, session_key: str, session_id: str, home: Path) -> None:
@@ -984,19 +1064,26 @@ class SessionHosts:
                   session_id: str, message: Any, context_prompt: str = "", platform: str = "",
                   chat: Optional[Mapping[str, str]] = None, token: str = "", has_history: bool = False,
                   cancelled: Callable[[], bool] = lambda: False, wait_s: float = host_pin.PIN_WAIT_S,
-                  pin: Optional[str] = None, grew: Callable[[], bool] = lambda: False) -> Optional[dict[str, Any]]:
+                  pin: Optional[str] = None, grew: Callable[[], bool] = lambda: False,
+                  show: Optional[Callable[[str], Awaitable[Any]]] = None) -> Optional[dict[str, Any]]:
         """Run one turn on the session's pinned computer. None when the turn is not placed (the switch is off, or no
         pin is in force): the caller runs it here, as today. Raises ``host_pin.PinnedHostUnavailable`` or
         ``HostUnavailable`` when the pinned computer cannot take it, and ``NotesUnreadable`` when the hand-over's
         files cannot be opened; nothing ran then. *pin* is the pin the caller already read and checked the profile
         against ("" for none); without it the pin is read here. *grew*: whether the gateway's transcript of the
         chat holds more messages now than when *has_history* was read. What the reply owes the owner is in
-        ``owed``, and stays owed until a message that carried it was delivered (``said``)."""
+        ``owed``, and stays owed until a message that carried it was delivered (``said``). *show*: shows the chat
+        a line while the turn waits (``_waits_for``)."""
         on = host_pin.sessions_mode(config) == host_pin.FABRIC
         if pin is None:
             pin = await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host) if on else ""
         if not pin:
-            await self._here(session_key, session_id, home)
+            waits = asyncio.ensure_future(self._waits_for(home, session_id, "", show))
+            try:
+                await self._here(session_key, session_id, home)
+            finally:
+                waits.cancel()
+            await _late(config, home, session_id, "")
             return None
         self._forced.pop(session_key, None)     # a force is for the handoff it was given for: a placed turn ends it
         before = was_placed(home).get(session_id)
@@ -1026,36 +1113,40 @@ class SessionHosts:
                 if self._granted.get(earlier) in (None, earlier_host):
                     await asyncio.to_thread(_owes_nothing, Path(earlier_home), earlier, earlier_host)
         self._in_chat[session_key] = session_id
-        was = await self._leaves_for(home, session_id, pin)
-        post = http_post(config["fabric"]["coordinator"]["url"], token)
-        asked_at = [self._clock()]
+        waits = asyncio.ensure_future(self._waits_for(home, session_id, pin, show))
+        try:
+            was = await self._leaves_for(home, session_id, pin)
+            post = http_post(config["fabric"]["coordinator"]["url"], token)
+            asked_at = [self._clock()]
 
-        def ask(request: Mapping[str, Any]) -> Optional[dict[str, Any]]:
-            asked_at[0] = self._clock()
-            body = {"session_id": session_id, "host": request["pin"], "chat": chat is not None}
-            # The coordinator moves a chat only with this holder's word on how long it has not heard the computer
-            # the COORDINATOR has as holder. That one is whom it last granted, which is not always where the
-            # session ran: a computer that took the grant and never held the session is on no record here, and
-            # without its quiet time no other computer is ever granted (model ``quiet-of-the-place-only``).
-            holder = self._granted.get(session_id) or (was[1] if was is not None else None)
-            if holder and holder.lower() != pin.lower():
-                body["holder_quiet_s"] = round(self.quiet_s(session_id, holder), 3)
-            try:
-                grant = post(GRANT_PATH, body)["grant"]
-            except urllib.error.HTTPError as refused:
-                said = refused.read()[:2000]
-                named = _holder_named(said)
-                if named:   # a gateway that restarted learns the holder from the refusal; the next ask answers it
-                    self._granted[session_id] = named
-                logger.info("fabric session %s: no grant on %s yet: %s", session_id, request["pin"],
-                            said[:300].decode(errors="replace"))
-                raise
-            self._granted[session_id] = grant["host"]
-            return {"host": grant["host"], "grant": grant}
+            def ask(request: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+                asked_at[0] = self._clock()
+                body = {"session_id": session_id, "host": request["pin"], "chat": chat is not None}
+                # The coordinator moves a chat only with this holder's word on how long it has not heard the computer
+                # the COORDINATOR has as holder. That one is whom it last granted, which is not always where the
+                # session ran: a computer that took the grant and never held the session is on no record here, and
+                # without its quiet time no other computer is ever granted (model ``quiet-of-the-place-only``).
+                holder = self._granted.get(session_id) or (was[1] if was is not None else None)
+                if holder and holder.lower() != pin.lower():
+                    body["holder_quiet_s"] = round(self.quiet_s(session_id, holder), 3)
+                try:
+                    grant = post(GRANT_PATH, body)["grant"]
+                except urllib.error.HTTPError as refused:
+                    said = refused.read()[:2000]
+                    named = _holder_named(said)
+                    if named:   # a gateway that restarted learns the holder from the refusal; the next ask answers it
+                        self._granted[session_id] = named
+                    logger.info("fabric session %s: no grant on %s yet: %s", session_id, request["pin"],
+                                said[:300].decode(errors="replace"))
+                    raise
+                self._granted[session_id] = grant["host"]
+                return {"host": grant["host"], "grant": grant}
 
-        # By the pin the handoff above was decided for: one read again here could name another computer, or none.
-        placed = await asyncio.to_thread(lambda: host_pin.admit(
-            {"session_id": session_id}, pin, ask, wait_s=wait_s, cancelled=cancelled))
+            # By the pin the handoff above was decided for: one read again here could name another computer, or none.
+            placed = await asyncio.to_thread(lambda: host_pin.admit(
+                {"session_id": session_id}, pin, ask, wait_s=wait_s, cancelled=cancelled))
+        finally:
+            waits.cancel()     # the grant is in, or the turn is refused: it waits for that computer no more
         host, grant = placed["host"], placed["grant"]
         process = await self._process(home, profile, host, config, token)
         if cancelled():     # stopped while the process started: nothing was sent, and nothing is sent now
@@ -1108,6 +1199,7 @@ class SessionHosts:
         frame = result.get("frame") or {}
         if frame and not frame.get("success"):
             logger.warning("fabric session %s: the reply from %s was refused: %s", session_id, host, frame.get("error"))
+        await _late(config, home, session_id, host)
         owed = await _owed_after(home, session_id, host)
         return {**result, "host": host, "epoch": grant["epoch"], "final_response": turn["reply"],
                 "left_silent": silent_hosts(owed), "owed_line": owed_line(owed), "owed": owed}

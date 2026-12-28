@@ -3,6 +3,9 @@
 It reads which sessions were written (``SessionCopyReader``, by a version per row), and pushes what the copy lacks:
 
 * a session is pushed when its turn ends, and while a turn runs often enough that no row waits more than ``WITHIN_S``;
+* a receiver that gave no answer is asked each round whether it answers again (``answering``), and what waits goes
+  then, not ``WITHIN_S`` after the push that failed: a computer whose link was cut holds rows no copy has, and may be
+  gone seconds after the link is back;
 * every ``SWEEP_S`` each session's version is compared with the one the receiver acknowledged, and what is behind is
   offered again, one batch at a time between the live sessions;
 * a push carries the rows written since the last acknowledged version. The whole session goes only when the copy holds
@@ -50,6 +53,7 @@ SWEEP_S = 300.0
 TICK_S = 1.0
 CHUNK_BYTES = 8 * 1024 * 1024
 _SLOWEST_BYTES_PER_S = 2 * 1024 * 1024      # how long a big batch may take before the receiver counts as silent
+_ASK_S = 3.0            # how long the ask "does the receiver answer again" waits: a new connection is tried each round
 
 #: ``send(call name, arguments, body size) -> the answer``; OSError when there is none.
 Send = Callable[[str, Mapping[str, Any], int], Any]
@@ -106,6 +110,19 @@ def sender(url: str, key_id: str, key: bytes) -> Send:
     return send
 
 
+def answering(url: str, key_id: str, key: bytes) -> Callable[[], bool]:
+    """Whether the receiver at *url* answers now: asked while it is silent, once a round. A refusal is an answer."""
+    def answers() -> bool:
+        try:
+            call(url, "position", {"session_id": ""}, key_id, key, timeout_s=_ASK_S)
+        except urllib.error.HTTPError:
+            return True
+        except (OSError, http.client.HTTPException, ValueError):
+            return False
+        return True
+    return answers
+
+
 class Source:
     """One profile's store, where its sessions' summary trees are read (*tree*: ``export_session_tree``), which of
     its sessions were imported from the copy (*pulled*), the lock a pull into it holds (*lock*: ``pull.home_lock``),
@@ -157,7 +174,8 @@ _NO_TREE: dict[str, Any] = {"whole": True, "messages": [], "nodes": [], "lifecyc
 class SyncLoop:
     def __init__(self, sources: Sequence[Source], state: SyncState, send: Send, leases: Leases, *,
                  before_push: BeforePush = lambda _session_id: None, clock: Callable[[], float] = time.monotonic,
-                 now_ms: Callable[[], int] = _now_ms, chunk_bytes: int = CHUNK_BYTES) -> None:
+                 now_ms: Callable[[], int] = _now_ms, chunk_bytes: int = CHUNK_BYTES,
+                 answers: Optional[Callable[[], bool]] = None) -> None:
         self._sources, self._state, self._send, self._leases = list(sources), state, send, leases
         self._before_push, self._clock, self._now_ms, self._chunk = before_push, clock, now_ms, chunk_bytes
         self._waiting: OrderedDict[Key, float] = OrderedDict()    # written since the last push -> when that was noticed
@@ -167,6 +185,8 @@ class SyncLoop:
         self._tree: Optional[tuple[str, dict[str, Any]]] = None    # the tree whose pieces are being sent
         self._sweep_at = self._retry_at = clock()
         self._live_first = True
+        self._answers = answers or self._position_answers
+        self._silent = False        # the last round ended on a receiver that gave no answer
         for source in self._sources:
             source.go_on_from(state.marks(source.name))
 
@@ -179,7 +199,10 @@ class SyncLoop:
         """One round, about once a second: note what was written, push what is due, then one batch of the backlog."""
         now = self._clock()
         if now < self._retry_at:
-            return
+            if not (self._silent and self._answers()):
+                return
+            logger.info("the receiver answers again, %d session(s) go now", len(self._waiting) + len(self._behind))
+        self._silent = False
         try:
             if now >= self._sweep_at:
                 self.sweep()
@@ -188,6 +211,7 @@ class SyncLoop:
             self._offer_due(now)
         except OSError as error:
             self._retry_at = now + WITHIN_S
+            self._silent = not isinstance(error, urllib.error.HTTPError)    # a refusal waits out the spacing
             logger.warning("the receiver did not answer, %d session(s) wait: %s", len(self._waiting) + len(self._behind),
                            error)
         except SessionCopyWentBack:
@@ -196,6 +220,16 @@ class SyncLoop:
             self._retry_at = now + WITHIN_S
             logger.warning("a store could not be read: %s", error)
             self.close()
+
+    def _position_answers(self) -> bool:
+        """``answering`` through ``send``, for a loop that was given no ask of its own."""
+        try:
+            self._send("position", {"session_id": ""}, 0)
+        except urllib.error.HTTPError:
+            return True
+        except OSError:
+            return False
+        return True
 
     @contextmanager
     def _reading(self, source: Source) -> Iterator[None]:

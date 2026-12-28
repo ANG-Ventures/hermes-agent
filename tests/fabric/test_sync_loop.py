@@ -266,6 +266,56 @@ def test_a_silent_receiver_leaves_the_writer_alone_and_gets_the_backlog_when_it_
     assert rig.same() and rig.same("other") and rig.central.tails() == []
 
 
+def test_a_receiver_that_answers_again_is_sent_what_waits_at_once(rig):
+    """Run 5 of card t_2e0aaeec: a computer that died within 15 s of its link coming back took what it wrote
+    since the cut with it. The copy is retried when the receiver answers, not at the next spacing."""
+    _begin(rig)
+    rig.run(1)
+    rig.fail = "down"
+    seed_messages(rig.host.store, SID, said("user", "during the cut"), said("assistant", "answered during the cut"))
+    rig.run(5)
+    assert len(rig.copy()) == 2
+    rig.fail = None                     # the link is back
+    rig.run(1)                          # and the computer is killed after one more round
+    assert rig.same()
+
+
+def test_a_receiver_that_refuses_every_call_is_not_asked_each_round(rig):
+    _begin(rig)
+    rig.run(1)
+    rig.fail, asked = "refuses", []
+    send = rig.send
+
+    def refuse(name, args, size):
+        asked.append(name)
+        if rig.fail:
+            raise urllib.error.HTTPError("http://receiver", 401, "not let in", None, None)
+        return send(name, args, size)
+    rig.loop._send = refuse
+    seed_messages(rig.host.store, SID, said("user", "u2"), said("assistant", "a2"))
+    rig.run(14)
+    assert asked == ["push"]            # the one that was refused, and nothing until the spacing is over
+    rig.fail = None
+    rig.run(2)
+    assert rig.same()
+
+
+def test_the_ask_whether_the_receiver_answers(tmp_path):
+    from fabric.sync.loop import answering
+    central = CentralStore(tmp_path / "central.db", KEYS)
+    server = listen(central, "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        assert answering(url, "test-1", KEYS["test-1"])()
+        assert answering(url, "nobody", b"a key the receiver does not hold")()      # refused: it answers
+    finally:
+        server.shutdown()
+        server.server_close()
+        central.close()
+    assert not answering(url, "test-1", KEYS["test-1"])()
+
+
 def test_a_session_the_receiver_cannot_take_does_not_hold_the_others(rig, monkeypatch, caplog):
     _begin(rig, said("user", "z" * 5000), session="big")
     _begin(rig)
