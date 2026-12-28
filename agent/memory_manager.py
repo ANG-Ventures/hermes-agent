@@ -317,8 +317,9 @@ class MemoryManager:
     def _group_chat_kept_out(self) -> bool:
         """``group_sessions.memory_capture: false``: what is said in a group, channel or thread is not handed to a
         provider to keep. Asked at every hand-off, so an edit of the config reaches running chats. Recall is not
-        gated, nor is a save the agent makes with a memory tool."""
-        return self._chat_type not in ("", "dm") and not group_memory_capture()
+        gated, nor is a save the agent makes with a memory tool. The config is the bound profile's: a caller may name
+        that profile by its secret scope alone (``caller_scope``), with the process's own home still active."""
+        return self._chat_type not in ("", "dm") and not in_owner_home(self._bound_scope, group_memory_capture)()
 
     def _tool_call_keywords(self, provider: MemoryProvider) -> Optional[frozenset[str]]:
         """The keywords ``provider.handle_tool_call`` declares; None when it takes any (``**kwargs``, or

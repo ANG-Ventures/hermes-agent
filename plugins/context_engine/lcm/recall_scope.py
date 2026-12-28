@@ -11,6 +11,7 @@ import json
 from collections.abc import Callable
 from typing import Any, Dict, List, Optional
 
+from .retrieval_core import stored_sessions
 from .store import MessageStore
 
 
@@ -53,13 +54,6 @@ class ScopedMessageStore(MessageStore):
         return {**scan, "rows": rows, "returned_rows": len(rows), "truncated": True}
 
 
-def _stored_sessions(store: MessageStore) -> list[str]:
-    with store._write_lock:
-        connection = store.connection
-        return [] if connection is None else [
-            str(row[0]) for row in connection.execute("SELECT DISTINCT session_id FROM messages")]
-
-
 def recall_reader(engine: Any) -> Any:
     """*engine*, or the copy a limited caller's tools run on. The chat the caller is in stays readable: it is the
     context being answered. What LCM derives from all sessions together names no session to judge it by, so a limited
@@ -70,7 +64,7 @@ def recall_reader(engine: Any) -> Any:
         return engine
     reader = copy.copy(engine)
     reader._store = ScopedMessageStore(engine._store, frozenset(
-        [engine.current_session_id, *filter(admits, _stored_sessions(engine._store))]))
+        [engine.current_session_id, *filter(admits, stored_sessions(engine._store))]))
     reader._assertions = reader._query_views = reader._adaptive_retrieval = None
     return reader
 
