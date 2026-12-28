@@ -174,13 +174,21 @@ def next_run_at(conn: sqlite3.Connection, job_id: str) -> Optional[str]:
 def prune(conn: sqlite3.Connection, *, keep_per_job: int = 50) -> int:
     """Delete closed occurrences past the newest *keep_per_job* of each job; returns how many. A job's newest ``done``
     slot always stays: it is the proof that a store rewound to an older time must not fire that slot again. The newest
-    ``done`` row of each cause is kept, because a manual run, or the requeue of one, is not a scheduled slot and must
-    not take the place of one."""
+    ``done`` row is kept for each cause, and apart for rows that descend from a manual run: those are not scheduled
+    slots and must not take the place of one. The rows a kept row retries stay with it, else a later prune could not
+    tell where it descends from."""
     newest = "ORDER BY due_at DESC, created_at DESC, id DESC"
     with _store_errors():
         return conn.execute(
-            "DELETE FROM occurrences WHERE id IN (SELECT id FROM (SELECT id, state,"
+            "DELETE FROM occurrences WHERE id NOT IN ("
+            "WITH RECURSIVE line(id, cause, parent) AS (SELECT id, cause, retry_of FROM occurrences"
+            " UNION SELECT line.id, o.cause, o.retry_of FROM line JOIN occurrences o ON o.id=line.parent),"
+            " closed AS (SELECT id, retry_of, state,"
             f" row_number() OVER (PARTITION BY job_id {newest}) AS nth,"
-            f" row_number() OVER (PARTITION BY job_id, state, cause {newest}) AS nth_alike"
-            f" FROM occurrences WHERE NOT ({_IS_OPEN}))"
-            " WHERE nth > ? AND NOT (state='done' AND nth_alike=1))", (keep_per_job,)).rowcount
+            " row_number() OVER (PARTITION BY job_id, state, cause,"
+            f" id IN (SELECT id FROM line WHERE cause='manual') {newest}) AS nth_alike"
+            f" FROM occurrences WHERE NOT ({_IS_OPEN})),"
+            f" kept(id, parent) AS (SELECT id, retry_of FROM occurrences WHERE {_IS_OPEN}"
+            " UNION SELECT id, retry_of FROM closed WHERE nth <= ? OR (state='done' AND nth_alike=1)"
+            " UNION SELECT o.id, o.retry_of FROM kept JOIN occurrences o ON o.id=kept.parent)"
+            " SELECT id FROM kept)", (keep_per_job,)).rowcount

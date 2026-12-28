@@ -159,6 +159,24 @@ def test_prune_keeps_the_scheduled_slot_when_a_manual_run_was_requeued(conn):
         store.plan(conn, JOB, _slot(1), "schedule", schedule_key=KEY)
 
 
+def test_prune_keeps_a_scheduled_slot_that_only_its_requeue_finished(conn):
+    slot = store.plan(conn, JOB, _slot(1), "schedule", schedule_key=KEY)
+    assert store.move(conn, slot.id, expect="due", to="running")
+    assert store.move(conn, slot.id, expect="running", to="interrupted")
+    finished = store.plan(conn, JOB, _slot(1), "requeue", schedule_key=KEY, retry_of=slot.id)
+    assert store.move(conn, finished.id, expect="due", to="done")
+    manual = _finish(conn, 2, cause="manual")
+    again = store.plan(conn, JOB, _slot(2), "requeue", schedule_key=KEY, retry_of=manual)
+    assert store.move(conn, again.id, expect="due", to="done")
+    _finish(conn, 3, cause="manual")  # a newer one: nothing but its requeue keeps the manual run of day 2
+    for _ in range(2):  # the second prune still knows which requeue came from a manual run
+        store.prune(conn, keep_per_job=0)
+        assert {slot.id, finished.id, manual, again.id} <= _ids(conn)
+    assert store.move(conn, slot.id, expect="interrupted", to="missed")
+    store.prune(conn, keep_per_job=0)
+    assert finished.id in _ids(conn)
+
+
 CALLS = {
     "open_for": lambda c: store.open_for(c, JOB),
     "plan": lambda c: store.plan(c, JOB, _slot(29), "schedule", schedule_key=KEY),
