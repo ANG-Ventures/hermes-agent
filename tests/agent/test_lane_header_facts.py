@@ -270,6 +270,27 @@ def test_a_table_only_pool_stays_on_this_machine_after_its_table_is_gone(registr
         assert rh.receipt_relay_class(_NEW, "https://relay.example.com/v1") == ""
 
 
+@pytest.mark.parametrize("read_by", ["publish", "table"])
+def test_a_pool_that_lists_no_word_keeps_its_guard_when_its_row_goes(registry, lf, home, monkeypatch, read_by):
+    """The guard follows from having been a pool, not from a word in the row. Each home remembers its own pools."""
+    _add_pool(home, monkeypatch, [])
+    facts = lf.lane_of(_NEW)
+    assert facts.capabilities == frozenset()
+    if read_by == "publish":                         # the plugin read the table; this module never did
+        lf._homes.clear()
+        home.table.unlink()
+        lf.register(facts)
+    nothing = lambda: None                                                                    # noqa: E731
+    for change in (nothing, lambda: home.write_table(), lambda: home.write(home.table, "{"),
+                   lambda: home.table.unlink(missing_ok=True)):
+        change()
+        with pytest.raises(rh.LoopbackLaneRefused, match=_NEW):
+            rh.require_loopback_lane("https://relay.example.com/v1", _NEW)
+        assert rh.require_loopback_lane(_DIALS[_NEW], _NEW) == _NEW
+        assert rh.require_loopback_lane("https://relay.example.com/v1", "claude-cpr") == ""   # never had a row
+        assert _NEW not in lf.pools() or change is nothing                                    # a grant still ends
+
+
 def test_the_loopback_guard_knows_every_spelling_that_gets_a_pools_headers(registry, home):
     """claude-aprs is claude-apr with its default harness written out; no provider plugin has that alias."""
     assert _headers_sent("claude-aprs", _RELAY["claude-apr"]) == _headers_sent("claude-apr")
@@ -309,3 +330,70 @@ def test_a_non_streaming_messages_call_keeps_the_receipt(registry, name, dials, 
                             _capture_anthropic_response_headers=lambda response: None)
     reply = cch._dispatch_nonstreaming_api_request(agent, {}, make_client=lambda *a, **k: object())
     assert (getattr(reply, "pool_headers", None) or {}).get("x-pool-served-by") == seat
+
+
+# ── the URL a call used decides its receipt ───────────────────────────────
+
+_ENTRY = "my-apr"                                   # a user's provider entry, registered on the claude-apr relay
+
+
+def _recorded_seat(url, *, streaming):
+    """The seat the ledger row of one Messages call of ``_ENTRY`` to ``url`` gets, when the reply names sub-vps-7."""
+    from agent import chat_completion_helpers as cch
+
+    reply = SimpleNamespace(headers={"x-pool-served-by": "sub-vps-7"})
+
+    def create(api_kwargs, *, client, on_response=None):
+        if on_response:
+            on_response(reply)
+        return SimpleNamespace(usage=None)
+
+    agent = SimpleNamespace(provider=_ENTRY, model="claude-opus-5-5", api_mode="anthropic_messages", base_url=url,
+                            _anthropic_messages_create=create,
+                            _capture_anthropic_response_headers=lambda response: None)
+    if streaming:                                    # it keeps every reply's headers; the ledger row is the gate
+        message = cch._stamp_pool_headers(SimpleNamespace(usage=None), cch._snapshot_pool_headers(reply))
+    else:
+        message = cch._dispatch_nonstreaming_api_request(agent, {}, make_client=lambda *a, **k: object())
+        assert bool(getattr(message, "pool_headers", None)) is (url == _RELAY["claude-apr"])
+    return cch._api_call_identity(agent, getattr(message, "pool_headers", None) or {}, _ENTRY)[0]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("url,seat", [("https://example.com", None), (_RELAY["claude-apr"], "sub-vps-7")])
+def test_an_entry_on_a_pool_relay_records_a_seat_only_when_it_dialed_it(registry, monkeypatch, streaming, url, seat):
+    monkeypatch.setitem(_DIALS, _ENTRY, _RELAY["claude-apr"])
+    assert _recorded_seat(url, streaming=streaming) == seat
+
+
+@pytest.mark.parametrize("name", [_ENTRY, "claude-dalrf"])
+def test_the_registered_relay_answers_only_when_no_url_is_given(registry, monkeypatch, name):
+    """An advisor's call in a composite turn carries only the provider's name."""
+    assert rh.receipt_relay_class(name) == ""
+    monkeypatch.setitem(_DIALS, name, _RELAY["claude-apr"])
+    rh.reset_affinity_relay_origins()
+    assert rh.receipt_relay_class(name) == rh.receipt_relay_class(name, "") == "seat"
+    assert rh.receipt_relay_class(name, _RELAY["claude-apr"]) == "seat"
+    for url in ("https://example.com", "http://127.0.0.1:18899/anthropic", "no-scheme.example.com"):
+        assert rh.receipt_relay_class(name, url) == ""
+        assert not rh.messages_call_keeps_receipt(name, url)
+
+
+# ── the expensive-model warning ───────────────────────────────────────────
+
+
+def test_the_cost_warning_fires_on_subscription_lanes_and_not_on_the_credit_relays(registry, monkeypatch):
+    """A lane has a known price when a subscription seat bills it, whatever its mode, harness or pin. Decided for all of
+    them as for claude-alr: the warning is about the model picked, and the lane does not change that."""
+    from hermes_cli.model_cost_guard import expensive_model_warning
+
+    monkeypatch.setitem(up._OFFICIAL_DOCS_PRICING, ("anthropic", "claude-costly-9"), up.PricingEntry(
+        input_cost_per_million=up.Decimal("20.01"), output_cost_per_million=up.Decimal(50), source="official_docs_snapshot"))
+
+    def warned(model):
+        return {n for n in _FACTS for provider in (n, f"custom:{n}")
+                if expensive_model_warning(model, provider=provider, base_url=_DIALS.get(n))}
+
+    silent = {"claude-elr", "claude-epr", "claude-elx-0", "claude-elx-7", "claude-epx-7"}
+    assert warned("claude-costly-9") == set(_FACTS) - silent
+    assert warned("claude-opus-5-5") == set()

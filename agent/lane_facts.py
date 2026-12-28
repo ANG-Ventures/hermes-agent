@@ -100,6 +100,7 @@ class _Home:
     table_read: Optional[dict[str, Any]] = None  # the table last compiled, good or bad
     table_good: bool = False                   # the table on disk now is the one ``grammar`` came from
     seats: Optional[dict[str, str]] = None     # the seat names ``generation`` last counted
+    ever_pools: set[str] = field(default_factory=set)  # every pool published or read from a good table; only grows
 
 
 _lock = threading.Lock()
@@ -213,6 +214,7 @@ def _current_grammar(home: _Home) -> Optional[_Grammar]:
                     home.grammar, home.generation = fresh, _next_generation()
                 _warned.discard(what)
                 home.table_good = True
+                home.ever_pools.update(pool.name for pool in fresh.pools.values())
         return home.grammar
 
 
@@ -275,6 +277,8 @@ def register(facts: LaneFacts, aliases: tuple[str, ...] = ()) -> None:
         facts = replace(facts, capabilities=facts.capabilities.intersection(CAPABILITIES))
     home = _bound_home()
     with _lock:
+        if facts.face == "pool":
+            home.ever_pools.add(facts.name)
         kept = {a: name for a, name in home.aliases.items() if name != facts.name}
         new_aliases = {**kept, **{a.strip().lower(): facts.name for a in aliases}}
         if home.published.get(facts.name) == facts and new_aliases == home.aliases:
@@ -338,6 +342,15 @@ def _pool_rows() -> Mapping[str, frozenset[str]]:
 def pools(capability: Optional[str] = None) -> frozenset[str]:
     """The pools whose row lists ``capability``; every pool without one."""
     return frozenset(name for name, words in _pool_rows().items() if capability is None or capability in words)
+
+
+def ever_pools() -> frozenset[str]:
+    """Every pool this process has known in the bound home, also after its row or its table is gone. For a
+    restriction, which must outlive the row; a grant asks :func:`pools`."""
+    home = _bound_home()
+    _current_grammar(home)
+    with _lock:
+        return frozenset(home.ever_pools)
 
 
 def pool_words(provider: Optional[str]) -> Optional[frozenset[str]]:
