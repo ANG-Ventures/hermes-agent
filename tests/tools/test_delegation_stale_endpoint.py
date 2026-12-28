@@ -104,31 +104,37 @@ def test_a_hand_picked_mirror_of_a_built_in_provider_stays_pinned(provider, env,
     monkeypatch.delenv(f"{env}_BASE_URL", raising=False)
     with pytest.raises(ValueError, match=f"dispatched on {mirror}, .* is now {default}"):
         recover_route_parent(None, route, credential_ref=ref)
-    # Without a mirror the name chose the endpoint, so there is nothing to pin.
-    assert _record({"provider": provider, "model": "m"})[0]["base_url"] is None
+    # Without a mirror the unit starts: a recorded default still matches what the name answers.
+    route, ref = _record({"provider": provider, "model": "m"})
+    assert recover_route_parent(SimpleNamespace(base_url="", api_key=None), route, credential_ref=ref).base_url == default
 
 
+@pytest.mark.parametrize("removed_before", ["dispatch", "start"])
 @pytest.mark.parametrize("provider,env,default", [
     ("router", "RAMP_ROUTER_BASE_URL", "https://api.router.com/v1"), ("meta-ai", "META_BASE_URL", "https://api.meta.ai/v1")])
-def test_a_mirror_a_plugin_read_into_its_own_default_stays_pinned(provider, env, default, monkeypatch):
+def test_a_mirror_a_plugin_read_into_its_own_default_stays_pinned(provider, env, default, removed_before, monkeypatch):
     """These plugins declare the env var's value as their default endpoint when they load, so the dispatcher is a
-    process that loaded them with the mirror set. This one, the unit, loaded them without it."""
+    process that loaded them with the mirror set. It keeps using the mirror when the variable goes away before the
+    dispatch. This process, the unit, loaded them without it."""
     mirror = "https://mirror.example/v1"
     keys = {"RAMP_ROUTER_API_KEY": "sk-test-key-6789", "MODEL_API_KEY": "sk-test-key-6789"}
     for name, value in keys.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv(env, raising=False)
     Path(os.environ["HERMES_HOME"], "config.yaml").write_text(f"model:\n  provider: {provider}\n  default: m\n")
-    code = ("import json, sys; from tests.tools.test_delegation_stale_endpoint import _record; "
+    code = ("import json, os, sys; from tests.tools.test_delegation_stale_endpoint import _record; "
+            "from hermes_cli.auth import PROVIDER_REGISTRY; PROVIDER_REGISTRY[sys.argv[1]]; "
+            "sys.argv[2] == 'dispatch' and os.environ.pop(sys.argv[3]); "
             "print(json.dumps(_record({'provider': sys.argv[1], 'model': 'm'})))")
-    proc = subprocess.run([sys.executable, "-c", code, provider], env={**os.environ, env: mirror},
+    proc = subprocess.run([sys.executable, "-c", code, provider, removed_before, env], env={**os.environ, env: mirror},
                           cwd=str(Path(__file__).parents[2]), capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr[-3000:]
     route, ref = json.loads(proc.stdout.splitlines()[-1])
     assert route["base_url"] == mirror
     with pytest.raises(ValueError, match=f"dispatched on {mirror}, .* is now {default}"):
         recover_route_parent(None, route, credential_ref=ref)
-    assert _record({"provider": provider, "model": "m"})[0]["base_url"] is None
+    route, ref = _record({"provider": provider, "model": "m"})
+    assert recover_route_parent(SimpleNamespace(base_url="", api_key=None), route, credential_ref=ref).base_url == default
 
 
 @pytest.mark.parametrize("provider", ["auto", "custom"])
