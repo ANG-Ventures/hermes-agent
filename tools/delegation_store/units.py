@@ -233,12 +233,12 @@ def _rows(conn: sqlite3.Connection, path: Path, validate: Callable[[dict[str, An
     return rows
 
 
-def _check(rows: _Rows, meta: _Meta) -> None:
+def _check(rows: _Rows, meta: _Meta | None) -> None:
     """Raise when a row was damaged after it was written: a reader would take a live unit for a missing or invalid one."""
     every = {**rows.registry["records"], **rows.lost}
     bad = [rid for rid, record in every.items() if record is _UNREADABLE]
-    if bad or len(every) != meta.units:
-        raise ValueError(f"{len(every)} rows of {meta.units}, damaged: {bad[:5]}")
+    if meta is None or bad or len(every) != meta.units:
+        raise ValueError(f"{len(every)} rows of {meta and meta.units}, damaged: {bad[:5]}")
 
 
 def _differs(old: Any, new: Any) -> bool:

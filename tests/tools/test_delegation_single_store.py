@@ -139,6 +139,39 @@ def test_a_profile_has_its_own_rows(home):
     assert (other / "state" / "delegation_units.db").stat().st_mode & 0o777 == 0o600
 
 
+def test_a_cancel_and_an_adoption_find_the_unit(home):
+    _dispatch(home, "a")
+    looked = []
+    store.claim_detached_adoptions(current_boot_id="9:1.0", stand_down_unknown=lambda at: looked.append(at) or [])
+    assert looked == [home.resolve()]
+    assert store.cancel_matching(all_active=True, include_kanban=True, reason="stop") == 1
+    assert _records(home)["a"]["state"] == "cancelled" and _json_files(home) == []
+
+
+def test_a_dropped_unit_leaves_its_row_for_thirty_days(home, monkeypatch):
+    assert _finish("a", _dispatch(home, "a", runtime="in_process"))
+    _delivered("a")
+    now = [time.time() + 8 * DAY]
+    monkeypatch.setattr(store.time, "time", lambda: now[0])
+    _dispatch(home, "b", runtime="in_process")
+    assert list(_records(home)) == ["b"], "the registry keeps its 7 days"
+    ((did, body),) = sql("SELECT delegation_id, body FROM delegation_units_pruned")
+    assert did == "a" and json.loads(body)["outbox"][0]["state"] == "delivered"
+    assert _claimed() == [] and _rerun() == ["b"], "it is not read back"
+    now[0] += 23 * DAY
+    _dispatch(home, "c")
+    assert "a" not in dict(sql("SELECT delegation_id, updated_at FROM delegation_units_pruned"))
+
+
+def test_what_the_registry_says_beside_its_records_is_kept(home):
+    _dispatch(home, "a")
+    with store.locked_registry() as registry:
+        registry["operator_note"] = "kept"
+    _dispatch(home, "b")
+    units._CACHE.clear()
+    assert _load(home)["operator_note"] == "kept"
+
+
 def test_the_switch_that_is_gone_is_refused_nothing_and_said(home, caplog):
     from hermes_cli.record_switch import _parse
     for value, lines in (("on", 0), ("off", 1)):
@@ -346,6 +379,31 @@ def test_a_file_started_anew_takes_back_the_unfinished_units(home):
     assert set(_load(home)["records"]) == {"running", "undelivered", "new"} and _claimed() == ["undelivered"]
 
 
+@pytest.mark.parametrize("newer", ["row", "file"])
+def test_the_end_of_an_older_attempt_does_not_replace_a_newer_one(home, newer):
+    _dispatch(home, "a", runtime="in_process")
+    copy, stamp = _records(home), _revision(home)
+    if newer == "row":
+        assert _rerun() == ["a"]
+    else:
+        _dispatch(home, "b")  # the copy is older now
+        copy["a"]["attempt"]["generation"] = 1
+    copy["a"]["state"] = "cancelled"
+    _older_code_writes(home, copy, stamp)
+    record = _load(home)["records"]["a"]
+    assert (record["attempt"]["generation"], record["state"]) == (1, "running" if newer == "row" else "cancelled")
+
+
+def test_a_young_unit_comes_back_at_the_cap_and_the_next_dispatch_is_refused(home, monkeypatch):
+    monkeypatch.setattr(store, "MAX_REGISTRY_RECORDS", 3)
+    attempt = _dispatch(home, "a")
+    others = {did: {**_records(home)["a"], "delegation_id": did} for did in ("b", "c", "d")}
+    _older_code_writes(home, others, {"id": _revision(home)["id"], "rev": 0})
+    assert store.admission_refusal() == "registry_cap" and _persist(home, "e") == (None, "registry_cap")
+    assert _records(home)["a"]["state"] == "running" and len(_records(home)) == 4
+    assert _finish("a", attempt) and _claimed() == ["a"]
+
+
 def test_an_unfinished_old_unit_is_set_aside_and_its_late_result_delivered(home, monkeypatch, completions):
     monkeypatch.setattr(store, "LOCK_TIMEOUT_SECONDS", 0.2)
     attempts = {did: _dispatch(home, did, runtime="in_process") for did in ("direct", "spilled", "never")}
@@ -483,6 +541,13 @@ def test_an_unreadable_database_is_a_registry_error_and_drops_no_result(home, co
     assert len(never_lost._undelivered()) == 1 and never_lost._unclaimed() == [], "kept for the next tick"
     (home / "state" / "delegation_units.db").write_bytes(good)
     assert _drain(home) == 1 and completions.get_nowait()["summary"] == "a" and never_lost._undelivered() == []
+
+
+def test_a_row_that_went_missing_is_noticed_by_a_process_that_has_read_it(home):
+    assert _finish("a", _dispatch(home, "a"))
+    store.read_registry()
+    sql("DELETE FROM delegation_units")
+    assert store.admission_refusal() == "registry_error"
 
 
 def test_a_write_the_disk_refuses_changes_nothing_and_keeps_the_result(home, monkeypatch, completions):
