@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from gateway.config import GatewayConfig, Platform
+from gateway.mirror import _find_session_id
 from gateway.session import SessionEntry, SessionSource, SessionStore
 from hermes_cli.config_defaults import DEFAULT_CONFIG
 
@@ -232,3 +233,57 @@ def test_a_stale_file_rewritten_during_an_outage_stays_finished(open_store, unre
     assert _routes(broken) == {}
     broken.close_all_db_handles()
     assert _routes(open_store()) == {}
+
+
+def test_a_delivery_does_not_pick_a_participant_from_a_stale_file(open_store, tmp_path, monkeypatch):
+    """Two people talk in one group, the file knows only the first: a send that names neither goes to neither."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    def person(user):
+        return SessionSource(platform=Platform.TELEGRAM, chat_id="-1001", chat_type="group", user_id=user)
+
+    old = open_store(write_sessions_json=True)
+    first = old.get_or_create_session(person("a"))
+    old.close_all_db_handles()
+    assert _find_session_id("telegram", "-1001") == first.session_id
+    second = open_store().get_or_create_session(person("b"))
+    assert _find_session_id("telegram", "-1001") is None
+    assert _find_session_id("telegram", "-1001", user_id="b") == second.session_id
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_an_outage_start_does_not_bring_back_a_revoked_yolo(open_store, unread, durable):
+    """The file still says ON. It is not believed while state.db cannot be read, and state.db's value stands after."""
+    old = open_store(write_sessions_json=True)
+    key = old.get_or_create_session(_source("1")).session_key
+    old.set_session_yolo(key, True)
+    old.flush()
+    old.close_all_db_handles()
+    assert json.loads(_file(old).read_text())[key]["yolo_toggle"] is True
+    store = open_store()
+    store.set_session_yolo(key, durable)
+    store.close_all_db_handles()
+
+    broken = open_store()
+    recover = unread(broken)
+    _routes(broken)
+    assert broken._entries[key].yolo is False
+    broken._entries[key].display_name = "changed in the outage"
+    recover()
+    _routes(broken)
+    assert (broken._entries[key].yolo, broken._entries[key].display_name) == (durable, "changed in the outage")
+    broken.close_all_db_handles()
+    again = open_store()
+    _routes(again)
+    assert again._entries[key].yolo is durable
+
+
+def test_a_yolo_set_during_the_outage_stays(open_store, unread):
+    (key,) = _mirrored_store(open_store, "1")
+    broken = open_store()
+    recover = unread(broken)
+    _routes(broken)
+    broken._entries[key].yolo = True
+    recover()
+    _routes(broken)
+    assert broken._entries[key].yolo is True

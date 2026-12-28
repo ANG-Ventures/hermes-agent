@@ -57,6 +57,16 @@ def _digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def routing_file_key(sessions_dir: Path) -> str:
+    """The ``state_meta`` key of the sessions.json version that state.db has replaced."""
+    return f"gateway.sessions_json_finished.v1.{Path(sessions_dir).resolve()}"
+
+
+def routing_file_finished(store, path: Path) -> bool:
+    """Whether *store* has replaced *path* (a sessions.json) as it is now, so its routes are no news."""
+    return path.exists() and store.state_meta.get(routing_file_key(path.parent)) == _digest(path.read_bytes())
+
+
 @dataclass(eq=False)
 class RoutingFile:
     """What this process knows of sessions.json; a version of the file is the digest of its bytes."""
@@ -1066,6 +1076,8 @@ class SessionPersistenceMixin(SessionStoreHost):
             elif current[key] == baseline[key]:
                 self._entries[key] = durable_entry
                 held.pop(key, None)
+            elif key in self._entries and current[key].get("yolo_toggle") == baseline[key].get("yolo_toggle"):
+                self._entries[key].yolo = durable_entry.yolo  # changed here, but not its /yolo
         if finished_file:
             dropped = baseline.keys() - {key for key, _, _ in parsed}
             state.drop_routes_locked([key for key in dropped if current.get(key) == baseline[key]])
@@ -1275,10 +1287,12 @@ class SessionPersistenceMixin(SessionStoreHost):
     ) -> int:
         """Legacy import: sessions.json fills only keys *entries*/*held* lack. Returns how many
         mirror entries it skipped as retired routes. A finished file (``_finish_routing_file``) is
-        not imported again, unless state.db could not be read (*db_loaded* false)."""
+        not imported again, unless state.db could not be read (*db_loaded* false). A ``/yolo`` ON then reads
+        as OFF: the file may be older than the OFF that revoked it."""
         from gateway.session import SessionEntry
         sessions_file = self.sessions_dir / "sessions.json"
         retired = 0
+        may_be_stale = not db_loaded and not getattr(self, "_write_sessions_json", False)
         if not sessions_file.exists():
             return retired
         try:
@@ -1299,6 +1313,8 @@ class SessionPersistenceMixin(SessionStoreHost):
                         "Skipping invalid session entry %r: expected dict, got %s", key,
                         type(entry_data).__name__)
                     continue
+                if may_be_stale and entry_data.get("yolo"):
+                    entry_data = {**entry_data, "yolo": False, "yolo_toggle": False}
                 try:
                     store = self._routing_persistence
                     if store is not None and store.routing.route_retired(key, json.dumps(
@@ -1322,9 +1338,6 @@ class SessionPersistenceMixin(SessionStoreHost):
     def _routing_file(self) -> RoutingFile:
         return self._lazy("_routing_file_state", RoutingFile)
 
-    def _routing_file_key(self) -> str:
-        return f"gateway.sessions_json_finished.v1.{self._routing_scope()}"
-
     def _finish_routing_file(self, db_saved: bool = True) -> None:
         """After a full save state.db took (*db_saved*), record there that it holds every route of sessions.json
         as the file is now. Nothing rewrites the file after that, so a route dropped later (an idle prune
@@ -1336,7 +1349,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                 or (version := file.on_disk) in (None, file.finished)):
             return
         try:
-            store.state_meta.set(self._routing_file_key(), version)
+            store.state_meta.set(routing_file_key(self.sessions_dir), version)
             file.finished = version  # not ``on_disk`` again: a queued write may have moved it on
         except Exception as exc:
             logger.warning("gateway.session: could not record sessions.json as finished: %s", exc, exc_info=True)
@@ -1348,7 +1361,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         if store is None or file.loaded is None:
             return False
         try:
-            file.finished = store.state_meta.get(self._routing_file_key())
+            file.finished = store.state_meta.get(routing_file_key(self.sessions_dir))
         except Exception as exc:
             logger.warning("gateway.session: could not read whether sessions.json is finished: %s", exc, exc_info=True)
             return False
