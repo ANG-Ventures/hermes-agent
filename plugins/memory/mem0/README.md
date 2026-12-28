@@ -176,8 +176,8 @@ On `backend: hindsight` (`hindsight_backend.py`):
   applied**. No hold, replay or fallback. A new save after the last local check is a separate write, not fenced here.
 - **Several IDs.** Supply `memory_ids` (a list; a `memory_id` alongside it comes first). Duplicates run once.
   Fact UUIDs are compared case-insensitively before counting or sending. Document IDs remain case-sensitive.
-  A single `memory_id` with default flags still gets a single reply. Restore takes document IDs only.
-  No confirmation for explicit IDs without `delete_linked`. Each ID gets a fresh inspection, attempt and
+  A single `memory_id` with default flags still gets a single reply; with `force=true` it runs as a list of one.
+  Restore takes document IDs only. No confirmation for explicit IDs without `delete_linked`. Each ID gets a fresh inspection, attempt and
   result. This is **not** a transaction over the whole list: the first failure or unknown result stops the call.
   Earlier changes stand; see `results` for each receipt, unconfirmed key or skipped ID. Each change has at most
   30 seconds within a 300-second batch deadline. Never repeat the whole list to resolve an unknown result.
@@ -196,7 +196,8 @@ On `backend: hindsight` (`hindsight_backend.py`):
 - **Confirm** either preview by repeating with its single-use `confirm_token` within 300 seconds. A new selection
   must match the operation, target, agent, roles and ordered ID/version pairs. You may repeat the same roots in
   any order: the token retains their original order, and only the preview order can run. A changed selection
-  requires a new preview. Each write also sends the confirmed version. Select and linked reads get up to 120 s each.
+  requires a new preview. Each write also sends the confirmed version. Select and linked reads get up to 120 s each,
+  within the batch deadline. One that fails or gets a server error counts toward the circuit breaker; a refusal does not.
   Review/absolute limits are 25/100 deletes and 100/500 forgets or restores, counting links. `force=true` lifts only
   the review limit. Hourly limits apply at confirmation, not preview. A refusal may consume its token; preview again.
 - **Receipts.** Inspection, hide, erase and receipt reads use only `/ext/fleet/memory-change`. With an older store a

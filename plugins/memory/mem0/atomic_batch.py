@@ -34,7 +34,7 @@ def _valid(tool, args):
 def change(provider, client, tool, args):
     if not _valid(tool, args):
         return single._no("supply valid ids or a filter; restore takes document ids only; confirm only a filter or linked delete")
-    if "memory_id" in args and not args.get("memory_ids") and not args.get("delete_linked"):
+    if "memory_id" in args and not any(args.get(k) for k in ("memory_ids", "delete_linked", "force")):
         one = {k: args[k] for k in ("memory_id", "reason", "restore") if k in args}
         try:
             one["memory_id"] = canonical(one["memory_id"])
@@ -49,7 +49,9 @@ def change(provider, client, tool, args):
         if "filter" in args:
             return json.loads(provider._bulk(op, client, args, atomic_until=until))
         return _by_id(provider, client, tool, args, op, until)
-    except Exception:
+    except Exception as e:
+        if isinstance(e, hs.LookupFailed):   # counts like a failed inspection; a lookup that works closes nothing
+            provider._record_failure()
         logging.getLogger(__name__).exception("Cannot resolve the memory selection")
         return single._no("cannot read or confirm the target set")
 

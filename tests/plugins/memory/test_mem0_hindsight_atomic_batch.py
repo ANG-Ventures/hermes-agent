@@ -4,7 +4,7 @@ import uuid
 
 import pytest
 
-from plugins.memory.mem0 import capture_pipeline, hindsight_backend, hindsight_hold, window
+from plugins.memory.mem0 import _BREAKER_THRESHOLD, atomic_batch, atomic_delete, capture_pipeline, hindsight_backend, hindsight_hold, window
 from plugins.memory.mem0.capture_queue import CaptureQueue
 from tests.plugins.memory import test_mem0_hindsight_backend as backend
 from tests.plugins.memory.test_mem0_hindsight_atomic_delete import DELETE, FORGET, RETIRE, ROUTE
@@ -22,6 +22,10 @@ def batch(stores, make, monkeypatch):
     hs.receipts = {}
     hs.refuse = {}
     handle = hs.handle
+
+    def live(mid):
+        return [f for f in hs.facts.values() if f["state"] == "valid" and
+                mid == ("fact:" + f["id"] if mid.startswith("fact:") else f["document_id"])]
 
     def request(method, path, body, params):
         if method != "POST" or body.get("bank_id") != "ace":
@@ -41,7 +45,7 @@ def batch(stores, make, monkeypatch):
         generation = "present:" + mid
         if action == "inspect":
             return 200, dict(document_id=doc, generation=generation, stored=doc in hs.docs,
-                             queued=0, hard=False, live=len(hs.live(doc)), facts=1)
+                             queued=0, hard=False, live=len(live(mid)), facts=1)
         if mid in hs.refuse:
             return hs.refuse[mid]
         if body.get("generation") != generation or body.get("version", "v") != hs.version.get(mid, "v"):
@@ -51,11 +55,9 @@ def batch(stores, make, monkeypatch):
             if code != 200:
                 return code, result
         elif action == "hide":
-            live = [f for f in hs.facts.values() if f["state"] == "valid" and
-                    mid == ("fact:" + f["id"] if mid.startswith("fact:") else f["document_id"])]
-            if not live:
+            if not (hiding := live(mid)):
                 return 409, {"reason": "nothing"}
-            for fact in live:
+            for fact in hiding:
                 fact.update(state="invalidated", invalidation_reason="[FORGOTTEN]")
         else:
             return 400, {}
@@ -238,6 +240,17 @@ def test_default_flags_keep_single_replies(batch):
     assert out["receipt"] == hs.receipts[writes(hs)[-1]["operation_key"]]
 
 
+@pytest.mark.parametrize("tool,cap", [(FORGET, "max_bulk_forget"), (DELETE, "max_bulk")])
+def test_force_on_one_id_lifts_the_review_cap(batch, tool, cap):
+    p, hs, home = batch
+    p._destructive_cfg[cap] = 0
+    out = _call(p, tool, memory_id="new", force=True)
+    assert "error" not in out and [b["id"] for b in writes(hs)] == ["new"]
+    assert all(r["force"] for r in _ledger(home))
+    p._destructive_cfg[cap + "_force" if tool == FORGET else "max_bulk_hard_force"] = 0
+    assert "ceiling" in _call(p, tool, memory_id="new", force=True)["error"] and len(writes(hs)) == 1
+
+
 @pytest.mark.parametrize("tool", [FORGET, DELETE])
 def test_explicit_fact_aliases_count_once_before_caps(batch, tool):
     p, hs, _ = batch
@@ -266,6 +279,8 @@ def test_lost_fact_erase_reads_receipt_after_target_is_gone(batch, monkeypatch):
 
 
 def test_selection_socket_uses_lookup_deadline_not_mutation_limit(batch, monkeypatch):
+    import time
+    from types import SimpleNamespace
     from urllib.request import OpenerDirector
 
     p, hs, _ = batch
@@ -280,6 +295,45 @@ def test_selection_socket_uses_lookup_deadline_not_mutation_limit(batch, monkeyp
     assert _call(p, DELETE, memory_id="new", delete_linked=True)["dry_run"]
     assert [path for path, _ in observed] == [SELECT, LINKED]
     assert all(110 < timeout <= 120 for _, timeout in observed), observed
+    # Ten seconds left of the batch: neither lookup may outlive them.
+    observed.clear()
+    monkeypatch.setattr(atomic_batch, "time", SimpleNamespace(
+        monotonic=lambda: time.monotonic() - hindsight_backend._DELETE_CALL_S + 10))
+    assert _call(p, DELETE, filter="of old")["dry_run"]
+    assert _call(p, DELETE, memory_id="new", delete_linked=True)["dry_run"]
+    assert [path for path, _ in observed] == [SELECT, LINKED]
+    assert all(timeout <= 10 for _, timeout in observed), observed
+
+
+LOOKUPS = pytest.mark.parametrize("selection", [{"memory_id": "new", "delete_linked": True}, {"filter": "of old"}])
+
+
+@LOOKUPS
+@pytest.mark.parametrize("response,trips", [
+    ((502, {}), True), ((503, {}), True), ((408, {}), True), ((None, None), True),
+    ((404, {}), False), ((409, {"reason": "changed"}), False), ((422, {}), False)])
+def test_lookup_outages_trip_breaker_but_refusals_do_not(batch, monkeypatch, selection, response, trips):
+    p, hs, _ = batch
+    monkeypatch.setattr(hs, "handle", lambda *args: response)
+    for _ in range(_BREAKER_THRESHOLD + 1):
+        assert "error" in _call(p, DELETE, **selection)
+    assert p._is_breaker_open() is trips
+    assert len(hs.calls) == _BREAKER_THRESHOLD + (not trips)
+
+
+@LOOKUPS
+def test_a_call_stopped_before_its_lookup_says_nothing_about_the_store(batch, monkeypatch, selection):
+    p, hs, _ = batch
+    guard = atomic_delete._guard
+
+    def stopped_after(*args):
+        why = guard(*args)
+        monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: True)
+        return why
+
+    monkeypatch.setattr(atomic_delete, "_guard", stopped_after)
+    assert "error" in _call(p, DELETE, **selection)
+    assert not hs.calls and p._consecutive_failures == 0
 
 
 
@@ -359,7 +413,7 @@ def test_hourly_limit_allows_preview_and_leaves_token_unspent(batch, selection):
 @pytest.mark.parametrize("confirm", [False, True])
 def test_token_lock_respects_time_spent_selecting(batch, monkeypatch, selection, confirm):
     from types import SimpleNamespace
-    from plugins.memory.mem0 import atomic_batch, confirmation
+    from plugins.memory.mem0 import confirmation
 
     p, hs, _ = batch
     if confirm:
@@ -388,6 +442,8 @@ def test_keyed_filter_is_literal_and_fact_scoped(batch, text):
     hs.retain({"document_id": "new", "content": f"before{text}after\nsibling"})
     dry = _call(p, FORGET, filter=text)
     assert dry["count"] == 1 and hs.calls[0][2]["text"] == text
+    inspect = {"bank_id": "ace", "action": "inspect"}
+    assert [hs.handle("POST", ROUTE, {**inspect, "id": i}, {})[1]["live"] for i in (dry["preview"][0]["id"], "new")] == [1, 2]
     out = _call(p, FORGET, filter=text, confirm_token=dry["confirm_token"])
     assert out["forgotten"] == 1 and hs.live("new") == ["sibling"]
     assert writes(hs)[0]["id"] == dry["preview"][0]["id"]
@@ -500,7 +556,6 @@ def test_mid_batch_exception_preserves_receipt_and_stops(batch, monkeypatch):
 
 def test_batch_deadline_stops_a_later_inspection(batch, monkeypatch):
     from types import SimpleNamespace
-    from plugins.memory.mem0 import atomic_batch, atomic_delete
 
     p, hs, _ = batch
     start = atomic_batch.time.monotonic()
