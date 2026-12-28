@@ -111,14 +111,11 @@ def place(conn: sqlite3.Connection, *, task_id: str, host: str, path: str, kind:
         return have.id
 
 
-def move(conn: sqlite3.Connection, workspace_id: str, *, host: str, path: str) -> str:
+def move(conn: sqlite3.Connection, workspace_id: str, *, host: str, path: str, owner: Optional[str] = None,
+         run_id: Optional[int] = None) -> str:
     """The files are now at ``host:path``: a new row, and the old one becomes ``moved``. One of two callers that move
-    the same workspace gets ``LookupError``; ``sqlite3.IntegrityError`` when another workspace is already there."""
-    return _move(conn, workspace_id, host=host, path=path)
-
-
-def _move(conn: sqlite3.Connection, workspace_id: str, *, host: str, path: str, owner: Optional[str] = None,
-          run_id: Optional[int] = None) -> str:
+    the same workspace gets ``LookupError``; ``sqlite3.IntegrityError`` when another workspace is already there.
+    ``owner`` and ``run_id`` default to those of the old row."""
     with _txn(conn):
         if not set_state(conn, workspace_id, "moved"):   # the compare-and-set: only a present row can move
             raise LookupError(f"no present workspace {workspace_id}")
@@ -150,7 +147,8 @@ def _chain(conn: sqlite3.Connection, task_id: str) -> list[tuple[str, Optional[s
 
 def current(conn: sqlite3.Connection, task_id: str) -> Optional[Workspace]:
     """The directory the card works in, its own or the one it borrows by ``tasks.workspace_of``. Where its path has a
-    row on more than one host: the host of its last run, else the newest holder."""
+    row on more than one host: the host of its last run, else the newest holder. Another card's directory counts only
+    on the host of this card's last run: the same path on another host is not this card's."""
     chain = _chain(conn, task_id)
     path = next((p for _, p in chain if p), None)
     if path is None:
@@ -159,11 +157,10 @@ def current(conn: sqlite3.Connection, task_id: str) -> Optional[Workspace]:
 
     last = conn.execute(f"SELECT LOWER({RUN_HOST_SQL}) FROM task_runs r WHERE r.task_id = ? AND {RUN_HOST_SQL} "
                         "IS NOT NULL ORDER BY r.id DESC LIMIT 1", (task_id,)).fetchone()
-    cards = [t for t, _ in chain]
-    found = _select(conn, f"WHERE path = ? AND {_HERE} ORDER BY host IS ? DESC, "
-                          f"owner_task_id IN ({', '.join('?' * len(cards))}) DESC, "
-                          "COALESCE(holder_run_id, 0) DESC, rowid DESC LIMIT 1",
-                    (_key(path), last[0] if last else None, *cards))
+    cards, host = [t for t, _ in chain], last[0] if last else None
+    found = _select(conn, f"WHERE path = ? AND {_HERE} AND (host = ? OR owner_task_id IN "
+                          f"({', '.join('?' * len(cards))})) ORDER BY host IS ? DESC, "
+                          "COALESCE(holder_run_id, 0) DESC, rowid DESC LIMIT 1", (_key(path), host, *cards, host))
     return found[0] if found else None
 
 
@@ -284,8 +281,8 @@ def replay(conn: sqlite3.Connection, task_id: str) -> Replay:
     pool = origin if origin and origin != STUDIO else None
     studio_run = studio_run_by_event(conn, task_id)
     carried = carried_host_by_event(conn, task_id, path)
-    pool_run = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND LOWER(host) = ?",
-                            (task_id, pool)).fetchone()[0]
+    pool_run = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND host = ?",   # one spelling: a run
+                            (task_id, row[2])).fetchone()[0] if pool else None                # sets both columns
     why = ""
     if not path:
         why = "no workspace path"
@@ -296,29 +293,56 @@ def replay(conn: sqlite3.Connection, task_id: str) -> Replay:
     return Replay(task_id, path, kind, studio_run or None, pool, pool_run, carried, why)
 
 
+def _left_behind(conn: sqlite3.Connection, path: str) -> list[Workspace]:
+    """The rows at ``path`` whose owner works elsewhere now: a transfer or a drop that no row recorded."""
+    return [w for w in _select(conn, f"WHERE path = ? AND {_HERE}", (_key(path),))
+            if _key(_where(conn, w.owner_task_id)[0] or "") != w.path]
+
+
+def _lacks(conn: sqlite3.Connection, seen: Replay) -> list[str]:
+    """What the events say about the card's directory and the rows do not. Rows that say more are right: an event can
+    be gone. A run counts as known when its host has a row there with that holder or a later one."""
+    if seen.unplaced or not seen.path:
+        return []
+    rows = _select(conn, "WHERE path = ?", (_key(seen.path),))
+
+    def known(host: str, run_id: Optional[int]) -> bool:
+        return any(w.host == host and (run_id is None or (w.holder_run_id or 0) >= run_id) for w in rows)
+    return [name for name, lacking in (
+        ("owner", bool(_left_behind(conn, seen.path))),
+        ("studio", bool(seen.studio_run) and not known(STUDIO, seen.studio_run)),
+        ("carried", bool(seen.carried) and _carried_to(conn, seen.task_id, seen.path) != seen.carried),
+        ("pool", bool(seen.pool) and not known(seen.pool or "", seen.pool_run))) if lacking]
+
+
 def _seed(conn: sqlite3.Connection, seen: Replay) -> bool:
-    """Write the rows of a card that has none. False: it cannot be placed."""
+    """Add what the rows of the card's directory lack; no row is deleted. False: the card cannot be placed."""
     if seen.unplaced or not seen.path:
         return False
+    lacks = _lacks(conn, seen)
     at = {"task_id": seen.task_id, "path": seen.path, "kind": seen.kind}
-    if seen.studio_run or seen.carried:
+    if "owner" in lacks:
+        for w in _left_behind(conn, seen.path):
+            move(conn, w.id, host=w.host, path=w.path, owner=seen.task_id)
+    if "studio" in lacks:
         place(conn, host=STUDIO, run_id=seen.studio_run, **at)
-    if seen.carried:
+    if seen.carried and ("carried" in lacks or "studio" in lacks):   # the Studio run was before the carry
         _carry(conn, seen.task_id, seen.carried, seen.path, seen.kind, None)
-    if seen.pool:
+    if seen.pool and "pool" in lacks:
         place(conn, host=seen.pool, run_id=seen.pool_run, **at)
     return True
 
 
 def _carry(conn: sqlite3.Connection, owner: str, host: str, path: str, kind: str, run_id: Optional[int]) -> None:
     there = _at(conn, host, path)
-    if there is not None and _carried_to(conn, owner, path) == there.host:
+    if there is not None and _carried_to(conn, owner, path) == there.host and _at(conn, STUDIO, path) is None:
         set_state(conn, there.id, "live", holder_run_id=run_id)
         return
     source = place(conn, task_id=owner, host=STUDIO, path=path, kind=kind)
     if there is not None:   # an earlier run left a directory there: the carry was merged over it
         set_state(conn, there.id, "moved")
-    _move(conn, source, host=host, path=path, owner=owner, run_id=run_id)
+        run_id = run_id or there.holder_run_id
+    move(conn, source, host=host, path=path, owner=owner, run_id=run_id)
 
 
 # --- the writers' moments -------------------------------------------------------------------------
@@ -399,7 +423,7 @@ def transferred(conn: sqlite3.Connection, parent_id: str, child_id: str, fresh: 
     def rows(_owner: str) -> None:
         for w in _own(conn, parent_id):
             if path and w.path == _key(path) and w.state not in ("moved", "gone"):
-                _move(conn, w.id, host=w.host, path=w.path, owner=child_id)
+                move(conn, w.id, host=w.host, path=w.path, owner=child_id)
         place(conn, task_id=parent_id, host=STUDIO, path=fresh, kind=kind)
     _record(conn, parent_id, rows)
 
@@ -513,23 +537,21 @@ def _cards(conn: sqlite3.Connection) -> list[str]:
 
 
 def backfill(conn: sqlite3.Connection, *, apply: bool) -> dict[str, list[str]]:
-    """Give each open card without rows the rows its events describe, and replace rows that disagree with them (left by
-    a time in ``off``). Safe to repeat. One short transaction per card."""
-    out: dict[str, list[str]] = {"written": [], "replaced": [], "kept": [], "unplaced": []}
+    """Give each open card without rows the rows its events describe, and add to the others what a time in ``off`` left
+    out. No row is deleted: the events may be gone. Safe to repeat. One short transaction per card."""
+    out: dict[str, list[str]] = {"written": [], "repaired": [], "kept": [], "unplaced": []}
     for task_id in _cards(conn):
         with _txn(conn) if apply else contextlib.nullcontext():
             seen, own = replay(conn, task_id), _own(conn, task_id)
-            stale = [d for d in differences(conn, task_id) if d[0] in ("carried_host", "ran_on_studio")] if own else []
-            if own and not stale:
+            lacks = _lacks(conn, seen)
+            if not lacks and (own or not seen.unplaced):
                 out["kept"].append(task_id)
                 continue
             line = (f"{task_id} path={seen.path} studio_run={seen.studio_run} pool={seen.pool} carried={seen.carried}"
-                    + (f" why={seen.unplaced}" if seen.unplaced else "") + (f" stale={stale}" if stale else ""))
-            if apply and stale:
-                conn.execute("DELETE FROM workspaces WHERE owner_task_id = ?", (task_id,))
+                    + (f" why={seen.unplaced}" if seen.unplaced else f" lacks={','.join(lacks)}"))
             if apply:
                 _seed(conn, seen)
-            out["unplaced" if seen.unplaced else "replaced" if stale else "written"].append(line)
+            out["unplaced" if seen.unplaced else "repaired" if own else "written"].append(line)
     return out
 
 
@@ -559,7 +581,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     with contextlib.closing(kb.connect(board=args.board, readonly=not args.apply)) as conn:
         if args.verb == "backfill":
             done = backfill(conn, apply=args.apply)
-            for kind in ("written", "replaced", "unplaced"):
+            for kind in ("written", "repaired", "unplaced"):
                 for line in done[kind]:
                     print(f"{kind}: {line}")
             print(("" if args.apply else "dry run: ") + " ".join(f"{k}={len(v)}" for k, v in done.items()))

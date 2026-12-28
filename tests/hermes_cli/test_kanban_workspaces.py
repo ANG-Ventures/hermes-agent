@@ -311,7 +311,7 @@ def test_backfill_writes_open_cards_once_and_lists_what_it_cannot_place(home, co
     dry = kws.backfill(conn, apply=False)
     assert conn.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 0
     assert kws.backfill(conn, apply=True) == dry
-    assert [len(dry[k]) for k in ("written", "replaced", "unplaced")] == [1, 0, 1]
+    assert [len(dry[k]) for k in ("written", "repaired", "unplaced")] == [1, 0, 1]
     assert lost in dry["unplaced"][0] and _rows(conn, lost) == _rows(conn, done) == []
     assert _rows(conn, carried) == [("studio", path, "moved"), (POOL, path, "live")]
     assert kws.differences(conn, carried) == []
@@ -337,7 +337,7 @@ def test_a_card_with_a_broken_chain_gets_no_row_that_hides_the_studio(home, conn
     assert _rows(conn, tid) == [] and kcont.remote_run_host(conn, tid) is None
 
 
-def test_backfill_replaces_rows_that_went_stale_in_off(home, conn, tmp_path):
+def test_backfill_adds_a_carry_that_was_made_in_off(home, conn, tmp_path):
     rec.switch(home, workspaces="on")
     tid, path = _card(conn, tmp_path)
     _run(conn, tid, None)
@@ -345,8 +345,102 @@ def test_backfill_replaces_rows_that_went_stale_in_off(home, conn, tmp_path):
     _carry(conn, tid, path)
     rec.switch(home, workspaces="on")
     assert kwh.carried_host(conn, tid, path) is None   # why the backfill is run after a time in off
-    assert len(kws.backfill(conn, apply=True)["replaced"]) == 1
+    assert len(kws.backfill(conn, apply=True)["repaired"]) == 1
     assert kwh.carried_host(conn, tid, path) == POOL
+    assert _rows(conn, tid) == [("studio", path, "moved"), (POOL, path, "live")]
+
+
+def test_a_repair_keeps_the_custody_whose_events_are_gone(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    tid, old = _card(conn, tmp_path)
+    other, _ = _card(conn, tmp_path, "beta")
+    _run(conn, tid, None)
+    _carry(conn, tid, old)
+    _run(conn, tid, POOL)
+    assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    _forget(conn, kwh.CARRIED_EVENT)
+    fresh = kb.get_task(conn, tid).workspace_path
+    rec.switch(home, workspaces="off")
+    _carry(conn, tid, fresh, OTHER)
+    rec.switch(home, workspaces="on")
+    assert len(kws.backfill(conn, apply=True)["repaired"]) == 1
+    assert kwh.carried_host(conn, tid, fresh) == OTHER and kwh.carry_path_shared(conn, other, old)
+    _forget(conn, kwh.CARRIED_EVENT)   # events that say nothing do not overturn a row
+    assert kws.backfill(conn, apply=True)["repaired"] == []
+    assert kwh.carried_host(conn, tid, fresh) == OTHER
+
+
+@pytest.mark.parametrize("host", [POOL, None])
+def test_backfill_adds_a_run_that_was_placed_in_off(home, conn, tmp_path, host):
+    rec.switch(home, workspaces="on")
+    tid, path = _card(conn, tmp_path)
+    _run(conn, tid, None)
+    if host is None:
+        _run(conn, tid, POOL)
+    rec.switch(home, workspaces="off")
+    run_id = _run(conn, tid, host)
+    rec.switch(home, workspaces="shadow")
+    assert len(kws.backfill(conn, apply=True)["repaired"]) == 1
+    now = kws.current(conn, tid)
+    assert (now.host, now.path, now.holder_run_id) == (host or "studio", path, run_id)
+    assert kws.backfill(conn, apply=True)["repaired"] == []
+
+
+def test_backfill_puts_a_studio_run_made_in_off_before_its_carry(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    tid, path = _card(conn, tmp_path)
+    kws.place(conn, task_id=tid, host="studio", path=path, kind="scratch")
+    rec.switch(home, workspaces="off")
+    _run(conn, tid, None)
+    rec.switch(home, workspaces="on")
+    _carry(conn, tid, path)
+    run_id = _run(conn, tid, POOL)
+    assert not kws.ran_on_studio(conn, tid)
+    assert len(kws.backfill(conn, apply=True)["repaired"]) == 1
+    now = kws.current(conn, tid)
+    assert kws.ran_on_studio(conn, tid) and kws._at(conn, "studio", path) is None
+    assert (now.host, now.holder_run_id) == (POOL, run_id) and kwh.carried_host(conn, tid, path) == POOL
+
+
+def test_backfill_gives_a_child_the_directory_it_took_over_in_off(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    parent, path = _card(conn, tmp_path)
+    _run(conn, parent, POOL)
+    rec.switch(home, workspaces="off")
+    child = kb.create_task(conn, title="child", assignee="worker", continues=parent)
+    rec.switch(home, workspaces="shadow")
+    kws.backfill(conn, apply=True)
+    now = kws.current(conn, child)
+    assert (now.owner_task_id, now.host, now.path) == (child, POOL, path)
+
+
+def test_backfill_of_a_second_card_keeps_the_newer_holder_of_a_shared_directory(home, conn, tmp_path):
+    rec.switch(home, workspaces="off")
+    first, _ = _card(conn, tmp_path)
+    second, _ = _card(conn, tmp_path)
+    _run(conn, second, None)
+    rec.switch(home, workspaces="on")
+    _run(conn, first, POOL)
+    newest = _run(conn, first, None)
+    reader = kb.create_task(conn, title="reader", assignee="worker")
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET workspace_of = ? WHERE id = ?", (first, reader))
+    kws.backfill(conn, apply=True)
+    now = kws.current(conn, reader)
+    assert (now.host, now.holder_run_id) == ("studio", newest)
+
+
+def test_the_same_path_on_another_host_is_another_card_s_directory(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    first, path = _card(conn, tmp_path)
+    second, _ = _card(conn, tmp_path)
+    _run(conn, second, OTHER)
+    kws.set_state(conn, kws.current(conn, second).id, "gone")
+    _run(conn, first, POOL)
+    assert kws.current(conn, second) is None
+    ks._hold(conn, second, "kept")
+    assert _rows(conn, first) == [(POOL, path, "live")]
+    assert _rows(conn, second) == [(OTHER, path, "gone"), (OTHER, path, "held")]
 
 
 def test_the_command_refuses_to_backfill_in_off(home, conn, capsys):
