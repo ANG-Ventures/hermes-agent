@@ -336,6 +336,12 @@ def run_has_event(conn: sqlite3.Connection, run_id: int, kind: str) -> bool:
     return conn.execute("SELECT 1 FROM task_events WHERE run_id = ? AND kind = ?", (run_id, kind)).fetchone() is not None
 
 
+def newest_event_id(conn: sqlite3.Connection, task_id: str, kind: str) -> int:
+    """Id of the card's newest event of ``kind``; 0 when it has none. Ids of all kinds are one sequence."""
+    return conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_events WHERE task_id = ? AND kind = ?",
+                        (task_id, kind)).fetchone()[0]
+
+
 def newest_run_event(conn: sqlite3.Connection, run_id: int, kind: str) -> dict:
     """Payload of the run's newest event of ``kind``; empty when it has none."""
     row = conn.execute("SELECT payload FROM task_events WHERE run_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",

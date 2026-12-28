@@ -13,9 +13,15 @@ The stub may be gone for good while this process cannot know it, and the card's 
 proven this run dead, or 16 minutes after the stub was last known alive. So once the stub has proven nothing for
 ``kanban_loop_attach.HOLD_SECONDS`` this process starts no tool call (:meth:`Spool.hold`; one that runs already is left
 alone). A call that was held is started only on a new proof of the stub; when its wait ends any other way it is
-refused, never started late. What does not pass ``registry.dispatch`` goes on during the hold: the ``memory`` and
-``todo_list`` tools, model calls, a child agent (whose own tool calls are held), and commands already running, in
-the background or not. They are this run's own and end with it.
+refused, never started late. Every tool call goes through one of three places, and all three wait
+(:func:`hold_tool_calls`): the agent's own calls, whatever serves them (the registry, an agent-level tool such as
+``memory`` or ``manage_connections``, a memory provider, a context engine, a connector); the calls made for a running
+tool or a plugin (an ``execute_code`` script, a connector batch, ``ctx.call_tool``); and a plugin's direct dispatch.
+
+What is no tool call goes on during the hold: model calls, a child agent (whose own tool calls are held), and commands
+already running, in the background or not. They are this run's own and end with it. Nor do the requests to the stub
+wait here, the exit, the transcript, the heartbeat: the attach hands them on only to a stub that has just proven
+itself, and to none once this run has given up.
 
 The run ends when the stub says stop, when a write of the run's files fails, or after
 ``kanban_loop_attach.ORPHAN_SECONDS`` of that silence, and always the same way (:meth:`Spool._end`): every process it
@@ -156,8 +162,9 @@ class Spool(Link):
     no request of this run to the stub after that, so one answered here with "not retried" is never applied."""
 
     def __init__(self, directory: str):
-        from hermes_cli.kanban_loop_attach import clock_ns
+        from hermes_cli.kanban_loop_attach import bell, clock_ns
         self._at, self._clock = Path(directory), clock_ns
+        self._bell, self._answered = bell(self._at, "asked"), bell(self._at, "answered")
         self._req = os.open(self._at / "req", os.O_WRONLY | os.O_APPEND)
         self._ans, self._heard = os.open(self._at / "ans", os.O_RDONLY), os.open(self._at / "heard", os.O_RDONLY)
         self._lock, self._answers = threading.Lock(), queue.SimpleQueue()
@@ -198,6 +205,7 @@ class Spool(Link):
             print("loop host: the stub is back; tool calls go on", file=sys.stderr, flush=True)
 
     def request(self, op: str, *, wait: float = -1, **fields: Any) -> Any:
+        from hermes_cli.kanban_loop_attach import ring
         if self.closed or not self._lock.acquire(timeout=wait):
             raise LinkClosed(op)
         try:
@@ -207,6 +215,7 @@ class Spool(Link):
             try:
                 while data:
                     data = data[os.write(self._req, data):]
+                ring(self._bell)
             except OSError as exc:      # a full disk: what was written of the line is never completed nor sent again
                 self._fail(f"could not write a request ({exc})")
                 raise LinkClosed(op) from exc
@@ -239,7 +248,7 @@ class Spool(Link):
         self._over(why)
 
     def _read(self, on_close) -> None:
-        from hermes_cli.kanban_loop_attach import CHUNK, ORPHAN_SECONDS, POLL_SECONDS
+        from hermes_cli.kanban_loop_attach import CHUNK, ORPHAN_SECONDS, POLL_SECONDS, rung
         rest, why = b"", "a write of its files failed"
         while not self.closed:
             data = os.read(self._ans, CHUNK)
@@ -248,7 +257,7 @@ class Spool(Link):
                     why = f"its stub proved nothing for {ORPHAN_SECONDS // 60} minutes, so it ended itself"
                     break
                 if self._sent > self._taken:
-                    time.sleep(POLL_SECONDS)        # an answer is on its way
+                    rung(self._answered, POLL_SECONDS)      # an answer is on its way
                 elif self._asked.wait(1.0):         # nothing is: a stop is seen within the second
                     self._asked.clear()
                 continue
@@ -332,6 +341,32 @@ def end_process_group() -> None:
     os.killpg(0, signal.SIGKILL)  # windows-footgun: ok — as above
 
 
+def hold_tool_calls(link: Link) -> None:
+    """Make every tool call of this process pass :meth:`Link.hold` right before it starts, or be refused with the
+    reason. The agent's own calls wait around ``execute``, the one callable its executor runs for a call whatever
+    serves it, so a new kind of tool is held with no line here."""
+    from agent import tool_executor
+    from tools import calls
+    from tools.registry import registry, tool_error
+
+    def held(name: str, start: Any) -> Any:
+        try:
+            link.hold()
+        except Held as why:
+            return tool_error(f"{name}: {why}")
+        return start()
+
+    run, nested, dispatch = tool_executor._run_agent_tool_execution_middleware, calls._execute_tool, registry.dispatch
+
+    def agent_call(agent: Any, *, function_name: str, execute: Any, **kw: Any) -> Any:
+        return run(agent, function_name=function_name,
+                   execute=lambda args: held(function_name, lambda: execute(args)), **kw)
+
+    vars(tool_executor).update(_run_agent_tool_execution_middleware=agent_call)
+    vars(calls).update(_execute_tool=lambda name, *args, **kw: held(name, lambda: nested(name, *args, **kw)))
+    registry.dispatch = lambda name, args, **kw: held(name, lambda: dispatch(name, args, **kw))
+
+
 def forward_board(link: Link) -> None:
     """Point every board call this process makes at the stub: the kanban toolset as registered (no list of verbs), the
     heartbeat and comment poll as one tick, and the four writes the turn code makes without a tool."""
@@ -371,16 +406,7 @@ def forward_board(link: Link) -> None:
         if entry.toolset == "kanban":
             entry.handler = forwarder(entry.name)
             entry.deadline_floor = _board_call_floor     # the answer or the link's end comes first, never a timeout
-    dispatch = registry.dispatch
-
-    def held(name: str, args: dict, **kw: Any) -> Any:
-        try:
-            link.hold()                                  # every tool starts here: none does while the stub is silent
-        except Held as why:
-            return tool_error(f"{name}: {why}")
-        return dispatch(name, args, **kw)
-
-    registry.dispatch = held
+    hold_tool_calls(link)
 
     state: dict[str, Any] = {"due": 0.0, "progress_at": None}
     notes: list[str] = []
