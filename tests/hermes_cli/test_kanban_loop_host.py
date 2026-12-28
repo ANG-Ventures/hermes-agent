@@ -14,7 +14,6 @@ import inspect
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import sysconfig
@@ -35,6 +34,8 @@ from hermes_cli import kanban_pause_hold
 from hermes_cli import studio_agent_pause
 from hermes_cli.kanban_worker_pool import PoolHost
 
+from tests.hermes_cli.kanban_loop_host import product_tree
+from tests.hermes_cli.kanban_loop_host.product_tree import git
 from tests.hermes_cli.test_agent_start_line import _starts, load  # noqa: F401  (fixture)
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, _plan, home  # noqa: F401  (fixtures)
 from tests.waiting import wait_until
@@ -381,16 +382,9 @@ stub.ssh_argv = lambda commit, task: [sys.executable, os.environ["RIG_LOOP"]]
 sys.exit(stub.main())
 """
 
-_NOT_PRODUCT = ("tests", "apps", "evals", "scripts", "skills", "optional-skills", ".github")
-
-
-def _git(tree, *args):
-    subprocess.run(["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@t.invalid", *args],
-                   check=True, capture_output=True, timeout=120)
-
 
 @pytest.fixture
-def studio(card, tmp_path, monkeypatch):
+def studio(card, tmp_path, tmp_path_factory, monkeypatch):
     """A stub on a checkout and a linked venv of its own, its loop, and an ``ssh`` that reaches this machine.
     ``run(script, deploy)`` calls ``deploy(tree)`` once the loop is connected and then lets ``script`` make its calls."""
     site = Path(sysconfig.get_path("purelib"))
@@ -405,16 +399,7 @@ def studio(card, tmp_path, monkeypatch):
     (tmp_path / "venv").symlink_to(venv)
     monkeypatch.setattr(sys, "executable", str(tmp_path / "venv" / "bin" / "python"))
     tree, bin_dir = tmp_path / "studio", tmp_path / "bin"
-    names = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z", "-co", "--exclude-standard", "--", "*.py", "*.yaml",
-                            "*.json", "*.toml", *(f":!{d}/" for d in _NOT_PRODUCT)],
-                           check=True, capture_output=True, timeout=60).stdout.decode().split("\0")
-    for name in filter(None, names):
-        if (REPO / name).is_file():
-            (tree / name).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(REPO / name, tree / name)
-    _git(tree, "init", "-q")
-    _git(tree, "add", "-Af")
-    _git(tree, "commit", "-qm", "X")
+    product_tree.checkout(tree, tmp_path_factory.getbasetemp() / "product.git")
     bin_dir.mkdir()
     remote = 'while [ "$1" != -- ]; do shift; done; shift 2; exec bash -c "$*"'
     for tool, does in (("ssh", remote), ("scp", "exit 1")):
@@ -462,13 +447,13 @@ def _renamed(tree):
         if name:
             text = (tree / name).read_text(encoding="utf-8")
             (tree / name).write_text(re.sub(r"\bReadRules\b", "RulesOfReading", text), encoding="utf-8")
-    _git(tree, "commit", "-qam", "Y")
+    git(tree, "commit", "-qam", "Y")
 
 
 def _gone(tree):
     """No module is where it was: a call that still reads one from the new tree fails."""
-    _git(tree, "rm", "-rqf", "*.py")
-    _git(tree, "commit", "-qm", "Y")
+    git(tree, "rm", "-rqf", "*.py")
+    git(tree, "commit", "-qm", "Y")
 
 
 def _venv_switched(tree):
