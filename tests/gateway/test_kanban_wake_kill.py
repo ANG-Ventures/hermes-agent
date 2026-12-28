@@ -372,6 +372,25 @@ def test_a_live_claimant_without_a_start_time_is_not_gone():
     assert lives(os.getpid()) and not lives(ended.pid)
 
 
+@pytest.mark.platforms("posix")
+def test_the_batch_of_a_killed_gateway_nobody_reaped_is_delivered(one_board, monkeypatch):
+    import psutil
+    tid = _card(("status", {"status": "ready"}))
+    gone = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    try:
+        _claim(tid, f"{kwn._claim_host()}|{gone.pid}:{psutil.Process(gone.pid).create_time()}")
+        chat = Chat()
+        _run_ticks(monkeypatch, chat, 1)
+        assert chat.count(tid) == 0   # it still delivers
+        gone.kill()
+        os.waitid(os.P_PID, gone.pid, os.WEXITED | os.WNOWAIT)   # ended, not reaped
+        _run_ticks(monkeypatch, chat, 2)
+        assert chat.count(tid) == 1
+    finally:
+        gone.kill()
+        gone.wait()
+
+
 def test_a_board_made_before_open_claim_gets_the_column(one_board, monkeypatch):
     tid = _card(("status", {"status": "ready"}))
     with kbc.connect() as conn:

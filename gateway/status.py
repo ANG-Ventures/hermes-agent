@@ -659,7 +659,7 @@ def get_current_boot_id() -> str:
 
 
 def is_boot_id_alive(boot_id: str) -> bool:
-    """Whether a serialized boot identity still owns a live PID; a clock step may lie between the two readings."""
+    """Whether a serialized boot identity still owns a live PID (a zombie is dead); a clock step may lie between the two readings."""
     try:
         pid_text, created_text = str(boot_id).split(":", 1)
         if not created_text:
@@ -669,7 +669,7 @@ def is_boot_id_alive(boot_id: str) -> bool:
         import psutil
 
         process = psutil.Process(pid)
-        return process.is_running() and abs(
+        return _pid_exists(pid) and abs(
             process.create_time() - float(created_text)
         ) <= START_TIME_DRIFT_TOLERANCE / 100
     except Exception:
