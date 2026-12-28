@@ -145,6 +145,9 @@ SEED_MT_YIELD_SMT2 = 1.3     # Ace 10-18 09:48: ci-box 166 = 128 x 1.3 until mea
 # t_aeb2c1f8: the table's top-level ``ramp_by_sample_age`` (true|false, absent = false) prices a ramp-listed lease at
 # its ramp for settle_s + the sample's age instead of settle_s of its own age (admission.Limits.ramp_by_sample_age).
 RAMP_BY_SAMPLE_AGE_KEY = "ramp_by_sample_age"
+# t_e25aa78b: the table's top-level ``ram_settle_s`` ({consumer: seconds}): a start of that consumer stops being charged
+# its booked RAM once the host reading is this much newer than the start (admission.Limits.ram_settle). Absent = 90 s.
+RAM_SETTLE_KEY = "ram_settle_s"
 # Intermittent hosts (t_58366dea, MBP-2026; Apollo ruling 2026-11-06 09:15): ``hosts.<h>.power_policy: ac_only`` closes
 # the host unless its CURRENT sample says it runs on AC and sleep is disabled. The sampler measures both (macOS IOKit
 # power source + pmset SleepDisabled); unmeasured = closed, like every other safety axis.
@@ -347,6 +350,7 @@ class HostSpec:
     # than it is in the sample. Absent / malformed = admission.DEFAULT_SETTLE_S (the rule before; deleting the key is
     # the kill switch)
     settle_s: float = admission.DEFAULT_SETTLE_S
+    ram_settle: tuple = ()        # t_e25aa78b: the table's top-level ram_settle_s as ((base job class, seconds), ...)
     # t_3ba7e819: hosts.<id>.mem_swap_return (admission.Limits.swap_return): the memory axis also holds back the
     # sample's swapped-out pages that can return (admission.swap_return_check). Absent / false = the rule before
     mem_swap_return: bool = False
@@ -494,6 +498,15 @@ def _settle_s_errors(doc) -> List[str]:
     hosts = doc.get("hosts") if isinstance(doc.get("hosts"), dict) else {}
     return [f"hosts.{hid}.settle_s must be a positive number of seconds, not {h['settle_s']!r}"
             for hid, h in hosts.items() if isinstance(h, dict) and "settle_s" in h and not _settle_s_ok(h["settle_s"])]
+
+
+def _ram_settle_errors(doc) -> List[str]:
+    """The top-level ``ram_settle_s`` (t_e25aa78b): absent, or {known consumer: positive seconds}."""
+    v = doc.get(RAM_SETTLE_KEY, {})
+    if not isinstance(v, dict):
+        return [f"{RAM_SETTLE_KEY} must be an object of consumer: seconds"]
+    return [f"{RAM_SETTLE_KEY}.{c} must be a known consumer with a positive number of seconds, not {s!r}"
+            for c, s in v.items() if c not in work_estimate.CONSUMER_CLASS or not _settle_s_ok(s)]
 
 
 def _swap_return_errors(doc) -> List[str]:
@@ -661,6 +674,7 @@ def validate(doc) -> List[str]:
                 errs.append(f"hosts.{hid}: cpu_saturable with cores_reserve {h['cores_reserve']} > 0 (a saturable cpu axis keeps no cores back)")
     errs.extend(_ramp_by_sample_age_errors(doc))
     errs.extend(_settle_s_errors(doc))
+    errs.extend(_ram_settle_errors(doc))
     errs.extend(_swap_return_errors(doc))
     sc = doc.get("scorer", DEFAULT_SCORER)
     if sc not in SCORERS:
@@ -899,6 +913,7 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
     speed = read_host_speed(speed_path if speed_path is not None else p.parent.parent / SPEED_REL, root=root) \
         if scorer == "v2" else {}
     inv = read_inventory(inventory_path(p)) if inventory is None else inventory
+    ram_settle = tuple(sorted((work_estimate.CONSUMER_CLASS[c], float(s)) for c, s in (doc.get(RAM_SETTLE_KEY) or {}).items()))
     hosts = {}
     # a managed-only row that another row takes pressure from stays: the guest check below would close the guest with
     # it (Prism be84387fc8d6, t_6eb55df0). It is kept as a pressure source only: policy_refusal closes it to every
@@ -972,7 +987,7 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
             ramp_cpus=tuple((job_class_for(c), float(v["ramp_cpus"])) for c, v in h["consumers"].items()
                             if isinstance(v, dict) and _num(v.get("ramp_cpus")) and v["ramp_cpus"] >= 0),
             fleet_cap=tuple(sorted((h.get("fleet_cap") or {}).items())), managed_only=_admitted_to_no_work(h),
-            settle_s=_settle_s_of(h), mem_swap_return=h.get("mem_swap_return") is True,
+            settle_s=_settle_s_of(h), ram_settle=ram_settle, mem_swap_return=h.get("mem_swap_return") is True,
             ramp_by_sample_age=doc.get(RAMP_BY_SAMPLE_AGE_KEY) is True, video_edit=_edit_share(doc, hid))
     for hid, s in list(hosts.items()):
         # a guest runs on its source's power: the source's power_policy binds it too, so another venue on the same
@@ -1774,7 +1789,7 @@ def _limits(spec: HostSpec) -> "admission.Limits":
                             unmeasurable=tuple(a for a in spec.unmeasurable_axes if a.startswith("psi_")),
                             ramp_cpus=spec.ramp_cpus,
                             ramp_by_sample_age=spec.ramp_by_sample_age,
-                            fleet_cap=spec.fleet_cap, settle_s=spec.settle_s, swap_return=spec.mem_swap_return)
+                            fleet_cap=spec.fleet_cap, settle_s=spec.settle_s, ram_settle=spec.ram_settle, swap_return=spec.mem_swap_return)
 
 
 def need_of(fp: Footprint) -> "admission.Estimate":
@@ -1998,7 +2013,8 @@ def _headroom_utilization(h: Headroom, spec: HostSpec, sample: Sample, fp: Footp
         h.mem_gb, h.cores = v.free["mem_gb"], v.free["cpu"] * float(sample.ncpu)    # cores = CPUs of room left
     # the leases admit() counted, at admit()'s price (Prism 8e3aa5ad12d5; ramp t_7566ba56)
     held = admission.live_leases(leases, spec.name, row.get("at"), ramp=dict(lim.ramp_cpus), now=now,
-                                 by_sample_age=lim.ramp_by_sample_age, cpu_settle_s=lim.settle_s)
+                                 by_sample_age=lim.ramp_by_sample_age, cpu_settle_s=lim.settle_s,
+                                 ram_settle=dict(lim.ram_settle))
     h.reserved_gb, h.reserved_threads = held.ram_gb, held.cpus
     if fp.scratch_gb > 0 and _num(sample.scratch_free_gb):
         h.scratch_gb = float(sample.scratch_free_gb) - (reserved.scratch_gb if reserved else 0.0) - fp.scratch_gb
@@ -3477,6 +3493,16 @@ def _ledger_directory(path, *, root=None):
             _LEDGER_DIRS.reset(token)
 
 
+#: FAB-A4 (t_18383832): allocd sets this to its role fence. It runs with the ledger lock held, before the caller's
+#: write, and again in _write_ledger immediately before the file is replaced, and raises to refuse it. None in every
+#: other program.
+LOCKED_CHECK = None
+#: allocd sets this to a callable that is true while it holds the role: release() then takes the ledger lock before it
+#: writes a CI start's record. None, or false: the record is written first, with the ledger lock not held, as before
+#: (a durable write under the ledger lock would queue every renewal behind it: t_2f30f5b5).
+LEDGER_FIRST = None
+
+
 @contextlib.contextmanager
 def _locked(path: Path, timeout_s: Optional[float] = None, *, root=None):
     """LOCK_EX on <path>.lock. ``timeout_s`` None = block (every existing caller); a number = LOCK_NB polled until
@@ -3502,6 +3528,8 @@ def _locked(path: Path, timeout_s: Optional[float] = None, *, root=None):
                         time.sleep(0.02)
         t_held = time.monotonic()
         try:
+            if LOCKED_CHECK is not None:
+                LOCKED_CHECK()
             yield
             directory.validate()
         finally:
@@ -3572,6 +3600,8 @@ def _write_ledger(path: Path, doc: dict, *, root=None) -> None:
     with _ledger_directory(path, root=root) as directory:
         with _durability()._stage("store_serialize"):
             data = json.dumps(doc, sort_keys=True)
+        if LOCKED_CHECK is not None:
+            LOCKED_CHECK()
         directory.replace(path.name, data)
 
 
@@ -4236,6 +4266,12 @@ def release(reservation_id: str, *, root: Optional[Path] = None, **kwargs) -> bo
                                         f'for consumer {consumer}')
             hit['released'] = True
             stored['consumed'] = records
+            if LEDGER_FIRST is not None and LEDGER_FIRST():
+                # allocd as the role holder (t_18383832, reader F3): its fence is asked at each lock, and a refusal
+                # at the second one must not leave the record written. So the ledger lock is taken BEFORE the write
+                with _locked(canonical, kwargs.get('lock_timeout_s'), root=root):
+                    dm._replace(p, stored)
+                    return _release_ledger(reservation_id, **kwargs, root=root, _held=True)
             dm._replace(p, stored)
         return _release_ledger(reservation_id, **kwargs, root=root)
 
@@ -4243,8 +4279,9 @@ def release(reservation_id: str, *, root: Optional[Path] = None, **kwargs) -> bo
 def _release_ledger(reservation_id: str, *, path=None, now: Optional[float] = None, admissions_path=None,
             lock_timeout_s: Optional[float] = None, owner: Optional[str] = None, actual: Optional[Mapping] = None,
             usage_path=None, actual_source: Optional[str] = None, root: Optional[Path] = None,
-            commit_tail: Optional[dict] = None) -> bool:
+            commit_tail: Optional[dict] = None, _held: bool = False) -> bool:
     """End a reservation (the job ended); True when it was live. Logged as a ``released`` ledger line.
+    ``_held``: release() already holds this ledger's lock.
     A commitment (t_1e926b86) whose guests were seen resident within SAMPLE_STALE_AFTER_S stays as a released tail
     until that reading + SAMPLE_STALE_AFTER_S (``commit_tail`` gets {tail_until}); the tail-or-delete choice and its
     one ``released`` line are made here, under the flock. A repeated release of a tail is True with no second line;
@@ -4256,7 +4293,7 @@ def _release_ledger(reservation_id: str, *, path=None, now: Optional[float] = No
     A refused actual raises ActualRefused before anything is written (callers that must end the lease anyway
     release again without ``actual``: allocd and alloc_client do)."""
     p = reservations_path(path, root=root)
-    with _locked(p, lock_timeout_s, root=root):
+    with contextlib.nullcontext() if _held else _locked(p, lock_timeout_s, root=root):
         now = _now(now)
         doc = _read_ledger(p)
         _check_owner(doc["rows"], reservation_id, owner)
