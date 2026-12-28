@@ -317,11 +317,15 @@ def forget_sessions(session_ids, hermes_home: str) -> None:
     delete``), so it opens an engine of its own and closes it. ``register()`` is not run: it would replace the
     process's per-turn ingest hook.
     """
+    from hermes_constants import get_routing_process_hermes_home, hermes_home_key
+
     from .command import _delete_clean_candidates_atomically
     from .config import LCMConfig
     from .engine import LCMEngine
 
     config = LCMConfig.from_env()
+    if hermes_home_key(hermes_home) != hermes_home_key(get_routing_process_hermes_home()):
+        config.database_path = ""  # LCM_DATABASE_PATH is the launch profile's: another profile's delete stays out of it
     if not Path(config.database_path or Path(hermes_home) / "lcm.db").exists():
         return
     engine = LCMEngine(config=config, hermes_home=hermes_home)

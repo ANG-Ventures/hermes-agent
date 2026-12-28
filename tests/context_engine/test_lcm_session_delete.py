@@ -15,7 +15,7 @@ from plugins.context_engine.lcm.dag import SummaryNode
 from plugins.context_engine.lcm.engine import LCMEngine
 from plugins.context_engine.lcm.tools import lcm_expand, lcm_grep
 from hermes_cli import sessions_cmd
-from hermes_constants import get_hermes_home
+from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 
 
 class Chats:
@@ -105,6 +105,44 @@ def test_an_agent_still_open_on_the_deleted_chat_does_not_write_it_back(chats):
     chats.engine.on_session_end("open", live)
 
     assert chats.found("osprey") == []
+
+
+@pytest.mark.parametrize("already_bound", [False, True])
+@pytest.mark.parametrize("staff_has_store", [True, False])
+def test_a_delete_in_another_profile_never_uses_this_process_s_database_override(
+        chats, monkeypatch, already_bound, staff_has_store):
+    """One process deletes for many profiles; ``LCM_DATABASE_PATH`` in its environment is the launch profile's."""
+    launch, staff = get_hermes_home(), get_hermes_home() / "profiles" / "staff"
+    staff.mkdir(parents=True)
+    (staff / "config.yaml").write_text("context:\n  engine: lcm\n", encoding="utf-8")
+    chats.say("same-id", "the launch plover")
+    theirs = LCMEngine(config=LCMConfig(), hermes_home=str(staff)) if staff_has_store else None
+    if theirs:
+        theirs._store.append("same-id", {"role": "user", "content": "the staff plover"}, source="cli")
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(launch / "lcm.db"))
+
+    token = set_hermes_home_override(staff) if already_bound else None  # a gateway request is; the CLI is not
+    try:
+        session_retention.emit_session_deleted(staff, ["same-id"], reason="delete")
+    finally:
+        if token is not None:
+            reset_hermes_home_override(token)
+
+    assert chats.found("plover") == ["same-id"]
+    if theirs:
+        assert Chats(None, theirs).found("plover") == []
+        theirs.shutdown()
+    else:
+        assert not (staff / "lcm.db").exists()
+
+
+def test_a_delete_in_the_process_s_own_profile_follows_the_database_override(chats, monkeypatch, tmp_path):
+    moved = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "moved.db")), hermes_home=str(get_hermes_home()))
+    moved._store.append("s", {"role": "user", "content": "the dunlin note"}, source="cli")
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(tmp_path / "moved.db"))
+    session_retention.emit_session_deleted(chats.store.scope.profile_dir, ["s"], reason="delete")
+    assert Chats(None, moved).found("dunlin") == []
+    moved.shutdown()
 
 
 @pytest.mark.parametrize("reason", ["archive", "prune", "profile_repair"])
