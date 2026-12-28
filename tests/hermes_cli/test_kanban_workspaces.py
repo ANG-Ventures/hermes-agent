@@ -282,6 +282,15 @@ def test_a_run_that_no_worker_started_in_binds_nothing(home, conn, tmp_path):
     assert kbw.bind_host(conn, tid) is None
 
 
+def test_a_run_from_before_hosts_were_recorded_is_answered_by_its_event(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    tid, _ = _card(conn, tmp_path)
+    run_id = _run(conn, tid, POOL)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_runs SET host = NULL WHERE id = ?", (run_id,))
+    assert kbw.bind_host(conn, tid) == POOL
+
+
 # --- cards from before the switch -----------------------------------------------------------------
 
 def test_backfill_writes_open_cards_once_and_lists_what_it_cannot_place(home, conn, tmp_path):
