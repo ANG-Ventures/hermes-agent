@@ -388,7 +388,8 @@ def _newer_rows(path: Path, rows: _Rows, meta: _Meta | None, registry: dict[str,
         return {}
     stamp, rescued = _stamp(registry), {}
     known, damaged = {**rows.registry["records"], **rows.lost}, set(registry.get("_invalid_record_ids", ()))
-    if stamp.id != meta.store_id or stamp.rev < meta.rev:
+    older = stamp.id != meta.store_id or stamp.rev < meta.rev
+    if older:
         _check(rows, meta)
         candidates = known
     else:
@@ -403,7 +404,10 @@ def _newer_rows(path: Path, rows: _Rows, meta: _Meta | None, registry: dict[str,
             if record is not _UNREADABLE and rid in registry["records"] and rid not in damaged:
                 continue  # the damage came with an import, and the file has been repaired
             raise ValueError(f"the row of {rid} is damaged and the JSON file has no newer record")
-        chosen = rules.choose(record, {} if rid in damaged else in_file)
+        if rid in damaged and not older:  # ``shadow`` kept the row; the unit may have ended in the file before the damage
+            chosen = rules.rescue(record, in_file)
+        else:
+            chosen = rules.choose(record, {} if rid in damaged else in_file)
         if chosen is not None and chosen is not in_file:
             newer[rid] = chosen
     for rid, record in rescued.items():
@@ -670,6 +674,18 @@ def lost_unit(path: Path, delegation_id: str, registry: dict[str, Any], rules: R
     return lost
 
 
+def has_attempt(path: Path, delegation_id: str, attempt_id: str) -> bool:
+    """Whether the rows have the unit at this very attempt. Raises while the database cannot tell."""
+    if not db_path(path).exists():
+        return False
+    with _copy(path, SHORT_WAIT_MS) as conn:
+        row = conn.execute("SELECT body, sha256, attempt_id FROM delegation_units WHERE delegation_id = ?",
+                           (delegation_id,)).fetchone()
+        if row and _record(delegation_id, *row[:2]) is _UNREADABLE:
+            raise ValueError(f"the row of {delegation_id} is damaged")
+    return bool(row) and row[2] == attempt_id
+
+
 def _had(registry: dict[str, Any], delegation_id: str, lost: dict[str, Any]) -> bool:
     """Whether ``registry`` comes from a file that had the unit of ``lost``."""
     stamps = [_stamp(registry), *map(_parse_stamp, _stamps_before(registry))]
@@ -689,10 +705,12 @@ def _left_marker(path: Path) -> Path:
     return db_path(path).with_name(f"{db_path(path).name}.off")
 
 
-def left_behind(path: Path, registry: dict[str, Any], ended: Collection[str]) -> dict[str, dict[str, Any]] | None:
+def left_behind(path: Path, registry: dict[str, Any], ended: Collection[str],
+                rules: Rules) -> dict[str, dict[str, Any]] | None:
     """The first time the switch is ``off`` after ``shadow`` or ``on``: the records of the units that only the rows know
     and that are not in an ``ended`` state. None when that was asked before, by any process, or there is no database.
-    The one read of the database in ``off``, of a copy. Raises when it cannot tell, once unless that can pass."""
+    The one read of the database in ``off``, of a copy. Raises when it cannot tell: ``TimeoutError`` while that can
+    pass, else once. A record that no reader may use is left out: its unit takes no result in any mode."""
     if not db_path(path).exists() or _left_marker(path).exists():
         return None
     try:
@@ -702,11 +720,14 @@ def left_behind(path: Path, registry: dict[str, Any], ended: Collection[str]) ->
         log = db_path(path).with_name(f"{db_path(path).name}-wal")
         if not isinstance(exc, TimeoutError) or (log.exists() and time.time() - log.stat().st_mtime > LOG_OF_A_KILLED_WRITER_S):
             _left_marker(path).touch(mode=0o600)
+            raise UnitsUnavailable(str(exc)) from exc
         raise
     found = {}
     for rid, body, sha256, in_file in rows:
         record = _record(rid, body, sha256)
-        if meta is None or rid in registry["records"] or not isinstance(record, dict) or record.get("state") in ended:
+        if meta is None or rid in registry["records"] or record is _UNREADABLE or rules.validate({rid: record})[0]:
+            continue
+        if record.get("state") in ended:
             continue
         if not _had(registry, rid, {"id": meta.store_id, "rev": meta.rev + (in_file == 0)}):
             found[rid] = record

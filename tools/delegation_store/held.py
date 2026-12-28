@@ -14,7 +14,7 @@ from tools import async_delegation_store as store
 from tools.delegation_store import units
 from tools.delegation_store.choose import _TERMINAL_STATES
 from tools.delegation_store.records import RegistryError
-from tools.delegation_store.spill import read_spill, spill_path
+from tools.delegation_store.spill import read_spill, refusal, spill_path
 
 logger = logging.getLogger("agent.subagents.background")
 
@@ -29,8 +29,16 @@ def _needs_database(registry: Path, spill: Path) -> bool:
     spilled = read_spill(spill)
     if spilled is None:
         return True
+    if "lost_unit" in spilled or units.mode(registry) == "off":
+        return False
     try:
-        return "lost_unit" not in spilled and store.remember_record(registry, spill, spilled) is False
+        saved = store.remember_record(registry, spill, spilled)
+        if saved is not None:
+            return not saved
+        # The file has the unit, but perhaps only damaged or at an earlier attempt, and would refuse the result.
+        why = refusal(store._load_json(registry, verify_content=True)[0], registry, spilled)
+        return why in ("invalid_record", "superseded") and units.has_attempt(
+            registry, spilled["delegation_id"], spilled["attempt_id"])
     except (OSError, RegistryError):
         logger.debug("no record for %s", spill, exc_info=True)
         return True
@@ -54,7 +62,7 @@ def warn_left_behind(registry: Path) -> None:
     if units.mode(registry) != "off" or not units.db_path(registry).exists():
         return
     try:
-        left = units.left_behind(registry, store._load_json(registry)[0], _TERMINAL_STATES)
+        left = units.left_behind(registry, store._load_json(registry)[0], _TERMINAL_STATES, store._ROW_RULES)
     except TimeoutError:
         return  # being written: the next tick asks again
     except (OSError, RegistryError) as exc:

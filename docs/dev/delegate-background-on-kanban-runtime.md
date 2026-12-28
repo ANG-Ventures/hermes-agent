@@ -352,8 +352,9 @@ or `on` removes the mark. Rows that cannot be read give one `delegation_units_le
 **Ways out of a refusal.** Wait for `need_database=0` in the ERROR line, then take one. The process that finishes a unit puts
 the unit's record from the rows into the waiting file at the moment of the refusal, and the gateway tries again every 5 s,
 so the order matters only for the results the line names: their records could not be saved (a full disk), or the row is
-damaged. Moving the database away or setting `off` before that sends them to `unclaimed/`. The ways differ in which units
-go on:
+damaged. Moving the database away or setting `off` before that sends them to `unclaimed/`. A result stays in that count
+when the file has its unit too, but only damaged or at an earlier attempt: then the one way that delivers it is to move the
+JSON file away. The ways differ in which units go on:
 
 - Unstamped file beside rows. Move the JSON file away: the rows' units go on, and those only the file had are lost. Or set
   the switch to `off`, or move the database away: the file's units go on, and a unit only the rows have that finishes

@@ -937,6 +937,14 @@ def _held_result(home, monkeypatch, did="a"):
         assert _finish(did, attempt) is None
 
 
+def _forget_records():
+    """As when each process was killed before it added its unit's record to the waiting file."""
+    for path in never_lost._undelivered():
+        kept = json.loads(path.read_text(encoding="utf-8"))
+        del kept["lost_unit"]
+        path.write_text(json.dumps(kept), encoding="utf-8")
+
+
 def _drain(home):
     out = {"queued": 0}
     akb._deliver_spilled(home, "200:2.0", out)
@@ -954,6 +962,7 @@ def test_the_rows_never_cost_the_result_of_a_unit_the_file_lost(home, completion
     _switch(home, "shadow")
     _held_result(home, monkeypatch)
     if row == "damaged":
+        _forget_records()
         with closing(sqlite3.connect(home / "state" / "delegation_units.db")) as conn, conn:
             conn.execute("UPDATE delegation_units SET body = 'bad' WHERE delegation_id = 'a'")
         units._CACHE.clear()
@@ -1242,10 +1251,14 @@ def test_a_damaged_record_of_an_older_file_replaces_no_healthy_row(home, state, 
         assert _locked_read(home)["_invalid_record_ids"] == ["a"] and _bodies(home)["a"] == row
     _switch(home, "on")
     with store.locked_registry(home, write=False, snapshot=True) as registry:
-        assert registry["records"]["a"] == row and "_invalid_record_ids" not in registry
+        assert registry["records"]["a"]["attempt"] == row["attempt"] and "_invalid_record_ids" not in registry
     registry = _locked_read(home)
-    assert registry["records"]["a"] == row == _file(home)["a"] and "_invalid_record_ids" not in registry
-    assert store.read_registry()["records"]["a"] == row, "a strict read has nothing to refuse"
+    assert registry["records"]["a"] == _file(home)["a"] == _bodies(home)["a"] and "_invalid_record_ids" not in registry
+    if through and state == "done":  # after ``shadow`` nothing says that the file was older: it may have ended there
+        assert registry["records"]["a"]["state"] == store.SET_ASIDE
+    else:
+        assert registry["records"]["a"] == row
+    assert store.read_registry()["records"]["a"] == registry["records"]["a"], "a strict read has nothing to refuse"
     assert _finish("a", attempt) and _claimed() == ["a"]
 
 
@@ -1267,8 +1280,9 @@ def test_a_damaged_record_of_the_current_file_replaces_no_healthy_row(home, thro
     assert _claimed() == ["a"]
 
 
+@pytest.mark.parametrize("through", [(), ("shadow",)], ids=["on", "shadow first"])
 @pytest.mark.parametrize("ended", [False, True], ids=["still running", "ended in off"])
-def test_a_unit_behind_a_damaged_record_runs_again_only_if_it_cannot_have_ended(home, ended):
+def test_a_unit_behind_a_damaged_record_runs_again_only_if_it_cannot_have_ended(home, ended, through):
     _switch(home, "on")
     attempt = _dispatch(home, "a", runtime="in_process")
     _switch(home, "off")
@@ -1276,6 +1290,10 @@ def test_a_unit_behind_a_damaged_record_runs_again_only_if_it_cannot_have_ended(
         assert _finish("a", attempt)
         store.acknowledge("a:terminal:g0", outcome="delivered")
     _edit_file(home, "a", lambda record: record.update(note="damaged"))
+    for mode in through:
+        _switch(home, mode)
+        for _ in range(2):
+            _locked_read(home)
     _switch(home, "on")
     assert _rerun() == ([] if ended else ["a"])
     assert _file(home)["a"]["state"] == (store.SET_ASIDE if ended else "running") and _bodies(home) == _file(home)
@@ -1371,10 +1389,7 @@ def _disk_full(patch):
 
 def test_a_result_whose_record_could_not_be_saved_is_not_called_safe(home, completions, monkeypatch, caplog):
     _refused_by_an_unstamped_file(home, monkeypatch)
-    for path in never_lost._undelivered():  # as when the process was killed before it added the record
-        kept = json.loads(path.read_text(encoding="utf-8"))
-        kept.pop("lost_unit", None)
-        path.write_text(json.dumps(kept), encoding="utf-8")
+    _forget_records()
     monkeypatch.setattr(held, "_reported", {})
     with monkeypatch.context() as patch:
         _disk_full(patch)
@@ -1398,6 +1413,43 @@ def test_a_lost_units_result_is_delivered_when_only_its_record_cannot_be_saved(h
         _disk_full(patch)
         assert _drain(home) == 1
     assert completions.get_nowait()["summary"] == "a" and never_lost._unclaimed() == []
+
+
+def test_a_result_the_registry_refuses_without_an_error_keeps_its_units_record(home, completions, monkeypatch):
+    """``shadow``: the file lost the unit, so the write answers None. The database goes before the first drain."""
+    _switch(home, "on")
+    _dispatch(home, "a")
+    store.registry_path(home).unlink()
+    _switch(home, "shadow")
+    _held_result(home, monkeypatch)
+    (home / "state" / "delegation_units.db").unlink()
+    assert _drain(home) == 1 and completions.get_nowait()["summary"] == "a" and never_lost._unclaimed() == []
+
+
+@pytest.mark.parametrize("in_file", ["an earlier attempt", "damaged", "the same attempt"])
+def test_a_held_result_that_the_file_would_refuse_needs_the_database(home, completions, monkeypatch, caplog, in_file):
+    _switch(home, "on")
+    attempt = _dispatch(home, "a", runtime="in_process")
+    copy = json.loads(store.registry_path(home).read_text(encoding="utf-8"))
+    if in_file == "an earlier attempt":
+        assert store.supersede_attempt("a", attempt)
+    else:
+        assert store.mark_submitted("a", attempt)
+    del copy[units.STAMP]
+    if in_file == "damaged":
+        copy["records"]["a"]["note"] = "damaged"
+    store.registry_path(home).write_text(json.dumps(copy), encoding="utf-8")
+    monkeypatch.setattr(held, "_reported", {})
+    _held_result(home, monkeypatch)
+    assert _drain(home) == 0
+    (line,) = [r.message for r in caplog.records if "async_delegation_results_held" in r.message]
+    safe = in_file == "the same attempt"
+    assert f"count=1 need_database={0 if safe else 1} " in line and ("Do not move" in line) is not safe
+    if safe:
+        _switch(home, "off")
+    else:  # the way out that is left: the rows' units go on
+        store.registry_path(home).unlink()
+    assert _drain(home) == 1 and completions.get_nowait()["summary"] == "a" and never_lost._unclaimed() == []
 
 
 def test_only_a_holder_of_the_registry_lock_lets_sqlite_open_the_database(home, monkeypatch):
@@ -1473,6 +1525,38 @@ def test_off_says_when_it_cannot_read_the_rows(home, caplog):
     for _ in range(2):
         _drain(home)
     assert caplog.text.count("delegation_units_left_behind") == 1 and "cannot be read" in caplog.text
+
+
+def test_a_record_no_reader_may_use_does_not_stop_the_drain_in_off(home, completions, monkeypatch):
+    _switch(home, "on")
+    attempt = _dispatch(home, "b")
+    path = store.registry_path(home)
+    backup = path.read_bytes()
+    data = json.loads(backup)
+    data["records"]["a"] = {**data["records"]["b"], "delegation_id": "a", "state": []}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    _switch(home, "shadow")
+    _locked_read(home)
+    assert _bodies(home)["a"]["state"] == []
+    _switch(home, "off")
+    path.write_bytes(backup)
+    monkeypatch.setattr(store, "LOCK_TIMEOUT_SECONDS", 0.2)
+    never_lost._spill("b", attempt, monkeypatch)
+    assert _drain(home) == 1 and completions.get_nowait()["delegation_id"] == "b"
+
+
+def test_off_says_when_a_killed_writer_left_its_log(home, caplog):
+    _switch(home, "on")
+    _dispatch(home, "a")
+    _switch(home, "off")
+    log = home / "state" / "delegation_units.db-wal"
+    log.write_bytes(b"half a commit")
+    _drain(home)
+    assert "left_behind" not in caplog.text, "a live writer: asked again"
+    os.utime(log, (time.time() - 2 * units.LOG_OF_A_KILLED_WRITER_S,) * 2)
+    for _ in range(2):
+        _drain(home)
+    assert caplog.text.count("delegation_units_left_behind") == 1
 
 
 @pytest.mark.parametrize("reason", ["registry_cap", "registry_busy"])

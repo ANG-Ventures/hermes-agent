@@ -189,11 +189,18 @@ def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, 
     ``content`` (the redacted result) is in ``spill`` before anything here waits (``prepare`` may, too) and until
     the write lands; a refused write (None) leaves it there for the drain. Raises ``ResultSpilled`` when the lock
     never came free, or at once when the registry itself cannot be read or written. ``budget`` 0: one attempt,
-    no spill, for a caller that comes back. ``on_refusal`` runs before ``ResultSpilled``: what the spill file needs from
-    the registry is put there now, before somebody repairs the registry by moving it away. ``hand_to_drain_of`` (the registry): a live gateway's drain gets the
-    file first; None once it took it, and this process never touches the lock."""
+    no spill, for a caller that comes back. ``on_refusal`` runs whenever the file stays behind: what it needs from the
+    registry is put there now, before somebody repairs the registry by moving it away. ``hand_to_drain_of`` (the
+    registry): a live gateway's drain gets the file first; None once it took it, and this process never touches the lock."""
     attempt_id, deadline = content["attempt_id"], time.monotonic() + budget
     timeout, kept = lock_timeout, False
+
+    def left_behind() -> None:
+        try:
+            on_refusal()
+        except (OSError, RegistryError):  # the drain tries again, and says so while it fails (``held.report``)
+            logger.debug("no record for %s", spill, exc_info=True)
+
     try:
         if budget > 0:
             _writers.add(attempt_id)
@@ -206,6 +213,8 @@ def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, 
                 out = write(timeout)
                 if out is not None:
                     remove(spill)
+                elif kept:
+                    left_behind()
                 return out
             except (OSError, RuntimeError) as exc:
                 remaining = deadline - time.monotonic()
@@ -213,10 +222,7 @@ def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, 
                 if budget <= 0 or remaining <= 0 or not isinstance(exc, TimeoutError):
                     if not kept:
                         raise
-                    try:
-                        on_refusal()
-                    except (OSError, RegistryError):  # the drain tries again, and says so while it fails (``held.report``)
-                        logger.debug("no record for %s", spill, exc_info=True)
+                    left_behind()
                     raise ResultSpilled(f"result of {attempt_id} kept in {spill}: {exc}") from exc
                 logger.warning("async_delegation_terminal_retry attempt_id=%s remaining_s=%.0f: %s",
                                attempt_id, remaining, exc)
