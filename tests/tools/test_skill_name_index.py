@@ -168,6 +168,57 @@ def test_a_target_that_moved_during_the_wait_for_its_lock_is_locked_too(skills, 
     assert not smt._held_locks.paths
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_a_moved_skill_of_an_unmounted_shared_group_is_locked_too(skills, monkeypatch, batch):
+    """No walk finds such a skill, so only a second library lookup shows that it moved during the wait."""
+    library = skills.parent / "skills-shared"
+    old = _write_skill(library, "group-a", "far", "Use when testing.", body="Body far.")
+    (library / "group-b").mkdir()
+    monkeypatch.setattr(smt, "_exec_tier_refusal", lambda *_: None)  # its reader ships with a real library
+    assert smt._find_skill("far") is None
+    first, real = smt._skill_target_lock_path("far"), smt.skill_file_lock
+
+    def lock(path):
+        if path == first and old.exists():
+            old.rename(library / "group-b" / "far")
+        return real(path)
+    monkeypatch.setattr(smt, "skill_file_lock", lock)
+    held = []
+    handler = smt._ACTION_HANDLERS["patch"]
+    monkeypatch.setitem(smt._ACTION_HANDLERS, "patch",
+                        lambda args: held.append(set(smt._held_locks.paths)) or handler(args))
+    op = {"action": "patch", "name": "far", "old_string": "Body", "new_string": "Text"}
+    result = _patch("far") if batch else json.loads(smt.skill_manage(**op))
+    assert result["success"], result
+    second = smt._skill_target_lock_path("far")
+    assert second != first and second in held[0] and first not in held[0]
+    assert not smt._held_locks.paths
+
+
+def test_a_retried_refusal_is_still_checked_under_the_lock(skills, monkeypatch):
+    """The table's refusal is lifted by the walk; then a locked skill takes the name before the lock is held."""
+    from tools import skill_usage
+    old = _declaring(skills, "cat0", "dir-a", "shown", body="Body a.")
+    smt._table_guess("shown")
+    skill_usage.set_locked("dir-a", True)
+    skill_usage.set_locked("dir-b", True)
+    skills_refresh.refresh()
+    new = _write_skill(skills, "cat1", "shown", "Use when testing.", body="Body b.")
+    preflight, late = smt._background_review_preflight, []
+
+    def then_a_locked_skill_takes_the_name(action, name):
+        refusal = preflight(action, name)
+        if not late:
+            assert refusal is None
+            shutil.rmtree(new)
+            shutil.rmtree(old.parent)
+            late.append(_declaring(skills, "cat2", "dir-b", "shown", body="Body c."))
+        return refusal
+    monkeypatch.setattr(smt, "_background_review_preflight", then_a_locked_skill_takes_the_name)
+    result = json.loads(smt.skill_manage(action="patch", name="shown", old_string="Body", new_string="Text"))
+    assert result.get("_locked") and "Body c." in late[0].read_text(encoding="utf-8")
+
+
 def test_changes_by_another_process(skills, folder_reads):
     _warm()
     _write_skill(skills, "cat0", "added", "Use when testing.")
@@ -272,5 +323,5 @@ def test_the_table_and_the_walk_name_the_same_candidates(skills, loop):
             answered.append(name)
             if name != "skill-3":  # a flat file in an excluded folder does not compete with a real skill
                 assert candidates == st._collect_skill_candidates(name, None, dirs), name
-    assert loop or {"flat", "low", "sub/low", "shown", "nested", "cat1/twin", "via/note", "skill-0", "skill-29"} <= set(answered)
-    assert not {"absent", "owned", "README"} & set(answered)
+    assert loop or {"shown", "nested", "skill-0", "skill-29"} <= set(answered)
+    assert not {"absent", "owned", "README", "flat", "low", "sub/low", "twin", "cat1/twin", "via/note"} & set(answered)

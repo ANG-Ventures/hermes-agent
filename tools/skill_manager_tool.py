@@ -129,8 +129,8 @@ def _skill_mutation_locks(names):
     batch) already holds this skill's target lock, so it is not looked up again.
 
     The full walk that finds the targets runs here, under the name locks; the call's memo keeps it for
-    the ledger and the handler. Nothing looked up before the lock is reused under it. When a target's
-    SKILL.md changed while this call waited for its lock, the names are looked up again; if that gives
+    the ledger and the handler. Nothing looked up before the lock is reused under it. When a target
+    changed or moved while this call waited for its lock, the names are looked up again; if that gives
     a skill whose lock is not held, the target locks are released and taken anew."""
     held = getattr(_held_locks, "paths", set())
     name_locks = {n: _skill_lock_path(n) for n in names}
@@ -153,7 +153,8 @@ def _skill_mutation_locks(names):
             with ExitStack() as target_locks:
                 for lock_path in sorted(targets):
                     target_locks.enter_context(skill_file_lock(lock_path))
-                if memo is not None and _memo_signatures(memo) != before:
+                # A skill in an unmounted shared group is in no memo answer: compare the targets as well.
+                if memo is not None and (_memo_signatures(memo) != before or find_targets() != targets):
                     memo.clear()
                     if not (found := find_targets()) <= targets:
                         targets = found
@@ -665,11 +666,12 @@ def _table_guess(name: str) -> Optional[Path]:
 
 
 def _drop_table_guess() -> bool:
-    """True when the name table answered something in this call; from now on only the full walk does."""
+    """True when the name table answered something in this call; from now on only the full walk does.
+    ``guessed`` stays set, so skill_manage still repeats the preflight once it holds the locks."""
     memo = _open_memo()
     if memo is None or not memo.guessed:
         return False
-    memo.guessed, memo.walk_only = False, True
+    memo.walk_only = True
     return True
 
 
