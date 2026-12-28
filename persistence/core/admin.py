@@ -83,10 +83,10 @@ class SessionRecoverySourceError(SessionRecoveryError):
 
 @dataclass(frozen=True, slots=True)
 class SessionFileMove:
-    """What ``heat_session`` or ``fold_session`` did: ``heated``, ``folded``, or ``busy`` (a fold that found another connection writing the file and changed nothing). ``rows`` is the message rows copied into the file, or changed in the home store; ``longest_hold_s`` the longest one write transaction of a fold held the home store."""
+    """What ``heat_session`` or ``fold_session`` did: ``heated``, ``adopted`` (a heat that found the session's file already there with messages the store has no record of, and named it again instead of making one), ``folded``, or ``busy`` (a fold that found another connection writing the file and changed nothing). ``rows`` is the message rows copied into the file, or changed in the home store; ``longest_hold_s`` the longest one write transaction of a fold held the home store."""
 
     session_id: str
-    status: Literal["heated", "folded", "busy"]
+    status: Literal["heated", "adopted", "folded", "busy"]
     rows: int
     seconds: float
     longest_hold_s: float = 0.0
@@ -438,7 +438,7 @@ class ProfileRepairAdmin(Protocol):
 
     def heat_session(self, session_id: str, *, source: Optional[str] = None,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
-        """Move a session's turn data from the store into a file of its own, the only way such a file is made. With ``source`` a session the store does not hold is created first; without, ``NotFound``. ``SessionFileRefused``: ``state`` (it already has a file), ``unprepared``, ``host``, ``name``, ``changed`` (it was written while it was copied; nothing changed). ``on_step`` is called after each step (``heat:1`` to ``heat:3``)."""
+        """Move a session's turn data from the store into a file of its own, the only way such a file is made. With ``source`` a session the store does not hold is created first; without, ``NotFound``. A file already at the session's path that holds messages the store has no record of (the store was put back from before the heat that made it) is never replaced: it is named as the session's file again (``adopted``) when the store holds no message of the session the file lacks. ``SessionFileRefused``: ``state`` (it already has a file), ``unprepared``, ``host``, ``name``, ``changed`` (it was written while it was copied; nothing changed), ``differs`` (such a file and the store each hold messages the other lacks, or the store gave the file's ids to another session: ``release_session_file(discard_file=True)`` keeps the file). ``on_step`` is called after each step (``heat:1`` to ``heat:3``)."""
         ...
 
     def fold_session(self, session_id: str, *, offline: bool = False,
@@ -448,11 +448,11 @@ class ProfileRepairAdmin(Protocol):
 
     def release_session_file(self, session_id: str, *, dry_run: bool = False,
                              discard_file: bool = False) -> SessionFileRelease:
-        """Give a session whose file is gone, or holds 0 bytes, back to the store, with what the store holds: the one way out of ``SessionFileMissing`` and of an ``empty`` file (which goes to the trash). With ``discard_file`` also a session whose file is there: the one way out of a fold that refuses; the file is kept in the trash as ``.released`` and never swept. With ``dry_run`` nothing changes and the answer is what a release would leave and what each side holds, so a caller can say what is lost before it is. ``SessionFileRefused``: ``state`` (the registry does not say ``file``), ``present`` (the file is there and holds data: fold it), ``unknown`` (whether the file is there could not be told, or its directory is on another volume than the file was made on)."""
+        """Give a session whose file is gone, or holds 0 bytes, back to the store, with what the store holds: the one way out of ``SessionFileMissing`` and of an ``empty`` file (which goes to the trash). With ``discard_file`` also a session whose file is there: the one way out of a fold that refuses; the file is kept in the trash as ``.released`` and never swept. Its WAL is brought into it first, and the release is refused (``in_use``) while another connection keeps the WAL from emptying. With ``discard_file`` also a session the store holds whose path has a file no registry row names: that file is kept the same way and the registry is not changed. With ``dry_run`` nothing changes and the answer is what a release would leave and what each side holds, so a caller can say what is lost before it is. ``SessionFileRefused``: ``state`` (the registry does not say ``file``), ``present`` (the file is there and holds data: fold it), ``unknown`` (whether the file is there could not be told, or its directory is on another volume than the file was made on)."""
         ...
 
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
-        """Rename into the trash each session file no registry row names (ten minutes after a fold, 24 hours otherwise) and delete what has been in the trash for 24 hours (a damaged or released file is kept): ``trashed`` and ``deleted``. ``session_retention.run_auto_prune_and_vacuum`` is its one caller."""
+        """Rename into the trash each session file no registry row names (ten minutes after a fold, 24 hours otherwise) and delete what has been in the trash for 24 hours (a damaged or released file is kept): ``trashed`` and ``deleted``. A file the store has no record of that holds a message the store lacks is never moved: one ERROR line says what to run (``heat_session`` names it again). ``session_retention.run_auto_prune_and_vacuum`` is its one caller."""
         ...
 
     def remove_session_files(self, session_ids: Iterable[str]) -> int:

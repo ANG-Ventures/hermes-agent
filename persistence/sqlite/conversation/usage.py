@@ -10,6 +10,8 @@ from persistence.conversation.usage import (
     UsageTotalsQuery,
 )
 
+from persistence.core.errors import SessionFileRefused
+
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder, set_token_delta_applier
 from ._store.sessions import get_recent_session_model_route
@@ -19,6 +21,7 @@ from ._store.usage import (
     update_session_billing_route, update_token_counts, usage_totals,
 )
 from ._errors import refusals
+from ._store.retirement import FILE_STORES
 
 __all__ = ["SQLiteUsageRepository"]
 
@@ -139,8 +142,16 @@ class SQLiteUsageRepository:
     # ── queue and barrier ─────────────────────────────────────────────────────
 
     def queue_usage(self, session_id: SessionId, delta: UsageDelta) -> None:
+        holder = self._store.holder()
         with refusals(session_id=session_id):
-            self._store.holder().queue_token_counts(session_id, **_delta_kwargs(delta))
+            # Raised here, as a message or a tool attempt of such a session is: the queue's writer can only log, and
+            # the store's guards would refuse the delta there and it would be dropped.
+            if holder in FILE_STORES and holder._read_one(
+                    "SELECT 1 FROM sessions WHERE id = ? AND file_state IS NOT NULL", (session_id,)) is not None:
+                raise SessionFileRefused("state", (
+                    f"session {session_id!r} is in a file of its own and state.db does not take its usage; "
+                    f"`hermes sessions fold {session_id}` checks the file back in"))
+            holder.queue_token_counts(session_id, **_delta_kwargs(delta))
 
     def flush_usage(self, timeout: float = 5.0) -> bool:
         with refusals():

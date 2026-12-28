@@ -132,6 +132,22 @@ def _in_files(conn, session_ids):
         (json.dumps(list(session_ids)),))]
 
 
+def roots_at_home(holder, conn, roots, expand, skipped_ids, keep_in_files):
+    """Those of *roots* a prune may delete (``delete_sessions(keep_in_files=True)``): a root is left out, and added
+    to *skipped_ids*, when it, a member of its lineage (*expand*) or a delegate child its delete would take along
+    is in a file of its own. The caller is inside the deleting transaction: a look made before it misses a session
+    heated in between. Every root when *keep_in_files* is false (the owner's delete gives the file up) and on a
+    store without session files."""
+    if not keep_in_files or holder not in FILE_STORES:
+        return roots
+    from persistence.sqlite.conversation._store.sessions import _collect_delegate_child_ids
+    in_files = {sid for sid in roots
+                if _in_files(conn, [*(members := expand([sid])), *_collect_delegate_child_ids(conn, members)])}
+    if skipped_ids is not None:
+        skipped_ids.extend(sorted(in_files))
+    return [sid for sid in roots if sid not in in_files]
+
+
 def _give_up_files(conn, session_ids):
     """A session that is being deleted gives up its own file FIRST, in the deleting transaction: the store then
     takes the deletes of its rows (the guard triggers refuse them for a session in a file), and nothing names the

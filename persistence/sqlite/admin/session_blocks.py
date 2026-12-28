@@ -42,6 +42,13 @@ def take(conn: sqlite3.Connection, session_id: str) -> int:
     return first_id
 
 
+def record(conn: sqlite3.Connection, session_id: str, first_id: int) -> None:
+    """Record a block a file already has (``session_move._adopt``: this file was put back from before the heat that
+    took it), inside the caller's write transaction, and move the id counter past every block."""
+    conn.execute("INSERT INTO session_id_blocks (first_id, session_id) VALUES (?, ?)", (first_id, session_id))
+    _raise_counter(conn, conn.execute("SELECT MAX(first_id) FROM session_id_blocks").fetchone()[0] + SESSION_ID_BLOCK - 1)
+
+
 def _raise_counter(conn: sqlite3.Connection, last_id: int) -> None:
     # The counter has no row until the file numbers its first message.
     if not conn.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'messages'", (last_id,)).rowcount:

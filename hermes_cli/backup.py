@@ -52,7 +52,7 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file,
+    _is_store_file, is_session_file, quick_session_files,
     _print_replaced_data_warnings,
     _restore_auth_json,
     _restore_destination_epoch,
@@ -1705,7 +1705,7 @@ def _revive_gateway_after_import(hermes_root: Path) -> None:
 # --- Quick state snapshots (used by /snapshot slash command and hermes backup --quick) ---
 
 # Critical state files (relative to HERMES_HOME) for quick snapshots; everything else is
-# regeneratable or managed separately (skills, repo, sessions/). Entries may be files OR
+# regeneratable or managed separately (skills, repo, transcripts; session SQLite files are added). Files OR
 # directories (recursive); missing entries are skipped. Pairing data lives in platform JSON blobs
 # outside state.db, so it is listed explicitly — ``hermes update`` snapshots this set (#15733).
 _QUICK_STATE_FILES = (
@@ -2028,7 +2028,7 @@ def _create_quick_snapshot_locked(
     # recoverable database.
     oversized_skipped: list[str] = []
 
-    for rel in _QUICK_STATE_FILES:
+    for rel in (*_QUICK_STATE_FILES, *quick_session_files(home)):  # a session in its file is not in state.db
         if rel == _CRON_RUNTIME_REL:
             continue  # captured with jobs.json, below
         if rel == _CRON_JOBS_REL:
@@ -2323,7 +2323,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
         if rel == _CRON_RUNTIME_REL:
             continue  # restored with jobs.json under the cron store's own lock
         entry = _entry_paths(rel)
-        if entry and entry[1].suffix == ".db":
+        if entry and entry[1].suffix == ".db" and not is_session_file(rel):  # a session file's home is ``home``
             homes.update([entry[1].absolute().parent, entry[1].resolve().parent])
     with exclusive_maintenance(homes):
         # Epoch safety is a whole-profile preflight: copying config first would

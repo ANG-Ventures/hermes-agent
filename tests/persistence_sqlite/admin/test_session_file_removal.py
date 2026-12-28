@@ -279,3 +279,59 @@ def test_a_move_refuses_a_session_in_a_file_and_never_carries_the_registry_colum
     assert _registry(scope_a, "one")[0] == "file" and _files(scope_a) == ["one.db"]
     admin.fold_session("one")
     assert len(admin.export_session_for_move("one")["messages"]) == 3
+
+
+def test_a_never_active_prune_keeps_a_child_heated_between_its_look_and_its_delete(real, tmp_path, monkeypatch):
+    """Reader F2 (card t_9efd679a): the prune looked for sessions in files in one transaction and deleted in the
+    next, so a delegate child heated between the two was given up with its parent and its file went to the trash.
+    The delete looks again inside its own transaction."""
+    home, store, door = real
+    seed_session(store, "parent", "telegram", session_key="agent:main:telegram:dm:102")
+    seed_session(store, "child", "telegram")
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        conn.execute("UPDATE sessions SET started_at = 1.0 WHERE id = 'parent'")
+        conn.execute("UPDATE sessions SET parent_session_id = 'parent', model_config = ? WHERE id = 'child'",
+                     ('{"_delegate_from": "parent"}',))
+        conn.commit()
+    routing = type(store.routing)
+    look = routing._routing_entries_for_sessions
+
+    def heated_in_between(self, ids):  # after the prune's own look, before its delete
+        door.heat_session("child")
+        with closing(sqlite3.connect(session_file.path_for(home, "child"))) as conn:
+            conn.execute(INSERT.replace("'one'", "'child'"), ("only in the file", "u1"))
+            conn.commit()
+        return look(self, ids)
+
+    monkeypatch.setattr(routing, "_routing_entries_for_sessions", heated_in_between)
+    outcome = store.routing.prune_never_active(older_than_days=30, media_root=str(tmp_path))
+    assert (outcome.sessions_deleted, outcome.sessions_skipped, outcome.removed_ids) == (0, 1, ())
+    assert _shards(home) == ["child.db"] and _trash(home) == [] and door.fold_session("child").status == "folded"
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE session_id = 'child'").fetchone()[0] == 1
+
+
+def test_the_two_empty_session_sweeps_leave_a_session_whose_messages_are_in_its_file(real, tmp_path):
+    """The reader undid ``files=`` in both sweeps of ``maintenance.py`` and every test stayed green: an ended
+    session and a stale open one, each empty in ``state.db`` and with a message in its file."""
+    home, store, door = real
+    for session_id, source, ended in (("ghost", "tui", "done"), ("ghost-at-home", "tui", "done"),
+                                      ("open", "cron", None), ("open-at-home", "cron", None)):
+        seed_session(store, session_id, source, **({"end_reason": ended} if ended else {}))
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        conn.execute("UPDATE sessions SET started_at = 1.0, last_activity_at = NULL, effective_last_active = 1.0, "
+                     "ended_at = CASE WHEN ended_at IS NULL THEN NULL ELSE 2.0 END WHERE id LIKE 'ghost%' OR id LIKE 'open%'")
+        conn.commit()
+    for session_id in ("ghost", "open"):
+        door.heat_session(session_id)
+        with closing(sqlite3.connect(session_file.path_for(home, session_id))) as conn:
+            conn.execute(INSERT.replace("'one'", f"'{session_id}'"), ("only in the file", session_id))
+            conn.commit()
+    removed = [*store.maintenance.prune_empty_ghost_sessions(media_root=str(tmp_path)),
+               *store.maintenance.prune_stale_open_empty_sessions(media_root=str(tmp_path))]
+    assert sorted(removed) == ["ghost-at-home", "open-at-home"]
+    assert _shards(home) == ["ghost.db", "open.db"]
+    for session_id in ("ghost", "open"):
+        assert door.fold_session(session_id).status == "folded"
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE content = 'only in the file'").fetchone()[0] == 2

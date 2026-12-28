@@ -392,6 +392,39 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
             return False
 
 
+def quick_session_files(home: Path) -> list[str]:
+    """Every session's own SQLite file under *home* (``sessions/<2 hex>/<id>.db``, written under
+    ``persistence.provider: sqlite-sessions``), relative to it. While a session is in its file ``state.db`` lacks
+    every turn since it went there, so a quick snapshot of ``state.db`` alone would lose them on restore. None on
+    a home that never had one."""
+    return sorted(path.relative_to(home).as_posix() for path in (home / "sessions").glob("[0-9a-f][0-9a-f]/*.db")
+                  if path.is_file())
+
+
+def is_session_file(rel: str) -> bool:
+    """Whether a quick-snapshot entry is one of :func:`quick_session_files`."""
+    parts = Path(rel).parts
+    return (len(parts) == 3 and parts[0] == "sessions" and len(parts[1]) == 2
+            and all(c in "0123456789abcdef" for c in parts[1]) and parts[2].endswith(".db"))
+
+
+def _restore_session_file(src: Path, dst: Path) -> bool:
+    """Restore a session's own file under the home's maintenance reservation, which the caller holds: reserving
+    its directory, as ``_safe_restore_db`` does for a database with a home of its own, would leave a lock file in
+    every shard."""
+    from hermes_cli.backup import verify_sqlite_integrity
+
+    source_check = verify_sqlite_integrity(src)
+    if not source_check["valid"]:
+        logger.error("Refusing SQLite restore from %s: %s", src, source_check["message"])
+        return False
+    try:
+        return _restore_db_pages(src, dst)
+    except (OSError, sqlite3.Error) as exc:
+        logger.error("%s", exc)
+        return False
+
+
 def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
     """Publish one quick-snapshot file over ``dst``; False (logged) when refused or failed."""
     try:
@@ -400,7 +433,7 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
             # (gateway, dashboard, another CLI session) see the
             # restored data instead of continuing to serve stale
             # cached pages from a replaced inode (issue #65942).
-            if not _safe_restore_db(src, dst):
+            if not (_restore_session_file if is_session_file(rel) else _safe_restore_db)(src, dst):
                 # Refused, failed, or source failed its integrity check:
                 # dst left as it was. Count as a failure, not a restore.
                 logger.error("Failed to restore %s: refused or source integrity check failed (see previous log)", rel)
