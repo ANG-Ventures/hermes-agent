@@ -579,6 +579,8 @@ def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_
         runtime.get("base_url"), api_key, runtime.get("api_mode"),
         _merge_request_overrides(runtime.get("request_overrides"), explicit_request_overrides) or {},
         command=pinned_command, args=list(runtime.get("args") or []),
+        # The provider's NAME gave this endpoint, no configured URL did: a durable record re-resolves it by name.
+        endpoint_by_name=not (v.get("base_url") if backup else explicit_base_url),
     )
 
     if explicit_base_url and not backup:
