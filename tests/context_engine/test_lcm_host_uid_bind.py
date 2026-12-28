@@ -1,0 +1,359 @@
+"""Rows stored before the host's message ids get theirs on the first resume, and the engine knows the rows it wrote into
+the live context itself by id (t_113031bd; ontology A1, slice U3).
+
+Each test drives the real engine, with a restart where a gateway has one.
+"""
+import json
+import logging
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from plugins.context_engine.lcm import engine as lcm_engine, reconcile
+from plugins.context_engine.lcm.config import LCMConfig
+from plugins.context_engine.lcm.engine import LCMEngine
+from session_rules.turns import MESSAGE_UID, record_absorbed_message
+
+SID = "s"
+MODES = ("content", "shadow", "uid")
+TEXT_MATCHERS = ("_reconcile_ingest_cursor_from_store", "_find_reconciled_cursor_for_store_tail",
+                 "_tool_call_anchored_replay_cursor", "_compacted_replay_stored_tail_overlap",
+                 "_rebind_replay_stored_window_overlap", "_compute_store_id_map_for_messages")
+
+
+def row(uid, content, role="user", **extra):
+    return {"role": role, "content": content, **({MESSAGE_UID: uid} if uid else {}), **extra}
+
+
+def turns(n, words=""):
+    return [row(f"u{i}", f"text {i}{words}", "assistant" if i % 2 else "user") for i in range(n)]
+
+
+def without_ids(rows):
+    return [{k: v for k, v in r.items() if k != MESSAGE_UID} for r in rows]
+
+
+class Rig:
+    """One lcm.db and the engine bound to it."""
+
+    def __init__(self, home: Path):
+        self.home, self.engine = home, None
+        home.mkdir(parents=True, exist_ok=True)
+
+    def start(self, mode="uid", session_id=SID, **kwargs):
+        """A new process: a fresh engine on the same file."""
+        self.stop()
+        self.engine = LCMEngine(config=LCMConfig(database_path=str(self.home / "lcm.db"), replay_identity=mode,
+                                                 **kwargs), hermes_home=str(self.home))
+        self.engine.update_model(model="m", context_length=200_000)
+        self.engine.on_session_start(session_id, platform="cli", context_length=200_000)
+        return self
+
+    def send(self, messages):
+        self.engine.ingest([dict(m) for m in messages])
+        return self
+
+    def stop(self):
+        if self.engine is not None:
+            self.engine.shutdown()
+            self.engine = None
+
+    def query(self, sql, *args):
+        with sqlite3.connect(self.home / "lcm.db") as conn:
+            return conn.execute(sql, args).fetchall()
+
+    def ids(self, session_id=SID):
+        return [uid for uid, in self.query("SELECT host_uid FROM messages WHERE session_id = ? ORDER BY store_id",
+                                           session_id)]
+
+
+@pytest.fixture
+def rig(tmp_path):
+    made = []
+
+    def make(name="home"):
+        made.append(Rig(tmp_path / name))
+        return made[-1]
+
+    yield make
+    for one in made:
+        one.stop()
+
+
+def stored_before_the_columns(r, rows):
+    """A store from before the ids: these rows, and a schema without the columns, the index and the table."""
+    r.start("content").send(without_ids(rows)).stop()
+    with sqlite3.connect(r.home / "lcm.db") as conn:
+        conn.execute("DROP INDEX idx_msg_host_uid")
+        conn.execute("DROP TABLE emitted_rows")
+        for column in ("host_uid", "host_absorbed_uids"):
+            conn.execute(f"ALTER TABLE messages DROP COLUMN {column}")
+    return r
+
+
+def no_text(monkeypatch):
+    def compared(*_, **__):
+        raise AssertionError("text was compared")
+
+    for name in TEXT_MATCHERS:
+        monkeypatch.setattr(LCMEngine, name, compared)
+
+
+def test_a_session_from_before_the_columns_is_bound_once_and_then_compares_no_text(rig, monkeypatch):
+    live = turns(12)
+    r = stored_before_the_columns(rig(), live)
+    r.start().send(live)
+    assert r.ids() == [m[MESSAGE_UID] for m in live]
+    no_text(monkeypatch)
+    r.start().send([*live[:5], *live[6:], row("n1", "text 3")])  # a dropped row, and a new one with an old text
+    assert r.ids() == [m[MESSAGE_UID] for m in live] + ["n1"]
+    r.send([*live, row("n1", "text 3"), row("n2", "later", "assistant")])
+    assert r.ids()[-2:] == ["n1", "n2"] and len(r.ids()) == 14
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_binding_changes_nothing_but_the_ids_and_can_be_undone(rig, mode):
+    live = turns(8)
+    r = stored_before_the_columns(rig(), live)
+    columns = "store_id, session_id, role, content, search_content, tool_calls, timestamp, ingested_at, token_estimate"
+    before = r.query(f"SELECT {columns} FROM messages ORDER BY store_id")
+    r.start(mode).send([*live, row("n1", "new")])
+    assert r.query(f"SELECT {columns} FROM messages ORDER BY store_id")[:8] == before
+    assert r.ids() == [m[MESSAGE_UID] for m in live] + ["n1"]
+    r.stop()
+    undo = reconcile.host_uid.bind.__doc__.split("undone:")[1]
+    with sqlite3.connect(r.home / "lcm.db") as conn:
+        conn.executescript(undo)
+    assert r.ids() == [None] * 8 + ["n1"]
+    assert r.query("SELECT key FROM metadata WHERE key LIKE 'host_uid_bound:%'") == []
+
+
+def worked(*between):
+    """A question and two tool calls, which anchor the text matcher, with ``between`` in the middle."""
+    def called(n):
+        call = [{"id": f"c{n}", "type": "function", "function": {"name": "t", "arguments": "{}"}}]
+        return [row(f"a{n}", "", "assistant", tool_calls=call), row(f"t{n}", f"result {n}", "tool", tool_call_id=f"c{n}")]
+    return [row("q", "question"), *called(1), *between, *called(2)]
+
+
+def test_a_row_that_is_not_proven_stays_unbound_and_the_session_compares_text(rig, caplog):
+    """The store holds "ok" twice and the host once: either could be the row."""
+    ok = row("ok", "ok", "assistant")
+    r = rig().start("content").send(without_ids(worked(ok, ok))).start().send([*worked(ok), row("n1", "new")])
+    assert r.ids() == ["q", "a1", "t1", None, None, "a2", "t2", "n1"]
+    assert "replay_identity=uid is refused for session=s" in caplog.text
+    r.start().send([*worked(ok), row("n1", "new"), row("n2", "newer", "assistant")])
+    assert r.ids()[-2:] == ["n1", "n2"] and len(r.ids()) == 9
+
+
+def test_a_store_only_row_does_not_hold_a_session_on_text(rig, monkeypatch):
+    """The store has a row the host no longer sends. Every live row is bound, so no unknown id can be that row."""
+    gone = row("gone", "interim", "assistant")
+    r = rig().start("content").send(without_ids(worked(gone))).start().send(worked())
+    assert r.ids() == ["q", "a1", "t1", None, "a2", "t2"]
+    no_text(monkeypatch)
+    r.start().send([*worked(), row("n1", "new")])
+    assert r.ids() == ["q", "a1", "t1", None, "a2", "t2", "n1"]
+
+
+def test_an_unknown_row_before_a_known_one_still_compares_text(rig):
+    """The host sends the row again that was missing above. Its stored copy has no id, so its id proves nothing."""
+    gone = row("gone", "interim", "assistant")
+    r = rig().start("content").send(without_ids(worked(gone))).start().send(worked()).start().send(worked(gone))
+    assert r.ids() == ["q", "a1", "t1", "gone", "a2", "t2"]
+
+
+def test_a_merged_row_stays_unbound(rig):
+    """It has two ids and its stored copy could take one, so the other would make it look new."""
+    live = turns(5)
+    first = dict(live[0])
+    record_absorbed_message(first, row("x", "more"))
+    first["content"] += "\n\nmore"
+    live = [first, *live[1:]]
+    r = rig().start("content").send(without_ids(live))
+    for _ in range(2):
+        r.start().send(live)
+    assert r.ids() == [None, "u1", "u2", "u3", "u4"]
+
+
+def test_bind_fills_null_only_and_gives_no_id_twice(rig):
+    r = rig().start().send([row("u1", "one"), row(None, "two"), row(None, "three")])
+    store, bind = r.engine._store, reconcile.host_uid.bind
+    one, two, three = (i for i, in r.query("SELECT store_id FROM messages ORDER BY store_id"))
+    assert bind(store, SID, [(one, "other"), (two, "u1"), (two, "u2"), (three, "u2")]) == 1
+    assert bind(store, "elsewhere", [(three, "u3")]) == 0
+    assert r.ids() == ["u1", "u2", None]
+    assert bind(store, SID, [(three, "u3")]) == 1
+    assert store.read_metadata_json(f"host_uid_bound:{SID}") == [two, three]
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("name", ["proven_pairs", "bind", "known", "has_unbound_rows"])
+def test_a_failed_binding_changes_nothing(rig, monkeypatch, caplog, mode, name):
+    live = turns(6)
+    r = rig().start("content").send(without_ids(live)).start(mode)
+
+    def fail(*_, **__):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(reconcile.host_uid, name, fail)
+    r.send([*live, row("n1", "new")])
+    assert r.ids() == [None] * 6 + ["n1"] and "ingest failed" not in caplog.text
+    monkeypatch.undo()
+
+
+def test_a_binding_that_fails_halfway_is_rolled_back(rig, monkeypatch):
+    live = turns(6)
+    r = rig().start("content").send(without_ids(live)).start("shadow")
+    store, real = r.engine._store, r.engine._store.write_metadata_json
+
+    def fail(keys, *args, **kwargs):
+        if keys[0].startswith("host_uid_bound:"):
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(keys, *args, **kwargs)
+
+    monkeypatch.setattr(store, "write_metadata_json", fail)
+    r.send([*live, row("n1", "new")])
+    assert r.ids() == [None] * 6 + ["n1"] and not store.connection.in_transaction
+
+
+@pytest.mark.parametrize("host, stored, fixed, want", [
+    ("abc", "abc", {}, {0: 0, 1: 1, 2: 2}),
+    ("aok", "aook", {}, {0: 0, 2: 3}),           # one "o" of two
+    ("aook", "aook", {}, {0: 0, 1: 1, 2: 2, 3: 3}),
+    ("oo", "oo", {}, {0: 0, 1: 1}),
+    ("oo", "ooo", {}, {}),
+    ("oao", "oxao", {}, {0: 0, 1: 2, 2: 3}),     # each "o" is the only one on its side of "a"
+    ("ab", "ba", {}, {}),                        # crossing
+    ("ooo", "oooo", {1: 2}, {1: 2, 2: 3}),
+    ("", "ab", {}, {}),
+])
+def test_proven_pairs(host, stored, fixed, want):
+    assert reconcile.host_uid.proven_pairs(host, stored, fixed, lambda i, p: host[i] == stored[p]) == want
+
+
+# -- The engine's own rows ----------------------------------------------------------------------------------
+
+LONG = " blah" * 160
+COMPACT = {"leaf_chunk_tokens": 800, "fresh_tail_count": 4, "fresh_tail_token_budget_enabled": False}
+
+
+@pytest.fixture
+def summaries(monkeypatch):
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda *a, **k: ("summary of older turns", 1))
+
+
+def compacted(r, live, mode="uid"):
+    r.start(mode, **COMPACT).send(live)
+    return r.engine.compress([dict(m) for m in live], current_tokens=180_000, force=True)
+
+
+def test_a_summary_is_listed_and_never_stored(rig, summaries, monkeypatch):
+    live = turns(20, LONG)
+    r = rig()
+    out = compacted(r, live)
+    summary = out[0]
+    nodes = [n for n, in r.query("SELECT node_id FROM summary_nodes ORDER BY node_id")]
+    (uid, session_id, kind, node_ids), = r.query("SELECT host_uid, session_id, kind, node_ids FROM emitted_rows")
+    assert (uid, session_id, kind) == (summary[MESSAGE_UID], SID, "summary") and sorted(json.loads(node_ids)) == nodes
+    # Without its wording, the id alone must do.
+    reworded = [{**summary, "content": "reworded"}, *out[1:]]
+    no_text(monkeypatch)
+    r.send([*reworded, row("n1", "new")])
+    r.start(**COMPACT).send([*reworded, row("n1", "new"), row("n2", "later", "assistant")])
+    assert r.ids() == [m[MESSAGE_UID] for m in live] + ["n1", "n2"]
+    assert r.engine._is_replayed_context_scaffold_message(reworded[0])
+
+
+def test_a_summary_with_a_new_message_merged_in_is_stored(rig, summaries):
+    r = rig()
+    out = compacted(r, turns(20, LONG))
+    merged = dict(out[0])
+    record_absorbed_message(merged, row("n1", "please keep this"))
+    merged["content"] += "\n\nplease keep this"
+    for _ in range(2):
+        r.start(**COMPACT).send([merged, *out[1:]])
+    assert len(r.query("SELECT 1 FROM messages WHERE content LIKE '%please keep this%'")) == 1
+
+
+def test_a_stub_for_a_missing_tool_result_is_a_note(rig, summaries):
+    call = [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": "{}"}}]
+    live = [*turns(18, LONG), row("a1", "", "assistant", tool_calls=call), row("q", "and now?")]
+    r = rig()
+    out = compacted(r, live)
+    stub, = [m for m in out if m["role"] == "tool"]
+    assert (stub[MESSAGE_UID], "note") in r.query("SELECT host_uid, kind FROM emitted_rows")
+    r.send([*out, row("n1", "new", "assistant")]).start(**COMPACT).send([*out, row("n1", "new", "assistant")])
+    assert r.ids() == [m[MESSAGE_UID] for m in live] + ["n1"]
+
+
+def test_a_kept_objective_without_a_summary_is_an_objective(rig):
+    r = rig().start(**COMPACT)
+    r.engine._pending_context_anchor_messages = [row("u1", "the request")]
+    out = r.engine._assemble_context(None, [row("a1", "working", "assistant")])
+    assert r.query("SELECT host_uid, kind, node_ids FROM emitted_rows") == [(out[0][MESSAGE_UID], "objective", None)]
+
+
+@pytest.mark.parametrize("mode", ["content", "shadow"])
+def test_the_other_modes_hand_out_no_ids(rig, summaries, mode):
+    out = compacted(rig(), turns(20, LONG), mode)
+    assert MESSAGE_UID not in out[0]
+
+
+def test_a_failed_record_does_not_stop_a_compaction(rig, summaries, monkeypatch):
+    def fail(*_, **__):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(reconcile.host_uid, "record_emitted", fail)
+    r = rig()
+    out = compacted(r, turns(20, LONG))
+    assert out[0]["_lcm_summary"] and not r.engine._store.connection.in_transaction
+    r.send([*out, row("n1", "new")])  # the wording still tells
+    assert r.ids()[-1] == "n1" and len(r.ids()) == 21
+
+
+# -- The map from a live row to its stored one --------------------------------------------------------------
+
+def test_the_row_map_goes_by_id(rig, monkeypatch):
+    live = turns(6)
+    r = rig().start().send(live)
+    changed = [{**live[0], "content": "[shortened]"}, *live[1:], row("n1", "not stored yet")]
+    no_text(monkeypatch)
+    ids = r.engine._get_store_id_map_for_messages(changed)
+    assert [ids.get(id(m)) for m in changed] == [i for i, in r.query("SELECT store_id FROM messages")] + [None]
+
+
+def test_a_row_without_an_id_is_still_mapped_by_text(rig):
+    r = rig().start().send([row("u1", "one"), row(None, "two", "assistant"), row("u3", "one")])
+    live = [row("u3", "one"), row(None, "two", "assistant")]
+    ids = r.engine._get_store_id_map_for_messages(live)
+    assert [ids.get(id(m)) for m in live] == [3, 2]
+
+
+def test_shadow_maps_by_text_and_logs_a_difference_once(rig, caplog):
+    r = rig().start("shadow").send([row("u1", "yes"), row("a1", "private words", "assistant"), row("u2", "yes")])
+    live = [row("u2", "yes")]  # text takes the first "yes"
+    with caplog.at_level(logging.INFO):
+        for _ in range(2):
+            assert r.engine._get_store_id_map_for_messages(live) == {id(live[0]): 1}
+    lines = [m for m in caplog.messages if "name=lcm_store_id_map" in m]
+    assert len(lines) == 1 and "key=u2 " in lines[0] and "today=1 by_id=3" in lines[0]
+
+
+@pytest.mark.parametrize("mode", ["shadow", "uid"])
+def test_a_failed_lookup_maps_by_text(rig, monkeypatch, mode):
+    live = turns(4)
+    r = rig().start(mode).send(live)
+
+    def fail(*_, **__):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(reconcile.host_uid, "stored_ids", fail)
+    assert list(r.engine._get_store_id_map_for_messages(live).values()) == [1, 2, 3, 4]
+
+
+def test_the_change_is_listed_as_fork_surface():
+    listed = (Path(reconcile.__file__).parent / "VENDORED_FROM.txt").read_text(encoding="utf-8")
+    for name in ("host_uid_bound:", "_bind_stored_rows", "_emit_row", Path(__file__).name):
+        assert name in listed
