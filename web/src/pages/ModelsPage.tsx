@@ -20,9 +20,8 @@ import type {
   AuxiliaryTaskAssignment,
   MoaConfigResponse,
   MoaModelSlot,
-  ModelsAnalyticsModelEntry,
-  ModelsAnalyticsResponse,
 } from "@/lib/api";
+import type { ModelsAnalyticsModelEntry, ModelsAnalyticsResponse } from "@/lib/api-models-analytics";
 import { timeAgo, cn, themedBody } from "@/lib/utils";
 import {
   DASHBOARD_MODAL_BACKDROP,
@@ -357,6 +356,13 @@ function UseAsMenu({
 /*  ModelCard                                                           */
 /* ──────────────────────────────────────────────────────────────────── */
 
+/** A session that used the model through two providers is on both cards; without the total the cards seem to add up to more. */
+function cardSessionsLabel(entry: ModelsAnalyticsModelEntry, t: ReturnType<typeof useI18n>["t"]) {
+  return entry.model_sessions != null
+    ? `${t.models.sessions} (${entry.model_sessions} ${t.models.overAllProviders ?? "over all providers"})`
+    : t.models.sessions;
+}
+
 function ModelCard({
   entry,
   rank,
@@ -376,6 +382,7 @@ function ModelCard({
   const provider = entry.provider || modelVendor(entry.model);
   const totalTokens = entry.input_tokens + entry.output_tokens;
   const caps = entry.capabilities;
+  const sessionsLabel = cardSessionsLabel(entry, t);
 
   const isMain =
     !!main &&
@@ -448,7 +455,7 @@ function ModelCard({
                     {entry.sessions}
                   </div>
                   <div className="text-xs text-text-tertiary">
-                    {t.models.sessions}
+                    {sessionsLabel}
                   </div>
                 </div>
               )
@@ -478,7 +485,7 @@ function ModelCard({
               <div className="text-center">
                 <div className="font-mono font-semibold">{entry.sessions}</div>
                 <div className="text-xs text-text-tertiary">
-                  {t.models.sessions}
+                  {sessionsLabel}
                 </div>
               </div>
               <div className="text-center">
