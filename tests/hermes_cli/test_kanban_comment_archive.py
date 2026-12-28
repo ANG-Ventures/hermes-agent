@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 import sqlite3
+import tarfile
 import time
 import zipfile
 
@@ -153,7 +154,7 @@ def test_refusals_change_nothing(fake, tmp_path, monkeypatch):
 def test_a_failure_at_any_step_loses_nothing(fake, monkeypatch):
     before = _comments()
     with monkeypatch.context() as m:
-        m.setattr(ca, "_digest", lambda rows: 1 / 0)   # after the archive has them and the board let go, before commit
+        m.setattr(ca, "digest", lambda rows: 1 / 0)   # after the archive has them and the board let go, before commit
         with pytest.raises(ZeroDivisionError), _open() as conn:
             ca.move(conn, CUT)
     assert _comments() == before and _moved() == []
@@ -197,7 +198,61 @@ def test_a_reused_comment_id_never_costs_either_card_its_text(fake):
     assert "id of another card" in _run("restore", OLD)["stderr"] and OLD in _moved()
     with _open(write=True) as conn:
         conn.execute("DELETE FROM task_comments WHERE id = ?", (first,))
-    assert _run("restore", OLD)["restored"] == [OLD, UP] and _comments()[OLD] == before[OLD]
+    assert _run("restore", OLD)["restored"] == [OLD] and _comments()[OLD] == before[OLD]
+
+
+def test_text_in_the_archive_is_never_replaced(fake):
+    """A comment id can be used again after an older board was restored beside its archive."""
+    before = _comments()
+    _run(), _run("restore", "--all"), _spoil(LONE)         # the archive keeps its rows; one is another text now
+    assert list(_run()["skipped"]) == [LONE] and _comments()[LONE] == before[LONE]
+    with contextlib.closing(sqlite3.connect(_archive())) as conn:
+        assert set(conn.execute("SELECT body FROM task_comments WHERE task_id = ?", (LONE,))) == {("other",)}
+
+
+def test_the_archive_commit_is_on_disk_before_the_board_lets_go(tmp_path):
+    with ca._archive(tmp_path / kar.ARCHIVE_NAME, write=True) as arch:   # its journal mode is DELETE
+        assert arch.execute("PRAGMA synchronous").fetchone()[0] == 3     # EXTRA: the unlink of the journal too
+
+
+def test_what_was_checked_is_what_is_written_back(fake, monkeypatch):
+    before, lost = _comments(), ca._lost
+    _run()
+
+    def then_gone(*args):
+        got = lost(*args)
+        with contextlib.closing(sqlite3.connect(_archive())) as conn, conn:
+            conn.execute("DELETE FROM task_comments WHERE task_id = ?", (LONE,))
+        return got
+
+    monkeypatch.setattr(ca, "_lost", then_gone)
+    assert _run("restore", LONE)["restored"] == [LONE] and _comments()[LONE] == before[LONE]
+
+
+def test_one_card_is_restored_without_the_cards_it_needs(fake):
+    before = _comments()
+    _run()
+    _spoil(UP)
+    assert _run("restore", OLD)["restored"] == [OLD] and _comments()[OLD] == before[OLD] and _moved() == [UP, LONE]
+
+
+def test_a_dry_run_or_another_board_writes_nothing(fake, tmp_path, monkeypatch):
+    db = kb.kanban_db_path()
+    with _open(write=True) as conn:
+        conn.execute("UPDATE tasks SET title = 'x' WHERE id = ?", (A,))      # something for a sync to send
+    with _open() as conn:
+        state = list(conn.iterdump())
+    assert _run("run", "--dry-run", "--closed-before", str(CUT))["comments"] == 6
+    with _open() as conn:
+        assert list(conn.iterdump()) == state
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(other))      # the environment names another home than the caller means
+    assert kb.kanban_db_path().parent == other
+    for argv in (("run", "--closed-before", str(CUT)), ("run", "--dry-run", "--closed-before", str(CUT)), ("restore", "--all")):
+        assert "the board here is" in _run(*argv, "--db", str(db))["stderr"]
+    assert _run("run", "--dry-run", "--closed-before", str(CUT))["exit"] == 2
+    assert not list(other.rglob("*.db*"))                                    # neither created nor migrated
 
 
 # --- readers -----------------------------------------------------------------------------------------------------------
@@ -206,10 +261,22 @@ def test_every_reader_still_has_them_and_says_when_it_has_not(fake):
     assert "comment 1 ✓" in cli("show", OLD)["stdout"]
     with _open() as conn:
         assert [c.body for c in kar.comments_with_archive(conn, OLD)] == [f"comment {n} ✓\n\x00 of {OLD}" for n in (0, 1)]
-    _archive().unlink()
-    assert "2 moved comment(s) are not in" in cli("show", OLD, "--json")["stdout"]
-    with _open() as conn, pytest.raises(kar.ArchiveUnreadable):
-        kar.comments_with_archive(conn, OLD)
+    for lose in (_spoil, _archive().unlink):
+        lose()
+        assert "2 moved comment(s) of" in cli("show", OLD, "--json")["stdout"]
+        with _open() as conn, pytest.raises(kar.ArchiveUnreadable):
+            kar.comments_with_archive(conn, OLD)
+
+
+def test_the_dashboard_drawer_shows_them_and_opens_without_them(fake):
+    from plugins.kanban.dashboard import plugin_api
+
+    _run()
+    bodies = lambda: [c["body"] for c in plugin_api.get_task(OLD, "default", None, None)["comments"]]
+    assert bodies() == [f"comment {n} ✓\n\x00 of {OLD}" for n in (0, 1)]
+    _spoil()
+    shown, = bodies()
+    assert "2 moved comment(s) of" in shown
 
 
 # --- a card that is needed again ------------------------------------------------------------------------------------------
@@ -295,24 +362,57 @@ def test_a_snapshot_holds_the_whole_board_and_restores_anywhere(fake, tmp_path, 
     assert backup.restore_quick_snapshot(snap, hermes_home=home) and _comments() == before
 
 
-def test_a_snapshot_never_replaces_the_archive_the_board_here_needs(fake, monkeypatch):
-    home = kb.kanban_home()
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("state", ["checkpoint", "marker", "neither"])
+def test_an_archive_that_serves_a_board_is_not_replaced(fake, tmp_path, capsys, linked, state):
+    home, board = kb.kanban_home(), kb.kanban_db_path()
+    if state == "marker":
+        _run()
+        with _open(write=True) as conn:
+            cp.detach(conn)
+    elif state == "neither":
+        with _open(write=True) as conn:
+            cp.detach(conn)
+    with contextlib.closing(sqlite3.connect(tmp_path / "older.db")) as conn, conn:
+        conn.execute("CREATE TABLE older (x)")
+    with contextlib.closing(sqlite3.connect(_archive())) as conn, conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS here (x)")
     side = home / "kanban" / "boards" / "side"
     side.mkdir(parents=True)
+    real = home / "storage" / "board.db" if linked else side / "kanban.db"
+    real.parent.mkdir(exist_ok=True)
+    with contextlib.closing(sqlite3.connect(board)) as conn, contextlib.closing(sqlite3.connect(real)) as out:
+        conn.backup(out)
+    if linked:
+        (side / "kanban.db").symlink_to(real)
+    there = real.with_name(kar.ARCHIVE_NAME)
+    shutil.copyfile(_archive(), there)
+    was = there.read_bytes()
+    with zipfile.ZipFile(tmp_path / "a.zip", "w") as zf:
+        zf.write(tmp_path / "older.db", "a.db")
+    with zipfile.ZipFile(tmp_path / "a.zip") as zf:
+        if state == "neither":
+            backup._import_db_member(zf, "a.db", there, 0o600)
+            assert there.read_bytes() != was
+            return
+        with pytest.raises(OSError, match="move .* away by hand"):
+            backup._import_db_member(zf, "a.db", there, 0o600)
+    assert not backup._safe_restore_db(tmp_path / "older.db", there) and there.read_bytes() == was
+    assert str(real) in capsys.readouterr().out
+
+
+def test_a_copy_made_elsewhere_is_made_whole_by_the_verb(fake, tmp_path):
+    """The hourly NAS copy of the board (hermes-home ``kanban-boards-backup.sh``)."""
+    before = _comments()
     _run()
-    for name in ("kanban.db", kar.ARCHIVE_NAME):       # another board, with its archive as it was before LONE moved
-        shutil.copyfile(home / name, side / name)
-    with contextlib.closing(sqlite3.connect(side / kar.ARCHIVE_NAME)) as conn, conn:
-        kept = conn.execute("SELECT * FROM task_comments WHERE task_id = ?", (LONE,)).fetchall()
-        conn.execute("DELETE FROM task_comments WHERE task_id = ?", (LONE,))
-    snap, root = _snapshot(home, max_file_size=(side / kar.ARCHIVE_NAME).stat().st_size)   # the board is over the cap
-    rel = "kanban/boards/side"
-    assert (root / rel / kar.ARCHIVE_NAME).is_file() and not (root / rel / "kanban.db").exists()
-    with contextlib.closing(sqlite3.connect(side / kar.ARCHIVE_NAME)) as conn, conn:
-        conn.executemany(f"INSERT INTO task_comments VALUES ({', '.join('?' * len(kept[0]))})", kept)
-    assert ca.unheld(side / "kanban.db", side / kar.ARCHIVE_NAME) == []
-    backup.restore_quick_snapshot(snap, hermes_home=home)
-    assert ca.unheld(side / "kanban.db", side / kar.ARCHIVE_NAME) == []
+    copy = tmp_path / "default.kanban.db"
+    with contextlib.closing(sqlite3.connect(kb.kanban_db_path())) as conn, contextlib.closing(sqlite3.connect(copy)) as out:
+        conn.backup(out)
+    archive = str(_archive())
+    assert "in use" in _run("whole", str(kb.kanban_db_path()), "--archive", archive)["stderr"] and _moved() == [OLD, UP, LONE]
+    assert "missing" in _run("whole", str(copy), "--archive", str(tmp_path / "none.db"))["stderr"]
+    assert _run("whole", str(copy), "--archive", archive)["cards"] == 3 and _comments(copy) == before
+    assert _run("whole", str(copy), "--archive", archive)["cards"] == 0 and _moved() == [OLD, UP, LONE]
 
 
 def test_a_board_without_its_comments_is_not_restored(fake, tmp_path, capsys):
@@ -364,6 +464,19 @@ def test_an_import_takes_a_whole_board_and_refuses_one_that_is_not(fake, tmp_pat
                 assert not list(there.glob(".kanban*"))
 
 
+def test_a_backup_that_lacks_them_never_rotates_a_whole_one_out(fake, tmp_path):
+    home, before = kb.kanban_home(), _comments()
+    _run()
+    whole, root = _snapshot(home, label="pre-update", keep=1)
+    _archive().unlink()
+    part, lacks = _snapshot(home, label="pre-update", keep=1)
+    assert _comments(root / "kanban.db") == before and OLD not in _comments(lacks / "kanban.db")   # both are kept
+    assert json.loads((lacks / "manifest.json").read_text())["failed_dbs"] == ["kanban.db"]
+    assert not backup.run_backup(argparse.Namespace(output=str(tmp_path / "full.zip"), quick=False))   # exit 1
+    with zipfile.ZipFile(tmp_path / "full.zip") as zf:
+        assert "kanban.db" in zf.namelist()
+
+
 def test_an_export_is_whole_and_an_import_refuses_one_that_is_not(fake, tmp_path):
     before = _comments()
     _run()
@@ -377,9 +490,15 @@ def test_an_export_is_whole_and_an_import_refuses_one_that_is_not(fake, tmp_path
     with pytest.MonkeyPatch.context() as m:
         m.setattr(kt, "make_whole", lambda *_: None)   # an export by an older runtime
         bad = kt.export_board("default", str(tmp_path / "y"))["archive"]
-    with pytest.raises(ValueError, match="lacks the moved comments of 3 card"):
-        kt.import_board(bad, "bad")
-    assert not kb.board_exists("bad")
+    with tarfile.open(bad) as tar:
+        tar.extractall(tmp_path / "pair", filter="data")
+    shutil.copyfile(_archive(), tmp_path / "pair" / "default" / kar.ARCHIVE_NAME)   # packed by hand, with its archive
+    with tarfile.open(tmp_path / "pair.tar.gz", "w:gz") as tar:
+        tar.add(tmp_path / "pair" / "default", "default")
+    for source in (bad, str(tmp_path / "pair.tar.gz")):
+        with pytest.raises(ValueError, match="lacks the moved comments of 3 card"):
+            kt.import_board(source, "bad")
+        assert not kb.board_exists("bad")
     _spoil()
     with pytest.raises(ValueError, match=OLD):
         kt.export_board("default", str(tmp_path / "z"))

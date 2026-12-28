@@ -10,11 +10,12 @@ live first (t_589fb988).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 ARCHIVE_NAME = "kanban-archive.db"
 MOVED_TABLE = "kanban_comments_moved"   # on the board: what kanban_comment_archive moved here, per card
@@ -22,12 +23,55 @@ _COMMENT_COLS = ("id", "author", "body", "created_at", "run_id")
 _RUN_COLS = ("id", "profile", "status", "outcome", "summary", "error", "started_at", "ended_at")
 
 
-def _moved_ids(conn: sqlite3.Connection, task_id: str) -> set[int]:
-    """The comments of the card that ``kanban_comment_archive`` moved: the archive must have each of them."""
+# --- exact rows -------------------------------------------------------------------------------------------------------
+def _exact(raw: bytes) -> Any:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+
+
+def exact_rows(conn: sqlite3.Connection, sql: str, params: Iterable = ()) -> list[dict]:
+    """The rows as stored. A board connection reads undecodable text with U+FFFD in it; here such a cell is ``bytes``."""
+    was, conn.text_factory = conn.text_factory, _exact
+    try:
+        cur = conn.execute(sql, tuple(params))
+        names = [d[0] for d in cur.description]
+        return [dict(zip(names, tuple(row))) for row in cur.fetchall()]
+    finally:
+        conn.text_factory = was
+
+
+def known(row: dict) -> dict:
+    """Without its NULLs: a column added to either file later changes nothing."""
+    return {k: v for k, v in row.items() if v is not None}
+
+
+def digest(rows: Iterable[dict]) -> str:
+    return hashlib.sha256(json.dumps([known(r) for r in sorted(rows, key=lambda r: r["id"])], sort_keys=True,
+                                     default=bytes.hex).encode("ascii")).hexdigest()
+
+
+def archived_comments(arch: sqlite3.Connection, ids: list[int]) -> dict[int, dict]:
+    """The comments ``ids`` the archive has, by id, as they were on the board."""
+    if not ids or not arch.execute("PRAGMA table_info(task_comments)").fetchone():
+        return {}
+    rows = exact_rows(arch, "SELECT * FROM task_comments WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
+    for row in rows:
+        row.pop("moved_at", None)
+    return {row["id"]: row for row in rows}
+
+
+def _not_as_moved(conn: sqlite3.Connection, arch: sqlite3.Connection | None, task_id: str, live_ids) -> str:
+    """What is wrong when the archive (None: there is no file) does not hold the comments ``kanban_comment_archive`` moved
+    of this card as they were; '' when it does, or when the caller read them live."""
     if not conn.execute("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?", (MOVED_TABLE,)).fetchone():
-        return set()
-    row = conn.execute(f"SELECT ids FROM main.{MOVED_TABLE} WHERE task_id = ?", (task_id,)).fetchone()
-    return set(json.loads(row[0])) if row else set()
+        return ""
+    row = conn.execute(f"SELECT ids, sha256 FROM main.{MOVED_TABLE} WHERE task_id = ?", (task_id,)).fetchone()
+    ids = json.loads(row[0]) if row else []
+    if set(ids) <= set(live_ids) or arch is not None and digest(archived_comments(arch, ids).values()) == row[1]:
+        return ""
+    return "the %d moved comment(s) of %s are not in %s as they were" % (len(ids), task_id, ARCHIVE_NAME)
 
 
 def _archive_path(conn: sqlite3.Connection) -> Path | None:
@@ -66,18 +110,19 @@ def archived_rows(conn: sqlite3.Connection, task_id: str, *, state_type: str | N
         raise ValueError("state_type and state_name must both be set or both omitted")
     if state_type is not None and state_type not in ("status", "outcome"):
         raise ValueError("state_type must be 'status' or 'outcome'")
-    path, moved = _archive_path(conn), _moved_ids(conn, task_id)
+    path = _archive_path(conn)
     if path is None or not path.exists():   # only MISSING is absent; a dir/non-file must fail (t_78dbef10)
-        return {"comments": [], "runs": [], **({"error": _missing(moved)} if moved else {})}
+        wrong = _not_as_moved(conn, None, task_id, live_comment_ids)
+        return {"comments": [], "runs": [], **({"error": wrong} if wrong else {})}
     run_where, run_params = ("", ()) if state_type is None else (" AND %s = ?" % state_type, (state_name,))
     arch = None
     try:
         arch = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=_TIMEOUT_S)
         live_c, live_r = set(live_comment_ids), set(live_run_ids)
-        comments = _rows(arch, "task_comments", _COMMENT_COLS, task_id, "created_at, id")
-        gone = moved - live_c - {c["id"] for c in comments}
-        return {"comments": [c for c in comments if c["id"] not in live_c],
-                **({"error": _missing(gone)} if gone else {}),
+        wrong = _not_as_moved(conn, arch, task_id, live_c)
+        return {"comments": [c for c in _rows(arch, "task_comments", _COMMENT_COLS, task_id, "created_at, id")
+                             if c["id"] not in live_c],
+                **({"error": wrong} if wrong else {}),
                 "runs": [r for r in _rows(arch, "task_runs", _RUN_COLS, task_id, "started_at, id", run_where,
                                           run_params) if r["id"] not in live_r]}
     except sqlite3.Error as exc:
@@ -85,10 +130,6 @@ def archived_rows(conn: sqlite3.Connection, task_id: str, *, state_type: str | N
     finally:
         if arch is not None:
             arch.close()
-
-
-def _missing(ids: set[int]) -> str:
-    return "%d moved comment(s) are not in %s" % (len(ids), ARCHIVE_NAME)
 
 
 class ArchiveUnreadable(RuntimeError):
@@ -112,27 +153,25 @@ def full_rows(conn: sqlite3.Connection, table: str, task_id: str, *, live_ids=()
     live first and pass the live ids: an archived row whose id is still live is dropped, so the live copy
     always wins. No archive file / no such table = ``[]``; an unreadable archive raises ``ArchiveUnreadable``."""
     live = set(live_ids)
-    moved = _moved_ids(conn, task_id) - live if table == "task_comments" else set()
     arch = _connect_ro(conn)
-    if arch is None:
-        if moved:
-            raise ArchiveUnreadable(_missing(moved))
-        return []
     try:
+        if table == "task_comments" and (wrong := _not_as_moved(conn, arch, task_id, live)):
+            raise ArchiveUnreadable(wrong)
+        if arch is None:
+            return []
         have = {r[1] for r in arch.execute("PRAGMA table_info(%s)" % table)}
-        if not have and not moved:
+        if not have:
             return []
         cols = [r[1] for r in conn.execute("PRAGMA main.table_info(%s)" % table)]
         sel = ", ".join(c if c in have else "NULL AS %s" % c for c in cols)
-        rows = [dict(zip(cols, r)) for r in arch.execute(
-            "SELECT %s FROM %s WHERE task_id = ? ORDER BY id" % (sel, table), (task_id,))]
-        if gone := moved - {row.get("id") for row in rows}:
-            raise ArchiveUnreadable(_missing(gone))
-        return [row for row in rows if row.get("id") not in live]
+        return [row for row in (dict(zip(cols, r)) for r in arch.execute(
+            "SELECT %s FROM %s WHERE task_id = ? ORDER BY id" % (sel, table), (task_id,)))
+            if row.get("id") not in live]
     except sqlite3.Error as exc:
         raise ArchiveUnreadable("%s: %s: %s" % (ARCHIVE_NAME, type(exc).__name__, exc)) from exc
     finally:
-        arch.close()
+        if arch is not None:
+            arch.close()
 
 
 def runs_with_archive(conn: sqlite3.Connection, task_id: str) -> list:

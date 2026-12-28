@@ -468,8 +468,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
                 return recovered
         # init_db is idempotent (one sqlite_master SELECT when tables exist) and prevents
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
-        try:   # linear-sync --dry-run and linear-secrets open their board read-only: no init or migration here
-            if not read_only and action != "linear-secrets" and not (
+        try:   # linear-sync --dry-run, linear-secrets, comment-archive open their board themselves: no init or migration here
+            if not read_only and action not in ("linear-secrets", "comment-archive") and not (
                     action == "linear-sync" and getattr(args, "dry_run", False)):
                 with kb.connect_closing():
                     pass
@@ -566,8 +566,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 # --- Linear backend (kanban.backend.boards.<slug>: linear) ---
 
 def _dispatch_verb(action: str, args: argparse.Namespace) -> int:
-    """THE one place a ``_HANDLERS`` verb runs: all but ``linear-watch``, which writes no board, through :func:`_run_linear_verb`."""
-    return _HANDLERS[action](args) if action == "linear-watch" else _run_linear_verb(action, args, _HANDLERS[action])
+    """THE one place a ``_HANDLERS`` verb runs: all but those with nothing for Linear through :func:`_run_linear_verb`."""
+    return _HANDLERS[action](args) if action in ("linear-watch", "comment-archive") else _run_linear_verb(action, args, _HANDLERS[action])
 
 
 def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:

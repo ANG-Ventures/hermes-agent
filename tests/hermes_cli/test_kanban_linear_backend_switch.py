@@ -865,7 +865,9 @@ def test_every_cli_subcommand_goes_through_the_linear_wrapper(tmp_path, monkeypa
     monkeypatch.setattr(lo, "verb_marks", lambda *target: marked.append(list(ran)) or [])
     # filesystem/git-only verbs with no board record (the documented dispatch before any board is opened)
     unrecorded = {"boards", "repair", "clone", "base-check", "coordinator"}
-    unmarked = {"linear-watch"}   # never ends and writes no board: its linear-sync children go through the wrapper
+    # linear-watch never ends and writes no board: its linear-sync children go through the wrapper. comment-archive touches
+    # only comments of cards Linear does not hold, and must compare --db before anything opens a board; the mark opens one.
+    unmarked = {"linear-watch", "comment-archive"}
     missed = []
     for action in actions:
         ran.clear(), marked.clear()
