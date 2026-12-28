@@ -326,10 +326,15 @@ read off the stored secret record at the WS upgrade, never asserted in a frame):
   redelivers exactly the unacked tail; an acked entry never redelivers.
 - `{"type":"inbound_failed", "bufferId", "error"}` (gateway → connector, optional) —
   this offer of a buffered delivery failed with `error`, and it stays unacknowledged.
-  Sent only to a Discord holder (`platforms.discord.connection: holder`), which counts
-  the failures of an entry over its links and, at the fifth, writes it to its
-  dead-letter file, pages once and stops offering it. A connector with no handler for
-  the frame ignores it and redelivers as ever.
+  Sent only to a Discord holder (`platforms.discord.connection: holder`), on the link
+  the delivery came on and never on a later one, for every end that leaves the frame
+  unacknowledged: an error, a refusal that is not for good, a cancelled admission, no
+  handler, an adapter not registered in time, and a frame that cannot be decoded (from
+  the third dial that meets it). The holder counts one failure per link for an entry.
+  It writes the entry to its dead-letter file, pages once and stops offering it when
+  five offers have failed, the first and the last ten minutes or more apart, and the
+  gateway has acknowledged another delivery since the first: one outage sets nothing
+  down. A connector with no handler for the frame ignores it and redelivers as ever.
 
 **Buffer + drain.** While flipped, the connector appends inbound to a durable
 per-instance delivery-leg buffer (`delivery:<instanceId>`) instead of pushing it

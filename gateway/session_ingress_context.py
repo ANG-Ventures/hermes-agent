@@ -241,6 +241,43 @@ def restore_provenance(runner, source, provenance):
     return runtime_home
 
 
+#: How long a turn that is due while its relay link is down waits for the next link.
+RELAY_LINK_WAIT_S = 30.0
+
+
+async def relay_link_ready(runner, provenance):
+    """For a row that came through the relay: wait for its link when that is down; True when it waited. The row
+    was stored and acknowledged, so the connector never gives it again; ``_relay_connector`` refuses
+    (``permission_denied``) with no link to ask, and a turn that was due between two links never ran."""
+    if not isinstance(provenance, dict) or 'relay' not in provenance:
+        return False
+    from gateway.config import Platform
+    registries = {None: runner.adapters, **getattr(runner, '_profile_adapters', {})}
+    transport = getattr(registries.get(provenance.get('transport_profile'), {}).get(Platform.RELAY), '_transport', None)
+    platform = provenance.get('platform')
+    if not hasattr(transport, 'wait_platform_ready') or transport.is_platform_ready(platform):
+        return False
+    await transport.wait_platform_ready(platform, RELAY_LINK_WAIT_S)
+    return True
+
+
+async def claim_when_linked(authority, ref, live):
+    """``authority._claim_next``. A queued head refused ``permission_denied`` while its relay link was down is
+    asked once more when the link is back: the wait is outside the claim's locks."""
+    try:
+        return await authority._claim_next(ref, live)
+    except AuthorityRefusal as exc:
+        if exc.reason != 'permission_denied':
+            raise
+        from gateway.session_persistence import authority_persistence
+        rows = await authority_persistence(authority).aio.admissions.list(session_id=ref.session_id)
+        head = next((row for row in rows if row.status == 'queued'), None)
+        provenance = (head.payload.get('native_text_v1') or {}).get('provenance') if head is not None else None
+        if not await relay_link_ready(authority.runner, provenance):
+            raise
+    return await authority._claim_next(ref, live)
+
+
 async def reauthorize_roles(runner, source, provenance):
     """A role flag requests a connector check; it never supplies permission. Returns
     ``(fresh_roles, consulted)``: whether the flag stands, and whether the connector was asked."""
