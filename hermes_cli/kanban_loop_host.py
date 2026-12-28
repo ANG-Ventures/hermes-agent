@@ -82,7 +82,9 @@ ASKED = "loop_host_unproven_asked"  # on that run: its card was blocked with the
 ASK_SECONDS = 3600                  # after the stub was seen dead, when the host still cannot prove it: then the operator is asked
 STOP_TRY_SECONDS = 30               # one connection that asks a host to end a run and prove it is given this long
 UNREACHED_SECONDS = 16 * 60         # a host that answers nothing for this long, the stub dead as long: its loop has ended itself
-STOP_ASKS = 8                       # connections of :func:`settle_stops` open at one time, over every board of this process
+STOP_ASKS = 8                       # connections of :func:`settle_stops` open at one time, over every board of this process.
+#                                     All may go to one host: a stock sshd (MaxStartups 10:30:100) answered 8 at once every
+#                                     time and dropped 1 in 36 of 12, 7 in 48 of 16, 25 in 96 of 32 (measured 2026-12-28)
 FALLBACK_MINUTES_DEFAULT = 10
 _LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t\r]*$", re.MULTILINE)
 _GREEN = re.compile(r"^Green in every column: (.*) \(\d+ of \d+\)$", re.MULTILINE)

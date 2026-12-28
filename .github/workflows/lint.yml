@@ -224,6 +224,12 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: python scripts/check_studio_agent_pause_sites.py --selftest && python scripts/check_studio_agent_pause_sites.py
 
+      # Every place that starts a tool call is under the hold of a worker loop whose board is silent, or is a row that
+      # says why it need not be (t_eba6037a).
+      - name: Forbid tool calls that skip the hold of a worker loop
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
+        run: python scripts/check_loop_hold_sites.py --selftest && python scripts/check_loop_hold_sites.py
+
       # ── Advisory footgun-family reports (pull requests, python lane) ──────────────────────
 
       # Advisory: continue-on-error and a step timeout each, so neither a failure nor an overrun

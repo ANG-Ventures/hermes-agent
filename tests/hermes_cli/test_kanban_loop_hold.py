@@ -6,8 +6,9 @@ The wait sat around ``registry.dispatch`` alone, so a connector call and every a
 
 from __future__ import annotations
 
-import ast
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -96,45 +97,8 @@ def test_a_call_made_for_a_running_tool_and_a_plugins_own_wait(started):
     assert started == []
 
 
-# Every place of the code a loop runs that starts a tool, by what makes it wait. A new one fails the test below until
-# it is written here: with the seam that holds it, or with why it needs none.
-AGENT = "runs inside ``execute`` of _run_agent_tool_execution_middleware"
-NESTED = "runs inside _execute_tool"
-DISPATCH = "is registry.dispatch, or goes through it"
-STUDIO = "runs on the board's host, for a loop elsewhere"
-STARTS = {
-    ("agent/inline_tool_executors.py", "handle_tool_call"): AGENT,
-    ("agent/memory_manager.py", "handle_tool_call"): AGENT,
-    ("agent/tool_executor.py", "handle_tool_call"): AGENT,
-    ("agent/tool_executor.py", "_dispatch_delegate_task"): AGENT,
-    ("agent/inline_tool_executors.py", "_dispatch_delegate_task"): AGENT,
-    ("tools/calls.py", "dispatch_connector_call"): NESTED,
-    ("tools/calls.py", "dispatch"): NESTED,
-    ("tools/connectors/dispatch.py", "run_remote"): NESTED,
-    ("tools/registry.py", "handler"): DISPATCH,
-    ("hermes_cli/plugins_context.py", "dispatch"): DISPATCH,
-    ("terminal_backends/conformance.py", "dispatch"): DISPATCH,
-    ("hermes_cli/kanban_loop_stub.py", "handler"): STUDIO,
-    ("hermes_cli/kanban_coordinator.py", "handler"): STUDIO,
-    ("plugins/context_engine/lcm/__init__.py", "handle_tool_call"): "the engine's own recall, part of a call or of a turn",
-    ("plugins/context_engine/lcm/tools.py", "handle_tool_call"): "the engine's own recall, part of a call or of a turn",
-    ("plugins/memory/mem0/hindsight_hold.py", "handle_tool_call"): "an operator's command, not a loop",
-}
-_CALLS = {"handle_tool_call", "dispatch_connector_call", "run_remote", "_dispatch_delegate_task"}
-
-
-def _starts(path):
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-        if not isinstance(node, ast.Call):
-            continue
-        name = getattr(node.func, "attr", getattr(node.func, "id", None))
-        owner = getattr(getattr(node.func, "value", None), "id", None)
-        if name in _CALLS or (name, owner) in {("handler", "entry"), ("dispatch", "registry")}:
-            yield name
-
-
-def test_every_place_that_starts_a_tool_is_known():
-    files = [p for top in ("agent", "tools", "hermes_cli", "gateway", "terminal_backends", "tui_gateway", "plugins")
-             for p in (REPO / top).rglob("*.py") if not p.name.startswith("test_") and "tests" not in p.parts]
-    found = {(p.relative_to(REPO).as_posix(), name) for p in [*files, *REPO.glob("*.py")] for name in _starts(p)}
-    assert found == set(STARTS)
+@pytest.mark.parametrize("args", [["--selftest"], []])
+def test_every_place_that_starts_a_tool_call_has_a_decision(args):
+    r = subprocess.run([sys.executable, str(REPO / "scripts" / "check_loop_hold_sites.py"), *args],
+                       capture_output=True, text=True, timeout=300)
+    assert (r.returncode, r.stdout) == (0, ""), r.stdout + r.stderr
