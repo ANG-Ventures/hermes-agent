@@ -4104,12 +4104,13 @@ def backfill_unhomed(
     for tid in ids:
         with write_txn(conn, allow_nested=True):
             cur = conn.execute(
-                "UPDATE tasks SET session_id = ? WHERE id = ? AND "
+                f"UPDATE tasks SET session_id = ?, {_kbn.HOME_NOT_RECORDED} WHERE id = ? AND "
                 "(session_id IS NULL OR TRIM(session_id) = '')",
                 (UNHOMED_SESSION, tid),
             )
             if cur.rowcount != 1:
                 continue
+            _kbn.record_home(conn, tid)
             _append_event(
                 conn, tid, "session_restamped",
                 {"session_id": UNHOMED_SESSION, "backfill": True},
@@ -5313,9 +5314,8 @@ def record_foreign_action(
             }
     with write_txn(conn, allow_nested=True):
         if new_home:
-            conn.execute(
-                "UPDATE tasks SET session_id = ? WHERE id = ?", (new_home, task_id)
-            )
+            conn.execute(f"UPDATE tasks SET session_id = ?, {_kbn.HOME_NOT_RECORDED} WHERE id = ?", (new_home, task_id))
+            _kbn.record_home(conn, task_id)
         _append_event(conn, task_id, "takeover", payload)
     session_ref = None
     if actor.session_ids:
@@ -5440,14 +5440,11 @@ def set_task_session(
     """(Re)stamp a card's home session. ``None`` clears it (unstamped)."""
     sid = (str(session_id).strip() or None) if session_id else None
     with write_txn(conn):
-        cur = conn.execute(
-            "UPDATE tasks SET session_id = ? WHERE id = ?", (sid, task_id)
-        )
+        cur = conn.execute(f"UPDATE tasks SET session_id = ?, {_kbn.HOME_NOT_RECORDED} WHERE id = ?", (sid, task_id))
         if cur.rowcount != 1:
             return False
-        _append_event(
-            conn, task_id, "session_restamped", {"session_id": sid}
-        )
+        _append_event(conn, task_id, "session_restamped", {"session_id": sid})
+        _kbn.record_home(conn, task_id)
     return True
 
 
@@ -6389,6 +6386,7 @@ def _insert_task_row(conn, fields):
     if not conn.in_transaction:
         raise RuntimeError('task insert requires write transaction')
     facts = (fields := dict(fields)).pop('card_origin', None) or _krs.origin.facts(fields)
+    fields.update(_kbn.creator_columns())
     columns = tuple(fields)
     allowed = {r[1] for r in conn.execute('PRAGMA table_info(tasks)')}
     if not columns or not set(columns) <= allowed:
@@ -6396,6 +6394,7 @@ def _insert_task_row(conn, fields):
     conn.execute('INSERT INTO tasks (' + ','.join(columns) + ') VALUES (' +
                  ','.join('?' for _ in columns) + ')', tuple(fields.values()))
     _krs.record_card_origin(conn, fields, facts)
+    _kbn.record_home(conn, fields['id'])
 
 
 def create_task(
@@ -7344,12 +7343,8 @@ def _inherit_notify_subs(
     """Copy parents' notify subscriptions to a child, cursor caught up to the
     child's current event so a late ``link_tasks`` never replays history.
 
-    Single owner of inheritance (create_task, link_tasks, decompose). It must
-    copy EVERY routing/delivery column: dropping ``chat_type`` made DM-originated
-    completions wake a fresh group session instead of the originating DM.
-
     Copies EVERY routing/delivery column (chat_type, user_id_alt, scope_id,
-    delivery_mode, delivery_metadata included) — this helper is the single
+    delivery_mode, delivery_metadata, conversation_id included) — this helper is the single
     owner of subscription inheritance for create_task, link_tasks, and triage
     decomposition. Omitting columns here silently degrades routing: a
     DM-originated child completion falls back to chat_type='group' and wakes
@@ -7396,22 +7391,23 @@ def _inherit_notify_subs(
             INSERT OR IGNORE INTO kanban_notify_subs
                 (task_id, platform, chat_id, thread_id, user_id, user_id_alt,
                  scope_id, chat_type, notifier_profile, delivery_mode,
-                 delivery_metadata, created_at, last_event_id)
+                 delivery_metadata, conversation_id, created_at, last_event_id)
             SELECT ?, platform, chat_id, thread_id, user_id, user_id_alt,
                    scope_id, COALESCE(chat_type, 'dm'), notifier_profile,
-                   ?, delivery_metadata, ?, ?
+                   ?, delivery_metadata, CASE WHEN ? THEN conversation_id END, ?, ?
               FROM kanban_notify_subs
              WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
             """,
             (
                 child_id,
-                inherited_mode,
+                inherited_mode, _kbn.homes_mode() != "off",
                 int(created_at if created_at is not None else time.time()),
                 cursor,
                 prow["task_id"], prow["platform"], prow["chat_id"],
                 prow["thread_id"] or "",
             ),
         )
+    _kbn.record_home(conn, child_id)
 
 
 def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
@@ -24657,6 +24653,7 @@ from hermes_cli.kanban_db_board_registry import (
     pinned_board, pinned_board_error,
     raw_db_pin, refused_boards, lapsed_dead_claims,
 )
+from hermes_cli import kanban_db_notify as _kbn
 from hermes_cli.kanban_db_notify import (
     NOTIFY_SUB_OWNER_LIVE_SECONDS,
     NOTIFY_WAKE_MODES,

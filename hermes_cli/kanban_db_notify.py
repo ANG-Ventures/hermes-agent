@@ -1,12 +1,15 @@
 """Notification subscriptions consumed by the gateway kanban-notifier: per-(task, platform, chat, thread) rows with delivery metadata, unseen-event cursors and purge of stale done-task subs.
+Also the typed home of a card and the conversation of each subscription (switch ``records.card_homes``; the section at the end).
 
 Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
 late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 ``kanban_db.<name>`` keeps working.
 """
 from __future__ import annotations
+import argparse
 import json
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import closing
@@ -19,7 +22,9 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
+    from hermes_cli.conversations import Conversation
     from hermes_cli.kanban_db import Event, Run, Task
+    from hermes_cli.record_switch import Mode
 
 # The three plain modes are the only STORED modes.
 from hermes_cli.kanban_constants import BOOMERANG_REQUEST_MODES, NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
@@ -738,6 +743,7 @@ def add_notify_sub(
                 """,
                 (metadata_json, task_id, platform, chat_id, thread_id or ""),
             )
+    record_home(conn, task_id)
     return outcome
 
 
@@ -955,9 +961,13 @@ def retarget_notify_subs(
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
             where = f"LOWER(platform) = LOWER(?) AND chat_id IN ({','.join('?' * len(chunk))})"
+            cards = [r[0] for r in conn.execute(
+                f"SELECT DISTINCT task_id FROM kanban_notify_subs WHERE {where}", (platform, *chunk))]
             moved += conn.execute(
-                f"UPDATE OR IGNORE kanban_notify_subs SET chat_id = ? WHERE {where}", (to_chat_id, platform, *chunk),
+                f"UPDATE OR IGNORE kanban_notify_subs SET chat_id = ?, conversation_id = NULL WHERE {where}",
+                (to_chat_id, platform, *chunk),
             ).rowcount
+            record_home(conn, *cards)
             conn.execute(f"DELETE FROM kanban_notify_subs WHERE {where}", (platform, *chunk))
     return moved
 
@@ -1316,7 +1326,311 @@ def rehome_card(
     return True
 
 
+# --- the home of a card (ontology D3, slice D3-09; switch ``records.card_homes``) -----------------------------------
+# ``tasks.session_id`` names the session that owned the card last, and a session ends at the next ``/new``. The home
+# columns name the chat. A write of ``session_id`` empties them in its own transaction, whatever the switch says, so
+# they never describe an earlier home. :func:`record_home` fills them after the commit: no other writer waits for the
+# conversation store, and a store that cannot be read costs the card nothing but the columns.
+#
+# ``home_kind`` NULL: not recorded (the switch was off, or the store could not be read). ``conversation`` with no id:
+# the store was read, and the session belongs to no conversation that it knows. ``backfill-homes`` fills in both.
+
+HOMES = "card_homes"
+HOME_NOT_RECORDED = "home_kind = NULL, home_conversation_id = NULL, home_actor_id = NULL"
+_NEW_CONVERSATION = "(a new one)"   # in a dry run only
+
+
+@dataclass(frozen=True)
+class CardHome:
+    kind: str    # conversation | operator | none
+    conversation_id: Optional[str] = None
+    actor_id: Optional[str] = None
+
+
+def homes_mode() -> Mode:
+    from hermes_cli import record_switch
+
+    return record_switch.mode(HOMES)
+
+
+def creator_columns() -> dict[str, Optional[str]]:
+    """Who is creating a card: the session its ``created`` event names, and ``minted_by.class``. Never changed later."""
+    if homes_mode() == "off":
+        return {}
+    return {"creator_session_id": _kb._event_actor()[1], "creator_class": _kb.classify_create_origin()}
+
+
+def _session_row(session_id: str) -> tuple[str, Optional[dict]]:
+    """``(profile, state.db row)`` of a session, from the first profile that has it."""
+    from persistence_assembly import open_persistence_reader
+    from hermes_cli.profiles import get_profile_dir, list_profile_names
+
+    for name in list_profile_names():
+        home = Path(get_profile_dir(name))
+        if not (home / "state.db").is_file():
+            continue
+        try:
+            with open_persistence_reader(home, record_init_error=False) as store:
+                record = store.sessions.get(session_id)
+        except Exception as exc:  # health: allow BLE001 -- one profile's broken store must not hide the others; logged
+            _kb._log.warning("kanban records: %s: the sessions of profile %s are unreadable (%s)", HOMES, name, exc)
+            continue
+        if record is not None:
+            return name, record.as_session_row()
+    return "", None
+
+
+def _conversation_of(session_id: str, *, create: bool) -> Optional[str]:
+    """The conversation of a session. One that the gateway has not listed (it ended before the store existed, or its
+    ``/new`` was a moment ago) is found by its chat's key. A CLI or TUI session has no chat: it gets a conversation
+    here (``create``), unless ``records.conversations`` is off. Raises ``ConversationStoreUnavailable``."""
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    from gateway.session_policy import SURFACES
+    from session_keys import profile_from_session_key
+    from hermes_cli import conversations, record_switch
+
+    lost: Optional[Exception] = None
+    try:
+        if found := conversations.of_session(session_id):
+            return found
+    except conversations.ConversationConflict as exc:   # two chats have run it: its row names the one that has it now
+        _kb._log.info("kanban records: %s: %s", HOMES, exc)
+    except conversations.ConversationStoreUnavailable as exc:
+        if conversations.conversations_db_path().exists():
+            raise
+        lost = exc   # no store yet: only a CLI or TUI session may start one
+    profile, row = _session_row(session_id)
+    key = (row or {}).get("session_key")
+    if key and lost is None and (
+            found := conversations.of_key(key, profile=profile_from_session_key(key) or profile)):
+        return found
+    if row and row["source"] in {*SURFACES, "local", "desktop"} and record_switch.mode("conversations") != "off":
+        return conversations.upsert(SessionSource(platform=Platform.LOCAL, chat_id="cli", chat_type="dm"),
+                                    profile=profile, session_key=None, session_id=session_id
+                                    ) if create else _NEW_CONVERSATION
+    if lost is not None:
+        raise lost
+    return None
+
+
+def home_of(session_id: Optional[str], *, create: bool = True) -> CardHome:
+    """The home that a ``tasks.session_id`` stands for. Raises ``ConversationStoreUnavailable``."""
+    sid = str(session_id or "").strip()
+    if not sid or _kb.is_unhomed(sid):
+        return CardHome("none")
+    if _kb.is_operator_home(sid):
+        return CardHome("operator", actor_id=sid.removeprefix(_kb.OPERATOR_HOME_PREFIX))
+    return CardHome("conversation", _conversation_of(sid, create=create))
+
+
+def _sub_conversation(sub: Mapping[str, Any], chats: Iterable[Conversation], home_id: Optional[str]) -> Optional[str]:
+    """The one conversation at a subscription's address, else None: #logs is a chat that nobody talks in. Where each
+    member of a chat has a conversation of their own, the row's user decides, or the card's home."""
+    platform = str(sub["platform"]).lower()
+    chat, thread = str(sub["chat_id"]), str(sub["thread_id"] or "")
+    if platform == "discord" or thread == chat:   # a Discord thread is a chat, as in conversations._describe
+        chat, thread = thread or chat, ""
+    users = {str(u) for u in (sub["user_id"], sub["user_id_alt"]) if u}
+    profile, scope = sub["notifier_profile"], sub["scope_id"]
+    found = [c.conversation_id for c in chats
+             if (c.platform, c.chat_id, c.thread_id) == (platform, chat, thread)
+             and (not profile or c.profile == profile)
+             and (not scope or not c.scope_id or c.scope_id == scope)
+             and (not users or not c.participant_id or c.participant_id in users)]
+    if home_id in found:
+        return home_id
+    return found[0] if len(found) == 1 else None
+
+
+def record_home(conn: sqlite3.Connection, *task_ids: str) -> None:
+    """Once the caller's transaction commits (now, when none is open), record the home of these cards and the
+    conversations of their subscriptions, where they are not recorded yet. Never fails the caller."""
+    if not task_ids or homes_mode() == "off":
+        return
+
+    def fill() -> None:
+        try:
+            homes = HomeFiller(conn)
+            for task_id in task_ids:
+                homes.fill(task_id)
+        except Exception as exc:  # health: allow BLE001 -- the card is committed: too late to fail it; logged
+            _kb._log.warning("kanban records: %s of %s not recorded (%s: %s)", HOMES, ", ".join(task_ids[:5]),
+                             type(exc).__name__, exc)
+    _kbc.on_commit(conn, fill)
+
+
+class HomeFiller:
+    """Fills the empty home columns of cards. ``repair`` also replaces a home that is not that of the card's
+    ``session_id``: an older process or a script that writes the table itself leaves one behind."""
+
+    def __init__(self, conn: sqlite3.Connection, *, apply: bool = True, repair: bool = False) -> None:
+        self._conn, self._apply, self._repair = conn, apply, repair
+        self._homes: dict[Optional[str], CardHome] = {}
+        self._chats: Optional[list[Conversation]] = None
+
+    def _home(self, session_id: Optional[str]) -> CardHome:
+        if session_id not in self._homes:
+            self._homes[session_id] = home_of(session_id, create=self._apply)
+        return self._homes[session_id]
+
+    def _stale(self, have: CardHome, want: CardHome) -> bool:
+        from hermes_cli import conversations
+
+        if have == want or not self._repair:
+            return False
+        if have.kind == want.kind == "conversation" and have.conversation_id:
+            if want.conversation_id is None:   # what was known once is worth more than nothing
+                return False
+            row = conversations.get(have.conversation_id)   # a merged id still leads to its chat
+            return row is None or row.conversation_id != want.conversation_id
+        return True
+
+    def fill(self, task_id: str) -> tuple[Optional[CardHome], list[tuple[dict, Optional[str]]]]:
+        """``(the home written, or None; [(subscription without a conversation, the one written or None)])``."""
+        from hermes_cli.conversations import ConversationStoreUnavailable
+
+        row = self._conn.execute("SELECT session_id, home_kind, home_conversation_id, home_actor_id FROM tasks "
+                                 "WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return None, []
+        have = CardHome(row[1], row[2], row[3]) if row[1] else None
+        home = have
+        if have is None or self._repair:
+            want = self._home(row[0])
+            home = want if have is None or self._stale(have, want) else have
+        found: list[tuple[dict, Optional[str]]] = []
+        lost: Optional[ConversationStoreUnavailable] = None
+        try:
+            for sub in list_notify_subs(self._conn, task_id):
+                if not sub["conversation_id"]:
+                    found.append((sub, self._chat_of(sub, home)))
+        except ConversationStoreUnavailable as exc:   # an operator's card has a home all the same
+            lost = exc
+        if self._apply and (home != have or any(cid for _, cid in found)):
+            with _kbc.write_txn(self._conn):
+                if home != have:   # not when another process re-homed the card meanwhile: it records its own
+                    self._conn.execute("UPDATE tasks SET home_kind = ?, home_conversation_id = ?, home_actor_id = ? "
+                                       "WHERE id = ? AND session_id IS ?",
+                                       (home.kind, home.conversation_id, home.actor_id, task_id, row[0]))
+                self._conn.executemany(
+                    "UPDATE kanban_notify_subs SET conversation_id = ? " + _SUB_KEY_WHERE,
+                    [(cid, *_sub_key(task_id, sub["platform"], sub["chat_id"], sub["thread_id"]))
+                     for sub, cid in found if cid])
+        if lost is not None:
+            raise lost
+        return home if home != have else None, found
+
+    def _chat_of(self, sub: dict, home: CardHome) -> Optional[str]:
+        from hermes_cli import conversations
+
+        if str(sub["platform"]).lower() == "tui":   # its chat_id is the session itself
+            return self._home(sub["chat_id"]).conversation_id
+        if self._chats is None:
+            self._chats = conversations.live()
+        return _sub_conversation(sub, self._chats, home.conversation_id)
+
+
+def owner_profile(session_id: str) -> str:
+    """The profile that owns a session, "" when none does: from its conversation in ``on``, else (and for a session in
+    no conversation) by a look into every profile's store. ``shadow`` compares the two."""
+    from hermes_cli import conversations
+
+    mode, known = homes_mode(), ""
+    if mode != "off":
+        try:
+            found = conversations.of_session(session_id)
+            chat = conversations.get(found) if found else None
+            known = chat.profile if chat else ""
+        except (conversations.ConversationStoreUnavailable, conversations.ConversationConflict) as exc:
+            _kb._log.info("kanban records: %s: no owner of session %s from its conversation (%s)", HOMES, session_id, exc)
+    if mode == "on" and known:
+        return known
+    old = _kb.session_owner_profile(session_id) or ""
+    if known and known != old:
+        _kb._log.warning("record_mismatch name=%s key=%s field=notifier_profile old=%r new=%r", HOMES, session_id,
+                         old, known)
+    return old
+
+
+def _fill_creator(conn: sqlite3.Connection, task_id: str, *, apply: bool) -> bool:
+    """Take the creator of a card from before the switch from its ``created`` event. True: there was one to write."""
+    row = conn.execute(
+        "SELECT e.actor_session_id, e.payload FROM tasks t JOIN task_events e ON e.task_id = t.id AND e.kind = 'created' "
+        "WHERE t.id = ? AND t.creator_session_id IS NULL AND t.creator_class IS NULL ORDER BY e.id LIMIT 1",
+        (task_id,)).fetchone()
+    try:
+        minted = (json.loads(row[1] or "{}").get("minted_by") or {}).get("class") if row else None
+    except (ValueError, AttributeError):
+        minted = None
+    if row is None or not (row[0] or minted):
+        return False
+    if apply:
+        with _kbc.write_txn(conn):
+            conn.execute("UPDATE tasks SET creator_session_id = ?, creator_class = ? WHERE id = ?",
+                         (row[0], minted, task_id))
+    return True
+
+
+def backfill_homes(conn: sqlite3.Connection, *, apply: bool) -> tuple[dict[str, int], list[str]]:
+    """Home, creator and conversations of the open cards: counts, and a line for each home that was replaced and each
+    one that could not be resolved. Safe to repeat. Raises ``ConversationStoreUnavailable``."""
+    homes = HomeFiller(conn, apply=apply, repair=True)
+    counts = dict.fromkeys(("cards", "homes", "conversation", "operator", "none", "replaced", "no_conversation",
+                            "creators", "subs", "subs_without", "wakes_without"), 0)
+    lines: list[str] = []
+    for task_id, session_id, kind in conn.execute(
+            "SELECT id, session_id, home_kind FROM tasks WHERE status NOT IN ('done', 'archived') ORDER BY id").fetchall():
+        home, subs = homes.fill(task_id)
+        counts["creators"] += _fill_creator(conn, task_id, apply=apply)
+        counts["cards"] += 1
+        if home is not None:
+            counts["homes"] += 1
+            counts[home.kind] += 1
+            if kind:
+                counts["replaced"] += 1
+                lines.append(f"replaced: {task_id} session={session_id} was={kind} now={home.kind} {home.conversation_id or ''}")
+            if home.kind == "conversation" and home.conversation_id is None:
+                counts["no_conversation"] += 1
+                lines.append(f"no conversation: {task_id} session={session_id}")
+        for sub, found in subs:
+            wakes = (sub["delivery_mode"] or "notify") in NOTIFY_WAKE_MODES
+            counts["subs" if found else "subs_without"] += 1
+            if wakes and not found:
+                counts["wakes_without"] += 1
+                lines.append(f"wakes without a conversation: {task_id} {sub['platform']}:{sub['chat_id']}")
+    return counts, lines
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    from hermes_cli.conversations import ConversationStoreUnavailable
+
+    p = argparse.ArgumentParser(prog="python -m hermes_cli.kanban_db_notify")
+    p.add_argument("verb", choices=("backfill-homes",))
+    p.add_argument("--board", default=None)
+    p.add_argument("--apply", action="store_true", help="write the columns (without it: count and list)")
+    args = p.parse_args(argv)
+    if args.apply and homes_mode() == "off":
+        print(f"records.{HOMES} is off: set it to 'shadow' first, or what happens after the backfill is not recorded",
+              file=sys.stderr)
+        return 2
+    try:
+        with closing(_kbc.connect(board=args.board, readonly=not args.apply)) as conn:
+            counts, lines = backfill_homes(conn, apply=args.apply)
+    except ConversationStoreUnavailable as exc:
+        print(f"the conversation store cannot be read, so no home can be told: {exc}\n"
+              "set records.conversations to 'shadow' and let the gateway write it first", file=sys.stderr)
+        return 1
+    print(*lines, ("" if args.apply else "dry run: ") + " ".join(f"{k}={v}" for k, v in counts.items()), sep="\n")
+    return 0
+
+
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
+
+if __name__ == "__main__":
+    from hermes_cli import kanban_db_notify   # the copy that kanban_db imported
+
+    sys.exit(kanban_db_notify.main())
