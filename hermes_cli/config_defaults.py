@@ -2529,8 +2529,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
                       # from card PROSE (CARD_NEEDS / studio_needs, the legacy body list, a capability sniffed from
                       # the body or inferred from a skill NAMED in the body) never holds a card on the Studio; it
                       # is recorded as the placement event's `advisory` plus one card comment, and the card starts
-                      # on a pool host. A `requires:` line, an attached skill or a structural fact still holds it.
-                      # false = the hold before t_c82eded0 (kill switch).
+                      # on a pool host; a CARD_NEEDS word only prefers the pool hosts that have what it names. A
+                      # `requires:` line, an attached skill or a structural fact still holds it. false = the old hold.
                       "prose_pins_advisory": True,
                       # capability_block_excludes_host (t_ab345afe; ROOT config, read per tick): when a card's
                       # last run blocked kind=capability on pool host H, its next unpinned placement skips H (by

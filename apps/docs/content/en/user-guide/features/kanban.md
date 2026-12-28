@@ -1501,7 +1501,9 @@ Card prose alone never pins a card to the Studio
 (`kanban.placement.prose_pins_advisory`, root config, read per tick, default
 `true`). A `CARD_NEEDS` match, a body-sniffed capability or a skill named in the
 body is recorded as the `placement` event's `advisory` list plus one card comment
-starting `placement advisory:`, and the card starts on a pool host. If the work
+starting `placement advisory:`, and the card starts on a pool host. A pool host that
+has what a `CARD_NEEDS` word names is tried first, and any other host the card can use
+takes it when that one cannot. If the work
 really needs the Studio, the worker blocks with `kind=capability` and the
 dispatcher re-routes it once to `host: studio` with a `requires:` word. A
 `requires:` line, an attached skill, a `host:` pin or a structural fact still
