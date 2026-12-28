@@ -923,6 +923,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             self._valid_routing_keys = set(self._entries)
             self._routing_db_loaded = db_load_succeeded
             self._state.routing_fallback_baseline = pre_prune_baseline
+            self._track_outage_load_locked(loaded_entries)
             self._promote_held_routes_locked()
             if needs_save:
                 save = self._routing_save_locked()
@@ -1048,7 +1049,11 @@ class SessionPersistenceMixin(SessionStoreHost):
         self, parsed: list[tuple[str, Any, str]], *, finished_file: bool = False) -> bool:
         """Apply parsed durable rows over the fallback baseline; True when it ran. *finished_file*: the
         baseline came from a sessions.json older than those rows, so a route only it has was dropped
-        since, and goes unless it changed here. Lock held."""
+        since, and goes unless it changed here.
+
+        The durable row wins; over it goes only what this process set, noted as it was set (``track_changes``).
+        Comparing with the baseline cannot tell: the file may be older than those rows, and a value set back to
+        the file's (a ``/yolo`` on and off) looks unchanged. Lock held."""
         state = self._state
         baseline = state.routing_fallback_baseline
         if state.routing_db_loaded or baseline is None:
@@ -1057,36 +1062,63 @@ class SessionPersistenceMixin(SessionStoreHost):
         current = self._routing_data_locked()
         held = state.unparsed_routes
         for key, durable_entry, entry_json in parsed:
+            if key in held and (changes := self._held_changes(held[key], baseline.get(key))):
+                row = json.loads(entry_json)
+                if isinstance(row, dict) and row.get("session_id") == held[key]["session_id"]:
+                    entry_json = json.dumps({**row, **changes})
+                    durable_entry = durable_entry and self._routing_entry_from_json(key, entry_json)
             if durable_entry is None:
                 if retired_ids:
                     with contextlib.suppress(ValueError):
                         raw = json.loads(entry_json)
                         if isinstance(raw, dict) and raw.get("session_id") in retired_ids:
                             continue
-                if key not in self._entries and (
-                        key not in baseline or (key in held and held[key] == baseline[key])):
+                if key not in self._entries and (key not in baseline or key in held):
                     self._keep_unparsed_route(key, entry_json, held=held)
                 continue
             if durable_entry.session_id in retired_ids:
                 continue
-            if key not in baseline:
-                self._entries.setdefault(key, durable_entry)
-            elif key not in current:
-                continue
-            elif current[key] == baseline[key]:
+            live = self._entries.get(key)
+            if live is not None:
+                self._entries[key] = kept = live.reconciled(durable_entry, baseline.get(key) or {})
+                if kept is not live:  # a turn may still be writing to the session that gave way
+                    self.hint_session_owner(live.session_id, key)
+            elif key not in baseline or key in held:
                 self._entries[key] = durable_entry
                 held.pop(key, None)
-            elif key in self._entries and current[key].get("yolo_toggle") == baseline[key].get("yolo_toggle"):
-                self._entries[key].yolo = durable_entry.yolo  # changed here, but not its /yolo
         if finished_file:
             dropped = baseline.keys() - {key for key, _, _ in parsed}
-            state.drop_routes_locked([key for key in dropped if current.get(key) == baseline[key]])
+            state.drop_routes_locked([key for key in dropped if current.get(key) == baseline[key]
+                                      and not getattr(self._entries.get(key), "touched", None)])
+        for entry in self._entries.values():
+            entry.stop_tracking()
         retired_ids.clear()
         state.routing_db_loaded = True
         state.routing_fallback_baseline = None
         # Snapshots numbered up to here were taken before these rows were merged in.
         state.db_replace_floor = state.routing_generation
         return True
+
+    @staticmethod
+    def _held_changes(row: dict[str, Any], loaded: Optional[dict[str, Any]]) -> dict[str, Any]:
+        """What a whole-index verdict set on the held *row* since it was *loaded* (``_apply_to_held_row``)."""
+        return {name: value for name, value in row.items() if loaded is not None and loaded.get(name) != value}
+
+    def _track_outage_load_locked(self, entries: dict[str, SessionEntry]) -> None:
+        if self._state.routing_fallback_baseline is not None:
+            for entry in entries.values():
+                entry.track_changes()
+
+    def _track_outage_route_locked(self, entry: SessionEntry, replaced: Optional[SessionEntry]) -> None:
+        """Routing is about to publish *entry* for want of a route, or for *replaced*, which had ended. While
+        state.db's index is unread it may know better, unless the user had made *replaced* here."""
+        if self._state.awaits_db_reconcile and (replaced is None or replaced.touched is not None):
+            entry.track_changes("updated_at")
+
+    @property
+    def _routing_file_is_only_copy(self) -> bool:
+        """A store pinned to no state.db: sessions.json takes every save, so it is never older than anything."""
+        return self._pinned_db() is not _DB_UNPINNED and self._routing_persistence is None
 
     def _routing_scope(self) -> str:
         """Namespace for this store's gateway_routing rows: the resolved sessions_dir, so stores
@@ -1171,6 +1203,8 @@ class SessionPersistenceMixin(SessionStoreHost):
                 entry = self._routing_entry_from_json(key, json.dumps(data))
                 if entry is None:
                     continue
+                if (baseline := self._state.routing_fallback_baseline) is not None:
+                    entry.track_changes(*self._held_changes(data, baseline.get(key)))
                 self._entries[key] = entry
             del held[key]
 
@@ -1214,6 +1248,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         self._heal_missing_origins(self._entries.values())
         self._state.routing_fallback_baseline = None if db_load_succeeded else self._routing_data_locked()
         retired_keys, conflicted = self._settle_loaded_routes(self._entries)
+        self._track_outage_load_locked(self._entries)
         if not conflicted and (retired_keys or (mirror_retired and db_load_succeeded)):
             # Rewrite the mirror while the fences that kept those routes out still hold: a prune's
             # ages out, and the import would then restore the retired route.
@@ -1292,7 +1327,8 @@ class SessionPersistenceMixin(SessionStoreHost):
         from gateway.session import SessionEntry
         sessions_file = self.sessions_dir / "sessions.json"
         retired = 0
-        may_be_stale = not db_loaded and not getattr(self, "_write_sessions_json", False)
+        may_be_stale = (not db_loaded and not getattr(self, "_write_sessions_json", False)
+                        and not self._routing_file_is_only_copy)
         if not sessions_file.exists():
             return retired
         try:
@@ -1415,6 +1451,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         stale_keys, recovered_keys = self._prune_stale_entries_dict(
             self._entries, self._unparsed_routes)
         if recovered_keys:
+            self._track_outage_load_locked(self._entries)
             self._conversations_repointed(loaded, self._entries)
         if stale_keys or recovered_keys:
             self._save()
@@ -1785,7 +1822,9 @@ class SessionPersistenceMixin(SessionStoreHost):
                 entry_json, revision = json.dumps(serialized), self._state.bump_key_revision_locked(session_key)
                 self._conversations_took(revision, session_key)
         state = self._state
-        store = self._routing_persistence
+        # While the index is unread this entry may be the old file's: written now, it would replace the row that
+        # ``SessionEntry.reconciled`` is to start from. The full save below keeps it in sessions.json.
+        store = None if state.awaits_db_reconcile else self._routing_persistence
         if store is not None:
             with guard:
                 if state.key_revisions.get(session_key) != revision:

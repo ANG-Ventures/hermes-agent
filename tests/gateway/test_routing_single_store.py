@@ -287,3 +287,96 @@ def test_a_yolo_set_during_the_outage_stays(open_store, unread):
     recover()
     _routes(broken)
     assert broken._entries[key].yolo is True
+
+
+def _outage_store(open_store, unread, *, file=None, durable=None):
+    """A start that cannot read state.db, on one chat. *file*: what sessions.json says of its route (None: no file);
+    *durable*: what was saved since, in state.db only. Returns the store, the key, its session and the recovery."""
+    old = open_store(write_sessions_json=file is not None)
+    entry = old.get_or_create_session(_source("1"))
+    for name, value in (file or {}).items():
+        setattr(entry, name, value)
+    old.flush()
+    old.close_all_db_handles()
+    assert _file(old).exists() is (file is not None)
+    store = open_store()
+    _routes(store)
+    for name, value in (durable or {}).items():
+        setattr(store._entries[entry.session_key], name, value)
+    store.flush()
+    store.close_all_db_handles()
+    broken = open_store()
+    recover = unread(broken)
+    _routes(broken)
+    return broken, entry.session_key, entry.session_id, recover
+
+
+def _after(open_store, store: SessionStore, key: str, recover) -> SessionEntry:
+    """The route once state.db answers; the next start must read the same one."""
+    recover()
+    _routes(store)
+    entry = store._entries[key]
+    store.close_all_db_handles()
+    again = open_store()
+    _routes(again)
+    assert again._entries[key].to_dict() == entry.to_dict()
+    return entry
+
+
+@pytest.mark.parametrize("file", [None, {}, {"yolo": True}])
+def test_a_new_session_of_the_outage_does_not_get_the_old_ones_yolo(open_store, unread, file):
+    store, key, old, recover = _outage_store(open_store, unread, file=file, durable={"yolo": True})
+    if file is None:  # the start knows no route: the /new finds one after the chat's next message
+        store.get_or_create_session(_source("1"))
+    new = store.reset_session(key)
+    entry = _after(open_store, store, key, recover)
+    assert (entry.session_id, entry.yolo) == (new.session_id, None)
+    assert entry.session_id != old
+
+
+@pytest.mark.parametrize("sent", [[True, False], [False]])
+def test_a_yolo_switched_off_in_the_outage_stays_off(open_store, unread, sent):
+    """Also when that leaves the value the start had: the old file's ON already reads as OFF."""
+    store, key, _, recover = _outage_store(open_store, unread, file={"yolo": True}, durable={"yolo": True})
+    for enabled in sent:
+        store.set_session_yolo(key, enabled)
+    assert _after(open_store, store, key, recover).yolo is False
+
+
+@pytest.mark.parametrize("file", [None, {"display_name": "low", "reasoning_override": {"effort": "low"}}])
+def test_activity_in_the_outage_keeps_the_durable_settings(open_store, unread, file):
+    """Messages, a token count and a metadata write: only those go over state.db's row."""
+    high = {"display_name": "high", "reasoning_override": {"effort": "high"}, "yolo": True, "metadata": {"a": 1}}
+    store, key, session, recover = _outage_store(open_store, unread, file=file, durable=high)
+    held = store.get_or_create_session(_source("1"))
+    store.update_session(key, last_prompt_tokens=7)
+    store.set_session_metadata(key, "b", 2)
+    entry = _after(open_store, store, key, recover)
+    assert entry is held, "a running turn holds this entry"
+    assert (entry.session_id, entry.display_name, entry.reasoning_override, entry.yolo) == (
+        session, "high", {"effort": "high"}, True)
+    assert (entry.last_prompt_tokens, entry.metadata) == (7, {"a": 1, "b": 2})
+
+
+@pytest.mark.parametrize("off", [False, True])
+def test_a_session_made_for_want_of_the_index_gives_way(open_store, unread, monkeypatch, off):
+    """No file and no session row to find: the chat got a new session. Its /yolo off and /stop still hold."""
+    store, key, session, recover = _outage_store(
+        open_store, unread, durable={"display_name": "kept", "yolo": True, "resume_pending": True})
+    monkeypatch.setattr(store, "_query_recoverable_session", lambda **_: None)
+    assert store.get_or_create_session(_source("1")).session_id != session
+    if off:
+        store.set_session_yolo(key, False)
+        store.mark_user_stopped(key)
+    entry = _after(open_store, store, key, recover)
+    assert (entry.session_id, entry.display_name) == (session, "kept")
+    assert (entry.yolo, entry.resume_pending, entry.user_stopped_at is None) == (not off, not off, not off)
+
+
+def test_no_idle_prune_on_the_old_files_ages(open_store, unread):
+    long_ago = datetime.now() - timedelta(days=120)
+    store, key, session, recover = _outage_store(
+        open_store, unread, file={"updated_at": long_ago}, durable={"updated_at": datetime.now()})
+    assert store._entries[key].updated_at == long_ago
+    assert store.prune_old_entries(90) == 0
+    assert _after(open_store, store, key, recover).session_id == session
