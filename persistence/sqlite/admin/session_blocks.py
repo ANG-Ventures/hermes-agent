@@ -50,7 +50,12 @@ def _raise_counter(conn: sqlite3.Connection, last_id: int) -> None:
 
 def keep_counter_above(conn: sqlite3.Connection) -> None:
     """Move the file's own id counter past every block it holds, inside the caller's write transaction: a store rebuilt
-    by copying rows (``recover_session_database``) starts its counter at its highest message, which may lie below."""
+    by copying rows (``recover_session_database``) starts its counter at its highest message, which may lie below.
+    The block of each file the registry still names is taken again first, from the registry's own record of it
+    (``session_file_positions.generation``): a store that lost ``session_id_blocks`` would otherwise hand the block
+    of a live file to the next heat, and two files would number their rows alike."""
+    conn.execute("INSERT OR IGNORE INTO session_id_blocks (first_id, session_id) SELECT generation, session_id "
+                 "FROM session_file_positions WHERE generation IS NOT NULL")
     last_block = conn.execute("SELECT MAX(first_id) FROM session_id_blocks").fetchone()[0]
     if last_block is not None:
         _raise_counter(conn, last_block + SESSION_ID_BLOCK - 1)

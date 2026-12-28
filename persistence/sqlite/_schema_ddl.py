@@ -735,12 +735,9 @@ def _in_file(session: str) -> str:
 
 def session_file_guards() -> dict[str, str]:
     """The guard triggers by name, as this release declares them."""
-    def of_message(row: str) -> str:
-        return f"(SELECT session_id FROM messages WHERE id = {row}.request_row)"
-
     guards = {}
     for table, session in (("messages", "{}.session_id"), ("session_model_usage", "{}.session_id"),
-                           ("tool_attempts", of_message("{}"))):
+                           ("tool_attempts", "(SELECT session_id FROM messages WHERE id = {}.request_row)")):
         for event, rows in (("INSERT", ("new",)), ("UPDATE", ("old", "new")), ("DELETE", ("old",))):
             name = f"{SESSION_FILE_GUARD}_{table}_{event.lower()}"
             guards[name] = (f"CREATE TRIGGER {name} BEFORE {event} ON {table} WHEN "
@@ -756,11 +753,14 @@ def session_file_guards() -> dict[str, str]:
     return guards
 
 
+def _guards_found(conn: sqlite3.Connection) -> dict[str, str]:
+    return dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE ?",
+                             (f"{SESSION_FILE_GUARD}%",)))
+
+
 def has_session_file_guards(conn: sqlite3.Connection) -> bool:
     """Whether every guard trigger is there as this release declares it. A read."""
-    found = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE ?",
-                              (f"{SESSION_FILE_GUARD}%",)))
-    return found == session_file_guards()
+    return _guards_found(conn) == session_file_guards()
 
 
 def has_session_file_tables(conn: sqlite3.Connection) -> bool:
@@ -793,8 +793,7 @@ def add_session_file_home(conn: sqlite3.Connection, *, guards: bool = True) -> N
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
     if not guards:
         return
-    found = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE ?",
-                              (f"{SESSION_FILE_GUARD}%",)))
+    found = _guards_found(conn)
     for name, sql in session_file_guards().items():
         if found.get(name) != sql:
             if name in found:

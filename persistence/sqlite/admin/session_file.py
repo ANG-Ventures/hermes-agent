@@ -332,7 +332,8 @@ def _fsync_dir(directory: Path) -> None:
 
 
 def to_trash(path: Path, *, suffix: str = "") -> Path:
-    """Rename a file, with its WAL and shared memory, into ``sessions/.trash/``. The registry row was changed first.
+    """Rename a file, with its WAL and shared memory, into ``sessions/.trash/``. The registry row was changed first,
+    but for the file a release keeps (``session_move.release``).
     Never a file this process has open, and refused with nothing moved when ``.trash/`` is not there."""
     if has_live_connection(path):
         raise SessionFileRefused("in_use", f"{path} is open in this process")
