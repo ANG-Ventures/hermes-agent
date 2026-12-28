@@ -41,6 +41,7 @@ from hermes_cli.archive_safe import (
     make_targz,
     safe_extract_targz,
 )
+from hermes_cli.kanban_comment_archive import ARCHIVE_NAME, make_whole, marked
 
 ARCHIVE_FORMAT = "hermes-kanban-board"
 ARCHIVE_FORMAT_VERSION = 1
@@ -167,6 +168,7 @@ def export_board(
         staged.mkdir(parents=True)
 
         _snapshot_db(db_path, staged / "kanban.db")
+        make_whole(staged / "kanban.db", db_path.resolve().with_name(ARCHIVE_NAME))
         # The snapshot is a private file with no other writers, so plain
         # commit/close is enough — no need for the board DB's WAL dance.
         with contextlib.closing(sqlite3.connect(str(staged / "kanban.db"))) as snapshot:
@@ -413,6 +415,9 @@ def import_board(
         staged_db = extracted / "kanban.db"
         if not staged_db.is_file():
             raise ValueError("archive is missing kanban.db")
+        if cards := sorted(marked(staged_db)):   # export writes them back, so this was not made by it
+            raise ValueError(f"the export lacks the moved comments of {len(cards)} card(s), {cards[0]} first: export the "
+                             "board again where it came from")
         # Before the database is published under any slug (Prism 5287aa206aa9).
         kb.scrub_archive_cron_receipts(staged_db)
         source_board_id = krs.archived_board_id(staged_db)

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import time
 from typing import Optional
 
+from hermes_cli import kanban_archive_read as kar
 from hermes_cli import kanban_db
 from hermes_cli import kanban_diagnostics as kd
 
@@ -18,6 +20,17 @@ DONE_LIMIT_MAX = 20_000
 # anything else last (the sort in the dashboard's get_board orders the chosen cards the same way).
 _COMPLETED_KEY = ("CASE WHEN typeof(completed_at) IN ('integer', 'real') THEN completed_at "
                   "ELSE CAST(strftime('%s', completed_at) AS INTEGER) END")
+
+
+def card_comments(conn: sqlite3.Connection, task_id: str) -> list[kanban_db.Comment]:
+    """The card's comments, those moved to the archive included. When the archive cannot give them, the live ones and a
+    last line that says so: the drawer still opens, and does not look as if there were no more."""
+    try:
+        return kar.comments_with_archive(conn, task_id)
+    except kar.ArchiveUnreadable as exc:
+        live = kanban_db.list_comments(conn, task_id)
+        return [*live, kanban_db.Comment(id=0, task_id=task_id, author="kanban", created_at=int(time.time()),
+                                         body=f"Older comments of this card are not shown: {exc}")]
 
 
 def board_tasks(

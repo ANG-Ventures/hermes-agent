@@ -12,6 +12,7 @@ import time
 from typing import Any, Optional
 
 from hermes_cli import kanban_db, kanban_event_status
+from hermes_cli.kanban_comment_archive import bring_back
 
 _REVIEW_EXIT_STATUSES = frozenset({"done", "blocked", "archived"})
 _REVIEW_EXIT_REFUSAL = (
@@ -179,6 +180,8 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
                 return False
         was_running = prev["status"] == "running"
         reopening_satisfied_parent = prev["status"] in {"done", "archived"} and effective_status not in {"done", "archived"}
+        if reopening_satisfied_parent:
+            bring_back(conn, [task_id])
         cur = conn.execute(
             "UPDATE tasks SET status = ?, "
             "  claim_lock = CASE WHEN ? = 'running' THEN claim_lock ELSE NULL END, "

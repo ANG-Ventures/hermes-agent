@@ -40,6 +40,7 @@ from hermes_cli.import_record import protected_destination, record_plain_restore
 from hermes_cli.home_data_layout import (
     BRIDGE_LOG_PARTS, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, PROFILE_HISTORY_STORES, PROVIDER_PLUGIN_SNAPSHOT_PARTS,
     SECRET_CACHE_FILES, external_lands_on_proxy_token, is_proxy_token_path, profile_root_entry)
+from hermes_cli.kanban_comment_archive import whole_copy
 from hermes_cli.sizefmt import format_bytes as _format_size
 
 from hermes_cli.backup_restore import (
@@ -778,12 +779,16 @@ def _checkout_clean_tracked(checkout: Path, rel_parts: tuple) -> Optional[frozen
 # --- SQLite safe copy ---
 
 def _snapshot_db(src: Path, dst: Path) -> bool:
-    """WAL-safe snapshot of the database *src* into *dst*: a store file through its store admin, any other database
-    with ``_safe_copy_db``; False, with *dst* removed, when none can be made."""
-    if not _is_store_file(src):
-        return _safe_copy_db(src, dst)
-    admin = open_store_admin(src)
-    return not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
+    """WAL-safe snapshot of *src* into *dst*. False when none can be made, or, with *dst* kept, when a board lacks its moved comments."""
+    if _is_store_file(src):
+        admin = open_store_admin(src)
+        copied = not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
+    else:
+        copied = _safe_copy_db(src, dst)
+    if not copied:
+        dst.unlink(missing_ok=True)
+        return False
+    return whole_copy(src, dst)
 
 
 def _discard_failed_zip_members(zf: zipfile.ZipFile, filelist_len: int) -> None:
@@ -832,15 +837,18 @@ def _write_zip_file(zf: zipfile.ZipFile, path: Path, arcname: str) -> None:
         raise
 
 
-def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, out_path: Path) -> Optional[int]:
-    """Add a WAL-safe snapshot of *abs_path* to *zf*; return its byte size, or None on failure.
+def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, out_path: Path,
+                         on_db_failure=lambda _rel: None) -> Optional[int]:
+    """Add a WAL-safe snapshot of *abs_path* to *zf*; return its byte size, or None when there is none to add.
 
     Staged beside the output zip: /tmp may be a small tmpfs that cannot hold large databases.
     """
     with staged_backup_file(out_path.parent, "snapshot.db") as tmp_db:
         warn_legacy_backup_file(abs_path)
         if not _snapshot_db(abs_path, tmp_db):
-            return None
+            on_db_failure(rel_path)
+            if not tmp_db.exists():
+                return None
         _write_zip_file(zf, tmp_db, str(rel_path))
         return tmp_db.stat().st_size
 
@@ -860,9 +868,8 @@ def _write_zip_entries(
     for i, (abs_path, rel_path) in enumerate(files_to_add, 1):
         try:
             if abs_path.suffix == ".db":
-                size = _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path)
+                size = _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path, on_db_failure)
                 if size is None:
-                    on_db_failure(rel_path)
                     continue
                 total_bytes += size
             else:
@@ -1953,6 +1960,19 @@ def create_quick_snapshot(
         return _create_quick_snapshot_locked(label=label, hermes_home=home, keep=keep, max_file_size=max_file_size)
 
 
+def _snapshot_named(src: Path, dst: Path, rel: str, failed_dbs: list[str]) -> bool:
+    """:func:`_snapshot_db`, a failure named in *failed_dbs*, which stops the rotation. True when there is a copy to keep."""
+    if _snapshot_db(src, dst):
+        return True
+    failed_dbs.append(rel)
+    if dst.exists():
+        return True
+    print(f"  ⚠ Snapshot: SQLite safe copy FAILED for {rel} — file may be locked or corrupted")
+    if is_zeroed_sqlite_file(src):
+        print(f"  ⚠ Snapshot: {rel} looks ZEROED (no SQLite header; {src.stat().st_size} bytes)")
+    return False
+
+
 def _create_quick_snapshot_locked(
     label: Optional[str] = None,
     hermes_home: Optional[Path] = None,
@@ -2078,17 +2098,7 @@ def _create_quick_snapshot_locked(
                     # board DB with an open WAL (the gateway may hold it at
                     # snapshot time) is captured consistently.
                     if sub.suffix == ".db":
-                        if not _snapshot_db(sub, dst):
-                            failed_dbs.append(sub_rel)
-                            print(
-                                f"  ⚠ Snapshot: SQLite safe copy FAILED for {sub_rel} "
-                                f"— file may be locked or corrupted"
-                            )
-                            if is_zeroed_sqlite_file(sub):
-                                print(
-                                    f"  ⚠ Snapshot: {sub_rel} looks ZEROED "
-                                    f"(no SQLite header; {sub.stat().st_size} bytes of NULs?)"
-                                )
+                        if not _snapshot_named(sub, dst, sub_rel, failed_dbs):
                             continue
                     else:
                         shutil.copy2(sub, dst)
@@ -2110,17 +2120,7 @@ def _create_quick_snapshot_locked(
 
         try:
             if src.suffix == ".db":
-                if not _snapshot_db(src, dst):
-                    failed_dbs.append(rel)
-                    print(
-                        f"  ⚠ Snapshot: SQLite safe copy FAILED for {rel} "
-                        f"— file may be locked or corrupted"
-                    )
-                    if is_zeroed_sqlite_file(src):
-                        print(
-                            f"  ⚠ Snapshot: {rel} looks ZEROED "
-                            f"(no SQLite header; {src.stat().st_size} bytes)"
-                        )
+                if not _snapshot_named(src, dst, rel, failed_dbs):
                     continue
             else:
                 shutil.copy2(src, dst)
@@ -2359,8 +2359,8 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
             if _restore_snapshot_entry(rel, src, dst):
                 restored += 1
                 state_restored = state_restored or rel == "state.db"
-            elif rel == "auth.json":
-                auth_restore_failed = True
+            elif rel == "auth.json" or Path(rel).name in ("kanban.db", "kanban-archive.db"):
+                auth_restore_failed = True   # a board or its comment archive that was not put back is an incomplete restore
         session_files, sessions_failed = restore_session_files(meta, _entry_paths, home, state_restored=state_restored)
         restored += session_files
 

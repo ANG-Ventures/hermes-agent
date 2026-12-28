@@ -41,6 +41,12 @@ def _records_setup(p: argparse.ArgumentParser) -> None:
     setup_parser(p)
 
 
+def _comment_archive_setup(p: argparse.ArgumentParser) -> None:
+    from hermes_cli.kanban_comment_archive import setup_parser
+
+    setup_parser(p)
+
+
 def _add_arguments(p: argparse.ArgumentParser, args) -> None:
     for flags, kw in args:
         if flags == "__group__":
@@ -1250,6 +1256,9 @@ _SPECS = [
     ], help="Operator-only: release ONE text the secret redactor refuses by mistake, for its exact current bytes (an edit "
             "voids it). A text holding a value a secret store knows is refused. Needs KANBAN_OPERATOR_TOKEN"),
     _cmd("records", setup=_records_setup, help="Typed card records: link a PR to its card (config records.<name>)"),
+    _cmd("comment-archive", setup=_comment_archive_setup,
+         help="Linear backend: move the comments of old closed cards that Linear does not hold to kanban-archive.db, or "
+              "restore them"),
     _cmd("session-closeout", [
         _arg("session_ids", nargs="+", metavar="SESSION_ID",
              help="Session id(s) whose cards (tasks.session_id) are closed out; pass every id of the chat lineage"),
