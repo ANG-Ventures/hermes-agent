@@ -76,6 +76,7 @@ def test_automatic_wake_dispatch_to_executor(monkeypatch, tmp_path, scenario):
             state = wake.BoomerangWakeState(tmp_path / "claims.json")
             monkeypatch.setattr(wake, "state_path", lambda: state.path)
             monkeypatch.setattr(wake, "_INFLIGHT", {})
+            monkeypatch.setattr(wake.wake_queue.QUEUE, "restored", True)   # past the first notifier tick
             # Only wait duration is shortened; real busy/cold resolver and snapshot remain.
             # t_8e5ac5a5 (#793): the busy-parent wait is a hard bound and no cut starts past it, so
             # wait_s=0 fails a busy parent before its cut. snapshot-timeout keeps 1 s (< the 2 s

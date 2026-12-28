@@ -2289,9 +2289,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "templates_roots": [],
     },
     # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
-    # prs, reviews, run_workers: the board owner's (root) config.yaml; shadow writes rows; on: a failed row also fails the write.
+    # prs, reviews, run_workers: the board owner's (root) config.yaml. off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does.
     # delegation_units, executions: each profile's own; executions is read once per process (a change waits for a restart).
-    "records": {"prs": "off", "reviews": "off", "run_workers": "off", "delegation_units": "off", "executions": "off"},
+    "records": {"prs": "off", "reviews": "off", "run_workers": "off", "conversations": "off", "delegation_units": "off", "executions": "off"},  # conversations: the root config.yaml too, rows in gateway/conversations.db
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
@@ -2416,10 +2416,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
         # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
         "orchestrator_profile": "",
-        # The "Orchestrator mode" block of the worker prompt goes only to a card that decomposes: assigned to
-        # orchestrator_profile, loading skill kanban-orchestrator, or saying decompose / decomposition in its
-        # title or body. Read from the root config at spawn. false = every worker gets the block.
-        "orchestrator_guidance_gate": True,
+        # Both from the root config, at spawn. The "Orchestrator mode" block of the worker prompt goes only to a card that decomposes:
+        # assigned to orchestrator_profile, loading skill kanban-orchestrator, or saying decompose / decomposition; false = to every
+        # worker. closed_loadout: the card line `loadout: closed` gives a cut-down start (kanban_worker_loadout.py); false = ignored.
+        "orchestrator_guidance_gate": True, "closed_loadout": True,
         # Assignee when the orchestrator can't match one to an installed profile; "" = default
         # profile. A task never ends up with assignee=None.
         "default_assignee": "",

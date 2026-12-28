@@ -128,6 +128,14 @@ Post `questions`: each has `question`, `choices`, `irreversible` and `prefix` (`
 CardAdapter.send_ask(chat_id: str, questions: list[dict], *, source: SessionSource, session_key: str, metadata: Optional[dict[str, Any]] = None) -> SendResult
 ```
 
+### CardAdapter.chat_link [#card-adapter-chat-link]
+
+A web link that opens the chat, `""` where the platform has none.
+
+```python
+CardAdapter.chat_link(chat_id: str) -> str
+```
+
 ### CardAdapter.asks_have_buttons [#card-adapter-asks-have-buttons]
 
 Whether `send_ask` posts buttons that stay live, so a question answered in words must be closed.
@@ -480,6 +488,14 @@ Post `questions`: each has `question`, `choices`, `irreversible` and `prefix` (`
 
 ```python
 PluginAdapter.send_ask(chat_id: str, questions: list[dict], *, source: SessionSource, session_key: str, metadata: Optional[dict[str, Any]] = None) -> SendResult
+```
+
+### PluginAdapter.chat_link [#plugin-adapter-chat-link]
+
+A web link that opens the chat, `""` where the platform has none.
+
+```python
+PluginAdapter.chat_link(chat_id: str) -> str
 ```
 
 ### PluginAdapter.asks_have_buttons [#plugin-adapter-asks-have-buttons]

@@ -52,6 +52,8 @@ KANBAN_OWNER_PID_PENDING = "pending"
 # "1" / "0": whether the worker's card decomposes into child cards (prompt_builder.kanban_guidance). Not an
 # identity key: it is read only after owned_kanban_task() and every spawn resets it.
 KANBAN_DECOMPOSES_ENV = "HERMES_KANBAN_DECOMPOSES"
+# "closed" on a worker started cut down (hermes_cli.kanban_worker_loadout). Reset at every spawn, read by closed_worker().
+KANBAN_LOADOUT_ENV = "HERMES_KANBAN_LOADOUT"
 
 KANBAN_ENV_KEYS: tuple[str, ...] = (
     "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK",
@@ -419,6 +421,11 @@ def owned_kanban_task() -> str:
     outcomes) goes through this one helper."""
     return _answer(lambda: (os.environ.get("HERMES_KANBAN_TASK") or "").strip() if _flags_say_worker() else "",
                    _execution_card)
+
+
+def closed_worker() -> bool:
+    """Whether this process is a worker started cut down: its prompt holds no built-in memory and no auto-loaded skill."""
+    return bool(owned_kanban_task()) and os.environ.get(KANBAN_LOADOUT_ENV) == "closed"
 
 
 def is_delegated_child_process_context() -> bool:

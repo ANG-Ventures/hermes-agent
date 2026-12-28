@@ -65,6 +65,8 @@ PRIORITY_REL = Path("fleet") / "admission-priority.json"
 # Every priority_mode priority_from_doc accepts. scripts/lib/priority_view.py MODE_TEXT describes each one;
 # scripts/tests/test_priority_view.py fails when a mode is added here without a description (t_8b071574).
 PRIORITY_MODES = ("spawn-only", "fcfs", "classes")
+#: t_e25aa78b, the off switch: while this file exists worker_order reads fcfs, whatever the priority file says.
+WORKER_ORDER_OFF_REL = Path("state") / "worker-loop-resources.off"
 DEMAND_REL = Path("var") / "placement" / "demand"
 DEFAULT_MAX_AGE_S = 120.0
 # t_2a7a47d6: door units whose id starts with one of these are NOT interchangeable with their workload's other units
@@ -157,6 +159,7 @@ def priority_from_doc(doc: Mapping) -> admission.Priority:
         "verdict_trust_cpu": lambda v: _num(v) and v >= 0,
         "asap_max_units_per_host": lambda v: type(v) is int and 0 <= v <= 64,
         "preempt_budget_per_tick": lambda v: type(v) is int and 0 <= v <= 64,
+        "worker_order": lambda v: v in admission.WORKER_ORDERS,
     }
     for name, check in checks.items():
         value = doc.get(name, getattr(defaults, name))
@@ -179,7 +182,10 @@ def priority_from_doc(doc: Mapping) -> admission.Priority:
 
 def load_priority(path=None, root=None) -> admission.Priority:
     p = Path(path) if path is not None else _root(root) / PRIORITY_REL
-    return priority_from_doc(_read_policy(p))
+    priority = priority_from_doc(_read_policy(p))
+    if priority.worker_order != "fcfs" and (_root(root) / WORKER_ORDER_OFF_REL).exists():
+        return dataclasses.replace(priority, worker_order="fcfs")
+    return priority
 
 
 def priority_document(*, root=None) -> dict:
@@ -792,6 +798,12 @@ def make_dirs_durable(directory, *, mode=0o777, through=None) -> None:
         pass
 
 
+#: FAB-A4 (t_18383832): allocd sets this to its role fence, as placement.LOCKED_CHECK. It runs with the writer lock
+#: held, before the caller's write, and again in _replace immediately before a file is replaced, and raises to refuse
+#: it. None in every other program.
+LOCKED_CHECK = None
+
+
 @contextlib.contextmanager
 def _writer(root=None, timeout_s=None, *, directory=None):
     if fcntl is None:  # native Windows: refuse, never write the demand store without the writer flock
@@ -818,6 +830,8 @@ def _writer(root=None, timeout_s=None, *, directory=None):
                                     time.sleep(0.01)
                     t_held = time.monotonic()
                     try:
+                        if LOCKED_CHECK is not None:
+                            LOCKED_CHECK()
                         yield directory
                         directory.validate()
                     finally:
@@ -836,6 +850,8 @@ def _writer(root=None, timeout_s=None, *, directory=None):
 def _replace(path, doc):
     with _stage("store_serialize"):
         data = json.dumps(doc, sort_keys=True, allow_nan=False)
+    if LOCKED_CHECK is not None:
+        LOCKED_CHECK()
     if isinstance(path, RootFile):
         path.parent.replace(path.name, data)
         return

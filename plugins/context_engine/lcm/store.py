@@ -24,6 +24,7 @@ from .db_bootstrap import (
     add_column_if_missing,
     configure_connection,
     ensure_external_content_fts,
+    integrity_flagged,
     is_migration_step_complete,
     mark_migration_step_complete,
     refuse_schema_version_too_new,
@@ -1471,18 +1472,8 @@ class MessageStore:
 
     @_open_conn
     def _message_fts_flagged(self) -> bool:
-        """True while a background scan's integrity-failed flag is set for
-        ``messages_fts``. Read-only; no metadata table means no flag."""
-        from .db_bootstrap import _integrity_failed_key
-
-        try:
-            row = self._conn.execute(
-                "SELECT value FROM metadata WHERE key = ?",
-                (_integrity_failed_key(build_message_fts_spec()),),
-            ).fetchone()
-        except sqlite3.Error:
-            return False
-        return bool(row and row[0])
+        assert self._conn is not None  # _open_conn
+        return integrity_flagged(self._conn, build_message_fts_spec())
 
     @_open_conn
     def search(self, query: str, session_id: str | None = None,
@@ -1746,6 +1737,8 @@ class MessageStore:
         if not terms:
             return []
         fetch_limit = compute_search_fetch_limit(limit, terms, phrases)
+        # Fork: with encryption on, `content` is ciphertext; `search_content` is the redacted text the index holds.
+        text = "search_content" if self._cipher.enabled else "content"
 
         where: list[str] = ["superseded_by IS NULL"]
         args: list[Any] = []
@@ -1771,7 +1764,7 @@ class MessageStore:
             args.append(time_to)
         like_clauses = []
         for term in terms:
-            like_clauses.append("content LIKE ? ESCAPE '\\'")
+            like_clauses.append(f"{text} LIKE ? ESCAPE '\\'")
             args.append(f"%{escape_like(term)}%")
         where.append("(" + " OR ".join(like_clauses) + ")")
         fetch_limit = compute_like_fallback_fetch_limit(limit, terms, phrases)
@@ -1785,7 +1778,7 @@ class MessageStore:
 
         def count_expr(term: str) -> tuple[str, list[Any]]:
             return (
-                "((LENGTH(LOWER(content)) - LENGTH(REPLACE(LOWER(content), LOWER(?), ''))) "
+                f"((LENGTH(LOWER({text})) - LENGTH(REPLACE(LOWER({text}), LOWER(?), ''))) "
                 "/ NULLIF(LENGTH(?), 0))",
                 [term, term],
             )
@@ -1793,11 +1786,9 @@ class MessageStore:
         if normalized_sort == "recency":
             role_bias = "CASE role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
 
-            # Fork: score against search_content (plaintext index column), NOT
-            # content — with encryption enabled content is ciphertext.
             def count_expr(term: str) -> tuple[str, list[Any]]:
                 return (
-                    "((LENGTH(LOWER(content)) - LENGTH(REPLACE(LOWER(content), LOWER(?), ''))) "
+                    f"((LENGTH(LOWER({text})) - LENGTH(REPLACE(LOWER({text}), LOWER(?), ''))) "
                     "/ NULLIF(LENGTH(?), 0))",
                     [term, term],
                 )
@@ -1805,7 +1796,7 @@ class MessageStore:
             score_exprs: list[str] = []
             for term in terms:
                 if collapse_risky_repeats:
-                    score_exprs.append("CASE WHEN content LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END")
+                    score_exprs.append(f"CASE WHEN {text} LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END")
                     order_args.append(f"%{escape_like(term)}%")
                 else:
                     expr, expr_args = count_expr(term)
@@ -1838,7 +1829,7 @@ class MessageStore:
             if phrases:
                 phrase_hit_exprs: list[str] = []
                 for phrase in phrases:
-                    phrase_hit_exprs.append("CASE WHEN INSTR(LOWER(content), LOWER(?)) > 0 THEN 1 ELSE 0 END")
+                    phrase_hit_exprs.append(f"CASE WHEN INSTR(LOWER({text}), LOWER(?)) > 0 THEN 1 ELSE 0 END")
                     directness_args.append(phrase)
                 phrase_hit_expr = " + ".join(phrase_hit_exprs) if phrase_hit_exprs else "0"
                 non_phrase_terms = [term for term in terms if term.strip().lower() not in normalized_phrases]
@@ -1864,9 +1855,7 @@ class MessageStore:
         def add_rows(rows: list[sqlite3.Row]) -> None:
             for row in rows:
                 result = self._row_to_dict(row)
-                # Score on the decrypted content (_row_to_dict already ran the
-                # cipher), so this works for plain AND encrypted stores.
-                content = result.get("content") or ""
+                content = row[_MESSAGE_SELECT_COLUMN_COUNT] or ""
                 score = sum(
                     min(count_term_matches(content, term), 1) if collapse_risky_repeats else count_term_matches(content, term)
                     for term in terms
@@ -1888,7 +1877,7 @@ class MessageStore:
                 if batch_limit <= 0:
                     break
                 rows = self._conn.execute(
-                    f"""SELECT {_MESSAGE_SELECT_COLUMNS}, search_content
+                    f"""SELECT {_MESSAGE_SELECT_COLUMNS}, {text}
                         FROM messages
                         WHERE {' AND '.join(where)}
                         {order_by}
@@ -1905,7 +1894,7 @@ class MessageStore:
                     boundary_role_bias = _message_role_bias(rows[-1][3])
                     while True:
                         tie_rows = self._conn.execute(
-                            f"""SELECT {_MESSAGE_SELECT_COLUMNS}, search_content
+                            f"""SELECT {_MESSAGE_SELECT_COLUMNS}, {text}
                                 FROM messages
                                 WHERE {' AND '.join(where)}
                                 {order_by}
@@ -1932,13 +1921,11 @@ class MessageStore:
             # Apply the same coarse score/directness ordering before the hard
             # candidate cap that Python uses below; otherwise a recent-biased
             # window can exclude older but materially better relevance matches.
-            # Fork: score against search_content (plaintext index), not content
-            # (ciphertext under encryption).
             score_exprs: list[str] = []
             order_args = []
             for term in terms:
                 if collapse_risky_repeats:
-                    score_exprs.append("CASE WHEN content LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END")
+                    score_exprs.append(f"CASE WHEN {text} LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END")
                     order_args.append(f"%{escape_like(term)}%")
                 else:
                     expr, expr_args = count_expr(term)
@@ -1946,7 +1933,7 @@ class MessageStore:
                     order_args.extend(expr_args)
             score_expr = " + ".join(score_exprs) if score_exprs else "0"
             exact_query = (query or "").strip()
-            exact_expr = "CASE WHEN LOWER(content) = LOWER(?) THEN 1 ELSE 0 END" if exact_query else "0"
+            exact_expr = f"CASE WHEN LOWER({text}) = LOWER(?) THEN 1 ELSE 0 END" if exact_query else "0"
             exact_args: list[Any] = [exact_query] if exact_query else []
             directness_expr = "0.0 + 0"
 
@@ -1967,7 +1954,7 @@ class MessageStore:
             while offset < candidate_cap:
                 batch_limit = min(fetch_limit, candidate_cap - offset)
                 rows = self._conn.execute(
-                    f"""SELECT {_MESSAGE_SELECT_COLUMNS}
+                    f"""SELECT {_MESSAGE_SELECT_COLUMNS}, {text}
                         FROM messages
                         WHERE {' AND '.join(where)}
                         {order_by}
