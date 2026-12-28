@@ -13,6 +13,7 @@ from persistence.conversation.sessions import NewSession
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.dag import SummaryNode
 from plugins.context_engine.lcm.engine import LCMEngine
+from plugins.context_engine.lcm.externalize import externalize_ingest_payload, maybe_externalize_tool_output
 from plugins.context_engine.lcm.tools import lcm_expand, lcm_grep
 from hermes_cli import sessions_cmd
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
@@ -105,6 +106,86 @@ def test_an_agent_still_open_on_the_deleted_chat_does_not_write_it_back(chats):
     chats.engine.on_session_end("open", live)
 
     assert chats.found("osprey") == []
+
+
+@pytest.fixture
+def open_by_id(chats):
+    """An agent that tells rows apart by the host's message id, bound to the host's session store like every agent."""
+    engine = LCMEngine(config=LCMConfig(replay_identity="uid"), hermes_home=str(get_hermes_home()))
+    engine.bind_session_state(None, "open", persistence=chats.store)
+    engine.on_session_start("open", platform="cli", context_length=200_000)
+    yield engine
+    engine.shutdown()
+
+
+SAVED = [{"role": "user", "content": "the osprey note", "message_uid": "a" * 32},
+         {"role": "assistant", "content": "osprey noted", "message_uid": "b" * 32}]
+
+
+@pytest.mark.parametrize("stored_before", [True, False])
+def test_an_agent_that_goes_by_message_id_does_not_write_a_deleted_chat_back(chats, open_by_id, stored_before):
+    chats.store.sessions.create(NewSession(session_id="open", source="cli"))
+    if stored_before:
+        open_by_id.ingest(SAVED)
+        assert chats.found("osprey") == ["open", "open"]
+    assert sessions_cmd._delete(chats.store, "open")
+    open_by_id.on_session_end("open", SAVED)
+    assert chats.found("osprey") == []
+
+
+def test_a_late_end_of_a_deleted_chat_does_not_write_it_back(chats, open_by_id):
+    """The engine has moved on to another chat, so the end takes the path that appends what the store lacks."""
+    open_by_id._append_off_current_session_end_suffix("open", SAVED, source="cli", conversation_id="c")
+    assert chats.found("osprey") == []
+
+
+def test_the_end_of_a_living_chat_stores_its_last_messages(chats, open_by_id):
+    chats.store.sessions.create(NewSession(session_id="open", source="cli"))
+    open_by_id.on_session_end("open", SAVED)
+    assert chats.found("osprey") == ["open", "open"]
+
+
+@pytest.mark.parametrize("never_saved", [True, False])
+def test_messages_are_kept_unless_the_chat_is_known_to_be_deleted(chats, open_by_id, monkeypatch, never_saved):
+    """No row in the session store proves nothing for a chat the host never saved, and a failed read proves nothing."""
+    live = [{k: v for k, v in row.items() if k != "message_uid"} for row in SAVED] if never_saved else SAVED
+    if not never_saved:
+        monkeypatch.setattr(open_by_id, "_persistence", object())  # any read through it raises
+    open_by_id.on_session_end("open", live)
+    assert chats.found("osprey") == ["open", "open"]
+
+
+def test_a_deleted_chat_takes_its_saved_tool_outputs_with_it(chats):
+    home = str(get_hermes_home())
+    config = LCMConfig(large_output_externalization_enabled=True, large_output_externalization_threshold_chars=10)
+    for session_id in ("gone", "kept"):
+        chats.say(session_id, "text")
+        assert maybe_externalize_tool_output("the dipper output " * 9, tool_call_id="c", session_id=session_id,
+                                             config=config, hermes_home=home)
+        assert externalize_ingest_payload("the dipper paste", session_id=session_id, config=config, hermes_home=home)
+    folder = get_hermes_home() / "lcm-large-outputs"
+    (folder / "broken.json").write_bytes(b"\xff{")
+
+    assert sessions_cmd._delete(chats.store, "gone")
+
+    left = sorted(folder.iterdir())
+    assert folder / "broken.json" in left and len(left) == 3
+    assert {json.loads(path.read_text(encoding="utf-8"))["session_id"] for path in left if path.name != "broken.json"} == {"kept"}
+
+
+def test_an_agent_of_another_profile_never_uses_this_process_s_database_override(chats, monkeypatch, tmp_path):
+    launch, staff = get_hermes_home(), get_hermes_home() / "profiles" / "staff"
+    staff.mkdir(parents=True)
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(tmp_path / "moved.db"))
+    theirs = LCMEngine(config=LCMConfig.from_env(), hermes_home=str(staff))
+    ours = LCMEngine(config=LCMConfig.from_env(), hermes_home=str(launch))
+    assert (theirs._store.db_path, ours._store.db_path) == (staff / "lcm.db", tmp_path / "moved.db")
+    assert theirs.get_runtime_identity()["database_path_source"] == "hermes_home"
+    for home, path in ((staff, staff / "lcm.db"), (launch, tmp_path / "moved.db")):  # one engine, reused
+        ours.on_session_start("s", platform="cli", context_length=200_000, hermes_home=str(home))
+        assert ours._store.db_path == path
+    theirs.shutdown()
+    ours.shutdown()
 
 
 @pytest.mark.parametrize("already_bound", [False, True])

@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any, BinaryIO, Dict
 
@@ -930,6 +931,24 @@ def reassign_externalized_payloads(
             continue
         moved += 1
     return moved
+
+
+def remove_externalized_payloads(session_ids: Collection[str], *, config, hermes_home: str = "") -> int:
+    """Delete the payload files of these sessions. Only the session named in a file can open it (``lcm_describe``,
+    ``lcm_expand``), so no other chat loses anything. Reads the head of every file in the folder."""
+    storage_dir = get_large_output_storage_dir(config, hermes_home=hermes_home, create=False)
+    removed = 0
+    for path in storage_dir.glob("*.json"):
+        try:
+            with path.open("rb") as handle:
+                _text, fields, _content_seen, _truncated = _read_externalized_payload_metadata_prefix_from_handle(
+                    handle, max_read_bytes=_EXTERNALIZED_SEARCH_HEADER_BYTES)
+            if fields.get("session_id") in session_ids:
+                path.unlink()
+                removed += 1
+        except (OSError, ValueError) as exc:
+            logger.warning("LCM payload file %s was not checked or not removed: %s", path.name, exc)
+    return removed
 
 
 def find_externalized_payload_for_message(

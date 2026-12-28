@@ -312,29 +312,28 @@ def _pre_llm_context(active_engine, recall_policy: str, payload: dict) -> dict:
 
 def forget_sessions(session_ids, hermes_home: str) -> None:
     """Remove deleted chats from this home's ``lcm.db``: their messages, and the summary nodes that hold only them.
+    Their files under ``lcm-large-outputs/`` go too.
 
     The host calls it after a chat delete commits, also in a process that never built an engine (``hermes sessions
     delete``), so it opens an engine of its own and closes it. ``register()`` is not run: it would replace the
     process's per-turn ingest hook.
     """
-    from hermes_constants import get_routing_process_hermes_home, hermes_home_key
-
     from .command import _delete_clean_candidates_atomically
     from .config import LCMConfig
     from .engine import LCMEngine
+    from .externalize import remove_externalized_payloads
 
     config = LCMConfig.from_env()
-    if hermes_home_key(hermes_home) != hermes_home_key(get_routing_process_hermes_home()):
-        config.database_path = ""  # LCM_DATABASE_PATH is the launch profile's: another profile's delete stays out of it
-    if not Path(config.database_path or Path(hermes_home) / "lcm.db").exists():
+    if not Path(config.database_path_for(hermes_home) or Path(hermes_home) / "lcm.db").exists():
         return
     engine = LCMEngine(config=config, hermes_home=hermes_home)
     try:
         counts = _delete_clean_candidates_atomically(engine, set(session_ids), keep_shared=True)
     finally:
         engine.shutdown()
-    logger.info("LCM forgot %d deleted session(s): %d message(s), %d summary node(s)",
-                len(session_ids), counts["messages_deleted"], counts["nodes_deleted"])
+    files = remove_externalized_payloads(set(session_ids), config=config, hermes_home=hermes_home)
+    logger.info("LCM forgot %d deleted session(s): %d message(s), %d summary node(s), %d payload file(s)",
+                len(session_ids), counts["messages_deleted"], counts["nodes_deleted"], files)
 
 
 def register(ctx):
