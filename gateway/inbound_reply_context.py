@@ -113,3 +113,13 @@ def with_reply_pointer(event: Any, source: Any, message_text: str) -> str:
         str(event.reply_to_text), own_message=bool(getattr(event, "reply_to_is_own_message", False)),
         replied_to=(source.platform, source.chat_id, event.reply_to_message_id))
     return f"{pointer}\n\n{message_text}"
+
+
+def steer_body(event: Any, source: Any, text: str) -> str:
+    """The words of a mid-turn steer, as they go under its origin envelope: behind the reply pointer, and through
+    the inbound card mask, which only turn-opening messages pass otherwise (agent/turn_context.py). An origin
+    envelope the sender pasted is defused; a leftover steer's own is real, and redelivery reads it."""
+    from agent.redact_cards import mask_user_message_content
+    if not getattr(event, "_leftover_steer", False):
+        text = defuse_steer_origin(text)
+    return mask_user_message_content(with_reply_pointer(event, source, text))

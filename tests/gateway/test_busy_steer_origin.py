@@ -129,3 +129,14 @@ def test_a_steer_follows_the_inbound_card_mask_like_a_turn_opening_message(mask_
         _, body, _ = _steered(reply_to_message_id="1586", reply_to_text=f"pay with {VISA}")
     assert (VISA in body) is not mask_on
     assert body.endswith(f'{VISA[-4:]}"]\n\nfix this')
+
+
+def test_a_leftover_steer_steered_again_keeps_the_ids_it_already_carries():
+    """Its text holds the gateway's own envelope: rewording that would replay an answered message after a restart."""
+    from session_rules.fork_markers import steer_origin_names
+
+    runner = GatewayRunner(config=GatewayConfig())
+    source = SessionSource(platform=Platform.DISCORD, chat_id="1571", chat_type="dm", user_id="7")
+    first = runner._steer_text_with_origin("one", MessageEvent(text="one", source=source, message_id="1587"))
+    leftover = GatewayRunner._leftover_steer_event(first, {}, source, None)
+    assert steer_origin_names(runner._steer_text_with_origin(leftover.text, leftover), "1587")

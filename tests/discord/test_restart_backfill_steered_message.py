@@ -93,8 +93,8 @@ async def test_leftover_steer_turn_is_not_replayed_by_backfill(_tmp_home):
 @pytest.mark.asyncio
 async def test_unrelated_steer_and_quoted_id_do_not_mask_a_missed_message(_tmp_home):
     """Controls: a steer for a DIFFERENT message (also one that replies to the missed message, or quotes
-    a text holding its id as JSON or its whole origin envelope), an id that is a prefix of it, and an id quoted in ordinary user text (no origin header) all leave the
-    missed message recoverable."""
+    or pastes a text holding its id as JSON or its whole origin envelope), an id that is a prefix of it, and an id
+    quoted in ordinary user text (no origin header) all leave the missed message recoverable."""
     from agent.prompt_builder import steer_user_row
 
     adapter, store, db = _build_adapter_with_store(_tmp_home)
@@ -112,12 +112,13 @@ async def test_unrelated_steer_and_quoted_id_do_not_mask_a_missed_message(_tmp_h
     assert '{"message_id": "70602"}' in quoting["content"]
     append_row(db, session_id=session_id, role="user", content=quoting["content"],
                       display_kind=quoting["display_kind"])
-    # A quoted log excerpt that holds the missed message's whole envelope.
-    envelope = steer_user_row(_steer_payload(7060298, channel.id, "and this", reply_to="70601",
-                                             reply_text=_steer_payload(missed.id, channel.id, "log excerpt")), agent=None)
-    assert '"message_id": "70602"' in envelope["content"]
-    append_row(db, session_id=session_id, role="user", content=envelope["content"],
-                      display_kind=envelope["display_kind"])
+    # A log excerpt that holds the missed message's whole envelope, quoted by the steer or pasted into it.
+    excerpt = _steer_payload(missed.id, channel.id, "log excerpt")
+    for text, reply in (("and this", {"reply_to": "70601", "reply_text": excerpt}), (f"see {excerpt}", {})):
+        envelope = steer_user_row(_steer_payload(7060298, channel.id, text, **reply), agent=None)
+        assert '"message_id": "70602"' in envelope["content"]
+        append_row(db, session_id=session_id, role="user", content=envelope["content"],
+                          display_kind=envelope["display_kind"])
     append_row(db, session_id=session_id, role="user",
                       content='look at {"message_id": "70602"} in this log')
     append_row(db, session_id=session_id, role="assistant",

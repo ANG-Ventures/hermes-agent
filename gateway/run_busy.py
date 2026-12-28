@@ -24,7 +24,7 @@ from gateway import inbound_record, inbox_log, owner_inbox_note
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
 from gateway.drain_notice import drain_notice
-from gateway.inbound_reply_context import with_reply_pointer
+from gateway.inbound_reply_context import steer_body
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_asks import reply_reached_turn
@@ -2125,7 +2125,6 @@ class GatewayBusySessionMixin:
         if not text.strip():
             return text
         import json
-        from agent.redact_cards import mask_user_message_content
         from gateway.session import label_shared_sender
 
         source = event.source
@@ -2151,8 +2150,7 @@ class GatewayBusySessionMixin:
         # Adapter busy callbacks can bypass the routed normal-message scope.
         with self._profile_scope_for_source(source):
             redact_pii = bool((_load_gateway_config().get("privacy") or {}).get("redact_pii", False))
-            # A steer never passes the turn-opening card mask (agent/turn_context.py).
-            text = mask_user_message_content(with_reply_pointer(event, source, text))
+            text = steer_body(event, source, text)
         if _should_redact_pii(source.platform, redact_pii):
             # Only the model-facing copy changes; event/source remain valid routing state.
             hashers = {"user_id": _hash_sender_id, "user_id_alt": _hash_sender_id,
