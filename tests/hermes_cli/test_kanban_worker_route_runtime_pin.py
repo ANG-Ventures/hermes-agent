@@ -85,7 +85,7 @@ def _failover(agent, reason):
 
     from agent.chat_completion_helpers import try_activate_fallback
 
-    client = SimpleNamespace(api_key="fb-key", base_url="https://api.anthropic.com",
+    client = SimpleNamespace(api_key="fb-key", base_url="http://127.0.0.1:18811/v1",
                              _custom_headers={})
     with patch("agent.auxiliary_client.resolve_provider_client",
                return_value=(client, "claude-opus-5-5")), \
