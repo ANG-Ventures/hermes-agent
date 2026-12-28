@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,7 @@ from gateway.kanban_wake_disposition import AUTO, Disposition
 from gateway.session import SessionSource
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_notify as kbn
+from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from tests.waiting import async_wait_until
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
     _REAL_ALIVE, _REAL_RUN_ENTRY, HUMAN, _card, _claimed_entry, _claims, _config, _kill, _mechanical_card, _reconcile,
@@ -625,6 +627,73 @@ def test_the_route_of_a_waiting_wake_is_one_the_card_still_has(children):
     with kb.connect_closing() as conn:
         kb.set_task_session(conn, card, "operator:apollo")
     assert route(here) == there
+    with kb.connect_closing() as conn:   # the wake moves back: ``there`` keeps a notify-only subscription
+        kbn.add_notify_sub(conn, task_id=card, platform="discord", chat_id=here, thread_id="", delivery_mode="notify+wake",
+                           also=True, takeover=True)
+        assert {s["chat_id"]: s["delivery_mode"] for s in kbn.list_notify_subs(conn, card)} == {
+            here: "notify+wake", there: "notify"}
+    assert route(there) == here
+
+
+@pytest.mark.parametrize("path, stop, outcome", [
+    ("owner-wake", False, "dropped"), ("owner-wake", True, "dropped"), ("notifier", False, "acknowledge")])
+def test_an_owner_wake_whose_card_moved_to_a_worker_profile_reaches_nobody_there(executor, monkeypatch, path, stop, outcome):
+    """``kanban.wake_owner_profiles`` holds for the home the card has when its wake's turn comes."""
+    card, turns = _card(executor, title="card"), []
+    moved = executor["runner"].session_store.get_or_create_session(SessionSource(
+        platform=Platform.DISCORD, chat_id="1553876718639390764", chat_type="group", user_id=HUMAN, profile="worker"))
+    executor["action"] = "acknowledge"
+
+    async def deliver_turn(_runner, home, text, _cards):
+        turns.append(home.session_key)
+        return True
+
+    monkeypatch.setattr("gateway.kanban_owner_wake.deliver_turn", deliver_turn)
+
+    async def go():
+        await _wake(executor, executor["busy"], 100)
+        assert await ah.dispatch(
+            executor["runner"], board=None, task={"id": card, "title": "t"}, event_id=101, kind="mechanical_wake",
+            event_ts=0, disposition=Disposition(AUTO, "fork", 0, "mechanical_wake"), wake_text="job 7 failed",
+            home_sid=executor["group"].session_id, route={}, path=path)
+        with kb.connect_closing() as conn:
+            kb.set_task_session(conn, card, moved.session_key)
+        if stop:
+            _config(False)
+        await _drain(executor)
+
+    asyncio.run(go())
+    assert _claims()[ah.claim_key(None, card, 101)]["outcome"] == outcome
+    assert turns == [] and len(executor["children_run"]) == (outcome == "acknowledge")
+    if outcome == "dropped":
+        [body] = _comments(card)
+        assert "'worker' is not an operator profile" in body and "job 7 failed" in body
+
+
+@pytest.mark.parametrize("row, kind", [("blocked_assess", "blocked"), ("crash_first_occurrence", "crashed")])
+def test_a_wake_the_stop_surfaced_reaches_its_owner_past_a_newer_assignee_comment(executor, row, kind):
+    """No child ran, so there is no finding that could be stale: the owner has seen nothing of this wake yet."""
+    card = _card(executor, title="card")
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, card, "review_requested", {"summary": "handed back"})
+        kb._append_event(conn, card, kind, {})
+        conn.execute("UPDATE task_events SET created_at = created_at - 60 WHERE task_id = ?", (card,))
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", ("blocked" if kind == "blocked" else "ready", card))
+        event_id = conn.execute("SELECT MAX(id) FROM task_events").fetchone()[0]
+
+    async def go():
+        await _wake(executor, executor["busy"], 100)
+        await _wake(executor, card, event_id, row=row, kind=kind, text="which region?")
+        _config(False)
+        with kb.connect_closing() as conn:
+            kb.add_comment(conn, card, "worker", "still waiting for the region")
+        await _drain(executor)
+
+    asyncio.run(go())
+    [turn] = executor["adapter"].handled
+    assert "which region?" in turn.text and executor["children_run"] == []
+    assert fresh.filter_event(turn) is False
+    assert _claims()[ah.claim_key(None, card, event_id)]["outcome"] == "owner_review"
 
 
 def _comments(tid):
@@ -897,6 +966,184 @@ def test_a_damaged_state_file_that_cannot_be_moved_is_not_overwritten(children, 
     with pytest.raises(PermissionError):
         state.bump_retry("t_1")
     assert state.path.read_bytes() == b"{"
+
+
+def test_a_state_file_that_cannot_be_read_is_not_taken_for_an_empty_one(children, monkeypatch):
+    state = ah.BoomerangWakeState()
+    state.claim("k", {"key": "k", "task_id": "t_1", "state": ah.STATE_CLAIMED, "queued_at": 1.0})
+    before, read = state.path.read_bytes(), Path.read_bytes
+
+    def unreadable(path):
+        if path == state.path:
+            raise OSError(5, "Input/output error")
+        return read(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", unreadable)
+        with pytest.raises(OSError):
+            state.bump_retry("t_2")
+    assert state.path.read_bytes() == before
+
+
+def test_an_unreadable_state_file_stops_no_owner_wake_and_is_paged_once(children, monkeypatch):
+    """Cards without boomerang wake have nothing in that file, and their owner's turn is their only wake."""
+    state, pages, read = ah.BoomerangWakeState(), [], Path.read_bytes
+    state.claim("k", {"key": "k", "task_id": "t_1", "state": ah.STATE_CLAIMED, "queued_at": 1.0})
+    before = state.path.read_bytes()
+    monkeypatch.setattr("gateway.shutdown_forensics.start_page", lambda *a: pages.append(a) or True)
+    cards = [_card(children, title=f"q{i}", auto=False) for i in range(2)]
+    for tid in cards:
+        with kb.connect_closing() as conn, kb.write_txn(conn):
+            kb._append_event(conn, tid, "blocked", {"reason": "which region?", "kind": "needs_input"})
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))
+
+    def unreadable(path):
+        if path == state.path:
+            raise PermissionError(13, "Permission denied")
+        return read(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", unreadable)
+        for _ in range(3):
+            _tick(children)
+    assert [sum(tid in turn.text for turn in children["adapter"].handled) for tid in cards] == [1, 1]
+    [(producer, key, _text)] = pages
+    assert producer == wq._PAGER and "unreadable" in key
+    assert state.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_a_child_that_meets_the_stop_wakes_only_a_home_the_gateway_allows(executor, monkeypatch, tmp_path, allowed):
+    """The child asks from inside its home's profile scope; the gateway's own ``wake_owner_profiles`` decides."""
+    card, turns = _card(executor, title="card"), []
+    moved = executor["runner"].session_store.get_or_create_session(SessionSource(
+        platform=Platform.DISCORD, chat_id="1553876718639390764", chat_type="group", user_id=HUMAN, profile="worker"))
+
+    async def deliver_turn(_runner, home, _text, _cards):
+        turns.append(home.session_key)
+        return True
+
+    monkeypatch.setattr("gateway.kanban_owner_wake.deliver_turn", deliver_turn)
+    ours, theirs = (["default", "worker"], ["default"]) if allowed else (["default"], ["default", "worker"])
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"kanban": {"wake_owner_profiles": ours}}))
+    (tmp_path / "worker").mkdir()
+    (tmp_path / "worker" / "config.yaml").write_text(json.dumps({"kanban": {"wake_owner_profiles": theirs}}))
+    key, state = ah.claim_key(None, card, 101), ah.BoomerangWakeState()
+    entry = {"key": key, "board": None, "task_id": card, "event_id": 101, "kind": "mechanical_wake", "row": "mechanical_wake",
+             "state": ah.STATE_CLAIMED, "delegation_id": "del-x", "wake_text": "job 7 failed", "route": {},
+             "home_sid": executor["group"].session_id, "path": "owner-wake", "claimed_at": time.time()}
+    state.claim(key, entry)
+    with kb.connect_closing() as conn:
+        kb.set_task_session(conn, card, moved.session_key)
+    token = set_hermes_home_override(tmp_path / "worker")
+    try:
+        asyncio.run(wq.stopped(executor["runner"], entry, state, retry=False))
+    finally:
+        reset_hermes_home_override(token)
+    assert turns == ([moved.session_key] if allowed else [])
+    assert ah.BoomerangWakeState().get_claim(key)["outcome"] == ("owner_review" if allowed else "dropped")
+    assert len(_comments(card)) == (not allowed)
+
+
+def test_a_surfaced_wake_asks_again_whether_its_home_is_allowed_at_every_attempt(executor, monkeypatch):
+    """The first attempt is not admitted; then the card moves to a worker's session."""
+    card, turns = _card(executor, title="card"), []
+    moved = executor["runner"].session_store.get_or_create_session(SessionSource(
+        platform=Platform.DISCORD, chat_id="1553876718639390764", chat_type="group", user_id=HUMAN, profile="worker"))
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, card, "blocked", {})
+        conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (card,))
+        event_id = conn.execute("SELECT MAX(id) FROM task_events").fetchone()[0]
+
+    async def deliver_turn(_runner, home, _text, _cards):
+        turns.append(home.session_key)
+        return False
+
+    monkeypatch.setattr("gateway.kanban_owner_wake.deliver_turn", deliver_turn)
+    state = ah.BoomerangWakeState()
+
+    async def go():
+        await _wake(executor, executor["busy"], 100)
+        assert await ah.dispatch(
+            executor["runner"], board=None, task={"id": card, "title": "t"}, event_id=event_id, kind="blocked", event_ts=0,
+            disposition=Disposition(AUTO, "fork", 0, "blocked_assess"), wake_text="which region?",
+            home_sid=executor["group"].session_id, route={}, path="owner-wake")
+        _config(False)
+        await _drain(executor)
+        assert turns == [executor["group"].session_key] and len(state.handbacks()) == 1
+        with kb.connect_closing() as conn:
+            kb.set_task_session(conn, card, moved.session_key)
+        for _ in range(2):
+            await ah.deliver_handbacks(executor["runner"], state)
+
+    asyncio.run(go())
+    assert turns == [executor["group"].session_key] and state.handbacks() == {}
+    [body] = [b for b in _comments(card) if "dropped" in b]
+    assert "'worker' is not an operator profile" in body and "which region?" in body
+
+
+def test_an_owner_wake_whose_dispatch_failed_before_the_kill_is_sent_after_it(children, monkeypatch):
+    """No child ran, so the claim owns nothing: the owner gets the plain wake, and no second child starts."""
+    card = _card(children, title="card")
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, card, "blocked", {"reason": "which region?", "kind": "needs_input"})
+        conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (card,))
+
+    class Killed(BaseException):
+        pass
+
+    def no_task(*_a, **_k):
+        raise RuntimeError("no child task")
+
+    async def dies(*_a, **_k):
+        raise Killed
+
+    with monkeypatch.context() as patched:
+        patched.setattr(wq, "run_queued", no_task)
+        patched.setattr("gateway.kanban_owner_wake.deliver_turn", dies)
+        with pytest.raises(Killed):
+            _tick(children)
+    assert [c["outcome"] for c in _claims().values()] == ["dispatch_failed"]
+    vars(children["runner"]).pop("_kanban_owner_wake_state", None)   # the next process reads what this one wrote
+    for _ in range(2):
+        _tick(children)
+    assert ["which region?" in turn.text for turn in children["adapter"].handled] == [True]
+    assert children["started"] == [] and len(_claims()) == 1
+
+
+def test_a_first_tick_reads_the_state_file_a_few_times_however_many_wait(children, monkeypatch):
+    """A read of the whole file per waiting wake made it 126 s with 2,000 of them. The gateway was down for hours: a
+    slot of the process before does not make its wake overdue."""
+    state, read, calls = ah.BoomerangWakeState(), wq.read_state, []
+    monkeypatch.setattr(wq, "read_state", lambda path: calls.append(1) or read(path))
+    monkeypatch.setattr(wq, "QUEUE", wq.WakeQueue())
+    monkeypatch.setattr(wq, "_start", lambda *_a: asyncio.Event().wait())
+    with ah._LOCK:
+        state._read()
+        state._write({"claims": {f"k{i}": {
+            "key": f"k{i}", "board": None, "task_id": f"t_{i}", "event_id": i, "row": "crash_first_occurrence",
+            "delegation_id": f"del-{i}", "state": ah.STATE_CLAIMED, "queued_at": 1000.0 + i,
+            "slot_at": 1000.0 if i < 3 else None} for i in range(60)}})
+    calls.clear()
+
+    published, waits = [], []
+    children["runner"]._dispatch_runtime_status_write = lambda **kw: published.append(kw)
+
+    async def wait_written(*args):
+        waits.append(args)
+
+    monkeypatch.setattr(wq, "_record_wait", wait_written)   # the claim on disk says it already
+
+    async def boot():
+        await wq.reconcile_tick(children["runner"])
+        cost = len(calls)
+        assert len(published) == 1 and not waits
+        assert [t.entry["key"] for t in wq.QUEUE._waiting] == [f"k{i}" for i in range(1, 60)]
+        assert {c["state"] for c in _claims().values()} == {ah.STATE_CLAIMED}
+        assert not any(c["slot_at"] for c in _claims().values())
+        return cost
+
+    assert asyncio.run(boot()) < 20
 
 
 @pytest.mark.parametrize("failures, ran, outcome", [(1, ["mechanical_wake"], "acknowledge"), (9, [], "owner_review")])

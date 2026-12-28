@@ -753,7 +753,8 @@ def test_slash_typed_in_a_chat_is_answered_by_the_boards_home(hosts):
 _BOARD_FACTS = ("suppressed", "home_echo_ids", "close_gates", "wake_noise", "red_state", "red_keys", "ready_state")
 
 
-def _notifier_deliveries(monkeypatch) -> list:
+def _notifier_deliveries(monkeypatch, claimed: dict) -> list:
+    """What one tick claims; ``claimed`` becomes the subscription as the claim left it."""
     from types import SimpleNamespace
     from gateway.config import Platform
     from gateway import kanban_watchers  # noqa: F401 -- the loop's module takes the adapter lookup by name: before the patch
@@ -762,6 +763,8 @@ def _notifier_deliveries(monkeypatch) -> list:
     runner = SimpleNamespace(adapters={Platform.DISCORD: object()}, _profile_adapters={}, config=None,
                              _owns_kanban_dispatcher_lock=lambda: True)
     got = kwn._notifier_collect(runner, kb, notifier_profile="default", gc_due=True, gc_retention_days=30)
+    for d in got:
+        claimed.update(d["sub"])
     return [(d["board"], d["sub"]["task_id"], d["sub"]["chat_id"], d["old_cursor"], d["cursor"],
              [(e.id, e.kind, e.payload) for e in d["events"]], d["task"],
              {key: d[key] for key in ("home", "self_event_ids", *_BOARD_FACTS)}) for d in got]
@@ -776,20 +779,22 @@ def test_the_notifier_claims_and_settles_on_the_boards_home(hosts, monkeypatch):
                            delivery_mode="notify+wake")
         waiting = kb.create_task(conn, title="waits for it", assignee="alpha", parents=[task])
         kb.complete_task(conn, task, summary="finished on b")
-    sub = {"task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": ""}
+    key, sub = {"task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": ""}, {}
 
     hosts("a")
-    away = _notifier_deliveries(monkeypatch)
+    away = _notifier_deliveries(monkeypatch, sub)
     assert len(away) == 1 and away[0][5][-1][1] == "completed" and away[0][6].title == "lives on b"
     # read from the board on its home, not from the copy here: the card the close made ready rides the wake
     assert [kid["id"] for kid in away[0][7]["ready_state"][away[0][5][-1][0]]] == [waiting]
-    assert _notifier_deliveries(monkeypatch) == []                      # claimed on the home: not claimed twice
-    kwn.sub_op("default", "rewind_notify_cursor", sub, claimed_cursor=away[0][4], old_cursor=away[0][3])
+    assert _notifier_deliveries(monkeypatch, sub) == away                    # claimed on the home and not settled: again
+    kwn.sub_op("default", "advance_notify_cursor", sub, new_cursor=away[0][4])
+    assert _notifier_deliveries(monkeypatch, sub) == []                      # settled on the home: not claimed twice
+    kwn.sub_op("default", "rewind_notify_cursor", key, claimed_cursor=away[0][4], old_cursor=away[0][3])
     hosts("b")
-    assert _notifier_deliveries(monkeypatch) == away                    # the home's own tick reads the same
+    assert _notifier_deliveries(monkeypatch, sub) == away                    # the home's own tick reads the same
     hosts("a")
     kwn.sub_op("default", "rewind_notify_cursor", sub, claimed_cursor=away[0][4], old_cursor=away[0][3])
-    assert _notifier_deliveries(monkeypatch) == away
+    assert _notifier_deliveries(monkeypatch, sub) == away
     kwn.sub_op("default", "advance_notify_cursor", sub, new_cursor=away[0][4])
     with pytest.raises(ValueError):
         kwn.sub_op("default", "add_notify_sub", sub)
