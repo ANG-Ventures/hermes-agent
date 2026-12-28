@@ -1962,7 +1962,8 @@ def test_restore_pending_retirement(live, tmp_path, monkeypatch, leg):
     assert len(_table(live, "job_retired")) == 1
 
 
-def test_restore_kill_preserves_mirror_history(live, tmp_path, monkeypatch):
+@pytest.mark.parametrize("op", ["json", "full"])
+def test_restore_kill_preserves_mirror_history(live, tmp_path, monkeypatch, op):
     def seed(home):
         monkeypatch.setenv("HERMES_HOME", str(home))
         (home / "cron").mkdir(parents=True)
@@ -1972,15 +1973,18 @@ def test_restore_kill_preserves_mirror_history(live, tmp_path, monkeypatch):
         with rs.transaction(home / "cron") as conn:
             conn.execute("DELETE FROM job_runtime")
         (home / "backup").mkdir()
-        _write(home / "backup/jobs.json", _definition(K))
+        if op == "full":
+            with rs.transaction(home / "backup"):
+                pass
+        _write(home / "backup/jobs.json", _definition(J if op == "full" else K, prompt="snapshot"))
 
     def observe(home):
         monkeypatch.setenv("HERMES_HOME", str(home))
         job, = cj.load_jobs()
-        assert job["id"] == K or job["last_run_at"]
-        return job["id"]
+        assert bool(job.get("last_run_at")) == (job["prompt"] != "snapshot")
+        return job["prompt"]
 
-    assert _kill_at_every_step(tmp_path, "only", "1", "json", [], [], seed, observe)[-1] == K
+    assert _kill_at_every_step(tmp_path, "only", "1", op, [], [], seed, observe)[-1] == "snapshot"
 
 
 def test_foreign_template_cannot_fold_records(live, tmp_path, monkeypatch):

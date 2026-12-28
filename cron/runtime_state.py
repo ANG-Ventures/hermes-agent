@@ -243,10 +243,11 @@ def _store_setting(name: str) -> str:
     if env is None:
         return cron_env_setting(name)
     # Foreign settings are literal. Treating a template as 0 would fold away the owner's records.
-    for key in (ENV_OVERRIDES, ENV_DEFINITIONS_ONLY, ENV_MODE):
+    active = (env.get(ENV_OVERRIDES) or "").strip().lower() in ("both", "only")
+    for key in ((ENV_OVERRIDES, ENV_DEFINITIONS_ONLY, ENV_MODE) if active else (ENV_OVERRIDES,)):
         if "${" in (env.get(key) or ""):
             raise OverridesModeRefused(f"Foreign cron store needs a literal {key}; nothing changed")
-    owners = name == ENV_OVERRIDES or (env.get(ENV_OVERRIDES) or "").strip().lower() in ("both", "only")
+    owners = name == ENV_OVERRIDES or active
     return (env.get(name) or "") if owners else cron_env_setting(name)
 
 

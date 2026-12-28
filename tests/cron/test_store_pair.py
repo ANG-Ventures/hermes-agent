@@ -1332,3 +1332,15 @@ def test_restore_without_db_ignores_old_mirror(home, tmp_path, monkeypatch):
     assert [(job["id"], job.get("last_run_at")) for job in cj.load_jobs()] == [(k, None)]
     cj.maybe_flush_runtime_mirror(force=True)
     assert [job["id"] for job in json.loads(mirror.read_bytes())["jobs"]] == [k]
+
+
+def test_foreign_opt_out_ignores_templates(home, tmp_path, monkeypatch):
+    from cron import jobs as cj
+
+    jid = _job(cj, "j", 0)
+    (home / ".env").write_text("HERMES_CRON_OVERRIDES=0\n"
+                               "HERMES_CRON_DEFINITIONS_ONLY=${KEEP_DEFS_ONLY:-0}\n"
+                               "HERMES_CRON_RUNTIME_STATE=${MODE:-sqlite}\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "other"))
+    with cj.use_cron_store(home):
+        assert [job["id"] for job in cj.load_jobs()] == [jid]
