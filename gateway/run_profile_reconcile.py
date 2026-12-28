@@ -26,7 +26,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from gateway.run_platform_reconcile import GatewayPlatformReconcileMixin
+from gateway.run_platform_reconcile import GatewayPlatformReconcileMixin, unread_retry_step
 from gateway.run_shutdown import _log_suppressed
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from utils import file_cache_version
@@ -50,12 +50,14 @@ def _stat_signature(path: Path) -> Optional[tuple]:
 
 def profile_serve_signature(home: Path) -> tuple:
     """Change detector for a served profile's credentials/config: the config backend's signature
-    of its config layer, then ``file_cache_version`` of ``.env``. Each is hashed every time
+    of its config layer, then ``file_cache_version`` of ``.env``, then the administrator's managed
+    config.yaml (every profile's config is read under it). Each is hashed every time
     (``always_digest``) where it is a file: it is compared long after it was taken, and a racy
     digest going empty would read as a change and reconnect the profile's adapters. A remote layer
     changes with no local file change, so its signature is the backend's version. A config backend
     outage raises ``ConfigBackendUnavailable``; the reconcile cycle contains it and retries."""
-    from hermes_cli.config_backend import config_version_or_none, supports_file_tooling
+    from hermes_cli.config_backend import config_version_or_none, get_config_backend, supports_file_tooling
+    from hermes_cli.managed_scope import get_managed_dir
     cfg = Path(home) / "config.yaml"
     sig = [_stat_signature(cfg) if supports_file_tooling() else config_version_or_none(cfg)]
     for name in _PROFILE_SIGNATURE_FILES:
@@ -63,6 +65,9 @@ def profile_serve_signature(home: Path) -> tuple:
             sig.append(file_cache_version(Path(home) / name, always_digest=True))
         except OSError:
             sig.append(None)
+    managed = get_managed_dir()
+    honored = managed is not None and get_config_backend().honors_managed_config()
+    sig.append(_stat_signature(managed / "config.yaml") if honored else None)
     return tuple(sig)
 
 
@@ -122,6 +127,7 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
     _profile_probe_timeout_warned: Optional[set[str]] = None
     _hook_consent_signatures: Optional[dict[str, Optional[tuple]]] = None
     _single_profile_blocker_logged: Optional[str] = None
+    _profile_unread_retries: Optional[dict] = None  # profile -> its ``unread_retry_step`` state
 
     # ── state helpers ─────────────────────────────────────────────────────────────────────────────
 
@@ -289,10 +295,28 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             candidates = [n for n in live if n in known and n != active and n not in added]
             live_signatures = (await asyncio.to_thread(
                 lambda: {n: profile_serve_signature(live[n]) for n in candidates}) if candidates else {})
-            changed = [n for n in candidates if live_signatures[n] not in (sigs.get(n), unreadable.get(n))]
+            changed = [n for n in candidates
+                       if self._profile_read_due(n, live_signatures[n], sigs.get(n), unreadable.get(n))]
             current = {n: h for n, h in live.items() if n in known or n == active}
             return await self._apply_profile_changes(
                 current, added, removed, changed, reason=reason, live=live, result=result)
+
+    def _profile_read_due(self, name: str, signature, applied, unreadable) -> bool:
+        """Whether this cycle reads served profile *name* again: its files changed, or its last read failed
+        (a reload that kept the adapters it had, or the start's fallback: its config.yaml, or the managed layer
+        over it, could not be read). A failed read is read again with no edit to wait for, as the primary's is
+        (``_unread_retry_due``): the edit it missed would otherwise never be applied."""
+        retries = self._profile_unread_retries
+        if retries is None:
+            retries = self._profile_unread_retries = {}
+        if signature not in (applied, unreadable):
+            return True
+        config = (getattr(self, "_profile_configs", None) or {}).get(name)
+        if signature != unreadable and not getattr(config, "yaml_unreadable", False):
+            retries.pop(name, None)
+            return False
+        due, retries[name] = unread_retry_step(retries.get(name), signature)
+        return due
 
     async def _apply_profile_changes(self, current, added, removed, changed, *, reason,
                                      live=None, result=None):
