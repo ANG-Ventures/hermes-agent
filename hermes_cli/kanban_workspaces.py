@@ -293,10 +293,27 @@ def replay(conn: sqlite3.Connection, task_id: str) -> Replay:
     return Replay(task_id, path, kind, studio_run or None, pool, pool_run, carried, why)
 
 
-def _left_behind(conn: sqlite3.Connection, path: str) -> list[Workspace]:
-    """The rows at ``path`` whose owner works elsewhere now: a transfer or a drop that no row recorded."""
-    return [w for w in _select(conn, f"WHERE path = ? AND {_HERE}", (_key(path),))
-            if _key(_where(conn, w.owner_task_id)[0] or "") != w.path]
+def _givers(conn: sqlite3.Connection, task_id: str, path: str) -> list[str]:
+    """The cards that gave the directory at ``path`` to this one by ``--continues``, the nearest first."""
+    out: list[str] = []
+    card = task_id
+    while True:
+        row = conn.execute(
+            "SELECT t.task_id FROM task_events c JOIN task_events t ON t.task_id = json_extract(c.payload, '$.parent') "
+            "AND t.kind = 'workspace_transferred' AND json_extract(t.payload, '$.to') = c.task_id "
+            "AND json_extract(t.payload, '$.path') = ? WHERE c.task_id = ? AND c.kind = 'continues' LIMIT 1",
+            (path, card)).fetchone()
+        if row is None or row[0] in (task_id, *out):
+            return out
+        card = row[0]
+        out.append(card)
+
+
+def _left_behind(conn: sqlite3.Connection, task_id: str, path: str) -> list[Workspace]:
+    """The rows at ``path`` of a card that gave the directory to this one, when no row recorded that. An owner that
+    only works elsewhere now (a drop) keeps its row: its files are still there."""
+    return [w for giver in _givers(conn, task_id, path) if _key(_where(conn, giver)[0] or "") != _key(path)
+            for w in _own(conn, giver) if w.path == _key(path) and w.state not in ("moved", "gone")]
 
 
 def _lacks(conn: sqlite3.Connection, seen: Replay) -> list[str]:
@@ -309,7 +326,7 @@ def _lacks(conn: sqlite3.Connection, seen: Replay) -> list[str]:
     def known(host: str, run_id: Optional[int]) -> bool:
         return any(w.host == host and (run_id is None or (w.holder_run_id or 0) >= run_id) for w in rows)
     return [name for name, lacking in (
-        ("owner", bool(_left_behind(conn, seen.path))),
+        ("owner", bool(_left_behind(conn, seen.task_id, seen.path))),
         ("studio", bool(seen.studio_run) and not known(STUDIO, seen.studio_run)),
         ("carried", bool(seen.carried) and _carried_to(conn, seen.task_id, seen.path) != seen.carried),
         ("pool", bool(seen.pool) and not known(seen.pool or "", seen.pool_run))) if lacking]
@@ -322,7 +339,7 @@ def _seed(conn: sqlite3.Connection, seen: Replay) -> bool:
     lacks = _lacks(conn, seen)
     at = {"task_id": seen.task_id, "path": seen.path, "kind": seen.kind}
     if "owner" in lacks:
-        for w in _left_behind(conn, seen.path):
+        for w in _left_behind(conn, seen.task_id, seen.path):
             move(conn, w.id, host=w.host, path=w.path, owner=seen.task_id)
     if "studio" in lacks:
         place(conn, host=STUDIO, run_id=seen.studio_run, **at)
@@ -464,11 +481,27 @@ def carried_by_another(conn: sqlite3.Connection, task_id: str, path: str) -> Any
 
 
 def ran_on_studio(conn: sqlite3.Connection, task_id: str) -> Any:
-    """Whether a run is known to have worked in the card's current directory on the Studio."""
-    path = _where(conn, task_id)[0]
-    if path and _select(conn, "WHERE host = ? AND path = ? AND holder_run_id IS NOT NULL LIMIT 1", (STUDIO, _key(path))):
+    """Whether a run is known to have worked in the card's current directory on the Studio: from the card's rows there
+    and those they came from. Another card's row does not say whose run it was (two cards can share a directory, or
+    have the same path on two hosts): :data:`NOT_RECORDED`."""
+    path = _key(_where(conn, task_id)[0] or "")
+    there = "host = ? AND path = ? AND holder_run_id IS NOT NULL"
+    if _select(conn, f"WHERE {there} AND id IN (WITH RECURSIVE line(id) AS (SELECT id FROM workspaces "
+                     "WHERE owner_task_id = ? AND path = ? UNION SELECT w.source_id FROM workspaces w "
+                     "JOIN line ON w.id = line.id WHERE w.source_id IS NOT NULL) SELECT id FROM line) LIMIT 1",
+               (STUDIO, path, task_id, path)):
         return True
-    return False if _own(conn, task_id) else NOT_RECORDED
+    if not _own(conn, task_id) or _select(conn, f"WHERE {there} LIMIT 1", (STUDIO, path)):
+        return NOT_RECORDED
+    return False
+
+
+def starts_afresh(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Whether the card was given a new directory (a drop, a transfer) that no run has worked in yet: the host of its
+    last run holds the old one."""
+    path = _key(_where(conn, task_id)[0] or "")
+    here = [w for w in _own(conn, task_id) if w.path == path and w.state not in ("moved", "gone")]
+    return [(w.host, w.holder_run_id) for w in here] == [(STUDIO, None)]
 
 
 def _say(conn: sqlite3.Connection, key: str, field: str, text: str) -> None:

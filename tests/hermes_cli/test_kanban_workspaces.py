@@ -443,6 +443,77 @@ def test_the_same_path_on_another_host_is_another_card_s_directory(home, conn, t
     assert _rows(conn, second) == [(OTHER, path, "gone"), (OTHER, path, "held")]
 
 
+def test_backfill_leaves_the_files_of_a_dropped_card_to_it(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    first, path = _card(conn, tmp_path)
+    _run(conn, first, POOL)
+    assert kcont.drop_origin(conn, first, actor="op", files=[])
+    before = _rows(conn, first)
+    second, _ = _card(conn, tmp_path)
+    rec.switch(home, workspaces="off")
+    _run(conn, second, OTHER)
+    rec.switch(home, workspaces="on")
+    kws.backfill(conn, apply=True)
+    assert (POOL, path, "held") in before and _rows(conn, first) == before
+    assert _rows(conn, second) == [(OTHER, path, "live")]
+
+
+def test_backfill_follows_a_directory_given_twice_in_off(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    parent, path = _card(conn, tmp_path)
+    _run(conn, parent, POOL)
+    rec.switch(home, workspaces="off")
+    child = kb.create_task(conn, title="child", assignee="worker", continues=parent)
+    last = kb.create_task(conn, title="last", assignee="worker", continues=child)
+    rec.switch(home, workspaces="on")
+    kws.backfill(conn, apply=True)
+    assert _rows(conn, last) == [(POOL, path, "live")] and _rows(conn, parent)[0] == (POOL, path, "moved")
+
+
+@pytest.mark.parametrize("prune", [False, True])
+def test_a_studio_run_of_another_card_at_the_same_path_is_not_this_card_s(home, conn, tmp_path, prune):
+    rec.switch(home, workspaces="on")
+    first, _ = _card(conn, tmp_path)
+    second, _ = _card(conn, tmp_path)
+    _run(conn, first, None)
+    _run(conn, second, POOL)
+    if prune:
+        _forget(conn, "worker_allocated", "spawned")
+    assert kcont._ran_on_studio_at_current_path(conn, first)
+    assert not kcont._ran_on_studio_at_current_path(conn, second)
+    assert kcont.remote_run_host(conn, second) == POOL
+    _run(conn, second, None)   # now it did, in the directory whose row the first card owns
+    assert kcont._ran_on_studio_at_current_path(conn, second)
+
+
+def test_a_child_of_a_carried_card_keeps_its_studio_history(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    parent, path = _card(conn, tmp_path)
+    _run(conn, parent, None)
+    _carry(conn, parent, path)
+    _run(conn, parent, POOL)
+    child = kb.create_task(conn, title="child", assignee="worker", continues=parent)
+    _forget(conn, "workspace_transferred", "continues")
+    assert kws.ran_on_studio(conn, child) is True
+
+
+@pytest.mark.parametrize("prune", [False, True])
+def test_a_reader_of_a_dropped_card_is_not_bound_to_the_dropped_host(home, conn, tmp_path, prune):
+    rec.switch(home, workspaces="on")
+    tid, _ = _card(conn, tmp_path)
+    _run(conn, tid, POOL)
+    reader = kb.create_task(conn, title="reader", assignee="worker")
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET workspace_of = ? WHERE id = ?", (tid, reader))
+    assert kbw.resolve_bind(conn, reader) == (tid, POOL)
+    if prune:
+        _forget(conn, "worker_allocated")
+    assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    assert kbw.resolve_bind(conn, reader) == (tid, None)
+    _run(conn, tid, OTHER)
+    assert kbw.resolve_bind(conn, reader) == (tid, OTHER)
+
+
 def test_the_command_refuses_to_backfill_in_off(home, conn, capsys):
     assert kws.main(["backfill", "--apply"]) == 2
     assert kws.main(["backfill"]) == 0 and kws.main(["compare"]) == 0

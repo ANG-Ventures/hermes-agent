@@ -275,12 +275,14 @@ def bind_host(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
 
 def bind_host_by_run(conn: sqlite3.Connection, task_id: str):
     """From ``task_runs.host``. A run that no worker started in names none (``RUN_HOST_SQL``); one without a host is
-    ``kanban_workspaces.NOT_RECORDED``: the events answer."""
+    ``kanban_workspaces.NOT_RECORDED``: the events answer. A card that starts afresh is local, wherever it ran."""
     from hermes_cli import kanban_workspaces as _kws
     from hermes_cli.kanban_placement_reasons import RUN_HOST_SQL
     row = conn.execute(f"SELECT LOWER(NULLIF({RUN_HOST_SQL}, 'studio')), r.host IS NULL AND r.no_worker_class IS NULL "
                        "FROM task_runs r WHERE r.task_id = ? ORDER BY r.id DESC LIMIT 1", (task_id,)).fetchone()
     if row is None:
+        return None
+    if row[0] and _kws.starts_afresh(conn, task_id):
         return None
     return _kws.NOT_RECORDED if row[1] else row[0]
 
