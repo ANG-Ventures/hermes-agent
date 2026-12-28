@@ -27,7 +27,8 @@ from test_restart_backfill import (  # noqa: E402
 )
 
 
-def _steer_payload(msg_id: int, chat_id: int, text: str, reply_to: str | None = None) -> str:
+def _steer_payload(msg_id: int, chat_id: int, text: str, reply_to: str | None = None,
+                   reply_text: str | None = None) -> str:
     from gateway.config import GatewayConfig, Platform
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
@@ -36,7 +37,8 @@ def _steer_payload(msg_id: int, chat_id: int, text: str, reply_to: str | None = 
     runner = GatewayRunner(config=GatewayConfig())
     source = SessionSource(platform=Platform.DISCORD, chat_id=str(chat_id), chat_type="group",
                            user_id="11111", message_id=str(msg_id))
-    event = MessageEvent(text=text, source=source, message_id=str(msg_id), reply_to_message_id=reply_to)
+    event = MessageEvent(text=text, source=source, message_id=str(msg_id), reply_to_message_id=reply_to,
+                         reply_to_text=reply_text)
     return runner._steer_text_with_origin(text, event)
 
 
@@ -90,8 +92,8 @@ async def test_leftover_steer_turn_is_not_replayed_by_backfill(_tmp_home):
 
 @pytest.mark.asyncio
 async def test_unrelated_steer_and_quoted_id_do_not_mask_a_missed_message(_tmp_home):
-    """Controls: a steer for a DIFFERENT message (also one that replies to the missed message), an id
-    that is a prefix of it, and an id quoted in ordinary user text (no origin header) all leave the
+    """Controls: a steer for a DIFFERENT message (also one that replies to the missed message, or quotes
+    a text holding its id as JSON), an id that is a prefix of it, and an id quoted in ordinary user text (no origin header) all leave the
     missed message recoverable."""
     from agent.prompt_builder import steer_user_row
 
@@ -105,6 +107,11 @@ async def test_unrelated_steer_and_quoted_id_do_not_mask_a_missed_message(_tmp_h
     other = steer_user_row(_steer_payload(7060299, channel.id, "a different steer", reply_to="70602"), agent=None)
     append_row(db, session_id=session_id, role="user", content=other["content"],
                       display_kind=other["display_kind"])
+    quoting = steer_user_row(_steer_payload(7060299, channel.id, "fix this", reply_to="70601",
+                                            reply_text='{"message_id": "70602"}'), agent=None)
+    assert '{"message_id": "70602"}' in quoting["content"]
+    append_row(db, session_id=session_id, role="user", content=quoting["content"],
+                      display_kind=quoting["display_kind"])
     append_row(db, session_id=session_id, role="user",
                       content='look at {"message_id": "70602"} in this log')
     append_row(db, session_id=session_id, role="assistant",

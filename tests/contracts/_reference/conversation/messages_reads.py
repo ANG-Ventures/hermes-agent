@@ -6,9 +6,10 @@ import json
 from typing import Any, Iterator, Optional, Sequence
 
 from dataclasses import replace
+from functools import partial
 
 from persistence import ProfileScope, RowVisibility
-from session_rules.fork_markers import OVERSIZED_USER_PROMPT, STEER_ORIGIN_HEADER
+from session_rules.fork_markers import OVERSIZED_USER_PROMPT, steer_origin_names
 from session_rules.media import ARCHIVE_POINTER_MARKERS
 from session_rules.turns import STEER_DISPLAY_KIND, WITHHELD_PROMPT
 from persistence.conversation.messages import (
@@ -497,10 +498,7 @@ class MessageReadsMixin(MessageBase):
 
     def has_steered_platform_message_id(self, session_id: SessionId, platform_message_id: str) -> bool:
         transcript = self._transcript(self._backend.scope, session_id)
-        ids = (f'"message_id": "{platform_message_id}"', f'"message_id": {platform_message_id},')
-
-        def named(text: Any) -> bool:
-            return isinstance(text, str) and STEER_ORIGIN_HEADER in text and any(i in text for i in ids)
+        named = partial(steer_origin_names, platform_message_id=str(platform_message_id))
         return transcript is not None and any(
             row.message.role == "user" and (named(row.message.content)
                                             or (row.message.display_kind == STEER_DISPLAY_KIND and named(row.message.api_content)))
