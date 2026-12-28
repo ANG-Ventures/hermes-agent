@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import logging
 import math
-import os
+
+from agent import execution
 
 _log = logging.getLogger(__name__)
 
@@ -18,7 +19,7 @@ def set_asap(conn, task_id: str, flag: bool) -> bool:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_identity import is_operator_label
     from hermes_cli.profiles import current_profile_name
-    if os.environ.get("HERMES_KANBAN_TASK") or kb._is_delegated_child():
+    if execution.current().task_id or kb._is_delegated_child():
         raise PermissionError("ASAP is operator-set only")
     _refuse_worker_ancestry()
     # Round 6 (Prism f1dbe6687476): the label alone is not operator-ness; the operator token is required too.

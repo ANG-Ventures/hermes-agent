@@ -19,6 +19,8 @@ import sqlite3
 from collections.abc import Iterable, Mapping
 from typing import Optional
 
+from agent import execution
+
 _log = logging.getLogger(__name__)
 
 # Coding harnesses a person can use the board from (``tools/kanban_external_session.py``).
@@ -59,7 +61,7 @@ def resolve_kanban_worker_chat_identity(
 ) -> tuple[str, str]:
     """Return ``(chat_id, chat_name)`` from the worker's pinned environment."""
     source = os.environ if env is None else env
-    task_id = (source.get("HERMES_KANBAN_TASK") or "").strip()
+    task_id = (execution.current().task_id if env is None else (env.get("HERMES_KANBAN_TASK") or "").strip()) or ""
     board = ""
     if task_id:
         # S7: the board is derived from the DB pin, never read from a slug env var.
@@ -199,7 +201,8 @@ def resolve_comment_provenance(
 
     source = os.environ if env is None else env
     run_id: Optional[int] = None
-    if source.get("HERMES_KANBAN_TASK") == task_id and _owns_dispatcher_run(env):
+    card = execution.current().task_id if env is None else env.get("HERMES_KANBAN_TASK")
+    if card == task_id and _owns_dispatcher_run(env):
         raw = source.get("HERMES_KANBAN_RUN_ID")
         if raw:
             try:

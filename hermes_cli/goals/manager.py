@@ -27,6 +27,7 @@ from uuid import uuid4
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from agent import execution
 from hermes_cli.goals import rotation
 from hermes_cli.goals.status_due import (GOAL_CHECKIN_PREFIX, GOAL_CHECKIN_PROMPT_TEMPLATE, GOAL_PARK_EXPIRED_LINE,
     GOAL_REPORT_LINE, GOAL_REPORT_PROMPT_TEMPLATE, GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE, note_status, wait_again, wait_of)
@@ -1627,11 +1628,7 @@ def kanban_handoff_rejection(
     # owner, so the resolver above returns None. That is the worker's lineage,
     # not an operator -- a judge error must not let its handoff through
     # (FleetReview #960). Refuse without blocking (run ownership is unproven).
-    if (
-        worker_run_id is None
-        and task_id
-        and (os.environ.get("HERMES_KANBAN_TASK") or "").strip() == task_id
-    ):
+    if worker_run_id is None and task_id and execution.current().task_id == task_id:
         return f"{reason}; handoff refused (caller inherits this card's worker env; judge errors fail closed)"
     return None
 
