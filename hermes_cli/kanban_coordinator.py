@@ -106,6 +106,7 @@ READERS = {
     "subscribe": "hermes_cli.kanban_db_notify:subscribe_chat",
     "notify-pending": "gateway.kanban_watchers_notifier:home_pending",
     "notify-claim": "gateway.kanban_watchers_notifier:home_claim",
+    "gateway-wakes": "hermes_cli.kanban_wakes:gateway_op",
     "notify-sub-op": "gateway.kanban_watchers_notifier:sub_op",
     "notify-facts": "gateway.kanban_watchers_notifier:home_facts",
     "notify-receipt": "gateway.kanban_notify_suppress:home_record_suppressed",

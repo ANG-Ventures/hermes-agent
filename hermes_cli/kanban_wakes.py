@@ -103,3 +103,102 @@ def open_for(conn: sqlite3.Connection, *, recipient: Optional[str] = None,
 def attempts(conn: sqlite3.Connection, *, task_id: str, trigger: str) -> int:
     return int(conn.execute("SELECT COALESCE(SUM(attempts), 0) FROM owed_wakes WHERE task_id = ? AND trigger = ?",
                      (task_id, trigger)).fetchone()[0])
+
+
+def gateway_op(action, board=None, **args):
+    """Run the same transaction on the authoritative board for local and away gateways."""
+    from hermes_cli import kanban_coordinator as coordinator, kanban_db as kb, kanban_db_connect as db
+    from gateway import kanban_wake_defer as pending
+
+    pointer = coordinator.away()
+    if pointer is not None:
+        return coordinator.at_home("gateway-wakes", pointer, board=board, action=action, **args)
+    if action == "pending":
+        result = []
+        for meta in kb.enumerating_each(kb.sweep_boards()):
+            with db.connect_closing(board=meta["slug"], readonly=True) as conn:
+                for detail, in conn.execute(
+                    "SELECT detail FROM owed_wakes WHERE state IN ('deferred','claimed') AND detail IS NOT NULL"
+                ):
+                    data = json.loads(detail)
+                    if isinstance(data, dict) and data.get("gateway_profile") == args["profile"] and "pending" in data:
+                        result.append(data["pending"])
+        return result
+    if action == "card":
+        from gateway.kanban_owner_wake import read_card
+        return read_card(kb, board, args["task_id"], typed=True)
+    with kb.pin_first_board_resolution(), db.connect_closing(board=board or None) as conn, kb.write_txn(conn):
+        if action == "evaluate":
+            return pending.evaluate(conn, args["row"])
+        if action == "import":
+            return _import_pending(conn, **args)
+        if action == "defer":
+            return _save_pending(conn, **args)
+        if action == "owner":
+            for event_id, kind in args["events"]:
+                owe(conn, task_id=args["task_id"], cause_event_id=event_id,
+                    recipient=args["recipient"], trigger=kind)
+        if action in ("owner", "take"):
+            return _take(conn, action, **args)
+        if action == "finish":
+            for wid, gen, _ in args["refs"]:
+                settle(conn, wid, expected_gen=gen, state=args["state"], outcome=args["state"])
+            return
+        raise ValueError(action)
+
+
+def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=()):
+    # Never split a coalesced payload between two deliveries. A live lease holds the batch.
+    ids = {i for i, _ in events}
+    wanted = {wid for wid, _, _ in refs}
+    rows = [r for r in open_for(conn, task_id=task_id, recipient=recipient)
+            if (r.id in wanted if action == "take" else r.cause_event_id in ids and r.state != "deferred")]
+    now = int(time.time())
+    if any((r.state == "claimed" and r.claim_expires > now) or
+           (r.state == "deferred" and (r.not_before or 0) > now) for r in rows):
+        return None
+    held = {}
+    for row in rows:
+        if not claim(conn, row.id, holder="owner_wake" if action == "owner" else "notifier", boot_id=boot_id, expected_gen=row.gen, lease_s=300):
+            raise RuntimeError("wake claim changed")  # roll back the batch
+        held[str(row.cause_event_id)] = [row.id, row.gen + 1, row.attempts + 1]
+    return held
+
+
+def _save_pending(conn, *, row, profile, refs):
+    # first_seen is the first eligible gate check, not the ceiling: a clear gate fires immediately.
+    for wid, gen, _ in refs:
+        if not defer(conn, wid, expected_gen=gen, not_before=int(row["first_seen"]), reason=row["reason"]):
+            raise RuntimeError("wake generation changed before defer")
+    detail = _json({"gateway_profile": profile, "pending": row})
+    for wid, gen, _ in row["wake_refs"]:
+        conn.execute("UPDATE owed_wakes SET detail=? WHERE id=? AND gen=? AND state='deferred'", (detail, wid, gen))
+
+
+def _import_pending(conn, *, row, profile):
+    from hermes_cli import conversations
+
+    sub = row["sub"]
+    task = row["task_id"]
+    found = conn.execute("SELECT conversation_id FROM kanban_notify_subs WHERE task_id=? AND platform=? "
+                         "AND chat_id=? AND thread_id=?", (task, row["platform"], row["chat_id"], row["thread_id"])).fetchone()
+    cid = sub.get("conversation_id") or (found and found[0])
+    if not cid and row.get("session_key"):
+        cid = conversations.of_key(row["session_key"], profile=row.get("sub_profile") or profile)
+    if not cid:
+        return row  # a legacy subscription with no conversation still uses its original route
+    chat = conversations.get(cid)
+    if chat and chat.state == "live":
+        cid = chat.conversation_id
+        sub.update(conversation_id=cid, _wake_key=chat.session_key)
+        row["session_key"] = chat.session_key
+    marks = ",".join("?" for _ in row["kinds"])
+    event = conn.execute(f"SELECT id, kind FROM task_events WHERE task_id=? AND id<=? AND kind IN ({marks}) "
+                         "ORDER BY id DESC LIMIT 1", (task, row["cursor"], *row["kinds"])).fetchone()
+    cause, kind = event or (row["cursor"], row["kinds"][0])
+    wid, _ = owe(conn, task_id=task, cause_event_id=cause, trigger=kind, recipient=cid)
+    gen, state, attempts = conn.execute("SELECT gen,state,attempts FROM owed_wakes WHERE id=?", (wid,)).fetchone()
+    row["wake_refs"] = [[wid, gen + int(state == "owed"), attempts]]
+    if state == "owed":
+        _save_pending(conn, row=row, profile=profile, refs=[[wid, gen, attempts]])
+    return row

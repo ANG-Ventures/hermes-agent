@@ -2040,13 +2040,13 @@ class GatewayKanbanWatchersMixin:
             )
             from gateway.job_wake_read import job_result_meta
             from gateway.kanban_wake_freshness import obligation_wake
-            text, wake_metadata = obligation_wake(text)
+            from gateway.wake_kind import control_wake_identity
+            _wake_kind, _wake_detail = control_wake_identity(params, text)
+            text, wake_metadata = obligation_wake(text, detail=_wake_detail, board=params.get("board"))
             wake_metadata = {**(wake_metadata or {}), **job_result_meta(params, text)}
             # An external caller (a script/cron watcher) names itself: ``wake_name`` (else its
             # text's own bracket tag), optional ``wake_kind`` from the vocabulary (default
             # ``watcher``), ``wake_sub`` and ``card_id`` (t_17ba87a6).
-            from gateway.wake_kind import control_wake_identity
-            _wake_kind, _wake_detail = control_wake_identity(params, text)
             diverted = await deliver_wake(adapter, text=text, source=source, wake_kind=_wake_kind,
                                           metadata={**(wake_metadata or {}), **_wake_detail})
         except Exception as exc:
@@ -2239,6 +2239,7 @@ class GatewayKanbanWatchersMixin:
             await _wake_queue.reconcile_tick(self)
             try:
                 deliveries, _waiting = _waiting, []
+                await asyncio.to_thread(_defer.prepare, self)
                 _gc_due = time.monotonic() >= _gc_next_at
                 _gc_retention_days = 30
                 if _gc_due:
@@ -3090,7 +3091,7 @@ class GatewayKanbanWatchersMixin:
                         def _mark_red_carried() -> None:
                             # t_b1d26df7: only after a DELIVERED wake; the owner-wake
                             # then drops its separate red_handback turn for these ids.
-                            if _red_ids:
+                            if _red_ids and not recorded:
                                 from gateway import kanban_owner_wake as _owner_wake_mod
 
                                 _owner_wake_mod.mark_carried(
@@ -3257,7 +3258,7 @@ class GatewayKanbanWatchersMixin:
                                 await finish_wakes(d, "retry")
                                 await _settle.put_back(self, d)
                                 continue
-                            await finish_wakes(d, "deferred", reason=str(wake_downgrade))
+                            d.get("held", {}).clear()  # record committed the generations
                             _wake_kinds = set()
 
                         async def _failed_wake(label, exc):
@@ -3320,6 +3321,8 @@ class GatewayKanbanWatchersMixin:
                                     title=(task.title if task else "") or "", kinds=_wake_kinds,
                                     event_ts=max((ev.created_at for ev in d["events"]), default=None),
                                     carried_ids=_red_ids,
+                                    claimed_key=plan.get("key") if recorded else None,
+                                    events=[(i, kind) for i, kind in _wake_evs.items() if kind in _wake_kinds],
                                 )
                                 if _red_ids:
                                     from gateway import kanban_owner_wake as _ow_home

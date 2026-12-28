@@ -69,7 +69,8 @@ def own_session_ids(entry: Any, home_sid: Optional[str]) -> set[str]:
 
 
 async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str], task_id: str,
-                    title: str, kinds: Any, event_ts: Any, carried_ids: Any = ()) -> None:
+                    title: str, kinds: Any, event_ts: Any, carried_ids: Any = (),
+                    claimed_key=None, events=()) -> None:
     """Enqueue the notifier's wake turn into the #alerts home ``entry``. Raises when the turn was
     not taken, so the notifier rewinds its claim and retries like any wake-only delivery.
 
@@ -77,11 +78,29 @@ async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str],
     home's own chat, so the owner-wake does not wake the same session again for them."""
     from gateway import kanban_owner_wake as _ow
 
+    import asyncio
+    from hermes_cli import kanban_wakes, record_switch
+
     kinds = sorted(kinds)
+    recorded = record_switch.mode("owed_wakes") == "on"
+    held = {}
+    if recorded and claimed_key != entry.session_key:
+        events = events or [(i, kinds[0]) for i in carried_ids]
+        if events:
+            held = await asyncio.to_thread(_ow.take_owner, runner, entry, board, task_id, events)
+            if held is None:
+                raise RuntimeError("alerts home wake already leased")
+            if not held:
+                return
     card = {"board": board, "task_id": task_id, "title": title,
             "items": [{"kind": k, "trigger": k, "event_ts": event_ts} for k in kinds]}
     if not await _ow.deliver_turn(runner, entry, text, [card]):
         raise RuntimeError(f"#alerts home session {getattr(entry, 'session_key', '?')} did not take the wake")
+    if recorded:
+        if held:
+            await asyncio.to_thread(kanban_wakes.gateway_op, "finish", board,
+                                    refs=list(held.values()), state="delivered")
+        return
     origin = entry.origin
     try:
         active = runner._active_profile_name()  # noqa: SLF001

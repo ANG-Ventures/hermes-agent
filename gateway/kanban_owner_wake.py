@@ -1195,7 +1195,7 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
 # --- owner resolution + delivery (event loop) -------------------------------
 
 
-def read_card(kb: Any, board: str, task_id: str) -> Optional[dict]:
+def read_card(kb: Any, board: str, task_id: str, *, typed=False) -> Optional[dict]:
     """Current ``{session_id, body, title, status}`` of a card, or None if it is gone.
 
     Read at DELIVERY time: a held event must follow a re-homed card and honour a
@@ -1203,20 +1203,41 @@ def read_card(kb: Any, board: str, task_id: str) -> Optional[dict]:
     conn = kb.connect_readonly(board=board)
     conn.row_factory = sqlite3.Row
     try:
-        row = conn.execute("SELECT session_id, body, title, status FROM tasks WHERE id = ?",
+        columns = "session_id, body, title, status"
+        if typed:
+            columns += ", home_conversation_id"
+        row = conn.execute(f"SELECT {columns} FROM tasks WHERE id = ?",
                            (task_id,)).fetchone()
     finally:
         conn.close()
     return dict(row) if row else None
 
 
-def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]]):
+def take_owner(runner, entry, board, task_id, events):
+    """Use the actual destination, including deadman reroutes and #alerts redirects."""
+    from gateway.kanban_watchers_notifier import claimant_id
+    from hermes_cli import conversations, kanban_wakes
+
+    cid = conversations.of_key(entry.session_key, profile=owner_profile_of(runner, entry))
+    if not cid:
+        raise RuntimeError("owner conversation not listed")
+    return kanban_wakes.gateway_op("owner", board, task_id=task_id, recipient=cid,
+                                   events=events, boot_id=claimant_id())
+
+
+def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]], *, conversation_id=None):
     """The live session-store entry that owns a card, or None.
 
     ``tasks.session_id`` is either a raw session id or (gateway-created cards)
     a session KEY. A raw id whose session was rotated (compression, /new)
     is followed through the state.db row's ``session_key``. Raises
     ``kanban_home_route.SessionLookupError`` if state.db cannot be read."""
+    if conversation_id and store is not None:
+        from hermes_cli import conversations
+        chat = conversations.get(conversation_id)
+        if not chat or chat.state != "live":
+            return None
+        return store.lookup_by_session_key(chat.session_key)
     sid = (home_sid or "").strip()
     if not sid or sid.startswith("operator:") or store is None:
         return None
@@ -1455,6 +1476,12 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         state = runner_state(runner)
     if pr_health is None and use_default_pr_health:
         pr_health = default_pr_health()
+    from hermes_cli import record_switch, kanban_wakes
+    from gateway import kanban_wake_defer
+
+    mode = record_switch.mode("owed_wakes")
+    if mode == "on":
+        await asyncio.to_thread(kanban_wake_defer.prepare, runner)
     await asyncio.to_thread(scan, state, now, pr_health)
     # Checkpoint queued inputs before dispatch when storage is available, but
     # don't withhold an owner wake if the checkpoint fails.
@@ -1480,7 +1507,10 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         if now - state.last_wake.get(key, 0.0) < COALESCE_SECONDS:
             continue  # held: the next turn after the window lists it
         try:
-            current = await asyncio.to_thread(read_card, kb, card["board"], card["task_id"])
+            if mode == "on":
+                current = await asyncio.to_thread(kanban_wakes.gateway_op, "card", card["board"], task_id=card["task_id"])
+            else:
+                current = await asyncio.to_thread(read_card, kb, card["board"], card["task_id"])
         except Exception as exc:
             logger.warning("kanban owner-wake: cannot re-read %s (%s); retrying", key, exc)
             continue
@@ -1506,7 +1536,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         card["title"] = current.get("title") or card.get("title") or ""
         try:
             entry = await asyncio.to_thread(resolve_owner, store, card["home_sid"],
-                                            _hr.read_session_row)
+                                            _hr.read_session_row, conversation_id=(
+                                                None if card.get("recipient") else current.get("home_conversation_id")))
         except _hr.SessionLookupError as exc:
             logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)
             continue
@@ -1549,7 +1580,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         # sent as a notify marks nothing, so the owner-wake still fires for it.
         before = items
         items = [i for i in items
-                 if not (i["kind"] in CARRIED_KINDS
+                 if not (mode != "on" and i["kind"] in CARRIED_KINDS
                          and is_carried(runner, card["board"], card["task_id"], i["event_id"],
                                         entry.origin, owner_profile))]
         _log_needs_input_cut(key, before, items, "the notifier's delivered wake carried it")
@@ -1577,7 +1608,27 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         if not items:
             state.pending.pop(key, None)
             continue
-        card = dict(card, items=items)
+        refs = []
+        if mode != "off":
+            try:
+                held = await asyncio.to_thread(take_owner, runner, entry, card["board"], card["task_id"],
+                                               [(i["event_id"], i["kind"]) for i in items])
+            except Exception as exc:
+                logger.warning("kanban owner-wake: cannot claim %s (%s)", key, exc)
+                if mode == "on":
+                    continue
+                held = {}
+            if mode == "on":
+                if held is None:
+                    continue
+                items = [i for i in items if str(i["event_id"]) in held]
+                if not items:
+                    state.pending.pop(key, None)
+                    continue
+            elif len(held or {}) != len(items):
+                logger.warning("record_mismatch name=owed_wakes key=%s owner claim differs", key)
+            refs = list((held or {}).values())
+        card = dict(card, items=items, wake_refs=refs)
         by_session.setdefault(entry.session_key, (entry, []))[1].append((key, card))
 
     turns = 0
@@ -1594,6 +1645,9 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             continue
         turns += 1
         for key, card in cards:
+            if card["wake_refs"]:
+                await asyncio.to_thread(kanban_wakes.gateway_op, "finish", card["board"],
+                                        refs=card["wake_refs"], state="delivered")
             state.pending.pop(key, None)
             state.last_wake[key] = now
             for i in card.get("items") or []:

@@ -38,12 +38,17 @@ _OBLIGATION_ROW = re.compile(
     r"  claim: hermes kanban --board (\S+) obligation claim \1")
 
 
-def obligation_wake(text: str, *, now: Optional[float] = None) -> tuple[str, dict]:
+def obligation_wake(text: str, *, now: Optional[float] = None, detail=None, board=None) -> tuple[str, dict]:
     """Stamp the control wake before it can wait in an adapter queue.
 
     Parse only the reconciler's complete wire format; arbitrary text/merged human
     messages must never be discarded because they happen to mention an obligation.
     """
+    if detail and detail.get("obligation_ids"):
+        return text, {OBLIGATION_META_KEY: {
+            "task_id": detail["card_id"], "sent_at": time.time() if now is None else now,
+            "text": text, "rows": [{"id": i, "board": board or "default"} for i in detail["obligation_ids"]],
+        }}
     header, sep, body = text.partition("\n")
     match = _OBLIGATION_HEADER.fullmatch(header)
     if not match or not sep:
@@ -110,6 +115,9 @@ def filter_obligations(event: Any, *, now: Optional[float] = None) -> bool:
     meta["rows"] = live
     if not live:
         return True
+    if "header" not in meta:  # opaque control text: only the ids can be narrowed
+        event.metadata["obligation_ids"] = [r["id"] for r in live]
+        return False
     header = re.sub(r"has \d+ open decision", f"has {len(live)} open decision", meta["header"], count=1)
     event.text = header + "\n" + "\n".join(r["text"] for r in live)
     meta.update(header=header, text=event.text)
