@@ -237,10 +237,11 @@ def operator_workspace_roots() -> set[str]:
     from gateway.session_context import get_session_env
     from terminal_backends.terminal_scope import TerminalPolicyUnavailable
     from utils import is_truthy_value
+    from hermes_cli.kanban_identity import inherited_card
     # Work the model can schedule has no operator anchor: a kanban worker is launched in (with
     # TERMINAL_CWD =) the task's workspace and a cron run's session cwd is the job's workdir, and the
     # kanban_create / cronjob tools let the model pick both.
-    if os.environ.get("HERMES_KANBAN_TASK"):
+    if inherited_card():
         return set()
     anchors = [os.getcwd]
     if not is_truthy_value(get_session_env("HERMES_CRON_SESSION", "")):

@@ -28,6 +28,8 @@ from hermes_cli.kanban_worker_exit import (
     worker_exit_class,
 )
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 # Verbatim crash text from chiron t_1811c4d0 run 87 (2026-09-09 06:52).
 INCIDENT_TEXT = (
     "API call failed after 3 retries: Our servers are currently overloaded. "

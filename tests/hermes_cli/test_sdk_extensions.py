@@ -284,7 +284,7 @@ def pick(ctx, args):
     assert json.loads(capsys.readouterr().out) == ['b', ['b'], 'hidden', True, 'deep']
 
 
-def test_nested_tool_inherits_the_callers_selection_and_stop_signal(package, monkeypatch):
+def test_nested_tool_inherits_the_callers_selection_and_stop_signal(package, monkeypatch, execution_from_env):
     from tools.calls import handle_function_call
     from tools.context import set_interrupt
 

@@ -18,6 +18,8 @@ from agent.kanban_stop import (
 )
 from hermes_cli import kanban_db as kb
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 @pytest.fixture
 def clear_kanban_env(monkeypatch):

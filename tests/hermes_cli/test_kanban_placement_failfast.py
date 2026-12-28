@@ -27,6 +27,8 @@ from hermes_cli import kanban_placement_failfast as pff
 from hermes_cli import kanban_worker_exit as kwe
 from hermes_cli import kanban_worker_hosts as kwh
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "kanban_placement"
 ENFORCE_BROWSER = json.dumps({"*": "warn", "browser-session": "enforce", "screen": "enforce"})
 

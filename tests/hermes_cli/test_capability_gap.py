@@ -23,6 +23,8 @@ from tools import capability_gap_hooks as hooks
 from tools import rail_preflight as rp
 from hermes_cli import kanban_worker_hosts as kwh
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 REPO = Path(__file__).resolve().parents[2]
 
 FHO_STUB = '''

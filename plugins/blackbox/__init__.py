@@ -523,11 +523,7 @@ def _placement_host() -> str | None:
     its resolved terminal backend is local. Anything else (gateway, interactive CLI, a child process
     that merely inherited a worker's env) is None.
     """
-    import os
-
     try:
-        if not (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
-            return None
         from agent.delegation_context import is_dispatcher_owned_worker_context
 
         if not is_dispatcher_owned_worker_context():

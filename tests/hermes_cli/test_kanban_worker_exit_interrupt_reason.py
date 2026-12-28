@@ -13,6 +13,8 @@ from hermes_cli.cli_single_query import _raise_worker_exit
 from hermes_cli.kanban_worker_exit import WorkerExit
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 def _exit_stderr(monkeypatch, capsys, result, code):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test")

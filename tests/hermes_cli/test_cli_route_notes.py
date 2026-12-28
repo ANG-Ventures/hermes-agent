@@ -22,6 +22,8 @@ import pytest
 import tests.agent.test_route_notes as T
 from agent import route_identity as ri
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 LEGACY = "[Note: model was just switched"
 
 

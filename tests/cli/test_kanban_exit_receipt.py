@@ -8,6 +8,8 @@ import pytest
 import cli
 from hermes_cli import kanban_db as kb
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 # Captured at import: the tests monkeypatch ``cli.HermesCLI`` with the double below.
 _REAL_START_PRELOADED_SKILLS = cli.HermesCLI.start_preloaded_skills
 

@@ -18,6 +18,10 @@ from pathlib import Path
 import pytest
 import yaml
 
+from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 REPO = Path(__file__).resolve().parents[3]
 PLUGIN_DIR = REPO / "plugins" / "kanban-home-cards"
 SID = "20260924_120000_aaaaaa"
@@ -30,6 +34,7 @@ def _load():
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
+    mod.register(PluginContext(PluginManifest(name="kanban-home-cards"), PluginManager()))
     return mod
 
 
@@ -827,7 +832,8 @@ def test_only_pre_llm_call_is_registered():
     assert manifest["hooks"] == ["pre_llm_call"]
     assert "250 ms" in manifest["description"]
     hooks = []
-    _load().register(type("Ctx", (), {"register_hook": lambda self, n, f: hooks.append(n)})())
+    _load().register(type("Ctx", (), {"register_hook": lambda self, n, f: hooks.append(n),
+                                      "process_role": lambda self: "cli"})())
     assert hooks == ["pre_llm_call"]
 
 
