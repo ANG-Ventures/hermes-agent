@@ -217,8 +217,8 @@ def test_gate_and_surface(make, store):
         assert not {FORGET, DELETE} & fields(p).keys()
         assert "error" in _call(p, DELETE, memory_id="turn")
     p = make("hindsight", hindsight_atomic_delete=True)
-    assert fields(p)[FORGET] == {"memory_id", "reason", "restore"} and fields(p)[DELETE] == {"memory_id"}
-    for extra in ({"memory_ids": ["two"]}, {"filter": "one"}, {"delete_linked": True}, {"force": True}):
+    assert fields(p) == fields(make("mem0"))
+    for extra in ({"memory_ids": "two"}, {"filter": "one"}, {"delete_linked": 1}, {"force": "false"}):
         assert "not applied" in _call(p, DELETE, memory_id="turn", **extra)["error"]
     assert "error" in _call(p, FORGET, memory_id="turn", restore="false")
     assert "error" in _call(p, FORGET, memory_id="fact:" + str(uuid.uuid4()), restore=True)

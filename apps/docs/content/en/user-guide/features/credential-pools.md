@@ -151,7 +151,10 @@ target is always the numbered position, so a credential labelled "2" must be
 addressed by its entry id. `auth add --priority`
 also places an existing entry updated by reauthentication. Anthropic keeps manual
 credentials ahead of seeded credentials, so the command reports the effective
-position when that rule changes it. Other strategies may override priority, and
+position when that rule changes it. A provider that reads its key from more than one
+environment variable keeps those rows in the order it declares the variables, whichever was
+set first (not under `round_robin`), so a fallback variable never outranks the provider's own.
+Other strategies may override priority, and
 reordering does not rebind credentials already held by a running session.
 
 Every successful pool selection increments `request_count`, regardless of strategy.

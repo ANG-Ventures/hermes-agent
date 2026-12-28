@@ -134,6 +134,10 @@ class FactGone(RuntimeError):
         super().__init__("this fact id does not exist any more and nothing was changed: search again")
 
 
+class LookupFailed(RuntimeError):
+    """A batch lookup was sent and the store did not answer it, or answered with a server error. Not a refusal."""
+
+
 class NotApplied(RuntimeError):
     """A delete that changed nothing; the message says why."""
 
@@ -196,6 +200,7 @@ class HindsightClient(_DirectRestMem0Client):
         self._target = target(config, user_id)
         self._bank_path = f"/v1/default/banks/{urllib.parse.quote(self.bank, safe='')}"
         self._curate = curates(config)
+        self._atomic = config.get("hindsight_atomic_delete") is True
         self._key_file = key_file if Mem0MemoryProvider._truthy(config.get("hindsight_key_refresh", False)) else None
 
     def _rotated_key(self, sent: str) -> str:
@@ -394,18 +399,33 @@ class HindsightClient(_DirectRestMem0Client):
         whole = not page.get("next_cursor") and len(docs) >= int(page.get("total") or 0)
         return list(rows.values()), complete and hidden_complete and whole
 
-    def select(self, text: str, limit: int) -> Optional[dict]:
+    def _lookup(self, path: str, body: dict, deadline: float) -> Any:
+        """One selection read of a batch: it ends after ``_SELECT_TIMEOUT_S``, or with the batch if that is earlier."""
+        now = time.monotonic()
+        if is_interrupted() or now >= deadline:
+            raise TimeoutError
+        try:
+            return self._request("POST", path, body=body, timeout=_SELECT_TIMEOUT_S, deadline=min(deadline, now + _SELECT_TIMEOUT_S))
+        except Exception as e:
+            if getattr(e, "rejected", False):
+                raise
+            raise LookupFailed(path) from e
+
+    def select(self, text: str, limit: int, *, deadline: Optional[float] = None) -> Optional[dict]:
         """``total`` facts in the bank, the ``count`` that hold ``text`` (forgotten and superseded ones too),
         and the ``ids`` of the first ``limit``: the store searches, nothing is read here. None: switched off."""
-        if not self._curate:
+        if not (self._curate or self._atomic):
             return None
         if not text:
             raise Mem0MemoryProvider.FilterRefused("refused: this filter names every memory. Whole-store/mass deletion is an "
                                                    "operator-CLI action, not an agent tool.")
-        if len(text.strip()) < _SELECT_CHARS[0] or len(text) > _SELECT_CHARS[1] or "\0" in text:
+        length = len(text) if self._atomic else len(text.strip())
+        if not text.strip() or length < _SELECT_CHARS[0] or len(text) > _SELECT_CHARS[1] or "\0" in text:
             raise Mem0MemoryProvider.FilterRefused("refused: a filter is a text of {} to {} characters.".format(*_SELECT_CHARS))
-        return self._request("POST", "/ext/fleet/select", timeout=_SELECT_TIMEOUT_S,
-                             body={"bank_id": self.bank, "text": text, "limit": min(limit, _SELECT_MAX)})
+        body = {"bank_id": self.bank, "text": text, "limit": min(limit, _SELECT_MAX)}
+        if deadline is not None:
+            return self._lookup("/ext/fleet/select", body, deadline)
+        return self._request("POST", "/ext/fleet/select", timeout=_SELECT_TIMEOUT_S, body=body)
 
     def get(self, memory_id):
         """The document as one row, {} when there is none. Forgotten = its facts are all invalidated."""
@@ -722,15 +742,17 @@ class HindsightClient(_DirectRestMem0Client):
             e.queued_save_dropped = True   # for the reply and the ledger
             logger.error("hindsight: a delete may have been applied; the queued write of that memory stays dropped")
 
-    def linked(self, memory_id: str) -> Optional[dict]:
+    def linked(self, memory_id: str, *, deadline=None) -> Optional[dict]:
         """The memories this one replaced, over every step, the last link first: ``ids``, and the counts of
         what the store left alone: links it could not attribute (``ambiguous``, ``unattributed``) and memories of
         ``other_agents`` or ``untagged`` ones. ``about``: when each was last saved, whether it is live, and its version.
         None: switched off."""
+        body = {"bank_id": self.bank, "id": str(memory_id), "agent_id": self._agent_id}
+        if deadline is not None:
+            return self._lookup("/ext/fleet/linked", body, deadline) or {"ids": []}
         if not self._curate:
             return None
-        return self._request("POST", "/ext/fleet/linked", missing_ok=True, timeout=120.0, body={
-            "bank_id": self.bank, "id": str(memory_id), "agent_id": self._agent_id}) or {"ids": []}
+        return self._request("POST", "/ext/fleet/linked", missing_ok=True, timeout=120.0, body=body) or {"ids": []}
 
     def changed(self, versions: Dict[str, str]) -> List[str]:
         """The ids of these that are stored and not in the version given; all of them when that cannot be asked
