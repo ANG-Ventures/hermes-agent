@@ -111,6 +111,20 @@ def test_an_owner_that_lost_its_claim_cannot_move_the_new_owners_run(conn):
     assert store.move(conn, occ.id, expect="claimed", to="running", owner="laptop:1")
 
 
+def test_a_stale_worker_cannot_finish_the_next_claim_of_its_own_scheduler(conn, monkeypatch):
+    monkeypatch.setenv("HERMES_MACHINE_ID", "studio")  # one process, or two that carry one id
+    occ = store.plan(conn, JOB, _slot(28), "schedule", schedule_key=KEY)
+    stale, current = store.claim_owner(), store.claim_owner()
+    assert stale.startswith("studio:") and current.startswith("studio:")
+    assert store.claim(conn, occ.id, owner=stale, lease_until=LEASE)
+    assert store.move(conn, occ.id, expect="claimed", to="due")  # its lease ran out
+    assert store.claim(conn, occ.id, owner=current, lease_until=LEASE)
+    assert store.move(conn, occ.id, expect="claimed", to="running", execution_id="exec-b", owner=current)
+    assert not store.move(conn, occ.id, expect="running", to="done", execution_id="exec-a", owner=stale)
+    (row,) = store.open_for(conn, JOB)
+    assert (row.state, row.owner, row.execution_id) == ("running", current, "exec-b")
+
+
 def test_next_run_at_is_the_earliest_open_start(conn):
     assert store.next_run_at(conn, JOB) is None
     held = store.plan(conn, JOB, _slot(28), "retry", schedule_key=KEY, not_before=_slot(30), hold_reason="quota")
@@ -133,6 +147,16 @@ def test_prune_keeps_the_newest_done_slot_and_every_open_row(conn):
     assert store.prune(conn, keep_per_job=0) == 1
     assert _ids(conn) == {newest_done, still_open, manual[-1]}
     assert old_done not in _ids(conn)
+
+
+def test_prune_keeps_the_scheduled_slot_when_a_manual_run_was_requeued(conn):
+    _finish(conn, 1)
+    manual = _finish(conn, 2, cause="manual")
+    again = store.plan(conn, JOB, _slot(3), "requeue", schedule_key=KEY, retry_of=manual)
+    assert store.move(conn, again.id, expect="due", to="done")
+    store.prune(conn, keep_per_job=0)
+    with pytest.raises(sqlite3.IntegrityError):  # the slot of day 1 ran and cannot be planned again
+        store.plan(conn, JOB, _slot(1), "schedule", schedule_key=KEY)
 
 
 CALLS = {

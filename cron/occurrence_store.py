@@ -4,12 +4,12 @@
 Every function takes the connection of an open ``cron.jobs._runtime_txn()``, under the jobs lock, so an
 occurrence and the job's run row change together or not at all. Nothing here commits.
 
-``owner`` holds ``cron.jobs._machine_id()`` of the claiming scheduler: ``HERMES_MACHINE_ID`` when set, else
-``hostname:pid``. The host name tells apart the schedulers of two computers, the pid two processes on one. A claim
-only ever takes a ``due`` row, so of two schedulers on one store one wins, even with the same ``owner`` (both can
-carry one ``HERMES_MACHINE_ID``). That covers one database file. Computers do not share the file: between them
-``runs_on.rows_for_this_host`` drops the other computer's jobs before the due scan, and a caller must not plan or
-claim an occurrence of a job it dropped.
+``owner`` names one acquisition, not one scheduler: ``claim_owner()``, taken new for each claim, in the form of
+``fire_claim["by"]`` (``cron.jobs._machine_id()``, then a random token). The first part says which scheduler has the
+row. The token is what ``move(owner=...)`` checks: one process can claim a row again after losing it, and two can carry
+one ``HERMES_MACHINE_ID``. A claim only ever takes a ``due`` row, so of two schedulers on one store one wins. That
+covers one database file. Computers do not share the file: between them ``runs_on.rows_for_this_host`` drops the other
+computer's jobs before the due scan, and a caller must not plan or claim an occurrence of a job it dropped.
 
 ``lease_until`` is not enforced here. A scheduler that finds a dead owner's claim reads it and moves it back to
 ``due`` in one transaction; it is then free to claim.
@@ -122,8 +122,16 @@ def plan(conn: sqlite3.Connection, job_id: str, due_at: str, cause: Cause, *, sc
     return occ
 
 
+def claim_owner() -> str:
+    """A new ``owner`` for one claim (module docstring)."""
+    from cron.jobs import _machine_id  # cron.jobs will import this module
+
+    return f"{_machine_id()}:{secrets.token_hex(16)}"
+
+
 def claim(conn: sqlite3.Connection, occ_id: str, *, owner: str, lease_until: str) -> bool:
-    """Take a ``due`` occurrence for *owner* (module docstring). False: another owner has it, or it is not due."""
+    """Take a ``due`` occurrence for *owner*, a new ``claim_owner()``. False: another owner has it, or it is not
+    ``due``. The clock is not read: the caller's due scan decides when a row may start (``next_run_at``)."""
     lease_until = _instant(lease_until, "lease_until")
     with _store_errors():
         return conn.execute(
@@ -134,7 +142,7 @@ def claim(conn: sqlite3.Connection, occ_id: str, *, owner: str, lease_until: str
 def move(conn: sqlite3.Connection, occ_id: str, *, expect: State, to: State, execution_id: Optional[str] = None,
          owner: Optional[str] = None) -> bool:
     """Compare-and-set the state. False: the state is no longer *expect*, or, with *owner*, the claim is no longer
-    theirs (a scheduler that outlived its lease must not finish the run of the one that took over).
+    theirs (a worker that outlived its lease must not finish the run of the claim that replaced it).
 
     Owner and lease last while the row is claimed or running, the hold while it is held, the prompt while it is
     open."""
@@ -165,13 +173,14 @@ def next_run_at(conn: sqlite3.Connection, job_id: str) -> Optional[str]:
 
 def prune(conn: sqlite3.Connection, *, keep_per_job: int = 50) -> int:
     """Delete closed occurrences past the newest *keep_per_job* of each job; returns how many. A job's newest ``done``
-    slot always stays: it is the proof that a store rewound to an older time must not fire that slot again. A manual
-    run has no slot, so its newest ``done`` row is kept beside that one and never in its place."""
+    slot always stays: it is the proof that a store rewound to an older time must not fire that slot again. The newest
+    ``done`` row of each cause is kept, because a manual run, or the requeue of one, is not a scheduled slot and must
+    not take the place of one."""
     newest = "ORDER BY due_at DESC, created_at DESC, id DESC"
     with _store_errors():
         return conn.execute(
             "DELETE FROM occurrences WHERE id IN (SELECT id FROM (SELECT id, state,"
             f" row_number() OVER (PARTITION BY job_id {newest}) AS nth,"
-            f" row_number() OVER (PARTITION BY job_id, state, cause='manual' {newest}) AS nth_alike"
+            f" row_number() OVER (PARTITION BY job_id, state, cause {newest}) AS nth_alike"
             f" FROM occurrences WHERE NOT ({_IS_OPEN}))"
             " WHERE nth > ? AND NOT (state='done' AND nth_alike=1))", (keep_per_job,)).rowcount
