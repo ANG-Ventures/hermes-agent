@@ -1556,14 +1556,14 @@ def test_count_running_by_placement_reads_one_snapshot(kanban_home, monkeypatch)
     real = kwp.running_by_host
     wrote = []
 
-    def finish_then_read(conn):
+    def finish_then_read(conn, **kw):
         # WAL: the write lands but the open read snapshot does not see it.
         with kb.connect_closing() as other:
             other.execute("PRAGMA busy_timeout=2000")  # a lock wait fails fast, not at 120 s
             other.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
             other.commit()
         wrote.append(tid)
-        return real(conn)
+        return real(conn, **kw)
 
     monkeypatch.setattr(kwp, "running_by_host", finish_then_read)
     assert kb.count_running_by_placement([{"slug": "default"}]) == {"default": (1, {"ace-ai": 1})}

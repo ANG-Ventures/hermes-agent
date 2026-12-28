@@ -3468,7 +3468,7 @@ class _CronRunScope:
         self._non_dispatcher_token = None
         self._spend_token = None
 
-    def enter(self) -> None:
+    def enter(self, session_id: str = "") -> None:
         # Scope cron approval policy; exit() RESETS via token (pinning "" would suppress the legacy
         # os.environ fallback used by standalone entrypoints/tests).
         self._cron_session_token = self._cron_session_var.set("1")
@@ -3476,7 +3476,7 @@ class _CronRunScope:
         # HERMES_KANBAN_TASK in env, and an unrelated job could close the worker's task. Must be a
         # ContextVar, NOT an os.environ clear (env is shared with the worker heartbeat and
         # concurrent jobs); copy_context() carries it into the agent thread.
-        self._non_dispatcher_token = enter_non_dispatcher_owned_context()
+        self._non_dispatcher_token = enter_non_dispatcher_owned_context(session_id)
         # Each run is its own MCP spend "chat" (its approval session key is "" for every job).
         from tools.mcp.policy import bind_run
         self._spend_token = bind_run(self.task_id)
@@ -3697,7 +3697,7 @@ def run_job(
         logger.info("Running job '%s' (ID: %s)", job_name, job_id)
         logger.info("Prompt: %s", prompt_text[:100])
         scope = _CronRunScope(job, job_id, execution_id)
-        scope.enter()
+        scope.enter(_cron_session_id)
         if scope.workdir:
             logger.info("Job '%s': using task-scoped workdir %s", job_id, scope.workdir)
         _reload_dotenv_and_publish_delivery_target(job)

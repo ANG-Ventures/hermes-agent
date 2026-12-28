@@ -61,11 +61,11 @@ def _local_modules(rels) -> set[str]:
     return names
 
 
-def _type_checking_nodes(tree: ast.AST) -> set[int]:
+def _type_checking_nodes(tree: ast.AST, nodes: list[ast.AST] | None = None) -> set[int]:
+    """Ids of the nodes under ``if TYPE_CHECKING``. ``nodes``: every ``ast.If`` of ``tree``, when the caller has them."""
     skipped: set[int] = set()
-    for node in ast.walk(tree):
-        test = getattr(node, "test", None)
-        if isinstance(node, ast.If) and (getattr(test, "id", None) or getattr(test, "attr", None)) == "TYPE_CHECKING":
+    for node in ast.walk(tree) if nodes is None else nodes:
+        if isinstance(node, ast.If) and (getattr(node.test, "id", None) or getattr(node.test, "attr", None)) == "TYPE_CHECKING":
             skipped |= {id(n) for stmt in node.body for n in ast.walk(stmt)}
     return skipped
 

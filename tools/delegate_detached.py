@@ -917,12 +917,16 @@ def main(argv: Optional[list] = None) -> int:
     job_dir = Path(args.job)
     boot_env = dict(os.environ)  # a restarted unit boots its dependencies again: the marker is still in here
     _boot_dependencies()
+    # health: allow PLC0415 -- the agent package loads jiter: not before the dependency boot
+    from agent.execution import enter_process_from_env
     from tools.delegation_code_pin import pin_code
 
-    return _child_main(job_dir, code_moved=pin_code(
+    code_moved = pin_code(
         restart_env=boot_env,
         # A new phase is progress to the gateway's stall monitor, which sees nothing else while a unit loads.
-        on_restart=lambda number: _Heartbeat(job_dir).set_phase(f"code restart {number}")))
+        on_restart=lambda number: _Heartbeat(job_dir).set_phase(f"code restart {number}"))
+    enter_process_from_env("delegation_unit")  # after the pin: it loads the CLI, which enters
+    return _child_main(job_dir, code_moved=code_moved)
 
 
 if __name__ == "__main__":

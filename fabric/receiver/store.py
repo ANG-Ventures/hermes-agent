@@ -21,7 +21,9 @@ every row of the copy is filed.
 A batch may carry the session's LCM summary tree (``session_export.lcm``). Its rows are kept with the numbers of the
 computer that sent them and returned on a pull as one whole tree; nothing is renumbered here. Rows are only added to
 a tree of the same epoch, since another computer's numbers name other rows. A whole tree without a row says that the
-session has none, and the copy then holds none. A tail's tree is not kept.
+session has none, and the copy then holds none. A tree that a later epoch's own tree replaces is filed with the tail
+of the computer and epoch that sent it (``tail_tree``): that computer may have sent it after the later one pulled
+(model ``late-tree-acked-then-replaced``). The tree of a batch that is itself filed as a tail is not kept.
 
 An epoch starts on the history the copy holds. The first batch of a new epoch says which epoch's copy its history
 was built on (``base_epoch``); when that is below the epoch held, a computer came back with an old copy, and the
@@ -92,6 +94,14 @@ CREATE TABLE IF NOT EXISTS copy_manifest_marks (
     version INTEGER NOT NULL,
     at_ms INTEGER NOT NULL,
     PRIMARY KEY (session_id, epoch)
+);
+CREATE TABLE IF NOT EXISTS copy_tail_lcm (
+    tail_id INTEGER NOT NULL,
+    part TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (tail_id, part, seq, name)
 );
 CREATE TABLE IF NOT EXISTS copy_tails (
     tail_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -260,7 +270,10 @@ class CentralStore:
         if count != batch["row_count"]:
             raise _Resend(f"the copy would hold {count} rows, the session holds {batch['row_count']}")
         export = dict(json.loads(held.export) if held else {}, **batch["session_export"])
-        lcm_epoch = self._put_tree(conn, session_id, epoch, held.lcm_epoch if held else 0, export.pop("lcm", None))
+        lcm = export.pop("lcm", None)
+        if held and lcm is not None and lcm["whole"] and held.lcm_epoch not in (0, epoch):
+            self._file_tree(conn, session_id, held)
+        lcm_epoch = self._put_tree(conn, session_id, epoch, held.lcm_epoch if held else 0, lcm)
         conn.execute("INSERT OR REPLACE INTO copy_sessions VALUES (?, ?, ?, ?, ?, ?)",
                      (session_id, host, epoch, batch["through_version"], json.dumps(export), lcm_epoch))
         self._put_manifest(conn, batch)
@@ -287,11 +300,33 @@ class CentralStore:
                           for name, value in named])
         return epoch if conn.execute("SELECT 1 FROM copy_lcm WHERE session_id = ?", (session_id,)).fetchone() else 0
 
+    def _file_tree(self, conn: sqlite3.Connection, session_id: str, held: _Held) -> None:
+        """A later epoch's whole tree is about to replace the one held, which is another computer's. That computer
+        may have sent it after the later one pulled, so the later tree was not built on it, and the sender was
+        told it is saved: it goes to the tail of the computer and epoch that sent it."""
+        sender = conn.execute("SELECT host FROM copy_manifests WHERE session_id = ? AND epoch = ?",
+                              (session_id, held.lcm_epoch)).fetchone()
+        tail_id = self._tail_id(conn, session_id, sender[0] if sender else held.host, held.lcm_epoch,
+                                "a later epoch's summary tree replaced this one")
+        conn.execute("INSERT OR IGNORE INTO copy_tail_lcm SELECT ?, part, seq, name, value FROM copy_lcm "
+                     "WHERE session_id = ?", (tail_id, session_id))
+
     def _tree(self, session_id: str) -> dict[str, Any]:
         """The summary tree held for *session_id*, as one whole ``lcm`` value."""
+        return self._tree_of("SELECT part, name, value FROM copy_lcm WHERE session_id = ? ORDER BY part, seq, name",
+                             session_id)
+
+    def tail_tree(self, tail_id: int) -> Optional[dict[str, Any]]:
+        """The summary tree filed with one tail, as one whole ``lcm`` value; None when it has none."""
+        if self._conn.execute("SELECT 1 FROM copy_tail_lcm WHERE tail_id = ?", (tail_id,)).fetchone() is None:
+            return None
+        return self._tree_of("SELECT part, name, value FROM copy_tail_lcm WHERE tail_id = ? ORDER BY part, seq, name",
+                             tail_id)
+
+    def _tree_of(self, query: str, key: Any) -> dict[str, Any]:
+        """The rows *query* finds for *key* (part, name, value), as one whole ``lcm`` value."""
         tree: dict[str, Any] = {"whole": True, "messages": [], "nodes": [], "lifecycle": None, "files": {}}
-        for part, name, value in self._conn.execute(
-                "SELECT part, name, value FROM copy_lcm WHERE session_id = ? ORDER BY part, seq, name", (session_id,)):
+        for part, name, value in self._conn.execute(query, (key,)):
             if part == "files":
                 tree["files"][name] = json.loads(value)
             elif part == "lifecycle":
@@ -439,6 +474,7 @@ class CentralStore:
             old = conn.execute("SELECT tail_id, session_id FROM copy_tails WHERE kept = 0 AND filed_at_ms < ?",
                                (self._now_ms() - older_than_ms,)).fetchall()
             conn.executemany("DELETE FROM copy_rows WHERE tail_id = ? AND session_id = ?", old)
+            conn.executemany("DELETE FROM copy_tail_lcm WHERE tail_id = ?", [(tail_id,) for tail_id, _ in old])
             conn.executemany("DELETE FROM copy_tails WHERE tail_id = ?", [(tail_id,) for tail_id, _ in old])
         return len(old)
 

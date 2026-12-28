@@ -971,10 +971,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
     from hermes_cli import kanban_delegations_board as _kdb
 
     if boards is None:
-        try:
-            boards = kb.list_boards(include_archived=False)
-        except Exception:
-            boards = [kb.read_board_metadata(kb.DEFAULT_BOARD)]
+        boards = kb.sweep_boards()
     queued = 0
     seen: set[str] = set()
     memo: dict = {}

@@ -15,7 +15,7 @@ from unittest.mock import Mock
 import pytest
 
 from gateway import kanban_watchers as watchers
-from hermes_cli import config, kanban_db as kb
+from hermes_cli import config, kanban_db as kb, kanban_db_boards
 # Upstream split the dispatcher surface out of kanban_db: the gateway reads dispatch_once /
 # has_spawnable_ready / reap_worker_zombies / resolve_max_in_progress from kanban_db_dispatch.
 from hermes_cli import kanban_db_dispatch as kbd
@@ -298,3 +298,24 @@ def test_dispatch_starvation_opens_and_closes_one_inbox_item(monkeypatch):
     run.return_value.returncode = 3                    # split disabled
     assert not watchers._file_dispatch_starvation("house-voice", "dispatch stalled")
     assert not watchers._resolve_dispatch_starvation("house-voice")
+
+
+@pytest.mark.asyncio
+async def test_a_bad_archived_flag_on_one_board_does_not_stop_dispatch_on_the_others(boards, monkeypatch):
+    """The strict listing refused, the tick fell back to ``default`` alone and subs-ace got no spawn."""
+    monkeypatch.setattr(kb, "list_boards", kanban_db_boards.list_boards)
+    kb.write_board_metadata("subs-ace", name="subs")
+    kb.write_board_metadata("odd", name="odd")
+    kb.board_metadata_path("odd").write_text('{"archived": "false"}', encoding="utf-8")
+    b = runner()
+    task = asyncio.create_task(b._kanban_dispatcher_watcher())
+    try:
+        for _ in range(40):
+            _delay, resume = await boards.clock.paused(task)
+            resume.set_result(None)
+            if len(boards.calls) >= 2:
+                break
+    finally:
+        await cancel(task, b)
+    assert {c[0]: c[3] for c in boards.calls[:2]} == {"default": 2, "subs-ace": 2}, boards.calls
+    assert "odd" not in {c[0] for c in boards.calls}
