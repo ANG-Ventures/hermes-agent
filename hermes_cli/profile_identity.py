@@ -23,7 +23,12 @@ from __future__ import annotations
 
 import contextlib
 import sys
+from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from hermes_cli.conversations import Rename
 
 
 def migrate_profile_identity(old_name: str, new_name: str) -> bool:
@@ -38,9 +43,10 @@ def migrate_profile_identity(old_name: str, new_name: str) -> bool:
     A live multiplexer holds the routing index in memory and therefore stays the owner of that
     portion of the migration (the CLI delegates to its control verb); checkpoint identity and,
     with no live multiplexer, session identity are durable-only and safe to rewrite here.
-    Idempotent: re-running a completed migration succeeds with nothing left to rekey. Returns True
-    when all applicable identity was migrated, False when any durable migration failed or a live
-    gateway would not accept the routing migration.
+    Idempotent: re-running a completed migration succeeds with nothing left to rekey. Where the rename is on
+    record as completed (``conversations.last_rename``) the session identity is not touched at all: what has the
+    old name by now belongs to a later profile. Returns True when all applicable identity was migrated, False
+    when any durable migration failed or a live gateway would not accept the routing migration.
     """
     from hermes_cli.profiles import _canon_valid, _live_default_multiplexer, _unknown_profile_error, get_profile_dir
     old_canon = _canon_valid(old_name)
@@ -49,7 +55,7 @@ def migrate_profile_identity(old_name: str, new_name: str) -> bool:
         raise ValueError("Identity migration applies to named profiles only.")
     if not get_profile_dir(new_canon).is_dir():
         raise _unknown_profile_error(new_canon)
-    return _migrate_profile_identity(old_canon, new_canon, _live_default_multiplexer())
+    return _migrate_profile_identity(old_canon, new_canon, _live_default_multiplexer(), retry=True)
 
 
 def purge_profile_identity(profile: str) -> bool:
@@ -208,7 +214,21 @@ def _migrate_kanban_board_owners(old_canon: str, new_canon: str) -> bool:
     return True
 
 
-def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) -> bool:
+def _record_conversation_rename(rename: Rename) -> bool:
+    """Record *rename* for ``gateway/conversations.db``: the gateways move its rows on that record only."""
+    from hermes_cli import conversations
+    try:
+        conversations.record_rename(rename)
+    except OSError as exc:
+        print(
+            f"⚠ Profile was renamed, but that could not be recorded for its conversation ids ({exc}). Retry with:\n"
+            f"    hermes profile migrate-identity {rename.old} {rename.new}",
+            file=sys.stderr)
+        return False
+    return True
+
+
+def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool, *, retry: bool = False) -> bool:
     """Rekey renamed-profile identity without racing a live gateway's in-memory routing index.
 
     Returns True when every applicable identity was migrated. Session/routing identity is handled
@@ -218,6 +238,19 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
     """
     checkpoint_migrated = _migrate_checkpoint_identity(old_canon, new_canon)
     checkpoint_migrated = _migrate_kanban_board_owners(old_canon, new_canon) and checkpoint_migrated
+
+    from hermes_cli import conversations
+    try:
+        rename = conversations.last_rename(old_canon, new_canon) if retry else None
+    except OSError as exc:
+        print(f"⚠ Cannot tell whether this rename was migrated already ({exc}): session identity is left as it is.",
+              file=sys.stderr)
+        return False
+    if rename is not None and rename.moved:
+        return checkpoint_migrated  # done: what has the old name now belongs to a later profile
+    if rename is None:
+        rename = conversations.new_rename(old_canon, new_canon)
+        checkpoint_migrated = _record_conversation_rename(rename) and checkpoint_migrated
 
     if live_mux:
         from hermes_constants import get_default_hermes_root
@@ -245,7 +278,7 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
     from hermes_constants import get_default_hermes_root
     from persistence_assembly import open_persistence, profile_scope, store_exists, store_location
     root = get_default_hermes_root()
-    migrated = checkpoint_migrated
+    migrated = True
     for scope in (profile_scope(home=root), profile_scope(home=get_profile_dir(new_canon))):
         if not store_exists(scope):
             continue
@@ -263,7 +296,9 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
             if store is not None:
                 with contextlib.suppress(Exception):
                     store.close()
-    return migrated
+    if migrated:  # a live gateway records this itself
+        migrated = _record_conversation_rename(replace(rename, moved=True))
+    return migrated and checkpoint_migrated
 
 
 def _record_profile_rename(new_dir: Path, old_canon: str) -> None:

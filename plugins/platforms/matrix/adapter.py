@@ -53,7 +53,7 @@ from agent.i18n import t
 from agent.secret_scope import get_secret
 from gateway.platforms._shared import (
     apply_yaml_bridge as _apply_yaml_bridge, extra_or_secret as _extra_or_secret,
-    get_scoped_secret as _get_scoped_secret, send_error)
+    get_scoped_secret as _get_scoped_secret, send_error, undelivered_error)
 
 try:
     from mautrix.types import (
@@ -1683,6 +1683,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
             return SendResult(success=False, error="no images to send")
         from urllib.parse import unquote as _unquote
         total = len(images)
+        undelivered: dict[str, str] = {}  # as the base method reports it
         delivered = linked = False  # linked: an image's URL went out as text (no second notice)
         for idx, (image_url, alt_text) in enumerate(images, start=1):
             if human_delay > 0 and idx > 1:
@@ -1695,9 +1696,12 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
                 result = await self.send_image(chat_id=chat_id, image_url=image_url, caption=caption, metadata=metadata)
             if not result.success:
                 logger.warning("Matrix: failed to send image %d/%d: %s", idx, total, result.error)
+            if (missed := undelivered_error(result)) is not None:
+                undelivered[image_url] = missed
             delivered, linked = delivered or (result.success and not result.link_fallback), linked or result.success
         return SendResult(success=delivered, error=None if delivered else "all images failed to send",
-                          link_fallback=linked and not delivered)
+                          link_fallback=linked and not delivered,
+                          raw_response={"undelivered_images": undelivered} if undelivered else None)
 
     async def send_document(
         self, chat_id: str, file_path: str, caption: Optional[str] = None, file_name: Optional[str] = None,

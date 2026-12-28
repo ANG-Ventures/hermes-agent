@@ -5095,11 +5095,9 @@ def _runtime_health_lines() -> list[str]:
     return lines
 
 
-
 def _print_info_lines(*lines: str) -> None:
     for line in lines:
         print_info(line)
-
 
 
 # WhatsApp/Feishu setup flows live in their plugins' adapter.py::interactive_setup.
@@ -5358,7 +5356,9 @@ def _print_lines(*lines: str) -> None:
 
 
 def _print_runtime_health() -> None:
-    runtime_lines = _runtime_health_lines()
+    from gateway.kanban_wake_queue import status_lines
+    from gateway.status import read_runtime_status
+    runtime_lines = [*_runtime_health_lines(), *status_lines(read_runtime_status())]
     if runtime_lines:
         print()
         print("Recent gateway health:")

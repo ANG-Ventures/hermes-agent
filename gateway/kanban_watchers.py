@@ -17,7 +17,6 @@ refusal paging) as the loop bodies ``GatewayRunner`` runs.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 import math
 import os
@@ -30,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 from agent.i18n import t
+from gateway.kanban_artifact_delivery import deliver_artifacts
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
     _kanban_dispatch_allowed,
@@ -60,8 +60,6 @@ from gateway.routing_identity import (
     routing_key_carries_identity,
 )
 
-_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-_VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
 
 class _WakeRoutingIdentity(NamedTuple):
     """One coherent routing identity from a live session entry."""
@@ -2197,6 +2195,7 @@ class GatewayKanbanWatchersMixin:
         from gateway import kanban_notify_suppress as _ns
         from gateway import kanban_notifier_settle as _settle
         from gateway import kanban_wake_defer as _defer
+        from gateway import kanban_wake_queue as _wake_queue
 
         home_cache: _hr.HomeCache = getattr(self, "_kanban_home_cache", None) or _hr.HomeCache()
         self._kanban_home_cache = home_cache
@@ -2221,6 +2220,9 @@ class GatewayKanbanWatchersMixin:
 
         _waiting: list = []  # what is left of a tick after one of its deliveries raised
         while self._running or _waiting:
+            # Boomerang v2 P3b (spec §5.7): open boomerang-wake claims whose child died (a restart empties the
+            # in-process registry) or outlived max_minutes. Before this tick admits a new wake (t_af5e0309).
+            await _wake_queue.reconcile_tick(self)
             try:
                 deliveries, _waiting = _waiting, []
                 _gc_due = time.monotonic() >= _gc_next_at
@@ -3399,15 +3401,6 @@ class GatewayKanbanWatchersMixin:
                 await _owner_wake.tick(self)
             except Exception as exc:
                 logger.warning("kanban owner-wake tick failed: %s", exc)
-            # Boomerang v2 P3b (spec §5.7): open boomerang-wake claims whose child died (a
-            # restart empties the in-process registry, so the first tick after startup
-            # re-surfaces them) or outlived max_minutes. A no-op with no claim file.
-            try:
-                from gateway import kanban_boomerang_wake as _ah_rec
-
-                await _ah_rec.reconcile(self)
-            except Exception as exc:
-                logger.warning("kanban boomerang-wake reconcile failed: %s", exc)
             # t_b7b31563: fire deferred human-owner wakes once the gate clears
             # or their ceiling passes.
             try:
@@ -3494,38 +3487,17 @@ class GatewayKanbanWatchersMixin:
         Sources, in priority order: ``event_payload['artifacts']``,
         ``event_payload['summary']``, then ``task.result`` (legacy). Paths are
         deduplicated, missing files are skipped (may be mentioned for
-        reference only), and upload errors are logged, never raised.
+        reference only), and a file that does not arrive is reported in
+        the chat, never raised (``kanban_artifact_delivery``).
         ``paths`` (from ``_kanban_artifact_paths``) skips the scan.
         """
         candidates = (
             list(paths) if paths is not None
             else await asyncio.to_thread(self._kanban_artifact_paths, adapter, event_payload, task)
         )
-        if not candidates:
-            return
-
-        from urllib.parse import quote as _quote
-        from gateway.platforms.docker_media_paths import stage_docker_media
-
-        async with contextlib.AsyncExitStack() as cleanup:
-            _, candidates = await stage_docker_media([], candidates, cleanup)
-            # Images ride one send_multiple_images call (batch uploads on Signal/Slack).
-            image_paths = [p for p in candidates if Path(p).suffix.lower() in _IMAGE_EXTS]
-            other_paths = [p for p in candidates if Path(p).suffix.lower() not in _IMAGE_EXTS]
-            if image_paths:
-                try:
-                    batch = [(f"file://{_quote(p)}", "") for p in image_paths]
-                    await adapter.send_multiple_images(chat_id=chat_id, images=batch, metadata=metadata)
-                except Exception as exc:
-                    logger.warning("kanban notifier: image batch upload failed: %s", exc)
-            for path in other_paths:
-                try:
-                    if Path(path).suffix.lower() in _VIDEO_EXTS:
-                        await adapter.send_video(chat_id=chat_id, video_path=path, metadata=metadata)
-                    else:
-                        await adapter.send_document(chat_id=chat_id, file_path=path, metadata=metadata)
-                except Exception as exc:
-                    logger.warning("kanban notifier: artifact upload (%s) failed: %s", path, exc)
+        if candidates:
+            await deliver_artifacts(adapter, chat_id=chat_id, metadata=metadata, paths=candidates,
+                                    task_id=getattr(task, "id", None) or "card")
 
     async def _kanban_dispatcher_watcher(self) -> None:
         """Own leadership until the watcher and any in-flight service work exit."""

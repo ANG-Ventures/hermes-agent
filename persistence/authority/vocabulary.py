@@ -10,9 +10,12 @@ from typing import Any
 
 __all__ = [
     "ADMISSION_QUEUE_MAX",
+    "ADMISSION_WAKE_MAX",
     "ADMITTED_REQUEST_CONFLICT",
+    "AUTHOR_KINDS",
     "CRON_PRINCIPAL_ID",
     "CRON_REQUEST_PREFIX",
+    "DIGEST_KEY_PREFIX",
     "LEGACY_CREATION_SOURCES",
     "LEGACY_LOCAL_SOURCES",
     "NOT_CLIENT_LABELS",
@@ -27,6 +30,15 @@ __all__ = [
 
 #: Queued inputs one session holds; ``admit`` refuses the next with ``queue_full``.
 ADMISSION_QUEUE_MAX = 32
+
+#: Queued wakes one session holds beside those (``AdmissionFacts.is_wake``); neither side counts the other's rows.
+ADMISSION_WAKE_MAX = 8
+
+#: Who wrote an input (``AdmissionFacts.author_kind``; the ``admission_facts`` CHECK set).
+AUTHOR_KINDS = frozenset({"person", "wake", "goal", "cron", "api", "plugin", "resume"})
+
+#: A wake whose ``coalesce_key`` starts so carries the wakes past the limit: never counted, never refused by it.
+DIGEST_KEY_PREFIX = "digest:"
 
 #: The field and detail of the one ``admission_conflict`` that proves the request was already admitted: this principal's request id on this target holds an admission with another payload. Every other conflict (route, binding, lineage) carries no such proof, so a client tells them apart by this field.
 ADMITTED_REQUEST_CONFLICT = {"field": "request_id", "detail": "this request id was already admitted with another payload"}

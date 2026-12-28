@@ -11,6 +11,18 @@ LEGACY_TOOL_ALIASES: dict[str, str] = {
     "todo": "todo_list", "cronjob": "cronjob_manage", "process": "process_manage",
     "tour": "gui_tour", "tip": "show_tip",
 }
+# The memory tools' names until 2026-12-27, when they stopped naming a store. For one release an old name still
+# works wherever no live tool carries it (a catalog plugin may), so these are not in the unconditional table above.
+RENAMED_MEMORY_TOOLS: dict[str, str] = {
+    f"mem0_{verb}": f"memory_{verb}" for verb in ("profile", "search", "conclude", "remember", "forget", "delete")
+}
+_OLD_MEMORY_TOOL_NAMES = {new: old for old, new in RENAMED_MEMORY_TOOLS.items()}
+
+
+def tool_name_spellings(tool_name: str) -> tuple[str, ...]:
+    """``tool_name`` and the old name an operator's rule may still spell it by."""
+    old = _OLD_MEMORY_TOOL_NAMES.get(tool_name)
+    return (tool_name, old) if old else (tool_name,)
 
 
 # Tools whose interrupted/dangling execution is safe to discard because they

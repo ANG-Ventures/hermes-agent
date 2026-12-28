@@ -1,4 +1,4 @@
-"""``show_learned_date``: recall and mem0_search show the day a fact was learned (t_3f5ee176)."""
+"""``show_learned_date``: recall and memory_search show the day a fact was learned (t_3f5ee176)."""
 
 import pytest
 
@@ -25,7 +25,7 @@ def test_a_recalled_fact_shows_the_day_it_was_learned(stores, make, backend):
         p = make(backend, **extra)
         p.queue_prefetch("where is the NAS in the house")
         p._prefetch_future.result(timeout=10)
-        found = _call(p, "mem0_search", query="where is the NAS in the house")["results"]
+        found = _call(p, "memory_search", query="where is the NAS in the house")["results"]
         return p.prefetch("where is the NAS in the house"), {r["memory"]: r.get("learned") for r in found}, found
 
     text, _, rows = shown()

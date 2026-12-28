@@ -111,6 +111,9 @@ gateway:
     active_ago: " · {seconds} 秒前活跃"
   approve:
     no_pending: "没有待批准的命令。"
+    restart_other_target: "⛔ 未批准：此操作只会重启当前网关，而你的消息指定了其他对象。要重启当前网关，请只发送 /approve。"
+    restart_already_used: "⛔ 未批准：该 /approve 消息已被使用。一次批准只对应一次重启。要再次重启，请发送新的 /approve。"
+    restart_unrecorded: "⛔ 未批准：无法记录此次批准，可能会被重复计算。请检查网关的磁盘，然后重新发送 /approve。"
     once_singular: "✅ 命令已批准。代理正在恢复…"
     once_plural: "✅ 命令已批准（{count} 条命令）。代理正在恢复…"
     session_singular: "✅ 命令已批准（本次会话内允许该模式）。代理正在恢复…"

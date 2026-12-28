@@ -25,6 +25,8 @@ from hermes_cli.model_policy import (
     personal_seat_pin_reason_error,
 )
 
+pytestmark = pytest.mark.usefixtures("lane_names")
+
 OPUS = "claude-opus-5-5"
 
 # Shared with hermes-skills scripts/test_lane_cache_audit_pin_reason.py.

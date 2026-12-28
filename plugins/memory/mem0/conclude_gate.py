@@ -1,4 +1,4 @@
-"""What answers a mem0_conclude before the store is asked: a refusal, or an open maintenance window."""
+"""What answers a memory_conclude before the store is asked: a refusal, or an open maintenance window."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ def reply(provider: Any, conclusion: Any) -> Optional[str]:
         if (held := window.refuse_conclude(provider._user_id, provider._agent_id, conclusion)) is not None:
             return held
     if provider._window_open():
-        held_reply = provider._hold("mem0_conclude", provider._conclude_payload(conclusion))
+        held_reply = provider._hold("memory_conclude", provider._conclude_payload(conclusion))
         if held_reply is not None:
             return json.dumps(held_reply)
     return None

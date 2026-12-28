@@ -51,7 +51,7 @@ STARTED, REFUSED, LOST = "loop_host_started", "loop_host_refused", "loop_host_lo
 # What the dispatcher stamped on this process that the loop needs too. The grant, run id, claim lock, board path and
 # lineage tag (it holds the run id) are deliberately absent.
 _SPAWN_NAMES = (
-    "HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE", "HERMES_KANBAN_BRANCH", "HERMES_KANBAN_DECOMPOSES",
+    "HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE", "HERMES_KANBAN_BRANCH", "HERMES_KANBAN_DECOMPOSES", "HERMES_KANBAN_LOADOUT",
     "HERMES_KANBAN_CARD_BRAIN", "HERMES_KANBAN_SHIM_MODEL_CAPPED_FROM", "KANBAN_CLAIMED_CARD_PIN",
     "KANBAN_PLACEMENT_CAPS", "KANBAN_DEADLINE_EPOCH", "KANBAN_MAX_RUNTIME_S", "TERMINAL_TIMEOUT",
     "TERMINAL_MAX_FOREGROUND_TIMEOUT", "HERMES_PROFILE", "HERMES_SESSION_SOURCE", "HERMES_TENANT", "GH_CALLER",
@@ -164,6 +164,11 @@ def stub_argv(loop_argv: list[str]) -> list[str]:
 
 
 # -- what is sent -------------------------------------------------------------------------------------------------
+
+def mirrored_skill_dir(entry: str) -> bool:
+    """Whether a ``skills.external_dirs`` entry is one the hosts mirror. No other skill of the profile is sent."""
+    return bool(_SKILLS.match(entry))
+
 
 def _portable(value: Any) -> Any:
     """``value`` with skill dirs on the host's mirror and every other ``/Users/`` path dropped."""

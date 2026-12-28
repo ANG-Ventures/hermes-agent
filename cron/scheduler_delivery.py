@@ -1381,7 +1381,7 @@ def _live_send_text(
     """Schedule the text send on the gateway loop; returns ``(adapter_ok, timed_out, message_id)``.
     Re-raises a real send error so the caller falls through to standalone."""
     from agent.async_utils import safe_schedule_threadsafe
-    from gateway.delivery import DeliveryRouter, DeliveryTarget, PartialDeliveryError
+    from gateway.delivery import DeliveryRouter, DeliveryTarget
     job = t.job
     router = DeliveryRouter(t.config, t.target_adapters)
     route_target = DeliveryTarget(
@@ -1431,14 +1431,9 @@ def _live_send_text(
             "to avoid duplicate)",
             job["id"], t.platform_name, t.chat_id)
         return True, True, None
-    except PartialDeliveryError as ex:
-        # The head of a split send is already on screen: a standalone resend would duplicate it.
-        raw = getattr(ex.result, "raw_response", None) or {}
-        _note_target_error(
-            job, f"live adapter send to {t.where} delivered {raw.get('delivered_chunks', '?')} of "
-            f"{raw.get('total_chunks', '?')} chunks, then failed: {ex}", delivery_errors)
-        return True, False, None
     except Exception as ex:
+        if _live_send_was_cut(t, ex, delivery_errors):
+            return True, False, None
         # Real send error (not a slow confirmation): fall through to standalone. The router raises
         # a failed SendResult's error string, so this is where send_path_degraded arrives. The
         # adapter's retryable verdict rides DeliverySendError.send_retryable (None if it didn't).
@@ -2133,5 +2128,5 @@ from cron.scheduler_delivery_media import _send_media_via_adapter
 from cron import scheduler_preflight as _preflight
 from cron import scheduler_script as _script
 from cron.scheduler_delivery_standalone import (
-    _queue_for_live_reconnect, _standalone_send)
+    _live_send_was_cut, _queue_for_live_reconnect, _standalone_send)
 from cron import scheduler_delivery_unloaded as _unloaded

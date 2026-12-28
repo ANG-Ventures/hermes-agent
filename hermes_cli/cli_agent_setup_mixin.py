@@ -11,6 +11,7 @@ import sys
 
 from rich.markup import escape as _escape
 
+from agent.delegation_context import closed_worker
 from agent.i18n import t
 from hermes_cli.kanban_identity import resolve_kanban_worker_chat_identity
 from utils import base_url_host_matches
@@ -919,7 +920,7 @@ class CLIAgentSetupMixin:
                 checkpoint_max_total_size_mb=self.checkpoint_max_total_size_mb,
                 checkpoint_max_file_size_mb=self.checkpoint_max_file_size_mb,
                 pass_session_id=self.pass_session_id, skip_context_files=self.ignore_rules,
-                skip_memory=self.ignore_rules, tool_progress_callback=self._on_tool_progress,
+                skip_memory=self.ignore_rules or closed_worker(), tool_progress_callback=self._on_tool_progress,
                 tool_start_callback=self._on_tool_start if self._inline_diffs_enabled else None,
                 tool_complete_callback=self._on_tool_complete if self._inline_diffs_enabled else None,
                 stream_delta_callback=self._stream_delta if self.streaming_enabled else None,

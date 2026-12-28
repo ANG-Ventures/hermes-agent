@@ -2291,7 +2291,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Typed card records (hermes_cli/record_switch.py), one switch per record: off | shadow | on, read from the board
     # owner's (root) config.yaml. off writes nothing. shadow writes rows and a failed row never fails the board write.
     # on: a failed row fails the board write. Quote 'on': YAML reads a bare on as true, which is off here.
-    "records": {"prs": "off", "reviews": "off", "run_workers": "off"},
+    "records": {"prs": "off", "reviews": "off", "run_workers": "off", "conversations": "off", "delegation_units": "off"},  # conversations: gateway/conversations.db; delegation_units: the profile's own
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
@@ -2351,19 +2351,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Implicit pre-spawn probe per claude relay FAMILY (used when
         # provider_health_probes has no explicit entry). claude-apr / -bpr are
         # held while their OWN relay reports fewer than
-        # provider_health_min_eligible eligible seats; pinned claude-apx-N /
-        # -bpx-N (one sub box each) are held only when that sub ("local" for
-        # N=0, else "sub-vps-N") is listed exhausted/capped_quota by the apx->apr
-        # / bpx->bpr relay. Unreachable/malformed probe fails OPEN. A partial
-        # map overrides only the named family; "" disables that family.
+        # provider_health_min_eligible eligible seats; a pin to one
+        # subscription seat (claude-apx-N, -bpx-N, -alx-N, ...) is held only when
+        # that sub ("local" for N=0, else "sub-vps-N") is listed exhausted /
+        # capped_quota by its relay (a-family -> apr, others -> bpr).
+        # Unreachable/malformed probe fails OPEN. A partial map overrides only
+        # the named family; "" disables that family.
         "pool_health_urls": {
             "claude-apr": "http://127.0.0.1:18810/health",
             "claude-bpr": "http://127.0.0.1:18811/health",
         },
-        # Pinned claude-apx-N / -bpx-N lanes not listed by any relay are judged
-        # on their own sub box: GET <usage-registry bridge_route_base_url>/health
-        # and hold while a usage_limits window (five_hour / seven_day) reports
-        # "rejected" and has not reset. Unreachable/unregistered fails OPEN.
+        # A pinned sub its relay does not list is judged on its own box: GET <usage-registry
+        # bridge_route_base_url>/health and hold while a usage_limits window (five_hour /
+        # seven_day) reports "rejected" and has not reset. Unreachable/unregistered fails OPEN.
         "pool_box_health": True,
         # Per-pool circuit: this many rate_limited run closes on ONE pool within
         # 10 min hold that pool's spawns for 10 min (one #logs line per trip).
@@ -2416,10 +2416,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
         # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
         "orchestrator_profile": "",
-        # The "Orchestrator mode" block of the worker prompt goes only to a card that decomposes: assigned to
-        # orchestrator_profile, loading skill kanban-orchestrator, or saying decompose / decomposition in its
-        # title or body. Read from the root config at spawn. false = every worker gets the block.
-        "orchestrator_guidance_gate": True,
+        # Both from the root config, at spawn. The "Orchestrator mode" block of the worker prompt goes only to a card that decomposes:
+        # assigned to orchestrator_profile, loading skill kanban-orchestrator, or saying decompose / decomposition; false = to every
+        # worker. closed_loadout: the card line `loadout: closed` gives a cut-down start (kanban_worker_loadout.py); false = ignored.
+        "orchestrator_guidance_gate": True, "closed_loadout": True,
         # Assignee when the orchestrator can't match one to an installed profile; "" = default
         # profile. A task never ends up with assignee=None.
         "default_assignee": "",
@@ -3907,7 +3907,7 @@ OPTIONAL_ENV_VARS = OptionalEnvVars({
         "Supermemory API key", "https://supermemory.ai", tools=["supermemory_search"]),
     # ── Mem0 ──
     "MEM0_API_KEY": _tool("Mem0 Platform API key for semantic persistent memory", "Mem0 API key",
-        "https://app.mem0.ai", tools=["mem0_search"]),
+        "https://app.mem0.ai", tools=["memory_search"]),
     # ── OpenViking ──
     "OPENVIKING_API_KEY": _tool("OpenViking API key (leave blank for local dev mode)",
         "OpenViking API key", tools=["viking_search"]),

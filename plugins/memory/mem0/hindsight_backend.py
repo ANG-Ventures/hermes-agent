@@ -27,7 +27,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from tools.context import is_interrupted
 
-from . import _FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only
+from . import (_FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only,
+               register_credential_redaction_value)
 from .capture_pipeline import default_queue_path
 from .capture_queue import KIND_CONCLUDE, conclude_idem_key, held_by_delete
 
@@ -91,7 +92,7 @@ def _way_out(saves: str, doc: str) -> str:
     if not here and "failed" not in saves and "cancelled" not in saves:
         return "that save ends by itself: ask again later"
     return (("" if here else "that save does not end by itself: ")
-            + f"mem0_delete by id {doc} alone (no delete_linked, no confirm_token) drops it and deletes the WHOLE saved turn, every fact "
+            + f"memory_delete by id {doc} alone (no delete_linked, no confirm_token) drops it and deletes the WHOLE saved turn, every fact "
             "in it, not only the one asked for; use it only if all of it should go, otherwise leave it"
             + (" and ask again later" if here else ""))
 
@@ -201,7 +202,6 @@ class HindsightClient(_DirectRestMem0Client):
                 return ""
         except Exception:   # not there, or half written: the 401 stands, and the next one reads again
             return ""
-        from agent.redact import register_credential_redaction_value
         register_credential_redaction_value("mem0.hindsight_api_key", key)
         return key
 
@@ -470,7 +470,7 @@ class HindsightClient(_DirectRestMem0Client):
             if not turn:
                 raise RuntimeError(f"nothing was stored ({e}): a fact of this memory was deleted. Until all of it is deleted the "
                                    f"store takes no text under this id, the old or a new one, and that does not expire. The way "
-                                   f"out: mem0_delete memory_id={doc}, then save it again. Without that tool, ask the operator "
+                                   f"out: memory_delete memory_id={doc}, then save it again. Without that tool, ask the operator "
                                    f"to delete memory {doc}.") from None
             # A turn sent again: what was left of it when the fact went is stored, and nothing more may be.
         if not wait:
@@ -758,7 +758,7 @@ class HindsightClient(_DirectRestMem0Client):
 
     def retire(self, facts: List[dict], by: str) -> int:
         """Forget ``facts``, all of one document, and record the document that replaced them.
-        ``mem0_forget`` restores them. All or none: raises when one could not be hidden."""
+        ``memory_forget`` restores them. All or none: raises when one could not be hidden."""
         self._drop_queued(facts[0]["document_id"], erase=False)
         done: List[dict] = []
         try:

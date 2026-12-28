@@ -288,7 +288,7 @@ class CapturePipeline:
             return False
 
     def enqueue_conclude(self, key: str, payload: Dict[str, Any]) -> bool:
-        """Durably queue a foreground mem0_conclude the store could not take. Unlike enqueue_turn
+        """Durably queue a foreground memory_conclude the store could not take. Unlike enqueue_turn
         this RAISES on failure: the caller must report the original error rather than claim the
         fact was queued. Returns True if a new row was written (False = already queued)."""
         if not self._concludes:

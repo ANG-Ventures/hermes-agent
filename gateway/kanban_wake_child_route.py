@@ -95,6 +95,12 @@ def resolve_effort(value: Any, *, source: str = "") -> Optional[str]:
     return word
 
 
+def same_effort(effort: str, parent: Any) -> bool:
+    from hermes_constants import parse_reasoning_effort
+
+    return parse_reasoning_effort(effort) == getattr(parent, "reasoning_config", None)
+
+
 def _delegation_cfg() -> dict:
     from agent.subagents.config import _load_config
 

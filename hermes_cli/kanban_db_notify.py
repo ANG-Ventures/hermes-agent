@@ -9,6 +9,8 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from typing import Callable
@@ -17,7 +19,7 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from hermes_cli.kanban_db import Event
+    from hermes_cli.kanban_db import Event, Run, Task
 
 # The three plain modes are the only STORED modes.
 from hermes_cli.kanban_constants import BOOMERANG_REQUEST_MODES, NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
@@ -1038,6 +1040,29 @@ def unseen_events_for_sub(
     out = [_kb.Event.from_row(r) for r in rows]
     max_id = max([cursor, *(int(r["id"]) for r in rows)])
     return max_id, out
+
+
+@dataclass(frozen=True)
+class WakeCard:
+    """What decides a wake that waited, as the board has it now (:func:`read_wake_card`)."""
+
+    task: Optional[Task]      # None: the card was deleted
+    events: list[Event]
+    run: Optional[Run]        # the run the wake's own event names
+    subs: list[dict]
+    waker: Optional[dict]
+
+
+def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) -> WakeCard:
+    """The card of the wake on ``event_id``, on a read-only open of ``board``. Raises when it cannot be read."""
+    with closing(_kb.connect_readonly(board=board)) as conn:
+        conn.row_factory = sqlite3.Row
+        # Events first: whatever changes after this read has a newer event than all of these.
+        events = _kb.list_events(conn, task_id)
+        run_id = next((e.run_id for e in events if e.id == event_id), None)
+        return WakeCard(task=_kb.get_task(conn, task_id), events=events,
+                        run=_kb.get_run(conn, run_id) if run_id is not None else None,
+                        subs=list_notify_subs(conn, task_id), waker=card_waker(conn, task_id))
 
 
 def board_events_after(cursor: Optional[int], *, board: Optional[str] = None,
