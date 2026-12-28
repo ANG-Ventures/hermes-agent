@@ -13,7 +13,7 @@ import sys
 from typing import Optional
 
 from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_identity import is_operator_label
+from hermes_cli.model_policy import flagship_authority
 from hermes_constants import get_default_hermes_root
 
 logger = logging.getLogger(__name__)
@@ -22,8 +22,8 @@ TIMEOUT_S = 2.0
 
 def refusal(task_id: str, author: str) -> Optional[str]:
     """The text to print instead of closing ``task_id``, or None. ``author``: the caller's verified name."""
-    if (kb.landing_policy_knob("close_followups") != "on" or not is_operator_label(author)
-            or kb.classify_create_origin() in (kb.CREATE_ORIGIN_WORKER, kb.CREATE_ORIGIN_CRON)):
+    if (kb.landing_policy_knob("close_followups") != "on" or kb.classify_create_origin() == kb.CREATE_ORIGIN_CRON
+            or not flagship_authority(author)):   # an operator label, and no worker in the env or the ancestry
         return None
     script = get_default_hermes_root() / "scripts" / "lib" / "close_receipts.py"
     argv = [sys.executable, str(script), "check", "--db", str(kb.kanban_db_path()), task_id]

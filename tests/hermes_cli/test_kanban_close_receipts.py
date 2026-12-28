@@ -76,13 +76,15 @@ def test_no_open_line_or_a_missing_broken_or_slow_script_closes(home, code, monk
     assert close()[1:] == (0, "done")
 
 
-@pytest.mark.parametrize("who", ["off", "worker", "worker shell", "cron", "unproven"])
+@pytest.mark.parametrize("who", ["off", "worker", "worker shell", "operator-profile worker shell", "cron", "unproven"])
 def test_only_an_operator_is_asked_and_only_when_it_is_on(home, who, monkeypatch):
     calls = stub(home, REFUSE)
     if who == "off":
         switch(home, "off")
     elif who == "cron":
         monkeypatch.setenv("HERMES_CRON_JOB_ID", "c6c86efd0ac8")
+    elif who == "operator-profile worker shell":   # env dropped; the ancestry still names the run (Prism a0af9b494e3a)
+        monkeypatch.setattr("hermes_cli.kanban_identity.worker_ancestor_profile", lambda: "default")
     elif who != "worker":
         # what verified_profile_author gives a worker that dropped its env, and a caller with no operator proof
         author = "daedalus" if who == "worker shell" else "unverified:default"
