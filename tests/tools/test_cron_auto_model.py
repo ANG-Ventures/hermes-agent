@@ -181,6 +181,14 @@ class TestPoolForSingleSub:
         assert ct._pool_for_single_sub("claude-apx-2", model) is None
 
 
+def _write_opus_fallback():
+    """A flagship pin is stored only when the job has another model to run on (admission_error)."""
+    from hermes_constants import get_hermes_home
+    get_hermes_home().joinpath("config.yaml").write_text(
+        "fallback_providers:\n" + "".join(
+            f"  - {{provider: {pool}, model: claude-opus-5-5}}\n" for pool in ("claude-apr", "claude-bpr", "claude-alr")))
+
+
 class TestCreateAutoModelE2E:
     """Drive the real cronjob(action="create") path and assert the PERSISTED job
     carries the resolved model — the actual behavior, not just the helper."""
@@ -506,7 +514,7 @@ class TestCreateAutoModelE2E:
     @pytest.mark.parametrize("entrypoint", ["direct", "registry"])
     @pytest.mark.parametrize("transition", ["llm", "script_to_llm"])
     @pytest.mark.parametrize("seat, pool, session_model", [
-        ("claude-apx-3", "claude-apr", "claude-fable-5-1"),   # flagship
+        # claude-apr with a flagship is refused at create: test_flagship_with_no_other_model_...
         ("claude-bpx-7", "claude-bpr", "claude-fable-5-1"),   # flagship
         ("claude-bpx-7", "claude-bpr", "claude-opus-5-5"),    # non-flagship control
     ])
@@ -515,6 +523,7 @@ class TestCreateAutoModelE2E:
     ):
         from cron.jobs import JOBS_FILE
         from tools.registry import registry
+        _write_opus_fallback()
 
         def call(**kwargs):
             if entrypoint == "registry":
@@ -549,8 +558,94 @@ class TestCreateAutoModelE2E:
         assert updated["success"] is True, updated  # never refused as a flagship
         assert row(subject["job_id"]) == expected
 
+    @pytest.mark.parametrize("seat, global_chain", [
+        ("claude-apx-3", False),
+        # The incident's route: create_job gives an A-lane job its own chain, which holds the same flagship only.
+        ("claude-alr", True),
+    ])
+    def test_flagship_with_no_other_model_is_refused_before_it_is_stored(self, seat, global_chain):
+        # t_ca7c591a: the job was stored, a time was promised, and the run was refused at that time.
+        from cron.jobs import JOBS_FILE
+
+        if global_chain:
+            _write_opus_fallback()
+        ct.set_current_agent_model(seat, "claude-fable-5-1")
+        refused = json.loads(ct.cronjob(action="create", prompt="Archive the thread", schedule="10m", model="auto"))
+        assert refused["success"] is False and "crons never run on a flagship model" in refused["error"]
+        assert not JOBS_FILE.exists() or json.loads(JOBS_FILE.read_text())["jobs"] == []
+
+    @pytest.mark.parametrize("config", ["cron: {model: claude-fable-5-2}\n", "model: {default: claude-fable-5-2}\n"])
+    def test_a_job_that_inherits_a_flagship_only_default_is_refused(self, config):
+        from hermes_constants import get_hermes_home
+
+        get_hermes_home().joinpath("config.yaml").write_text(config)
+        refused = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m"))
+        assert refused["success"] is False and "crons never run on a flagship model" in refused["error"]
+        get_hermes_home().joinpath("config.yaml").write_text(
+            config + "fallback_providers: [{provider: claude-apr, model: claude-opus-5-5}]\n")
+        stored = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m"))
+        assert stored["success"] is True and not stored["job"].get("model"), stored  # still follows the default
+
+    def test_a_pin_is_checked_as_it_will_be_stored(self):
+        from hermes_constants import get_hermes_home
+
+        get_hermes_home().joinpath("config.yaml").write_text(
+            "cron: {model: claude-fable-5-2}\nmodel: {default: claude-opus-5-5}\n")
+        locked = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m", pinned=True))
+        assert locked["success"] is True and locked["job"]["model"] == "claude-opus-5-5", locked
+        released = json.loads(ct.cronjob(action="update", job_id=locked["job_id"], pinned=False))
+        assert released["success"] is False and "crons never run on a flagship model" in released["error"]
+
+    @pytest.mark.parametrize("model", ["nightly", "claude-apr/claude-fable-5-1"])
+    def test_an_alias_is_checked_as_the_model_it_stands_for(self, model, monkeypatch):
+        aliases = {"nightly": {"model": "claude-fable-5-2", "provider": "claude-apr"}}
+        monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"model_aliases": aliases})
+        reason = {"allow_flagship_reason": "test"}
+        refused = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m", model=model, **reason))
+        assert refused["success"] is False and "crons never run on a flagship model" in refused["error"], refused
+        created = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m"))
+        refused = json.loads(ct.cronjob(action="update", job_id=created["job_id"], model=model, **reason))
+        assert refused["success"] is False and "crons never run on a flagship model" in refused["error"], refused
+
+    def test_update_to_a_flagship_with_no_other_model_is_refused(self):
+        created = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m"))
+        assert created["success"] is True, created
+        ct.set_current_agent_model("claude-apx-3", "claude-fable-5-1")
+        updated = json.loads(ct.cronjob(action="update", job_id=created["job_id"], model="auto"))
+        assert updated["success"] is False and "crons never run on a flagship model" in updated["error"]
+
+    def test_a_model_only_update_is_checked_without_the_old_provider(self):
+        # Prism 24229a19ec7f: the store drops the old provider with the old model, so its fallback is no longer
+        # the job's own. The check counted it, saved the job, and the scheduler refused the run.
+        from cron.jobs import JOBS_FILE
+        from hermes_constants import get_hermes_home
+
+        get_hermes_home().joinpath("config.yaml").write_text(
+            "fallback_providers: [{provider: claude-bpr, model: claude-opus-5-5}]\n")
+        created = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m",
+                                        model="claude-opus-5-5", provider="claude-bpr"))
+        assert created["success"] is True, created
+        before = JOBS_FILE.read_text()
+        update = {"action": "update", "job_id": created["job_id"], "model": "claude-fable-5-1",
+                  "allow_flagship_reason": "test"}
+        refused = json.loads(ct.cronjob(**update))
+        assert refused["success"] is False and "crons never run on a flagship model" in refused["error"], refused
+        assert JOBS_FILE.read_text() == before
+        kept = json.loads(ct.cronjob(**update, provider="claude-bpr"))  # the fallback is on the job's own provider
+        assert kept["success"] is True, kept
+
+    def test_an_alias_named_as_its_model_is_checked_with_its_own_provider(self, monkeypatch):
+        created = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m",
+                                        model="gpt-5.6-sol", provider="openai-codex"))
+        assert created["success"] is True, created
+        aliases = {"claude-opus-5-5": {"model": "claude-opus-5-5", "provider": "claude-bpr"}}
+        monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"model_aliases": aliases})
+        updated = json.loads(ct.cronjob(action="update", job_id=created["job_id"], model="claude-opus-5-5"))
+        assert updated["success"] is True and updated["job"]["provider"] == "claude-bpr", updated
+
     def test_update_auto_explicit_flagship_reason_wins(self):
         from cron.jobs import JOBS_FILE
+        _write_opus_fallback()
 
         created = json.loads(ct.cronjob(action="create", prompt="Check", schedule="every 1h"))
         assert created["success"] is True, created

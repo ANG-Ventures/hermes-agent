@@ -979,7 +979,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 return self._client
             if self._backend == "hindsight":
                 from .hindsight_backend import HindsightClient
-                self._client = HindsightClient(self._config, user_id=self._user_id, agent_id=self._agent_id)
+                self._client = HindsightClient(self._config, user_id=self._user_id, agent_id=self._agent_id,
+                                               key_file=self._admin_key_path)
                 return self._client
             if self._host:
                 self._client = _DirectRestMem0Client(
@@ -1556,7 +1557,7 @@ class Mem0MemoryProvider(MemoryProvider):
             else:
                 self._recall_client = hindsight_backend.RecallClient(
                     self._config, user_id=self._user_id, agent_id=self._agent_id,
-                    mem0_client=self._get_client, turn_wait_s=self._prefetch_wait_s)
+                    mem0_client=self._get_client, turn_wait_s=self._prefetch_wait_s, key_file=self._admin_key_path)
                 self._recall_breaker = hindsight_backend.RecallBreaker()
         # G9: only the two shipped arms survive config loading. Legacy booleans and
         # retired external-provider enums become OFF before lazy client construction.
@@ -1821,7 +1822,8 @@ class Mem0MemoryProvider(MemoryProvider):
         """``(text, cosine)`` of the closest stored fact search returns, or ``(None, 0.0)``. Falls
         back to normalized-text equality when embeddings are unavailable."""
         rows = self._drop_forgotten(self._unwrap_results(
-            client.search(query=fact, filters=self._read_filters(), top_k=self._dedup_candidate_k())))
+            client.search(query=fact, filters=self._read_filters(), top_k=self._dedup_candidate_k(),
+                          **({"shown": 0} if self._recall_backend == "hindsight" else {}))))
         texts = [r.get("memory") for r in rows if isinstance(r, dict) and r.get("memory")]
         if not texts:
             return None, 0.0

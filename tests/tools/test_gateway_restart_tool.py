@@ -7,12 +7,13 @@ Only the supervised-process probe, the session store's location and the final re
 import asyncio
 import contextlib
 import json
+from dataclasses import replace
 
 import pytest
 
 import gateway.run as gateway_run
 from approval import gate
-from gateway.config import GatewayConfig, Platform
+from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.deferred_restart import DeferredRestartCoordinator, DeferredRestartRequest
 from gateway.session import SessionSource, SessionStore
 from gateway.session_context import clear_session_vars, set_session_vars
@@ -26,16 +27,17 @@ discover_builtin_tools()
 class _Chat:
     """One Telegram chat mid-turn. *answerer* taps *answer* on every approval card; user 77 is the listed admin."""
 
-    def __init__(self, home, monkeypatch, answer="once", answerer="77", chat_type="dm", user="77", admins=("77",)):
+    def __init__(self, home, monkeypatch, answer="once", answerer="77", chat_type="dm", user="77", admins=("77",),
+                 platform=Platform.TELEGRAM, profile=None):
         monkeypatch.setattr(gateway_run, "_hermes_home", home)
         monkeypatch.setattr("gateway.systemd_scope._is_supervised_gateway_process", lambda: True)
         monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
         self.runner, self.adapter = make_restart_runner()
         self.runner.session_store = SessionStore(sessions_dir=home / "sessions", config=GatewayConfig())
         self.extra = {"allow_admin_from": list(admins), "group_allow_admin_from": list(admins)}
-        self.runner.config.platforms[Platform.TELEGRAM].extra.update(self.extra)
-        source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", chat_type=chat_type, user_id=user)
-        self.key = self.runner.session_store.get_or_create_session(source).session_key
+        self.runner.config.platforms.setdefault(platform, PlatformConfig(enabled=True)).extra.update(self.extra)
+        self.source = SessionSource(platform=platform, chat_id="123", chat_type=chat_type, user_id=user, profile=profile)
+        self.key = self.runner.session_store.get_or_create_session(self.source).session_key
         self.runner._running_agents[self.key] = object()
         monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: self.runner)
         self.answer, self.answerer, self.prompts = answer, answerer, []
@@ -48,7 +50,7 @@ class _Chat:
                                            extra=self.extra)
 
     def call(self, reason="load the new config", cron_session="", **session):
-        tokens = set_session_vars(platform="telegram", chat_id="123", chat_type=self.chat_type, user_id=self.user, user_name="Ace",
+        tokens = set_session_vars(platform=self.source.platform.value, chat_id="123", chat_type=self.chat_type, user_id=self.user, user_name="Ace",
                                   actor_id=self.user, actor_name="Ace", session_key=self.key,
                                   cron_session=cron_session, **session)
         gate.register_gateway_notify(self.key, self._ask)
@@ -128,6 +130,61 @@ def test_with_no_admin_list_only_the_one_known_owner_approves_in_their_direct_ch
     assert "group_allow_admin_from" in group.call()["error"] and group.prompts == []
 
 
+@pytest.mark.parametrize("bot,runs_in,filed", [
+    ("default", "default", True),
+    ("default", "satellite", False),  # profile_routes sent the default bot's message to another profile
+    (None, "default", False),  # nothing recorded which bot received it
+])
+def test_the_only_allowed_user_is_the_owner_only_where_the_receiving_bots_own_profile_runs_the_turn(
+        tmp_path, monkeypatch, bot, runs_in, filed):
+    """The turn reads the allowed users of the profile that runs it. Under a route those are not the users of the bot
+    that received the message, so being the only one there does not make a person the gateway's owner."""
+    from hermes_cli.profiles import get_profile_dir
+
+    monkeypatch.setattr("agent.secret_scope._MULTIPLEX_ACTIVE", True)
+    home = get_profile_dir(runs_in)
+    home.mkdir(parents=True, exist_ok=True)
+    (home / ".env").write_text("TELEGRAM_ALLOWED_USERS=88\n")
+    chat = _Chat(tmp_path, monkeypatch, admins=(), user="88", answerer="88",
+                 profile=None if runs_in == "default" else runs_in)
+    chat.runner.config.multiplex_profiles = True
+    chat.runner.session_store._entries[chat.key].transport_profile = bot
+    with gateway_run._profile_runtime_scope(home):
+        out = chat.call()
+    assert (out.get("status") == "filed") is filed
+    assert len(chat.requests()) == len(chat.prompts) == int(filed)
+
+
+@pytest.mark.parametrize("user,chat_type,filed", [
+    ("15550001111@s.whatsapp.net", "dm", True),
+    ("15550001111:7@s.whatsapp.net", "dm", True),  # the same account's linked device
+    ("15550001111@s.whatsapp.net", "group", True),
+    ("15550002222@s.whatsapp.net", "dm", False),
+    ("15550001111@lid", "dm", False),  # an unmapped LID can spell a listed number
+])
+def test_a_whatsapp_admin_listed_by_phone_number_may_ask_and_answer(tmp_path, monkeypatch, user, chat_type, filed):
+    from gateway.platforms.base import MessageEvent
+
+    monkeypatch.setattr("approval.context._get_approval_timeout", lambda: 1)
+    chat = _Chat(tmp_path, monkeypatch, admins=("+15550001111",), user=user, chat_type=chat_type,
+                 platform=Platform.WHATSAPP)
+    monkeypatch.setattr(chat.runner, "_session_key_for_source", lambda _source: chat.key)
+    replies, pending = [], []
+
+    def type_approve(data):
+        chat.prompts.append(data)
+        for sender in ("15550002222@s.whatsapp.net", user):  # someone else's yes comes first
+            event = MessageEvent(text="/approve", source=replace(chat.source, user_id=sender))
+            replies.append(asyncio.run(chat.runner._handle_approve_command(event)))
+            pending.append(gate.has_pending_request(chat.key, data["request_id"]))
+
+    chat._ask = type_approve
+    out = chat.call()
+    assert (out.get("status") == "filed") is filed, (out, replies)
+    assert len(chat.requests()) == len(chat.prompts) == int(filed)
+    assert pending == ([True, False] if filed else [])
+
+
 @pytest.mark.parametrize("config", [{}, {"approvers": ["88"]}, {"approvers_only": True}])
 def test_every_other_prompt_keeps_the_configured_approvers(tmp_path, monkeypatch, config):
     from approval.context import exec_prompt_authority
@@ -156,7 +213,6 @@ def test_every_other_prompt_keeps_the_configured_approvers(tmp_path, monkeypatch
 async def test_an_attached_clients_yes_files_nothing_and_the_owners_does(tmp_path, monkeypatch):
     """An app attached to the session answers by capability, not as a chat account, so its yes says nothing about who
     gave it. The refusal leaves the prompt open for the owner, and says where to approve."""
-    from dataclasses import replace
     from types import SimpleNamespace
 
     from gateway.run_turn_runner import TurnRunner

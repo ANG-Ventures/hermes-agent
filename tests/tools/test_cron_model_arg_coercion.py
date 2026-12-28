@@ -102,7 +102,8 @@ class TestHandlerFlatStringPins:
         )
         # Publish a DIFFERENT agent model, so a silent-drop would pin THIS,
         # not the requested one — makes the bug visible if it regresses.
-        ct.set_current_agent_model("claude-apr", "claude-fable-5")
+        # Not a flagship: a job with a flagship and no other model is refused (test_cron_auto_model.py).
+        ct.set_current_agent_model("claude-apr", "claude-opus-5-5")
         yield
         ct.set_current_agent_model(None, None)
 
@@ -117,7 +118,7 @@ class TestHandlerFlatStringPins:
             "provider": "openai-codex",
         }))
         assert out["success"] is True
-        # Must pin the REQUESTED model, NOT the creating agent's fable model.
+        # Must pin the REQUESTED model, NOT the creating agent's own model.
         assert out["job"]["model"] == "gpt-5.6-sol"
         assert out["job"]["provider"] == "openai-codex"
 
@@ -143,7 +144,7 @@ class TestHandlerFlatStringPins:
             "model": "auto",
         }))
         assert out["success"] is True
-        assert out["job"]["model"] == "claude-fable-5"
+        assert out["job"]["model"] == "claude-opus-5-5"
         assert out["job"]["provider"] == "claude-apr"
 
     def test_uninterpretable_model_warns_in_result(self):
@@ -160,9 +161,9 @@ class TestHandlerFlatStringPins:
     def test_uninterpretable_model_does_not_leak_sibling_provider(self):
         # Greptile #411 P2: a warning-path (uninterpretable) model spec must NOT
         # let a stray sibling `provider` through as a provider-without-model
-        # half-pin. The intent is auto-pin — here the creating agent is fable,
+        # half-pin. The intent is auto-pin — here the creating agent is opus,
         # so the job should pin the AGENT (model+provider together), never end up
-        # with the stray codex provider glued to a fable/auto model.
+        # with the stray codex provider glued to an opus/auto model.
         out = json.loads(ct._cronjob_handler({
             "action": "create",
             "prompt": "Check",
@@ -175,10 +176,10 @@ class TestHandlerFlatStringPins:
         assert any("model spec ignored" in w for w in out.get("warnings", []))
         job = out["job"]
         # Consistent pin: NOT the stray codex provider with a mismatched model.
-        # Auto-pin resolved the creating agent (fable/claude-apr) as one unit.
+        # Auto-pin resolved the creating agent (opus/claude-apr) as one unit.
         if job.get("provider") == "openai-codex":
             # The only acceptable way codex appears is if the MODEL is also codex's
             # — i.e. never a half-pin. A bare provider without a matching model fails.
-            assert job.get("model") not in (None, "", "claude-fable-5")
+            assert job.get("model") not in (None, "", "claude-opus-5-5")
         # The concrete regression guard: provider must not be set without a model.
         assert not (job.get("provider") and not job.get("model"))

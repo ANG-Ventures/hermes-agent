@@ -22,6 +22,7 @@ from gateway import systemd_scope
 from gateway.owner_reach import configured_owner_ids
 from gateway.pairing import _configured_allowlist
 from gateway.session_context import get_session_env
+from gateway.session_identity import identity_of
 from gateway.slash_access import is_private_chat, policy_for_runner_source
 from tools.registry import registry, tool_error
 
@@ -53,13 +54,22 @@ def _nobody_to_ask(runner, session_key: str) -> str | None:
     return None
 
 
-def _is_owner(platform: str, user: str) -> bool:
-    """Whether *user* is the one person this gateway already knows as its owner on *platform*: an account in the
-    host's ``gateway.owner_reach.owner_ids``, or, with no entry there, the only id the platform's allowed-users
-    setting names."""
+def _runs_in_the_receiving_bots_profile(runner, source) -> bool:
+    """False when a ``profile_routes`` entry sent the message to another profile, or no record names its bot."""
+    if (identity := identity_of(source)) is None:
+        return not runner.config.multiplex_profiles
+    return identity.transport_profile == identity.runtime_profile and not identity.transport_inferred
+
+
+def _is_owner(runner, source, user: str) -> bool:
+    """Whether *user* is the one person this gateway already knows as its owner on the chat's platform: an account in
+    the host's ``gateway.owner_reach.owner_ids``, or, with no entry there, the only id the platform's allowed-users
+    setting names. That setting is read in the profile running this turn, so it counts only for that profile's bot."""
+    platform = source.platform.value
     if accounts := configured_owner_ids().get(platform):
         return user in accounts
-    return (_configured_allowlist(platform) or ("", ()))[1] == [user]
+    return (_runs_in_the_receiving_bots_profile(runner, source)
+            and (_configured_allowlist(platform) or ("", ()))[1] == [user])
 
 
 def _approvers(runner, session_key: str) -> tuple[str, list[str], str | None]:
@@ -75,9 +85,11 @@ def _approvers(runner, session_key: str) -> tuple[str, list[str], str | None]:
     platform, private, user = source.platform.value, is_private_chat(source), str(source.user_id or "")
     who = f"an admin listed in {platform}'s extra.{policy.admin_key}"
     if policy.admin_user_ids:
-        refusal = f"only {who} may give it, and the person in this chat is not"
-        return who, [], refusal if private and user not in policy.admin_user_ids else None
-    if private and user and _is_owner(platform, user):
+        # The answer is matched by exact id, so name the admin by the id this chat sends (a WhatsApp JID, not a number).
+        if policy.is_admin(user):
+            return who, [user], None
+        return who, [], f"only {who} may give it, and the person in this chat is not" if private else None
+    if private and user and _is_owner(runner, source, user):
         return "the owner of this gateway", [user], None
     return who, [], f"only {who} may give it, and nobody is listed there (the owner can add their id in config.yaml)"
 

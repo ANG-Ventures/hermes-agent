@@ -1,4 +1,5 @@
-"""Recurring agent cron jobs this host holds back (the Studio agent pause and the agent start line), and what says so.
+"""Recurring agent cron jobs this host holds back (the Studio agent pause, and the agent start line when
+config ``studio_agent_pause.hold_cron_jobs`` is on), and what says so.
 
 A held job keeps its ``next_run_at``; when the hold ends, the missed-run rule (cron/missed_runs.py) runs that slot once or
 skips it. The start line can be set to hold for good, so a hold is never silent: the due scan logs each held job that is
@@ -47,7 +48,7 @@ def hold_reason(job_id: str) -> Optional[str]:
     job = get_job(job_id)
     if not job or not is_held(job, studio_agent_pause.exempt_cron_jobs()) or not rows_for_this_host([job]):
         return None
-    return studio_agent_pause.start_wait()
+    return studio_agent_pause.cron_wait()
 
 
 def _on_release(job: dict[str, Any], due_at: datetime, now: datetime) -> str:

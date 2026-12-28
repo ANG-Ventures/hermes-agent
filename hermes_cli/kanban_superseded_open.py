@@ -321,7 +321,9 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
     event + the route comment."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_open_pr as _open_pr
+    from hermes_cli import kanban_records as _krec
     from hermes_cli import kanban_records_prs as _krp
+    from hermes_cli import kanban_records_reviews as _krv
     closed = {t["closed"].lower() for t in targets}
     keep = [p for p in own_prs if str(p).lower() not in closed]
     own = list(dict.fromkeys(keep + [t["successor"] for t in targets]))
@@ -332,7 +334,7 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
     text = "\n".join(x for x in (note, summary, result) if x)
     meta = _drop_closed_refs(dict(metadata or {}), closed, _open_pr)  # Prism 41184b66e3f3
     meta.update(own_prs=own, auto_routed_open_prs=own, routed_pr_superseded={"targets": targets})
-    with kb.write_txn(conn):
+    with _krec.journal_at_commit(conn), kb.write_txn(conn):
         trow = conn.execute("SELECT assignee, status, claim_lock, current_run_id, worker_pid, worker_started_at "
                             "FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if trow is None:
@@ -364,6 +366,7 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
         _krp.record_handback(conn, task_id, meta, run_id=run_id, superseded=closed)
         kb._append_event(conn, task_id, "review_requested",
                          {"summary": note[:400], "implementer": implementer, "reviewer": reviewer}, run_id=run_id)
+        _krv.record_review(conn, task_id, implementer, reviewer, status=trow["status"], run_id=trow["current_run_id"])
         kb._append_event(conn, task_id, "routed_pr_superseded", {"targets": targets, "own_prs": own})
     kb.add_comment(conn, task_id, "kanban", _open_pr.route_comment(refs))
     return True
