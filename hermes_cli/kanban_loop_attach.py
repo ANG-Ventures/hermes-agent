@@ -45,7 +45,8 @@ There are three proofs, by what the host has:
   no child any more had the last process of the run;
 - ``scan``: neither (macOS, or a supervisor that was killed). No process of this account carries the run's fence in
   its environment (:data:`FENCE_ENV`). It misses a process that cleared its environment, and can miss a chain of
-  processes that each start the next one and exit, which is gone from each place before it is looked at.
+  processes that each start the next one and exit, which is gone from each place before it is looked at. On both Macs
+  of the fleet it sees system binaries too (run there, macOS 27, System Integrity Protection off as the fleet has it).
 
 None of them covers what a command had ANOTHER service start for it: ``systemd-run --user`` without ``--scope`` (every
 Linux pool host lets a worker do that, and hermes-home's ``detached-run.py --pool`` does so on purpose), ``docker``,
