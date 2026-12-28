@@ -595,8 +595,31 @@ _INCIDENT_STATE_COLORS = {"detected": Colors.RED, "alerted": Colors.YELLOW, "res
                           "closed": Colors.DIM}
 
 
+def _close_removed_incidents(*, apply: bool) -> int:
+    """End the open incidents of jobs that no longer exist (a job removed before removal did this, or by an edit of
+    jobs.json). Counts only unless *apply*. No job at all, or one without an id, is a broken store: refused, because
+    then an incident's job may exist all the same."""
+    from cron.incidents import list_incidents, resolve_incidents_of_removed_jobs
+    from cron.jobs import load_jobs
+    existing = {str(job.get("id") or "") for job in load_jobs()}
+    if not existing or "" in existing:
+        print(color("✗ This profile's cron store lists no job, or a job without an id; nothing changed.", Colors.RED))
+        return 1
+    still_open = [inc for inc in list_incidents() if inc["state"] in {"detected", "alerted"}]
+    orphans = [inc for inc in still_open if inc["job_id"] not in existing]
+    for inc in orphans:
+        print(f"  {inc['id']}  {inc['state']:<8}  job={inc['job_id']}  last seen {inc['last_seen_at']}")
+    jobs = {inc["job_id"] for inc in orphans}
+    print(f"{len(orphans)} of {len(still_open)} open incidents belong to {len(jobs)} jobs that no longer exist.")
+    if not apply:
+        print("Dry run: nothing changed. Add --apply to mark them resolved (kept as history, not acknowledged).")
+        return 0
+    print(color(f"✓ {resolve_incidents_of_removed_jobs(jobs)} incident(s) marked resolved.", Colors.GREEN))
+    return 0
+
+
 def cron_incidents(args) -> int:
-    """List (``[--state <s>]``) or ``ack <id>`` durable cron failure incidents.
+    """List (``[--state <s>]``), ``ack <id>`` or ``close-removed`` durable cron failure incidents.
 
     Acking closes an incident so its failure ping stays silent until the error signature changes.
     """
@@ -612,6 +635,9 @@ def cron_incidents(args) -> int:
         else:
             print(color(f"Incident {incident_id} not found or already closed.", Colors.YELLOW))
         return 0
+
+    if action == "close-removed":
+        return _close_removed_incidents(apply=getattr(args, "apply", False))
 
     state = getattr(args, "state", None)
     incidents = list_incidents(state=state)

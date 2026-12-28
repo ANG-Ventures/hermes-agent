@@ -285,6 +285,7 @@ def prepare_iteration(
     # anchor (None, or reanchor's -1 for "no user row") leaves the fork on main's path.
     agent._fork_turn_prefix = (messages[:current_turn_user_idx]
                                if isinstance(current_turn_user_idx, int) and current_turn_user_idx >= 0 else None)
+    agent._fork_turn_prompt = agent._cached_system_prompt   # t_444f25a0: the prompt those rows are cached under
     # t_cba09fbc: a compaction can fold every finished answer AND this turn's user row into the summary, so the
     # list above holds nothing to cut at for the rest of the turn. The rows of the first request after the
     # compaction, through their last closed tool round, are a prefix the parent caches: the fork's fallback cut,

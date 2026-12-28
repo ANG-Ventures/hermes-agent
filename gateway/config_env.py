@@ -375,15 +375,26 @@ def _enable_plugin_platforms_from_env(config: GatewayConfig, entries: list) -> N
 
 def _discord_through_holder(config: GatewayConfig) -> bool:
     """``platforms.discord.connection: holder``: the relay on, this gateway's own Discord connection off."""
+    from gateway.relay.holder_switch import NOT_KNOWN, THROUGH_HOLDER, discord_holder
     discord = config.platforms.get(Platform.DISCORD)
-    if discord is None or "connection" not in discord.extra:
+    if config.discord_holder is not None:
+        # The load's own read of config.yaml; when that failed, the holder the settings last named, and then
+        # config.yaml gave this config no Discord block: the bot's token alone must not connect it from here.
+        holder = config.discord_holder[0]
+        if holder is NOT_KNOWN:  # nor from anywhere, until a read says who has the connection
+            if discord is not None:
+                discord.enabled = False
+            return False
+    elif discord is None or "connection" not in discord.extra:
         return False
-    from gateway.relay.holder_switch import THROUGH_HOLDER, discord_holder
-    holder = discord_holder(log=not _STATUS_READ.get())
+    else:  # a status read of another profile's YAML
+        holder = discord_holder(log=not _STATUS_READ.get())
     if holder is None:
         return False
     relay = _enable_from_env(config, Platform.RELAY)
     relay.extra["relay_url"] = holder.url
+    if discord is None:
+        return True
     for key in ("group_sessions_per_user", "thread_sessions_per_user"):  # the same chat keeps its session
         if key in discord.extra:
             relay.extra.setdefault(key, discord.extra[key])

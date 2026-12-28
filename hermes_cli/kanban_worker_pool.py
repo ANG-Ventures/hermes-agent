@@ -2420,14 +2420,14 @@ def _band_reason(text: str) -> str:
     return why[:300] if isinstance(why, str) else ""
 
 
-def running_by_host(conn) -> Dict[str, int]:
-    """Running tasks whose CURRENT run is on a pool host (:data:`RUN_HOST_SQL`), per host."""
+def running_by_host(conn, skip: frozenset = frozenset()) -> Dict[str, int]:
+    """Running tasks whose CURRENT run is on a pool host (:data:`RUN_HOST_SQL`), per host; ``skip`` = card ids left out."""
     counts: Dict[str, int] = {}
-    for (name,) in conn.execute(
-        f"SELECT {RUN_HOST_SQL} FROM tasks t JOIN task_runs r ON r.id = t.current_run_id "
+    for name, task_id in conn.execute(
+        f"SELECT {RUN_HOST_SQL}, t.id FROM tasks t JOIN task_runs r ON r.id = t.current_run_id "
         "WHERE t.status = 'running'"
     ).fetchall():
-        if name and name != PIN_STUDIO:
+        if name and name != PIN_STUDIO and task_id not in skip:
             counts[name] = counts.get(name, 0) + 1
     return counts
 

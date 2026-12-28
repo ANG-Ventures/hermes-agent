@@ -106,4 +106,4 @@ def test_memory_only_review_keeps_the_mem0_clause_and_names_the_tool(monkeypatch
     fork, _calls, _admitted = _drive([{"action": "skip_skills"}], review_memory=True)
     message = fork.run_conversation.call_args.kwargs["user_message"]
     assert message.startswith(bg._MEMORY_REVIEW_PROMPT + bg._MEMORY_REVIEW_MEM0_CLAUSE)
-    assert "You can only call memory and mem0_remember management tools" in message
+    assert "You can only call memory and memory_remember management tools" in message

@@ -64,7 +64,9 @@ FLOOR = {"cpus": 0.1, "ram_gb": 0.25, "gpu_mib": 0.0}   # never below (a measure
 # it has done anything; 74 loops sampled there on 12-27 peaked at 1.1 GB (median), 40 of them at 1 GB or more, page cache
 # left out. The rows from before hold only what the loop's commands used, so without this they book a class of light
 # cards below the loop itself.
-CLASS_FLOOR = {"kanban-worker-llm-wait": {"ram_gb": 1.0}}
+# t_b29562f3: the weekly secret scan (scripts/secret-sweep.py FOOTPRINT) took 17 GB on one repo; a run of small repos
+# must not teach the class a smaller number.
+CLASS_FLOOR = {"kanban-worker-llm-wait": {"ram_gb": 1.0}, "secret-sweep": {"ram_gb": 24.0}}
 SMALLEST_RUN_CONSUMER = "worker-heavy"                   # below MIN_ROWS: its smallest measured run, never a guess
 CLASS_USAGE_REL = Path("var") / "placement" / "class-usage.jsonl"
 CLASS_USAGE_WINDOW_S = 14 * 86400.0

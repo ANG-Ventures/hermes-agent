@@ -54,7 +54,7 @@ _HERMES_CORE_TOOLS = [
     # tools[] for cache parity, can see it; its check_fn hides it unless
     # memory.background_review_mem0_write is on with mem0 configured, and the fork's dispatch
     # whitelist admits it only under the same knob.
-    "mem0_remember",
+    "memory_remember",
     "session_search",
     "clarify",
     # Gateway chat sessions only (its check_fn): the agent switches its own session's model/effort.

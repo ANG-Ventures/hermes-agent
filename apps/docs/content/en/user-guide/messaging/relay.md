@@ -182,6 +182,18 @@ A `connection` that cannot work (a missing value, no secret, a relay URL already
 the gateway connects to Discord itself. Voice channels, new slash commands and reading a channel's history need
 `local`. A message over 1 MiB with its context is not handed on, and its sender is told.
 
+A `config.yaml` that cannot be read for a moment does not switch the connection. The gateway keeps the holder its
+settings last named (it remembers it in `discord_holder.json` in its home, also across a restart) and reads again
+after 30 seconds, then less and less often (every 16 minutes at the least), until a read works. When that file is
+there and cannot be read either, the gateway opens no Discord connection until one of the two can. An empty or missing `config.yaml` counts as one that cannot be read, so to go
+back write `connection: local`; removing the file does not do it.
+
+A message the gateway fails to take is kept by the holder and given again each time the gateway connects. When the
+gateway has reported five failures for the same message, the holder writes it to
+`connector/holder-<bot_id>.dead.jsonl` (one JSON line: the message and the error of each try), logs an error that
+names the chat and the file, pages once if the fleet pager is installed on its computer, and stops giving it. Nobody
+has answered that message; later messages of the chat are not held back by it.
+
 ## Supported capabilities
 
 What actually works over a relay connection is negotiated at handshake: the

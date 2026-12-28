@@ -31,6 +31,12 @@ answered with the first one's result and not sent again.
 **Inbound.** ``take`` is the adapter's sink. An event is buffered, then written to its chat's host with its
 ``bufferId``; ``inbound_ack`` forgets it. A host that dials again gets what it has not acknowledged, in order.
 
+**A message its host cannot take.** With *dead_letter*, a host's ``{"type": "inbound_failed", "bufferId", "error"}``
+is one failed offer of that entry, kept in the buffer's file. The entry stays for the host's next link, and the
+chat's later messages overtake it. At the ``MAX_OFFERS``-th failure it is handed to *dead_letter* and then
+forgotten: offered no more, and never acknowledged by anyone. A link that ends with no word of an entry is no
+failed offer of it: a host that restarts five times must not cost the chats what they wait for.
+
 **The coordinator.** ``check_coordinator`` asks the injected probe. While it fails, every hold is answered
 ``coordinator_unreachable`` ("keep what you have"), and a chat with no session gets ``COORDINATOR_DOWN_LINE`` once.
 
@@ -72,7 +78,7 @@ from fabric.contracts import wire
 from fabric.lease.client import STOP_AFTER_S
 from fabric.lease.clock import sleep_counting_clock
 
-from .buffer import Buffer, Chat
+from .buffer import Buffer, Chat, Entry
 from .core.contract import FrameTooLarge
 from .core.server import ConnectorServer, Frame, Link, OutboundHandler
 
@@ -93,6 +99,8 @@ READ_ONLY_OPS = frozenset({"get_chat_info"})
 KEYED_OPS = frozenset({"send", "send_media", "prompt"})
 #: Keys remembered for the repeat check, oldest dropped first.
 MAX_KEYS = 4096
+#: Failed offers of one message after which it is set down and offered no more.
+MAX_OFFERS = 5
 
 
 def chat_of(platform: str, where: Mapping[str, Any]) -> Chat:
@@ -119,11 +127,12 @@ class ChatOwnership:
     def __init__(self, server: ConnectorServer, keys: Mapping[str, bytes], send: OutboundHandler, *,
                  say: Callable[[Mapping[str, Any], str], Awaitable[None]],
                  coordinator_up: Callable[[], Awaitable[bool]], home: str = "", buffer: Optional[Buffer] = None,
+                 dead_letter: Optional[Callable[[Entry], None]] = None,
                  clock: Optional[Callable[[], float]] = None,
                  wall_ms: Callable[[], int] = lambda: int(time.time() * 1000)) -> None:
         self._server, self._keys, self._send, self._say = server, keys, send, say
         self._coordinator_up, self._clock, self._wall_ms = coordinator_up, clock or sleep_counting_clock(), wall_ms
-        self.buffer, self._home = buffer or Buffer(), home
+        self.buffer, self._home, self._dead_letter = buffer or Buffer(), home, dead_letter
         self.coordinator_reachable = True
         self._started = self._clock()
         self._sessions: dict[str, _Held] = {}
@@ -152,7 +161,7 @@ class ChatOwnership:
                 self._owners[chat] = session_id
         server.outbound = self._outbound
         server.on_link_ready = self._on_link_ready
-        server.handlers.update(inbound_ack=self._on_ack, going_idle=self._on_going_idle)
+        server.handlers.update(inbound_ack=self._on_ack, going_idle=self._on_going_idle, inbound_failed=self._on_failed)
         server.app.router.add_post(QUIET_PATH, self._quiet)
 
     # -- the coordinator ----------------------------------------------------------------------------------------------
@@ -384,6 +393,18 @@ class ChatOwnership:
             logger.warning("connector: %s acknowledged %s, which is not its chat's", link.gateway_id, entry.buffer_id)
             return
         self.buffer.ack(entry.buffer_id)
+
+    async def _on_failed(self, link: Link, frame: Frame) -> None:
+        entry, dead_letter = self.buffer.get(str(frame.get("bufferId"))), self._dead_letter
+        if dead_letter is None or entry is None:
+            return
+        if self.owner(entry.chat) != link.gateway_id or self._unproven(entry.chat):  # as _on_ack: it was given none
+            return
+        tries = self.buffer.note_failed(entry.buffer_id, str(frame.get("error") or "")[:300])
+        if len(tries) >= MAX_OFFERS:
+            # The line first: a write that fails raises, and the entry is still here for its next failed offer.
+            dead_letter(entry)
+            self.buffer.ack(entry.buffer_id)
 
     async def _on_going_idle(self, link: Link, _frame: Frame) -> None:
         self._idle.add(link.gateway_id)

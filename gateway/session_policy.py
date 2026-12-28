@@ -782,7 +782,7 @@ def _apply_launch_overrides(params, config):
         pin_reasoning_effort(config, params['reasoning'])
 
 
-_OPT_IN_TOOLS = frozenset({'mem0_remember', 'session_model'})
+_OPT_IN_TOOLS = frozenset({'memory_remember', 'session_model'})
 
 
 def _resolve_toolsets(params, config, source, safe_mode, coding_posture=False, bypass=False):

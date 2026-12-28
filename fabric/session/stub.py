@@ -35,7 +35,10 @@ computer it was given for, and any ``/host`` command in the chat (a refused one 
 another session of the chat ends it. The line "its last messages may be missing"
 is owed from a silent leave until a reply carried it (``SILENT_FILE``), also when the first turn on the new computer
 never started; of every computer left so, never in a reply from the computer it names, and no longer of a computer
-that has since said the session left with every row copied.
+that has since said the session left with every row copied. Owed beside it: of a computer whose pull replaced
+messages of its own that the conversation does not hold (``REPLACED``), and of a chat whose owed lines could not be
+read (``LOST``). A reply the gateway discards uses nothing up, and the message that takes the chat to the gateway
+is refused once with what is owed: no reply of a pool computer comes after it.
 **The placed file says where the session may be.** A computer that said the session left is taken out of it at
 once, also in a move whose new computer then never starts. A computer is written as the session's place when a turn
 is sent to it: from then on it may run the session. That is confirmed when this holder takes its hold for the
@@ -54,7 +57,8 @@ holder (what it last granted here, or names in a refusal), so a session that run
 since: those messages are in no copy, so such a session is not placed again. Neither is a chat that has messages and
 was never placed: nothing copies a gateway-run chat yet. A chat that was pinned before its first message is noted
 ``FRESH``: the gateway's transcript of it then holds only messages that were refused before they ran, and a turn
-that never ran is not history (``gateway_only``).
+that never ran is not history (``gateway_only``). A message that something other than a turn wrote into that
+transcript since (a cron delivery, ``send_message``, a webhook: ``host_pin.note_mirrored``) is history, and ends it.
 
 **A turn the user stops** (the wait is cancelled, or the run is no longer current) sends ``stop`` to the computer.
 
@@ -92,6 +96,10 @@ PLACED_FILE = host_pin.PLACED_FILE
 #: In the profile home: session id -> the computers it left without their word (", " between two), until a reply
 #: from another computer said so.
 SILENT_FILE = "fabric-left-silent.json"
+#: In ``SILENT_FILE``, beside the computers' names. ``REPLACED + host``: a pull on that computer replaced messages
+#: of its own that the conversation does not hold (it had pushed them after the chat moved, and they were filed
+#: beside it). ``LOST``: the file could not be read while the chat was placed, so what it was owed is not known.
+REPLACED, LOST = "replaced:", "(lost)"
 RAN_HERE = ""
 #: In ``PLACED_FILE``: the session was placed, its computer confirmed that it left (it stopped there and its rows are
 #: in the central copy; the lease may not be back yet, and the coordinator's own wait then applies), and no turn of
@@ -105,6 +113,12 @@ _noting = threading.RLock()     # two chats placed in one instant: each note rea
 
 #: ``ssh_argv(host, commit) -> argv`` of the one connection that runs the session process on *host*.
 SshArgv = Callable[[str, str], list[str]]
+
+
+#: The line of a pinned message that is refused because ``host_pin.was_mirrored`` could not tell.
+MIRRORED_UNKNOWN = ("The record of messages delivered into this chat outside a turn (`fabric-mirrored` in the profile "
+                    "home) cannot be read, so it cannot be told whether the chat has messages that are in no copy. "
+                    "Nothing ran. `/host clear` runs it here.")
 
 
 class HostUnavailable(RuntimeError):
@@ -133,8 +147,19 @@ def was_placed(home: Path, name: str = PLACED_FILE) -> dict[str, str]:
                 with contextlib.suppress(FileNotFoundError):
                     (home / name).replace(home / (name + DAMAGED))
                 logger.error("fabric: %s cannot be read; moved to %s%s and read as empty", home / name, name, DAMAGED)
-                held = {}
+                held = _owed_after_loss(home) if name == SILENT_FILE else {}
     return held
+
+
+def _owed_after_loss(home: Path) -> dict[str, str]:
+    """``SILENT_FILE`` could not be read, and what it owed is gone with it: every chat that is on a pool computer
+    or left one is owed the line that says so (model ``owed-file-lost``). Under ``_noting``."""
+    owed = {session_id: LOST for session_id, place in was_placed(home).items() if place not in (RAN_HERE, FRESH)}
+    if owed:
+        fresh = home / (SILENT_FILE + ".new")
+        fresh.write_text(json.dumps(owed), encoding="utf-8")
+        fresh.replace(home / SILENT_FILE)
+    return owed
 
 
 def process_age_s() -> float:
@@ -190,7 +215,8 @@ def session_env(home: Path) -> tuple[dict[str, str], list[str]]:
 
 
 def left_silent(home: Path, session_id: str) -> list[str]:
-    """The computers the session left without their word, of which no reply has spoken yet."""
+    """What the owner is owed a line of, until a reply said so: the computers the session left without their
+    word, ``REPLACED`` computers and ``LOST``."""
     return [name for name in was_placed(home, SILENT_FILE).get(session_id, "").split(", ") if name]
 
 
@@ -214,20 +240,42 @@ def _holder_named(refusal: bytes) -> Optional[str]:
 
 
 def _owe(home: Path, session_id: str, host: str) -> None:
-    """The session left *host* without its word. Beside what is owed already: a second silent leave must not take
-    the first one's line away (model ``warning-replaced``)."""
-    owed = [name for name in left_silent(home, session_id) if name != host]
-    note_placed(home, session_id, ", ".join([*owed, host]), SILENT_FILE)
+    """The session left *host* without its word (or *host* is ``REPLACED`` + a computer). Beside what is owed
+    already: a second silent leave must not take the first one's line away (model ``warning-replaced``)."""
+    with _noting:
+        owed = [name for name in left_silent(home, session_id) if name != host]
+        note_placed(home, session_id, ", ".join([*owed, host]), SILENT_FILE)
 
 
-def _line(home: Path, session_id: str, host: str, replied: bool) -> str:
-    """The computers a turn on *host* names in "its last messages may be missing". *host* lacks nothing of its own:
-    the line is for the others (model ``warning-names-itself``). A reply carried it, and it is owed no more."""
-    owed = left_silent(home, session_id)
-    others = [name for name in owed if name.lower() != host.lower()]
-    if owed and (replied or not others):
-        note_placed(home, session_id, None, SILENT_FILE)
-    return ", ".join(others)
+def _line(home: Path, session_id: str, host: str, delivered: bool) -> list[str]:
+    """What a reply of a turn on *host* says is owed. *host* was left without nothing of its own: its name is for
+    the others (model ``warning-names-itself``). Owed no more once a reply carried it to the owner (*delivered*):
+    one the gateway discards uses nothing up (model ``discarded-reply-takes-line``)."""
+    with _noting:
+        owed = left_silent(home, session_id)
+        say = [name for name in owed if name.lower() != host.lower()]
+        if owed and (delivered or not say):
+            note_placed(home, session_id, None, SILENT_FILE)
+    return say
+
+
+def owed_line(owed: list[str]) -> str:
+    """The owner's line for what *owed* holds beside computers that left without their word; "" for nothing."""
+    replaced = [name[len(REPLACED):] for name in owed if name.startswith(REPLACED)]
+    said = []
+    if replaced:
+        said.append(f"{', '.join(replaced)} held messages of this chat that the conversation does not hold: they "
+                    "reached the central copy after the chat had moved on, and are kept beside it there (`python -m "
+                    "fabric.receiver tails list`). The answers from now on are without them.")
+    if LOST in owed:
+        said.append("The record of what this chat was owed could not be read: its last messages on a pool computer "
+                    "may be missing.")
+    return f"({' '.join(said)})" if said else ""
+
+
+def _silent(owed: list[str]) -> str:
+    """The computers in *owed* that the session left without their word."""
+    return ", ".join(name for name in owed if name != LOST and not name.startswith(REPLACED))
 
 
 def _send_quietly(process: _Process, message: Mapping[str, Any]) -> None:
@@ -235,6 +283,27 @@ def _send_quietly(process: _Process, message: Mapping[str, Any]) -> None:
         process.send(message)
     except OSError:     # the connection is gone, and the far process ends with it
         pass
+
+
+class _Once:
+    """A send that a stop can still withdraw. Whichever comes first wins, and the other one learns it: a send that
+    waits for a thread when the stop lands is never made."""
+
+    def __init__(self, send: Callable[[Mapping[str, Any]], None]) -> None:
+        self._send, self._lock, self._state = send, threading.Lock(), ""
+
+    def __call__(self, message: Mapping[str, Any]) -> None:
+        with self._lock:
+            if self._state:
+                return
+            self._state = "sent"
+        self._send(message)
+
+    def withdraw(self) -> bool:
+        """Whether the send had not begun; it never will now."""
+        with self._lock:
+            self._state = self._state or "withdrawn"
+            return self._state == "withdrawn"
 
 
 class _Process:
@@ -366,6 +435,15 @@ class SessionHosts:
             known = (str(home), noted) if noted not in (None, RAN_HERE, LEFT, FRESH) else None
         return known
 
+    @staticmethod
+    def _mirrored(home: Path, session_id: str) -> bool:
+        """``host_pin.was_mirrored``; a record that cannot be read holds the chat where it is, and says why."""
+        try:
+            return host_pin.was_mirrored(home, session_id)
+        except host_pin.MarkersUnreadable as unreadable:
+            logger.error("fabric: %s", unreadable)
+            raise HostUnavailable(MIRRORED_UNKNOWN) from unreadable
+
     def gateway_only(self, home: Path, session_id: str, has_history: bool) -> bool:
         """Whether the gateway holds messages of the session that no copy has, given that its transcript has
         some (*has_history*). A chat pinned before its first message is noted ``FRESH``; while it is, what the
@@ -375,16 +453,28 @@ class SessionHosts:
         if before is None and not has_history:
             note_placed(home, session_id, FRESH)
             return False
+        if before == FRESH and self._mirrored(home, session_id):
+            # Not only refused messages: a cron delivery, ``send_message`` or a webhook wrote into the transcript
+            # since (``gateway.mirror``). That message is in no copy, so the chat was never placed and has
+            # history: ``run`` refuses it (model ``new-hides-mirrored``).
+            note_placed(home, session_id, None)
+            return True
         return has_history and before != FRESH
 
     def refused_next(self, session_id: str, home: Path, has_history: bool) -> str:
         """Why the next pinned message of the session will be refused, as ``run`` decides it: ``"since"`` (a turn
-        ran in the gateway since it was placed), ``"before"`` (it has messages and was never placed), or ""."""
+        ran in the gateway since it was placed), ``"before"`` (it has messages and was never placed),
+        ``"unknown"`` (whether it has such messages cannot be read: ``MIRRORED_UNKNOWN``), or ""."""
         before = was_placed(home).get(session_id)
         if session_id in self._where:
             return ""
         if before == RAN_HERE:
             return "since"
+        if before == FRESH and has_history:     # read only when it decides: `/host clear` asks with no history
+            try:
+                return "before" if host_pin.was_mirrored(home, session_id) else ""
+            except host_pin.MarkersUnreadable:
+                return "unknown"
         return "before" if before is None and has_history else ""
 
     def sent_only(self, session_id: str) -> bool:
@@ -440,6 +530,8 @@ class SessionHosts:
             return self._on_loop(lambda: self._done(message))
         if op == "released":
             return self._on_loop(lambda: self._released(process.host, message))
+        if op == "replaced":
+            return self._on_loop(lambda: self._replaced(process, message))
         return None
 
     async def _held(self, process: _Process, message: dict) -> dict[str, Any]:
@@ -462,14 +554,17 @@ class SessionHosts:
         """*process* holds a session that this gateway does not have on its computer. Unrecorded it would hold
         and renew for as long as it lives, with no message that asks it to leave. It is written down as the
         session's place; for a session that ran in the gateway since, it is told that the session leaves."""
-        if was_placed(home).get(session_id) == RAN_HERE:
+        with _noting:   # with ``_here``: it reads the place again under this lock before it writes "ran here"
+            here = was_placed(home).get(session_id) == RAN_HERE
+            if not here:
+                self._where[session_id] = (str(home), process.host)
+                note_placed(home, session_id, process.host)
+        if here:
             logger.info("fabric session %s: %s holds it and it ran here since; told to leave", session_id, process.host)
             _send_quietly(process, {"op": "end", "session_id": session_id})
             return
         logger.info("fabric session %s: %s holds it with no turn of this gateway; noted as its place", session_id,
                     process.host)
-        self._where[session_id] = (str(home), process.host)
-        note_placed(home, session_id, process.host)
 
     def _put_back(self, session_id: str) -> None:
         """The computer a turn of *session_id* was sent to ran none: it answered so before it held the session, the
@@ -493,6 +588,16 @@ class SessionHosts:
         turn = self._turns.get(message.get("turn") or "")
         if turn is not None and not turn["done"].done():
             turn["done"].set_result(message.get("result") or {})
+
+    def _replaced(self, process: _Process, message: dict) -> dict[str, bool]:
+        """The pull on *process*'s computer is about to replace messages of the session that the conversation
+        does not hold. The owner is owed that line from now, before anything is replaced (model
+        ``own-tail-unsaid``). On the loop; one small write."""
+        home = next((key[0] for key, found in self._processes.items() if found is process), None)
+        if home is None or not message.get("session_id"):
+            return {"noted": False}
+        _owe(Path(home), message["session_id"], REPLACED + process.host)
+        return {"noted": True}
 
     def _released(self, host: str, message: dict) -> None:
         waiting = self._leaving.get((host, message.get("session_id") or ""))
@@ -633,10 +738,34 @@ class SessionHosts:
             self._where.pop(session_id, None)
             self._ran.pop(session_id, None)
             self._unheld.pop(session_id, None)
-            await asyncio.to_thread(note_placed, home, session_id, None, SILENT_FILE)
-        # Also a session a pool computer was granted and never held: its process may still show a hold.
-        if session_id in was_placed(home) or session_id in self._granted:
-            note_placed(home, session_id, RAN_HERE)
+            # *far* said that the session left with every row copied, or the owner forced it and was told what
+            # is lost: of *far* itself no line is owed.
+            await asyncio.to_thread(_owes_nothing, home, session_id, far)
+        with _noting:
+            if session_id in self._where:
+                # A computer that kept the lease of a turn it refused showed its hold since the place was read
+                # (``_unasked``, under this lock): it may run the session (model ``hold-races-here``).
+                raise HostUnavailable(
+                    f"{self._where[session_id][1]} showed that it holds this chat while this message was starting, "
+                    "and one conversation never runs on two computers. Nothing ran. Send the message again: it "
+                    "asks that computer to stop first.")
+            # Read before the place is written: an owed-lines file that cannot be read owes every chat the placed
+            # file still names on a pool computer, or as having left one, and "ran here" is neither.
+            owed = left_silent(home, session_id)
+            # Also a session a pool computer was granted and never held: its process may still show a hold.
+            if session_id in was_placed(home) or session_id in self._granted:
+                note_placed(home, session_id, RAN_HERE)
+            if owed:
+                # The chat is the gateway's from here on and is not placed again, so no reply of a pool computer
+                # will carry what is owed: this message is refused with it, and the next one runs here (model
+                # ``gateway-reply-drops-warning``).
+                note_placed(home, session_id, None, SILENT_FILE)
+        if owed:
+            silent = _silent(owed)
+            raise HostUnavailable(" ".join(part for part in (
+                f"({silent} did not answer when this chat left it: its last messages may be missing.)" if silent
+                else "", owed_line(owed),
+                "This chat runs in the gateway from now on. Nothing ran yet: send the message again.") if part))
 
     async def _leaves_for(self, home: Path, session_id: str, pin: str) -> Optional[tuple[str, str]]:
         """The move of a turn pinned to *pin*: the computer the session is on, when it is another one, is told that
@@ -753,12 +882,15 @@ class SessionHosts:
                 self._where.get(session_id), (await asyncio.to_thread(was_placed, home)).get(session_id))
             self._unheld[session_id] = (turn_id, process, home, before_it)
         self._where[session_id] = (str(home), host)
-        await asyncio.to_thread(note_placed, home, session_id, host)
+        # One small write, on the loop: a stop that lands in a write on another thread would be answered while
+        # that write still names the computer. The next place a stop can land is the send, which it can withdraw.
+        note_placed(home, session_id, host)
         stop = {"op": "stop", "turn": turn_id, "session_id": session_id}
         self._sent_at[session_id, host] = self._clock()
+        send = _Once(process.send)
         try:
             try:
-                await asyncio.to_thread(process.send, {
+                await asyncio.to_thread(send, {
                     "op": "turn", "turn": turn_id, "session_id": session_id, "grant": grant,
                     "grant_age_s": self._clock() - asked_at[0], "message": message, "context_prompt": context_prompt,
                     "platform": platform, "chat": dict(chat) if chat is not None else None,
@@ -778,7 +910,12 @@ class SessionHosts:
                         self._ended(process)
             result = done.result()
         except asyncio.CancelledError:      # the wait itself was cancelled: the far turn must not go on alone
-            if stop:
+            if send.withdraw():
+                # Stopped before the turn was sent: the computer was sent nothing, so it is not the session's
+                # place, and what the file said before is put back (model ``stop-leaves-place``).
+                if self._unheld.get(session_id, ("",))[0] == turn_id:
+                    self._put_back(session_id)
+            elif stop:
                 self._loop.run_in_executor(None, _send_quietly, process, stop)
             raise
         finally:
@@ -786,8 +923,9 @@ class SessionHosts:
         frame = result.get("frame") or {}
         if frame and not frame.get("success"):
             logger.warning("fabric session %s: the reply from %s was refused: %s", session_id, host, frame.get("error"))
-        said = await asyncio.to_thread(_line, home, session_id, host, bool(turn["reply"]))
-        return {**result, "host": host, "epoch": grant["epoch"], "final_response": turn["reply"], "left_silent": said}
+        owed = await asyncio.to_thread(_line, home, session_id, host, bool(turn["reply"]) and not cancelled())
+        return {**result, "host": host, "epoch": grant["epoch"], "final_response": turn["reply"],
+                "left_silent": _silent(owed), "owed_line": owed_line(owed)}
 
     def close(self) -> None:
         for process in list(self._processes.values()):

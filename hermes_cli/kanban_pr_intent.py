@@ -8,7 +8,8 @@ Prism starts on already carries the ask, acceptance, rulings and the handback's 
 
 Worker PRs are opened by the hermes-home gh shim (as drafts), not by hermes-agent, so the first agent-side moment
 a PR is known is the handback that names it; that write lands before the ready flip, i.e. before Prism ever reads
-the body. Every later handback re-applies the block with its own verification, replacing it in place.
+the body. A later handback re-applies the block with its own verification, replacing it in place, only on the PRs
+its results are about (:func:`due_prs`): the others keep the results that are theirs.
 
 * Renderer: ``<hermes root>/scripts/lib/pr_intent.py render`` when the fleet root has it, else :func:`build_section`
   here, a port with the SAME markers, cap and cut order, so the two can never disagree on what to replace.
@@ -50,6 +51,8 @@ _TIMEOUT_S = 60
 GhFn = Callable[..., "subprocess.CompletedProcess"]
 # (repo, number) -> status string for the handoff metadata
 IntentFn = Callable[[str, int], str]
+
+WRITTEN_EVENT = "handoff_pr_intent"      # {"pr": "o/r#n", "head": sha}: a block written into that PR at that head
 
 
 # ---- kill switch -------------------------------------------------------------------------------------------------
@@ -335,6 +338,45 @@ def applier(card: Optional[dict], verification: list, *, gh: Optional[GhFn] = No
             _log.warning("pr intent: %s#%s %s (handback continues)", repo, number, status)
         return "%s (%s, %d chars)" % (status, rendered.get("renderer", "?"), len(rendered.get("section", "")))
     return _apply
+
+
+def due_prs(conn, task_id: str, about: set) -> Callable[[str, str], bool]:
+    """``due(key, head)``: whether a handback about the PRs ``about`` (``"o/r#n"``) writes its results into this one.
+    Never into a PR it is not about. Into a single one always. Of several, into those whose head moved since a handback
+    last wrote their block: the evidence belongs to them (hermes-home#20673 got the results of #20739, both declared)."""
+    from hermes_cli.kanban_db import list_events
+    about = {key.lower() for key in about}
+    written = {event.payload["pr"]: event.payload["head"]      # the head at which each block was last written
+               for event in list_events(conn, task_id) if event.kind == WRITTEN_EVENT and event.payload}
+    return lambda key, head: key.lower() in about and (
+        len(about) == 1 or not head or written.get(key.lower()) != head)
+
+
+def for_handback(conn, task_id: str, summary: Optional[str], metadata: Optional[dict], declared: set,
+                 result: Optional[str]) -> tuple:
+    """``(applier, due)`` for ``kanban_pr_freshness.check``. A handback that declares no PR is about every PR its text
+    names, the merged ones included: the results may be theirs. Each write is recorded on the board as it happens: the
+    handback can still be refused after it (a failed ready flip), and a refused one keeps no run metadata."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_open_pr import extract_pr_refs
+    write = applier_for_task(conn, task_id, summary, metadata)
+    due_at = due_prs(conn, task_id, declared or {f"{r.repo}#{r.number}" for r in extract_pr_refs(result, summary)})
+    if write is None:
+        return None, due_at
+    heads: dict = {}
+
+    def due(key: str, head: str) -> bool:
+        heads[key.lower()] = head
+        return due_at(key, head)
+
+    def write_and_record(repo: str, number: int) -> str:
+        status = write(repo, number)
+        key = f"{repo}#{number}".lower()
+        if heads.get(key) and status.startswith(("written", "unchanged")):
+            with kb.write_txn(conn):
+                kb._append_event(conn, task_id, WRITTEN_EVENT, {"pr": key, "head": heads[key]})
+        return status
+    return write_and_record, due
 
 
 def applier_for_task(conn, task_id: str, summary: Optional[str], metadata: Optional[dict]) -> Optional[IntentFn]:

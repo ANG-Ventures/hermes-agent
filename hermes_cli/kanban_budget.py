@@ -494,13 +494,7 @@ def board_budget_report(board: Optional[str] = None, *, home=None) -> list[dict]
     if board:
         slugs = [kb._normalize_board_slug(board) or kb.DEFAULT_BOARD]
     else:
-        try:
-            slugs = [
-                b.get("slug") or kb.DEFAULT_BOARD
-                for b in kb.list_boards(include_archived=False)
-            ]
-        except Exception:
-            slugs = [kb.DEFAULT_BOARD]
+        slugs = [b.get("slug") or kb.DEFAULT_BOARD for b in kb.sweep_boards()]
     cache: dict = {}
     out = []
     for slug in slugs:
