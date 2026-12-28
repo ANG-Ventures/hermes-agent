@@ -34,9 +34,10 @@ MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
          "waits", "attrs", "actors", "landing",                                 # D2
          "run_workers", "conversations")                                        # D3
-PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
-                 "executions",         # D3, agent/delegation_context.py
+PROFILE_NAMES = ("executions",         # D3, agent/delegation_context.py
                  "turn_facts")         # G1, gateway/session_results.py
+# Switches that are gone: the record is always on. A config.yaml may still name one.
+RETIRED = frozenset({"delegation_units"})   # D3-20, tools/delegation_store/units.py
 
 _log = logging.getLogger(__name__)
 _OFF: Mapping[str, Mode] = {name: "off" for name in NAMES + PROFILE_NAMES}
@@ -54,7 +55,10 @@ def _parse(section: Any) -> Mapping[str, Mode]:
     for name, value in section.items():
         if value is False:   # a bare off
             value = "off"
-        if name in out and value in MODES:
+        if name in RETIRED:
+            if value != "on":
+                _log.warning("records.%s: %r has no effect: the switch is gone and the rows are the only store", name, value)
+        elif name in out and value in MODES:
             out[name] = value
         elif name in out and value is True:
             _log.warning("records.%s: a YAML boolean is not a mode; write 'on' in quotes (reads off)", name)

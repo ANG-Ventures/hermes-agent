@@ -164,11 +164,11 @@ def _taken_by_drain(spill: Path, registry: Path) -> bool:
 
 
 def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, Any], *,
-                   lock_timeout: float, budget: float, prepare: Callable[[], Any],
+                   lock_timeout: float, budget: float,
                    hand_to_drain_of: Path | None = None) -> T | None:
     """``write(timeout)``, retried on a lock timeout until ``budget`` seconds are spent.
 
-    ``content`` (the redacted result) is in ``spill`` before anything here waits (``prepare`` may, too) and until
+    ``content`` (the redacted result) is in ``spill`` before anything here waits and until
     the write lands; a refused write (None) leaves it there for the drain. Raises ``ResultSpilled`` when the lock
     never came free, or at once when the registry itself cannot be read or written. ``budget`` 0: one attempt,
     no spill, for a caller that comes back. ``hand_to_drain_of`` (the registry): a live gateway's drain gets the
@@ -181,7 +181,6 @@ def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, 
             kept = _keep(spill, content)
             if kept and hand_to_drain_of is not None and _taken_by_drain(spill, hand_to_drain_of):
                 return None
-            prepare()
         while True:
             try:
                 out = write(timeout)

@@ -1,8 +1,8 @@
 """Profile-scoped durable state for gateway background delegations.
 
 The registry is an intent/outbox store, not a second delivery consumer.
-Live events continue to use ``process_registry.completion_queue``. It is one JSON file, and with
-``records.delegation_units`` also one row per unit (``tools/delegation_store/units.py``).
+Live events continue to use ``process_registry.completion_queue``. It is one row per unit
+(``tools/delegation_store/units.py``); its lock, spill and marker files are named after the JSON file it was before.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ import logging
 import os
 import re
 import sys
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -37,12 +36,8 @@ from hermes_constants import get_hermes_home
 from tools.delegation_store import spill, units
 from tools.delegation_store.caller_stack import capture_caller_stack
 from tools.delegation_store.records import SCHEMA_VERSION, RegistryError, has_usable_structure
-from tools.delegation_store.sidecars import (
-    PLACEMENT_KEYS, fsync_directory, prepare_sidecar_dir, preview, preview_execution, preview_result, preview_source,
-    sidecar_body, sidecar_path, unlink_unreferenced, write_sidecar,
-)
+from tools.delegation_store.sidecars import PLACEMENT_KEYS
 from tools.delegation_unit_store import import_pending
-from utils import atomic_json_write
 from utils.gil import copy_json_by_item, sha256_hex
 
 logger = logging.getLogger(__name__)
@@ -99,7 +94,7 @@ def _stamp_cancel_attribution(
     Additive schema (Phase-0 of the parent-interrupt spec): every writer of
     ``state=cancelled`` records which terminal path asked for the cancel, the
     caller stack that reached it, and the wall-clock time — so the next
-    "silent death" in ``async-delegations.json`` is attributable instead of
+    "silent death" in the registry is attributable instead of
     mysterious. Never overwrites an earlier stamp (first cancel wins).
     """
     try:
@@ -135,6 +130,7 @@ def _stamp_cancel_attribution(
 
 
 def registry_path(profile_home: Path | None = None) -> Path:
+    """The name of a profile's registry: the JSON file it was before the rows, and beside which they are."""
     home = Path(profile_home) if profile_home is not None else get_hermes_home()
     return home.resolve() / "state" / "async-delegations.json"
 
@@ -162,141 +158,42 @@ def _record_checksum(record: dict[str, Any]) -> str:
     return sha256_hex(_canonical_record_bytes(record))
 
 
-# Process-wide parse cache: {path: ((st_mtime_ns, st_size, st_ino, st_ctime_ns), content_sha256,
-# cached_at, registry, strict_error)}. st_ctime_ns is kernel-owned: any write, or an os.utime that
-# restores an old mtime, moves it, so a same-size in-place rewrite never keeps the stat key. The registry is the lenient (quarantining) parse; ``strict_error`` is
-# the RegistryError a strict load of the same bytes raises (None when every record is valid).
-# Only a ``shared`` reader gets the cached object: every other load returns a private marshal copy of it (~5 ms on
-# the 2.8 MB compacted live registry vs ~90 ms parse + checksums), so a caller that mutates what
-# it read cannot corrupt later reads (Prism 81679117ed4f). Integrity checksums are verified on every
-# miss (the first load after any change), so a corrupted file is still caught once it changes.
-_REGISTRY_CACHE: dict[str, tuple[tuple[int, int, int, int], str, float, dict[str, Any], str | None]] = {}
-_REGISTRY_CACHE_LOCK = threading.Lock()
-# A same-size rewrite inside one mtime tick keeps (mtime_ns, size, ino) equal on coarse
-# filesystems; inside this window a hit is confirmed against the content hash.
-_CACHE_HASH_WINDOW_SECONDS = 2.0
-
-
-def _ctime_is_creation_time() -> bool:
-    """On Windows ``st_ctime_ns`` is creation time, not the last metadata change: a same-size
-    in-place rewrite that restores the mtime keeps the whole stamp, so every hit is content-verified."""
-    return os.name == "nt" or sys.platform.startswith(("win", "cygwin"))
-
-
-def _invalidate_cache(path: Path) -> None:
-    with _REGISTRY_CACHE_LOCK:
-        _REGISTRY_CACHE.pop(str(path), None)
-
-
 def _copy_registry(registry: dict[str, Any]) -> dict[str, Any]:
     """Private copy, one record at a time: the whole registry in one call stopped every thread (t_281d31ff)."""
     return copy_json_by_item(registry, "records")
 
 
-def _load(
-    path: Path,
-    *,
-    allow_invalid_records: bool = False,
-    private: bool = False,
-    verify_content: bool = False,
-    shared: bool = False,
-    turn: units.Turn | None = None,
-) -> dict[str, Any]:
-    """Load a registry; strict mode raises on the first invalid record, lenient quarantines.
+def _load(path: Path, *, shared: bool = False, locked: bool = False) -> tuple[dict[str, Any], units.Loaded]:
+    """The registry with its damaged records quarantined, and what it was loaded as.
 
-    Every result is a private copy nobody else holds, except that ``shared`` without ``private`` returns the
-    cached object itself. A later load replaces that object and never changes it, so a reader may keep it.
-    ``records.delegation_units: on`` answers from the rows. ``turn``: the caller holds the registry lock; only
-    such a load may bring the file and the rows together.
-    """
-    mode = turn.mode if turn else units.mode(path)
-    file = units.JsonFile(lambda: _load_json(path, verify_content=True), lambda registry: _rewrite(path, registry))
-    if mode == "on":
-        registry, strict_error = units.load(path, file, _ROW_RULES, turn)
-    else:
-        if turn and mode == "shadow":
-            units.compare(path, file, _ROW_RULES, turn)
-        registry, strict_error = _load_json(path, verify_content=verify_content)
-    if strict_error is not None and not allow_invalid_records:
-        raise RegistryError(strict_error)
-    return registry if shared and not private else _copy_registry(registry)
+    A private copy nobody else holds, except that ``shared`` returns the loaded object itself. A later load replaces
+    that object and never changes it, so a reader may keep it. ``locked``: the caller holds the registry lock."""
+    loaded = units.load(path, _ROW_RULES, locked=locked)
+    return loaded.registry if shared else _copy_registry(loaded.registry), loaded
 
 
-def _load_json(
-    path: Path, *, trusted_records: dict[str, tuple[str, bytes]] | None = None, verify_content: bool = False,
-) -> tuple[dict[str, Any], str | None]:
-    """The JSON file's registry (the cached object: nothing in it may be changed) and its strict error.
-
-    Served from ``_REGISTRY_CACHE`` while the file's (mtime_ns, size, inode, ctime_ns) is unchanged.
-    ``trusted_records`` (the records this process just wrote and hashed) forces a re-parse and
-    skips re-hashing a record only when the parsed record is EQUAL to the one written.
-    ``verify_content`` confirms every cache hit by content hash: a read-modify-write never trusts
-    the stat stamp alone (SSHFS/SFTP synthesize ctime from mtime, so a stamp-preserving rewrite
-    would be overwritten with stale data; Prism babadae984f2).
-    """
-    key = str(path)
-    try:
-        handle = path.open("rb")
-    except FileNotFoundError:
-        _invalidate_cache(path)
-        return empty_registry(), None
-    with handle:
-        st = os.fstat(handle.fileno())  # the inode we read, even if the path is replaced meanwhile
-        stamp = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
-        now = time.time()
-        with _REGISTRY_CACHE_LOCK:
-            cached = _REGISTRY_CACHE.get(key)
-        raw: bytes | None = None
-        if (trusted_records is None and cached is not None
-                and cached[0] == stamp):
-            # The entry was taken within one coarse mtime tick of the file's mtime: a same-size
-            # rewrite in that tick would leave the stat key unchanged, so confirm by content.
-            # Once a confirmed hit lands past the window, any later rewrite moves the ctime.
-            changed = max(st.st_mtime_ns, st.st_ctime_ns) / 1e9
-            if (verify_content or _ctime_is_creation_time()
-                    or cached[2] - changed < _CACHE_HASH_WINDOW_SECONDS):
-                raw = handle.read()
-            if raw is None or hashlib.sha256(raw).hexdigest() == cached[1]:
-                if raw is not None and now - changed >= _CACHE_HASH_WINDOW_SECONDS:
-                    with _REGISTRY_CACHE_LOCK:
-                        if _REGISTRY_CACHE.get(key) is cached:
-                            _REGISTRY_CACHE[key] = cached[:2] + (now,) + cached[3:]
-                return cached[3], cached[4]
-        if raw is None:
-            raw = handle.read()
-    data, strict_error = _parse_registry(raw, path, trusted_records=trusted_records)
-    with _REGISTRY_CACHE_LOCK:
-        _REGISTRY_CACHE[key] = (stamp, hashlib.sha256(raw).hexdigest(), now, data, strict_error)
-    return data, strict_error
-
-
-def _parse_registry(
-    raw: bytes, path: Path, *, trusted_records: dict[str, tuple[str, bytes]] | None = None,
-) -> tuple[dict[str, Any], str | None]:
-    """Lenient parse + per-record validation; also the strict error a strict load would raise."""
+def _parse_registry(raw: bytes) -> tuple[dict[str, Any], str | None]:
+    """The registry in a JSON file from before the rows, and the strict error a strict load would raise."""
     try:
         data = json.loads(raw.decode("utf-8-sig"))
     except Exception as exc:
-        logger.error("async_delegation_registry_invalid path=%s reason=%s", path, exc)
+        logger.error("async_delegation_registry_invalid reason=%s", exc)
         raise RegistryError(f"invalid async-delegation registry: {exc}") from exc
     if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
         reason = f"unsupported schema_version={data.get('schema_version') if isinstance(data, dict) else None}"
-        logger.error("async_delegation_registry_invalid path=%s reason=%s", path, reason)
+        logger.error("async_delegation_registry_invalid reason=%s", reason)
         raise RegistryError(reason)
     if not isinstance(data.get("records"), dict):
         raise RegistryError("registry records must be an object")
-    invalid_record_ids, strict_error = _validate(data["records"], trusted_records)
+    invalid_record_ids, strict_error = _validate(data["records"])
     if invalid_record_ids:
         data["_invalid_record_ids"] = invalid_record_ids
     return data, strict_error
 
 
-def _validate(
-    records: dict[str, Any], trusted_records: dict[str, tuple[str, bytes]] | None = None,
-) -> tuple[list[str], str | None]:
+def _validate(records: dict[str, Any]) -> tuple[list[str], str | None]:
     """The ids no reader may use, and the error a strict load raises for the first of them."""
     strict_error: str | None = None
-    trusted_records = trusted_records or {}
     invalid_record_ids: list[str] = []
     for delegation_id, record in records.items():
         if not isinstance(record, dict):
@@ -314,11 +211,6 @@ def _validate(
                          delegation_id)
             continue
         expected = record.get("integrity")
-        trusted = trusted_records.get(delegation_id)
-        # Compare canonical bytes, never Python equality: True == 1 == 1.0 but they checksum
-        # differently, so a value-equal rewrite on disk must still fail integrity (Prism c74982e2a8ca).
-        if expected and trusted is not None and trusted == (expected, _canonical_record_bytes(record)):
-            continue  # exactly the bytes this process hashed while writing it
         if not expected or expected != _record_checksum(record):
             strict_error = strict_error or f"record {delegation_id} failed integrity validation"
             invalid_record_ids.append(str(delegation_id))
@@ -331,7 +223,10 @@ def _validate(
 
 def read_registry(profile_home: Path | None = None) -> dict[str, Any]:
     """The registry, as a private copy the caller may mutate freely."""
-    return _load(registry_path(profile_home))
+    registry, loaded = _load(registry_path(profile_home))
+    if loaded.error is not None:
+        raise RegistryError(loaded.error)
+    return registry
 
 
 def _prepare_directory(path: Path) -> None:
@@ -342,63 +237,7 @@ def _prepare_directory(path: Path) -> None:
         pass
 
 
-def _write(path: Path, registry: dict[str, Any]) -> dict[str, tuple[str, bytes]]:
-    """Replace the JSON file; returns the integrity and canonical bytes of every record it hashed."""
-    _prepare_directory(path)
-    registry["schema_version"] = SCHEMA_VERSION
-    registry["updated_at"] = time.time()
-    invalid_record_ids = set(registry.pop("_invalid_record_ids", []))
-    registry.pop(_SIDECAR_UNLINKS_KEY, None)
-    written: dict[str, tuple[str, bytes]] = {}
-    for delegation_id, record in registry.get("records", {}).items():
-        if str(delegation_id) in invalid_record_ids:
-            continue
-        if isinstance(record, dict):
-            canonical = _canonical_record_bytes(record)
-            record["integrity"] = sha256_hex(canonical)
-            written[delegation_id] = (record["integrity"], canonical)
-    try:
-        atomic_json_write(path, registry, mode=0o600, indent=None)
-    except BaseException:
-        _invalidate_cache(path)
-        raise
-    return written
-
-
-def _rewrite(path: Path, registry: dict[str, Any]) -> dict[str, Any]:
-    """Write ``registry``, all of it read from JSON, and return it as a reader of the file would get it."""
-    written = _copy_registry(registry)
-    _write(path, written)
-    invalid = registry.get("_invalid_record_ids")
-    return {**written, "_invalid_record_ids": invalid} if invalid else written
-
-
-def _commit(path: Path, registry: dict[str, Any], turn: units.Turn) -> None:
-    """The end of a locked write: the file first, then the rows, then the side files nothing names any more.
-
-    Without rows to read, the read cache is refreshed from the bytes actually on disk (never this
-    caller's object, which it may keep mutating). Records equal to what we just hashed are not
-    re-hashed; anything else (quarantined records, a value that did not round-trip) is fully re-validated."""
-    # Sidecars of records dropped in this transaction are unlinked only after the registry
-    # that no longer references them is durably on disk (Prism de9f5c835503).
-    unlinks = registry.pop(_SIDECAR_UNLINKS_KEY, [])
-    if turn.stamp is not None:
-        registry[units.STAMP] = turn.stamp.next()
-    else:
-        units.stamp_new_file(path, registry)
-    written = _write(path, registry)
-    if turn.mode != "on":
-        try:
-            _load_json(path, trusted_records=written)
-        except (OSError, RuntimeError, TypeError, ValueError):  # the write stands; the next read parses it
-            _invalidate_cache(path)
-    units.save(path, registry, _ROW_RULES, turn)
-    unlink_unreferenced(path, registry, unlinks)
-
-
-#: Default wait for the registry lock. Every holder loads (and a writer rewrites + fsyncs) the
-#: WHOLE file, so the hold scales with registry bytes; record size is bounded by
-#: ``_offload_oversized`` rather than by raising this (t_86324a22).
+#: Default wait for the registry lock.
 LOCK_TIMEOUT_SECONDS = 5.0
 #: An acquisition whose wait or hold reaches this is logged at WARNING (DEBUG otherwise).
 LOCK_SLOW_LOG_MS = 1000.0
@@ -441,7 +280,7 @@ def _log_lock_timing(path: Path, write: bool, started: float, acquired_at: float
         wait_ms = ((acquired_at if acquired_at is not None else now) - started) * 1000.0
         hold_ms = (now - acquired_at) * 1000.0 if acquired_at is not None else 0.0
         try:
-            size = path.stat().st_size
+            size = units.db_path(path).stat().st_size
         except OSError:
             size = -1
         slow = acquired_at is None or wait_ms >= LOCK_SLOW_LOG_MS or hold_ms >= LOCK_SLOW_LOG_MS
@@ -464,21 +303,19 @@ def locked_registry(
     shared: bool = False,
     snapshot: bool = False,
 ) -> Iterator[dict[str, Any]]:
-    """Lock, load, and optionally atomically persist one profile registry.
+    """Lock, load, and optionally persist one profile registry, in one transaction.
 
     Both modes yield a private copy (``_load``); ``write=False`` drops the caller's changes. ``snapshot`` (reads
     only) takes NO lock, so a descheduled reader keeps no dispatch out (t_c72cb596): the last committed version, for
-    a caller that may miss a write in progress; a delivery claim may not. (Windows locks: an open file cannot be
-    replaced.) ``shared`` skips the copy of a read: nothing in it may be changed (t_281d31ff). ``path``: resolved.
+    a caller that may miss a write in progress; a delivery claim may not. ``shared`` skips the copy of a read: nothing in it may be changed (t_281d31ff). ``path``: resolved.
     """
     if path is None:
         path = registry_path(profile_home)
     elif profile_home is not None:
         raise ValueError("pass profile_home or path, not both")
-    if snapshot and not write and os.name != "nt":
-        yield _load(path, allow_invalid_records=True, shared=shared)
+    if snapshot and not write:
+        yield _load(path, shared=shared)[0]
         return
-    turn = units.Turn(units.mode(path), write)  # once: the load and the write of one transaction never disagree
     lpath = path.with_suffix(".lock")  # Same captured home, even if cwd/symlink changes.
     _prepare_directory(path)
     if timeout is None:
@@ -530,11 +367,10 @@ def locked_registry(
                              f"argv={argv}".encode("utf-8", "replace"))
                 handle.flush()
         acquired_at = time.monotonic()
-        registry = _load(path, allow_invalid_records=True, private=write, verify_content=write, shared=shared,
-                         turn=turn)
+        registry, loaded = _load(path, shared=shared and not write, locked=True)
         yield registry
         if write:
-            _commit(path, registry, turn)
+            units.save(path, registry, loaded, _ROW_RULES)
     finally:
         _log_lock_timing(path, write, started, acquired_at, caller)
         if acquired:
@@ -628,287 +464,17 @@ def _expire_admitted_unserved(registry: dict[str, Any], path: Path, now: float) 
 
 
 _TERMINAL_STATES = frozenset({"done", "failed", "cancelled"})
-#: A unit the JSON file had lost for so long that it may have finished (``_choose``): not run again, takes a result.
+#: A unit an imported JSON file had lost for so long that it may have finished (``_choose``): not run again, takes a result.
 SET_ASIDE = "set_aside"
-# A settled terminal record's archived result keeps everything but the per-child tool traces
-# once it is this old (D5): nothing reads tool_trace back out of the registry or its mirror.
-COMPACT_TERMINAL_AFTER_SECONDS = 24 * 60 * 60
-# Body fields of a DELIVERED outbox payload that no reader consults after delivery. Every
-# identity/receipt field (event_id, type, delegation_id, attempt_id, attempt_generation, profile,
-# status, completed_at, routing ids) stays: canonical_terminal, _same_completion_event and the
-# SQLite mirror resync (_sync_completion) read those on every boot and every claim.
-_DELIVERED_PAYLOAD_BODY_FIELDS = ("results", "summary", "goals", "goal", "context", "toolsets")
-_TERMINAL_RESULT_CHILD_BODY_FIELDS = ("tool_trace",)
-
-
-def _canonical_sha256(value: Any) -> str:
-    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
-
-
 def is_compacted_payload(payload: Any) -> bool:
-    """The envelope's body was dropped at delivery (D5); only identity + ``payload_sha256`` remain."""
+    """The envelope's body was dropped at delivery, by code from before D3-20; only identity + ``payload_sha256`` remain."""
     return isinstance(payload, dict) and isinstance(payload.get("payload_sha256"), str)
 
 
-def _compact_delivered_event(record: dict[str, Any], event: Any, *, dry_run: bool = False) -> bool:
-    """Drop the body of one DELIVERED event of a TERMINAL record, stamping ``payload_sha256``
-    (the canonical hash of the full envelope) into the payload so a consumer that needed the body
-    fails loudly rather than silently. Never touches a pending/admitted/dropped event or a
-    non-terminal record (I5)."""
-    if (record.get("state") not in _TERMINAL_STATES or not isinstance(event, dict)
-            or event.get("state") != "delivered"):
-        return False
-    payload = event.get("payload")
-    if (not isinstance(payload, dict) or is_compacted_payload(payload)
-            or not any(k in payload for k in _DELIVERED_PAYLOAD_BODY_FIELDS)):
-        return False
-    try:
-        digest = _canonical_sha256(payload)
-    except (TypeError, ValueError):
-        return False
-    if dry_run:
-        return True
-    for key in _DELIVERED_PAYLOAD_BODY_FIELDS:
-        payload.pop(key, None)
-    payload["payload_sha256"] = digest
-    return True
-
-
-def _compact_terminal_result(record: dict[str, Any], now: float, *, dry_run: bool = False) -> bool:
-    """Strip per-child tool traces from a settled terminal record older than 24 h.
-
-    The result text (``summary``), status, error and task identity stay: the SQLite mirror is
-    resynced from ``terminal.result`` and ``failed_delegations_for_session`` /
-    ``get_durable_delegation`` read those back."""
-    if record.get("state") not in _TERMINAL_STATES or _terminal_pending(record):
-        return False
-    updated = record.get("updated_at") or record.get("created_at") or 0.0
-    if not isinstance(updated, (int, float)) or now - updated < COMPACT_TERMINAL_AFTER_SECONDS:
-        return False
-    terminal = record.get("terminal")
-    result = terminal.get("result") if isinstance(terminal, dict) else None
-    children = result.get("results") if isinstance(result, dict) else None
-    if not isinstance(children, list):
-        return False
-    changed = False
-    for child in children:
-        if isinstance(child, dict):
-            for key in _TERMINAL_RESULT_CHILD_BODY_FIELDS:
-                if key in child:
-                    if dry_run:
-                        return True
-                    child.pop(key)
-                    changed = True
-    return changed
-
-
-def _backup_before_first_compaction(path: Path) -> bool:
-    """One-time ``<registry>.pre-compact-<ts>`` copy (0600) of the file as it was on disk.
-
-    True only when a completed backup exists.
-    The copy is written and fsynced under a hidden temp name and only then renamed to its
-    ``pre-compact-*`` name, so a failed attempt (ENOSPC, EIO) never publishes a partial file that a
-    later run would mistake for the backup; the temp file is removed on failure. Callers compact
-    nothing unless this returns True."""
-    tmp: Path | None = None
-    try:
-        if any(path.parent.glob(f"{path.name}.pre-compact-*")):
-            # A leftover name proves no durable directory entry (crash before the dir fsync, or a
-            # failed unlink on the EIO path): re-sync and require success (Prism 0bd3c496e10a).
-            return fsync_directory(path.parent)
-        if not path.exists():
-            return False
-        backup = path.with_name(f"{path.name}.pre-compact-{int(time.time())}")
-        tmp = path.with_name(f".{path.name}.pre-compact-tmp-{os.getpid()}-{threading.get_ident()}")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as out:
-            out.write(path.read_bytes())
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(tmp, backup)
-        tmp = None
-        if not fsync_directory(path.parent):
-            # The rename is not durable: unpublish it so no later run trusts a backup that may
-            # vanish on crash, and compact nothing (Prism 101f4851d89a).
-            try:
-                backup.unlink()
-            except OSError:
-                pass
-            return False
-        logger.info("async_delegation_registry_precompact_backup path=%s", backup)
-        return True
-    except OSError:
-        logger.warning("could not write the pre-compaction registry backup for %s; not compacting",
-                       path, exc_info=True)
-        return False
-    finally:
-        if tmp is not None:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-
-
-#: A settled terminal record whose canonical JSON exceeds this is offloaded (t_86324a22): its full
-#: body goes to a sidecar file and the registry keeps identity + a bounded preview. Every lock
-#: holder loads, and every writer rewrites + fsyncs, the WHOLE registry, so one 6 MB record taxes
-#: every dispatch in every gateway sharing the profile.
-OFFLOAD_RECORD_BYTES = 32 * 1024
-#: Above this registry size ``shrink_registry`` moves every settled body over ``SHRINK_RECORD_BYTES`` out.
-#: 256 full records of ~22 KB were an 8.7 MB file that every state change rewrote (t_d9505bf9).
-SHRINK_REGISTRY_BYTES = 1_000_000
-SHRINK_RECORD_BYTES = 8 * 1024
-#: Records offloaded per locked write; the rest wait for the next one. Each costs two fsyncs under the
-#: registry lock, and in a busy gateway 44 at once held it for 9 s against a 5 s lock wait (t_ea364620).
-MAX_OFFLOADS_PER_WRITE = 4
-def _trim_offloaded(record: dict[str, Any]) -> None:
-    """Reduce a record whose full body is in its sidecar to identity + previews, in place."""
-    terminal = record.get("terminal")
-    if isinstance(terminal, dict):
-        if "result" in terminal:
-            terminal["result"] = preview_result(terminal["result"])
-        if "error" in terminal:
-            terminal["error"] = preview(terminal["error"])
-    record["source"] = preview_source(record.get("source"))
-    record["execution"] = preview_execution(record.get("execution"))
-    for event in record.get("outbox") or []:
-        _compact_delivered_event(record, event)
-
-
-def _stub_record(record: dict[str, Any], path: Path, target: Path, body: bytes) -> None:
-    """Trim ``record`` in place; ``target`` already holds ``body``, the full record."""
-    _trim_offloaded(record)
-    record["offloaded"] = {
-        "sidecar": str(target.relative_to(path.parent)),
-        "sha256": hashlib.sha256(body).hexdigest(),
-        "bytes": len(body),
-    }
-
-
 def shrink_registry(path: Path) -> int:
-    """Move the bodies of settled records out of a registry over ``SHRINK_REGISTRY_BYTES``; how many moved.
-
-    Runs BEFORE a caller takes the lock. The sidecars are written and fsynced without it; the lock is held
-    once, to swap in the stubs of the records that did not change meanwhile. Sidecars are named by content,
-    so two processes shrinking at once never overwrite each other's body. Best effort: never raises."""
-    try:
-        if path.stat().st_size < SHRINK_REGISTRY_BYTES:
-            return 0
-        registry = _load(path, allow_invalid_records=True)  # replaced atomically, so readable unlocked
-        invalid = set(registry.get("_invalid_record_ids", []))
-        moved: dict[str, tuple[str, Path, bytes]] = {}
-        for delegation_id, record in registry["records"].items():
-            # A cancelled record without ``terminal`` keeps its body: salvage sweeps still read it.
-            if (delegation_id in invalid or not isinstance(record, dict) or "offloaded" in record
-                    or record.get("state") not in _TERMINAL_STATES
-                    or not isinstance(record.get("terminal"), dict) or _terminal_pending(record)):
-                continue
-            body = sidecar_body(record)
-            if body is not None and len(body) > SHRINK_RECORD_BYTES:
-                name = f"{delegation_id}.{hashlib.sha256(body).hexdigest()[:16]}"
-                moved[delegation_id] = (record["integrity"], sidecar_path(path, name), body)
-        if not moved or not _backup_before_first_compaction(path) or not prepare_sidecar_dir(path):
-            return 0
-        moved = {rid: item for rid, item in moved.items() if write_sidecar(item[1], item[2])}
-        done = 0
-        with locked_registry(path=path) as registry:
-            invalid = set(registry.get("_invalid_record_ids", []))
-            for delegation_id, record in registry["records"].items():
-                if delegation_id not in invalid and isinstance(record, dict) and "offloaded" in record:
-                    _trim_offloaded(record)  # a stub from before the previews were this short
-            for delegation_id, (integrity, target, body) in moved.items():
-                record = registry["records"].get(delegation_id)
-                if (delegation_id not in invalid and isinstance(record, dict)
-                        and record.get("integrity") == integrity):
-                    _stub_record(record, path, target, body)
-                    done += 1
-                else:  # changed, pruned or already moved: unlinked after the write unless referenced
-                    registry.setdefault(_SIDECAR_UNLINKS_KEY, []).append(str(target))
-        logger.info("async_delegation_registry_shrunk records=%d bytes=%d path=%s", done, path.stat().st_size, path)
-        return done
-    except FileNotFoundError:
-        return 0
-    except Exception:
-        logger.warning("async_delegation_registry_shrink_failed path=%s", path, exc_info=True)
-        return 0
-
-
-def _offload_oversized(registry: dict[str, Any], path: Path, deferred: set[str] | None = None) -> int:
-    """Bound settled terminal records to roughly ``OFFLOAD_RECORD_BYTES``, at most
-    ``MAX_OFFLOADS_PER_WRITE`` per call; returns how many were offloaded. Idempotent (an offloaded
-    record is skipped) and doubles as the migration for records written before the bound existed.
-    Nothing is offloaded until the one-time pre-compaction backup exists; a sidecar write failure
-    leaves that record untouched. Ids of oversized records past the cap are added to ``deferred``."""
-    invalid_record_ids = set(registry.get("_invalid_record_ids", []))
-    big: list[tuple[str, dict[str, Any], bytes]] = []
-    for delegation_id, record in registry["records"].items():
-        if (str(delegation_id) in invalid_record_ids or not isinstance(record, dict)
-                or "offloaded" in record
-                or record.get("state") not in _TERMINAL_STATES or _terminal_pending(record)):
-            continue
-        body = sidecar_body(record)
-        if body is not None and len(body) > OFFLOAD_RECORD_BYTES:
-            if len(big) < MAX_OFFLOADS_PER_WRITE:
-                big.append((str(delegation_id), record, body))
-            elif deferred is not None:
-                deferred.add(str(delegation_id))
-    if not big or not _backup_before_first_compaction(path) or not prepare_sidecar_dir(path):
-        return 0
-    changed = 0
-    for delegation_id, record, body in big:
-        target = sidecar_path(path, delegation_id)
-        if not write_sidecar(target, body):
-            continue
-        _stub_record(record, path, target, body)
-        changed += 1
-        logger.info("async_delegation_record_offloaded delegation_id=%s bytes=%d sidecar=%s",
-                    delegation_id, len(body), target)
-    return changed
-
-
-#: Transient registry key: sidecars to unlink once ``locked_registry`` has written the registry.
-_SIDECAR_UNLINKS_KEY = "_sidecar_unlinks"
-
-
-def _remove_sidecar(registry: dict[str, Any], path: Path, record: Any) -> None:
-    """Queue ``record``'s sidecar for deletion after the registry write commits; unlinking it now
-    would leave the on-disk registry pointing at a missing file if that write fails."""
-    marker = record.get("offloaded") if isinstance(record, dict) else None
-    if isinstance(marker, dict) and isinstance(marker.get("sidecar"), str):
-        registry.setdefault(_SIDECAR_UNLINKS_KEY, []).append(str(path.parent / marker["sidecar"]))
-
-
-def _compact(registry: dict[str, Any], now: float, path: Path) -> int:
-    """D5 compaction of every valid record; returns how many records changed.
-
-    Nothing is compacted until a complete pre-compaction backup exists on disk. A record still
-    waiting for its sidecar is skipped: the sidecar must get the full body (Prism 9504be3aaf04)."""
-    deferred: set[str] = set()
-    _offload_oversized(registry, path, deferred)
-    invalid_record_ids = set(registry.get("_invalid_record_ids", []))
-    candidates: list[dict[str, Any]] = []
-    for delegation_id, record in registry["records"].items():
-        if (str(delegation_id) in invalid_record_ids or str(delegation_id) in deferred
-                or not isinstance(record, dict)):
-            continue
-        outbox = record.get("outbox")
-        if ((isinstance(outbox, list)
-                and any(_compact_delivered_event(record, event, dry_run=True) for event in outbox))
-                or _compact_terminal_result(record, now, dry_run=True)):
-            candidates.append(record)
-    if not candidates or not _backup_before_first_compaction(path):
-        return 0
-    changed = 0
-    for record in candidates:
-        outbox = record.get("outbox")
-        hit = False
-        if isinstance(outbox, list):
-            hit = any([_compact_delivered_event(record, event) for event in outbox])
-        if _compact_terminal_result(record, now):
-            hit = True
-        changed += hit
-    return changed
+    """Nothing to do: a write no longer costs by the size of the settled records. Goes with its last caller,
+    ``async_delegation_kanban._deliver_spilled``."""
+    return 0
 
 
 def _prune(registry: dict[str, Any], now: float, path: Path, *, limit: int | None = None) -> None:
@@ -917,7 +483,6 @@ def _prune(registry: dict[str, Any], now: float, path: Path, *, limit: int | Non
     evicted — the cap is enforced against them by the caller, not here."""
     cap = MAX_REGISTRY_RECORDS if limit is None else max(0, limit)
     _expire_admitted_unserved(registry, path, now)
-    _compact(registry, now, path)
     records = registry["records"]
     invalid_record_ids = set(registry.get("_invalid_record_ids", []))
     removable: list[tuple[float, str]] = []
@@ -935,7 +500,7 @@ def _prune(registry: dict[str, Any], now: float, path: Path, *, limit: int | Non
         if age >= (TERMINAL_RETENTION_SECONDS if settled else ABSOLUTE_RETENTION_SECONDS):
             removable.append((updated, delegation_id))
     for _, delegation_id in sorted(removable):
-        _remove_sidecar(registry, path, records.pop(delegation_id, None))
+        records.pop(delegation_id, None)
     if len(records) <= cap:
         return
     eligible = sorted(
@@ -949,7 +514,7 @@ def _prune(registry: dict[str, Any], now: float, path: Path, *, limit: int | Non
     for _, delegation_id in eligible:
         if len(records) <= cap:
             break
-        _remove_sidecar(registry, path, records.pop(delegation_id, None))
+        records.pop(delegation_id, None)
 
 
 def _choose(row: dict[str, Any], in_file: Any) -> dict[str, Any] | None:
@@ -975,7 +540,7 @@ def _generation(record: dict[str, Any]) -> float:
     return (record.get("attempt") or {}).get("generation") or 0
 
 
-_ROW_RULES = units.Rules(_validate, _choose, ABSOLUTE_RETENTION_SECONDS)
+_ROW_RULES = units.Rules(_parse_registry, _validate, _choose, _record_checksum, ABSOLUTE_RETENTION_SECONDS)
 
 
 def _attempt_id(delegation_id: str, generation: int) -> str:
@@ -1174,7 +739,6 @@ def admission_refusal(*, profile_home: Path | None = None, max_records: int | No
     registry refuses the call with zero child sessions. ``persist_dispatch`` stays the binding check."""
     record_limit = MAX_REGISTRY_RECORDS if max_records is None else max_records
     path = registry_path(profile_home)
-    shrink_registry(path)
     try:
         with locked_registry(path=path, timeout=spill.DISPATCH_BUDGET_SECONDS) as registry:
             # Same eviction as persist_dispatch (cap-1, settled terminal records only), so the preflight
@@ -1478,7 +1042,6 @@ def append_terminal(
             "result": redacted_archive if redacted_archive is not None else output}
     payload = spill.write_or_spill(write, spill.spill_path(path, attempt_id), kept,
                                    lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget,
-                                   prepare=lambda: shrink_registry(path),
                                    hand_to_drain_of=path if hand_to_drain and redacted_archive is not None else None)
     if payload is not None:
         settle_unfinished(delegation_id, payload["status"], payload.get("error"), path.parent.parent,
@@ -2639,10 +2202,7 @@ def acknowledge(
         return admit(event_id, profile_home=profile_home, **(admission or {}))
     if outcome not in {"delivered", "dropped"}:
         raise ValueError("outcome must be delivered, dropped or admitted")
-    # Resolve ONCE: the lock, the pre-compaction backup and the persist must all hit the same file
-    # even if a relative profile home's cwd changes mid-transaction (Prism f-0eee9075234c750b).
-    path = registry_path(profile_home)
-    with locked_registry(path=path) as registry:
+    with locked_registry(profile_home) as registry:
         invalid_record_ids = set(registry.get("_invalid_record_ids", []))
         for delegation_id, record in registry["records"].items():
             if str(delegation_id) in invalid_record_ids:
@@ -2654,11 +2214,6 @@ def acknowledge(
                     event["state"] = outcome
                     event["delivered_at"] = time.time()
                     event["drop_reason"] = reason if outcome == "dropped" else None
-                    # D5: a delivered event's body is never read again (identity stays).
-                    # Never without a complete pre-compaction backup on disk first.
-                    if (_compact_delivered_event(record, event, dry_run=True)
-                            and _backup_before_first_compaction(path)):
-                        _compact_delivered_event(record, event)
                     logger.info(
                         "async_delegation_outbox_%s event_id=%s reason=%s",
                         outcome,

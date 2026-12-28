@@ -1,7 +1,6 @@
 """Finished results that the registry cannot take until a person repairs it: kept, counted, and said aloud.
 
-With ``records.delegation_units: on`` a registry that cannot be read refuses every write, and with ``shadow`` or ``on``
-a result whose unit only a damaged database can know has nowhere to go. Such a result stays in its spill file (``spill.py``).
+A registry that cannot be read refuses every write. A result that arrives then stays in its spill file (``spill.py``).
 """
 from __future__ import annotations
 
@@ -23,14 +22,10 @@ _reported: dict[str, float] = {}
 
 
 def remember_record(registry: Path, spill: Path, spilled: dict[str, Any]) -> bool:
-    """Put the rows' record of a unit the JSON file lost into its spill file, so the result can be delivered whichever
-    store is kept. True when it was put there now. With the switch ``off`` the rows are not asked: nobody writes them,
-    so they may still call a unit running that was cancelled or delivered since.
+    """Put the unit's row into the spill file of its result, so the result can be delivered also when the database is
+    moved away. True when it was put there now.
     Raises ``UnitsUnavailable`` or ``TimeoutError`` while the database cannot tell."""
-    if units.mode(registry) == "off":
-        return False
-    lost = units.lost_unit(registry, spilled["delegation_id"], store._load_json(registry, verify_content=True)[0],
-                           store._ROW_RULES)
+    lost = units.lost_unit(registry, spilled["delegation_id"], store._ROW_RULES)
     if lost is None:
         return False
     spilled["lost_unit"] = lost
