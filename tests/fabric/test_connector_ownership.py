@@ -49,12 +49,12 @@ FABRIC_ON = {"placement": {"sessions": "fabric"}}
 class Rig:
     """A holder on loopback: its platform, its coordinator and its clocks are the test's."""
 
-    def __init__(self, home="", buffer=None):
+    def __init__(self, home="", buffer=None, keys=KEYS):
         self.clock, self.wall_ms, self.coordinator = 1000.0, NOW_MS, True
         self.sent, self.said, self.platform_result = [], [], {"success": True}
         self.server = ConnectorServer(lambda host: [SECRET] if host in (A, B) else [])
         self.server.front("999", discord_descriptor(2000, ["send", "edit", "typing"]))
-        self.own = ChatOwnership(self.server, KEYS, self._send, say=self._say, coordinator_up=self._coordinator_up,
+        self.own = ChatOwnership(self.server, keys, self._send, say=self._say, coordinator_up=self._coordinator_up,
                                  home=home, buffer=buffer, clock=lambda: self.clock, wall_ms=lambda: self.wall_ms)
 
     async def _send(self, _link, frame):
@@ -69,10 +69,10 @@ class Rig:
             raise ConnectionRefusedError("no route to the coordinator")
         return self.coordinator
 
-    def grant(self, session_id, host, epoch, expires_in_ms=60_000):
+    def grant(self, session_id, host, epoch, expires_in_ms=60_000, key_id=KEY_ID, key=KEY):
         return wire.sign_grant({"session_id": session_id, "host": host, "epoch": epoch,
                                 "expires_at_ms": self.wall_ms + expires_in_ms, "coordinator_epoch": 1,
-                                "held_until_ms": 0, "hold_reason": ""}, KEY_ID, KEY)
+                                "held_until_ms": 0, "hold_reason": ""}, key_id, key)
 
     async def message(self, number, chat_id="13", session_key="1"):
         """One message from the platform, as the inbound adapter hands it over."""
@@ -503,6 +503,47 @@ async def test_a_holder_that_restarts_keeps_a_held_chat_for_the_computer_that_he
         [], ["released before the restart", "the reply"])
     for host in (home, b):
         await host.close()
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keys", [{"fleet-2": b"n" * 32}, {KEY_ID: b"n" * 32, "fleet-2": b"n" * 32}],
+                         ids=["key-removed", "key-replaced"])
+async def test_a_hold_kept_over_a_restart_is_worth_nothing_once_its_key_is_gone(tmp_path, keys):
+    """Prism f67f6f8bf209: the holder restarts with a keyring that no longer accepts the grant a session showed,
+    and its computer can still dial. The chat stays kept from the home, and that computer gets no message and sends
+    no frame until it shows a grant the keyring accepts. Nor does its ACK take a message it was never given off
+    the holder's hands (Prism 26c600d8f1e8)."""
+    async def started(keys):
+        rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), keys=keys)
+        await rig.server.start("127.0.0.1", 0)
+        return rig
+    rig = await started(KEYS)
+    b = await Host.dial(rig, B)
+    assert await b.hold(rig.grant("s1", B, 1)) == {"s1": ""}
+    await b.close()
+    await rig.server.stop()
+
+    rig = await started(keys)
+    await rig.message(1)
+    home, b = await Host.dial(rig, A), await Host.dial(rig, B)
+    assert (await b.say("s1", 1))["code"] == FENCED
+    await b.ack(*(entry.buffer_id for entry in rig.own.buffer.unacked(rig.own.buffer.chats())))
+    assert await b.hold(rig.grant("s1", B, 1)) != {"s1": ""}     # the old grant is no grant here
+    assert (await b.say("s1", 1))["code"] == FENCED
+    assert (await home.call(op="send", chat_id="13", content="no header"))["code"] == FENCED
+    assert (b.messages(), home.messages(), rig.sent) == ([], [], [])
+    assert await b.hold(rig.grant("s1", B, 1, key_id="fleet-2", key=b"n" * 32)) == {"s1": ""}
+    await async_wait_until(lambda: b.messages() == ["1"], what="the chat's computer has its message")
+    assert (await b.say("s1", 1))["success"]
+    for host in (home, b):
+        await host.close()
+    await rig.server.stop()
+
+    rig = await started(keys)                                    # and the grant kept now is the one that verifies
+    b = await Host.dial(rig, B)
+    assert (await b.say("s1", 1, row="row-2"))["success"]
+    await b.close()
     await rig.server.stop()
 
 

@@ -27,7 +27,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from tools import async_delegation_store as _store
+from tools.delegation_store.held import remember_record, report as report_held
 from tools.delegation_store.spill import prune_unclaimed, refusal, remove, set_aside, spilled_results
+from tools.delegation_store.units import UnitsUnavailable
 from tools.delegation_unit_store import (
     HOME_STORE_FAILURES, SET_ASIDE, attempt_of, card_of_store, delete_imported, import_begun, import_pending, import_unit_store,
     imports_on, leave_unit_store, left_for_process, page_dropped_result, proves_owner, store_size, unit_store_dir)
@@ -982,25 +984,19 @@ def _deliver_spilled(profile_home: Path, boot_id: str, out: dict[str, int]) -> N
     waiting = spilled_results(path)
     if waiting:
         _store.shrink_registry(path)  # less to rewrite under the lock; the units that left these did not
+    kept = []
     for spill, spilled in waiting:
         delegation_id = spilled["delegation_id"]
         held = import_pending(profile_home, spilled)  # written now, queued when its card has ended
         try:
-            payload = _store.append_terminal(
-                delegation_id, spilled["attempt_id"], spilled["result"], spilled["status"],
-                profile_home=profile_home, queued_boot_id=None if held else boot_id, budget_seconds=0, from_spill=True)
-            if payload is None:
-                # Locked: what it reads (a sidecar, too) decides whether the only other copy is deleted.
-                with _store.locked_registry(profile_home, write=False) as registry:
-                    why = refusal(registry, path, spilled)
-                if why is None:
-                    remove(spill)
-                else:
-                    set_aside(spill, why)
+            payload = _write_spilled(path, spill, spilled, None if held else boot_id)
+        except UnitsUnavailable as exc:  # the file stays until the database is repaired; the next one may not need it
+            kept.append((spill, spilled, exc))
+            continue
         except (OSError, _store.RegistryError) as exc:  # a lock timeout, a full disk, an unreadable registry:
             # nothing was refused, so the file stays for the next tick
             logger.warning("async_delegation_spill_pending delegation_id=%s: %s", delegation_id, exc)
-            return
+            break
         except Exception as exc:
             logger.warning("async_delegation_spill_refused delegation_id=%s", delegation_id, exc_info=True)
             set_aside(spill, type(exc).__name__)
@@ -1008,6 +1004,30 @@ def _deliver_spilled(profile_home: Path, boot_id: str, out: dict[str, int]) -> N
         if payload is not None and not held:
             _put([payload], profile_home)
             out["queued"] += 1
+    if kept:
+        report_held(path, kept)
+
+
+def _write_spilled(path: Path, spill: Path, spilled: dict[str, Any], boot_id: str | None) -> dict[str, Any] | None:
+    """The payload to queue; None when the registry holds the result already, or refused it for good (set aside)."""
+    home, looked = path.parent.parent, False
+    while True:
+        payload = _store.append_terminal(
+            spilled["delegation_id"], spilled["attempt_id"], spilled["result"], spilled["status"], profile_home=home,
+            queued_boot_id=boot_id, budget_seconds=0, from_spill=True, lost_unit=spilled.get("lost_unit"))
+        if payload is not None:
+            return payload
+        # Locked: what it reads (a sidecar, too) decides whether the only other copy is deleted.
+        with _store.locked_registry(home, write=False) as registry:
+            why = refusal(registry, path, spilled)
+        if looked or why != "unknown_record" or not remember_record(path, spill, spilled):
+            break
+        looked = True  # the JSON file lost the unit, the rows have it: once more
+    if why is None:
+        remove(spill)
+    else:
+        set_aside(spill, why)
+    return None
 
 
 #: An ended card whose runner died is finalized after this long of inconclusive lineage scans: the card

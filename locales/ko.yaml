@@ -111,6 +111,9 @@ gateway:
     active_ago: " · {seconds}초 전 활동"
   approve:
     no_pending: "승인 대기 중인 명령이 없습니다."
+    restart_other_target: "⛔ 승인되지 않음: 이 요청은 이 게이트웨이만 재시작하는데 메시지에 다른 대상이 있습니다. 이 게이트웨이를 재시작하려면 /approve만 보내세요."
+    restart_already_used: "⛔ 승인되지 않음: 이 /approve 메시지는 이미 사용되었습니다. 승인 한 번은 재시작 한 번에만 적용됩니다. 다시 재시작하려면 새 /approve를 보내세요."
+    restart_unrecorded: "⛔ 승인되지 않음: 승인을 기록하지 못해 두 번 적용될 수 있습니다. 게이트웨이의 디스크를 확인한 뒤 /approve를 다시 보내세요."
     once_singular: "✅ 명령이 승인되었습니다. 에이전트가 재개됩니다..."
     once_plural: "✅ 명령이 승인되었습니다 ({count}개). 에이전트가 재개됩니다..."
     session_singular: "✅ 명령이 승인되었습니다 (이 세션 동안 패턴 승인됨). 에이전트가 재개됩니다..."

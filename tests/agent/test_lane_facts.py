@@ -18,6 +18,7 @@ from hermes_constants import reset_hermes_home_override, set_hermes_home_overrid
 
 _FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "lane_answers.json").read_text(encoding="utf-8"))
 _TABLE, _FACTS, _ANSWERS = _FIXTURE["table"], _FIXTURE["facts"], _FIXTURE["answers"]
+_CAPABILITIES = {row["name"]: frozenset(row["capabilities"]) for row in _TABLE["pools"]}
 _REGISTRY = {"subs": [{"key": "local"}, {"key": "sub-vps-7"}, {"key": "sub-vps-26", "seat_name": "s"}]}
 
 
@@ -27,12 +28,7 @@ class _Home:
     def __init__(self, root):
         self.table = root / "plugins" / "model-providers" / "lane-names.json"
         self.registry = root / "usage-registry.json"
-        hosts = root / "fleet" / "hosts.json"   # where today's pin_seat finds a seat
         self.table.parent.mkdir(parents=True)
-        hosts.parent.mkdir()
-        hosts.write_text(json.dumps({"hosts": [
-            {"alias": alias, "services": {"a": f"claude-apx-{n}.service", "b": f"claude-bpx-{n}.service"}}
-            for alias, n in (("local", 0), ("sub-vps-7", 7))]}), encoding="utf-8")
         self._tick = 1_000_000_000
 
     def write(self, path, text):
@@ -83,7 +79,7 @@ def test_the_names_are_the_ten_pools_and_19_pins():
 def test_unpublished_lane_is_read_from_its_name(lf, name):
     facts = lf.lane_of(name)
     assert _row(facts) == _FACTS[name]
-    assert facts.capabilities == frozenset()
+    assert facts.capabilities == _CAPABILITIES.get(facts.pool or facts.name, frozenset())
 
 
 @pytest.mark.parametrize("alias,name", [
@@ -105,7 +101,7 @@ def test_not_a_lane(lf, name):
 
 def test_a_pool_rows_capabilities_reach_its_unpublished_lanes(lf, home):
     home.write_table(pools=[
-        {**row, "capabilities": ["eligibility", "from_a_newer_table"]} if row["name"] == "claude-alr" else row
+        {**row, "capabilities": ["eligibility", "from_a_newer_table"] if row["name"] == "claude-alr" else []}
         for row in _TABLE["pools"]])
     assert lf.lane_of("claude-alr").capabilities == {"eligibility"}
     assert lf.lane_of("claude-alx-7").capabilities == {"eligibility"}
@@ -184,7 +180,7 @@ def test_a_home_never_answers_with_another_homes_facts(lf, tmp_path, caplog):
         assert len(caplog.records) == 1
         b.write_table()
         assert lf.lane_of("claude-mine") is None
-        assert lf.lane_of("claude-alr").capabilities == frozenset()
+        assert lf.lane_of("claude-alr").capabilities == _CAPABILITIES["claude-alr"]
         assert lf.generation() != generation_a
     a.table.unlink()
     with caplog.at_level(logging.WARNING, logger=lf.__name__), _bound(tmp_path / "a"):
@@ -348,8 +344,8 @@ def _checks():
     from agent import request_body_budget as rbb
     from agent import usage_pricing as up
     from agent.fork_ext import relay_headers as rh
+    from hermes_cli import inventory
     from hermes_cli import model_policy as mp
-    from hermes_cli import model_switch as ms
     from tools import cronjob_tools as ct
 
     return {
@@ -359,7 +355,7 @@ def _checks():
         "relay_lanes.box_pin": rl.box_pin,
         "relay_lanes.SEAT_PIN_RE": lambda n: bool(rl.SEAT_PIN_RE.fullmatch(n)),
         "relay_lanes.is_subscription_lane": rl.is_subscription_lane,
-        "fallback_policy.RELAY_PROVIDERS": lambda n: n in fp.RELAY_PROVIDERS,
+        "fallback_policy.pool_can_seat_attribution": lambda n: fp.pool_can(n, "seat_attribution"),
         "fallback_policy.has_seat_signal": fp.has_seat_signal,
         "fallback_policy.pin_seat": fp.pin_seat,
         "fallback_policy.pin_hop": lambda n: fp.pin_hop(n, http_status=429),
@@ -389,7 +385,7 @@ def _checks():
         "model_policy.pin_needs_reason": lambda n: mp.pinned_sub_provider_error(None, n) is not None,
         "model_policy.personal_seat": lambda n: mp.personal_seat_pin_reason_error(None, n, "x") is not None,
         "model_policy.PRE_RENAME_PROVIDER_ALIAS_RE": lambda n: bool(mp.PRE_RENAME_PROVIDER_ALIAS_RE.match(n)),
-        "model_switch.picker_hidden": lambda n: bool(ms._PICKER_HIDDEN_FAILOVER_LANE_RE.match(n)),
+        "model_switch.picker_hidden": lambda n: not inventory._apply_desktop_picker_prefs([{"slug": n}]),
         "cronjob_tools.pool_for_single_sub": ct._pool_for_single_sub,
         "cron.jobs.default_fallback_chain": _default_cron_chain,
     }

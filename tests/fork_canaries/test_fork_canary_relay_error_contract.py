@@ -25,7 +25,7 @@ from providers.base import ProviderProfile
 from tests.agent.test_relay_error_class import RelayError
 from tests.agent.test_relay_quota_retry_handoff import make_agent, run
 
-pytestmark = pytest.mark.usefixtures("no_endpoint_probes")
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes", "claude_lane_table")
 
 
 def _sent_headers(agent) -> httpx.Headers:

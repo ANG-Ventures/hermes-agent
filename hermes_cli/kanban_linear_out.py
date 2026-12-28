@@ -210,8 +210,8 @@ LARGE_MAX_CARDS, LARGE_MAX_COMMENTS = 336, 1492   # the plain index's bytes end 
 # t_eb9d3edf: a large enrollment whose comment index travels compact (kanban_linear_comment_index). Measured at
 # the maximum body: 2,154 attributed comments with mixed labels = 237,831 metadata bytes (cap 261,077).
 COMPACT_MAX_CARDS, COMPACT_MAX_COMMENTS = 675, MAX_ISSUE_COMMENTS
-# t_e4777f23: a large enrollment whose index may span attachments (kanban_linear_split_index).
-SPLIT_MAX_CARDS, SPLIT_MAX_COMMENTS = 1500, MAX_ISSUE_COMMENTS
+# t_e4777f23: its index may span attachments (kanban_linear_split_index). Cards: what a checkpoint names (cp.MAX_BYTES).
+SPLIT_MAX_CARDS, SPLIT_MAX_COMMENTS = 4000, MAX_ISSUE_COMMENTS
 
 
 def comment_cap(conn: sqlite3.Connection) -> int:
@@ -848,7 +848,7 @@ def status_request(conn, card, local, live):
     if live == write_back(conn, card):
         return None
     reason = f"status_request local={local} linear={live}"
-    with _txn(conn):
+    with kb.write_txn(conn, allow_nested=True):
         conn.execute("INSERT INTO kanban_linear_out_conflict (kind,key,generation,reason) VALUES ('card',?,0,?) "
                      "ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason, comment_handle=NULL "
                      "WHERE instr(reason, 'status_request ') = 1 AND reason != excluded.reason", (card, reason))
@@ -948,10 +948,10 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
 
 
 def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict],
-                 comments: Any, stuck: Any = ()) -> Optional[tuple[str, str]]:
+                 comments: Any, verdict: Any = None) -> Optional[tuple[str, str]]:
     """The decision on the pre-read ``remote``, before any send: ``(CONFIRMED, "")`` when Linear holds it already,
     ``CONFLICT`` when a person changed the card's text or a confirmed comment has diverged, None = send it (card
-    text about to be sent is stored first). ``stuck``: what a card that may not be sent is held for if nothing else is."""
+    text about to be sent is stored first). ``verdict``: of ``kanban_linear_person.judge``, for a ``person_edits`` card."""
     if rev.kind == "card" and remote and remote.get("status_request"):
         reason = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
         if reason:
@@ -974,10 +974,11 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
         _hold(conn, rev, remote, ORIGIN_LINE, comments)   # H1: an unsupported record; nothing is sent over it
         return CONFLICT, ORIGIN_LINE
     from hermes_cli import kanban_linear_person as person
-    held = person.edits(conn, rev, remote) or stuck
+    held = person.edits(conn, rev, remote) if verdict is None else verdict.held
     if held:   # B3: one hold for every field a person changed, both values of priority in the record, nothing sent
         _hold(conn, rev, remote, _hold_reason(rev, remote, held), comments)
-        return CONFLICT, "person_edit"
+    if held or verdict and verdict.why:
+        return (CONFLICT, "person_edit") if held else (PENDING, verdict.why)
     if _texts(rev.payload) is not None:
         with _txn(conn):  # before the send: a later pre-read of this text is our own write, not a person's
             found = _texts(remote)
@@ -1591,14 +1592,12 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             if not held_priority and "initial_priority" in first:
                 baseline.pop("priority", None)
             if getattr(transport, "person_edits", False):
-                found, baseline = person.release(conn, transport, card, reason, found, state, baseline, stands,
-                                                 before if whole else local)
-                if first.get("ack_issue"):
-                    person.settle_ack(conn, first, {"status", *baseline})
+                found, baseline = person.release(conn, card, reason, found, state, baseline, stands, before if whole else local)
+                person.settle_ack(conn, first, {"status", *baseline})
             elif first.get("ack_issue"):
                 conn.execute("UPDATE kanban_linear_out_issue_ack SET title_hash=?, body_hash=?, status=?, priority=? "
                              "WHERE linear_id=?", (*first["ack_observed"], first["ack_issue"]))
-            km.keep(conn, card, {} if whole else baseline)
+            km.keep(conn, card, baseline, whole)
             _set_texts(conn, card, baseline, "hash")
             if stands == "agent" and origin:   # H1: this release, and only it, lets the agent's text over the line
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_agent_release (card) VALUES (?)", (card,))
@@ -1607,6 +1606,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             if stands == "person":
                 conn.execute("UPDATE tasks SET title = ?, body = ?, priority = CASE WHEN ? THEN ? ELSE priority END "
                              "WHERE id = ?", (found["title"], found["body"], held_priority, live["priority"], card))
+            person.refuse_to_strand(conn, transport, card, reason, state, stands)
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
     return found
 

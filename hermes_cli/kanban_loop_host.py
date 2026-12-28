@@ -26,9 +26,14 @@ for the door in ``Relay door asked``, the named ones for a door with an ``Also a
 and in its wake (:func:`no_door`).
 
 A host loop passes the agent start line (``studio_load``), which protects this host from full loops. With the switch on,
-that exemption ends at ``kanban.worker_loop_max_stubs`` running stubs of the board: past it a start asks the line like
-any other. The stub is still what starts, never a full loop in its place. An operator's ``kanban admit`` is not counted
-against that number, and while the line holds it starts host loops only (:func:`held_reason`, t_80e24f69).
+no count ends that exemption (owner order 2026-12-27, t_e25aa78b): the pool host's own free CPU and RAM decide there. What
+a host loop costs here is its stub, so the exemption ends when this host's free memory has no room for one more
+(:func:`_stub_fits`), and a start then asks the line like any other. The stub is still what starts, never a full loop in
+its place. The file ``state/worker-loop-resources.off`` brings back the old count, :data:`OLD_MAX_STUBS` of the board. An
+operator's ``kanban admit`` asks neither, and while the line holds it starts host loops only (:func:`held_reason`,
+t_80e24f69). The line
+holds only a start whose loop would run on this host: while it holds, the tick asks the allocator for a host loop on the
+hosts that run it and on no other (:func:`candidate_hosts`), and with none open the card waits :data:`NO_LOOP_HOST`.
 
 A native lane with ``foreign_lane.pool_host: true`` (cc-worker, t_2bdd2c0b) has no agent loop here either: its lane
 runs on whatever pool host its card is placed on, from that host's skills mirror. So it is a host loop on every pool
@@ -52,7 +57,10 @@ ADMIT_FULL_LOOP = "admit_full_loop"  # placement_waits prefix: `kanban admit` of
 BOOKED = "loop_host_booked"         # on the run, written right before its stub starts
 FALLBACK = "loop_host_fallback"     # on the run instead: a loop on this host after a refusal, with the reason
 STAYED = "loop_stayed"              # on every run :func:`asked` for a pool host whose loop is here: reason, detail, hosts
-MAX_STUBS_DEFAULT = 40
+NO_LOOP_HOST = "no_loop_host"       # placement_waits code: the line holds, and no host that runs this card's loop is open
+RESOURCES_OFF_FILE = "worker-loop-resources.off"  # in the same state dir; hermes-home's allocator reads it too
+OLD_MAX_STUBS = 70                  # the count that file brings back
+STUB_GIB = 0.25                     # one stub here: 63 live ones measured 2026-12-27, 0.15 median, 0.22 max
 FALLBACK_MINUTES_DEFAULT = 10
 _LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t\r]*$", re.MULTILINE)
 _GREEN = re.compile(r"^Green in every column: (.*) \(\d+ of \d+\)$", re.MULTILINE)
@@ -68,10 +76,26 @@ def _default_is_host() -> bool:
     return _root_kanban_cfg().get("worker_loop_default") == "host"
 
 
-def _max_stubs() -> int:
-    from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
-    value = _root_kanban_cfg().get("worker_loop_max_stubs")
-    return value if type(value) is int and value >= 0 else MAX_STUBS_DEFAULT
+def _free_memory() -> Optional[tuple[int, int]]:
+    """This host's ``(available, total)`` memory in KiB; None when it cannot be read."""
+    try:
+        import psutil
+        memory = psutil.virtual_memory()
+    except Exception:  # health: allow BLE001 -- psutil raises OS-specific errors; an unread host holds no start
+        return None
+    return memory.available // 1024, memory.total // 1024
+
+
+def _stub_fits(conn: sqlite3.Connection) -> bool:
+    """Whether this host has room for one more stub: with it, free memory is still above the ``critical`` line of
+    ``gateway.memory_status`` (5 % of the total). Memory that cannot be read holds nothing back."""
+    from gateway.memory_status import PRESSURE_CRITICAL, classify_pressure
+    from hermes_cli.kanban_db import kanban_home
+    from hermes_cli.kanban_db_graph import running_host_loops
+    if (kanban_home() / "state" / RESOURCES_OFF_FILE).exists():
+        return running_host_loops(conn) < OLD_MAX_STUBS
+    free = _free_memory()
+    return free is None or classify_pressure(max(0, free[0] - int(STUB_GIB * 2 ** 20)), free[1]) != PRESSURE_CRITICAL
 
 
 def _fallback_minutes() -> int:
@@ -184,13 +208,15 @@ def loop_hosts(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, assigne
 
 def host_left(conn: sqlite3.Connection, board: Optional[str], rows: Any, plan: Any, caps: Any, caps_out: dict,
               ports: dict, routes: dict, cache: dict, task: Any) -> tuple[bool, Optional[str]]:
-    """For the wake: whether a host this tick's final route gives ``task`` is one of its loop hosts, and its pin."""
+    """For the wake: whether a host this tick's final route gives ``task`` is one of its loop hosts, and its pin: a pool
+    host, or ``studio`` for a card this tick routed here."""
     from hermes_cli import kanban_capability_exclude
     from hermes_cli.kanban_db_dispatch import _portable_only, _root_kanban_cfg
+    from hermes_cli.kanban_placement_reasons import PIN_STUDIO
     row = next((r for r in rows if r["id"] == task.id), None)
     route, pin = routes.get(task.id, ("local", None))
     if row is None or plan is None or route not in ("pin", "origin", "portable"):
-        return False, None
+        return False, PIN_STUDIO if row is not None and plan is not None and route == "local" else None
     only: Any = (pin,)
     if route == "portable":
         pin = None
@@ -321,7 +347,34 @@ def no_door(task: Any, lane: Any) -> Optional[str]:
     served = _door_hosts(url)
     if served is None or hosts & served:
         return None
-    return f"its provider {effective_provider(task)} has no {'door on' if url else 'login that can be sent to'} any pool host"
+    name = effective_provider(task)
+    if not url:
+        return f"its provider {name} has no login that can be sent to any pool host"
+    return f"its provider {name} has no door on any pool host: port {urlsplit(url).port} answers on none of {', '.join(sorted(hosts))}"
+
+
+def line_wait(conn: sqlite3.Connection, held: str, row: Any, route: Any, assignee: Optional[str], host_loop: Callable[..., bool],
+              *, lane_of: Callable[[Optional[str]], Any], ask: Callable[[str, str], tuple[bool, Any]]) -> Optional[str]:
+    """Why this card waits while the start line holds (``held``); None when ``host_loop`` (:func:`passes_start_line`) lets
+    it past. :data:`NO_LOOP_HOST` with the missing door when its loop is for a pool host and none serves its provider,
+    because then this host's load is not what it waits for. The provider is the one the line judged: ``ask``'s fallback
+    when the card's own is capped."""
+    if host_loop(row, route, assignee, ask=ask):
+        return None
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.studio_agent_pause import is_load_wait
+    if not assignee or not is_load_wait(held) or _pool_name(route) is None:
+        return held
+    task = kb.get_task(conn, row["id"])
+    if task is None:
+        return held
+    task.assignee = assignee
+    kb.apply_lane_model_override(task, lane_of(assignee))
+    fallback = ask(row["id"], assignee)[1]
+    if fallback is not None:
+        task.model_override, task.provider_override = fallback[0]
+    door = no_door(task, None)
+    return f"{NO_LOOP_HOST} ({door})" if door else held
 
 
 def start_note(conn: sqlite3.Connection, task: Any, host: Any) -> tuple[Optional[str], dict]:
@@ -360,16 +413,15 @@ def book_start(conn: sqlite3.Connection, task: Any, host: Any, exempt: bool = Fa
 def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: Optional[str], fallback: Any = None, *,
                       ask: Optional[Callable[[str, str], tuple[bool, Any]]] = None,
                       lane_of: Callable[[Optional[str]], Any], now: int, capped: bool = True) -> bool:
-    """Whether this card's start skips the agent start line: a host loop, up to the stub cap once the switch is on. It
+    """Whether this card's start skips the agent start line: a host loop, while its stub fits here (the switch on). It
     is judged as it will spawn: for ``assignee``, on its lane's route or the tick's ``fallback`` from a capped pool.
     Before the tick has looked for one, ``ask`` does (``(deferred, fallback)``; it probes, so only for a card that gets
     this far). A deferred card is judged on its own route: its turn says why it waits. ``capped=False`` (admit) leaves
-    the stub cap out: only where the loop runs."""
+    the stub's room out: only where the loop runs."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_graph import running_host_loops
     if not assignee or not (wanted(row["body"], host) or _lane_there(assignee, host)):
         return False
-    if capped and _default_is_host() and running_host_loops(conn) >= _max_stubs():
+    if capped and _default_is_host() and not _stub_fits(conn):
         return False
     task = kb.get_task(conn, row["id"])
     if task is None:
@@ -478,11 +530,52 @@ def review_start_wait(conn: sqlite3.Connection, row: Any, pin: Optional[str], pl
     return None if others is None or any(host_loop(row, host, row["assignee"], (r, None)) for r in others) else held
 
 
+class NoLoopHost(list):
+    """No host to ask the allocator for: this host's start line holds, and none that can run the card's loop is open.
+    ``why`` is the card's wait, with what each of its loop hosts said."""
+
+    def __init__(self, why: str) -> None:
+        super().__init__()
+        self.why = why
+
+
+def closed_wait(only: Any, held: dict, pin: Any) -> Optional[str]:
+    """Why a card waits before the allocator is asked: it is :class:`NoLoopHost`, or the one host it is bound to
+    (``pin``) is in ``held``, the hosts a live fwa hold closes to new work."""
+    low = str(pin).lower() if pin else None
+    return getattr(only, "why", None) or next((why for host, why in held.items() if host.lower() == low), None)
+
+
+def _closed(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, silent: set, runs: Callable[[str], bool],
+            assignee: Optional[str], board: Optional[str], cache: dict) -> str:
+    """Why each host fit for this card's loop is not asked for it now: the first of :func:`loop_hosts`' reasons."""
+    from hermes_cli import kanban_db as kb, kanban_pause_hold
+    names = {str(h).lower() for h in (plan.hosts if only is None else only)}
+    board = kb._normalize_board_slug(board) or kb.get_current_board()
+    refused = refused_by(conn, row["id"])
+    checks: tuple[Callable[[str], Any], ...] = (
+        lambda n: n in refused and "refused its loop",
+        lambda n: n.lower() not in names and "not a host this card can use",
+        lambda n: assignee not in plan.hosts[n].profiles and f"does not serve {assignee}",
+        lambda n: plan.board_refusal(n, board),
+        lambda n: plan.pin_host_refusal(n, skip_admission=True),
+        lambda n: kanban_pause_hold.destination_wait(n, cache),
+        lambda n: n in silent and "no answer to this tick's probe",
+        lambda n: not runs(n) and "its provider's door does not answer there",
+    )
+    said = [f"{n}: {next((why for why in (check(n) for check in checks) if why), 'open')}"
+            for n in sorted(fit_hosts(row["body"])) if n in plan.hosts]
+    return "; ".join(said) or "none of them is a pool host of this board"
+
+
 def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: Any, *how: Any, route: str,
                     force_host: Optional[str], studio_loop: bool, cache: dict, conn: sqlite3.Connection,
                     board: Optional[str]) -> Any:
     """The hosts the allocator is asked for: the card's routed hosts ``only`` (None = every pool host), and once one has
-    refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. While one of those
+    refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. The agent start line holds only a
+    start whose agent loop would run on this host: while it holds, a card whose loop can go to a pool host is asked of
+    the open hosts that run it and of no other, so that a pick is a start and never comes back to the line; with none
+    it waits as :class:`NoLoopHost`, and nothing is booked. With the line open: while one of those
     :func:`loop_hosts` has the relay door this card's loop calls, every host that cannot run it is left out; one that
     did not answer this tick's probe does not count (a full one does). For ``kanban admit --host any``, while :func:`start_hold` holds:
     those that ``host_loop`` passes, so that a pick is a start. With none, ``only`` as it was: a loop on this host, which
@@ -490,12 +583,17 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
     if route != "portable" or force_host not in (None, ADMIT_ANY):
         return only
     fit = fit_hosts(row["body"])
+    # No load sample: an answer with a stale pressure reading is also ``reachable: False``, and allocd may still pick it.
+    silent = {n for n, d in plan.detail.items() if d.get("reachable") is False and d.get("load1") is None}
+    if fit and force_host is None and host_loop(row, route, *how) and start_hold(False, studio_loop, cache) is not None:
+        def runs(name: str) -> bool:
+            return host_loop(row, plan.hosts[name], *how)
+        return [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent and runs(n)] \
+            or NoLoopHost(f"{NO_LOOP_HOST} ({_closed(conn, row, only, plan, silent, runs, how[0], board, cache)})")
     if fit and refused_by(conn, row["id"]) and overdue(conn, row["id"]) is None:
         only = loop_hosts(conn, row, only, plan, how[0], board, cache) or only
     every_door = fit.intersection(*_also_answers().values())
     if fit and not every_door.issuperset(plan.hosts) and host_loop(row, route, *how):
-        # No load sample: an answer with a stale pressure reading is also ``reachable: False``, and allocd may still pick it.
-        silent = {n for n, d in plan.detail.items() if d.get("reachable") is False and d.get("load1") is None}
         only = [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent
                 if n in every_door or host_loop(row, plan.hosts[n], *how)] or only
     if force_host is None or start_hold(True, studio_loop, cache) is None:
@@ -506,10 +604,15 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
 
 
 def held_reason(held: str, host_loop: Callable[..., bool], plan: Any, row: Any, *how: Any,
-                force_host: Optional[str], cache: dict) -> str:
+                force_host: Optional[str], cache: dict, pool: tuple = ("local", None, None)) -> str:
     """Why this card did not start: this host holds (``held``) and its loop would run on this host. ``kanban admit``
-    (``force_host``) also hears what would start it. ``host_loop`` is the dispatcher's own :func:`passes_start_line`."""
+    (``force_host``) also hears what would start it. ``host_loop`` is the dispatcher's own :func:`passes_start_line`.
+    ``pool``: the card's route, the host the allocator gave it and the allocator's refusal. A card whose loop can go to
+    a pool host waits for the pool and not for this host's line, so it says the pool's answer."""
     if force_host is None:
+        route, placed, refusal = pool
+        if (placed is not None or refusal) and host_loop(row, route, *how):
+            return refusal or f"{NO_LOOP_HOST} ({placed.name}: booked and given back, it does not run this card's loop)"
         return held
     from hermes_cli.studio_agent_pause import is_load_wait
     if force_host == ADMIT_ANY:

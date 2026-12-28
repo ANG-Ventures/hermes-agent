@@ -244,6 +244,10 @@ def run() -> int:
         _log("setup: HERMES_KANBAN_TASK is not set; this module is spawned by the kanban dispatcher only")
         return 2
 
+    from agent.only_model_endpoint import real_start_refusal
+    if refusal := real_start_refusal("kanban worker"):  # the lane is a foreign program: it would not read the switch
+        return 0 if _block(f"native worker: {refusal}") else 1
+
     template = worker_command(os.environ.get("HERMES_HOME"))
     from hermes_cli import kanban_db as kb
 

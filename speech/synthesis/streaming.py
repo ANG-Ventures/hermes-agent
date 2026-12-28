@@ -18,6 +18,7 @@ import uuid
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
+from agent.only_model_endpoint import admit_model_client, require_model_endpoint
 from agent.think_scrubber import THINK_TAG_NAMES
 from speech.elevenlabs_error import elevenlabs_api_failure
 from tools.tool_backend_helpers import NOUS_MANAGED_PROVIDER, read_selection, resolve_openai_audio_api_key
@@ -318,7 +319,7 @@ class OpenAIStreamer(StreamingTTSProvider):
             managed = False
             api_key = self.section.get("api_key") or resolve_openai_audio_api_key()
             base_url = self.section.get("base_url") or get_env_value("OPENAI_BASE_URL") or None
-        client = OpenAI(api_key=api_key, base_url=base_url)
+        client = admit_model_client(OpenAI(api_key=api_key, base_url=base_url))
         extra: dict = {"extra_body": body} if (body := _openai_extra_body(self.section)) else {}
         if managed:
             extra["extra_headers"] = {"x-idempotency-key": str(uuid.uuid4())}
@@ -376,6 +377,7 @@ class GeminiStreamer(StreamingTTSProvider):
                 "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}}}
         url = f"{base_url}/models/{model}:streamGenerateContent"
 
+        require_model_endpoint(url, "speech call")
         def _sse_chunks() -> Iterator[bytes]:
             with requests.post(
                 url, params={"alt": "sse"}, headers={"x-goog-api-key": api_key},

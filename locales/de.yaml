@@ -111,6 +111,9 @@ gateway:
     active_ago: " · vor {seconds}s aktiv"
   approve:
     no_pending: "Kein ausstehender Befehl zum Genehmigen."
+    restart_other_target: "⛔ Nicht genehmigt: Hier wird nur dieses Gateway neu gestartet, deine Nachricht nennt aber etwas anderes. Sende nur /approve, um dieses neu zu starten."
+    restart_already_used: "⛔ Nicht genehmigt: Diese /approve-Nachricht wurde bereits verwendet. Eine Genehmigung gilt für einen Neustart. Sende ein neues /approve, um erneut neu zu starten."
+    restart_unrecorded: "⛔ Nicht genehmigt: Die Genehmigung konnte nicht gespeichert werden und könnte doppelt zählen. Prüfe den Datenträger des Gateways und sende dann erneut /approve."
     once_singular: "✅ Befehl genehmigt. Der Agent wird fortgesetzt..."
     once_plural: "✅ Befehle genehmigt ({count} Befehle). Der Agent wird fortgesetzt..."
     session_singular: "✅ Befehl genehmigt (Muster für diese Sitzung genehmigt). Der Agent wird fortgesetzt..."

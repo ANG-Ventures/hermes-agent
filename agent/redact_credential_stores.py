@@ -6,6 +6,7 @@ classified as secret-bearing (``_is_secret_file_arg``). Also home to the rendere
 (``_SECRET_CFG_NAMES``, ``_LINE_NUMBER_GUTTER``) that agent/redact.py's anchored passes share.
 """
 
+import itertools
 import re
 
 _SECRET_CFG_NAMES = r"(?:api[ _.\-]?key|token|secret|passwd|password|credential|auth)"
@@ -55,6 +56,20 @@ def outside_spans(text: str, spans: list[tuple[int, int]], fn) -> str:
         out += [fn("\0" + segment)[1:] if pos else fn(segment), text[start:end]]
         pos = end
     return "".join(out) + (fn("\0" + text[pos:])[1:] if pos else fn(text))
+
+
+def outside_url_lines(text: str, secret_file: bool, fn) -> str:
+    """Apply ``fn``, a pass whose lowercase keys also match URL params. A text with a URL is left alone, except in a
+    secret file: there only the lines that hold one are, or a ``base_url`` would unmask every other line."""
+    if "://" not in text:
+        return fn(text)
+    if not secret_file:
+        return text
+    out = []
+    for has_url, lines in itertools.groupby(text.split("\n"), key=lambda line: "://" in line):
+        run = "\n".join(lines)
+        out.append(run if has_url else fn(run))
+    return "\n".join(out)
 
 
 # Credential-store lines that have no ``KEY=value`` shape, so the assignment passes miss them:

@@ -23,6 +23,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
+from hermes_cli import kanban_identity
 
 pytestmark = pytest.mark.platforms("posix")      # ssh, rsync and a /bin/sh stand-in for ssh
 
@@ -449,6 +450,27 @@ def test_a_forwarded_call_keeps_the_callers_input_identity_and_limits(hosts, mon
         assert [x.filename for x in kb.list_attachments(conn, task)] == ["report.txt"]
         assert json.loads(conn.execute("SELECT metadata FROM task_runs WHERE task_id = ? ORDER BY id DESC",
                                        (other,)).fetchone()[0])["from"] == "a"
+
+
+def test_the_boards_home_switches_off_another_computers_harness_sessions(hosts, monkeypatch):
+    """``kanban.external_sessions`` is the board owner's: the asking computer's default does not reach past it."""
+    import tools.kanban_tools
+    from tools.registry import registry
+    a, b = hosts("a"), hosts("b")
+    kco.write_pointer(a, kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd=REMOTE_CMD, epoch=1))
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="on b", assignee="alpha")
+    hosts("a")
+    show = lambda: json.loads(registry.get_entry("kanban_show").handler({"task_id": task}))
+    monkeypatch.setattr(kanban_identity, "external_server", True)
+    monkeypatch.setenv("HERMES_SESSION_ID", "mcp-codex-0123456789ab")
+    assert show()["task"]["title"] == "on b"
+    (b / "config.yaml").write_text("kanban:\n  external_sessions: false\n")
+    assert "external_sessions" in show()["error"]
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261227_051536_c8065d")      # a worker keeps its dispatcher's id
+    assert "external_sessions" in show()["error"]
+    monkeypatch.setattr(kanban_identity, "external_server", False)         # a Hermes session is not switched off
+    assert show()["task"]["title"] == "on b"
 
 
 def test_the_receiver_drops_its_own_identity(monkeypatch):

@@ -21,6 +21,15 @@ def _parent():
     return SimpleNamespace(_delegate_depth=0)
 
 
+@pytest.fixture
+def opus_fallback(tmp_path):
+    """A flagship cron is stored only when it has another model to run on (cron/fork_ext/fable_refusal.py). Not an
+    A-lane: create_job gives those jobs a chain of the same flagship."""
+    (tmp_path / "config.yaml").write_text(
+        "fallback_providers:\n  - {provider: claude-bpr, model: claude-opus-5-5}\n"
+        "  - {provider: openai-codex, model: gpt-5.6-sol}\n")
+
+
 def test_delegate_schema_offers_explicit_route_and_reason():
     props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]
     assert {"model", "provider", "allow_flagship_reason"} <= props.keys()
@@ -84,12 +93,12 @@ def test_delegate_dispatch_and_registry_forward_route():
     assert all(all(entry[key] == args[key] for key in ("model", "provider", "allow_flagship_reason")) for entry in captured)
 
 
-def test_cron_create_rejects_explicit_flagship_and_accepts_audited_reason(tmp_path, monkeypatch):
+def test_cron_create_rejects_explicit_flagship_and_accepts_audited_reason(tmp_path, monkeypatch, opus_fallback):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    refused = json.loads(cronjob(action="create", schedule="every 1h", prompt="Check status", model="claude-fable-5", provider="claude-apr"))
+    refused = json.loads(cronjob(action="create", schedule="every 1h", prompt="Check status", model="claude-fable-5", provider="claude-bpr"))
     assert refused["success"] is False
     assert "--allow-flagship" in refused["error"]
-    accepted = json.loads(cronjob(action="create", schedule="every 1h", prompt="Check status", model="claude-fable-5", provider="claude-apr", allow_flagship_reason="incident"))
+    accepted = json.loads(cronjob(action="create", schedule="every 1h", prompt="Check status", model="claude-fable-5", provider="claude-bpr", allow_flagship_reason="incident"))
     assert accepted["success"] is True
     job = get_job(accepted["job_id"])
     assert job["allow_flagship_reason"] == "incident"
@@ -114,19 +123,19 @@ def test_cron_store_checks_resolved_alias(tmp_path, monkeypatch):
             create_job(prompt="Check status", schedule="every 1h", model="premium")
 
 
-def test_cron_tool_update_refuses_flagship_without_reason(tmp_path, monkeypatch):
+def test_cron_tool_update_refuses_flagship_without_reason(tmp_path, monkeypatch, opus_fallback):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     job = create_job(prompt="Check status", schedule="every 1h")
-    result = json.loads(cronjob(action="update", job_id=job["id"], model="claude-fable-5"))
+    result = json.loads(cronjob(action="update", job_id=job["id"], model="claude-fable-5", provider="claude-bpr"))
     assert result["success"] is False
     assert "--allow-flagship" in result["error"]
     assert get_job(job["id"])["model"] is None
 
 
-def test_cron_auto_pin_inherits_creating_primary(tmp_path, monkeypatch):
+def test_cron_auto_pin_inherits_creating_primary(tmp_path, monkeypatch, opus_fallback):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     from tools.cronjob_tools import set_current_agent_model
-    set_current_agent_model("claude-apr", "claude-fable-5")
+    set_current_agent_model("claude-bpr", "claude-fable-5")
     try:
         result = json.loads(cronjob(action="create", schedule="every 1h", prompt="Check status", model="auto"))
     finally:
@@ -135,11 +144,11 @@ def test_cron_auto_pin_inherits_creating_primary(tmp_path, monkeypatch):
     assert get_job(result["job_id"])["allow_flagship_reason"].startswith("auto-pin:")
 
 
-def test_cron_literal_flagship_default_is_not_disguised_as_agent_auto_pin(tmp_path, monkeypatch):
+def test_cron_literal_flagship_default_is_not_disguised_as_agent_auto_pin(tmp_path, monkeypatch, opus_fallback):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     from tools.cronjob_tools import set_current_agent_model
     set_current_agent_model(None, None)
-    with patch("hermes_cli.config.load_config", return_value={"cron": {"default_model": "claude-fable-5", "default_provider": "claude-apr"}}):
+    with patch("hermes_cli.config.load_config", return_value={"cron": {"default_model": "claude-fable-5", "default_provider": "claude-bpr"}}):
         refused = json.loads(cronjob(action="create", schedule="every 1h", prompt="Check status"))
         assert refused["success"] is False
         assert "--allow-flagship" in refused["error"]
@@ -150,7 +159,7 @@ def test_cron_literal_flagship_default_is_not_disguised_as_agent_auto_pin(tmp_pa
     assert job["allow_flagship_reason"] == "incident"
 
 
-def test_cron_config_auto_inherits_creating_primary(tmp_path, monkeypatch):
+def test_cron_config_auto_inherits_creating_primary(tmp_path, monkeypatch, opus_fallback):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     from tools.cronjob_tools import set_current_agent_model
     set_current_agent_model("openai-codex", "gpt-6-astra-900k")
@@ -174,7 +183,7 @@ def test_cron_store_cannot_erase_flagship_reason(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("creator_model", ["claude-opus-5", "claude-fable-5", None])
-def test_interleaved_turn_cannot_auto_pin_other_agents_flagship(tmp_path, monkeypatch, caplog, creator_model):
+def test_interleaved_turn_cannot_auto_pin_other_agents_flagship(tmp_path, monkeypatch, opus_fallback, caplog, creator_model):
     """Tool-executor admission must bind the creator, not the last published turn."""
     from agent import tool_executor as te
     from tools import cronjob_tools as ct
@@ -189,14 +198,14 @@ def test_interleaved_turn_cannot_auto_pin_other_agents_flagship(tmp_path, monkey
     monkeypatch.setattr(te, "_begin_tool_execution", lambda *a, **kw: None)
     monkeypatch.setattr(te, "_emit_terminal_post_tool_call", lambda *a, **kw: None)
     agent = SimpleNamespace(
-        model=creator_model, provider="claude-apr", session_id="creator-A",
+        model=creator_model, provider="claude-bpr", session_id="creator-A",
         _current_turn_id="turn-A", _current_api_request_id="",
         _tool_guardrails=SimpleNamespace(before_call=lambda *a: SimpleNamespace(allows_execution=True)),
         _touch_activity=lambda *a: None, tool_progress_callback=None,
     )
     try:
         ct.set_current_agent_model(agent.provider, agent.model)  # turn A publishes
-        ct.set_current_agent_model("claude-apr", "gpt-6-astra-900k")  # turn B interleaves
+        ct.set_current_agent_model("claude-bpr", "gpt-6-astra-900k")  # turn B interleaves
         with caplog.at_level(logging.INFO), ThreadPoolExecutor(max_workers=1) as pool:
             result = pool.submit(propagate_context_to_thread(
                 lambda: te._run_agent_tool_execution_middleware(
@@ -221,7 +230,7 @@ def test_interleaved_turn_cannot_auto_pin_other_agents_flagship(tmp_path, monkey
 
 
 @pytest.mark.parametrize("creator_model", ["claude-opus-5", "claude-fable-5"])
-def test_cli_cron_add_pins_own_agent_across_turn_thread(tmp_path, monkeypatch, caplog, capsys, creator_model):
+def test_cli_cron_add_pins_own_agent_across_turn_thread(tmp_path, monkeypatch, opus_fallback, caplog, capsys, creator_model):
     from cron.jobs import load_jobs
     from hermes_cli.cli_commands_mixin import CLICommandsMixin
     from tools import cronjob_tools as ct
@@ -229,9 +238,9 @@ def test_cli_cron_add_pins_own_agent_across_turn_thread(tmp_path, monkeypatch, c
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"cron": {"default_model": "auto"}})
     cli = CLICommandsMixin.__new__(CLICommandsMixin)
-    setattr(cli, "agent", SimpleNamespace(provider="claude-apr", model=creator_model))
+    setattr(cli, "agent", SimpleNamespace(provider="claude-bpr", model=creator_model))
     # The agent turn publishes in its daemon thread; /cron runs on the CLI thread.
-    turn = threading.Thread(target=ct.set_current_agent_model, args=("claude-apr", creator_model))
+    turn = threading.Thread(target=ct.set_current_agent_model, args=("claude-bpr", creator_model))
     turn.start()
     turn.join(timeout=5)
     assert not turn.is_alive()
@@ -240,7 +249,7 @@ def test_cli_cron_add_pins_own_agent_across_turn_thread(tmp_path, monkeypatch, c
         cli._handle_cron_command('/cron add "every 1h" "Check status"')
     assert "Created job" in capsys.readouterr().out
     job, = load_jobs()
-    assert (job["model"], job["provider"]) == (creator_model, "claude-apr")
+    assert (job["model"], job["provider"]) == (creator_model, "claude-bpr")
     if creator_model == "claude-fable-5":
         assert job["allow_flagship_reason"].startswith("auto-pin:")
         assert any("flagship override: cron" in record.message for record in caplog.records)

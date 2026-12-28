@@ -19,6 +19,8 @@ from hermes_cli import model_policy
 from hermes_cli import model_switch as ms
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
+pytestmark = pytest.mark.usefixtures("lane_names")
+
 # ``seat-b7`` is an ordinary model, ``seat-top`` a flagship; no config row names either.
 _ANSWERS = {"seat-b7": ("xai-oauth", "grok-4.6"), "seat-top": ("openai-codex", "gpt-6-astra")}
 
@@ -402,10 +404,13 @@ def test_stream_literal_requires_consent(home, monkeypatch, endpoint):
 
 @pytest.mark.parametrize("face", ["claude-alx-7", "claude-alxf-7", "claude-dtlxf-7"])
 def test_worker_alias_uses_existing_provider_policy(home, worker, face):
-    _install_answers(worker, {"seat-seven": (face, "sonnet")})
-    assert not model_policy.is_sub_pin_route(None, face)
-    model_policy.validate_worker_alias_pin("worker", "seat-seven", None)
-
+    """Every one-seat lane needs a stated reason (Ace, Discord 1586254259731697754); its pool needs none."""
+    pool = model_policy.sub_pin_family_pool(face)
+    _install_answers(worker, {"seat-seven": (face, "sonnet"), "pooled": (pool, "sonnet")})
+    assert model_policy.is_sub_pin_route(None, face)
+    with pytest.raises(ValueError, match="--pin-sub"):
+        model_policy.validate_worker_alias_pin("worker", "seat-seven", None)
+    model_policy.validate_worker_alias_pin("worker", "pooled", None)
 
 
 def test_dispatch_blocks_alias_pin_once_and_continues(home, worker, all_assignees_spawnable, monkeypatch):

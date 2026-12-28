@@ -217,6 +217,7 @@ The kanban board can store facts about a card as rows instead of working them ou
 ```yaml
 records:
   prs: "off"           # which pull requests belong to a card
+  reviews: "off"       # review turns, and the verdicts on pull requests
   run_workers: "off"   # each worker process of a run, with its exit code
 ```
 
@@ -227,6 +228,21 @@ records:
 | `"on"` | Rows are written, and readers use them. A row that fails also fails the board write |
 
 Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
+
+`records.delegation_units` is separate: it belongs to one profile, not to the board, and is read from that profile's own `config.yaml`. It keeps each background `delegate_task` unit as a row in `state/delegation_units.db` next to `state/async-delegations.json`:
+
+```yaml
+records:
+  delegation_units: "off"
+```
+
+| Value | Effect |
+|---|---|
+| `"off"` | Only the JSON file is used (default) |
+| `"shadow"` | Rows are written too. Hermes still reads the file, and logs `record_mismatch` once for each unit whose row differs. A damaged database is renamed and rebuilt, unless it has units the file lost |
+| `"on"` | Rows are written and read. An unreadable database stops new background tasks. Finished results are kept until it is readable again, and the refused `delegate_task` call says how many |
+
+The JSON file is written in every mode, so you can switch back to `"off"` at any time.
 
 `records.executions` is separate: each profile's own `config.yaml` sets it. It chooses how Hermes decides whether the running code is a card's worker or something that worker started:
 

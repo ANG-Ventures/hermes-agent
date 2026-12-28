@@ -31,7 +31,7 @@ def test_a_card_no_pool_host_can_serve_says_so_when_made_and_when_woken(root, lo
     """t_35983b11: ten Astra cards waited 30 to 60 minutes each on a hold that read as a load problem."""
     from hermes_cli import kanban as kanban_cli
     from hermes_cli import kanban_studio_load_wake as slw
-    door = "its provider rig has no door on any pool host"
+    door = "its provider rig has no door on any pool host: port 7002 answers on none of ci-box"
     _switch(root, monkeypatch, "ci-box", also="Also answers: 7002 (cpa) on none\n")
     _profile(root, config=_provider(key_env="RIG_KEY", base_url="http://127.0.0.1:7002/v1"))
 
@@ -49,7 +49,12 @@ def test_a_card_no_pool_host_can_serve_says_so_when_made_and_when_woken(root, lo
         kb._append_event(conn, held, "allocation_wait", {"code": "studio_load", "reason": "studio_load (x)"})
         assert slw.notify(conn, {held: "studio_load (x)"}, now=int(time.time()) + 1900) == [held]
         text = [e.payload["text"] for e in kb.list_events(conn, held) if e.kind == slw.WAKE_EVENT][0]
+        assert slw.notify(conn, {held: "studio_load (x)"}, now=int(time.time()) + 9999,
+                          routed=lambda task: (False, "studio")) == [held]
+        bound = [e.payload["text"] for e in kb.list_events(conn, held) if e.kind == slw.WAKE_EVENT][1]
     assert f"would run on the Studio ({door})" in text and "another model for the card" in text
+    assert "(the card is bound to the Studio)" in bound and "What moves it: the line clearing" in bound
+    assert "another model" not in bound and "pool host" not in bound       # Prism 2cdb7360bbb1: neither moves this card
     assert made("x\nloop: studio") is None
     _table(root, "ci-box", also="Also answers: 7002 (cpa) on ci-box\n")
     assert made("do a third") is None

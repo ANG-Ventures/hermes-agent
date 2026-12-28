@@ -31,9 +31,10 @@ MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 # Only ``prs`` and ``run_workers`` have a writer yet: the slice that writes a record reads its switch at the write,
 # and adds the default row in config_defaults.py. A slice with a new record adds its name here.
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
-        "waits", "attrs", "actors", "landing",                                 # D2
-        "run_workers")                                                         # D3
-PROFILE_NAMES = ("executions",)                                                # D3, agent/delegation_context.py
+         "waits", "attrs", "actors", "landing",                                 # D2
+         "run_workers")                                                         # D3
+PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
+                 "executions")         # D3, agent/delegation_context.py
 
 _log = logging.getLogger(__name__)
 _OFF: Mapping[str, Mode] = {name: "off" for name in NAMES + PROFILE_NAMES}

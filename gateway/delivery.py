@@ -1,6 +1,7 @@
 """Delivery routing for cron job outputs and agent responses, by target: explicit ("telegram:123456789"),
 platform home channel ("telegram"), origin (back to where the job was created), or local (files)."""
 
+import asyncio
 import logging
 import re
 from pathlib import Path
@@ -27,6 +28,7 @@ _SILENCE_NARRATION = re.compile(
     r'|^[\s*_~`]*[\U0001F507\.\u2026]+[\s*_~`]*$',
     re.IGNORECASE,
 )
+_TAIL_RETRY_DELAYS_S = (2.0, 4.0)
 _THREAD_ROUTING_KEYS = ("thread_id", "message_thread_id", "direct_messages_topic_id", "telegram_direct_messages_topic_id")
 
 
@@ -81,6 +83,21 @@ def resolve_delivery_transport(platform: Platform, config: GatewayConfig,
             and callable(fronts_platform) and fronts_platform(platform)):
         return DeliveryTransport(relay, relay_config, Platform.RELAY)
     return None
+
+
+async def _send_owed_tail(adapter: Any, chat_id: str, result: Any, metadata: Optional[dict[str, Any]]) -> Any:
+    """Go on with a split send that a connection fault cut after its first messages, as ``_send_with_retry`` does for a
+    reply: no caller here can, and none may send the whole text again. A server-set wait is not slept through."""
+    from gateway.platforms.base import BasePlatformAdapter
+    for delay in _TAIL_RETRY_DELAYS_S:
+        if not (BasePlatformAdapter._is_partial_delivery(result) and result.retryable and result.retry_after is None):
+            break
+        await asyncio.sleep(delay)
+        resumed = await adapter._resume_partial_send(chat_id, result, reply_to=None, metadata=metadata)
+        if resumed is None:
+            break
+        result = resumed
+    return result
 
 
 def prime_revived_egress(adapter: Any, event: Any) -> None:
@@ -366,6 +383,8 @@ class DeliveryRouter:
             # The named topic vanished under us: recreate it once and resend.
             send_metadata["thread_id"] = await _ensure_named_dm_topic(adapter, target.chat_id, named_topic, refresh=True)
             send_metadata["telegram_dm_topic_created_for_send"] = True
+        result = await _send_owed_tail(adapter, target.chat_id, result, send_metadata or None)
+        error = _send_result_error(result)
         if error is not None:
             from gateway.platforms.base import BasePlatformAdapter
             if BasePlatformAdapter._is_partial_delivery(result):

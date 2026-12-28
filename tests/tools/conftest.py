@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.fixtures.lane_names import lane_names  # noqa: F401 - a fixture for these suites
 from hermes_cli import process_identity
 
 

@@ -43,6 +43,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "hindsight_host": _STR,
     "hindsight_api_key": _STR,
     "hindsight_bank": _STR,  # absent = the user_id
+    "hindsight_key_refresh": _BOOL + _STR,  # on a 401, read hindsight_api_key here again and retry once; absent = off
     "hindsight_curate": _BOOL + _STR,  # forget/delete of one fact of a captured turn; absent = off
     # identity
     "user_id": _STR,
