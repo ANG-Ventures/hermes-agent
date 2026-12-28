@@ -12,11 +12,14 @@ Two concerns live here:
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import logging
 import os
 import re
 import sqlite3
-from collections.abc import Iterable, Mapping
+import threading
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Optional
 
 from agent import execution
@@ -303,6 +306,38 @@ def _worker_rows(chain: list[int]) -> tuple[dict[int, list[tuple[str, str]]], bo
     return found, complete
 
 
+_ASKED = threading.local()   # ``answers``: what this thread's open :func:`ask_once` has found out
+
+
+@contextlib.contextmanager
+def ask_once() -> Iterator[None]:
+    """Until it closes, :func:`worker_ancestor_profile` and :func:`operator_label_proven` look once per question on this
+    thread and then repeat the answer. Put it around a board write that asks before its lock and again under it: each
+    look opens every board, and in a busy gateway a create held the lock for 39 s of them (t_837b4158)."""
+    if getattr(_ASKED, "answers", None) is not None:
+        yield       # inside another one: its answers hold
+        return
+    _ASKED.answers = {}
+    try:
+        yield
+    finally:
+        _ASKED.answers = None
+
+
+def _asked_once(look: Callable) -> Callable:
+    @functools.wraps(look)
+    def answer(*question):
+        answers = getattr(_ASKED, "answers", None)
+        if answers is None:
+            return look(*question)
+        key = (look, *question)
+        if key not in answers:
+            answers[key] = look(*question)
+        return answers[key]
+    return answer
+
+
+@_asked_once
 def worker_ancestor_profile() -> Optional[str]:
     """Profile of the dispatcher-spawned worker this process runs under, or None.
 
@@ -458,6 +493,7 @@ def routing_profile_identity(name: str) -> str:
     return worker_ancestor_profile() or name
 
 
+@_asked_once
 def operator_label_proven(name: str) -> bool:
     """The caller may PERSIST operator label ``name`` as itself: it presents the
     operator token, or it runs under that operator profile's live gateway with
