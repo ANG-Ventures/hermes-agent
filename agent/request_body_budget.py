@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent.lane_facts import lane_capabilities
+
 logger = logging.getLogger(__name__)
 
 # SDK request options that affect transport/headers but are not JSON body keys.
@@ -28,11 +30,6 @@ _NON_BODY_KWARGS = frozenset(
         "extra_query",
     }
 )
-
-# Subscription relays that forward the native Anthropic Messages wire exactly.
-# Bridge relays (claude-bpr / claude-bpx-N) are deliberately excluded because
-# the real claude binary owns their Chat Completions request assembly.
-_CLAUDE_ANTHROPIC_RELAY_RE = re.compile(r"^claude-(?:apr|apx-\d+)$")
 
 
 @dataclass(frozen=True)
@@ -124,11 +121,12 @@ def request_body_limit_for_provider(
         cap = profile.get_max_request_body_bytes(model)
         # APR/APX profiles are out-of-tree fleet configuration and may predate
         # this field. They proxy Anthropic's exact wire, so an unset cap inherits
-        # the native protocol limit. Other named profiles retain their own None.
+        # the native protocol limit. The lane table lists which (anthropic_body_cap); a pin
+        # follows its pool. Other named profiles retain their own None.
         if (
             cap is None
             and api_mode == "anthropic_messages"
-            and _CLAUDE_ANTHROPIC_RELAY_RE.fullmatch(provider or "")
+            and "anthropic_body_cap" in lane_capabilities(provider)
         ):
             anthropic = get_provider_profile("anthropic")
             if anthropic is not None:

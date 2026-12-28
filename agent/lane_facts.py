@@ -15,13 +15,13 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Mapping, Optional
 from urllib.parse import urlsplit
 
-from agent.relay_lanes import _lane_table, grammar_pattern, unalias
+from agent.relay_lanes import _lane_table, box_pin, grammar_pattern, unalias
 from hermes_constants import hermes_home_key
 
 logger = logging.getLogger(__name__)
 
 CAPABILITIES = ("session_affinity", "lane_header", "error_class_v2", "seat_attribution",
-                "eligibility", "anthropic_body_cap", "conversation_envelope")
+                "seat_receipt", "eligibility", "anthropic_body_cap", "conversation_envelope")
 
 Host = Literal["box", "local"]
 
@@ -311,28 +311,58 @@ def table_is_trusted() -> bool:
     return home.table_good
 
 
-# What fallback did for each pool before it read the table (ontology A1 L3). These answer while there is no
-# table to trust, so a bad or missing file changes nothing. A new pool belongs in the table, not here.
-_A_POOL = frozenset({"eligibility", "seat_attribution", "session_affinity"})
-_WITHOUT_A_TABLE: Mapping[str, frozenset[str]] = {
-    "claude-apr": _A_POOL, "claude-alr": _A_POOL, "claude-alrs": _A_POOL, "claude-alrf": _A_POOL,
-    "claude-dalrs": _A_POOL, "claude-dalrf": _A_POOL, "claude-bpr": _A_POOL - {"session_affinity"},
+# What the runtime did for each pool before it read the table (ontology A1 L3, L4). These answer while there
+# is no table to trust, so a bad or missing file changes nothing. A new pool belongs in the table, not here.
+_A_POOL = frozenset({"eligibility", "seat_attribution", "seat_receipt", "session_affinity", "lane_header",
+                     "error_class_v2"})
+_TUI_POOL = frozenset({"seat_receipt", "lane_header", "error_class_v2"})
+WITHOUT_A_TABLE: Mapping[str, frozenset[str]] = {
+    "claude-apr": _A_POOL | {"anthropic_body_cap"}, "claude-alr": _A_POOL, "claude-alrs": _A_POOL,
+    "claude-alrf": _A_POOL, "claude-dalrs": _A_POOL, "claude-dalrf": _A_POOL,
+    "claude-bpr": _A_POOL - {"session_affinity", "lane_header"},
+    "claude-btpr": _TUI_POOL, "claude-bpr-tui": _TUI_POOL,
+    "claude-dtlr": _TUI_POOL, "claude-dtlrs": _TUI_POOL, "claude-dtlrf": _TUI_POOL,
 }
 
 
-def pool_capabilities(provider: Optional[str]) -> frozenset[str]:
-    """What the pool ``provider`` may be granted; empty for a pin and for a name that is no pool.
-
-    Read from the pool's row in the table on disk now, not from what was published, so a grant ends when
-    its table is replaced, refused or deleted."""
+def _pool_rows() -> Mapping[str, frozenset[str]]:
+    """Every pool and its words, from the table on disk now, not from what was published: a grant ends when
+    its table is replaced, refused or deleted, and an edited row counts from the next question."""
     home = _bound_home()
     grammar = _current_grammar(home)
     if grammar is None or not home.table_good:
-        return _WITHOUT_A_TABLE.get(str(provider or "").strip().lower(), frozenset())
+        return WITHOUT_A_TABLE
+    return {pool.name: pool.capabilities for pool in grammar.pools.values()}
+
+
+def pools(capability: Optional[str] = None) -> frozenset[str]:
+    """The pools whose row lists ``capability``; every pool without one."""
+    return frozenset(name for name, words in _pool_rows().items() if capability is None or capability in words)
+
+
+def pool_words(provider: Optional[str]) -> Optional[frozenset[str]]:
+    """What the row of the pool ``provider`` lists. None when the name has no row of its own: a pin, a vendor,
+    a pool nobody described. That is "unknown", never "cannot"."""
+    rows = _pool_rows()
+    if rows is WITHOUT_A_TABLE:
+        return rows.get(str(provider or "").strip().lower())
     facts = lane_of(provider)
-    if facts is None or facts.face == "pin":
-        return frozenset()
-    return next((pool.capabilities for pool in grammar.pools.values() if pool.name == facts.name), frozenset())
+    return rows.get(facts.name) if facts and facts.face == "pool" else None
+
+
+def pool_capabilities(provider: Optional[str]) -> frozenset[str]:
+    """What the pool ``provider`` may be granted; empty for a pin and for a name that is no pool."""
+    return pool_words(provider) or frozenset()
+
+
+def lane_capabilities(provider: Optional[str]) -> frozenset[str]:
+    """As :func:`pool_capabilities`, but a pin answers with its pool's row. A name the record does not know
+    (no table to trust, ``claude-apx-07``) is read as the box pin it spells."""
+    facts = lane_of(provider) if table_is_trusted() else None
+    if facts and facts.face == "pin":
+        return pool_capabilities(facts.pool)
+    pin = None if facts else box_pin(provider)
+    return pool_capabilities({"a": "claude-apr", "b": "claude-bpr"}.get(pin[0]) if pin else provider)
 
 
 def generation() -> int:
