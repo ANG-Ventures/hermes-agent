@@ -7,14 +7,13 @@ import re
 from typing import Any, Mapping
 
 DEFAULT_THRESHOLD = 0.95
-# What names one thing: an address, a mail address, a compound id with a digit, a long hex id. Every number counts by itself.
-_IDENTIFIER = re.compile(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}|[a-z0-9]+(?:[.\-_][a-z0-9]+)+|\b[0-9a-f]{8,}\b")
-_NUMBER = re.compile(r"\d+")
+_WORD = re.compile(r"[^\s,;:|()\[\]{}<>\"'`=]+")
 
 
 def specifics(text: str) -> set[str]:
-    text = text.lower()
-    return {t for t in _IDENTIFIER.findall(text) if "@" in t or _NUMBER.search(t)} | set(_NUMBER.findall(text))
+    """What names one thing: each word with a digit or an @, and each absolute path. Case and a minus sign count."""
+    words = (w.lstrip("*~#+").rstrip(".!?*") for w in _WORD.findall(text))
+    return {w for w in words if "@" in w or w.startswith("/") or any(c.isdigit() for c in w)}
 
 
 def threshold(config: Mapping[str, Any]) -> float:
@@ -25,5 +24,6 @@ def threshold(config: Mapping[str, Any]) -> float:
 
 
 def is_repeat(fact: str, stored: str, score: float, config: Mapping[str, Any], *, keep_new_specifics: bool) -> bool:
-    """Cosine cannot see one new port or id in a long sentence, and a refused reviewer does not come back with it."""
+    """Cosine cannot see one new port or id in a long sentence, and a refused reviewer does not come back with it. So a
+    changed value is kept too, unlinked when the call names no ``supersedes``: two dated facts beat one stale one."""
     return score >= threshold(config) and not (keep_new_specifics and specifics(fact) - specifics(stored))

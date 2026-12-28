@@ -232,6 +232,7 @@ STORED = "The relay on ci-box listens on port 8443 since 2026-12-01."
     (KEEP, "The relay on ci-box listens on port 8443 since 2026-12-01, by relay-v2.service.", "stored"),
     (KEEP, "Since 2026-12-01 the ci-box relay listens on port 8443.", "deduped_similar"),
     (KEEP, "The ci-box relay is a well-known listener on port 8443.", "deduped_similar"),  # a hyphen is no identifier
+    (KEEP, "The relay on ci-box listens on port 9443 since 2026-12-01.", "stored"),  # changed, and no supersedes: both stay
     ({}, "The relay on ci-box listens on ports 8443 and 9443 since 2026-12-01.", "deduped_similar"),
 ])
 def test_a_near_duplicate_with_a_new_number_or_identifier(mem0_home, tmp_path, monkeypatch, cfg, fact, verdict):
@@ -243,6 +244,18 @@ def test_a_near_duplicate_with_a_new_number_or_identifier(mem0_home, tmp_path, m
     out = _dispatch(fact)
     assert out["verdict"] == verdict and out["matched"] == STORED
     assert len(fake.rows) == (2 if verdict == "stored" else 1)
+
+
+@pytest.mark.parametrize("stored, more", [
+    ("CI runners support A100.", "CI runners support A100 and H100."),
+    ("The relay reads /srv/Relay-v2/config.", "The relay reads /srv/Relay-v2/config and /srv/relay-v2/config."),
+    ("The meter is calibrated at 5 dB.", "The meter is calibrated at 5 dB and -5 dB."),
+])
+def test_what_names_one_thing_is_compared_whole(stored, more):
+    from plugins.memory.mem0.near_duplicate import is_repeat
+    assert not is_repeat(more, stored, 1.0, {}, keep_new_specifics=True)
+    assert is_repeat(stored, more, 1.0, {}, keep_new_specifics=True)
+    assert is_repeat(f"**{stored[:-1]}**, (still).", stored, 1.0, {}, keep_new_specifics=True)
 
 
 DATED_STATUS = [
