@@ -78,6 +78,38 @@ class TestAliasEndpoint:
             _route(_boot(tmp_path))
         assert _pin(tmp_path)[1]["model"] == "adhoc-model"
 
+    @pytest.mark.parametrize("held", [True, False])
+    def test_a_deleted_alias_named_like_its_model_does_not_run_another_alias(self, tmp_path, aliases, held):
+        """``switch_model`` also finds an alias by its model id (Prism 386f7c69104f)."""
+        _config(first=FIRST, **{"adhoc-model": SECOND})
+        runner = _boot(tmp_path)
+        _pick(runner, "adhoc-model")
+        assert _route(runner)[1] == SECOND["base_url"]
+        if held:
+            runner._session_model_overrides[KEY] = {**SECOND, "alias": "adhoc-model"}
+        _config(first=FIRST)
+        with pytest.raises(gateway_run.SessionRouteUnavailableError, match="alias `adhoc-model`"):
+            _route(runner)
+
+    @pytest.mark.parametrize("url", [SECOND["base_url"], "https://openrouter.ai/api/v1"])
+    @pytest.mark.parametrize("key", [{"key_env": "TA777_KEY"}, {"api_key": "${TA777_KEY}"}])
+    def test_an_alias_whose_own_key_is_gone_stops_the_turn(self, tmp_path, aliases, monkeypatch, url, key):
+        """No request without the key, nor with the provider's key on a shared host (Prism dd2c99c12bdc)."""
+        monkeypatch.setenv("TA777_KEY", "sk-own")
+        _config(first=FIRST, second={"model": "adhoc-model", "provider": "openrouter", "base_url": url, **key})
+        runner = _boot(tmp_path)
+        _pick(runner, "second")
+        assert _route(runner) == ("adhoc-model", url, "sk-own")
+        monkeypatch.delenv("TA777_KEY")
+        with pytest.raises(gateway_run.SessionRouteUnavailableError, match="alias `second`.*its key"):
+            _route(runner)
+
+    def test_an_alias_that_declares_no_key_runs_without_one(self, tmp_path, aliases):
+        _config(second={"model": "adhoc-model", "provider": "openrouter", "base_url": "http://127.0.0.1:9/v1"})
+        runner = _boot(tmp_path)
+        _pick(runner, "second")
+        assert _route(runner) == ("adhoc-model", "http://127.0.0.1:9/v1", "no-key-required")
+
     def test_another_process_moving_the_chat_to_the_other_alias_reaches_a_held_pick(self, tmp_path, aliases):
         runner = _boot(tmp_path)
         _pick(runner, "first")

@@ -272,7 +272,7 @@ class GatewayAgentCacheMixin:
         from gateway.run import _load_gateway_config
         from hermes_cli.config_providers import get_compatible_custom_providers
         from hermes_cli.model_registry import slot_resolve
-        from hermes_cli.model_switch import switch_model
+        from hermes_cli.model_switch import direct_alias_api_key, direct_alias_for, switch_model
         try:
             cfg = _load_gateway_config() or {}
         except Exception:  # health: allow BLE001 -- moved as it was: built-in providers resolve without a config
@@ -301,10 +301,14 @@ class GatewayAgentCacheMixin:
         if result is None or not getattr(result, "api_key", None):
             return None
         if alias and not (
-            result.alias_endpoint_applied and result.target_provider == provider
+            # By name: switch_model also finds another alias by its model id.
+            result.alias_endpoint_applied and result.resolved_via_alias == alias and result.target_provider == provider
             and slot_resolve(result.new_model)[0] == slot_resolve(model)[0]
         ):
             return None  # the alias or its endpoint is gone, or it means another model or provider now
+        row = direct_alias_for(alias) if alias else None
+        if row and (row.api_key or row.key_env) and not direct_alias_api_key(row):
+            return None  # its own key is gone: switch_model then sends the provider's key, or none
         return {
             "model": model if alias else getattr(result, "new_model", model),
             "provider": getattr(result, "target_provider", provider),
