@@ -183,6 +183,52 @@ def test_shared_predecessor_runs_once_for_its_preview_parent(batch):
     assert out["results"][0]["linked_to"] == dry["preview"][0]["linked_to"] == "new"
 
 
+@pytest.mark.parametrize("drift", ["order", "cycle", "version"])
+def test_explicit_linked_walks_must_still_agree_before_first_write(batch, drift, monkeypatch):
+    p, hs, _ = batch
+    args = dict(memory_ids=["new", "old-0", "old-1"], delete_linked=True)
+    dry = _call(p, DELETE, **args)
+    if drift == "order":
+        hs.links["new"]["ids"].reverse()
+    elif drift == "cycle":
+        hs.links["old-0"] = {"ids": ["new"]}
+    else:
+        handle = hs.handle
+
+        def inconsistent(method, path, body, params):
+            code, answer = handle(method, path, body, params)
+            if path == LINKED and body["id"] == "new":
+                answer["about"]["old-0"]["version"] = "changed"
+            return code, answer
+
+        monkeypatch.setattr(hs, "handle", inconsistent)
+    out = _call(p, DELETE, **args, confirm_token=dry["confirm_token"])
+    assert "error" in out and not writes(hs) and len(hs.docs) == 3
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_store_fact_aliases_are_one_target(batch, monkeypatch, linked):
+    p, hs, _ = batch
+    fid = next(f for f in hs.facts if hs.facts[f]["document_id"] == "old-0")
+    mid, alias = "fact:" + fid, "fact:" + fid.upper()
+    hs.links["new"] = {"ids": [alias, mid]}
+    handle = hs.handle
+
+    def aliases(method, path, body, params):
+        if path == SELECT:
+            return 200, {"ids": [alias, mid], "versions": {alias: "v", mid: "v"}, "count": 2, "total": 3}
+        return handle(method, path, body, params)
+
+    monkeypatch.setattr(hs, "handle", aliases)
+    args = dict(memory_id="new", delete_linked=True) if linked else dict(filter="of old-0")
+    expected = [mid, "new"] if linked else [mid]
+    p._destructive_cfg["max_delete_per_hour"] = len(expected)
+    dry = _call(p, DELETE, **args)
+    assert [row["id"] for row in dry["preview"]] == expected
+    out = _call(p, DELETE, **args, confirm_token=dry["confirm_token"])
+    assert out["deleted"] == len(expected) and [b["id"] for b in writes(hs)] == expected
+
+
 def test_default_flags_keep_single_replies(batch):
     p, hs, _ = batch
     out = _call(p, FORGET, memory_id="old-0", force=False, restore=False)

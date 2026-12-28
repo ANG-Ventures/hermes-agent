@@ -3322,6 +3322,9 @@ class Mem0MemoryProvider(MemoryProvider):
             text = ""
         got = select(text, int(self._destructive_cfg["absolute_mass_floor"])) if select else None
         if got is not None:
+            if self._atomic_delete():
+                from . import atomic_batch
+                return atomic_batch.filter_rows(got)
             return [{"id": i, "version": got["versions"][i]} for i in got["ids"]], got["count"], got["total"]
         if self._atomic_delete():
             raise self.FilterRefused("not applied: no filter selection from the store")
@@ -3711,17 +3714,20 @@ class Mem0MemoryProvider(MemoryProvider):
         if any(chain is None for _, chain in chains):
             ours = isinstance(client, _DirectRestMem0Client)   # the hosted client's SDK passes the flag on to its server
             return ids, {}, {"note": "delete_linked is not available on this store: only the given ids are deleted"} if ours else {}, {}
-        out, linked_to, about = {}, {}, {}
-        for mid, chain in chains:
-            told = chain.get("about", {})
-            about.update(told)
-            about[mid] = told.get(mid) or told.get(mid.lower(), {})   # the store writes a fact's id in lower case
-            for i in chain["ids"]:
-                if i not in ids and i not in out:
-                    linked_to[i] = mid
-                if deadline is not None or i not in ids:
-                    out[i] = None
-            out[mid] = None
+        if deadline is not None:
+            from . import atomic_batch
+            out, linked_to, about = atomic_batch.ordered_walks(chains, ids)
+        else:
+            out, linked_to, about = {}, {}, {}
+            for mid, chain in chains:
+                told = chain.get("about", {})
+                about.update(told)
+                about[mid] = told.get(mid) or told.get(mid.lower(), {})   # the store writes a fact's id in lower case
+                for i in chain["ids"]:
+                    if i not in ids and i not in out:
+                        linked_to[i] = mid
+                        out[i] = None
+                out[mid] = None
         note = {"linked": len(linked_to)}
         if left := sum(c.get("ambiguous", 0) + c.get("unattributed", 0) for _, c in chains):
             note["note"] = (f"{left} more link(s) could not be attributed to exactly one memory and were left alone. For a "

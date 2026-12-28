@@ -174,7 +174,9 @@ On `backend: hindsight` (`hindsight_backend.py`):
   A pending or in-flight local save for the document, unfinished store save or open maintenance window means **not
   applied**. No hold, replay or fallback. A new save after the last local check is a separate write, not fenced here.
 - **Several IDs.** Supply `memory_ids` (a list; a `memory_id` alongside it comes first). Duplicates run once.
-  Restore takes document IDs only. No confirmation for explicit IDs. Each ID gets a fresh inspection, attempt and
+  Fact UUIDs are compared case-insensitively before counting or sending. Document IDs remain case-sensitive.
+  A single `memory_id` with default flags still gets a single reply. Restore takes document IDs only.
+  No confirmation for explicit IDs without `delete_linked`. Each ID gets a fresh inspection, attempt and
   result. This is **not** a transaction over the whole list: the first failure or unknown result stops the call.
   Earlier changes stand; see `results` for each receipt, unconfirmed key or skipped ID. Each change has at most
   30 seconds within a 300-second batch deadline. Never repeat the whole list to resolve an unknown result.
@@ -186,11 +188,14 @@ On `backend: hindsight` (`hindsight_backend.py`):
   hourly cap and the batch continues. A single forget still reports this as not applied.
   It refuses a mass match (at least 90% of the bank or 200 facts); no token for zero matches. No filter restore.
 - **Linked delete.** `memory_delete(memory_id=..., delete_linked=true)` previews every ID, even when only the root
-  was found. The store's oldest-first order includes predecessors you named explicitly, regardless of argument
-  order. A live inferred link is kept (`linked_kept`). If any ID is not erased, including a kept link, the rest
-  are skipped. Don't combine this with a filter. Neither selection needs `hindsight_curate`.
+  was found. In the order you named the roots, each chain finishes before the next starts. Each runs oldest
+  first, including explicitly named predecessors. Shared IDs run once. A live inferred link stops the batch
+  without an error: the result and ledger say `kept_live`. After any non-erasure the rest are `skipped`
+  (not attempted). Don't combine this with a filter. Neither selection needs `hindsight_curate`.
 - **Confirm** either preview by repeating with its single-use `confirm_token` within 300 seconds. A new selection
-  must match the operation, target, agent, IDs, roles and versions. Each write also sends the confirmed version.
+  must match the operation, target, agent, roles and ordered ID/version pairs. You may repeat the same roots in
+  any order: the token retains their original order, and only the preview order can run. A changed selection
+  requires a new preview. Each write also sends the confirmed version. Select and linked reads get up to 120 s each.
   Review/absolute limits are 25/100 deletes and 100/500 forgets or restores, counting links. `force=true` lifts only
   the review limit. Hourly limits apply at confirmation, not preview. A refusal may consume its token; preview again.
 - **Receipts.** Inspection, hide, erase and receipt reads use only `/ext/fleet/memory-change`. With an older store a

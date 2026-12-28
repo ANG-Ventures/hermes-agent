@@ -58,15 +58,46 @@ def canonical(mid):
     return "fact:" + str(uuid.UUID(mid[5:])) if mid.startswith("fact:") else mid
 
 
+def filter_rows(selection):
+    versions = {}
+    for raw in selection["ids"]:
+        mid, version = canonical(raw), selection["versions"][raw]
+        if versions.setdefault(mid, version) != version:
+            raise ValueError("conflicting fact versions")
+    rows = [{"id": i, "version": v} for i, v in versions.items()]
+    count = selection["count"]
+    # A truncated selection must still trip the mass or incomplete-set guard.
+    if type(count) is not int or count < len(selection["ids"]):
+        raise ValueError("invalid selection count")
+    if count == len(selection["ids"]):
+        count = len(rows)
+    return rows, count, selection["total"]
+
+
+def ordered_walks(chains, roots):
+    # Each store walk is already oldest first. Finish it before starting the
+    # next, retaining the first position of a shared or explicitly named ID.
+    positions, linked, about = {}, {}, {}
+    for root, chain in chains:
+        last = -1
+        for raw in [*chain["ids"], root]:
+            mid, row = canonical(raw), chain["about"][raw]
+            pos = positions.setdefault(mid, len(positions))
+            if pos < last or about.setdefault(mid, row)["version"] != row["version"]:
+                raise ValueError("inconsistent linked walks")
+            last = pos
+            if mid not in roots:
+                linked.setdefault(mid, root)
+    return positions, linked, about
+
+
 def _roots(provider, ids, token):
     # Read only the caller's original traversal order here. Consumption under
     # the token lock below checks the complete ordered preview and its expiry.
     if not token:
         return ids
     roots = provider._load_mint_store().get(token, {}).get("roots", [])
-    if len(roots) != len(ids) or set(roots) != set(ids):
-        raise ValueError("linked roots changed or token expired")
-    return roots
+    return roots if len(roots) == len(ids) and set(roots) == set(ids) else None
 
 
 def velocity_error(provider, op, ids):
@@ -84,6 +115,8 @@ def _by_id(provider, client, tool, args, op, until):
         if why := provider._cap_check(op, len(ids), force=True):
             return single._no(why)
         roots = _roots(provider, ids, args.get("confirm_token"))
+        if not roots:
+            return single._no("linked roots changed or invalid token; preview again")
         ids, linked, note, about = provider._with_linked(client, roots, deadline=until)
         versions = {i: about[i]["version"] for i in ids}
         if not all(isinstance(v, str) and v for v in versions.values()):
@@ -93,7 +126,7 @@ def _by_id(provider, client, tool, args, op, until):
     if args.get("delete_linked"):
         # A listed root may be deleted live, an inferred predecessor never may.
         # Don't let a second request present the same set with different roles.
-        scope = json.dumps([client._target, provider._agent_id, "linked", roots, list(linked.items())])
+        scope = json.dumps([client._target, provider._agent_id, "linked", roots, sorted(linked.items())])
         if not args.get("confirm_token") and not provider._cap_check(op, len(ids), force=True):
             return {"tool": tool, "dry_run": True, "count": len(ids), **note,
                     "note": " ".join(filter(None, (over, note.get("note")))),
