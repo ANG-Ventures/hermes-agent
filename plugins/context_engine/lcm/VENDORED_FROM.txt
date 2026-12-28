@@ -114,6 +114,9 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     Origin (t_5204e295, 2026-12-28): compaction.py `CompactionMixin._emit_row` runs before reconcile.py's and puts the
     host's `origin` on a user row the engine writes: `summary`, or `context_note` for a kept objective or a note. A
     refresh that drops it leaves those rows without one; canary tests/agent/test_origin_producers.py fails.
+    Offline binding (t_7597abfa, 2026-12-28): bind_stored.py and cli.py (`hermes lcm bind-stored`, both fork-only) bind the
+    sessions a resume leaves out. engine.py `_ingest_messages_unlogged` asks `_payloads_from` where to save payload
+    files from, so a dry run saves none. Canary: tests/context_engine/test_lcm_bind_stored.py.
   - Who is calling (t_d3e1a848, 2026-12-27): aux_session.py asks the host first, if it can answer: `in_delegated_child`
     and `get_session_env` of the plugin API (`_delegate_child`, `_frame_limit`); on a hook thread the parent comes
     from the owner of the child's own engine (`bind_host`, `_HOSTED_ENGINES`, `_off_stack_child_parent`).

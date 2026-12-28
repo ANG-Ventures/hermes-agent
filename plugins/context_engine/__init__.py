@@ -6,6 +6,7 @@ general plugin system: ``context.engine`` in config.yaml names the active engine
 
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 import threading
@@ -129,6 +130,21 @@ def load_context_engine(name: str) -> Optional[ContextEngine]:
     return engine
 
 
+def discover_engine_cli_commands() -> list[dict]:
+    """``hermes <engine> ...`` for the engine ``context.engine`` names, from ``register_cli(parser)`` and
+    ``<engine>_command(args)`` in its ``cli.py``; the engine itself is not loaded. Bundled engines only: a user
+    engine's code would need the plugin host."""
+    from hermes_cli.config import load_config_readonly
+    name = configured_engine(load_config_readonly())
+    engine_dir = _loader.plugin_child_dir(_CONTEXT_ENGINE_PLUGINS_DIR, name)
+    if engine_dir is None or not (engine_dir / "cli.py").is_file():
+        return []
+    cli = importlib.import_module(f"{__name__}.{name}.cli")
+    summary = _loader.read_plugin_description(engine_dir)
+    return [{"name": name, "help": summary, "description": summary, "setup_fn": cli.register_cli,
+             "handler_fn": getattr(cli, f"{name}_command")}]
+
+
 def _register_host_token_counter(engine_dir: Path, name: str) -> None:
     """Give an engine the host's calibrated token counter, if it accepts one.
 
@@ -153,8 +169,6 @@ def _register_host_token_counter(engine_dir: Path, name: str) -> None:
         tokens_path = engine_dir / "tokens.py"
         if not tokens_path.is_file():
             return
-        import importlib
-
         tokens_mod = importlib.import_module(
             f"plugins.context_engine.{name}.tokens"
         )
