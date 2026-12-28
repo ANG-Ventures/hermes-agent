@@ -7,6 +7,7 @@ hour that lost many stubs the first tick opened one ssh connection per run.
 
 from __future__ import annotations
 
+import subprocess
 import time
 
 import pytest
@@ -137,3 +138,114 @@ def test_under_the_cap_the_runs_asked_longest_ago_go_first(card, klh):  # health
         klh.settle_stops(conn, silent)
         assert [a[2] for a in asked[8:]] == [tid for tid, _run in runs[8:] + runs[:6]]
         assert all(_ended_words(conn, run) == [] for _tid, run in runs)
+
+
+def _told(conn, klh, ask):
+    """One tick that asks, and the next that reads the answer."""
+    klh.settle_stops(conn, ask)
+    _answered(klh)
+
+
+def _waiting(conn, tid):
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'ready', claim_lock = NULL, current_run_id = NULL WHERE id = ?", (tid,))
+
+
+@pytest.fixture
+def unproven(card, klh, clock):  # health: allow F811 -- pytest fixtures
+    """The card waits for its next run; its host answered for over an hour that something of the last one lives."""
+    run_id = _ended_run(card)
+    cannot, _asked = _answering('{"dead": false, "proof": null}')
+    with kb.connect_closing() as conn:
+        _waiting(conn, card)
+        _told(conn, klh, cannot)
+        clock["mono"] = klh.ASK_SECONDS - 60
+        for _ in range(2):
+            _told(conn, klh, cannot)
+        assert kb.get_task(conn, card).status == "ready"        # not before its hour
+        clock["mono"] = klh.ASK_SECONDS + 60
+        for _ in range(3):
+            _told(conn, klh, cannot)
+        yield conn, run_id, cannot
+
+
+def test_a_run_its_host_cannot_prove_dead_is_put_to_the_operator_once(card, klh, clock, unproven):  # health: allow F811 -- pytest fixtures
+    """The card waited for ever, and nobody was told. It is blocked with the question now, which the pager for such
+    blocks sends; the host is asked on; nothing is asked twice."""
+    conn, run_id, cannot = unproven
+    clock["mono"] = 50 * klh.ASK_SECONDS
+    _told(conn, klh, cannot)
+    task = kb.get_task(conn, card)
+    blocks = [e.payload for e in kb.list_events(conn, card) if e.kind == "blocked"]
+    assert (task.status, task.block_kind, len(blocks)) == ("blocked", "needs_input", 1)
+    from hermes_cli import kanban_human_ask
+    assert all(label in blocks[0]["reason"] for label in kanban_human_ask._LABELS)
+    assert "pool-1" in blocks[0]["reason"] and FENCE in blocks[0]["reason"]
+    assert _ended_words(conn, run_id) == [] and klh.stop_wait(conn, card, int(time.time())) == klh.STOP_WAIT
+
+
+def test_the_operators_unblock_starts_the_next_run_without_the_proof(card, klh, unproven):  # health: allow F811 -- pytest fixtures
+    conn, run_id, cannot = unproven
+    assert kb.unblock_task(conn, card)
+    _told(conn, klh, cannot)
+    assert [w["how"] for w in _ended_words(conn, run_id)] == ["operator"]
+    assert klh.stop_wait(conn, card, int(time.time())) is None and kb.get_task(conn, card).status == "ready"
+
+
+def test_a_proof_that_comes_after_the_question_answers_it(card, klh, unproven):  # health: allow F811 -- pytest fixtures
+    conn, run_id, _cannot = unproven
+    ask, _asked = _answering(_DEAD)
+    for _ in range(2):
+        _told(conn, klh, ask)
+    assert [w["how"] for w in _ended_words(conn, run_id)] == ["dead"]
+    assert kb.get_task(conn, card).status == "ready"
+
+
+def test_a_proof_does_not_lift_a_block_somebody_else_made_since(card, klh, unproven):  # health: allow F811 -- pytest fixtures
+    conn, run_id, _cannot = unproven
+    ask, _asked = _answering(_DEAD)
+    assert kb.unblock_task(conn, card) and kb.block_task(conn, card, reason="not now", kind="needs_input", loop_breaker=False)
+    for _ in range(2):
+        _told(conn, klh, ask)
+    assert _ended_words(conn, run_id) and kb.get_task(conn, card).status == "blocked"
+
+
+def test_many_stubs_reclaimed_in_one_tick_share_the_wait_for_their_hosts(card, klh, monkeypatch):  # health: allow F811 -- pytest fixtures
+    """Each gets the five seconds of any worker. The twelve more for the host's proof were each stub's own: twenty of
+    them held the dispatcher for 340 seconds."""
+    monkeypatch.setattr(klh, "_waited_over", [])
+    runs = [_ended_run(card), *(run for _tid, run in _more_cards(3))]
+    with kb.connect_closing() as conn:
+        alone = klh.term_polls(conn, runs[0])
+        assert alone > 10 and klh.term_polls(conn, None) == 10
+        assert [len(list(klh.term_waits(conn, run))) for run in runs] == [alone, 10, 10, 10]
+        klh.requeue_refused(conn)                               # the next tick
+        assert klh.term_polls(conn, runs[0]) == alone
+
+
+def test_a_clock_set_back_an_hour_does_not_keep_a_dead_worker_running(card, monkeypatch):  # health: allow F811 -- pytest fixtures
+    """The start of the run is wall time. With the clock an hour behind it the worker read as just launched until the
+    clock had caught up. The launch is also counted on the clock nothing can set."""
+    from types import SimpleNamespace
+    from hermes_cli import kanban_db_dispatch as kbd
+    ahead = {"mono": 0.0}
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        for table, at in (("tasks", "id"), ("task_runs", "task_id")):
+            conn.execute(f"UPDATE {table} SET worker_pid = ?, started_at = ? WHERE {at} = ?", (gone.pid, int(time.time()) + 3600, card))
+    monkeypatch.setattr(kbd, "_launches", {})
+    monkeypatch.setattr(kbd, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: time.monotonic() + ahead["mono"]}))
+    grace, started = kb._resolve_crash_grace_seconds(), time.time() + 3600
+    with kb.connect_closing() as conn:
+        kbd.detect_crashed_workers(conn)
+        assert kb.get_task(conn, card).status == "running"      # it may just have been launched
+        ahead["mono"] = grace + 1
+        kbd.detect_crashed_workers(conn)
+        assert kb.get_task(conn, card).status != "running"
+    ahead["mono"] = 0.0
+    assert grace > 1 and kbd._launching(card, started) and kbd._launching(card, started)
+    ahead["mono"] = grace + 1
+    assert not kbd._launching(card, started)
+    assert kbd._launching(card, started + 5)                    # a new start of the card has its own wait
+    assert not kbd._launching(card, time.time() - grace - 1) and not kbd._launching(card, None)

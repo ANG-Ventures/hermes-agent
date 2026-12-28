@@ -17,7 +17,8 @@ directory per run. The fence is ``<board>-<card>-<run id>`` (:data:`FENCE`): not
   is told why;
 - ``cgroup``: the cgroup of the connection that started the run, where the login shell gave it one (:func:`own_scope`);
 - ``lock``: held by the supervisor for as long as the loop runs and its output is read; holds the supervisor's pid;
-- ``childless``: written by the supervisor last, once the kernel says it has no child left (:func:`_end_adopted`);
+- ``adopts`` and ``childless``: written by a supervisor that is the run's child subreaper, the first when it begins,
+  the second last, once the kernel says it has no child left (:func:`_end_adopted`);
 - ``asked`` and ``answered``: two FIFOs, rung after a line is appended to ``req`` and to ``ans``, so the other side
   reads it at once and not at its next look. A ring only wakes: what is lost of it costs one :data:`POLL_SECONDS`.
 
@@ -52,7 +53,8 @@ Linux pool host lets a worker do that, and hermes-home's ``detached-run.py --poo
 run, carries no name of it and outlives it. It has no board access: what it may still do is write where the card's
 next run works.
 
-The supervisor's lock, a missing directory and a stop that was only written prove nothing. A stop (a header, or a line down the connection) is answered with that proof or with ``dead: false``.
+The supervisor's lock, a missing directory and a stop that was only written prove nothing. A stop (a header, or a
+line down the connection) is answered with that proof or with ``dead: false``.
 When the lock is free and both files are read to their end, this process says so, and once the stub answers that it
 has all of it, ends what the run left behind, proves it, removes the directory and exits :data:`GONE`: the only way
 the stub learns the run is dead. Without that answer the directory stays for the next connection
@@ -94,7 +96,6 @@ LOOK_SECONDS = 0.5          # how often the attach asks whether the loop still r
 ACK_SECONDS = 30            # for the stub to say it has read to the end, before the directory is removed
 STOP_SECONDS = 8            # a loop told to stop has this long to end itself and what it started; then all of it is killed
 KILL_SECONDS = 5            # and the kill this long to leave nothing: after that the run is not proven dead
-ADOPTED_SECONDS = 1.5       # and the supervisor this long to end what is left once its loop is gone
 DRAIN_SECONDS = 20          # after the loop itself ended: for a child that still holds its output open to close it
 LOG_HEAD = 32 << 20         # of the loop's output the first 32 MiB are kept as they come,
 LOG_TAIL = 8 << 20          # and of the rest the last 8 MiB, written when the output ends
@@ -313,8 +314,8 @@ def end_run(root: Path, fence: str, grace: float = 0) -> Optional[str]:
     """End the run and prove it dead. A loop that still runs is told to stop and given ``grace`` seconds to end
     itself and what it started; then every process of the run is killed (:func:`reap`). Returns the proof, or None
     while something of it lives: ``cgroup``, ``reaper`` or ``scan`` (the module's docstring). The scan is made for
-    every one of them: it also finds what left the cgroup or the supervisor by hand. Needs no directory: one that was removed under a working loop is still named
-    in its processes."""
+    every one of them: it also finds what was moved out of the cgroup. Needs no directory: one that was removed under
+    a working loop is still named in its processes."""
     at = root / fence
     with contextlib.suppress(OSError):
         lock = os.open(at / "lock", os.O_RDWR)
@@ -323,11 +324,16 @@ def end_run(root: Path, fence: str, grace: float = 0) -> Optional[str]:
                 with contextlib.suppress(OSError):      # a full disk: the kill needs no stop line
                     say(at, {"stop": True})
                 _free(lock, grace)
-            if running(lock) and (pid := os.pread(lock, 32, 0)).isdigit():
-                # Still there: its supervisor first, which kills the loop and then whatever comes back to it.
-                with contextlib.suppress(OSError):
-                    os.kill(int(pid), signal.SIGTERM)
-                _free(lock, ADOPTED_SECONDS)
+            if running(lock) and (at / "adopts").exists():
+                # Its supervisor kills the loop and then whatever comes back to it, and it alone can tell that nothing
+                # is left: killed here with the rest, it would leave that to a scan. So while it is at it, no proof.
+                with contextlib.suppress(OSError, ValueError):
+                    pid = int(os.pread(lock, 32, 0))
+                    os.kill(pid, signal.SIGTERM)
+                    os.kill(pid, signal.SIGCONT)  # windows-footgun: ok — pool hosts are POSIX
+                _free(lock, KILL_SECONDS)
+                if running(lock):
+                    return None
         finally:
             os.close(lock)
     if not reap(at, fence):
@@ -380,7 +386,7 @@ def supervise() -> None:
     at, told = Path(sys.argv[1]), []
     born = clock_ns()
     signal.signal(signal.SIGTERM, lambda *_: told.append(True))
-    adopts, alarm = _adopt(), _Alarm()
+    adopts, alarm = _adopt(at), _Alarm()
     source, sink = os.pipe()
     # The loop leads its own group: it ends that group itself on a stop. Its input is this process's: the start.
     loop = subprocess.Popen(sys.argv[2:], stdout=sink, stderr=sink, start_new_session=True)  # detached-spawn: ok — see above
@@ -409,19 +415,23 @@ def supervise() -> None:
                 os.close(source)
                 source = -1
     kept.end()
-    if adopts and _end_adopted(ADOPTED_SECONDS):
+    if adopts:
+        _end_adopted()
         with contextlib.suppress(OSError):      # its directory was removed, or a full disk: the scan has to do
             (at / "childless").touch()
     sys.exit(loop.returncode if loop.returncode >= 0 else 128 - loop.returncode)
 
 
-def _adopt() -> bool:
+def _adopt(at: Path) -> bool:
     """Make this process the child subreaper of everything it starts (Linux): a process whose parent ends becomes its
     child, not init's. False where there is no such thing."""
-    if not sys.platform.startswith("linux"):
+    if not Path("/proc/thread-self/children").exists():
         return False
     import ctypes
-    return ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0     # PR_SET_CHILD_SUBREAPER
+    adopts = ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0       # PR_SET_CHILD_SUBREAPER
+    if adopts:
+        (at / "adopts").touch()
+    return adopts
 
 
 def _bury(loop: int) -> None:
@@ -448,19 +458,20 @@ def _kill_descendants() -> None:
             os.kill(pid, signal.SIGKILL)  # windows-footgun: ok — Linux only
 
 
-def _end_adopted(seconds: float) -> bool:
+def _end_adopted() -> None:
     """Kill what is left below this process until the kernel says it has no child, which with :func:`_adopt` means
-    no process of the run is left: one cannot start another and slip away between two looks. False when some are
-    still there after ``seconds``. No pause between two tries: such a chain lives a moment in each process."""
-    until = time.monotonic() + seconds
-    while time.monotonic() < until:
+    no process of the run is left: one cannot start another and slip away between two looks. No pause between two
+    tries at first: such a chain lives a moment in each process. What no kill ends keeps this process, and its lock."""
+    began = time.monotonic()
+    while True:
         _kill_descendants()
         try:
             while os.waitpid(-1, os.WNOHANG)[0]:
                 pass
         except ChildProcessError:
-            return True
-    return False
+            return
+        if time.monotonic() - began > KILL_SECONDS:
+            time.sleep(IDLE_SECONDS)
 
 
 class _Alarm:

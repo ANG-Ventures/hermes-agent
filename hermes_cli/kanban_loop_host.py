@@ -709,8 +709,8 @@ def term_polls(conn: Optional[sqlite3.Connection], run_id: Optional[int]) -> int
 
 
 def term_waits(conn: Optional[sqlite3.Connection], run_id: Optional[int]) -> Iterator[int]:
-    """:func:`term_polls`, one by one. What stubs wait past the ten that every worker gets is one sum for all of a
-    tick (:func:`requeue_refused` starts it again): a host that fell silent under many runs held the dispatcher for 17
+    """:func:`term_polls`, one by one. What stubs wait past the ten that every worker gets is one sum for all the
+    reclaims between two calls of :func:`requeue_refused`, one a tick: a host that fell silent under many runs held the dispatcher for 17
     seconds each, and nothing else of the board was started meanwhile. A stub that is killed before its host answered
     costs its card no safety: the next ticks ask that host themselves, without waiting for it."""
     for n in range(term_polls(conn, run_id)):
