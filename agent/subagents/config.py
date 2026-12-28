@@ -527,12 +527,26 @@ def _direct_endpoint_credentials(v: dict, explicit_request_overrides, parent_bas
         _merge_request_overrides(request_overrides, explicit_request_overrides),
     )
 
-def _name_owns_endpoint(asked: str, resolved: Optional[str]) -> bool:
+def _name_owns_endpoint(asked: str, named: dict) -> bool:
     """Whether a durable record may drop the endpoint and ask the provider's name again. ``auto`` and bare ``custom``
     take it from ``model.base_url``, and ``auto`` can label a LAN server ``openrouter``: that name asked again answers
-    openrouter.ai."""
+    openrouter.ai. So does a built-in name whose mirror (``model.base_url``, an env var, a pool row) is gone by then,
+    so it owns only its default endpoint. An unregistered name (``custom:lane``) is defined by its own entry.
+
+    A provider whose address an env var can set owns none: its plugin may read the variable into the declared default
+    at import (``router``), and that default outlives the variable, so a mirror cannot be told from the default."""
+    from hermes_cli.auth import PROVIDER_REGISTRY  # health: allow PLC0415 -- keep model_tools startup lazy
+    from hermes_constants import OPENROUTER_BASE_URL  # health: allow PLC0415 -- same
     name = asked.strip().lower()
-    return name not in ("auto", _RUNTIME_PROVIDER_CUSTOM) and name == (resolved or "").strip().lower()
+    if name in ("auto", _RUNTIME_PROVIDER_CUSTOM) or name != (named["provider"] or "").strip().lower():
+        return False
+    if name == "openrouter":
+        return _resolver_kept_endpoint(named, OPENROUTER_BASE_URL)
+    if name not in PROVIDER_REGISTRY:
+        return True
+    row = PROVIDER_REGISTRY[name]
+    return (not row.base_url_env_var and bool(row.inference_base_url)
+            and _resolver_kept_endpoint(named, row.inference_base_url))
 
 
 def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_base_url: Optional[str] = None) -> dict:
@@ -589,7 +603,7 @@ def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_
         command=pinned_command, args=list(runtime.get("args") or []),
     )
     named["endpoint_by_name"] = (not (v.get("base_url") if backup else explicit_base_url)
-                                 and _name_owns_endpoint(configured_provider, named["provider"]))
+                                 and _name_owns_endpoint(configured_provider, named))
 
     if explicit_base_url and not backup:
         _apply_primary_endpoint(named, v)

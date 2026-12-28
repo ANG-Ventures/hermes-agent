@@ -34,9 +34,18 @@ _ONE_PER_WAVE_PLATFORMS = frozenset({Platform.WHATSAPP})
 _MAX_PLUGIN_LOAD_REARMS = 3  # per queued platform: transient load failures heal, a broken plugin stops re-importing
 
 
+def _restart_to_load_message(platform: Platform) -> Optional[str]:
+    """The load error of a bundled platform refused because the checkout moved after this gateway started."""
+    from hermes_cli.plugins import get_plugin_manager
+    return next((p.error for p in get_plugin_manager().failed_loads()
+                 if (p.error or "").startswith(f"restart the gateway to load {platform.value}: ")), None)
+
+
 def _adapter_unavailable_message(platform: Platform, *, retrying: bool = True) -> str:
     """Actionable ``adapter_unavailable`` status text, shared by startup and the reconnect watchers so
     ``hermes status`` keeps the plugin/deps/credentials hint after the first retry."""
+    if restart := _restart_to_load_message(platform):
+        return restart
     message = (
         f"No adapter available for enabled {platform.value}; check the plugin, dependencies, and credentials."
     )
@@ -249,6 +258,8 @@ class GatewaySecondaryReconnectMixin:
         import can succeed. The CALLER's runtime scope picks the plugin manager (one per profile home).
         Off the loop: the re-arm takes the manager's discovery lock, which a sweep or deferred load holds."""
         from hermes_cli.plugins import get_plugin_manager
+        if _restart_to_load_message(platform):
+            return  # only a restart loads it, and a re-arm would clear the error the status shows
         rearms = info.get("load_rearms", 0)
         if rearms < _MAX_PLUGIN_LOAD_REARMS and await self._run_in_executor_with_context(
                 get_plugin_manager().rearm_failed_platform, platform.value):
@@ -620,7 +631,12 @@ class GatewaySecondaryReconnectMixin:
                 "[MULTIPLEX] Profile '%s': skipping platform '%s' - adapter creation returned None",
                 profile_name, pv,
             )
-        self._mark_adapter_unavailable(f"{profile_name}:{pv}", platform, retrying=heals, needs_attention=True)
+        from gateway.run import _profile_runtime_scope
+        # The hint reads this profile's failed plugin loads. The retry is queued outside: its task copies the context.
+        with self._scope_or_null(  # ty: ignore[missing-attribute]
+                functools.partial(_profile_runtime_scope, hydrate_secrets=False),
+                self._routed_profile_home(profile_name)):  # ty: ignore[missing-attribute]
+            self._mark_adapter_unavailable(f"{profile_name}:{pv}", platform, retrying=heals, needs_attention=True)
         if heals:
             self._schedule_secondary_profile_startup_reconnect(profile_name, platform, None)
 

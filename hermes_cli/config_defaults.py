@@ -1769,9 +1769,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # skill_search tool. suggestions: up to 3 optional hints on each user message (never loads).
         "search": {"enabled": False},
         "suggestions": {"enabled": False},
-        # One thread keeps the skill index and hint index current for every turn (agent/skills_refresh.py).
-        # false = each turn walks the skill folders itself, slower. Applies without a restart.
-        "background_refresh": True,
+        # One thread keeps the indexes a turn and skill_view read current; false = walk the folders each time.
+        "background_refresh": True,  # agent/skills_refresh.py; false turns name_index off too
+        "name_index": True,  # tools/skill_name_index.py; both apply without a restart
     },
 
     # Curator — background maintenance of AGENT-CREATED skills (never hub-installed): marks

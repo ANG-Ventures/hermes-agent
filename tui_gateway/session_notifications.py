@@ -586,7 +586,8 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
             # notifier (gateway/kanban_watchers.py); upstream's archive-only variant is not taken.
             if _kb.notify_sub_is_final(task):
                 with contextlib.suppress(Exception):
-                    _kbn.remove_notify_sub(conn, **sub_ident)
+                    _kbn.remove_notify_sub(conn, task_id=sub["task_id"], platform=sub["platform"],
+                                           chat_id=sub["chat_id"], thread_id=sub.get("thread_id") or "")
     return texts
 
 

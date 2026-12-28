@@ -245,6 +245,8 @@ class HindsightClient(_DirectRestMem0Client):
         except urllib.error.HTTPError as e:
             if atomic:  # distinguish a definite Busy from a refusal or a lost reply; no legacy retry
                 raise
+            if e.code == 404 and path == "/ext/fleet/profile" and self._detail(e) == "Not Found":
+                return {"enabled": False}  # previous server, before the profile route
             if e.code == 404 and missing_ok and self._object_missing(e):
                 return None
             if e.code == 409 and (why := {"live": KeptLive, "changed": Changed}.get(self._answer(e).get("reason"))):
@@ -372,9 +374,18 @@ class HindsightClient(_DirectRestMem0Client):
             raise ValueError(f"unsupported metadata lookup: {sorted(filters)}")
         return {"results": [_fact_rows([f])[0] for f in facts[:top_k]]}
 
+    def _profile(self, **params):
+        """One page of whole live documents. Only the store can decide which originals are safe."""
+        page = self._request("GET", "/ext/fleet/profile", params={"bank_id": self.bank, **params})
+        return None if page.get("enabled") is False else _fact_rows(page["items"])
+
     def get_all(self, filters=None, limit=None, offset=None, **kwargs):
         params = {"limit": int(limit or _PROFILE_LIMIT), "offset": int(offset or 0)}
-        if agent := (filters or {}).get("agent_id"):
+        agent = (filters or {}).get("agent_id")
+        rows = self._profile(**params, agent_id=agent)
+        if rows is not None:
+            return {"results": rows}
+        if agent:
             params.update(tags=f"agent_id:{agent}", tags_match="any_strict")
         page = self._request("GET", f"{self._bank_path}/memories/list", params=params)
         return {"results": _fact_rows(self._raw(page.get("items") or []))}
@@ -432,7 +443,10 @@ class HindsightClient(_DirectRestMem0Client):
         doc = str(memory_id)
         if self._is_fact(doc):
             return self._get_fact(doc)
-        facts, _ = self._facts(document_id=doc)
+        rows = self._profile(document_id=doc)
+        if rows:
+            return rows[0]
+        facts = self._facts(document_id=doc)[0] if rows is None else []
         forgotten = False
         if not facts:
             facts, _ = self._facts(document_id=doc, state="invalidated")

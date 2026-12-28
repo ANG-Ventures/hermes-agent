@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from agent.context_engine import ContextEngine
+from agent.conversation_compression_deadline import note_local_progress
 from agent.redact import redact_sensitive_json as _redact_secrets_json
 from agent.redact import redact_sensitive_text as _redact_secrets_text
 from agent.turn_context import drop_stale_api_content
@@ -2388,11 +2389,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         """
         self._last_compression_made_progress = False
         try:
-            compressed = self._compress_lossless(
-                messages,
-                current_tokens=current_tokens,
-                focus_topic=focus_topic,
-            )
+            note_local_progress("store input")
+            compressed = self._compress_lossless(messages, current_tokens=current_tokens, focus_topic=focus_topic)
         except LCMFailOpenRecoveryError:
             raise
         except Exception as exc:
@@ -2567,6 +2565,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 noop_reason = "no eligible leaf chunk selected"
                 break
 
+            note_local_progress("prepare summary")
             # Pre-compaction extraction: best-effort, never blocks compaction
             if self._config.extraction_enabled:
                 self._run_pre_compaction_extraction(to_compact)
@@ -2575,6 +2574,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 to_compact,
                 focus_topic=focus_topic,
             )
+            note_local_progress("row map")
             remaining_messages = working_messages[leading_anchor_count + len(compacted_chunk):]
 
             source_store_ids = self._get_store_ids_for_messages(compacted_chunk)
@@ -2594,6 +2594,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 latest_at=latest_at,
                 expand_hint=self._extract_expand_hint(summary_text),
             )
+            note_local_progress("store node")
             self._dag.add_node(node)
             self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)
             self._last_compacted_store_id = max(source_store_ids) if source_store_ids else 0
@@ -2683,6 +2684,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return sanitized_messages
 
         # Step 6: Check if condensation is needed
+        note_local_progress("condense")
         self._maybe_condense(
             focus_topic=focus_topic,
             leaf_compacted_this_turn=True,
@@ -2691,10 +2693,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
 
         # Step 7: Assemble new active context
-        self._refresh_raw_backlog_debt(
-            working_messages,
-            observed_tokens=observed_prompt_tokens,
-        )
+        note_local_progress("assemble")
+        self._refresh_raw_backlog_debt(working_messages, observed_tokens=observed_prompt_tokens)
         leading_anchor_count = self._leading_anchor_count(working_messages)
         anchor_leading_count = self._leading_anchor_count(anchor_source_messages)
         self._pending_context_anchor_messages = anchor_source_messages[anchor_leading_count:]
@@ -2776,11 +2776,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # only messages appended *after* this point get ingested next time.
         self._ingest_cursor = len(compressed)
         self._ingest_cursor_needs_reconcile = False
-        self._compaction_source = (
-            len(messages),
-            len(compressed),
-            self._replay_identity_digest(messages),
-        )
+        self._compaction_source = (len(messages), len(compressed), self._replay_identity_digest(messages))
 
         # Per-event node accounting: nodes THIS compress built = current total minus
         # the pre-event snapshot. The lifetime total is kept in parens because it was

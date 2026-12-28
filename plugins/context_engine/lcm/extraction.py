@@ -71,6 +71,7 @@ def _call_extraction_llm(prompt: str, model: str = "",
     """Call the Hermes auxiliary LLM for extraction."""
     try:
         from agent.auxiliary_client import call_llm
+        from agent.conversation_compression_deadline import waiting_for_summary_model
         call_kwargs = {
             "task": "extraction",
             "messages": [{"role": "user", "content": prompt}],
@@ -80,7 +81,8 @@ def _call_extraction_llm(prompt: str, model: str = "",
         apply_lcm_model_route(call_kwargs, model)
         if timeout is not None:
             call_kwargs["timeout"] = timeout
-        response = call_llm(**call_kwargs)
+        with waiting_for_summary_model():
+            response = call_llm(**call_kwargs)
         content = response.choices[0].message.content
         if not isinstance(content, str):
             content = str(content) if content else ""

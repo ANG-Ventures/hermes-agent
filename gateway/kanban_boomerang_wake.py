@@ -657,6 +657,7 @@ import contextvars  # noqa: E402
 from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 from gateway import kanban_boomerang_yes as _yes  # noqa: E402
+from gateway import kanban_wake_land_note as _land_note  # noqa: E402
 import re  # noqa: E402
 import secrets  # noqa: E402
 import time as _time  # noqa: E402
@@ -1273,17 +1274,6 @@ REVIEW_DEADMAN_STEPS = (
 )
 
 
-MECHANICAL_WAKE_STEPS = (
-    "1. Read the card: `hermes kanban --board {board} show {task_id}` (status, the comment thread, any "
-    "`mechanical_wake` event's payload: its `source`, `episode` and `text`).",
-    "2. Read what the event points at (a detached job's log path, the obligation rows it lists) read-only.",
-    "3. Return `acknowledge` ONLY when nothing in it needs the card owner: the outcome is expected, already "
-    "handled on the card, or already re-queued. Your summary becomes the one card comment. If anything needs a "
-    "decision (fix and re-queue, claim an obligation, answer a question), return `surface`. You cannot claim or "
-    "resolve an obligation; acknowledging never stops its escalation clock.",
-)
-
-
 REVIEW_HUMAN_STEPS = (
     "1. Read the card: `hermes kanban --board {board} show {task_id}` (the newest review run's summary and "
     "metadata, the comment thread: any merge-hold or operator note).",
@@ -1305,11 +1295,6 @@ def _review_human_brief(entry: dict) -> str:
     fields = {"board": entry.get("board") or "default", "task_id": entry["task_id"],
               "home": display_hermes_home(get_default_hermes_root())}
     return "Do this first read:\n" + "\n".join(s.format(**fields) for s in REVIEW_HUMAN_STEPS) + "\n"
-
-
-def _mechanical_wake_brief(entry: dict) -> str:
-    fields = {"board": entry.get("board") or "default", "task_id": entry["task_id"]}
-    return "Do this read:\n" + "\n".join(s.format(**fields) for s in MECHANICAL_WAKE_STEPS) + "\n"
 
 
 def _review_deadman_brief(entry: dict) -> str:
@@ -1355,7 +1340,7 @@ ROW_BRIEFS = {"blocked_assess": _blocked_brief,
               "review_deadman": _review_deadman_brief,
               ROW_REVIEW_HUMAN: _review_human_brief,
               ROW_PARK_RETURN: _park_return_brief,
-              "mechanical_wake": _mechanical_wake_brief}
+              "mechanical_wake": _land_note.mechanical_wake_brief}
 
 
 #: t_671c1ea1: the extra verdict field of the executor-guarded yes verb, per row.
@@ -2091,7 +2076,8 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
     raw_evidence = verdict.get("evidence")
     raw_evidence = raw_evidence if isinstance(raw_evidence, list) else []
     finding = {"detail": _first_line(verdict.get("summary"), 600),
-               "evidence": [_first_line(e, 160) for e in raw_evidence if str(e).strip()][:3]}
+               "evidence": [_first_line(e, 160) for e in raw_evidence if str(e).strip()][:3],
+               "whole": _land_note.is_whole(verdict, summary, str(child_final_message), str(live["delegation_id"]))}
     if action not in ALLOWED.get(live.get("row") or "", frozenset()):
         return {"ok": False, "action": action, "reason": f"action not allowed for {live.get('row')}",
                 "summary": summary, "refused": True, **finding}
@@ -2965,8 +2951,9 @@ def _surfaced_summary(kb: Any, conn: Any, task_id: str, delegation_id: str) -> O
     return None
 
 
-def record_surface(entry: dict, summary: str) -> bool:
-    """One executor-authored ``surfaced:`` comment per claim (keyed by delegation id)."""
+def record_surface(entry: dict, summary: str, *, whole: bool = False) -> bool:
+    """One executor-authored ``surfaced:`` comment per claim (keyed by delegation id). ``whole``: it is all the child
+    said, so a mechanical wake's comment id goes to the ledger (t_b213fc7f, :mod:`gateway.kanban_wake_land_note`)."""
     from hermes_cli import kanban_db as kb
 
     conn = kb.connect(board=entry.get("board"))
@@ -2974,11 +2961,16 @@ def record_surface(entry: dict, summary: str) -> bool:
         if _surfaced_summary(kb, conn, entry["task_id"], entry["delegation_id"]) is not None:
             return False
         with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
-            kb.add_comment(conn, entry["task_id"], AUTHOR,
-                           f"{MARKER} surfaced: {summary or 'no summary'} (delegation {entry['delegation_id']})")
-        return True
+            cid = kb.add_comment(conn, entry["task_id"], AUTHOR,
+                                 f"{MARKER} surfaced: {summary or 'no summary'} (delegation {entry['delegation_id']})")
     finally:
         conn.close()
+    if whole and entry.get("row") == ROW_MECHANICAL_WAKE:
+        try:
+            ledger_append(_land_note.id_row(entry, cid, _now_iso()))
+        except (OSError, ValueError) as exc:   # no id: the note is read like any other
+            logger.warning("kanban boomerang-wake: surfaced comment id of %s not recorded: %s", entry["task_id"], exc)
+    return True
 
 
 _MERGED_REFUSAL = "summarized PR merged"
@@ -4135,7 +4127,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         return
     if result.get("surface"):
         try:
-            await asyncio.to_thread(record_surface, live, result.get("summary") or "")
+            await asyncio.to_thread(record_surface, live, result.get("summary") or "",
+                                    whole=result.get("whole") is True)
         except Exception as exc:
             logger.warning("kanban boomerang-wake: surfaced comment on %s not written: %s", live["task_id"], exc)
         # The operator turn (resurface) AND the passive line, both pending until their receipt;

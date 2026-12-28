@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 from hermes_cli import kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli.kanban_launch_grace import launching
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 if TYPE_CHECKING:
@@ -1238,7 +1239,7 @@ def _terminate_reclaimed_worker(
         info["terminated"] = not _worker_alive(pid, started_at)
         return info
 
-    for _ in range(_klh.term_polls(conn, run_id)):
+    for _ in _klh.term_waits(conn, run_id):
         if not _kb._pid_alive(pid):
             info["terminated"] = True
             _kb._reap_terminated_worker_session(
@@ -2385,8 +2386,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 continue
             # Launch-window grace so a freshly-spawned worker isn't reclaimed
             # before its PID is visible on /proc.
-            started_at = _kb._to_epoch(_kb._row_get(row, "started_at"))
-            if started_at is not None and time.time() - started_at < _kb._resolve_crash_grace_seconds():
+            if launching(row["id"], _kb._to_epoch(_kb._row_get(row, "started_at")), _kb._resolve_crash_grace_seconds()):
                 continue
             if _worker_alive(row["worker_pid"], _kb._row_get(row, "worker_started_at")):
                 continue
@@ -2607,11 +2607,9 @@ def detect_crashed_workers(
             # Skip liveness check inside the launch-window grace period
             # so a freshly-spawned worker isn't reclaimed before its PID
             # is visible on /proc.
-            started_at = _kb._to_epoch(row["started_at"])  # ISO text or garbage must not abort the sweep (#97455)
-            if started_at is not None:
-                grace = _kb._resolve_crash_grace_seconds()
-                if time.time() - started_at < grace:
-                    continue
+            # ISO text or garbage must not abort the sweep (#97455)
+            if launching(row["id"], _kb._to_epoch(row["started_at"]), _kb._resolve_crash_grace_seconds()):
+                continue
             # Identity, not bare liveness: a recycled holder of a dead
             # worker's PID must not hide the crash forever (t_0ae83825).
             if _kb._recorded_worker_alive(
@@ -7459,11 +7457,11 @@ def _dispatch_once_locked(
         for _rrow in review_rows:
             if _rrow["id"] in _review_pause_pins:
                 _rwhy = _kph.destination_wait(_review_pause_pins[_rrow["id"]], _pause_cache)
-            elif _rrow["origin_host"] and _kcont_lost.mode(_root_kanban_cfg()) == "enforce":
+            elif _klh.origin_bound(conn, _rrow, spillover, _caps, _pause_cache):
                 _rwhy = _kph.destination_wait(_rrow["origin_host"], _pause_cache)
-                _rwhy = _rwhy if _rwhy is not None and _kph.local_destination_wait(_pause_cache) is not None else None
+                _rwhy = _rwhy if _rwhy is not None and _klh.local_wait(_pause_cache) is not None else None
             else:
-                _rwhy = _kph.local_destination_wait(_pause_cache)
+                _rwhy = _klh.local_wait(_pause_cache)
                 if _rwhy is None:
                     # t_5d63270d (Prism c-4f52c4dd8765315a): a review with no pause pin and no enforced origin starts
                     # locally, so a default-deny hold is decided here, before it reserves ready-lane capacity.
@@ -8253,7 +8251,7 @@ def _dispatch_once_locked(
         # The agent start line (t_5cacdb6f) holds a loop that runs on this host, whatever host the card is placed on: not
         # one on its pool host (kanban_loop_host). The claim asks again for the host it got; `kanban admit` asks there only.
         if wait is None and force_host is None:
-            _start_held = _start_held or _sap.load_hold()
+            _start_held = _start_held or _klh.guest_wait("its agent loop would run here") or _sap.load_hold()
             wait = _start_held and _klh.line_wait(
                 conn, _start_held, row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None),
                 _host_loop, lane_of=_lane_override_for, ask=functools.partial(provider_admission, book=False))
@@ -9104,7 +9102,7 @@ def _dispatch_once_locked(
                 if _review_origin_host is None or _refusal:
                     result.placement_waits[row['id']] = _refusal or 'origin_host_absent'
                     continue
-        if _review_origin_host is None and local_budget is not None and local_spawned >= local_budget:
+        if _review_origin_host is None and _klh.local_full(local_budget, local_spawned):
             break
         _door_gated.add(row["id"])
         if not row["assignee"]:
@@ -9156,7 +9154,7 @@ def _dispatch_once_locked(
                 _review_deny_waits[row['id']] = _deny_wait
                 continue
         _dest_wait = (_kph.destination_wait(_review_origin_host.name, _pause_cache) if _review_origin_host is not None
-                      else _kph.local_destination_wait(_pause_cache))
+                      else _klh.local_wait(_pause_cache))
         if _dest_wait is not None:                         # FWA destination fence, review lane (fe6a1ad69c44)
             result.placement_waits[row['id']] = _dest_wait
             continue
@@ -9167,7 +9165,7 @@ def _dispatch_once_locked(
                 result.placement_waits[row['id']] = spillover.refusal
                 continue
         _exempt = _host_loop(row, _review_origin_host, row["assignee"], fallback_selection)
-        _start_held = None if _exempt else (_start_held or _sap.load_hold(book=not dry_run))
+        _start_held = None if _exempt else (_start_held or _klh.start_hold(False, False, _pause_cache, book=not dry_run))
         if _start_held is not None:
             if _review_origin_host is not None:
                 spillover.release(_review_origin_host, _review_rid)

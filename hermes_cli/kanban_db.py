@@ -2780,7 +2780,7 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     delivery_metadata TEXT,
     created_at    INTEGER NOT NULL,
     last_event_id INTEGER NOT NULL DEFAULT 0,
-    last_ping_event_id INTEGER NOT NULL DEFAULT 0,
+    last_ping_event_id INTEGER NOT NULL DEFAULT 0, made TEXT,  -- made: random per insert, which row of its key this is
     conversation_id TEXT, open_claim TEXT,  -- the conversation a waking row wakes; a claimed batch not settled (OpenClaim)
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
@@ -7391,10 +7391,10 @@ def _inherit_notify_subs(
             INSERT OR IGNORE INTO kanban_notify_subs
                 (task_id, platform, chat_id, thread_id, user_id, user_id_alt,
                  scope_id, chat_type, notifier_profile, delivery_mode,
-                 delivery_metadata, created_at, last_event_id)
+                 delivery_metadata, created_at, last_event_id, made)
             SELECT ?, platform, chat_id, thread_id, user_id, user_id_alt,
                    scope_id, COALESCE(chat_type, 'dm'), notifier_profile,
-                   ?, delivery_metadata, ?, ?
+                   ?, delivery_metadata, ?, ?, lower(hex(randomblob(8)))
               FROM kanban_notify_subs
              WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
             """,
@@ -17264,6 +17264,7 @@ def unblock_task(
     expect_last_comment: Optional[int] = None,
     expect_card_text: Optional[tuple] = None,
     expect_card_digest: Optional[str] = None,
+    start_beside: Optional[int] = None,
 ) -> bool:
     """Transition ``blocked``/``scheduled`` to its safe resumable phase.
 
@@ -17284,6 +17285,7 @@ def unblock_task(
     whose authorization decision depends on tags embedded in those fields.
     ``expect_card_digest`` is the same pin as :func:`card_text_digest` of ``(title, body)``,
     for a caller that persists the decision and should not store the text (t_2f7fd11c).
+    ``start_beside``: the run the operator lets the next one start beside unproven; only the block that asks about it.
 
     Defensively closes any stale ``current_run_id`` pointer before flipping
     status. In the common path (``block_task`` closed the run already) this
@@ -17302,9 +17304,11 @@ def unblock_task(
             row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None or card_text_digest(row[0], row[1]) != expect_card_digest:
                 return False
-        if (expect_block_event is not None or expect_last_comment is not None) and not (
-            _unblock_expectation_holds(conn, task_id, expect_block_event, expect_last_comment)
-        ):
+        if start_beside is not None:
+            from hermes_cli.kanban_loop_host import question_block
+            expect_block_event = question_block(conn, task_id, start_beside)
+        if (expect_block_event is not None or expect_last_comment is not None) and not _unblock_expectation_holds(
+                conn, task_id, expect_block_event, expect_last_comment):
             return False
         resume_status = (
             _resume_status_from_events(conn, task_id)
@@ -17348,14 +17352,10 @@ def unblock_task(
                 conn, task_id, c_author, c_body,
                 run_id=c_run_id, session_ref=c_session_ref,
             )
-        _append_event(
-            conn, task_id, "unblocked",
-            (
-                {"status": new_status, "resume_status": resume_status}
-                if new_status != "ready" or resume_status != "ready"
-                else None
-            ),
-        )
+        said: dict = {} if new_status == resume_status == "ready" else {"status": new_status, "resume_status": resume_status}
+        if start_beside is not None:
+            said["start_beside"] = start_beside
+        _append_event(conn, task_id, "unblocked", said or None)
         return True
 
 

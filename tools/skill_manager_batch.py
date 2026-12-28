@@ -14,6 +14,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from agent import skills_refresh
 from agent.skill_utils import DIST_SWAP_DIR
 from tools.skill_manager_guards import _is_path_redirect
 from utils import atomic_write_bytes
@@ -307,6 +308,8 @@ def _rollback(snapshots, results, claims):
         except Exception as exc:
             notes.append(f"ROLLBACK FAILED for '{nm}' ({exc})"
                          + (f"; snapshot preserved at '{snap}'" if snap is not None else ""))
+    if results:
+        skills_refresh.expire()  # a pass may have read the files this just undid
     return ("; ".join(notes) if notes else "all touched skills rolled back"), bool(notes)
 
 
