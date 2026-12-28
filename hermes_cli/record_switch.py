@@ -29,11 +29,12 @@ from typing import Any, Callable, Literal, Mapping
 Mode = Literal["off", "shadow", "on"]
 MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 
-# Only ``prs``, ``run_workers`` and ``conversations`` have a writer yet: the slice that writes a record reads its switch
-# at the write, and adds the default row in config_defaults.py. A slice with a new record adds its name here.
+# Only ``prs``, ``run_workers``, ``workspaces`` and ``conversations`` have a writer yet: the slice that writes a record
+# reads its switch at the write, and adds the default row in config_defaults.py. A slice with a new record adds its
+# name here.
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
          "waits", "attrs", "actors", "landing",                                 # D2
-         "run_workers", "conversations")                                        # D3
+         "run_workers", "workspaces", "conversations")                          # D3
 PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
                  "executions",         # D3, agent/delegation_context.py
                  "turn_facts")         # G1, gateway/session_results.py

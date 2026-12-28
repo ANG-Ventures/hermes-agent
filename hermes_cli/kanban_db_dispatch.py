@@ -27,7 +27,7 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 from hermes_cli import kanban_loop_host as _klh, kanban_orphan_scan
-from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw
+from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
@@ -8747,8 +8747,8 @@ def _dispatch_once_locked(
                     _left.update({r["rel"]: r["stash_left"] for r in (_bg_stats or {}).get("rebuilt", ())
                                   if r.get("stash_left")})
                     with _kbc.write_txn(conn):
-                        # "workspace" = the stored path at carry time, "path" = the spelling persisted just
-                        # below; carried_host() binds on either (Prism 34bd0265a601).
+                        _kws.carried(conn, claimed.id, claimed.current_run_id, placed_host.name, str(workspace))
+                        # "workspace": the path stored now, "path": as persisted below; both bind (Prism 34bd0265a601).
                         _kb._append_event(conn, claimed.id, _kb._kwh.CARRIED_EVENT,
                                           {"host": placed_host.name, "workspace": claimed.workspace_path,
                                            "path": str(workspace),
@@ -9865,7 +9865,7 @@ def _background_carry_gate(conn, row, host, spillover, board, defer: bool, out: 
     def _event(kind, payload):
         try:
             with _kbc.write_txn(conn):
-                _kb._append_event(conn, tid, kind, payload)
+                _kcb.append_event(conn, tid, kind, payload)
         except Exception as exc:  # a carry record must never stop the tick
             _kb._log.warning("kanban dispatch: %s event for %s not written: %s", kind, tid, exc)
 
@@ -9951,7 +9951,7 @@ def _drop_refused_carry(conn, row, spillover, board, reason: str) -> None:
                                         _kb.board_dir(board) / "carry-locks", reason)
         if payload is not None:
             with _kbc.write_txn(conn):
-                _kb._append_event(conn, row["id"], _kcb.REFUSED_EVENT, payload)
+                _kcb.append_event(conn, row["id"], _kcb.REFUSED_EVENT, payload)
     except Exception as exc:
         _kb._log.warning("kanban dispatch: refused carry of %s not dropped: %s", row["id"], exc)
 

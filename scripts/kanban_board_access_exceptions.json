@@ -78,6 +78,10 @@
   "hermes_cli/kanban_run_workers.py": {
    "reason": "the SQLite store: run_workers",
    "approved": "t_97531bff"
+  },
+  "hermes_cli/kanban_workspaces.py": {
+   "reason": "the SQLite store: workspaces",
+   "approved": "t_954cce35"
   }
  },
  "sites": {
@@ -277,7 +281,6 @@
   "hermes_cli/kanban_close_on_guard.py::_restates": {"approved": "legacy-baseline", "findings": {"dynamic": 3, "write:task_comments": 1}},
   "hermes_cli/kanban_close_on_guard.py::newer_release_comment": {"approved": "legacy-baseline", "findings": {"read:task_comments": 2}},
   "hermes_cli/kanban_continuation.py::_materialize_fresh": {"approved": "legacy-baseline", "findings": {"read:workspace_mount_roots": 1}},
-  "hermes_cli/kanban_continuation.py::_ran_on_studio_at_current_path": {"approved": "legacy-baseline", "findings": {"read:task_events": 4, "read:task_runs": 1}},
   "hermes_cli/kanban_continuation.py::backfill_origin_hosts": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "read:task_events": 1, "write:task_runs": 1, "write:tasks": 1}},
   "hermes_cli/kanban_continuation.py::clear_lost_state": {"approved": "legacy-baseline", "findings": {"read:task_runs": 1, "write:tasks": 1}},
   "hermes_cli/kanban_continuation.py::create_hints": {"approved": "legacy-baseline", "findings": {"read:tasks": 1}},
