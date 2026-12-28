@@ -12,6 +12,7 @@ import logging
 import threading
 import time
 
+from agent.conversation_compression_deadline import stall_cause
 from agent.session_activity import ActivityProvenance, compaction_persists_session_activity
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
@@ -48,7 +49,7 @@ def _timeout_fallback_prompt(agent, system_message: str) -> str:
 
 def _report_compression_timeout(
     agent, *, idle: float, waited: float, since_progress: float, total_ceiling: float, total_exhausted: bool,
-    progress_observed: bool, persist_activity: bool = True,
+    progress_observed: bool, persist_activity: bool = True, local_step: str = "",
 ) -> None:
     """Host-side timeout bookkeeping: log, activity stamp, cooldown ladder, user warning."""
     from agent.conversation_compression import mark_context_compression_timed_out
@@ -68,8 +69,8 @@ def _report_compression_timeout(
         )
     else:
         logger.warning(
-            "Context compression made no progress for %.1fs (total wait %.1fs, ceiling %.1fs); continuing without compression",
-            since_progress, waited, total_ceiling,
+            "Context compression made no progress for %.1fs (total wait %.1fs, ceiling %.1fs) %s; continuing without compression",
+            since_progress, waited, total_ceiling, stall_cause(local_step),
         )
     touch = getattr(agent, "_touch_activity", None)
     if callable(touch):
@@ -87,7 +88,7 @@ def _report_compression_timeout(
             if total_exhausted:
                 record("host compress_context total ceiling exhausted", failure_kind="ceiling_exhausted")
             else:
-                record("host compress_context timeout (no summary progress)", failure_kind="stalled")
+                record(f"host compress_context timeout {stall_cause(local_step)}", failure_kind="stalled")
         except Exception:
             logger.debug("failed to record compress_context timeout cooldown", exc_info=True)
     emit = getattr(agent, "_emit_warning", None)
@@ -102,9 +103,9 @@ def _report_compression_timeout(
         )
     else:
         emit(
-            f"⚠ Context compression timed out after {idle:.1f}s with no output from the summary "
-            "model. No messages were dropped — continuing without compression. Run /compress to retry, /new "
-            "for a clean session, or check auxiliary.compression."
+            f"⚠ Context compression timed out after {idle:.1f}s {stall_cause(local_step)}. "
+            "No messages were dropped — continuing without compression. Run /compress to retry, /new "
+            "for a clean session" + (", or check auxiliary.compression." if not local_step else ".")
         )
 
 
@@ -175,7 +176,7 @@ def _run_under_progress_timeout(
     def _on_timeout(idle, waited, since_progress):
         _report_compression_timeout(
             agent, idle=idle, waited=waited, since_progress=since_progress, total_ceiling=total_ceiling,
-            persist_activity=persist_activity, **timeout_cause,
+            persist_activity=persist_activity, local_step=registration.fence.local_step, **timeout_cause,
         )
 
     def _publish_new_fence():

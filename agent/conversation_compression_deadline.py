@@ -17,6 +17,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from agent import sleep_clock
+from agent.build_stage_clock import BuildStageClock
 from agent.proxy_bypass import is_loopback_host, split_host_port
 
 if TYPE_CHECKING:
@@ -196,6 +197,46 @@ def compression_call_clock(base_url: str, task: str | None, monotonic):
         yield sleep_clock.awake_seconds
 
 
+# The attempt whose engine runs in this context, for ``note_local_progress``.
+_active_fence: ContextVar[CompressionCommitFence | None] = ContextVar("compression_fence", default=None)
+
+
+def note_local_progress(step: str | None = None) -> None:
+    """A context engine's own work moved forward: stop when the host cancelled the attempt, else restart its
+    idle limit. *step* names the work that starts now; ``""`` is waiting for the summary model.
+    No-op outside a compression."""
+    from agent.auxiliary_client import raise_if_aux_cancel_requested
+
+    raise_if_aux_cancel_requested()
+    fence = _active_fence.get()
+    if fence is not None:
+        fence.touch_local_progress(step)
+
+
+def stall_cause(local_step: str) -> str:
+    """What was silent when the idle limit passed, for the timeout messages."""
+    return f"with no progress at this step: {local_step}" if local_step else "with no output from the summary model"
+
+
+class HostStages:
+    """The host's own steps around the engine: each restarts the idle limit and is timed, one
+    ``PHASE=compression_host_stages`` line per attempt of a second or more. ``engine`` is the whole ``compress``."""
+
+    def __init__(self, fence: Optional[CompressionCommitFence]) -> None:
+        self._fence, self._clock, self._stage = fence, BuildStageClock("compression_host_stages"), "admission"
+
+    def enter(self, stage: str, *, step: str | None = None) -> None:
+        """Start *stage*. *step* is what a timeout names, when that is more than the stage name."""
+        self._clock.lap(self._stage)
+        self._stage = stage
+        if self._fence is not None:
+            self._fence.touch_local_progress(stage if step is None else step)
+
+    def finish(self, session: object) -> None:
+        self._clock.lap(self._stage)
+        self._clock.finish(session, last=self._stage)
+
+
 @contextlib.contextmanager
 def compression_deadline_scope(fence: Optional[CompressionCommitFence]):
     """Share *fence*'s deadline with the summary stream, live, and push it back while the
@@ -207,8 +248,12 @@ def compression_deadline_scope(fence: Optional[CompressionCommitFence]):
     if fence is None:
         yield
         return
-    with (
-        fence.clock.bind(), aux_stream_deadline(lambda: fence.deadline_monotonic),
-        prompt_reading_hook(fence.extend_deadline),
-    ):
-        yield
+    token = _active_fence.set(fence)
+    try:
+        with (
+            fence.clock.bind(), aux_stream_deadline(lambda: fence.deadline_monotonic),
+            prompt_reading_hook(fence.extend_deadline),
+        ):
+            yield
+    finally:
+        _active_fence.reset(token)

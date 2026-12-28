@@ -139,16 +139,16 @@ class TestPinnedRouteReaders:
         assert all(r["provider"] != "auto" for r in _compression_refusal_fallback_routes({}))
 
     def test_stall_route_resolves_auto_and_keeps_configured_index(self, monkeypatch):
-        from agent.conversation_compression import resolve_compression_fallback_route
+        from agent.conversation_compression import resolve_compression_fallback_routes
 
         monkeypatch.setattr(aux, "_fallback_entry_api_key", lambda entry: None)
         with aux.scoped_runtime_main({"provider": "kimi-coding", "model": "kimi-k3"}):
-            route = resolve_compression_fallback_route()
+            route = resolve_compression_fallback_routes()[0]
         assert (route["label"], route["provider"], route["model"], route["timeout"]) == (
             "fallback_chain[0](kimi-coding)", "kimi-coding", "kimi-k3", 300.0,
         )
         with aux.scoped_runtime_main({"provider": PRIMARY[0], "model": PRIMARY[1]}):
-            route = resolve_compression_fallback_route()
+            route = resolve_compression_fallback_routes()[0]
         assert (route["label"], route["model"]) == (
             "fallback_chain[1](openai-codex)", "gpt-6-luna-900k",
         )
@@ -243,10 +243,10 @@ class TestPinnedRouteReadersKeepSessionRoute:
         assert comp._summary_main_runtime() == {**SESSION_ENDPOINT, "requested_provider": "my-lane"}
 
     def test_stall_route_carries_session_endpoint(self):
-        from agent.conversation_compression import resolve_compression_fallback_route
+        from agent.conversation_compression import resolve_compression_fallback_routes
 
         with aux.scoped_runtime_main(dict(SESSION_ENDPOINT)):
-            route = resolve_compression_fallback_route()
+            route = resolve_compression_fallback_routes()[0]
         assert (route["provider"], route["model"], route["base_url"], route["api_key"], route["api_mode"]) == (
             "custom", "qwen-local", "http://10.0.0.5:8000/v1", "session-key", "chat_completions",
         )

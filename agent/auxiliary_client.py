@@ -4722,6 +4722,13 @@ _AUTO_CHAIN_ROUTE_KEYS = frozenset({
 })
 
 
+SESSION_MODEL_HOP = -1  # ``resolve_task_fallback_chain`` index of the implicit last hop
+
+
+def _chain_entry_ident(entry: dict[str, Any]) -> tuple[str, str]:
+    return str(entry.get("provider") or "").strip().lower(), str(entry.get("model") or "").strip().lower()
+
+
 def _is_auto_chain_entry(entry: Any) -> bool:
     """True for a ``fallback_chain`` entry spelled ``{provider: auto}``."""
     return (
@@ -4789,38 +4796,31 @@ def resolve_task_fallback_chain(
 ) -> list[tuple[int, dict[str, Any]]]:
     """``auxiliary.<task>.fallback_chain`` as ``(index, entry)`` with ``auto`` resolved.
 
-    For readers that pin a chain route themselves instead of walking it
-    through :func:`_try_configured_fallback_chain` (compression refusal
-    re-send, compression stall retry). An ``auto`` entry becomes the
-    session's main model, and is DROPPED when there is no live main runtime
-    or when it resolves to the task's own configured primary
-    (``auxiliary.<task>.provider``/``model``): re-sending to the route that
-    just refused or stalled would only repeat the failure. Indices are the
-    configured positions, so labels stay ``fallback_chain[<i>]``.
+    For readers that pin a chain route themselves instead of walking it through
+    :func:`_try_configured_fallback_chain` (compression refusal re-send, stall retry). An ``auto`` entry is
+    the session's main model; it is DROPPED without a live main runtime, or when it is the task's own primary
+    (``auxiliary.<task>.provider``/``model``) or already in the list: that would only repeat the failure.
+    Indices are the configured positions, so labels stay ``fallback_chain[<i>]``.
+
+    ``compression`` with an explicit primary always ends with the session's main model (index
+    ``SESSION_MODEL_HOP``): it accepted this conversation, so it is asked before going without a summary.
     """
     task_config = _get_auxiliary_task_config(task) if task else {}
     chain = task_config.get("fallback_chain")
-    if not isinstance(chain, list):
-        return []
-    primary = (
-        str(task_config.get("provider") or "").strip().lower(),
-        str(task_config.get("model") or "").strip().lower(),
-    )
+    rungs = list(enumerate(chain if isinstance(chain, list) else []))
+    primary = _chain_entry_ident(task_config)
+    if task == "compression" and primary[0] not in ("", AUTO_CHAIN_PROVIDER):
+        rungs.append((SESSION_MODEL_HOP, {"provider": AUTO_CHAIN_PROVIDER}))
     out: list[tuple[int, dict[str, Any]]] = []
-    for index, entry in enumerate(chain):
+    seen = {primary}
+    for index, entry in rungs:
         if not isinstance(entry, dict):
             continue
         if _is_auto_chain_entry(entry):
-            resolved = resolve_auto_chain_entry(entry, main_runtime)
-            if resolved is None:
+            entry = resolve_auto_chain_entry(entry, main_runtime)
+            if entry is None or _chain_entry_ident(entry) in seen:
                 continue
-            ident = (
-                str(resolved.get("provider") or "").lower(),
-                str(resolved.get("model") or "").lower(),
-            )
-            if ident == primary:
-                continue
-            entry = resolved
+        seen.add(_chain_entry_ident(entry))
         out.append((index, entry))
     return out
 

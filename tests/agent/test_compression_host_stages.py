@@ -1,0 +1,87 @@
+"""The host's own work around the summary restarts the idle limit, is timed, and is what a timeout names.
+
+2026-12-28: stack samples of slow compactions stood in the memory hand-offs and in the system prompt rebuild. None of
+them told the watchdog, so a slow hand-off before the summary was reported as a silent summary model and retried.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+
+import pytest
+
+from agent import conversation_compression as cc
+from agent.compression_facade import _CommitFenceRegistration, _run_under_progress_timeout
+from tests.agent.test_compression_stall_interrupt import _build_agent, _messages
+
+IDLE_SECONDS = 1.0
+
+
+@pytest.fixture
+def agent(tmp_path, monkeypatch):
+    _db, agent = _build_agent(tmp_path, "HOST_STAGES")
+    monkeypatch.setattr(cc, "resolve_compression_fallback_routes",
+                        lambda: [{"label": "backup", "model": "backup", "timeout": IDLE_SECONDS}], raising=False)
+    agent.context_compressor.compress = lambda messages, **_kw: [
+        {"role": "user", "content": "[CONTEXT COMPACTION] summary"}, {"role": "assistant", "content": "tail"}]
+    agent.warnings = []
+    monkeypatch.setattr(agent, "_emit_warning", agent.warnings.append)
+    return agent
+
+
+def _compress(agent):
+    attempts = []
+
+    def run(fence, target_messages, same_turn_fallback_recovery=False):
+        attempts.append(fence)
+        return cc.compress_context(agent, target_messages, "sys", approx_tokens=50_000, commit_fence=fence,
+                                   bypass_cooldown=same_turn_fallback_recovery)
+
+    fence = cc.CompressionCommitFence()
+    messages = _messages()
+    result, _prompt = _run_under_progress_timeout(
+        agent, run, messages, "sys", active_fence=fence, registration=_CommitFenceRegistration(fence),
+        fence_registration_lock=threading.RLock(), idle_timeout=IDLE_SECONDS, total_ceiling=60.0,
+    )
+    return result, attempts
+
+
+def _slow(monkeypatch, owner, name, seconds):
+    original = getattr(owner, name)
+
+    def slow(*args, **kwargs):
+        time.sleep(seconds)  # health: allow HX013 -- slow local work is the behaviour under test
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, slow)
+
+
+def test_slow_host_steps_commit_and_are_timed(agent, monkeypatch, caplog):
+    slow = 0.6 * IDLE_SECONDS
+    _slow(monkeypatch, cc, "_pre_compress_memory_context", slow)
+    _slow(monkeypatch, agent.context_compressor, "compress", slow)
+    _slow(monkeypatch, cc, "_rebuild_system_prompt_at_boundary", slow)
+    _slow(monkeypatch, agent, "commit_memory_session", slow)
+    with caplog.at_level(logging.INFO, logger="agent.build_stage_clock"):
+        result, attempts = _compress(agent)
+    assert (len(result), len(attempts), agent.warnings) == (2, 1, [])
+    [line] = [r.getMessage() for r in caplog.records if "PHASE=compression_host_stages" in r.getMessage()]
+    wall = {name: int(ms) for name, ms in re.findall(r"([a-z -]+):wall=(\d+),cpu=\d+", line)}
+    for stage in ("memory hand-off", "engine", "system prompt rebuild", "commit memory hand-off"):
+        assert wall[stage] >= 500, line
+
+
+def test_stall_before_the_summary_was_asked_for_does_not_blame_or_retry_a_model(agent, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(cc, "_pre_compress_memory_context", lambda *_a: release.wait(10) and "")
+    try:
+        result, attempts = _compress(agent)
+    finally:
+        release.set()
+    assert len(result) == len(_messages())
+    assert len(attempts) == 1
+    [warning] = agent.warnings
+    assert "at this step: memory hand-off, before the summary" in warning
