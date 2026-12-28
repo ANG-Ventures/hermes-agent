@@ -425,10 +425,10 @@ def resolve_startup_model_route(
     qualified_provider, qualified_model = parse_model_input(raw, "", custom_ids=custom_ids)
     # The first colon in custom:box/model belongs to the configured provider,
     # not the bare custom:model fallback. Keep aggregator slugs opaque.
-    if qualified_provider == "custom" and not is_aggregator(current_provider):
+    if qualified_provider == "custom":
         prefix, _, model = raw.partition("/")
         if prefix.strip().lower() in custom_ids and model.strip():
-            return StartupModelRoute(model=model.strip(), provider=prefix.strip().lower())
+            return None if is_aggregator(current_provider) else StartupModelRoute(model=model.strip(), provider=prefix.strip().lower())
     if qualified_provider:
         return StartupModelRoute(model=qualified_model, provider=qualified_provider)
     if "/" not in raw:

@@ -1888,7 +1888,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             logger.warning("Model resolution failed for session %s: %s", ctx.session_key or "", type(exc).__name__)
             from agent.turn_failure_copy import stamp_failure
             from gateway.run import SessionRouteUnavailableError, _redact_gateway_user_facing_secrets
-            if isinstance(exc, SessionRouteUnavailableError):
+            if any(isinstance(e, SessionRouteUnavailableError) for e in (exc, exc.__cause__)):  # cause: an API request's
                 # A persisted session route whose credentials cannot be resolved fails CLOSED here: no
                 # provider request was made and the preference was preserved. Its text is written for
                 # the chat (no URLs/status codes) and names the repair (`/model reset`), so it is sent

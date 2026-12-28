@@ -3910,7 +3910,7 @@ class GatewaySlashCommandsMixin(
                 "base_url": result.base_url,
                 "api_mode": result.api_mode,
                 # Catalog alias names carry no credential authority; only a direct alias endpoint does.
-                "owns_credentials": result.alias_endpoint_applied,
+                "owns_credentials": result.alias_endpoint_applied, "alias": result.alias_endpoint_applied and result.resolved_via_alias or "",
                 "request_overrides": dict(result.request_overrides or {}),
                 # Upstream: the override carries the route's resolved runtime capabilities
                 # (native compaction etc.) so the next agent build does not re-probe them.
