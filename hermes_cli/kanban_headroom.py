@@ -223,7 +223,11 @@ def job_priority(card_priority) -> Optional[int]:
 def previous_host(conn, task_id: str) -> Optional[str]:
     """The pool host this card's latest placed run ran on (continuity)."""
     from hermes_cli import kanban_placement_reasons as _pr
+    from hermes_cli import kanban_run_workers as _krw
     try:
+        named = _krw.last_pool_host(conn, task_id)
+        if named is not None:
+            return named
         row = conn.execute(
             f"SELECT payload FROM task_events WHERE task_id = ? AND kind IN ({_pr.kind_marks(_pr.WORKER_PLACED_EVENT)}) "
             "ORDER BY id DESC LIMIT 1", (task_id, *_pr.kind_names(_pr.WORKER_PLACED_EVENT))).fetchone()
@@ -836,8 +840,8 @@ def pool_key(table, names, host: Optional[str]) -> Optional[str]:
 
 
 def run_reservation(conn, task_id: str, run_id: Optional[int]) -> Tuple[Optional[str], Optional[str]]:
-    """``(reservation id, via)`` the run's ``worker_placed`` event carries; ``via``
-    is ``alloc_client`` for an allocd-path take, else None (the in-process ledger)."""
+    """``(reservation id, via)`` of the run, from its ``run_workers`` row (``records.run_workers`` on) or its
+    ``worker_placed`` event; ``via`` is ``alloc_client`` for an allocd-path take, else None (the in-process ledger)."""
     if run_id is None:
         return None, None
     # The shared door retags the same row to kanban@host. Its topical
@@ -845,7 +849,10 @@ def run_reservation(conn, task_id: str, run_id: Optional[int]) -> Tuple[Optional
     if conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind='door_authorized'",
                     (task_id, run_id)).fetchone():
         return None, None
-    from hermes_cli import kanban_placement_reasons as _pr
+    from hermes_cli import kanban_run_workers as _krw
+    named = _krw.run_reservation(conn, task_id, run_id)
+    if named is not None:
+        return named
     try:
         row = conn.execute(
             "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? AND kind IN (?, ?, ?) "
@@ -856,9 +863,12 @@ def run_reservation(conn, task_id: str, run_id: Optional[int]) -> Tuple[Optional
         return None, None
     rid = doc.get(RESERVATION_KEY)
     if not (isinstance(rid, str) and rid):
-        return None, None
-    via = VIA_ALLOC_CLIENT if doc.get(RESERVATION_VIA_KEY) == VIA_ALLOC_CLIENT else None
-    return (_replaced_rid(conn, task_id, run_id, rid) if via else rid), via
+        rid = via = None
+    else:
+        via = VIA_ALLOC_CLIENT if doc.get(RESERVATION_VIA_KEY) == VIA_ALLOC_CLIENT else None
+        rid = _replaced_rid(conn, task_id, run_id, rid) if via else rid
+    _krw.compare_reservation(conn, task_id, run_id, (rid, via))
+    return rid, via
 
 
 def _replaced_rid(conn, task_id: str, run_id: int, rid: str) -> str:
@@ -889,12 +899,14 @@ def record_replacement(conn, task_id: str, old: str, new: str) -> bool:
     restart. False (logged) when the run is gone or the write fails."""
     from hermes_cli import kanban_db as _kb
     from hermes_cli import kanban_db_connect as _kbc
+    from hermes_cli import kanban_run_workers as _krw
     try:
         with _kbc.write_txn(conn):
             row = conn.execute("SELECT current_run_id FROM tasks WHERE id = ? AND status = 'running'",
                                (task_id,)).fetchone()
             if not row or row[0] is None:
                 return False
+            _krw.reservation_replaced(conn, row[0], old, new)   # first: a refused row leaves no journal line
             _kb._append_event(conn, task_id, RESERVATION_REPLACED_EVENT, {"from": old, "to": new}, run_id=row[0])
         return True
     except Exception as exc:
@@ -1164,9 +1176,9 @@ def release_for_run(conn, task_id: str, run_id: Optional[int], root: Optional[Pa
 
 
 def running_reservations(conn) -> List[Tuple[str, str, Optional[str]]]:
-    """``(task_id, reservation id, via)`` for every RUNNING card whose current run's
-    ``worker_placed`` event carries a headroom reservation (``via`` as in
-    :func:`run_reservation`)."""
+    """``(task_id, reservation id, via)`` for every RUNNING card whose current run holds a
+    headroom reservation (its source and ``via`` as in :func:`run_reservation`)."""
+    from hermes_cli import kanban_run_workers as _krw
     out: List[Tuple[str, str, Optional[str]]] = []
     for tid, run_id, payload in conn.execute(
             "SELECT t.id, e.run_id, e.payload FROM task_events e JOIN tasks t ON t.id = e.task_id "
@@ -1185,7 +1197,7 @@ def running_reservations(conn) -> List[Tuple[str, str, Optional[str]]]:
                 out.append((tid, _replaced_rid(conn, tid, run_id, rid), VIA_ALLOC_CLIENT))
             else:
                 out.append((tid, rid, None))
-    return out
+    return _krw.running_reservations(conn, out)
 
 
 def renew_running(boards, connect, path, *, now: Optional[float] = None) -> Dict[str, int]:

@@ -239,14 +239,17 @@ def start_facts(pid: int, started_at: str) -> dict[str, Any]:
 
 
 def _reservation(conn: sqlite3.Connection, task_id: str, run_id: int) -> dict[str, Optional[str]]:
-    """The reservation as the run's ``worker_allocated`` or ``local_admitted`` event names it (also after the start
-    door took the lease over, and before any replacement: ``kanban_headroom.run_reservation`` applies those)."""
+    """The reservation as the run's events name it: ``worker_allocated`` or ``local_admitted``, then every replacement
+    (also after the start door took the lease over)."""
     from hermes_cli import kanban_headroom as kh
 
     row = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? AND kind IN (?, ?, ?) "
                        "ORDER BY id DESC LIMIT 1", (task_id, run_id, *kh.RESERVATION_READ_KINDS)).fetchone()
     said = json.loads(row[0] or "{}") if row else {}
-    return {"reservation_id": said.get(kh.RESERVATION_KEY), "reservation_via": said.get(kh.RESERVATION_VIA_KEY)}
+    rid, via = said.get(kh.RESERVATION_KEY), said.get(kh.RESERVATION_VIA_KEY)
+    if rid and via == kh.VIA_ALLOC_CLIENT:
+        rid = kh._replaced_rid(conn, task_id, run_id, rid)
+    return {"reservation_id": rid, "reservation_via": via}
 
 
 def started(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], facts: dict, *, recorded_by: str,
@@ -283,6 +286,12 @@ def _launched_child(pid: int, task_id: str, run_id: int) -> Optional[subprocess.
     with kb._worker_processes_lock:
         launched_for = kb._worker_identities.get(pid, (None, None))[:2]
         return kb._worker_processes.get(pid) if launched_for == (task_id, run_id) else None
+
+
+def reservation_replaced(conn: sqlite3.Connection, run_id: int, old: str, new: str) -> None:
+    """The run's lease was re-admitted under a new id. Call it in the transaction that appends the event."""
+    _write(conn, lambda: conn.execute("UPDATE run_workers SET reservation_id = ? WHERE run_id = ? "
+                                      "AND reservation_id = ?", (new, run_id, old)))
 
 
 # --- what an end leaves ---------------------------------------------------------------------------
@@ -502,3 +511,89 @@ def spawn_group(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], p
                     _mismatch(run_id, pid, "pgid", old, row.pgid)
         on_commit(conn, compare)   # the crash sweep calls this inside its board write
     return old
+
+
+Reserved = tuple[str, Optional[str]]   # (reservation id, via), as kanban_headroom.run_reservation returns
+
+
+def _reserving(conn: sqlite3.Connection, task_id: str, run_id: int) -> Optional[tuple[int, Reserved]]:
+    """``(pid, reservation)`` of the run's newest row that names one. None: the run started before the switch, or holds
+    no lease. A replacement whose row update was lost (shadow, or the switch was off then) is still followed."""
+    from hermes_cli import kanban_headroom as kh
+
+    row = next((w for w in reversed(for_run(conn, run_id)) if w.reservation_id), None)
+    if row is None or row.reservation_id is None:
+        return None
+    if row.reservation_via != kh.VIA_ALLOC_CLIENT:
+        return row.pid, (row.reservation_id, None)
+    return row.pid, (kh._replaced_rid(conn, task_id, run_id, row.reservation_id), kh.VIA_ALLOC_CLIENT)
+
+
+def run_reservation(conn: sqlite3.Connection, task_id: str,
+                    run_id: int) -> Optional[tuple[Optional[str], Optional[str]]]:
+    """``on``: the reservation the run's row names. None: ask the event. ``(None, None)``: the row could not be read,
+    so the lease is kept and lapses at its timeout."""
+    if record_switch.mode(NAME) != "on":
+        return None
+    try:
+        found = _reserving(conn, task_id, run_id)
+    except rec.RecordsUnreadable as exc:
+        _log.warning("kanban pool: reservation of %s run %s not read, its lease is kept: %s", task_id, run_id, exc)
+        return None, None
+    return found and found[1]
+
+
+def compare_reservation(conn: sqlite3.Connection, task_id: str, run_id: int,
+                        old: tuple[Optional[str], Optional[str]]) -> None:
+    """``shadow``: log where the run's row differs from ``old``, what its events say. After the caller's commit."""
+    if record_switch.mode(NAME) != "shadow":
+        return
+    from hermes_cli.kanban_db_connect import on_commit
+
+    def compare() -> None:
+        with contextlib.suppress(rec.RecordsUnreadable):   # the row's writers and the sweep say it
+            found = _reserving(conn, task_id, run_id)
+            if found is not None:
+                pid, new = found
+                _mismatch(run_id, pid, "reservation_id", old[0], new[0])
+                _mismatch(run_id, pid, "reservation_via", old[1], new[1])
+    on_commit(conn, compare)
+
+
+def running_reservations(conn: sqlite3.Connection,
+                         by_event: list[tuple[str, str, Optional[str]]]) -> list[tuple[str, str, Optional[str]]]:
+    """``(task_id, reservation id, via)`` of every running card, for the renewal. ``by_event``: the same from the
+    events. ``on``: a card's row replaces its event. A row that cannot be read leaves the event's answer: for a live
+    run, keeping the lease means renewing it."""
+    mode = record_switch.mode(NAME)
+    if mode == "off":
+        return by_event
+    said = {tid: (rid, via) for tid, rid, via in by_event}
+    named: dict[str, Reserved] = {}
+    for tid, run_id in conn.execute(
+            "SELECT id, current_run_id FROM tasks t WHERE status = 'running' AND current_run_id IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = t.id AND e.run_id = t.current_run_id "
+            "AND e.kind = 'door_authorized')").fetchall():   # the door owns that lease
+        if mode == "shadow":
+            compare_reservation(conn, tid, run_id, said.get(tid, (None, None)))
+            continue
+        try:
+            found = _reserving(conn, tid, run_id)
+        except rec.RecordsUnreadable as exc:
+            _log.warning("kanban pool: reservation of running %s not read, its event is used: %s", tid, exc)
+            continue
+        if found is not None:
+            named[tid] = found[1]
+    return [e for e in by_event if e[0] not in named] + [(tid, rid, via) for tid, (rid, via) in named.items()]
+
+
+def last_pool_host(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """``on``: the pool host of the card's latest run that had a worker on one, from ``task_runs.host``. None: ask the
+    event."""
+    if record_switch.mode(NAME) != "on":
+        return None
+    from hermes_cli.kanban_placement_reasons import RUN_HOST_SQL
+
+    row = conn.execute(f"SELECT {RUN_HOST_SQL} AS h FROM task_runs r WHERE r.task_id = ? AND h <> '{STUDIO}' "
+                       "ORDER BY r.id DESC LIMIT 1", (task_id,)).fetchone()
+    return row[0] if row else None
