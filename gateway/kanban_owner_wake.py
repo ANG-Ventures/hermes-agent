@@ -52,6 +52,7 @@ history nor drops held events. A first run with no state starts
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import logging
@@ -67,6 +68,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
+from gateway.kanban_home_link import home_link
 
 logger = logging.getLogger(__name__)
 _WINDOWS = os.name == "nt"
@@ -1080,21 +1082,47 @@ def home_scan(state: dict, now: float) -> dict:
     :func:`read_card` says now for each card held in it (a card that is gone: None; one that cannot be read: no
     entry). The copy of the board on the gateway's computer knows nothing made since the move, so nothing of a card
     is read there. A block that only a boomerang-wake child would assess is not queued: with the board away no such
-    child is started, as with its stop file."""
+    child is started, as with its stop file.
+
+    ``left_out``: ``{board: why}`` (``kanban_watchers_notifier.BoardsLeftOut``). A board that queued a value that
+    cannot be sent keeps the state it came with, so the next scan reads it again; one whose card cannot be read now
+    is named too. The other boards' part of the answer is still sent."""
     from types import SimpleNamespace
     from typing import cast
 
+    from gateway.kanban_watchers_notifier import BoardsLeftOut
     from hermes_cli import kanban_db as kb
 
-    held = SimpleNamespace(**{name: dict(state.get(name) or {}) for name in _SCAN_STATE})
+    came = {name: dict(state.get(name) or {}) for name in _SCAN_STATE}
+    held = SimpleNamespace(**copy.deepcopy(came))
     scan(cast(WakeState, held), now, default_pr_health(), assess=False)      # scan touches _SCAN_STATE only
+    boards = BoardsLeftOut()
+    for card in list(held.pending.values()):
+        if card["board"] not in boards.left_out:
+            with boards.only(card["board"]):
+                json.dumps(card)
+            if card["board"] in boards.left_out:
+                _as_it_came(held, came, card["board"])
     cards: dict = {}
     for key, card in held.pending.items():
-        try:
-            cards[key] = read_card(kb, card["board"], card["task_id"])
-        except Exception as exc:  # health: allow BLE001 -- the gateway holds this card's events and asks again
-            logger.warning("kanban owner-wake: cannot re-read %s for a gateway elsewhere: %s", key, exc)
-    return {**{name: getattr(held, name) for name in _SCAN_STATE}, "cards": cards}
+        with boards.only(card["board"]):    # the gateway holds this card's events and asks again
+            now_card = read_card(kb, card["board"], card["task_id"])
+            json.dumps(now_card)
+            cards[key] = now_card
+    return {**{name: getattr(held, name) for name in _SCAN_STATE}, "cards": cards, "left_out": boards.left_out}
+
+
+def _as_it_came(held: Any, came: dict, board: str) -> None:
+    """Put ``board``'s part of the scan state back to what the asking gateway sent."""
+    for name in ("cursors", "comment_floor"):
+        getattr(held, name).pop(board, None)
+        if board in came[name]:
+            getattr(held, name)[board] = came[name][board]
+    for name in ("row_failures", "pending"):        # keyed "<board>|..."
+        part = getattr(held, name)
+        for key in [k for k in part if k.startswith(f"{board}|")]:
+            del part[key]
+        part.update({k: v for k, v in came[name].items() if k.startswith(f"{board}|")})
 
 
 class _Board:
@@ -1120,12 +1148,14 @@ class _Board:
         return self.cards is None and _ah.enabled()
 
 
-def _scan_boards(state: WakeState, now: float, pr_health: Optional[PrHealthFn], default_health: bool) -> Optional[_Board]:
+def _scan_boards(state: WakeState, now: float, pr_health: Optional[PrHealthFn], default_health: bool,
+                 runner: Any) -> Optional[_Board]:
     """:func:`scan` where the board is: here, or on its home (:func:`home_scan`). None when the board cannot be
-    read this tick (its home did not answer, or the pointer file is not one): then nothing is queued or delivered,
-    and nothing held is dropped."""
+    read this tick (its home did not answer, the board is moving, or the pointer file is not one): then nothing is
+    queued or delivered, and nothing held is dropped. The gateway's ``kanban_home_link.HomeLink`` is told what the
+    home did not scan: it logs and pages a scan that stays out, as it does for a silent home."""
     from gateway.kanban_watchers_notifier import _ask_home
-    from hermes_cli.kanban_coordinator import KanbanBoardAway, away
+    from hermes_cli.kanban_coordinator import MOVING, KanbanBoardAway, away
 
     try:
         pointer = away()
@@ -1134,11 +1164,15 @@ def _scan_boards(state: WakeState, now: float, pr_health: Optional[PrHealthFn], 
     if pointer is None:
         scan(state, now, default_pr_health() if pr_health is None and default_health else pr_health)
         return _Board()
+    if pointer.state == MOVING:     # nobody is asked during a move, and that is no silence
+        return None
     try:    # not sent to a home that let this tick's notifier run into its time limit: one wait a tick, not one each
         got = _ask_home("notify-owner-scan", pointer, state={name: getattr(state, name) for name in _SCAN_STATE}, now=now)
-    except KanbanBoardAway as exc:   # the notifier's own tick counts and pages a home that does not answer
+    except KanbanBoardAway as exc:
         logger.debug("kanban owner-wake: the board's home did not answer the scan: %s", exc)
+        home_link(runner).scanned(pointer, {"": str(exc)})
         return None
+    home_link(runner).scanned(pointer, got.get("left_out") or {})
     state.cursors = {str(k): int(v) for k, v in got["cursors"].items()}
     state.comment_floor = {str(k): int(v) for k, v in got["comment_floor"].items()}
     state.row_failures = {str(k): int(v) for k, v in got["row_failures"].items()}
@@ -1529,7 +1563,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     now = time.time() if now is None else now
     if state is None:
         state = runner_state(runner)
-    board = await asyncio.to_thread(_scan_boards, state, now, pr_health, use_default_pr_health)
+    board = await asyncio.to_thread(_scan_boards, state, now, pr_health, use_default_pr_health, runner)
     if board is None:
         return 0
     # Checkpoint queued inputs before dispatch when storage is available, but

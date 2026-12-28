@@ -375,6 +375,14 @@ def unwritten_settles(runner: Any) -> set:
     return runner._kanban_unwritten_settles
 
 
+def slow_settles(runner: Any) -> set:
+    """Those of :func:`unwritten_settles` whose retry let the home run into its time limit. The next ticks retry them
+    after the others, which then do not wait behind them."""
+    if not hasattr(runner, "_kanban_slow_settles"):
+        runner._kanban_slow_settles = set()
+    return runner._kanban_slow_settles
+
+
 def _board_slugs_once(kb: Any):
     """Each live board's slug, once per database file: several slugs map to one DB when HERMES_KANBAN_DB pins the
     board path. Call under ``_pin_first()``: on a dispatcher-pinned box each enumerated slug must map to the pinned
@@ -395,25 +403,30 @@ def _board_slugs_once(kb: Any):
 
 
 class _HomeQuiet:
-    """Since when the board's home has let a subscription write of this tick run into its time limit, or None. The
-    writes after it (one cursor write per delivery) and the owner-wake scan would each wait that limit in turn,
-    minutes in which the loop delivers nothing; they fail at once instead, as they would after the wait, and are made
-    up like any call that failed. The next tick asks again, and so does any call after one time limit has passed.
-    Only a write or that scan trips it: the facts before them read GitHub on the home and may be slow on a home that
+    """Per board: since when the board's home has let a subscription write to it run into its time limit in this
+    tick. The writes to that board after it (one cursor write per delivery) and the owner-wake scan would each wait
+    that limit in turn, minutes in which the loop delivers nothing; they fail at once instead, as they would after
+    the wait, and are made up like any call that failed. A write to another board is still sent: one board's
+    timeout stops no other board's write. The next tick asks again, and so does any call after one time limit has
+    passed. Only a write trips it: the facts before them read GitHub on the home and may be slow on a home that
     takes writes."""
-    since: Optional[float] = None
+    since: dict = {}
 
 
 def _ask_home(reader: str, pointer: Any, **kwargs: Any) -> Any:
-    """``kanban_coordinator.at_home`` for a subscription write or the owner-wake scan (see :class:`_HomeQuiet`)."""
+    """``kanban_coordinator.at_home`` for a subscription write (``board`` in ``kwargs``) or the owner-wake scan, which
+    reads every board (see :class:`_HomeQuiet`)."""
     from hermes_cli import kanban_coordinator as kco
-    if _HomeQuiet.since is not None and time.monotonic() - _HomeQuiet.since < kco.NOTIFY_S:
-        raise kco.HomeUnanswered(f"{pointer.line()}; it did not answer {time.monotonic() - _HomeQuiet.since:.0f} s "
+    since = max((at for board, at in _HomeQuiet.since.items() if "board" not in kwargs or board == kwargs["board"]),
+                default=None)
+    if since is not None and time.monotonic() - since < kco.NOTIFY_S:
+        raise kco.HomeUnanswered(f"{pointer.line()}; it did not answer {time.monotonic() - since:.0f} s "
                                  f"ago in this tick, so {reader} was not sent")
     try:
         return kco.at_home(reader, pointer, **kwargs)
     except kco.HomeUnanswered:
-        _HomeQuiet.since = time.monotonic()
+        if "board" in kwargs:
+            _HomeQuiet.since[kwargs["board"]] = time.monotonic()
         raise
 
 
@@ -464,18 +477,37 @@ _HOME_CALL_S = 60.0
 _HOME_MIN_WAIT_MS = 50
 
 
-class _HomeBoards:
-    """The boards one notifier call opens on the board's home, and the one place a board's failure stops. ANY failure
-    of one board (it will not open, it is corrupt, another writer holds it past the lock wait, a row does not decode,
-    a value cannot be sent, a card cannot be read after its claim) costs that board's notices in this call; the answer
-    for the other boards is still sent, and names the board in ``left_out`` so the asking gateway can say so. Not
-    ``KanbanBoardAway``: a home that gave the board on answers nothing, and the asker counts that as silence.
+class BoardsLeftOut:
+    """The one place a board's failure stops in an answer the board's home builds for a gateway elsewhere (the
+    notifier's, the owner-wake scan's). ANY failure of one board inside :meth:`only` (it will not open, it is
+    corrupt, another writer holds it past the lock wait, a row does not decode, a value cannot be sent, a card
+    cannot be read) costs that board's part of the answer; the other boards' part is still sent, and the answer names
+    the board in ``left_out`` so the asking gateway can say so. Not ``KanbanBoardAway``: a home that gave the board
+    on answers nothing, and the asker counts that as silence."""
 
-    The call has one time budget for locks (``_HOME_CALL_S``), split over the boards not opened yet: each board's wait
-    is set before it is opened, so its open and first-open checks keep to it too."""
+    def __init__(self) -> None:
+        self.left_out: dict = {}
+
+    @contextlib.contextmanager
+    def only(self, slug: str):
+        from hermes_cli.kanban_coordinator import KanbanBoardAway
+        try:
+            yield
+        except KanbanBoardAway:
+            raise
+        except Exception as exc:  # health: allow BLE001 -- any failure of one board costs that board only
+            self.left_out.setdefault(slug, f"{type(exc).__name__}: {exc}"[:300])
+            logger.warning("kanban notifier: board %s left out of this answer, the next tick asks again: %s", slug, exc)
+
+
+class _HomeBoards(BoardsLeftOut):
+    """The boards one notifier call opens on the board's home. The call has one time budget for locks
+    (``_HOME_CALL_S``), split over the boards not opened yet: each board's wait is set before it is opened, so its
+    open and first-open checks keep to it too."""
 
     def __init__(self, stack: contextlib.ExitStack, slugs: list) -> None:
-        self._stack, self._conns, self.left_out = stack, {}, {}
+        super().__init__()
+        self._stack, self._conns = stack, {}
         self._unopened = set(slugs)
         self._deadline = time.monotonic() + _HOME_CALL_S
 
@@ -489,17 +521,6 @@ class _HomeBoards:
             with busy_wait_capped(min(_HOME_LOCK_WAIT_MS, wait_ms)):
                 self._conns[slug] = self._stack.enter_context(contextlib.closing(kbc.connect(board=slug)))
         return self._conns[slug]
-
-    @contextlib.contextmanager
-    def only(self, slug: str):
-        from hermes_cli.kanban_coordinator import KanbanBoardAway
-        try:
-            yield
-        except KanbanBoardAway:
-            raise
-        except Exception as exc:  # health: allow BLE001 -- any failure of one board costs that board only
-            self.left_out[slug] = f"{type(exc).__name__}: {exc}"[:300]
-            logger.warning("kanban notifier: board %s left out of this answer, the next tick asks again: %s", slug, exc)
 
 
 def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> dict:
@@ -530,8 +551,9 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> dic
 def home_claim(items: list) -> dict:
     """On the board's home: claim each ``{board, task_id, platform, chat_id, thread_id, how}``'s unseen events, ``how``
     from ``_Collector._claim_how``. ``rows``: one per item that had any, with ``i`` its place in ``items``;
-    ``left_out`` as in :func:`home_pending`. A claim whose card cannot be read, or whose row cannot be sent, is not
-    in the answer: it stays on its subscription as an ``open_claim`` and the next tick takes it over."""
+    ``left_out`` as in :func:`home_pending`. The card is read, and encoded, before the claim: a card that cannot be
+    sent takes no claim, so no gateway counts a try against a batch it never got. A row that cannot be sent after
+    its claim stays on its subscription as an ``open_claim`` and the next tick takes it over."""
     from dataclasses import asdict
     from hermes_cli import kanban_db as kb
     out: list[dict] = []
@@ -545,13 +567,14 @@ def home_claim(items: list) -> dict:
             how = item.get("how", {})
             with boards.only(board):
                 conn = boards.open(board)
+                task = kb.get_task(conn, item["task_id"])
+                card = asdict(task) if task else None
+                json.dumps(card)
                 old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(conn, **key, kinds=TERMINAL_KINDS, **how)
                 if not events:
                     continue
-                task = kb.get_task(conn, item["task_id"])
                 row = {"i": i, "old_cursor": old_cursor, "cursor": cursor, "events": [asdict(ev) for ev in events],
-                       "claim": _kbn().claim_text(old_cursor, cursor, how.get("stamp")),
-                       "task": asdict(task) if task else None}
+                       "claim": _kbn().claim_text(old_cursor, cursor, how.get("stamp")), "task": card}
                 json.dumps(row)
                 out.append(row)
     return {"rows": out, "left_out": boards.left_out}
@@ -822,10 +845,7 @@ def home_facts(items: list) -> list:
 
 
 def _home_answer(got: Any, key: str, left_out: dict) -> list:
-    """The rows of ``home_pending`` / ``home_claim``; the boards the home left out are added to ``left_out``. A home
-    on a commit before the answer named them sends the bare list."""
-    if isinstance(got, list):
-        return got
+    """The rows of ``home_pending`` / ``home_claim``; the boards the home left out are added to ``left_out``."""
     left_out.update(got.get("left_out") or {})
     return got[key]
 
@@ -918,7 +938,8 @@ class _Collector:
         """The listed subscriptions this tick claims, each with its ``how``. One that cannot be judged (its claim
         does not parse, its batch cannot be given up) is passed over; the others are still claimed."""
         wanted = []
-        for item in pending:
+        slow = slow_settles(self.runner)
+        for item in sorted(pending, key=lambda item: item["sub"].get("open_claim") in slow):
             try:
                 how = self._claim_how(item["board"], item["sub"], lambda item=item: item["news"]) if self._routable(
                     item["sub"]) else None
@@ -956,7 +977,7 @@ class _Collector:
         from gateway.kanban_home_link import home_link
         from hermes_cli.kanban_coordinator import MOVING, KanbanBoardAway, at_home
         link = home_link(self.runner)
-        _HomeQuiet.since = None
+        _HomeQuiet.since.clear()
         if pointer.state == MOVING:
             link.moving(pointer)
             return self.deliveries
@@ -972,7 +993,7 @@ class _Collector:
         except KanbanBoardAway as exc:
             link.missed(pointer, exc)
             return self.deliveries
-        _HomeQuiet.since = None     # the home answers: a give-up that ran into the limit was one board's wait
+        _HomeQuiet.since.clear()    # the home answers: a give-up that ran into the limit was one board's wait
         claimed, rows = self._claimed_rows(claimed, wanted, left_out)
         link.answered(pointer, left_out)
         if not claimed:
@@ -1125,12 +1146,16 @@ class _Collector:
                         raw, sub["task_id"], sub["last_event_id"])
             return {"stamp": _stamp(), "take_over": raw}
         if raw in unwritten_settles(self.runner):
+            quiet = len(_HomeQuiet.since)
             try:   # delivered, only the board did not take it
                 sub_op(slug, "advance_notify_cursor", sub, new_cursor=claim.new_cursor)
             except Exception as exc:  # health: allow BLE001 -- the next tick tries again
                 logger.debug("kanban notifier: settled claim of %s still open: %s", sub["task_id"], exc)
+                if len(_HomeQuiet.since) > quiet:   # this write ran into the limit
+                    slow_settles(self.runner).add(raw)
                 return None
             unwritten_settles(self.runner).discard(raw)
+            slow_settles(self.runner).discard(raw)
             return None if self.alone else {"stamp": _stamp()}
         tries = min(claim.tries + 1, MAX_CLAIMS)
         if claim.claimant == claimant_id():   # not put back: no gateway died of it

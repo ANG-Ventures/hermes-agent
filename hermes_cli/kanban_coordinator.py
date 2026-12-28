@@ -215,26 +215,29 @@ def guest_home(root: Optional[Path] = None) -> str:
     return f"the board's home is {socket.gethostname()}, not {pointer.origin}"
 
 
-def _host_names(name: str, aliases: dict) -> frozenset:
-    """What one computer may be called: the name as written, the name without its domain, and the id the fleet's host
-    registry (``kanban_worker_pool.pin_aliases``: pool ids, ssh aliases, host labels, declared aliases) has for either."""
-    full = str(name).strip().lower()
-    short = full.split(".", 1)[0]
-    return frozenset(n for n in (full, short, aliases.get(full), aliases.get(short)) if n)
-
-
 def same_host(one: str, other: str, root: Optional[Path] = None) -> bool:
     """Whether two host names are one computer. A computer's name changes with the network it is on
-    (``Mac-Studio.local``, ``Mac-Studio.lan``) and the registry may know it by an alias, so one spelling is never
-    compared with another as text."""
+    (``Mac-Studio.local``, ``Mac-Studio.lan``) and the fleet's host registry (``kanban_worker_pool.pin_aliases``:
+    pool ids, ssh aliases, host labels, declared aliases) may know it by an alias, so one spelling is never compared
+    with another as text. Two names the registry has an id for are compared by that id alone. Otherwise the name
+    without its domain decides, unless two registered hosts share it: ``node.prod.example`` and
+    ``node.stage.example`` are two computers, and ``node.lan`` is not known to be either."""
     from hermes_cli import kanban_worker_pool as kwp
     aliases = kwp.pin_aliases((root if root is not None else _home()) / "fleet")
-    return bool(_host_names(one, aliases) & _host_names(other, aliases))
+    names = [str(name).strip().lower() for name in (one, other)]
+    shorts = [name.split(".", 1)[0] for name in names]
+    ids = [aliases.get(name) or aliases.get(short) for name, short in zip(names, shorts)]
+    if all(ids):
+        return ids[0] == ids[1]
+    if names[0] == names[1]:
+        return bool(names[0])
+    sharing = {canon for alias, canon in aliases.items() if alias.split(".", 1)[0] == shorts[0]}
+    return bool(shorts[0]) and shorts[0] == shorts[1] and len(sharing) < 2
 
 
 def own_pool_host(root: Optional[Path] = None) -> str:
     """The id of the pool host that is this computer, or "": this host name, with or without its domain, as the
-    fleet's host registry knows it (:func:`_host_names`). On a home the board moved to that entry is no destination
+    fleet's host registry knows it (:func:`same_host`). On a home the board moved to that entry is no destination
     for a loop, and no worker the move can count on: a loop placed on it runs here."""
     from hermes_cli import kanban_worker_pool as kwp
     aliases = kwp.pin_aliases((root if root is not None else _home()) / "fleet")
