@@ -26,13 +26,16 @@ from .fts_index import (
     _drop_fts_triggers,
     _extract_trigger_name,
     _fts_count_parity_mismatch,
+    _fts_missing_triggers,
     _fts_needs_rebuild_structural,
     _fts_size_hint,
     _fts_stale_triggers,
     _fts_structural_problem,
     get_existing_table_names,
     get_fts_shadow_table_names,
+    index_writers,
     quote_sql_identifier,
+    without_index_writers,
 )
 from .fts_integrity import (
     check_external_content_fts_integrity,
@@ -2589,6 +2592,7 @@ def _record_integrity_failed(
 
 _SCAN_DETAIL_STRUCTURAL = "structural repair needed"
 _SCAN_DETAIL_PARITY = "content/index row-count mismatch (parity check)"
+_DETACHED_DETAIL = "the index has drifted and is not kept current until a rebuild has replaced it"
 # Flags a parity-only scan is qualified to retract (it re-checks exactly these).
 _PARITY_LEVEL_DETAILS = frozenset({_SCAN_DETAIL_STRUCTURAL, _SCAN_DETAIL_PARITY})
 
@@ -2617,6 +2621,25 @@ def load_integrity_failed(
     except (TypeError, ValueError):
         pass
     return {"at": 0.0, "detail": str(row[0])}
+
+
+def integrity_flagged(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+    """True while search must not trust the index. Read-only; no metadata table means no flag."""
+    try:
+        row = conn.execute("SELECT value FROM metadata WHERE key = ?", (_integrity_failed_key(spec),)).fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(row and row[0])
+
+
+def _is_detached(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+    """A rebuild took the triggers off a drifted index; only a finished rebuild may put them back."""
+    flag = load_integrity_failed(conn, spec)
+    return flag is not None and flag["detail"] == _DETACHED_DETAIL
+
+
+def _wanted_triggers(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> ExternalContentFtsSpec:
+    return without_index_writers(spec) if _is_detached(conn, spec) else spec
 
 
 def _load_scan_started_at(
@@ -2743,7 +2766,10 @@ def _record_scan_result(
     conn: sqlite3.Connection, spec: ExternalContentFtsSpec, result: dict[str, str], *,
     started_at: float, stamp: float, parity: bool,
 ) -> None:
+    _clear_scan_started(conn, spec, expected=stamp)  # first: it takes the write lock, so the flag read next stays true
     status = result.get("status")
+    if _is_detached(conn, spec):  # by a rebuild that began during the check; its flag outlives this result
+        status = "unchecked"
     if parity:  # whatever the deep check said, the counts were compared
         _record_parity_checked(conn, spec, now=started_at)
     if status == "pass":
@@ -2769,7 +2795,6 @@ def _record_scan_result(
     else:
         # 'unchecked': leave the integrity marker unset so the next bind retries; do not flag.
         logger.info("LCM index check of '%s' not done: %s", spec.table_name, result.get("detail", ""))
-    _clear_scan_started(conn, spec, expected=stamp)
     conn.commit()
 
 
@@ -2874,6 +2899,8 @@ def _fts_needs_rebuild(
             throttle,
         )
         return True, ""
+    if _is_detached(conn, spec):  # known to be damaged: nothing to check
+        return not throttle, ""
     if not throttle:
         # Explicit repair (``/lcm doctor repair apply``): full synchronous
         # verification — row-count parity, then the deep FTS5 integrity-check
@@ -2933,23 +2960,6 @@ def _check_disk_space(db_path: str) -> bool:
         return True
 
 
-def _fts_missing_triggers(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
-    expected = {
-        trigger_name
-        for trigger_name in (_extract_trigger_name(sql) for sql in spec.trigger_sqls)
-        if trigger_name
-    }
-    if not expected:
-        return False
-    placeholders = ",".join("?" for _ in expected)
-    rows = conn.execute(
-        f"SELECT name FROM sqlite_master WHERE type='trigger' AND name IN ({placeholders})",
-        tuple(sorted(expected)),
-    ).fetchall()
-    existing = {str(row[0]) for row in rows if row and row[0]}
-    return bool(expected - existing)
-
-
 def external_content_fts_needs_repair(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
     """Diagnostic (``/lcm doctor``) view: structure, row-count parity, triggers.
 
@@ -3000,10 +3010,13 @@ def _repair_external_content_fts_impl(
         if deferred is not None:
             return deferred
     needs_rebuild, unchecked = _fts_needs_rebuild(conn, spec, now=now, throttle=throttle)
-    if not (needs_rebuild or _fts_missing_triggers(conn, spec) or _fts_stale_triggers(conn, spec)):
+    wanted = _wanted_triggers(conn, spec)
+    if not (needs_rebuild or _fts_missing_triggers(conn, wanted) or _fts_stale_triggers(conn, wanted)):
         # No-op pass (every ordinary engine load): take no write lock.
-        result = _repair_external_content_fts_body(conn, spec, now=now, needs_rebuild=False, commit=not caller_txn)
-        return {**result, **_not_checked(conn, spec, unchecked)}
+        if not caller_txn:
+            conn.commit()  # the checks' own markers
+        return {"rebuilt": False, "degraded": False, "triggers_recreated": False,
+                **_not_checked(conn, spec, unchecked)}
     db_path = _database_path_for_connection(conn)
     if needs_rebuild and db_path and not caller_txn and _content_rows_exceed(
             conn, spec, INLINE_STRUCTURAL_REBUILD_MAX_ROWS):
@@ -3042,14 +3055,15 @@ def _rebuild_beside(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, n
         _record_integrity_checked(conn, spec, now=now)
         _clear_integrity_failed(conn, spec)
 
-    def let_saves_through() -> None:
-        # Either makes every save fail. The state this leaves must also hold if the rebuild is given up.
-        if not _disable_damaged_index(conn, spec, now=time.time() if now is None else now) \
-                and _fts_stale_triggers(conn, spec):
-            _recreate_triggers(conn, spec)
+    def detach() -> None:
+        # The old index's triggers can refuse a save or a delete. This state must also hold if the rebuild is given up.
+        at = time.time() if now is None else now
+        if not _disable_damaged_index(conn, spec, now=at):
+            _detach_index(conn, spec, _DETACHED_DETAIL, now=at)
+        _recreate_triggers(conn, without_index_writers(spec))
 
     ensure_metadata_table(conn)
-    _paced(conn, let_saves_through)
+    _paced(conn, detach)
     rebuild_beside(conn, spec, replaced)
 
 
@@ -3077,6 +3091,8 @@ def _repair_external_content_fts_body(
 ) -> dict[str, bool]:
     rebuilt = False
     degraded = False
+    if not needs_rebuild:
+        spec = _wanted_triggers(conn, spec)
     if needs_rebuild:
         db_path = conn.execute("PRAGMA database_list").fetchone()
         if db_path:
@@ -3210,15 +3226,18 @@ def _disable_damaged_index(conn: sqlite3.Connection, spec: ExternalContentFtsSpe
     """Caller holds the write lock, so a sound index that another process just put in place is left alone."""
     if not _fts_needs_rebuild_structural(conn, spec):
         return False
+    _detach_index(conn, spec, "structural repair needed; the index is rebuilt in the background", now=now)
+    return True
+
+
+def _detach_index(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, detail: str, *, now: float) -> None:
     # Only the triggers that write the damaged FTS table. A trigger that
     # maintains the content table itself (msg_search_content_default fills
     # a NULL search_content) must keep firing through the deferral window,
     # or rows ingested then keep a NULL search_content (C5 #49, PR #1023).
-    _drop_fts_triggers(conn, [sql for sql in spec.trigger_sqls if spec.table_name.lower() in sql.lower()])
+    _drop_fts_triggers(conn, index_writers(spec))
     # Search reads the table itself while this flag stands: the index misses every row saved from here on.
-    _record_integrity_failed(conn, spec, detail="structural repair needed; the index is rebuilt in the background",
-                             now=now)
-    return True
+    _record_integrity_failed(conn, spec, detail=detail, now=now)
 
 
 def _mark_structural_rebuild_pending(

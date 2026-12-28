@@ -68,6 +68,9 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     fts_index.py, whose `_drop_fts_table` also copes with a missing `_data` table. command.py repairs, and maintenance.py backs up,
     on a connection of its own. sqlite_util.py `GuardedConnection._call` runs a statement again that another
     connection's schema change made fail.
+    While an index is replaced its triggers are off and its `fts_integrity_failed` flag is set, so search reads the
+    table: dag.py `search` now honours the flag too, and store.py `_search_like` reads `search_content` when
+    encryption is on.
     Canary: tests/context_engine/test_lcm_fts_rebuild_beside.py.
   - A lock, an interrupt or a full disk is no sign of index damage (t_01b29a43): sqlite_util.py
     `says_nothing_about_the_data`, used by fts_index.py, fts_integrity.py and command.py. Same canary.

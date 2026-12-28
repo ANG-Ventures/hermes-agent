@@ -243,6 +243,18 @@ def _drop_fts_triggers(conn: sqlite3.Connection, trigger_sqls: Sequence[str]) ->
             conn.execute(f"DROP TRIGGER IF EXISTS {quote_sql_identifier(trigger_name)}")
 
 
+def index_writers(spec: ExternalContentFtsSpec) -> tuple[str, ...]:
+    """The triggers that write the index. One that fills the content table itself is not among them."""
+    return tuple(sql for sql in spec.trigger_sqls if spec.table_name.lower() in sql.lower())
+
+
+def without_index_writers(spec: ExternalContentFtsSpec) -> ExternalContentFtsSpec:
+    writers = index_writers(spec)
+    return ExternalContentFtsSpec(
+        table_name=spec.table_name, content_table=spec.content_table, content_rowid=spec.content_rowid,
+        indexed_column=spec.indexed_column, trigger_sqls=[sql for sql in spec.trigger_sqls if sql not in writers])
+
+
 def _normalize_trigger_sql(sql: str) -> str:
     """Canonicalize a CREATE TRIGGER statement for content comparison.
 
@@ -257,6 +269,23 @@ def _normalize_trigger_sql(sql: str) -> str:
     text = re.sub(r"(?i)\bIF\s+NOT\s+EXISTS\s+", "", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text.rstrip(";").strip().lower()
+
+
+def _fts_missing_triggers(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+    expected = {
+        trigger_name
+        for trigger_name in (_extract_trigger_name(sql) for sql in spec.trigger_sqls)
+        if trigger_name
+    }
+    if not expected:
+        return False
+    placeholders = ",".join("?" for _ in expected)
+    rows = conn.execute(
+        f"SELECT name FROM sqlite_master WHERE type='trigger' AND name IN ({placeholders})",
+        tuple(sorted(expected)),
+    ).fetchall()
+    existing = {str(row[0]) for row in rows if row and row[0]}
+    return bool(expected - existing)
 
 
 def _fts_stale_triggers(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:

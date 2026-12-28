@@ -30,8 +30,10 @@ from .fts_index import (
     _database_path_for_connection,
     _drop_fts_table,
     _drop_fts_triggers,
+    _extract_trigger_name,
     get_existing_table_names,
     get_fts_shadow_table_names,
+    index_writers,
     quote_sql_identifier,
 )
 from .sqlite_util import _is_sqlite_locked_error, says_nothing_about_the_data
@@ -185,6 +187,8 @@ def _start(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> int | None
     """Create the new index unless there is one to go on with. Returns the index that it will replace."""
     if rebuild_was_started(conn, spec):
         return _live_index(conn, spec)
+    if _cursor(conn, spec) is None:  # made in one transaction with the new index, so nothing here is a rebuild's
+        _refuse_taken_names(conn, spec)
     _forget(conn, spec)
     rowid, table = quote_sql_identifier(spec.content_rowid), quote_sql_identifier(spec.content_table)
     conn.execute(f"CREATE VIRTUAL TABLE {quote_sql_identifier(_side(spec))} USING fts5("
@@ -194,6 +198,16 @@ def _start(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> int | None
     _put(conn, _cursor_key(spec), conn.execute(f"SELECT COALESCE(MIN({rowid}), 1) - 1 FROM {table}").fetchone()[0])
     _put(conn, _stamp_key(spec), time.time())
     return _live_index(conn, spec)
+
+
+def _refuse_taken_names(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
+    names = [_side(spec), *get_fts_shadow_table_names(_side(spec)), *map(_extract_trigger_name, _side_triggers(spec))]
+    taken = [row[0] for row in conn.execute(
+        f"SELECT name FROM sqlite_master WHERE name COLLATE NOCASE IN ({','.join('?' * len(names))})", names)]
+    if taken:
+        raise sqlite3.OperationalError(
+            f"cannot rebuild '{spec.table_name}': the database has something else named {', '.join(sorted(taken))}, "
+            "which the rebuild needs; rename or remove it first")
 
 
 def _index_next_rows(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, replaced: Callable[[], None]) -> bool:
@@ -223,16 +237,11 @@ def _index_next_rows(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, rep
 
 def _swap(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
     _drop_fts_triggers(conn, _side_triggers(spec))
-    _drop_live_triggers(conn, spec)
+    _drop_fts_triggers(conn, index_writers(spec))
     _retire(conn, spec, spec.table_name)
     conn.execute(f"ALTER TABLE {quote_sql_identifier(_side(spec))} RENAME TO {quote_sql_identifier(spec.table_name)}")
     conn.execute("DELETE FROM metadata WHERE key = ?", (_cursor_key(spec),))
     _put(conn, _stamp_key(spec), time.time())
-
-
-def _drop_live_triggers(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
-    """Only those that write the index: one that fills the content table itself has to go on."""
-    _drop_fts_triggers(conn, [sql for sql in spec.trigger_sqls if spec.table_name.lower() in sql.lower()])
 
 
 def _forget(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:

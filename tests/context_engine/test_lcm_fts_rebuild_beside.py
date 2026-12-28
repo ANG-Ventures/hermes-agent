@@ -15,6 +15,7 @@ from plugins.context_engine.lcm import command, fts_integrity, fts_rebuild, main
 from plugins.context_engine.lcm import db_bootstrap as B
 from plugins.context_engine.lcm.command import handle_lcm_command
 from plugins.context_engine.lcm.config import LCMConfig
+from plugins.context_engine.lcm.dag import SummaryDAG, SummaryNode, build_nodes_fts_spec
 from plugins.context_engine.lcm.engine import LCMEngine
 from plugins.context_engine.lcm.sqlite_util import GuardedConnection
 from plugins.context_engine.lcm.store import MessageStore, build_message_fts_spec
@@ -248,15 +249,14 @@ def test_an_outdated_trigger_does_not_refuse_saves_during_the_rebuild(db, monkey
     _assert_sound(db)
 
 
-@pytest.mark.parametrize("damage, live_index_is_kept_current", [
-    ("DROP TRIGGER msg_fts_insert; CREATE TRIGGER msg_fts_insert AFTER INSERT ON messages BEGIN "
-     "INSERT INTO messages_fts(rowid, content) VALUES (new.store_id, new.content); END", True),
+@pytest.mark.parametrize("damage", [
+    "DROP TRIGGER msg_fts_insert; CREATE TRIGGER msg_fts_insert AFTER INSERT ON messages BEGIN "
+    "INSERT INTO messages_fts(rowid, content) VALUES (new.store_id, new.content); END",
     # Still answers a MATCH, so only the flag keeps search from trusting it.
-    ("DROP TABLE messages_fts; CREATE VIRTUAL TABLE messages_fts USING fts5(content, content='messages', "
-     "content_rowid='store_id'); INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", False),
+    "DROP TABLE messages_fts; CREATE VIRTUAL TABLE messages_fts USING fts5(content, content='messages', "
+    "content_rowid='store_id'); INSERT INTO messages_fts(messages_fts) VALUES('rebuild')",
 ])
-def test_search_finds_what_is_saved_during_and_after_a_rebuild_that_is_given_up(
-        db, monkeypatch, damage, live_index_is_kept_current):
+def test_search_finds_what_is_saved_during_and_after_a_rebuild_that_is_given_up(db, monkeypatch, damage):
     store = _store(db)
     _lose_a_row(store._conn)
     store._conn.executescript(damage)
@@ -278,8 +278,136 @@ def test_search_finds_what_is_saved_during_and_after_a_rebuild_that_is_given_up(
     store.append("s", {"role": "user", "content": "zebra after the disk was full"})
     assert found == [0, 1]  # each search runs before that batch's own row is committed
     assert len(store.search("zebra")) == 3
-    assert (B.load_integrity_failed(store._conn, SPEC) is None) == live_index_is_kept_current
+    assert B.load_integrity_failed(store._conn, SPEC)
     store.close()
+
+
+def _give_up_at_batch(monkeypatch, number, before=lambda: None):
+    """The disk is full at that batch; *before* runs ahead of each earlier one."""
+    real, seen = fts_rebuild._index_next_rows, []
+
+    def next_rows(*args):
+        seen.append(1)
+        if len(seen) == number:
+            full = sqlite3.OperationalError("database or disk is full")
+            full.sqlite_errorcode = sqlite3.SQLITE_FULL
+            raise full
+        args[0].commit()  # let the other connection write
+        before()
+        args[0].execute("BEGIN IMMEDIATE")
+        return real(*args)
+
+    monkeypatch.setattr(fts_rebuild, "_index_next_rows", next_rows)
+
+
+def test_a_drifted_index_refuses_no_delete_and_hides_no_message_until_it_is_replaced(db, monkeypatch):
+    store = _store(db)
+    store._conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('delete-all')")  # valid, but without its rows
+    store._conn.commit()
+    deleted = []
+
+    def delete_and_start_an_engine():
+        with closing(sqlite3.connect(db, timeout=0)) as other:
+            deleted.append(other.execute("DELETE FROM messages WHERE store_id = (SELECT max(store_id) FROM messages)")
+                           .rowcount)
+            other.commit()
+        MessageStore(db).close()  # must not put the triggers back
+        assert len(store.search("common", limit=100)) == ROWS - len(deleted)
+
+    with monkeypatch.context() as during:
+        _give_up_at_batch(during, 4, delete_and_start_an_engine)
+        with pytest.raises(sqlite3.OperationalError, match="full"):
+            B.repair_external_content_fts(store._conn, SPEC)
+    delete_and_start_an_engine()
+    assert deleted == [1] * 4
+    assert B.repair_external_content_fts(store._conn, SPEC)["rebuilt"] is True
+    assert B.load_integrity_failed(store._conn, SPEC) is None
+    _assert_sound(db)
+
+
+@pytest.mark.parametrize("status", ["pass", "fail"])
+def test_a_check_that_ends_during_a_rebuild_does_not_vouch_for_the_detached_index(db, monkeypatch, status):
+    store = _store(db)
+    _lose_a_row(store._conn)
+    _give_up_at_batch(monkeypatch, 1)
+    with pytest.raises(sqlite3.OperationalError, match="full"):
+        B.repair_external_content_fts(store._conn, SPEC)
+    flag = B.load_integrity_failed(store._conn, SPEC)
+    B._record_scan_result(store._conn, SPEC, {"status": status, "detail": "seen before"},
+                          started_at=1.0, stamp=1.0, parity=False)
+    assert flag and B.load_integrity_failed(store._conn, SPEC) == flag
+
+
+def test_summary_search_finds_what_is_saved_while_its_index_is_damaged(db, monkeypatch):
+    spec = build_nodes_fts_spec()
+    dag = SummaryDAG(db)
+    for n in range(ROWS):
+        dag.add_node(SummaryNode(session_id="s", summary=f"summary{n}", source_ids=[n]))
+    dag._conn.executescript(
+        "DROP TABLE nodes_fts; CREATE VIRTUAL TABLE nodes_fts USING fts5(session_id, content='summary_nodes', "
+        "content_rowid='node_id'); INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')")
+    found = []
+
+    def save_and_search():
+        dag.add_node(SummaryNode(session_id="s", summary=f"zebraneedle {len(found)}", source_ids=[1]))
+        found.append(len(dag.search("zebraneedle")))
+
+    with closing(B._open_background_connection(str(db))) as conn, monkeypatch.context() as during:
+        _give_up_at_batch(during, 3, save_and_search)
+        with pytest.raises(sqlite3.OperationalError, match="full"):
+            B.repair_external_content_fts(conn, spec)
+        save_and_search()
+    assert found == [1, 2, 3]
+    with closing(B._open_background_connection(str(db))) as conn:
+        assert B.repair_external_content_fts(conn, spec)["rebuilt"] is True
+        assert not B.integrity_flagged(conn, spec)
+    assert len(dag.search("zebraneedle")) == 3
+    dag.close()
+
+
+@pytest.mark.parametrize("sort", [None, "recency", "relevance", "hybrid"])
+def test_search_of_an_encrypted_store_finds_messages_while_its_index_is_damaged(db, monkeypatch, sort):
+    pytest.importorskip("cryptography")
+    store = MessageStore(db, ingest_protection_config=LCMConfig(database_path=str(db), encryption_enabled=True))
+    texts = [f"word{n} common" for n in range(ROWS)] + ["zebraneedle once", "zebraneedle zebraneedle, a phrase here"]
+    store.append_batch("s", [{"role": "user", "content": text} for text in texts])
+    assert store._conn.execute("SELECT count(*) FROM messages WHERE content LIKE '%zebraneedle%'").fetchone()[0] == 0
+    store._conn.execute("DROP TABLE messages_fts_docsize")
+    store._conn.commit()
+    _give_up_at_batch(monkeypatch, 2)
+    with pytest.raises(sqlite3.OperationalError, match="full"):
+        B.repair_external_content_fts(store._conn, SPEC)
+    hits = store.search("zebraneedle", sort=sort)
+    assert sorted(hit["content"] for hit in hits) == sorted(texts[-2:])
+    assert all("zebraneedle" in hit["snippet"] for hit in hits)
+    assert [hit["content"] for hit in store.search('"a phrase here"', sort=sort)] == texts[-1:]
+    if sort == "relevance":  # the SQL order decides which rows get past the candidate limit
+        assert hits[0]["content"] == texts[-1]
+    store.close()
+
+
+@pytest.mark.parametrize("taken", [
+    "CREATE TABLE messages_fts_rebuild(x)",
+    "CREATE TABLE Messages_FTS_Rebuild_data(x)",
+    "CREATE VIEW messages_fts_rebuild AS SELECT 1 AS x",
+    "CREATE TRIGGER messages_fts_rebuild_insert AFTER INSERT ON messages BEGIN SELECT 1; END",
+])
+def test_a_rebuild_does_not_start_over_something_that_has_one_of_its_names(db, taken):
+    store = _store(db)
+    _lose_a_row(store._conn)
+    store._conn.execute(taken)
+    if taken.startswith("CREATE TABLE"):
+        store._conn.execute(f"INSERT INTO {taken.split()[2][:-3]} VALUES('mine')")
+    store._conn.commit()
+    names = "SELECT name, sql FROM sqlite_master WHERE name LIKE 'messages_fts_rebuild%'"
+    before = store._conn.execute(names).fetchall()
+    with pytest.raises(sqlite3.OperationalError, match="(?i)something else named messages_fts_rebuild"):
+        B.repair_external_content_fts(store._conn, SPEC)
+    assert store._conn.execute(names).fetchall() == before
+    if taken.startswith("CREATE TABLE"):
+        assert store._conn.execute(f"SELECT x FROM {taken.split()[2][:-3]}").fetchall() == [("mine",)]
+    store.append("s", {"role": "user", "content": "zebra"})
+    assert len(store.search("zebra")) == 1
 
 
 @pytest.mark.parametrize("save", ["append", "append_batch"])
