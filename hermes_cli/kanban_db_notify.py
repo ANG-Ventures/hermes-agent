@@ -637,7 +637,6 @@ def add_notify_sub(
                 task_id,
             ),
         )
-        # Who the row names decides its conversation (_sub_conversation): a hole filled below empties that column too.
         if chat_type:
             # Explicit chat_type is last-write-wins on re-subscribe.
             conn.execute(
@@ -1329,7 +1328,8 @@ def rehome_card(
 # --- the home of a card (ontology D3, slice D3-09; switch ``records.card_homes``) -----------------------------------
 # ``tasks.session_id`` names the session that owned the card last, and a session ends at the next ``/new``. The home
 # columns name the chat. A write of ``session_id`` empties them in its own transaction, whatever the switch says, and
-# the conversations of the card's subscriptions with them (:func:`home_changed`), so none describes an earlier home.
+# the conversations of the card's subscriptions with them (:func:`home_changed`), so none describes an earlier home. A
+# write that fills in who a subscription names empties its conversation too, for the same reason.
 # :func:`record_home` fills them after the commit: no other writer waits for the conversation store, and a store that
 # cannot be read costs the card nothing but the columns. A home that is recorded stays: a session that another chat
 # resumes later does not take its cards along, and a child that inherits the session inherits the recorded chat.
