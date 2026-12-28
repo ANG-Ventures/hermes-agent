@@ -92,20 +92,26 @@ def profile_flagship_allowance(
 def flagship_model_match(
     model: Optional[str],
     config: Optional[Mapping[str, Any]] = None,
+    provider: Optional[str] = None,
 ) -> Optional[str]:
-    """Return the banned substring matched by ``model``, if any.
+    """Return the banned substring matched by ``model``, else ``"tier: flagship"`` when its registry
+    row says so, else ``None``.
 
     A slot name (``opus``) is also matched as the id it resolves to, so a slot pin cannot step
-    around the ban."""
+    around the ban. A list the operator configured is the whole ban: the tier then adds nothing.
+    The tier is read for the id ``provider`` would send; without one, for what any provider would."""
     folded = (model or "").casefold()
     if not folded:
         return None
-    from hermes_cli.model_registry import slot_resolve
-    names = (folded, str(slot_resolve(model)[0] or "").casefold())
-    return next(
-        (part for part in banned_worker_model_substrings(config) if any(part in n for n in names)),
-        None,
-    )
+    from hermes_cli.model_registry import registry_tier, slot_resolve
+    resolved = slot_resolve(model)[0]
+    names = (folded, str(resolved or "").casefold())
+    banned = banned_worker_model_substrings(config)
+    word = next((part for part in banned if any(part in n for n in names)), None)
+    # Identity, not equality: the constant itself comes back only when no list is configured.
+    if word or banned is not FLAGSHIP_MODEL_SUBSTRINGS:
+        return word
+    return "tier: flagship" if registry_tier(resolved, provider) == "flagship" else None
 
 
 def flagship_model_error(model: str) -> str:
@@ -829,8 +835,8 @@ def is_firepower_model(
         return False
     if flagship_model_match(model, config):
         return True
-    canonical_model, _ = canonical_model_pair(model)
-    return bool(flagship_model_match(canonical_model, config))
+    canonical_model, provider = canonical_model_pair(model)
+    return bool(flagship_model_match(canonical_model, config, provider))
 
 
 def route_kind(route: Optional[str]) -> str:
