@@ -353,7 +353,7 @@ def fetch_ai_gateway_pricing(timeout: float = 8.0, *, force_refresh: bool = Fals
         if cached is not None:
             return cached
 
-    payload = _get_json(f"{cache_key}/models", {"Accept": "application/json"}, timeout, opener=urllib.request.urlopen)
+    payload = _get_json(f"{cache_key}/models", {"Accept": "application/json"}, timeout, opener=urllib.request.urlopen)  # lane-door: ok -- a public catalog, no key
     if payload is None:
         return _cache_catalog(cache_key, {})
 

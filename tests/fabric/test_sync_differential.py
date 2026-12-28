@@ -141,7 +141,7 @@ class Run:
         paths = [Path(os.path.relpath(home.home)) if respelled else home.home for home in self.homes]
         self.sources = [_source(path) for path in paths]
         self.loop = SyncLoop(self.sources, self.state, self.send, self.lease, clock=lambda: self.now,
-                             chunk_bytes=self.chunk)
+                             chunk_bytes=self.chunk, answers=self.answers)
         self.unasked, self.running = False, True
 
     def stop(self):
@@ -151,6 +151,16 @@ class Run:
 
     def lease(self, session):
         return _granted("ci-box", 3)(session) if session in self.moved else self.leases(session)
+
+    def answers(self):
+        """The loop's ask whether a receiver that gave no answer answers again, through ``send`` as its pushes go."""
+        try:
+            self.send("position", {"session_id": ""}, 0)
+        except urllib.error.HTTPError:
+            return True
+        except OSError:
+            return False
+        return True
 
     def send(self, name, args, size):
         args = json.loads(json.dumps(args))

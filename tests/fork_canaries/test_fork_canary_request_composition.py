@@ -68,7 +68,6 @@ async def test_compress_reply_counts_the_live_system_prompt_and_tools(monkeypatc
     runner.session_store.load_transcript.return_value = history
     runner._session_db = None
     runner._session_model_overrides = {}
-    runner._rehydrate_session_model_override = lambda *a, **k: None
     resident = SimpleNamespace(
         _cached_system_prompt="S" * 80_000,
         tools=[{"type": "function", "function": {"name": "t", "description": "D" * 40_000, "parameters": {}}}])

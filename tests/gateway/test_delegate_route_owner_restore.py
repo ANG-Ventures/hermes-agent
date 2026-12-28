@@ -95,7 +95,7 @@ def test_taken_over_route_returns_to_its_chat_session(tmp_path, request, case, c
         else:
             # The same route entry, retargeted: the chat keeps its model override and /yolo.
             assert routed.session_id == chat
-            assert (routed.model_override, routed.yolo) == (override, True)
+            assert (store.get_model_override(key), routed.yolo) == (override, True)
             assert db.sessions.get(chat).ended_at is None
         child_after = db.sessions.get(child)
         if case != "suspended":  # a suspension ends the route's session, the child's here (main's reset)
@@ -255,4 +255,4 @@ def test_failed_cold_load_reopen_keeps_settings_changed_while_it_ran(tmp_path, r
         assert store.peek_session_id(key) == child
         assert (store.get_model_override(key), store._entries[key].yolo) == (override, True)
         routed = store.get_or_create_session(source)
-        assert (routed.session_id, routed.model_override, routed.yolo) == (chat, override, True)
+        assert (routed.session_id, store.get_model_override(key), routed.yolo) == (chat, override, True)

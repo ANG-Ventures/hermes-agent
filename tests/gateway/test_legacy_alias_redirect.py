@@ -79,16 +79,19 @@ def test_startup_replay_lands_in_canonical_session_despite_loaded_alias(tmp_path
         assert set(store._routing_persistence.routing.load_routing_entries(routing_scope=store._routing_scope())) == {GROUP}
 
 
+PIN = {"model": "pinned", "provider": "openrouter"}  # on the route, as an older version wrote it
+
+
 def test_lone_alias_is_rekeyed_and_keeps_its_transcript(tmp_path, caplog):
     now = datetime.now()
     stale = SessionEntry(session_key=CHANNEL, session_id="only", created_at=now, updated_at=now,
-                         origin=_source("channel"), model_override={"model": "pinned", "provider": "openrouter"})
-    store = _seed(tmp_path, {CHANNEL: stale.to_dict()}, "json")
+                         origin=_source("channel"))
+    store = _seed(tmp_path, {CHANNEL: {**stale.to_dict(), "model_override": PIN}}, "json")
     with caplog.at_level("WARNING"):
         entry = store.get_or_create_session(_source())
     assert entry.session_key == GROUP and entry.session_id == "only"
     assert entry.origin.chat_type == "group"
-    assert entry.model_override == {"model": "pinned", "provider": "openrouter"}
+    assert store.get_model_override(GROUP) == PIN
     assert store.entry_for(CHANNEL) is None
     assert any("rekeyed session only" in r.message for r in caplog.records)
 
@@ -96,13 +99,13 @@ def test_lone_alias_is_rekeyed_and_keeps_its_transcript(tmp_path, caplog):
 def test_newest_alias_transcript_wins_and_older_pin_survives(tmp_path):
     now = datetime.now()
     older = SessionEntry(session_key=GROUP, session_id="older", created_at=now, updated_at=now,
-                         origin=_source(), model_override={"model": "pinned", "provider": "openrouter"})
+                         origin=_source())
     newer = SessionEntry(session_key=CHANNEL, session_id="newer", created_at=now,
                          updated_at=now + timedelta(seconds=1), origin=_source("channel"))
-    store = _seed(tmp_path, {GROUP: older.to_dict(), CHANNEL: newer.to_dict()}, "json")
+    store = _seed(tmp_path, {GROUP: {**older.to_dict(), "model_override": PIN}, CHANNEL: newer.to_dict()}, "json")
     entry = store.get_or_create_session(_source())
     assert entry.session_id == "newer"
-    assert entry.model_override == {"model": "pinned", "provider": "openrouter"}
+    assert store.get_model_override(GROUP) == PIN
 
 
 def test_dropbox_resume_on_alias_key_marks_canonical_session(tmp_path, caplog):

@@ -627,6 +627,19 @@ cron:
 
 One-shot jobs, jobs with a finite `repeat` count (the interrupted run may be their last), and jobs whose failure lane is `local` are not rerouted.
 
+When a job runs on a fallback model instead of its own, the scheduler sends an
+alert (once per job, model switch and day). Set where those alerts go, with the
+same values as a job's `deliver` (except `inbox`):
+
+```yaml
+cron:
+  fallback_alert_deliver: "telegram"  # default: "" (built-in Discord channels)
+```
+
+`hermes cron edit <job_id> --fallback-alert-deliver <target>` sets it for one job
+and wins over the config; `''` clears it and `local` turns the alert off. If the
+target reaches nobody, the alert goes to the agent's home channel instead.
+
 ### Automatic re-runs when the model was unreachable
 
 A recurring job whose run fails with a transient network or DNS error before

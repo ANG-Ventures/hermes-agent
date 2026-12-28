@@ -724,12 +724,6 @@ def _expect_sid(key, sid=None):
     return check
 
 
-def _expect_override(rows, store):
-    key = _telegram_entry("1", "sid-old").session_key
-    assert store._entries[key].model_override["model"] == "m2"
-    assert json.loads(rows[key])["model_override"]["model"] == "m2"
-
-
 def _expect_rekeyed(rows, store):
     old = _telegram_entry("1", "sid-old").session_key
     new = old.replace("agent:main:", "agent:renamed:")
@@ -765,8 +759,6 @@ _ROUTE_MUTATIONS = {
         expected_session_id="sid-old"), _expect_sid(_KEY, "sid-restored")),
     "adopt_compression_child": (lambda s: s.adopt_compression_child(_KEY, "sid-old", "sid-child"),
                                 _expect_sid(_KEY, "sid-child")),
-    "set_model_override": (lambda s: s.set_model_override(_KEY, {"model": "m2", "provider": "openai"}),
-                           _expect_override),
     "prune_old_entries": (lambda s: (_idle_since(s, days=30), s.prune_old_entries(7)), _expect_gone(_KEY)),
     "advance_compression_session": (lambda s: s.advance_compression_session(_KEY, "sid-old", "sid-child"),
                                     _expect_sid(_KEY, "sid-child")),

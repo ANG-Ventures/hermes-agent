@@ -490,6 +490,9 @@ def _hermes_codex_gpt55_autoraise_with_source(default: bool) -> tuple[bool, str]
 REPLAY_IDENTITY_MODES = ("content", "shadow", "uid")
 
 
+_LAUNCH_DATABASE_PATH = "env:LCM_DATABASE_PATH"  # config_sources["database_path"]
+
+
 def _replay_identity_setting(default: str) -> str:
     """``lcm.replay_identity`` (env LCM_REPLAY_IDENTITY wins); an unknown value means ``content``."""
     value = _parse_str_env("LCM_REPLAY_IDENTITY", _hermes_lcm_value("replay_identity"))
@@ -880,7 +883,8 @@ class LCMConfig:
     expansion_timeout_ms: int = 120_000
 
     # -- Storage ---
-    database_path: str = ""       # empty = HERMES_HOME/lcm.db; LCM_DATABASE_PATH may override
+    # empty = HERMES_HOME/lcm.db; LCM_DATABASE_PATH may override it, for the launch profile only (database_path_for)
+    database_path: str = ""
     # How a replayed row is matched to its stored copy: content (compare text) | shadow (compare text, log where the
     # ids disagree as record_mismatch) | uid (the host's message_uid). Fork-only. lcm.replay_identity /
     # LCM_REPLAY_IDENTITY.
@@ -1077,6 +1081,16 @@ class LCMConfig:
     config_sources: dict[str, str] = field(default_factory=dict)
     config_source_warnings: list[str] = field(default_factory=list)
     ignored_config_yaml_lcm_keys: list[str] = field(default_factory=list)
+
+    def database_path_for(self, hermes_home: str) -> str:
+        """``database_path`` for an engine of this home; empty means ``<hermes_home>/lcm.db``. LCM_DATABASE_PATH is the
+        launch profile's, so an engine of another profile in the same process stays out of that file."""
+        if self.config_sources.get("database_path") != _LAUNCH_DATABASE_PATH or not hermes_home:
+            return self.database_path
+        from hermes_constants import get_routing_process_hermes_home, hermes_home_key
+
+        own = hermes_home_key(hermes_home) == hermes_home_key(get_routing_process_hermes_home())
+        return self.database_path if own else ""
 
     @classmethod
     def from_env(cls) -> "LCMConfig":
@@ -1291,6 +1305,8 @@ class LCMConfig:
         )
 
         c.replay_identity = _replay_identity_setting(c.replay_identity)
+        if c.database_path:
+            _record("database_path", _LAUNCH_DATABASE_PATH)
 
         c.config_sources = config_sources
         c.config_source_warnings = config_source_warnings

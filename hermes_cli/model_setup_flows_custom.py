@@ -290,6 +290,12 @@ def _discover_named_custom_models(provider_info: dict, api_key: str, configured_
     name, base_url = provider_info["name"], provider_info["base_url"]
     api_mode = provider_info.get("api_mode", "")
     provider_key = (provider_info.get("provider_key") or "").strip()
+    from agent.fork_ext.relay_headers import LoopbackLaneRefused, require_loopback_lane
+    try:
+        require_loopback_lane(base_url, provider_key or name)
+    except LoopbackLaneRefused as exc:
+        print(f"  {exc}")
+        return configured_models, False
     print("Fetching available models...")
     fetch_kwargs = {"timeout": 8.0}
     if api_mode:

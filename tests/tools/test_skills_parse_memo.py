@@ -4,6 +4,7 @@ import os
 
 import pytest
 
+from agent import skills_refresh
 from tools import skills_tool as st
 
 
@@ -14,6 +15,7 @@ def skills_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(skills.parent))
     monkeypatch.setattr(st, "SKILLS_DIR", skills)
     st.clear_skills_cache()
+    skills_refresh.clear()  # no background pass over an earlier test's folders reads files meanwhile
     yield skills
     st.clear_skills_cache()
 

@@ -39,11 +39,12 @@ def _validate(base_url, provider="claude-alr"):
     return result, seen
 
 
-@pytest.mark.parametrize("base_url", ["http://127.0.0.1:18810/anthropic",
-                                      "http://192.168.1.216:18813/anthropic",
-                                      "http://studio:18810/anthropic"])
-def test_loopback_and_lan_relays_get_15s(base_url):
-    _result, seen = _validate(base_url)
+# On the LAN: a pinned lane. A pooled one (claude-alr) is refused off this machine (t_8a7e6c81).
+@pytest.mark.parametrize("base_url,provider", [("http://127.0.0.1:18810/anthropic", "claude-alr"),
+                                               ("http://192.168.1.216:18813/anthropic", "claude-apx-3"),
+                                               ("http://studio:18810/anthropic", "claude-apx-3")])
+def test_loopback_and_lan_relays_get_15s(base_url, provider):
+    _result, seen = _validate(base_url, provider)
     assert seen and {t for _u, t in seen} == {15.0}
 
 

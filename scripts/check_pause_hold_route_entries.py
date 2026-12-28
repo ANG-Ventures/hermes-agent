@@ -58,6 +58,8 @@ SITES: Dict[Key, Tuple[Optional[str], ...]] = {
     ("hermes_cli/kanban_create_placement.py", "preview_line", "_route_row"): ("held=held",),
     # its no-plan branch mirrors the dispatcher's: origin_route only for a row not in held
     ("hermes_cli/kanban_create_placement.py", "_unplanned_route", "origin_route"): ("held",),
+    # the review pre-filter's dry-run ask (t_283965b0): decide() first, a held or pinned review is not asked about
+    ("hermes_cli/kanban_loop_host.py", "origin_bound", "origin_route"): ("held",),
 }
 
 
@@ -203,18 +205,26 @@ def _unplanned_route(conn, row, held):
     if row["origin_host"] and row["id"] not in held:
         return origin_route(conn, row)
 '''
+_FIX_LOOP = '''
+def origin_bound(conn, row, plan, caps, cache):
+    held = decide(row["origin_host"], row["id"], cache)
+    if held:
+        return True
+    return origin_route(conn, row) is not None
+'''
 
 
 def _selftest() -> int:
     import tempfile
 
-    def run(dispatch: str, preview: str = _FIX_PREVIEW) -> List[str]:
+    def run(dispatch: str, preview: str = _FIX_PREVIEW, loop: str = _FIX_LOOP) -> List[str]:
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             (root / SCAN).mkdir()
             (root / SCAN / "kanban_db_dispatch.py").write_text(dispatch, encoding="utf-8")
             (root / SCAN / "kanban_continuation.py").write_text(_FIX_CONT, encoding="utf-8")
             (root / SCAN / "kanban_create_placement.py").write_text(preview, encoding="utf-8")
+            (root / SCAN / "kanban_loop_host.py").write_text(loop, encoding="utf-8")
             return check(root)
 
     cases = {
@@ -237,6 +247,9 @@ def _selftest() -> int:
         # t_0a5740f3: the create preview routes one card; it must hand the held set through too
         "preview drops held=": ((_FIX_OK, _FIX_PREVIEW.replace("plan, held=held)", "plan)")), 1),
         "preview no-plan origin unguarded": ((_FIX_OK, _FIX_PREVIEW.replace(' and row["id"] not in held', "")), 1),
+        # t_283965b0: the review pre-filter's ask must come after the hold's early exit
+        "pre-filter asks before the hold": ((_FIX_OK, _FIX_PREVIEW, _FIX_LOOP.replace(
+            "    if held:\n        return True\n", "")), 1),
     }
     bad = 0
     for name, (src, want) in cases.items():

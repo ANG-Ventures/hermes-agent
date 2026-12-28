@@ -1313,7 +1313,8 @@ class TestGatewayRoutingTable:
         store = SessionStore(sessions_dir=tmp_path, config=config)
         entry = store.get_or_create_session(self._source())
         entry.suspended = True
-        store.set_model_override(entry.session_key, {"model": "test-model"})
+        store.set_model_override(entry.session_key, {"model": "test-model", "provider": "test-provider"})
+        store.persist()
 
         # Kill the JSON mirror entirely — the DB routing table must carry
         # the complete entry, not just the key mapping.
@@ -1326,7 +1327,7 @@ class TestGatewayRoutingTable:
         assert rehydrated.session_id == entry.session_id
         assert rehydrated.display_name == "Alice"
         assert rehydrated.suspended is True
-        assert rehydrated.model_override == {"model": "test-model"}
+        assert restarted.get_model_override(entry.session_key) == {"model": "test-model", "provider": "test-provider"}
         restarted.close_all_db_handles()
 
 

@@ -63,8 +63,8 @@ def resolve_env_or_cfg(env_name: str, cfg_value: Any) -> str:
 
 
 # Process-scoped random fallback signing keys keyed by normalized Hermes home. Held here rather
-# than inside a provider module because ``discover_plugins(force=True)`` evicts and re-executes
-# ``hermes_plugins.<slug>`` on every forced re-discovery, which would wipe module-level globals.
+# than on a provider because ``discover_plugins(force=True)`` keeps a bundled module but runs its
+# ``register()`` again, which builds a new provider that must accept the old one's sessions.
 _PROCESS_FALLBACK_SECRETS: dict[str, bytes] = {}
 _PROCESS_FALLBACK_SECRETS_LOCK = threading.Lock()
 

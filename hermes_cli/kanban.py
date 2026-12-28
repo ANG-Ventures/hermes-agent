@@ -4352,10 +4352,10 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
             if reason:
                 _run_id, _sess_ref = safe_comment_provenance(tid)
                 comment = (author, f"UNBLOCK: {reason}", _run_id, _sess_ref)
-            expect = {k: getattr(args, k, None) for k in ("expect_block_event", "expect_last_comment")}
+            expect = {k: getattr(args, k, None) for k in ("expect_block_event", "expect_last_comment", "start_beside")}
             if not kb.SqliteRecordStore(conn).unblock_task(tid, comment=comment, **expect):
                 failed.append(tid)
-                why = ("blocking state changed since the caller read it"
+                why = ("blocking state changed since the caller read it, or its block does not ask about that run"
                        if any(v is not None for v in expect.values()) else "not blocked/scheduled?")
                 print(f"cannot unblock {tid} ({why})", file=sys.stderr)
             else:
@@ -6224,7 +6224,7 @@ def _cmd_linear_release(args: argparse.Namespace) -> int:
             print(f"released {card}: the agent's text stands; the next flush sends it over Linear's")
             return 0
         print(f"released {card}: the person's text in Linear stands and is now the card's")
-        out = lo.flush_cards(conn, [card], tr, enrollment_id=capture.enrollment_id, recertify=True)[card]
+        out = lo.flush_cards(conn, [card], tr, enrollment_id=capture.enrollment_id, yields=True)[card]
         print(f"flush: {out.status} sent={out.sent} confirmed={out.confirmed}"
               + (f" ({out.reason})" if out.reason else ""))
     return 0 if out.status == lo.CONFIRMED else 3

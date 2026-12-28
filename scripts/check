@@ -124,6 +124,7 @@ _GUARDS = {
     "config-writers": ["scripts/check_config_yaml_writers.py"],
     "config-readers": ["scripts/check_config_yaml_readers.py"],
     "dotenv-readers": ["scripts/check_dotenv_readers.py"],
+    "lane-door": ["scripts/check_lane_door.py"],
     "profile-create-entry": ["scripts/check_profile_create_entry.py"],
     "tool-discovery": ["scripts/check_tool_discovery.py"],
     "packaged-imports": ["scripts/check_packaged_imports.py"],
@@ -305,6 +306,7 @@ def _scoped_jobs(names: list[str], base: str | None, head: str | None, root: Pat
         "footguns": scope.footgun_py_files(existing),
         "detached-spawns": scope.detached_spawn_py_files(py),
         "dotenv-readers": scope.dotenv_py_files(py),
+        "lane-door": py,
         "shebangs": existing,
         "ruff": [p for p in existing if p.endswith(scope.RUFF_SUFFIXES)],
         **dict.fromkeys(SCOPED_PY_GUARD_SCRIPTS, py),
@@ -332,7 +334,7 @@ def _scoped_jobs(names: list[str], base: str | None, head: str | None, root: Pat
             argv = [sys.executable, *_GUARDS[name], "--root", str(root), "--", *files]
         elif name == "dotenv-readers":  # reads its argv raw: no "--"
             argv = [sys.executable, _GUARDS[name][0], *files]
-        else:  # footguns and detached-spawns take the files after "--"
+        else:  # footguns, detached-spawns and lane-door take the files after "--"
             argv = [sys.executable, _GUARDS[name][0], "--", *files]
         jobs[name] = _Job(argv, root, env)
     return {n: jobs[n] for n in names if n in jobs}, [n for n in names if n not in jobs]

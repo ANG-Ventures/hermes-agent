@@ -24,6 +24,8 @@ This guard is cheap and catches the whole class at collection time.
 from __future__ import annotations
 
 import ast
+import re
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -72,6 +74,35 @@ def _duplicates_in(body, scope: str, rel: str) -> list[str]:
     return problems
 
 
+# Definitions of one scope share their indentation, so a module can only hold a shadowed one if two ``def`` lines have
+# the same indentation and name. Reading the text for that is far cheaper than parsing all of the 12,000 modules.
+_DEF_LINE = re.compile(r"^([ \t]*)(?:async[ \t]+)?def[ \t]+(\w+)", re.MULTILINE)
+
+
+def _may_shadow(source: str) -> bool:
+    lines = _DEF_LINE.findall(source)
+    return len(set(lines)) < len(lines)
+
+
+def _classes(node: ast.AST):
+    """Every class under *node*. An expression cannot hold one, and expressions are most of a tree."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.ClassDef):
+            yield child
+        if not isinstance(child, ast.expr):
+            yield from _classes(child)
+
+
+def _problems_in(source: str, rel: str) -> list[str]:
+    if not _may_shadow(source):
+        return []
+    tree = ast.parse(source)
+    problems = _duplicates_in(tree.body, "<module>", rel)
+    for node in _classes(tree):
+        problems += _duplicates_in(node.body, node.name, rel)
+    return problems
+
+
 def _test_modules() -> list[Path]:
     return sorted(TESTS_ROOT.rglob("test_*.py"))
 
@@ -80,14 +111,9 @@ def test_no_shadowed_definitions_in_test_modules():
     problems: list[str] = []
     for path in _test_modules():
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            problems += _problems_in(path.read_text(encoding="utf-8"), path.relative_to(REPO_ROOT).as_posix())
         except (SyntaxError, UnicodeDecodeError):  # pragma: no cover
             continue
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        problems += _duplicates_in(tree.body, "<module>", rel)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                problems += _duplicates_in(node.body, node.name, rel)
 
     assert not problems, (
         "A duplicate definition silently deletes the earlier one. Rename or "
@@ -99,10 +125,12 @@ def test_guard_detects_a_known_duplicate_shape():
     """The guard must actually fire, not vacuously pass."""
     src = (
         "def test_a():\n    pass\n\n"
-        "def test_a():\n    pass\n"
+        "async def test_a():\n    pass\n"
     )
-    tree = ast.parse(src)
-    assert _duplicates_in(tree.body, "<module>", "fake.py")
+    assert _problems_in(src, "fake.py")
+    in_a_nested_class = "def outer():\n    if True:\n        class C:\n" + textwrap.indent(src, " " * 12)
+    assert _problems_in(in_a_nested_class, "fake.py")
+    assert not _problems_in("def test_a():\n    pass\n\nclass C:\n    def test_a(self):\n        pass\n", "fake.py")
 
 
 @pytest.mark.parametrize("decorator", ["@property", "@x.setter", "@functools.singledispatch"])

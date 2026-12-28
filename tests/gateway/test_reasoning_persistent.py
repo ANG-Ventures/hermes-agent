@@ -441,7 +441,7 @@ def test_branch_drops_persistent_but_keeps_ordinary_effort(rc, expected):
     child = SimpleNamespace(reasoning_override=None, model_override_identity=None)
     parent = SimpleNamespace(reasoning_override=dict(rc), model_override_identity=None)
     runner = SimpleNamespace(session_store=SimpleNamespace(entry_for=lambda key: child),
-                             _session_state=lambda key: states[key])
+                             _session_state=lambda key: states[key], _pinned_model_choice=lambda key: None)
     GatewaySessionCommandsMixin._branch_inherit_route_overrides(runner, parent, "parent", "child")
     assert child.reasoning_override == expected
     assert states["child"].conversation.reasoning_override == expected

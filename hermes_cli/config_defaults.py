@@ -1769,9 +1769,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # skill_search tool. suggestions: up to 3 optional hints on each user message (never loads).
         "search": {"enabled": False},
         "suggestions": {"enabled": False},
-        # One thread keeps the skill index and hint index current for every turn (agent/skills_refresh.py).
-        # false = each turn walks the skill folders itself, slower. Applies without a restart.
-        "background_refresh": True,
+        # One thread keeps the indexes a turn and skill_view read current; false = walk the folders each time.
+        "background_refresh": True,  # agent/skills_refresh.py; false turns name_index off too
+        "name_index": True,  # tools/skill_name_index.py; both apply without a restart
     },
 
     # Curator — background maintenance of AGENT-CREATED skills (never hub-installed): marks
@@ -2220,10 +2220,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "output_retention": 50,
         # Timeout (seconds) for a no-agent cron script. Env: HERMES_CRON_SCRIPT_TIMEOUT. Keep in
         # sync with cron.scheduler._DEFAULT_SCRIPT_TIMEOUT.
-        # Restart catch-up window (seconds) for one-shot jobs. A one-shot whose
-        # run time fell inside a gateway restart fires late on boot (with a
-        # "fired late by N min" note prepended to its prompt) when it is past
-        # due by at most this much; beyond it the job is removed and a loud
+        # Restart catch-up window (seconds) for one-shot jobs. A one-shot whose run time fell inside a
+        # gateway restart fires late on boot (with a "fired late by N min" note prepended to its
+        # prompt) when it is past due by at most this much; beyond it the job is removed and a loud
         # MISSED notice is delivered. 0 = the old 120s grace only. Default 6h.
         "oneshot_catchup_s": 21600,
         # Cron script runner (`hermes cron runner`, cron/script_runner.py): when true in the
@@ -2258,6 +2257,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # "" = the job's failure lane (failure_deliver, else deliver). Real failures are never
         # rerouted; one-shots, finite repeat.times jobs and failure-lane=local jobs keep their own lane.
         "interrupt_deliver": "",
+        "fallback_alert_deliver": "",  # where "ran on a fallback model" alerts go; "" = built-in; a job's own wins
         "media_send_timeout_seconds": 300,
         # Managed systemd gateway with no user session (containers, no linger): false runs
         # cron jobs as a direct external subprocess (warns once; no cgroup isolation), true

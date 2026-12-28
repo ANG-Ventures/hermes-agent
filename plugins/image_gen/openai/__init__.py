@@ -73,6 +73,13 @@ def _resolve_endpoint() -> tuple[str, str]:
     base_url = (str(cfg.get("base_url") or "").strip().rstrip("/") or named_base
                 or get_secret_str("OPENAI_BASE_URL").strip())
     key_env = str(cfg.get("key_env") or "").strip()
+    if named:   # the entry may be a relay lane, whose key and prompts stay on this machine
+        from agent.fork_ext.lane_door import LoopbackLaneRefused, require_loopback_lane
+        try:
+            require_loopback_lane(base_url, named)
+        except LoopbackLaneRefused as exc:
+            logger.warning("image_gen.openai.provider: %s", exc)
+            return "", ""
     api_key = (get_secret(key_env) if key_env else None) or named_key or get_secret("OPENAI_API_KEY") or ""
     return base_url, api_key
 
@@ -82,15 +89,15 @@ def _build_client(openai: Any, base_url: str, api_key: str) -> Any:
     routes through a macOS system proxy whose ExceptionsList httpx cannot see (#64888). The project
     header is blanked: an ``OPENAI_PROJECT_ID`` set for chat makes ``/images/generations`` 403 on
     projects with a model allow-list, and the key already carries the project (#60748)."""
-    from agent.process_bootstrap import build_keepalive_http_client
+    from agent.fork_ext import lane_door
 
     kwargs: dict[str, Any] = {"api_key": api_key, "default_headers": {"OpenAI-Project": ""}}
     if base_url:
         kwargs["base_url"] = base_url
-    http_client = build_keepalive_http_client(base_url)
+    http_client = lane_door.openai_http_client(base_url)
     if http_client is not None:
         kwargs["http_client"] = http_client
-    return admit_model_client(openai.OpenAI(**kwargs))
+    return admit_model_client(lane_door.sdk_client(openai.OpenAI, **kwargs))
 
 
 def _load_image_bytes(ref: str) -> tuple[bytes, str]:

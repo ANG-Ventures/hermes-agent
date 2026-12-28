@@ -21,6 +21,16 @@ def _state_db_paths(root: Path) -> list[Path]:
     return [root / "state.db", *sorted((root / "profiles").glob("*/state.db"))]
 
 
+def recorded_target(chat) -> Optional[tuple[str, str]]:
+    """Route directly from a recorded conversation, even if its session is shared."""
+    if not chat or chat.platform != "discord":
+        return None
+    for channel in (chat.thread_id, chat.chat_id):
+        if channel and channel.isdigit():
+            return channel, chat.transport_profile or chat.profile
+    return None
+
+
 def session_home_target(session_id: Optional[str], root: Optional[Path] = None) -> Optional[tuple[str, str]]:
     """Return (Discord channel/thread, transport profile), else None.
 
@@ -31,6 +41,18 @@ def session_home_target(session_id: Optional[str], root: Optional[Path] = None) 
     sid = str(session_id or "").strip()
     if not sid:
         return None
+    from hermes_cli import conversations, kanban_db_notify
+
+    if kanban_db_notify.homes_mode() == "on":
+        try:
+            cid = conversations.of_session(sid)
+            if cid:
+                chat = conversations.get(cid)
+                return recorded_target(chat)
+        except conversations.ConversationConflict:
+            return None
+        except conversations.ConversationStoreUnavailable:
+            pass  # use the legacy state.db route
     if root is None:
         from hermes_cli.kanban_db import kanban_home
 

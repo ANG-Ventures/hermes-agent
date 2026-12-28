@@ -59,7 +59,9 @@ async def test_dial_preserves_remote_defaults_and_disables_only_canonical_local_
         assert captured["ping_interval"] is None and captured["ping_timeout"] is None
     else:
         assert "ping_interval" not in captured and "ping_timeout" not in captured
-    assert captured["open_timeout"] == 10 and captured["max_size"] == 12345
+    # A busy local owner gets longer than a remote peer to answer the upgrade.
+    assert (captured["open_timeout"] > 10) if local and not explicit else (captured["open_timeout"] == 10)
+    assert captured["max_size"] == 12345
     assert captured["proxy"] is None
     assert captured["subprotocols"] == (None if explicit else [
         gateway_client.GATEWAY_WS_PROTOCOL, gateway_client.GATEWAY_WS_TICKET_PREFIX + "fixture-ticket",
@@ -146,3 +148,20 @@ async def test_gateway_loop_stall_during_compaction_keeps_the_active_local_turn(
         loop.call_soon_threadsafe(stopped.set)
         await asyncio.to_thread(worker.join, 10)
         assert not worker.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_a_local_owner_too_busy_to_answer_the_upgrade_for_12_seconds_is_waited_for(ticket):
+    """One gateway serving seven profiles: `hermes -p X -z` gave up at 10 s with "Gateway connection failed"."""
+    async def busy(connection, request):
+        await asyncio.sleep(12)
+
+    async def peer(ws):
+        async for _ in ws:
+            pass
+
+    async with serve(peer, "127.0.0.1", 0, process_request=busy, open_timeout=60,
+                     subprotocols=[gateway_client.GATEWAY_WS_PROTOCOL]) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        async with gateway_client.connect_gateway(local_endpoint(f"http://127.0.0.1:{port}")) as client:
+            assert client.websocket.state is State.OPEN

@@ -410,6 +410,7 @@ async def test_status_command_default_route_keeps_runtime_endpoint_and_context_p
         runner = _make_runner(session_entry)
         runner.persistence.aio.sessions.get.return_value = _row(**session_row) if session_row else None
         runner.persistence.aio.usage.recent_route.return_value = _route(**persisted_route) if persisted_route else None
+        runner._status_next_turn_route = lambda *_a: ("", "")  # no next-turn route: the recorded one is the winner
 
         with patch("gateway.run._load_gateway_config", return_value=config), patch(
             "gateway.run._resolve_runtime_agent_kwargs", return_value=runtime

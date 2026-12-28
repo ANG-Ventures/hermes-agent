@@ -427,11 +427,12 @@ def fetch_relay_stage(base_url, key, *, timeout: float = RELAY_STAGE_TIMEOUT_S,
         import urllib.parse
         import urllib.request
         u = urlsplit(str(base_url))
-        if (u.hostname or "").lower() not in _LOOPBACK_HOSTS or u.scheme not in ("http", "https"):
+        if not _is_loopback_literal(u.hostname) or u.scheme not in ("http", "https"):
             return None
         url = urllib.parse.urlunsplit((u.scheme, u.netloc, "/inflight",
                                        urllib.parse.urlencode({"call": key}), ""))
-        with (opener or urllib.request.urlopen)(url, timeout=timeout) as resp:
+        from agent.fork_ext.loopback_transport import loopback_opener
+        with (opener or loopback_opener().open)(url, timeout=timeout) as resp:
             if getattr(resp, "status", 200) != 200:
                 return None
             data = json.loads(resp.read().decode("utf-8"))
@@ -810,6 +811,12 @@ class LoopbackLaneRefused(ValueError):
     endpoint, which no resolution fallback should paper over."""
 
 
+# The name of the route being built or probed, for the code below it that is handed only a URL (the auxiliary HTTP
+# client, the context-window probes, ``/models`` listings), and the origin it dials when the caller knows it. Set by
+# :func:`naming_route`.
+_route_name: ContextVar[tuple[str, str]] = ContextVar("relay_route_name", default=("", ""))
+
+
 def _own_name(name) -> str:
     """The lane or entry ``name`` spells (``custom:claude-bpr`` is claude-bpr), ``""`` for a label that names none."""
     if not isinstance(name, str):
@@ -845,6 +852,29 @@ def _named_route(name) -> tuple[str, str]:
     return _guarded_lane(own) or _guarded_lane(_own_name(key)), origin
 
 
+def current_route_name() -> str:
+    return _route_name.get()[0]
+
+
+def _scoped_name(base_url) -> str:
+    """The surrounding route's name, unless it is a loopback-only lane's and ``base_url`` is another endpoint: a
+    context-window lookup for a lane also reads public catalogs (openrouter.ai), which are not the lane. A missing URL
+    is no other endpoint: the client would fill in one of its own."""
+    name, origin = _route_name.get()
+    return "" if origin and base_url and _relay_origin(base_url) != origin and _named_route(name)[0] else name
+
+
+@contextmanager
+def naming_route(provider, requested_provider=None, base_url=None):
+    """Name the route everything inside belongs to. A bare ``custom`` clears an outer name: it is another route."""
+    token = _route_name.set((_own_name(provider) or _own_name(requested_provider),
+                             _relay_origin(base_url) if base_url else ""))
+    try:
+        yield
+    finally:
+        _route_name.reset(token)
+
+
 def _lane_at(origin) -> str:
     """The loopback-only lane that lives at ``origin``, for a route with no name."""
     if not origin:
@@ -858,29 +888,37 @@ def _lane_at(origin) -> str:
     return lane_set_to(origin)
 
 
-def _loopback_lane(base_url, provider, requested_provider, just_resolved) -> str:
+def _loopback_lane(base_url, provider, requested_provider, just_resolved, api_key) -> str:
     """The loopback-only lane this route names; for a route with no name, the one whose endpoint ``base_url`` is.
 
     A route with a name of its own (a pinned lane, ``codex-studio``, a user's entry) is never judged by its address: a
     lane whose variable points at the same machine must not take it down. ``requested_provider`` is what was asked for
     first, and an unnamed fallback still carries it. So it names an unnamed (``custom``) route only while the route
-    dials that entry's own address, or when the resolver answered that very request (``just_resolved``)."""
+    dials that entry's own address, when the resolver answered that very request (``just_resolved``), or when the
+    route holds that lane's own key: a fallback brings a key of its own."""
     if _own_name(provider):
         return _named_route(provider)[0]
     origin = _relay_origin(base_url) if base_url else ""
     lane, entry_origin = _named_route(requested_provider)
     if (lane and (just_resolved or not origin)) or (entry_origin and entry_origin == origin):
         return lane
+    if lane and api_key:
+        from agent.fork_ext.lane_settings import holds_key_of
+        if holds_key_of(lane, requested_provider, api_key):
+            return lane
+    if scoped := _scoped_name(base_url):
+        return _named_route(scoped)[0]
     return _lane_at(origin)
 
 
-def require_loopback_lane(base_url, provider=None, requested_provider=None, *, just_resolved=False) -> str:
-    """THE guard of the loopback-only lanes. Call it before a client or an ``Authorization`` header is built.
+def require_loopback_lane(base_url, provider=None, requested_provider=None, *, just_resolved=False, api_key=None) -> str:
+    """THE guard of the loopback-only lanes. Call it before a client or an ``Authorization`` header is built; the client
+    itself comes from ``lane_door``.
 
     Returns the lane the route belongs to (its client comes from :func:`refuse_redirects` and ignores the
     environment's proxies) or ``""`` for any other route. Raises when the lane's ``base_url`` is not on this
     machine (:class:`LoopbackLaneRefused`), so the caller key and the prompt never leave it."""
-    lane = _loopback_lane(base_url, provider, requested_provider, just_resolved)
+    lane = _loopback_lane(base_url, provider, requested_provider, just_resolved, api_key)
     if not lane:
         return ""
     try:
@@ -930,18 +968,10 @@ def loopback_openai_http_client(lane, base_url, **kwargs):
 
     from agent.process_bootstrap import build_keepalive_http_client
 
-    client = build_keepalive_http_client(str(base_url), direct=True, **kwargs)
+    client = build_keepalive_http_client(str(base_url), direct=True, **kwargs)  # lane-door: ok -- pinned below
     if client is None:   # never the SDK default client: it honours the environment's proxies
         raise RuntimeError(f"{lane}: could not build a direct HTTP client for its relay")
     return refuse_redirects(lane, openai, client)
-
-
-def gemini_elr_lane(base_url, provider=None) -> str:
-    """:func:`require_loopback_lane` for the auxiliary client and the metadata probes, gemini-elr only: the other lanes'
-    side paths are not guarded yet (t_8a7e6c81). ``""`` for any other route."""
-    if _loopback_lane(base_url, provider, None, False) != "gemini-elr":
-        return ""
-    return require_loopback_lane(base_url, provider)
 
 
 def _registered_origin(name) -> str:
@@ -958,6 +988,12 @@ def names_a_credit_key(provider) -> bool:
     return str(provider or "").strip().lower() in _ELR_SEAT_RES
 
 
+def _credit_origin_ok(provider, origin) -> bool:
+    """``origin`` is ``provider``'s registered relay on this machine. The registered endpoint follows the lane's
+    base URL variable, so "dials its registered origin" alone would trust an off-host override."""
+    return bool(origin) and origin == _registered_origin(provider) and _is_loopback_literal(urlsplit(origin).hostname)
+
+
 def credit_seat_ok(provider, seat) -> bool:
     """``seat`` is the role-scoped seat grammar of ``provider``'s own credit relay."""
     rx = _ELR_SEAT_RES.get(str(provider or "").strip().lower())
@@ -966,16 +1002,15 @@ def credit_seat_ok(provider, seat) -> bool:
 
 def credit_receipt_trusted(provider, base_url=None) -> bool:
     """A credit lane dialing its registered relay endpoint. openai-elr / gemini-elr need BOTH a
-    registered endpoint and a matching origin. claude-elr keeps its name-based contract only where the
+    registered endpoint and a matching origin, on this machine. claude-elr keeps its name-based contract only where the
     origin cannot be checked (no base_url, or no registry entry for it here); a known mismatch is untrusted."""
     p = str(provider or "").strip().lower()
     if p not in _ELR_SEAT_RES:
         return False
     origin = _relay_origin(base_url) if isinstance(base_url, str) and base_url.strip() else ""
-    registered = _registered_origin(p)
-    if p == _CREDIT_LANE and (not origin or not registered):
+    if p == _CREDIT_LANE and (not origin or not _registered_origin(p)):
         return True
-    return bool(origin) and origin == registered
+    return _credit_origin_ok(p, origin)
 
 
 def _row_gives_seat_receipt(pool) -> Optional[bool]:
@@ -1066,7 +1101,7 @@ class _AuxRoute:
     def _trusted_relay(self, provider):
         p = str(provider or "").strip().lower()
         if p in _ELR_SEAT_RES:
-            return bool(self.origin) and self.origin == _registered_origin(p)
+            return _credit_origin_ok(p, self.origin)
         return registry_relay_receipt(p, self.origin)
 
     def id_for(self, provider):
@@ -1439,10 +1474,9 @@ def duet_shim_dial(name, url) -> bool:
     if str(name or "").strip().lower() != DUET_PROVIDER or not isinstance(url, str) or not url.strip():
         return False
     try:
-        host = (urlsplit(url).hostname or "").lower()
+        return _is_loopback_literal(urlsplit(url).hostname)
     except ValueError:
         return False
-    return host in _LOOPBACK_HOSTS
 
 
 def _on_duet_shim(agent) -> bool:

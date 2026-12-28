@@ -93,7 +93,7 @@ def _refusal(client, error, *, keyed=True):
     return ""
 
 
-def _keyed(provider, client, doc, body, until):
+def _keyed(provider, client, doc, body, until, *, batch):
     # Reserve part of the remaining wait for receipt reads even if the reply stalls.
     while True:
         if why := _guard(provider, client, doc, until):
@@ -109,6 +109,11 @@ def _keyed(provider, client, doc, body, until):
                     return _no("store busy; try again later")
                 time.sleep(hs._DELETE_POLL_S)
                 continue
+            if e.code == 409 and body.get("linked") and client._answer(e).get("reason") == "live":
+                return {"results": [{"id": body["id"], "outcome": "kept_live"}], "deleted": 0}
+            if batch and body["action"] == "hide" and e.code == 409 and client._answer(e).get("reason") == "nothing":
+                return {"results": [{"id": body["id"], "outcome": "already_forgotten"}], "forgotten": 0,
+                        "already_forgotten": 1}
             if why := _refusal(client, e):
                 return _no(why)
         except Exception:
@@ -172,9 +177,7 @@ def _admit(provider, entry, until):
     return ""
 
 
-def change_one(provider, client, tool, args):
-    delete = tool == "memory_delete"
-    mid, restore = args.get("memory_id"), args.get("restore", False)
+def _validate(provider, args, mid, delete, restore, forced):
     allowed = {"memory_id"} if delete else {"memory_id", "reason", "restore"}
     if not isinstance(mid, str) or not mid.strip() or set(args) - allowed:
         return _no("one memory per call; supply memory_id only, with optional forget reason or restore")
@@ -182,9 +185,40 @@ def change_one(provider, client, tool, args):
         return _no("restore must be boolean and reason must be text")
     if restore and mid.startswith("fact:"):
         return _no("restore needs a document id and affects all its eligible forgotten facts")
-    if delete and (why := provider._cap_check("delete", 1, force=False, can_force=False)):
+    if delete and (why := provider._cap_check("delete", 1, force=forced, can_force=False)):
         return _no(why)
+    return None
+
+
+def _request_body(bank, entry, generation, args, version):
+    delete = entry["op"] == "delete"
+    body = {"action": "erase" if delete else "hide", "id": entry["id"], "bank_id": bank,
+            "generation": generation, "operation_key": str(uuid.uuid4())}
+    if version:
+        body["version"] = version
+    if "linked_to" in entry:
+        body["linked"] = True
+    if not delete:
+        body["reason"] = (args.get("reason") or "superseded").replace("\n", " ")[:120]
+    return body
+
+
+def _outcome(result):
+    if error := result.get("error"):
+        return "unconfirmed" if "unconfirmed" in error else "fail"
+    if result.get("results") and result["results"][0]["outcome"] == "kept_live":
+        return "kept_live"
+    return "already_forgotten" if result.get("already_forgotten") else "ok"
+
+
+def change_one(provider, client, tool, args, *, version=None, linked_to=None, forced=False, mode="id", deadline=None, batch=False):
+    delete = tool == "memory_delete"
+    mid, restore = args.get("memory_id"), args.get("restore", False)
+    if refusal := _validate(provider, args, mid, delete, restore, forced):
+        return refusal
     until = time.monotonic() + hs._DELETE_WAIT_S
+    if deadline is not None:
+        until = min(until, deadline)
     if why := _guard(provider, client, None if mid.startswith("fact:") else mid, until):
         return _no(why)
     try:
@@ -205,24 +239,25 @@ def change_one(provider, client, tool, args):
     if not delete and not restore and snap["hard"]:
         return _no("scrubbed memory cannot be forgotten")
     budget = "delete" if delete else "forget"
-    entry = {"op": "restore" if restore else budget, "budget": budget, "mode": "id", "id": mid}
+    entry = {"op": "restore" if restore else budget, "budget": budget, "mode": mode, "id": mid}
+    if forced:
+        entry["force"] = True
+    if linked_to:
+        entry["linked_to"] = linked_to
     if mid.startswith("fact:"):
         entry["document_id"] = doc
     if not restore:
-        entry["operation_key"] = str(uuid.uuid4())
-        body = {"action": "erase" if delete else "hide", "id": mid, "bank_id": client.bank,
-                "generation": snap["generation"], "operation_key": entry["operation_key"]}
-        if not delete:
-            body["reason"] = (args.get("reason") or "superseded").replace("\n", " ")[:120]
+        body = _request_body(client.bank, entry, snap["generation"], args, version)
+        entry["operation_key"] = body["operation_key"]
     if why := _admit(provider, entry, until):
         return _no(why)
     if restore:
         why = _guard(provider, client, doc, until)
         result = _no(why) if why else _restore(client, doc, until)
     else:
-        result = _keyed(provider, client, doc, body, until)
+        result = _keyed(provider, client, doc, body, until, batch=batch)
     error = result.get("error", "")
-    outcome = "ok" if not error else "unconfirmed" if "unconfirmed" in error else "fail"
+    outcome = _outcome(result)
     if outcome == "unconfirmed":
         provider._record_failure()
     elif not error:

@@ -14,6 +14,7 @@ route, so it applies to the compression tip the next turn writes.
 import asyncio
 
 from gateway.channel_pin import pick_refusal, pin_drops
+from gateway.platforms.session_model import declared_endpoint
 from persistence.core.errors import AuthorityRefusal
 
 CHAT_PICKS = frozenset({'model', 'reasoning'})
@@ -52,14 +53,9 @@ async def _pick_model(authority, owner, live, payload, row):
     if is_model_reset(payload):  # the chat's own `/model reset`: its override goes, its reply is the note
         note = await runner._handle_model_reset(None, ctx)
         return {'model': (await asyncio.to_thread(messaging_route_info, runner, live))['model'], 'note': note}
-    # After a restart the chat's saved provider/base_url is only on disk: resolve against it, not
-    # config.yaml's provider, or the record step overwrites it (as run_turn_prepare rehydrates).
-    # Off-loop: re-resolving the saved route can refresh a credential or probe a local endpoint.
-    await asyncio.to_thread(runner._rehydrate_session_model_override, live.route)
-    # The rehydrate leaves nothing in memory when the saved route's credentials do not resolve; the pick
-    # still belongs to that provider, as the record step below reads it.
-    ctx.apply_override(runner._session_model_override(live.route)
-                       or runner.session_store.get_model_override(live.route) or {})
+    # Resolve against the chat's choice, not config.yaml's provider, also when its credentials do not
+    # resolve. Off-loop: resolving it can refresh a credential or probe a local endpoint.
+    ctx.apply_override(await asyncio.to_thread(runner._session_model_choice, live.route))
     if refusal := pick_refusal(runner, live.source):
         raise AuthorityRefusal('model_resolution_failed', detail=refusal)
     # The slash-command wrapper formats failures as text and drops the resolved provider.
@@ -147,13 +143,14 @@ def _messaging_route(runner, live):
     channel = runner._channel_override_for(live.source)
     if channel is not None:
         model, provider = channel.model or model, channel.provider or provider
-    override = runner._session_model_override(live.route) or runner.session_store.get_model_override(live.route) or {}
+    override = runner._session_model_override(live.route) or {}
     if pin_drops(channel, override):
         override = {}
     model = override.get('model') or model
     provider = override.get('provider') or provider
     # A channel or session provider without an explicit endpoint uses its own default.
-    base_url = override.get('base_url') or (base_url if provider == block.get('provider') else None)
+    base_url = override.get('base_url') or (base_url if provider == block.get('provider') else None) \
+        or (declared_endpoint(config, provider) if override.get('provider') else None) or None
     # The wire level clamps per api_mode (a Codex app-server route keeps ``ultra``); config.yaml's
     # api_mode belongs to its own provider only.
     api_mode = override.get('api_mode') or (block.get('api_mode') if provider == block.get('provider') else None)

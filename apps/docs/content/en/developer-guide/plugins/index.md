@@ -1652,6 +1652,25 @@ def fetch_models(base_url, api_key):
         return response.read()
 ```
 
+### Send a request that may go to a relay lane
+
+A relay lane is a provider whose relay listens on the user's own machine, and its key must stay there. If your
+plugin takes the base URL of any configured provider, build its transport with `agent.fork_ext.lane_door`:
+`http_client`, `get`, `post` (httpx), `urlopen` (urllib), `openai_http_client` and `sdk_client` (OpenAI and
+Anthropic SDKs). For a relay lane they use no proxy, follow no redirect and connect to this machine only. For
+every other provider they return the ordinary client.
+
+```python
+from agent.fork_ext import lane_door
+
+def list_models(provider, base_url, api_key):
+    try:
+        response = lane_door.get(f"{base_url}/models", provider, headers={"Authorization": f"Bearer {api_key}"}, timeout=10)
+    except lane_door.LoopbackLaneRefused:  # the lane's URL is on another machine; nothing was sent
+        return None
+    return response.json()
+```
+
 ### Read a Retry-After header the way Hermes does
 
 A rate-limited API (HTTP 429 or 503) often says how long to wait in a `Retry-After` header, as a

@@ -288,6 +288,12 @@
       ]
     },
     {
+      "source": "plugins/index.md § Send a request that may go to a relay lane",
+      "entries": [
+        "agent.fork_ext.lane_door"
+      ]
+    },
+    {
       "source": "plugins/index.md § Read a Retry-After header the way Hermes does",
       "entries": [
         "agent.retry_utils:parse_retry_after_seconds"

@@ -57,6 +57,7 @@ from .search_query import (
     AGE_DECAY_RATE,
     should_apply_directness_rank_adjustment,
 )
+from .match_rows import stored_tool_calls
 from .message_content import normalize_content_value as _normalize_content_value
 from .storage_security import RowCipher, ensure_lcm_file_permissions
 from .tokens import count_message_tokens
@@ -1987,15 +1988,8 @@ class MessageStore:
         d = dict(zip(cols, row[:len(cols)]))
         d["source"] = _normalize_source_value(d.get("source"))
         d["content"] = self._cipher.decrypt_text(d.get("content"), field="content")  # sidecar-exempt: LCM store row, it has no sidecar column
-        d["tool_calls"] = self._cipher.decrypt_text(d.get("tool_calls"), field="tool_calls")
+        d["tool_calls"] = stored_tool_calls(self._cipher, d.get("tool_calls"))
         d["conversation_id"] = _normalize_conversation_id_value(d.get("conversation_id"))
-        # Deserialize tool_calls JSON
-        tool_calls_value = d.get("tool_calls")
-        if isinstance(tool_calls_value, str) and tool_calls_value:
-            try:
-                d["tool_calls"] = json.loads(tool_calls_value)
-            except (json.JSONDecodeError, TypeError):
-                pass
         return d
 
     def to_openai_msg(self, stored: Dict[str, Any]) -> Dict[str, Any]:

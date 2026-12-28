@@ -179,7 +179,7 @@ def test_a_second_start_for_a_running_loop_attaches_to_it_and_it_finishes_its_wo
             assert first.wait(30) == 0                          # the older connection gave way
             _send(second, {"seq": 1, "answer": None})
             go.touch()
-            assert _to_the_end(second, two) == ([], {"dead": True, "proof": "scan", "log_size": 0})
+            assert _to_the_end(second, two) == ([], {"dead": True, "proof": "reaper", "log_size": 0})
             assert second.wait(60) == loop_attach.GONE
         finally:
             second.kill()
@@ -285,7 +285,7 @@ def test_a_loop_that_hears_nothing_from_its_stub_ends_itself_and_what_it_asked_i
                 asked.append(json.loads(reader.line(60)))
         assert asked == [] and "so it ended itself" in frame["why"]
         _send(again, {"done": True})
-        assert json.loads(reader.line(60)) == {"dead": True, "proof": "scan", "log_size": mock.ANY}
+        assert json.loads(reader.line(60)) == {"dead": True, "proof": "reaper", "log_size": mock.ANY}
         assert again.wait(60) == loop_attach.GONE
     finally:
         again.kill()
@@ -322,7 +322,7 @@ def test_a_stub_that_is_told_to_end_tells_its_loop_to_stop_first(card, tmp_path,
                                                 env=env), start, Told(COMMIT))
     wait_until(stopped.exists, timeout=60)
     assert died == [signal.SIGTERM]
-    assert _events(card, stub_mod.ENDED) == [{"host": "pool-1", "commit": COMMIT, "how": "dead", "proof": "scan"}]
+    assert _events(card, stub_mod.ENDED) == [{"host": "pool-1", "commit": COMMIT, "how": "dead", "proof": "reaper"}]
 
 
 def test_a_start_for_a_card_stops_an_older_loop_of_that_card_on_the_host(tmp_path):
@@ -680,7 +680,7 @@ def test_a_held_tool_call_is_refused_when_its_hold_ends_by_a_stop_and_never_star
         _held(tmp_path, proven)                                 # a call is held now
         held = work.read_text(encoding="utf-8")
         pid = int((tmp_path / "work.pid").read_text(encoding="utf-8"))
-        assert _stop(tmp_path) == ({"dead": True, "proof": "scan", "log_size": mock.ANY}, 0)
+        assert _stop(tmp_path) == ({"dead": True, "proof": "reaper", "log_size": mock.ANY}, 0)
         assert not _alive(pid)
         assert work.read_text(encoding="utf-8") == held         # the held call never started
         said = (tmp_path / "work.said").read_text(encoding="utf-8").splitlines()[-1]   # the loop may be dead before
@@ -765,7 +765,7 @@ def test_the_host_calls_a_run_dead_only_when_every_process_of_it_is_gone(tmp_pat
         assert _stop(tmp_path, _run(8)) == ({"dead": True, "proof": "scan"}, 0)
         assert all(map(_alive, pids))                           # another run's stop touches nothing of this one
         said, code = _stop(tmp_path)
-        assert (said["dead"], said["proof"], code) == (True, "scan", 0)
+        assert (said["dead"], said["proof"], code) == (True, "reaper", 0)
         assert not any(map(_alive, pids))                       # at the moment of the answer, not some time later
     finally:
         first.kill()
@@ -888,14 +888,6 @@ def test_every_way_a_loop_starts_a_process_gives_it_the_runs_name(tmp_path):
     seen = json.loads(done.stdout.splitlines()[-1])
     assert seen["children"] == dict.fromkeys(seen["children"], at) and len(seen["children"]) == 11
     assert seen["lists"] == {"execute_code": True, "an MCP server": True}
-
-
-def test_a_process_that_is_not_a_runs_is_left_as_it_is(monkeypatch):
-    from hermes_cli import kanban_loop_remote
-    monkeypatch.delenv(loop_attach.FENCE_ENV, raising=False)
-    before = subprocess.Popen.__init__, os.execve, os.posix_spawn
-    kanban_loop_remote.carry_fence()
-    assert (subprocess.Popen.__init__, os.execve, os.posix_spawn) == before
 
 
 def test_one_look_that_finds_no_process_does_not_prove_a_run_dead(tmp_path, monkeypatch):
@@ -1820,6 +1812,8 @@ def _spool(tmp_path, monkeypatch):
     from hermes_cli import kanban_loop_remote as loop_remote
     for name in ("req", "ans", "heard", "sound", "live"):
         (tmp_path / name).touch()
+    for name in ("asked", "answered"):
+        os.mkfifo(tmp_path / name)
     ended = threading.Event()
     link = loop_remote.Spool(str(tmp_path))
     link.watch(on_close=ended.set)                              # the product ends the process group here
