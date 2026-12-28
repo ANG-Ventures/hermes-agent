@@ -1727,11 +1727,11 @@ class ReconcileMixin(host_uid.HostUidMixin):
                     return rows.by_id
         # Each active message's identity is needed up to three times per call.
         with self._replay_identity_memo_scope():
-            by_text = self._compute_store_id_map_for_messages(messages)
+            by_text = self._compute_store_id_map_for_messages(messages, rows)
         if mode == "shadow":
             with self._comparison_guard("row map"):
                 self._log_row_map_differences(messages, by_text)
-        return rows.with_text(by_text) if rows else by_text
+        return {**by_text, **rows.by_id} if rows else by_text
 
     def _count_placeholder_identities(self: LCMEngine, messages: List[Dict[str, Any]]) -> dict[tuple[str, str, str, str], int]:
         counts: dict[tuple[str, str, str, str], int] = {}
@@ -1743,7 +1743,17 @@ class ReconcileMixin(host_uid.HostUidMixin):
         self._current_compress_placeholder_identity_counts = counts
         return counts
 
-    def _compute_store_id_map_for_messages(self: LCMEngine, messages: List[Dict[str, Any]]) -> dict[int, int]:
+    def _stored_rows_after_frontier(self: LCMEngine) -> List[Dict[str, Any]]:
+        found: List[Dict[str, Any]] = []
+        after = self._last_compacted_store_id
+        while page := self._store.get_session_messages_after(self._session_id, after_store_id=after):
+            found.extend(page)
+            after = page[-1]["store_id"]
+        return found
+
+    def _compute_store_id_map_for_messages(
+        self: LCMEngine, messages: List[Dict[str, Any]], rows: Optional[host_uid.RowMap] = None
+    ) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
 
         Matching starts strictly after ``_last_compacted_store_id`` so repeated
@@ -1753,18 +1763,14 @@ class ReconcileMixin(host_uid.HostUidMixin):
         the store has, the surplus earliest active occurrences are treated as
         synthetic/carry-over and left unmapped so they cannot steal later stored
         literal copies with the same content.
+
+        With ``rows``, only the messages the ids leave undecided are mapped, each to a row the ids allow.
         """
-        candidates: list[Dict[str, Any]] = []
-        next_candidate_after = self._last_compacted_store_id
-        while True:
-            page = self._store.get_session_messages_after(
-                self._session_id,
-                after_store_id=next_candidate_after,
-            )
-            if not page:
-                break
-            candidates.extend(page)
-            next_candidate_after = page[-1]["store_id"]
+        placeholder_identity_counts = self._count_placeholder_identities(messages)
+        candidates = self._stored_rows_after_frontier()
+        if rows is not None:
+            messages = [msg for msg in messages if id(msg) in rows.undecided]
+            candidates = rows.left_for_text(candidates)
         active_identity_counts: dict[tuple[Any, ...], int] = {}
         for msg in messages:
             identity = self._message_replay_identity(msg)
@@ -1842,15 +1848,17 @@ class ReconcileMixin(host_uid.HostUidMixin):
                 if surplus_count > 0:
                     active_surplus_skips[identity] = surplus_count
 
-        placeholder_identity_counts = self._count_placeholder_identities(messages)
+        def allowed(msg: Dict[str, Any], probe_idx: int) -> bool:
+            return rows is None or rows.may_be(id(msg), candidates[probe_idx]["store_id"])
 
         def find_raw_placeholder_match_index(
+            msg: Dict[str, Any],
             raw_identity: tuple[str, str, str, str],
             start_idx: int,
         ) -> int | None:
             probe_idx = start_idx
             while probe_idx < len(candidates):
-                if stored_raw_placeholder_identity(probe_idx) == raw_identity:
+                if stored_raw_placeholder_identity(probe_idx) == raw_identity and allowed(msg, probe_idx):
                     return probe_idx
                 probe_idx += 1
             return None
@@ -1859,7 +1867,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
             msg_content = normalize_content_value(msg.get("content")) or ""
             if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
                 raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
-                raw_match_idx = find_raw_placeholder_match_index(raw_identity, start_idx)
+                raw_match_idx = find_raw_placeholder_match_index(msg, raw_identity, start_idx)
                 if raw_match_idx is not None:
                     return raw_match_idx
 
@@ -1867,13 +1875,11 @@ class ReconcileMixin(host_uid.HostUidMixin):
             wanted_cleanup_identity = self._active_cleanup_replay_identity(message_identity)
             probe_idx = start_idx
             while probe_idx < len(candidates):
-                stored_identity = stored_identities[probe_idx]
-                if stored_identity == message_identity:
-                    return probe_idx
                 if (
-                    wanted_cleanup_identity is not None
+                    stored_identities[probe_idx] == message_identity
+                    or wanted_cleanup_identity is not None
                     and stored_cleanup_identities[probe_idx] == wanted_cleanup_identity
-                ):
+                ) and allowed(msg, probe_idx):
                     return probe_idx
                 probe_idx += 1
             return None
@@ -1893,7 +1899,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
                     and self._content_has_externalized_placeholder_ref(msg_content)
                 ):
                     raw_identity = self._raw_externalized_placeholder_replay_identity(remaining_msg)
-                    raw_match_idx = find_raw_placeholder_match_index(raw_identity, probe_idx)
+                    raw_match_idx = find_raw_placeholder_match_index(remaining_msg, raw_identity, probe_idx)
                     if raw_match_idx is not None:
                         matched_message_ids.add(id(remaining_msg))
                         probe_idx = raw_match_idx + 1
@@ -1919,14 +1925,14 @@ class ReconcileMixin(host_uid.HostUidMixin):
             if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
                 raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
                 if placeholder_identity_counts.get(raw_identity, 0) > 1:
-                    match_idx = find_raw_placeholder_match_index(raw_identity, store_idx)
+                    match_idx = find_raw_placeholder_match_index(msg, raw_identity, store_idx)
                     if match_idx is not None:
                         ids_by_message_id[id(msg)] = candidates[match_idx]["store_id"]
                         store_idx = match_idx + 1
                 else:
                     # Prefer a later duplicate only when it does not orphan
                     # later active messages that still need monotonic mapping.
-                    first_match_idx = find_raw_placeholder_match_index(raw_identity, store_idx)
+                    first_match_idx = find_raw_placeholder_match_index(msg, raw_identity, store_idx)
                     if first_match_idx is not None:
                         baseline_suffix_ids = matched_remaining_message_ids(
                             msg_idx + 1,
@@ -1938,7 +1944,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
                     probe_idx = len(candidates) - 1
                     while first_match_idx is not None and probe_idx >= first_match_idx:
                         stored = candidates[probe_idx]
-                        if stored_raw_placeholder_identity(probe_idx) == raw_identity:
+                        if stored_raw_placeholder_identity(probe_idx) == raw_identity and allowed(msg, probe_idx):
                             candidate_suffix_ids = matched_remaining_message_ids(
                                 msg_idx + 1,
                                 probe_idx + 1,

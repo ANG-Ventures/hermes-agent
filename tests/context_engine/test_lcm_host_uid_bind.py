@@ -22,6 +22,9 @@ TEXT_MATCHERS = ("_reconcile_ingest_cursor_from_store", "_find_reconciled_cursor
                  "_rebind_replay_stored_window_overlap", "_compute_store_id_map_for_messages")
 
 
+STAMPED = "[Wed 2026-11-11 23:57:30 PST] proceed"
+
+
 def row(uid, content, role="user", **extra):
     return {"role": role, "content": content, **({MESSAGE_UID: uid} if uid else {}), **extra}
 
@@ -250,6 +253,55 @@ def test_a_row_known_by_id_still_bounds_the_rows_before_it(rig):
     assert r.ids() == ["u1", "u2", "k", None]
 
 
+def merged_row():
+    merged = row("a", "one")
+    record_absorbed_message(merged, row("z", "two"))
+    merged["content"] += "\n\ntwo"
+    return merged
+
+
+def test_a_row_stored_alone_and_merged_places_only_the_copy_it_is(rig):
+    """The first "ok" lies before both copies, the second between them. The live "ok" is the second."""
+    ok = row(None, "ok", "assistant")
+    r = rig().start().send([ok, row("a", "one"), ok, merged_row()]).start()
+    live = [row("u", "ok", "assistant"), merged_row()]
+    r.engine._bind_stored_rows(live, live, 2)
+    assert r.ids() == [None, "a", None, "a"]
+
+
+def test_a_row_of_another_id_places_nothing(rig):
+    """The stored "pivot" belongs to a message the host dropped, not to the live row with the same text."""
+    r = rig().start().send([row(None, "ok"), row("old", "pivot", "assistant"), row(None, "ok")]).start()
+    live = [row("u", "ok"), row("p", "pivot", "assistant")]
+    r.engine._bind_stored_rows(live, live, 2)
+    assert r.ids() == [None, "old", None]
+
+
+@pytest.mark.parametrize("stored", [["proceed", STAMPED], [STAMPED, "proceed"]])
+def test_a_text_the_store_has_with_and_without_a_stamp_is_not_proven(rig, stored):
+    """The host renders a stored user row with or without its stamp, so either row may be the live one."""
+    done = row("d", "done", "assistant")
+    r = rig().start("content").send(without_ids([row(None, stored[0]), done, row(None, stored[1])])).start()
+    live = [row("q", "proceed")]
+    r.engine._bind_stored_rows(live, live, 1)
+    assert r.ids() == [None] * 3
+
+
+def test_a_prompt_stored_with_a_stamp_is_bound_when_it_is_the_only_one(rig):
+    r = rig().start("content").send(without_ids([row(None, "first"), row(None, "yes", "assistant"), row(None, STAMPED)]))
+    live = [row("q", "proceed")]
+    r.start().engine._bind_stored_rows(live, live, 1)
+    assert r.ids() == [None, None, "q"]
+
+
+def test_a_resume_whose_rows_are_all_known_stores_nothing(rig):
+    """The last stored row has no id and the host does not send it. No live row is unknown, so none can be it."""
+    r = rig().start().send([row("keep", "keep"), row(None, "store-only", "assistant")])
+    for _ in range(2):
+        r.start().send([row("keep", "keep")])
+    assert r.ids() == ["keep", None]
+
+
 def test_a_binding_that_failed_is_tried_again(rig, monkeypatch):
     live = turns(6)
     r = rig().start("content").send(without_ids(live)).start()
@@ -374,9 +426,9 @@ def test_the_row_map_goes_by_id(rig, monkeypatch):
 
 def test_a_row_without_an_id_is_still_mapped_by_text(rig):
     r = rig().start().send([row("u1", "one"), row(None, "two", "assistant"), row("u3", "one")])
-    live = [row("u3", "one"), row(None, "two", "assistant")]
+    live = [row(None, "two", "assistant"), row("u3", "one")]
     ids = r.engine._get_store_id_map_for_messages(live)
-    assert [ids.get(id(m)) for m in live] == [3, 2]
+    assert [ids.get(id(m)) for m in live] == [2, 3]
 
 
 def mapped(r, live):
@@ -408,6 +460,23 @@ def test_the_row_map_takes_the_stored_copy_with_the_same_merged_rows(rig):
     r = rig().start().send([one]).start().send([merged])
     assert r.ids() == ["u1", "u1"]
     assert mapped(r, [merged]) == [2] and mapped(r, [one]) == [1]
+
+
+def test_a_row_stored_only_with_others_merged_in_is_not_mapped_by_its_id(rig):
+    r = rig().start().send([merged_row()])
+    assert mapped(r, [row("a", "one")]) == [None] and mapped(r, [merged_row()]) == [1]
+
+
+def test_text_skips_a_stored_row_that_is_another_message(rig):
+    """The first "ok" is the row of a message the host has shortened since. The second one is still free."""
+    r = rig().start().send([row("known", "ok"), row(None, "ok")])
+    assert mapped(r, [row("known", "[shortened]"), row("legacy", "ok")]) == [1, 2]
+
+
+def test_text_looks_only_between_the_rows_known_by_id(rig):
+    r = rig().start().send([row(None, "ok"), row("k", "known", "assistant"), row(None, "ok"), row("e", "end", "assistant"),
+                            row(None, "ok")])
+    assert mapped(r, [row("k", "[shortened]", "assistant"), row("u", "ok"), row("e", "end", "assistant")]) == [2, 3, 4]
 
 
 def test_a_merged_row_stored_only_in_parts_is_not_mapped_to_one_of_them(rig):
