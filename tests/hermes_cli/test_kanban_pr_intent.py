@@ -260,6 +260,7 @@ class TwoPrs:
 
     def __init__(self, task_id):
         self.branch, self.bodies, self.heads = f"daedalus/{task_id}-x", {5: "five", 6: "six"}, {5: "a" * 40, 6: "b" * 40}
+        self.drafts: set = set()
 
     def api(self, *args):
         number = int(next(a for a in args if a.startswith("repos/")).rsplit("/", 1)[1])
@@ -272,8 +273,8 @@ class TwoPrs:
         path = args[-1]
         if "/pulls/" in path:
             number = int(path.rsplit("/", 1)[1])
-            return {"draft": False, "head": {"sha": self.heads[number], "ref": self.branch}, "base": {"ref": "main"},
-                    "mergeable_state": "clean"}
+            return {"draft": number in self.drafts, "head": {"sha": self.heads[number], "ref": self.branch},
+                    "base": {"ref": "main"}, "mergeable_state": "clean"}
         return {"behind_by": 0} if "/compare/" in path else None
 
 
@@ -321,6 +322,14 @@ def test_a_handback_writes_its_results_only_into_the_pr_they_are_about(tmp_path,
         assert "both moved on" in prs.bodies[5] and "third results of six" in prs.bodies[6]
         handback("five measured again", five)              # the only PR of the handback, same head
         assert "five measured again" in prs.bodies[5]
+        prs.heads[5], prs.drafts = "e" * 40, {5}
+        monkeypatch.setattr(fr, "_default_ready", lambda: (lambda repo, number: 21))
+        with pytest.raises(fr.DraftPrError):               # refused at the ready flip, after five's block was written
+            handback("five at its new head", five)
+        assert "five at its new head" in prs.bodies[5]
+        prs.drafts, prs.heads[6] = set(), "f" * 40
+        handback("fourth results of six", [six, five])
+        assert "five at its new head" in prs.bodies[5] and "fourth results of six" in prs.bodies[6]
 
 
 @pytest.mark.parametrize("heading", ["Rulings", "Ruling", "Rulings:"])

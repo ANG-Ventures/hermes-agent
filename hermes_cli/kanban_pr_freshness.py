@@ -341,11 +341,10 @@ def _owns_draft(ref, pr: dict, task_id: str) -> bool:
 
 def _intent_due(ref, pr: Optional[dict], task_id: str, entry: dict, due: Optional[DueFn]) -> bool:
     """Whether this handback writes its Intent block into ``ref``: an OWN PR for which ``due(key, head)`` (None:
-    always) holds. The head is recorded in ``entry`` for the next handback, also for a draft this gate leaves alone."""
+    always) holds."""
     if not isinstance(pr, dict) or not _owns_draft(ref, pr, task_id):
         return False
-    entry["head"] = str((pr.get("head") or {}).get("sha") or "")
-    if due is not None and not due(f"{ref.repo}#{ref.number}", entry["head"]):
+    if due is not None and not due(f"{ref.repo}#{ref.number}", str((pr.get("head") or {}).get("sha") or "")):
         entry["intent"] = "kept: this handback's results are not about this PR"
         return False
     return True

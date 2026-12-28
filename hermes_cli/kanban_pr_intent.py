@@ -52,6 +52,8 @@ GhFn = Callable[..., "subprocess.CompletedProcess"]
 # (repo, number) -> status string for the handoff metadata
 IntentFn = Callable[[str, int], str]
 
+WRITTEN_EVENT = "handoff_pr_intent"      # {"pr": "o/r#n", "head": sha}: a block written into that PR at that head
+
 
 # ---- kill switch -------------------------------------------------------------------------------------------------
 
@@ -342,16 +344,10 @@ def due_prs(conn, task_id: str, about: set) -> Callable[[str, str], bool]:
     """``due(key, head)``: whether a handback about the PRs ``about`` (``"o/r#n"``) writes its results into this one.
     Never into a PR it is not about. Into a single one always. Of several, into those whose head moved since a handback
     last wrote their block: the evidence belongs to them (hermes-home#20673 got the results of #20739, both declared)."""
-    from hermes_cli.kanban_db import list_runs
+    from hermes_cli.kanban_db import list_events
     about = {key.lower() for key in about}
-    written: dict = {}      # the head at which each block was last written
-    for run in list_runs(conn, task_id):
-        try:
-            prs = (run.metadata or {})["handoff_freshness"]["prs"].items()
-        except (KeyError, TypeError, AttributeError):
-            continue
-        written.update({key.lower(): entry["head"] for key, entry in prs if isinstance(entry, dict) and entry.get("head")
-                        and str(entry.get("intent")).startswith(("written", "unchanged"))})
+    written = {event.payload["pr"]: event.payload["head"]      # the head at which each block was last written
+               for event in list_events(conn, task_id) if event.kind == WRITTEN_EVENT and event.payload}
     return lambda key, head: key.lower() in about and (
         len(about) == 1 or not head or written.get(key.lower()) != head)
 
@@ -359,10 +355,28 @@ def due_prs(conn, task_id: str, about: set) -> Callable[[str, str], bool]:
 def for_handback(conn, task_id: str, summary: Optional[str], metadata: Optional[dict], declared: set,
                  result: Optional[str]) -> tuple:
     """``(applier, due)`` for ``kanban_pr_freshness.check``. A handback that declares no PR is about every PR its text
-    names, the merged ones included: the results may be theirs."""
+    names, the merged ones included: the results may be theirs. Each write is recorded on the board as it happens: the
+    handback can still be refused after it (a failed ready flip), and a refused one keeps no run metadata."""
+    from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_open_pr import extract_pr_refs
-    about = declared or {f"{r.repo}#{r.number}" for r in extract_pr_refs(result, summary)}
-    return applier_for_task(conn, task_id, summary, metadata), due_prs(conn, task_id, about)
+    write = applier_for_task(conn, task_id, summary, metadata)
+    due_at = due_prs(conn, task_id, declared or {f"{r.repo}#{r.number}" for r in extract_pr_refs(result, summary)})
+    if write is None:
+        return None, due_at
+    heads: dict = {}
+
+    def due(key: str, head: str) -> bool:
+        heads[key.lower()] = head
+        return due_at(key, head)
+
+    def write_and_record(repo: str, number: int) -> str:
+        status = write(repo, number)
+        key = f"{repo}#{number}".lower()
+        if heads.get(key) and status.startswith(("written", "unchanged")):
+            with kb.write_txn(conn):
+                kb._append_event(conn, task_id, WRITTEN_EVENT, {"pr": key, "head": heads[key]})
+        return status
+    return write_and_record, due
 
 
 def applier_for_task(conn, task_id: str, summary: Optional[str], metadata: Optional[dict]) -> Optional[IntentFn]:
