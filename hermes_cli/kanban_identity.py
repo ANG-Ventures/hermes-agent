@@ -243,7 +243,8 @@ def _worker_rows(chain: list[int]) -> tuple[dict[int, list[tuple[str, str]]], bo
 
     Returns ``(rows, complete)``. ``complete`` is False when the board list or
     ANY board was unreadable (an archived board, or a database with no
-    ``task_runs`` table, has no runs to miss): an unread board may hold the worker row, so
+    ``task_runs`` table, has no runs to miss; one with a bad ``archived`` flag is
+    read like a live one): an unread board may hold the worker row, so
     absence is never proven from an incomplete scan (Prism c6316b5d4c3b),
     while a verified match on a readable board still identifies the worker
     (Prism c4bf93c192f3).
@@ -253,7 +254,8 @@ def _worker_rows(chain: list[int]) -> tuple[dict[int, list[tuple[str, str]]], bo
 
         with kb.enumerating_boards():
             paths = {str(kb._board_db_path_ignoring_pin(b["slug"]))
-                     for b in kb.list_boards(include_archived=False) if b.get("slug")}
+                     for b in [*kb.list_boards(include_archived=False, skip_refused=True), *kb.refused_boards()]
+                     if b.get("slug")}
         try:
             paths.add(str(kb.kanban_db_path()))
         except Exception:

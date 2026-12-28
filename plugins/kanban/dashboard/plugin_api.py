@@ -130,11 +130,10 @@ def _resolve_board(board: Optional[str]) -> str:
     if normed != kanban_db.DEFAULT_BOARD:
         if not kanban_db.board_exists(normed):
             raise HTTPException(status_code=404, detail=f"board {normed!r} does not exist")
-        # An archived board has a tombstone board.json; it must not be openable
-        # (connect() would refuse anyway) — a stale dashboard tab gets a clean
-        # 404 instead of a resurrection or a 500 (#43243).
-        if kanban_db.read_board_metadata(normed).get("archived"):
-            raise HTTPException(status_code=404, detail=f"board {normed!r} is archived")
+        # A stale tab on an archived board gets a clean 404, not a resurrection or a 500 (#43243).
+        with _value_error_400():
+            if kanban_db.board_archived(normed, kanban_db.read_board_metadata(normed)):
+                raise HTTPException(status_code=404, detail=f"board {normed!r} is archived")
     return normed
 
 
@@ -1665,7 +1664,8 @@ def list_kanban_projects(all_agents: bool = Query(False)):
 def list_boards(include_archived: bool = Query(False)):
     """Every board on disk with task counts. There is no active board (S7 D5): the client keeps
     its own selection and sends ``?board=`` on every call."""
-    boards = kanban_db.list_boards(include_archived=include_archived)
+    with _value_error_400():
+        boards = kanban_db.list_boards(include_archived=include_archived)
     project_name = _project_names()
     # Enumeration: this enrich loop asks every board on disk for its counts; the extent spans the
     # body so a per-board call added here later is covered without anyone remembering.
@@ -1979,10 +1979,10 @@ def _ws_board_live(normed: Optional[str]) -> Optional[str]:
     """
     if not normed or normed == kanban_db.DEFAULT_BOARD:
         return normed
-    # The archive tombstone is a board.json too, so existence alone is not liveness.
-    if not kanban_db.board_exists(normed) or kanban_db.read_board_metadata(normed).get("archived"):
+    try:
+        return _resolve_board(normed)
+    except HTTPException:
         return None
-    return normed
 
 
 class _EventTail:

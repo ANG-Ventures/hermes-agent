@@ -218,7 +218,7 @@ def test_inventory_covers_every_active_board_and_names_it(monkeypatch, tmp_path)
 def test_board_stores_lists_active_boards_and_skips_delegations(monkeypatch):
     from hermes_cli import kanban_db as kb
 
-    monkeypatch.setattr(kb, "list_boards", lambda include_archived=True: [
+    monkeypatch.setattr(kb, "list_boards", lambda **kw: [
         {"slug": "default", "db_path": "/x/default.db"}, {"slug": "fleet-shop", "db_path": "/x/fs.db"},
         {"slug": "delegations", "db_path": "/x/d.db"}])
     assert [s for s, _ in dhw.board_stores()] == ["default", "fleet-shop"]

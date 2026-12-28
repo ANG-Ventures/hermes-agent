@@ -103,7 +103,7 @@ def live_board_db_paths() -> list[Path]:
     rebuild every phantom's ``-shm`` on each run. ``boards/_archived`` is never included."""
     from hermes_cli import kanban_db as kb
 
-    found: list[str] = [os.fspath(m["db_path"]) for m in kb.list_boards(include_archived=False)
+    found: list[str] = [os.fspath(m["db_path"]) for m in kb.sweep_boards()
                         if m.get("db_path")]
     root = kb.boards_root()
     try:

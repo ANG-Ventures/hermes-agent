@@ -130,7 +130,7 @@ def board_stores() -> List[Tuple[str, Path]]:
     from hermes_cli import kanban_delegations_board as _kdb
 
     out: List[Tuple[str, Path]] = []
-    for meta in kb.list_boards(include_archived=False):
+    for meta in kb.sweep_boards():
         slug = str(meta.get("slug") or kb.DEFAULT_BOARD)
         if _kdb.is_delegations_board(slug):
             continue
