@@ -55,12 +55,13 @@ def live_alerts_home(store: Any, home_sid: Optional[str],
     from gateway import kanban_owner_wake as _ow
 
     try:
-        cid = None
         if task_id:
             from hermes_cli import kanban_wakes
             card = kanban_wakes.gateway_op("card", board, task_id=task_id)
-            cid = (card or {}).get("home_conversation_id")
-        entry = _ow.resolve_owner(store, str(home_sid or ""), read_row, conversation_id=cid)
+            entry = _ow.resolve_owner(store, str(home_sid or ""), read_row,
+                                      conversation_id=(card or {}).get("home_conversation_id"))
+        else:
+            entry = _ow.resolve_owner(store, home_sid, read_row)
     except _hr.SessionLookupError as exc:
         logger.debug("kanban alerts-home: home %s unreadable (%s); today's route", home_sid, exc)
         return None

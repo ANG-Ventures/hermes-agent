@@ -1555,9 +1555,9 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         card["home_sid"] = card.get("recipient") or str(current.get("session_id") or "")
         card["title"] = current.get("title") or card.get("title") or ""
         try:
+            cid = current.get("home_conversation_id") if mode == "on" and not card.get("recipient") else None
             entry = await asyncio.to_thread(resolve_owner, store, card["home_sid"],
-                                            _hr.read_session_row, conversation_id=(
-                                                None if card.get("recipient") else current.get("home_conversation_id")))
+                                            _hr.read_session_row, **({"conversation_id": cid} if cid else {}))
         except (_hr.SessionLookupError, conversations.ConversationStoreUnavailable) as exc:
             logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)
             continue
