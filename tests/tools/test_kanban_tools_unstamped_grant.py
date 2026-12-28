@@ -1,5 +1,5 @@
 """D3-18: the card and run are not by themselves a worker grant."""
-import argparse
+from dataclasses import replace
 import json
 import os
 
@@ -15,6 +15,8 @@ from tools import kanban_tools as tools
 def card(monkeypatch):
     for key in (*dc.KANBAN_ENV_KEYS, dc.DELEGATED_CHILD_ENV_MARKER):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(dc.KANBAN_OWNER_PID_ENV, "")
+    monkeypatch.delenv(dc.KANBAN_OWNER_PID_ENV)
     kb.init_db()
     with connect_closing() as conn:
         task = kb.claim_task(conn, kb.create_task(conn, title="test", assignee="default"))
@@ -41,10 +43,8 @@ def test_unstamped(card, surface):
 
 
 def start_chat(monkeypatch):
-    from hermes_cli import main, _parser
-    parser = argparse.ArgumentParser()
-    _parser._build_chat_parser(parser.add_subparsers())
-    args = parser.parse_args(["chat", "--kanban-worker"])
+    from hermes_cli import main
+    args = main._light_chat_parser().parse_args(["chat", "--kanban-worker"])
     # Stop at the transport boundary, before starting an agent.
     class Started(Exception):
         pass
@@ -65,6 +65,33 @@ def test_manual_worker(card, monkeypatch, surface):
     result = complete(card, surface)
     with connect_closing() as conn:
         assert kb.get_task(conn, card.id).status == "done", result
+
+
+@pytest.mark.parametrize("stamp", ["placed:42", "invalid", "99999999"])
+def test_manual_flag_does_not_replace_an_inherited_stamp(card, monkeypatch, stamp):
+    monkeypatch.setenv(dc.KANBAN_OWNER_PID_ENV, stamp)
+    with pytest.raises(SystemExit, match="unstamped"):
+        start_chat(monkeypatch)
+    assert os.environ[dc.KANBAN_OWNER_PID_ENV] == stamp
+
+
+def test_manual_flag_cannot_promote_a_delegate(card, monkeypatch):
+    with dc.delegated_child_context():
+        with pytest.raises(SystemExit, match="unstamped"):
+            start_chat(monkeypatch)
+    assert not execution.current().owns_card
+
+
+def test_worker_card_run_and_board_come_from_execution(card, monkeypatch):
+    start_chat(monkeypatch)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "other")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "-1")
+    assert tools._default_task_id(None) == card.id
+    assert tools._worker_run_id(card.id) == card.current_run_id
+    with execution.enter(replace(execution.current(), board_id="different")):
+        assert "does not match" in complete(card, "tool")
+    with connect_closing() as conn:
+        assert kb.get_task(conn, card.id).status == "running"
 
 
 def test_managed_worker(kanban_pins, card, monkeypatch, tmp_path):

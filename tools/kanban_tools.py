@@ -436,7 +436,7 @@ def _board(board: Optional[str], *, verb: str, card_ids: Iterable[Optional[str]]
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     now = execution.current()
-    if now.board_pin and now.board_pin != kb.raw_db_pin():
+    if now.task_id and not kb.kanban_sandbox_enabled() and (now.board_pin or "") != kb.raw_db_pin():
         raise _Reject("Worker board pin changed since launch; refusing to address another board.")
     slug = kbsel.resolve_slug(board, verb=verb, card_ids=[str(c) for c in card_ids if c])
     if slug == kb.PINNED_SLUG:  # a pin outside every board's layout: the pin routes the open
@@ -446,6 +446,10 @@ def _board(board: Optional[str], *, verb: str, card_ids: Iterable[Optional[str]]
     with scope:
         conn = kbc.connect(board=target)
         try:
+            if now.board_id:
+                row = conn.execute("SELECT board_id FROM board_identity WHERE singleton = 1").fetchone()
+                if not row or row[0] != now.board_id:
+                    raise _Reject("This board does not match the worker execution.")
             yield kb, conn
         finally:
             try:

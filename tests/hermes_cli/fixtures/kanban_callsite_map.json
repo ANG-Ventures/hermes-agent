@@ -2597,6 +2597,11 @@
      "callee": "hermes_cli.kanban_db_connect.connect",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "conn.execute:SELECT",
+     "count": 1,
+     "kind": "raw_sql"
     }
    ],
    "_existing_task": [

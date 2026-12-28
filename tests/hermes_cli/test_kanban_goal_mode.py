@@ -23,7 +23,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli.goals import kanban_loop as kanban_goal_loop
 from hermes_cli.goals import manager as goal_manager
 
-pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
@@ -425,7 +425,6 @@ def test_cli_owned_worker_judge_500_retries_then_blocks_transient(kanban_home, m
 
     with kb.connect() as conn:
         tid, run_id = _cli_goal_card(conn, title="Verified artifact")
-    monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
     monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
     assert cli._worker_run_id_for(tid) == run_id

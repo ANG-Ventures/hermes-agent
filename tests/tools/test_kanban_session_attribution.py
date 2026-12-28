@@ -19,7 +19,7 @@ import tools.kanban_tools as kt
 
 
 @pytest.fixture(autouse=True)
-def _clean(monkeypatch):
+def _clean(monkeypatch, kanban_worker):
     for k in ("HERMES_SESSION_ID", "HERMES_KANBAN_TASK", "_HERMES_GATEWAY"):
         monkeypatch.delenv(k, raising=False)
     # Reset the session-id contextvar to its UNSET default before AND after each
