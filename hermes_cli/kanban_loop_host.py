@@ -522,14 +522,19 @@ def local_wait(cache: dict) -> Optional[str]:
     return guest_wait("a review run starts on the board's home") or other_hold(cache)
 
 
-def origin_bound(conn: sqlite3.Connection, row: Any, plan: Any, caps: Any) -> bool:
+def origin_bound(conn: sqlite3.Connection, row: Any, plan: Any, caps: Any, cache: dict) -> bool:
     """Whether the launch binds this review to its origin host: origins are enforced, and ``origin_route`` does not
     send it on as a start on this host (its origin's workspace is empty). What the launch asks, without its writes: a
-    review that will start here is judged by :func:`local_wait` before the reservations, not by its origin's door."""
-    from hermes_cli import kanban_continuation, kanban_db_dispatch
+    review that will start here is judged by :func:`local_wait` before the reservations, not by its origin's door.
+    The fleet pause hold decides first (``cache`` is the tick's): a review it holds or pins stays with its origin and
+    ``origin_route`` is not asked about it."""
+    from hermes_cli import kanban_continuation, kanban_db_dispatch, kanban_pause_hold
     config = kanban_db_dispatch._root_kanban_cfg()
     if not row["origin_host"] or kanban_continuation.mode(config) != "enforce":
         return False
+    held = kanban_pause_hold.enabled() and kanban_pause_hold.decide(row["origin_host"], row["id"], cache, conn=conn)
+    if held:
+        return True
     return plan is None or kanban_continuation.origin_route(
         conn, row, plan.config, config=config, states=plan.continuation_states, caps=caps, dry_run=True) is not None
 

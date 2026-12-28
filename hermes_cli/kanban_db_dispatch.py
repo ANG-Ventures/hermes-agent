@@ -7459,7 +7459,7 @@ def _dispatch_once_locked(
         for _rrow in review_rows:
             if _rrow["id"] in _review_pause_pins:
                 _rwhy = _kph.destination_wait(_review_pause_pins[_rrow["id"]], _pause_cache)
-            elif _klh.origin_bound(conn, _rrow, spillover, _caps):
+            elif _klh.origin_bound(conn, _rrow, spillover, _caps, _pause_cache):
                 _rwhy = _kph.destination_wait(_rrow["origin_host"], _pause_cache)
                 _rwhy = _rwhy if _rwhy is not None and _klh.local_wait(_pause_cache) is not None else None
             else:

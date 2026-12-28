@@ -167,6 +167,20 @@ def test_a_review_bound_to_a_host_that_cannot_run_its_loop_holds_no_budget(moved
         assert res.placement_waits[review].startswith("board_home_not_studio (its agent loop would run here; ")
 
 
+def test_a_review_the_fleet_pause_holds_is_bound_to_its_origin_and_its_origin_is_not_probed(moved, monkeypatch):
+    """``origin_route`` can clear a lost origin; the pre-filter never hands it a card whose origin host is paused."""
+    monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {"placement": {"continuation": "enforce"}})
+    asked = []
+    monkeypatch.setattr(kcont, "origin_route", lambda conn, row, pool, **kw: asked.append(row["id"]))
+    with kb.connect_closing() as conn:
+        review = kb.create_task(conn, title="r", assignee="alpha", body=HOSTED)
+        _set(conn, review, status="review", origin_host="ci-box")
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (review,)).fetchone()
+        assert loop_host.origin_bound(conn, row, _plan(), None, {}) is False and asked == [review]   # lost origin
+        _manifest(moved, "paused")
+        assert loop_host.origin_bound(conn, row, _plan(), None, {}) is True and asked == [review]
+
+
 def _door_7002_only_on_ace_ai(moved, monkeypatch) -> None:
     """Both pool hosts can run a loop; the relay door alpha's provider calls answers on ace-ai only."""
     _switch(moved, monkeypatch, "ci-box", "ace-ai", default="studio", also="Also answers: 7002 (cpa) on ace-ai\n")
