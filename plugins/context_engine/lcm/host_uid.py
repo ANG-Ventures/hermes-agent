@@ -459,11 +459,11 @@ class HostUidMixin:
     """The part of ``ReconcileMixin`` that goes by id alone: whether the ids decide a call, the binding, the row map."""
 
     def _is_deleted_chat(self: LCMEngine, session_id: str, messages: List[Dict[str, Any]]) -> bool:
-        """Whether the host saved this chat once and has no row for it now. A message gets its id when it is first
-        saved, so without any id the chat may never have been saved. Without a bound store, or when the read fails,
-        the answer is no: a deleted chat stored again is better than a lost one."""
+        """Whether the host saved this chat once and has no row for it now. Only the host's mark on a saved message
+        proves the save: a message gets its id before that, and the save can fail. Without a bound store, or when the
+        read fails, the answer is no: a deleted chat stored again is better than a lost one."""
         store = getattr(self, "_persistence", None)
-        if store is None or not any(uids_of(msg) for msg in messages):
+        if store is None or not any(msg.get("_db_persisted") for msg in messages):
             return False
         try:
             deleted = store.sessions.list_row(session_id) is None

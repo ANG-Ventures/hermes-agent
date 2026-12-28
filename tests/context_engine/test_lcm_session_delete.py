@@ -15,6 +15,7 @@ from plugins.context_engine.lcm.dag import SummaryNode
 from plugins.context_engine.lcm.engine import LCMEngine
 from plugins.context_engine.lcm.externalize import externalize_ingest_payload, maybe_externalize_tool_output
 from plugins.context_engine.lcm.tools import lcm_expand, lcm_grep
+from session_rules.turns import _DB_PERSISTED_MARKER
 from hermes_cli import sessions_cmd
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 
@@ -118,8 +119,8 @@ def open_by_id(chats):
     engine.shutdown()
 
 
-SAVED = [{"role": "user", "content": "the osprey note", "message_uid": "a" * 32},
-         {"role": "assistant", "content": "osprey noted", "message_uid": "b" * 32}]
+SAVED = [{"role": "user", "content": "the osprey note", "message_uid": "a" * 32, _DB_PERSISTED_MARKER: True},
+         {"role": "assistant", "content": "osprey noted", "message_uid": "b" * 32, _DB_PERSISTED_MARKER: True}]
 
 
 @pytest.mark.parametrize("stored_before", [True, False])
@@ -147,8 +148,9 @@ def test_the_end_of_a_living_chat_stores_its_last_messages(chats, open_by_id):
 
 @pytest.mark.parametrize("never_saved", [True, False])
 def test_messages_are_kept_unless_the_chat_is_known_to_be_deleted(chats, open_by_id, monkeypatch, never_saved):
-    """No row in the session store proves nothing for a chat the host never saved, and a failed read proves nothing."""
-    live = [{k: v for k, v in row.items() if k != "message_uid"} for row in SAVED] if never_saved else SAVED
+    """No row in the session store proves nothing for a chat the host never saved, and a failed read proves nothing.
+    A message has its id before its first save, so the id is no proof of one."""
+    live = [{k: v for k, v in row.items() if k != _DB_PERSISTED_MARKER} for row in SAVED] if never_saved else SAVED
     if not never_saved:
         monkeypatch.setattr(open_by_id, "_persistence", object())  # any read through it raises
     open_by_id.on_session_end("open", live)
@@ -165,12 +167,24 @@ def test_a_deleted_chat_takes_its_saved_tool_outputs_with_it(chats):
         assert externalize_ingest_payload("the dipper paste", session_id=session_id, config=config, hermes_home=home)
     folder = get_hermes_home() / "lcm-large-outputs"
     (folder / "broken.json").write_bytes(b"\xff{")
+    (folder / "export.json").write_text('{"session_id": "gone", "content": "not written by LCM"}', encoding="utf-8")
+    not_ours = {folder / "broken.json", folder / "export.json"}
 
     assert sessions_cmd._delete(chats.store, "gone")
 
-    left = sorted(folder.iterdir())
-    assert folder / "broken.json" in left and len(left) == 3
-    assert {json.loads(path.read_text(encoding="utf-8"))["session_id"] for path in left if path.name != "broken.json"} == {"kept"}
+    left = set(folder.iterdir())
+    assert not_ours < left and len(left) == 4
+    assert {json.loads(path.read_text(encoding="utf-8"))["session_id"] for path in left - not_ours} == {"kept"}
+
+
+def test_a_delete_leaves_a_payload_folder_that_profiles_share(chats, monkeypatch, tmp_path):
+    """Another profile can have a chat of the same id, and its files look the same."""
+    monkeypatch.setenv("LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH", str(tmp_path / "shared"))
+    chats.say("same-id", "text")
+    theirs = externalize_ingest_payload("the staff paste", session_id="same-id", config=LCMConfig.from_env(),
+                                        hermes_home=str(get_hermes_home() / "profiles" / "staff"))
+    assert sessions_cmd._delete(chats.store, "same-id")
+    assert theirs["path"].exists()
 
 
 def test_an_agent_of_another_profile_never_uses_this_process_s_database_override(chats, monkeypatch, tmp_path):
