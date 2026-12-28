@@ -46,10 +46,10 @@ _LOOP_JUDGE_DEFER: contextvars.ContextVar[Optional[list]] = contextvars.ContextV
 
 def _goal_idle_wake_sub(prompt: str, mgr: Any, max_checkins: int) -> str:
     """Header sub-kind of a goal idle wake: ``check-in N/M`` for a counted check-in (N from the goal
-    state this wake just saved), ``report`` for a recurring-report wake, else ``park expired`` (a timed park's deadline passed)."""
+    state this wake just saved), ``status due`` for a goal-status wake, else ``park expired`` (a timed park's deadline passed)."""
     from hermes_cli.goals import GOAL_CHECKIN_PREFIX, GOAL_REPORT_PREFIX
     if str(prompt or "").startswith(GOAL_REPORT_PREFIX):
-        return "report"
+        return "status due"
     if str(prompt or "").startswith(GOAL_CHECKIN_PREFIX):
         n = getattr(getattr(mgr, "state", None), "idle_wakes", None)
         return f"check-in {n}/{max_checkins}" if isinstance(n, int) else "check-in"
@@ -438,6 +438,19 @@ class GatewayGoalsMixin:
         # The manager loads its state from state.db on construction: off the loop, in this scope.
         return await self._run_in_executor_with_context(factory, sid)
 
+    async def _status_due_turn(self, mgr: Any, event: Any, reply: str, turn_completed: bool) -> bool:
+        """True for a status-due turn, which is not progress on the goal: judging its text could pause the goal on a
+        "needs the owner" line or queue a turn per status. Its goal status still moves the floor, as in a judged
+        turn. A person or an event drained into it is judged."""
+        from hermes_cli.goals import GOAL_REPORT_PREFIX
+        if (not str(getattr(event, "text", "") or "").startswith(GOAL_REPORT_PREFIX)
+                or getattr(event, "_absorbed_person_input", False)
+                or getattr(event, "_goal_chain_real_event", False)
+                or getattr(event, "_goal_chain_not_self", False)):
+            return False
+        await self._run_in_executor_with_context(mgr.note_status_turn, reply, turn_completed)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        return True
+
     async def _post_turn_goal_continuation(
         self, *, session_entry: Any, source: Any, final_response: str, event: Any = None, goal_pin: Any = None,
         turn_completed: bool = True, run_generation: int | None = None, turn_received_at: float | None = None,
@@ -484,13 +497,7 @@ class GatewayGoalsMixin:
                     "Fix the error (see `hermes logs`), then /goal resume.")
             return
 
-        # A recurring-report turn is not progress on the goal: judging its text could pause the goal on a
-        # "needs the owner" line or queue a turn per report. A person or an event drained into it is judged.
-        from hermes_cli.goals import GOAL_REPORT_PREFIX
-        if (str(getattr(event, "text", "") or "").startswith(GOAL_REPORT_PREFIX)
-                and not getattr(event, "_absorbed_person_input", False)
-                and not getattr(event, "_goal_chain_real_event", False)
-                and not getattr(event, "_goal_chain_not_self", False)):
+        if await self._status_due_turn(mgr, event, final_response, turn_completed):
             return
 
         # A claimed event is constructed at dequeue. Only its original admission order
@@ -664,6 +671,11 @@ class GatewayGoalsMixin:
             followup = self._synthetic_prompt_event(source, prompt, internal=True, wake_kind="goal", wake_sub="continue")
             followup._goal_self_continuation = True  # provenance for the self-chain hold (t_1e82dd00)
             followup._goal_round = round_key
+            if getattr(self, "_draining", False) is True:
+                # No turn starts here any more. This turn finished, so no resume continues the goal: the
+                # continuation waits for the next boot (its replay re-checks the goal round).
+                await runner._preserve_followup_across_restart(_quick_key, followup, None)
+                return
             runner._enqueue_fifo(_quick_key, followup, adapter)
         except Exception as exc:  # health: allow BLE001 -- best-effort follow-up after reply delivery
             logger.debug("goal continuation: enqueue failed: %s", exc)
@@ -863,7 +875,11 @@ class GatewayGoalsMixin:
         completed = (explicit_completed is not False and not failed) or is_max_iteration_handoff(agent_result)
         unexecuted_wake = (getattr(event, "_goal_idle_wake", False) is True
                            and getattr(event, "_goal_execution_started", False) is not True)
-        if (not unexecuted_wake and not setup_ended and not interrupted
+        # The next boot resumes a turn the drain cut: judging it here would queue a continuation the
+        # draining gateway refuses, and count the cut against the goal.
+        cut_by_drain = (getattr(self, "_draining", False) is True
+                        and getattr(event, "_goal_turn_interrupted", False) is True)
+        if (not unexecuted_wake and not setup_ended and not interrupted and not cut_by_drain
                 and ((final_text.strip() and not failed) or explicit_completed is not None)):
             hooks.insert(0, ("goal continuation", functools.partial(
                 self._post_turn_goal_continuation, event=event, goal_pin=goal_pin, turn_completed=completed,

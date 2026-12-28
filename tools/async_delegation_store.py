@@ -1,17 +1,16 @@
 """Profile-scoped durable state for gateway background delegations.
 
-The JSON registry is an intent/outbox store, not a second delivery consumer.
-Live events continue to use ``process_registry.completion_queue``.
+The registry is an intent/outbox store, not a second delivery consumer.
+Live events continue to use ``process_registry.completion_queue``. It is one JSON file, and with
+``records.delegation_units`` also one row per unit (``tools/delegation_store/units.py``).
 """
 
 from __future__ import annotations
 
 import copy
 import contextlib
-import errno
 import hashlib
 import json
-import math
 import logging
 import os
 import re
@@ -19,11 +18,11 @@ import sys
 import tempfile
 import threading
 import time
-import traceback
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from agent.subagents.live_log import settle_unfinished
 from agent.subagents.redaction import redact_child_result, unwrap_parent_copies
 from agent.subagents.runner_output import (
     _MISSING,
@@ -35,83 +34,29 @@ from agent.subagents.runner_output import (
     isinstance_safe,
 )
 from hermes_constants import get_hermes_home
-from tools.delegation_store import spill
+from tools.delegation_store import spill, units
+from tools.delegation_store.caller_stack import capture_caller_stack
+from tools.delegation_store.choose import (
+    _TERMINAL_STATES, SET_ASIDE, TERMINAL_RETENTION_SECONDS, _terminal_pending, append_lifecycle_event, choose, rescue,
+)
+from tools.delegation_store.records import SCHEMA_VERSION, RegistryError, has_usable_structure
 from tools.delegation_store.sidecars import (
     PLACEMENT_KEYS, fsync_directory, prepare_sidecar_dir, preview, preview_execution, preview_result, preview_source,
-    read_offloaded_record, sidecar_body, sidecar_path, unlink_unreferenced, write_sidecar,
+    sidecar_body, sidecar_path, unlink_unreferenced, write_sidecar,
 )
+from tools.delegation_unit_store import import_pending
 from utils import atomic_json_write
 from utils.gil import copy_json_by_item, sha256_hex
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
 MAX_REDISPATCH_ATTEMPTS = 2
 MAX_COMPLETION_REPLAY_AGE_SECONDS = 48 * 3600.0
 MAX_REGISTRY_RECORDS = 256
-TERMINAL_RETENTION_SECONDS = 7 * 24 * 60 * 60
 ABSOLUTE_RETENTION_SECONDS = 30 * 24 * 60 * 60
 # An admitted wake unconfirmed this long is lost, not pending: same horizon as completion replay.
 ADMITTED_MAX_AGE_SECONDS = MAX_COMPLETION_REPLAY_AGE_SECONDS
 ACTIVE_STALE_SECONDS = 30 * 24 * 60 * 60
-# Lifecycle breadcrumb trail cap per record (oldest entries dropped first).
-MAX_LIFECYCLE_EVENTS = 50
-# Caller-stack frames captured for cancel attribution (innermost frames).
-MAX_ATTRIBUTION_FRAMES = 12
-# sqlite3 binds Python ints as signed 64-bit INTEGER and raises OverflowError
-# outside this range. Persisted timestamps are bound as parameters by the
-# recovery/replay mirrors, so a wider int is not a usable number here.
-_SQLITE_INT_MIN = -(2 ** 63)
-_SQLITE_INT_MAX = 2 ** 63 - 1
-
-class RegistryError(RuntimeError):
-    """Registry cannot be safely read or mutated."""
-
-
-def _capture_caller_stack(*, skip_frames: int = 3) -> list[str]:
-    """Innermost caller frames as compact ``file:line:func`` strings.
-
-    ``skip_frames`` drops this helper, ``_stamp_cancel_attribution``, and
-    the store-internal cancel writer (``cancel_matching`` /
-    ``transition_owned``) so the trail starts at the runtime code that
-    requested the cancellation — the WHO for Phase-0 cancel forensics.
-    """
-    try:
-        frames = traceback.extract_stack()
-        if skip_frames:
-            frames = frames[:-skip_frames]
-        return [
-            f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
-            for frame in frames[-MAX_ATTRIBUTION_FRAMES:]
-        ]
-    except Exception:  # pragma: no cover - forensics must never break a cancel
-        return []
-
-
-def append_lifecycle_event(
-    record: dict[str, Any],
-    event: str,
-    detail: str = "",
-    *,
-    now: float | None = None,
-) -> None:
-    """Append a breadcrumb to the record's additive ``lifecycle`` trail.
-
-    Purely observational (Phase-0 cancel forensics): older readers ignore the
-    key, and records written before the upgrade simply have no trail.
-    """
-    try:
-        trail = record.setdefault("lifecycle", [])
-        if not isinstance(trail, list):  # defensive against hand-edited state
-            return
-        entry: dict[str, Any] = {"event": str(event), "ts": now if now is not None else time.time()}
-        if detail:
-            entry["detail"] = str(detail)[:240]
-        trail.append(entry)
-        if len(trail) > MAX_LIFECYCLE_EVENTS:
-            del trail[: len(trail) - MAX_LIFECYCLE_EVENTS]
-    except Exception:  # pragma: no cover - forensics must never break a write
-        pass
 
 
 def _stamp_cancel_attribution(
@@ -139,7 +84,7 @@ def _stamp_cancel_attribution(
             "caller": str(caller or "unknown"),
             "via": str(via),
             "cancelled_at": now,
-            "stack": _capture_caller_stack(skip_frames=3),
+            "stack": capture_caller_stack(skip_frames=3),
         }
         if selector:
             attribution["selector"] = {
@@ -227,15 +172,36 @@ def _load(
     *,
     allow_invalid_records: bool = False,
     private: bool = False,
-    trusted_records: dict[str, tuple[str, bytes]] | None = None,
     verify_content: bool = False,
     shared: bool = False,
+    turn: units.Turn | None = None,
 ) -> dict[str, Any]:
     """Load a registry; strict mode raises on the first invalid record, lenient quarantines.
 
-    Served from ``_REGISTRY_CACHE`` while the file's (mtime_ns, size, inode, ctime_ns) is unchanged.
     Every result is a private copy nobody else holds, except that ``shared`` without ``private`` returns the
     cached object itself. A later load replaces that object and never changes it, so a reader may keep it.
+    ``records.delegation_units: on`` answers from the rows. ``turn``: the caller holds the registry lock; only
+    such a load may bring the file and the rows together.
+    """
+    mode = turn.mode if turn else units.mode(path)
+    file = units.JsonFile(lambda: _load_json(path, verify_content=True), lambda registry: _rewrite(path, registry))
+    if mode == "on":
+        registry, strict_error = units.load(path, file, _ROW_RULES, turn)
+    else:
+        if turn and mode == "shadow":
+            units.compare(path, file, _ROW_RULES, turn)
+        registry, strict_error = _load_json(path, verify_content=verify_content)
+    if strict_error is not None and not allow_invalid_records:
+        raise RegistryError(strict_error)
+    return registry if shared and not private else _copy_registry(registry)
+
+
+def _load_json(
+    path: Path, *, trusted_records: dict[str, tuple[str, bytes]] | None = None, verify_content: bool = False,
+) -> tuple[dict[str, Any], str | None]:
+    """The JSON file's registry (the cached object: nothing in it may be changed) and its strict error.
+
+    Served from ``_REGISTRY_CACHE`` while the file's (mtime_ns, size, inode, ctime_ns) is unchanged.
     ``trusted_records`` (the records this process just wrote and hashed) forces a re-parse and
     skips re-hashing a record only when the parsed record is EQUAL to the one written.
     ``verify_content`` confirms every cache hit by content hash: a read-modify-write never trusts
@@ -247,7 +213,7 @@ def _load(
         handle = path.open("rb")
     except FileNotFoundError:
         _invalidate_cache(path)
-        return empty_registry()
+        return empty_registry(), None
     with handle:
         st = os.fstat(handle.fileno())  # the inode we read, even if the path is replaced meanwhile
         stamp = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
@@ -269,26 +235,19 @@ def _load(
                     with _REGISTRY_CACHE_LOCK:
                         if _REGISTRY_CACHE.get(key) is cached:
                             _REGISTRY_CACHE[key] = cached[:2] + (now,) + cached[3:]
-                registry, strict_error = cached[3], cached[4]
-                if strict_error is not None and not allow_invalid_records:
-                    raise RegistryError(strict_error)
-                return registry if shared and not private else _copy_registry(registry)
+                return cached[3], cached[4]
         if raw is None:
             raw = handle.read()
     data, strict_error = _parse_registry(raw, path, trusted_records=trusted_records)
     with _REGISTRY_CACHE_LOCK:
         _REGISTRY_CACHE[key] = (stamp, hashlib.sha256(raw).hexdigest(), now, data, strict_error)
-    if strict_error is not None and not allow_invalid_records:
-        raise RegistryError(strict_error)
-    return data if shared and not private else _copy_registry(data)
+    return data, strict_error
 
 
 def _parse_registry(
     raw: bytes, path: Path, *, trusted_records: dict[str, tuple[str, bytes]] | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Lenient parse + per-record validation; also the strict error a strict load would raise."""
-    strict_error: str | None = None
-    trusted_records = trusted_records or {}
     try:
         data = json.loads(raw.decode("utf-8-sig"))
     except Exception as exc:
@@ -300,8 +259,20 @@ def _parse_registry(
         raise RegistryError(reason)
     if not isinstance(data.get("records"), dict):
         raise RegistryError("registry records must be an object")
+    invalid_record_ids, strict_error = _validate(data["records"], trusted_records)
+    if invalid_record_ids:
+        data["_invalid_record_ids"] = invalid_record_ids
+    return data, strict_error
+
+
+def _validate(
+    records: dict[str, Any], trusted_records: dict[str, tuple[str, bytes]] | None = None,
+) -> tuple[list[str], str | None]:
+    """The ids no reader may use, and the error a strict load raises for the first of them."""
+    strict_error: str | None = None
+    trusted_records = trusted_records or {}
     invalid_record_ids: list[str] = []
-    for delegation_id, record in data["records"].items():
+    for delegation_id, record in records.items():
         if not isinstance(record, dict):
             strict_error = strict_error or f"record {delegation_id} must be an object"
             invalid_record_ids.append(str(delegation_id))
@@ -310,79 +281,7 @@ def _parse_registry(
                 delegation_id,
             )
             continue
-        # Reuse the existing per-record quarantine for malformed structures.
-        # Sparse historical terminal outboxes may lack an embedded self ID;
-        # active records and any explicitly supplied self ID must match the key.
-        outbox = record.get("outbox", [])
-        state = record.get("state", "")
-        invalid_state = not isinstance(state, str)
-        invalid_identity = (
-            ((not invalid_state and state in {"running", "recoverable"})
-             or "delegation_id" in record)
-            and record.get("delegation_id") != delegation_id
-        )
-        invalid_outbox = (
-            not isinstance(outbox, list)
-            or any(
-                not isinstance(event, dict)
-                or (event.get("payload") is not None
-                    and not isinstance(event.get("payload"), dict))
-                # The deliverable path binds the ENVELOPE's own completed_at:
-                # _sync_completion writes payload["completed_at"] straight into
-                # the mirror's REAL column. Validating only the record-level
-                # terminal timestamp below let the same unbindable int reach
-                # SQLite through this sibling field and abort recovery for every
-                # healthy delegation in the profile.
-                or (isinstance(event, dict)
-                    and isinstance(event.get("payload"), dict)
-                    and not _is_optional_number(event["payload"].get("completed_at")))
-                # enqueue_pending_outbox ages the event with `now - created_at`
-                # and supersedes restart notices with
-                # `int(payload["attempt_generation"] or -1)`. Both conversions
-                # are unguarded, sit in the same per-record replay loop as the
-                # timestamps above, and raise on a value that merely LOOKS
-                # numeric: `-(10 ** 400)` overflows float(), and inf/nan cannot
-                # convert to int. One malformed sibling field would abort replay
-                # for every healthy delegation in the profile.
-                or (isinstance(event, dict)
-                    and not _is_optional_number(event.get("created_at")))
-                # The admitted-age ceiling computes `now - admitted_at` across the whole
-                # registry; an unconvertible value would abort it for every sibling (7aaf4b17dca7).
-                or (isinstance(event, dict)
-                    and not _is_optional_number(event.get("admitted_at")))
-                or (isinstance(event, dict)
-                    and isinstance(event.get("payload"), dict)
-                    and not _is_optional_number(event["payload"].get("attempt_generation")))
-                for event in outbox
-            )
-        )
-        # The recovery loops convert these without guards (float(created_at),
-        # int(generation/redispatch_count)) and .get() into attempt. A
-        # valid-checksum record carrying a bad scalar would raise out of the
-        # per-record loop and abort the WHOLE profile's recovery/replay, so it
-        # is quarantined here like any other malformed structure. bool is
-        # rejected explicitly: it is an int subclass, so `completed_at: true`
-        # would otherwise persist as timestamp 1.
-        attempt_field = record.get("attempt")
-        invalid_numeric = (
-            (attempt_field is not None and not isinstance(attempt_field, dict))
-            or not _is_optional_number(record.get("created_at"))
-            or not _is_optional_number(record.get("updated_at"))
-        )
-        if isinstance(attempt_field, dict) and not invalid_numeric:
-            invalid_numeric = (
-                not _is_optional_number(attempt_field.get("generation"))
-                or not _is_optional_number(attempt_field.get("redispatch_count"))
-                or not _is_optional_number(attempt_field.get("started_at"))
-                or not _is_optional_number(attempt_field.get("submitted_at"))
-            )
-        terminal_field = record.get("terminal")
-        if not invalid_numeric and terminal_field is not None:
-            invalid_numeric = (
-                not isinstance(terminal_field, dict)
-                or not _is_optional_number(terminal_field.get("completed_at"))
-            )
-        if invalid_state or invalid_identity or invalid_outbox or invalid_numeric:
+        if not has_usable_structure(delegation_id, record):
             strict_error = strict_error or f"record {delegation_id} has invalid state/identity/outbox structure"
             invalid_record_ids.append(str(delegation_id))
             logger.error("async_delegation_registry_invalid delegation_id=%s reason=structure",
@@ -401,9 +300,7 @@ def _parse_registry(
                 "async_delegation_registry_invalid delegation_id=%s reason=integrity",
                 delegation_id,
             )
-    if invalid_record_ids:
-        data["_invalid_record_ids"] = invalid_record_ids
-    return data, strict_error
+    return invalid_record_ids, strict_error
 
 
 def read_registry(profile_home: Path | None = None) -> dict[str, Any]:
@@ -419,7 +316,8 @@ def _prepare_directory(path: Path) -> None:
         pass
 
 
-def _write(path: Path, registry: dict[str, Any]) -> None:
+def _write(path: Path, registry: dict[str, Any]) -> dict[str, tuple[str, bytes]]:
+    """Replace the JSON file; returns the integrity and canonical bytes of every record it hashed."""
     _prepare_directory(path)
     registry["schema_version"] = SCHEMA_VERSION
     registry["updated_at"] = time.time()
@@ -438,13 +336,35 @@ def _write(path: Path, registry: dict[str, Any]) -> None:
     except BaseException:
         _invalidate_cache(path)
         raise
-    # Refresh the read cache from the bytes actually on disk (never this caller's object, which it
-    # may keep mutating). Records equal to what we just hashed are not re-hashed; anything else
-    # (quarantined records, a value that did not round-trip) is fully re-validated.
-    try:
-        _load(path, allow_invalid_records=True, trusted_records=written)
-    except Exception:
-        _invalidate_cache(path)
+    return written
+
+
+def _rewrite(path: Path, registry: dict[str, Any]) -> dict[str, Any]:
+    """Write ``registry``, all of it read from JSON, and return it as a reader of the file would get it."""
+    written = _copy_registry(registry)
+    _write(path, written)
+    invalid = registry.get("_invalid_record_ids")
+    return {**written, "_invalid_record_ids": invalid} if invalid else written
+
+
+def _commit(path: Path, registry: dict[str, Any], turn: units.Turn) -> None:
+    """The end of a locked write: the file first, then the rows, then the side files nothing names any more.
+
+    Without rows to read, the read cache is refreshed from the bytes actually on disk (never this
+    caller's object, which it may keep mutating). Records equal to what we just hashed are not
+    re-hashed; anything else (quarantined records, a value that did not round-trip) is fully re-validated."""
+    # Sidecars of records dropped in this transaction are unlinked only after the registry
+    # that no longer references them is durably on disk (Prism de9f5c835503).
+    unlinks = registry.pop(_SIDECAR_UNLINKS_KEY, [])
+    units.stamp_file(path, registry, turn)
+    written = _write(path, registry)
+    if turn.mode != "on":
+        try:
+            _load_json(path, trusted_records=written)
+        except Exception:  # health: allow BLE001 -- the write stands, whatever is wrong with the cache; the next read parses
+            _invalidate_cache(path)
+    units.save(path, registry, _ROW_RULES, turn)
+    unlink_unreferenced(path, registry, unlinks)
 
 
 #: Default wait for the registry lock. Every holder loads (and a writer rewrites + fsyncs) the
@@ -529,6 +449,7 @@ def locked_registry(
     if snapshot and not write and os.name != "nt":
         yield _load(path, allow_invalid_records=True, shared=shared)
         return
+    turn = units.Turn(units.mode(path), write)  # once: the load and the write of one transaction never disagree
     lpath = path.with_suffix(".lock")  # Same captured home, even if cwd/symlink changes.
     _prepare_directory(path)
     if timeout is None:
@@ -580,14 +501,11 @@ def locked_registry(
                              f"argv={argv}".encode("utf-8", "replace"))
                 handle.flush()
         acquired_at = time.monotonic()
-        registry = _load(path, allow_invalid_records=True, private=write, verify_content=write, shared=shared)
+        registry = _load(path, allow_invalid_records=True, private=write, verify_content=write, shared=shared,
+                         turn=turn)
         yield registry
-        # Sidecars of records dropped in this transaction are unlinked only after the registry
-        # that no longer references them is durably on disk (Prism de9f5c835503).
-        unlinks = registry.pop(_SIDECAR_UNLINKS_KEY, [])
         if write:
-            _write(path, registry)
-            unlink_unreferenced(path, registry, unlinks)
+            _commit(path, registry, turn)
     finally:
         _log_lock_timing(path, write, started, acquired_at, caller)
         if acquired:
@@ -618,14 +536,6 @@ def write_for_tests(registry: dict[str, Any], profile_home: Path | None = None) 
     with locked_registry(profile_home) as current:
         current.clear()
         current.update(copy.deepcopy(registry))
-
-
-def _terminal_pending(record: dict[str, Any]) -> bool:
-    return any(
-        event.get("state") in {"pending", "admitted"}
-        for event in record.get("outbox", [])
-        if isinstance(event, dict)
-    )
 
 
 def admitted_past_ceiling(event: dict[str, Any], now: float) -> bool:
@@ -680,7 +590,6 @@ def _expire_admitted_unserved(registry: dict[str, Any], path: Path, now: float) 
                 )
 
 
-_TERMINAL_STATES = frozenset({"done", "failed", "cancelled"})
 # A settled terminal record's archived result keeps everything but the per-child tool traces
 # once it is this old (D5): nothing reads tool_trace back out of the registry or its mirror.
 COMPACT_TERMINAL_AFTER_SECONDS = 24 * 60 * 60
@@ -978,11 +887,12 @@ def _prune(registry: dict[str, Any], now: float, path: Path, *, limit: int | Non
         if not isinstance(record, dict):
             continue
         state = record.get("state")
-        if state not in {"done", "failed", "cancelled"}:
+        if state not in _TERMINAL_STATES and state != SET_ASIDE:
             continue
         updated = float(record.get("updated_at") or record.get("created_at") or 0.0)
         age = now - updated
-        if (not _terminal_pending(record) and age >= TERMINAL_RETENTION_SECONDS) or age >= ABSOLUTE_RETENTION_SECONDS:
+        settled = state != SET_ASIDE and not _terminal_pending(record)
+        if age >= (TERMINAL_RETENTION_SECONDS if settled else ABSOLUTE_RETENTION_SECONDS):
             removable.append((updated, delegation_id))
     for _, delegation_id in sorted(removable):
         _remove_sidecar(registry, path, records.pop(delegation_id, None))
@@ -1000,6 +910,14 @@ def _prune(registry: dict[str, Any], now: float, path: Path, *, limit: int | Non
         if len(records) <= cap:
             break
         _remove_sidecar(registry, path, records.pop(delegation_id, None))
+
+
+_ROW_RULES = units.Rules(_validate, choose, rescue, ABSOLUTE_RETENTION_SECONDS)
+
+
+def remember_record(path: Path, spill_file: Path, spilled: dict[str, Any]) -> bool | None:
+    """``spill.remember_record`` for the registry at ``path``."""
+    return spill.remember_record(path, spill_file, spilled, lambda: _load_json(path, verify_content=True)[0], _ROW_RULES)
 
 
 def _attempt_id(delegation_id: str, generation: int) -> str:
@@ -1466,6 +1384,7 @@ def append_terminal(
     budget_seconds: float | None = None,
     from_spill: bool = False,
     hand_to_drain: bool = False,
+    lost_unit: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Write the attempt's terminal result + outbox event; None when the attempt is not current.
 
@@ -1479,7 +1398,8 @@ def append_terminal(
     drain delivers. ``budget_seconds=0``: one attempt and no spill, for a caller that comes back.
     ``from_spill``: the unit finished before the shutdown that marked it ``recoverable``, so that state takes it.
     ``hand_to_drain`` (a unit runner, often deprioritised): a live gateway writes the result from the file; None
-    then. This process writes only if none takes it, or if the result has no archive (its file lacks accounting)."""
+    then. This process writes only if none takes it, or if the result has no archive (its file lacks accounting).
+    ``lost_unit`` (``units.lost_unit``): the unit as the rows have it, for a registry that has lost it."""
     result = unwrap_parent_copies(result)
     # Everything that depends only on the result happens before the lock (see _redacted_output).
     output = _redacted_output(result)
@@ -1494,25 +1414,30 @@ def append_terminal(
         return _append_terminal_once(
             delegation_id, attempt_id, result, status, output, archived_result, redacted_archive,
             path=path, queued_boot_id=queued_boot_id, timeout=timeout,
-            open_states=("running", "recoverable") if from_spill else ("running",))
+            open_states=("running", SET_ASIDE, "recoverable") if from_spill else ("running", SET_ASIDE), lost_unit=lost_unit)
 
     kept = {"delegation_id": delegation_id, "attempt_id": attempt_id, "status": _envelope_safe(status),
             "result": redacted_archive if redacted_archive is not None else output}
-    return spill.write_or_spill(write, spill.spill_path(path, attempt_id), kept,
-                                lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget,
-                                prepare=lambda: shrink_registry(path),
-                                hand_to_drain_of=path if hand_to_drain and redacted_archive is not None else None)
+    file = spill.spill_path(path, attempt_id)
+    payload = spill.write_or_spill(write, file, kept, lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget,
+                                   prepare=lambda: shrink_registry(path),
+                                   on_refusal=lambda: remember_record(path, file, kept),
+                                   hand_to_drain_of=path if hand_to_drain and redacted_archive is not None else None)
+    if payload is not None:
+        settle_unfinished(delegation_id, payload["status"], payload.get("error"), path.parent.parent,
+                          results=payload.get("results"), summary=payload.get("summary"))
+    return payload
 
 
 def _append_terminal_once(
     delegation_id: str, attempt_id: str, result: Any, status: Any, output: dict[str, Any], archived_result: Any,
     redacted_archive: dict[str, Any] | None, *, path: Path, queued_boot_id: Any, timeout: float,
-    open_states: tuple[str, ...],
+    open_states: tuple[str, ...], lost_unit: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     with locked_registry(path=path, timeout=timeout) as registry:
         if delegation_id in set(registry.get("_invalid_record_ids", [])):
             return None
-        record = registry["records"].get(delegation_id)
+        record = registry["records"].get(delegation_id, copy.deepcopy(units.still_lost(registry, lost_unit)))
         if not isinstance(record, dict):
             return None
         if record.get("state") not in open_states or record.get("attempt", {}).get("attempt_id") != attempt_id:
@@ -1535,6 +1460,7 @@ def _append_terminal_once(
             else "failed"
         )
         payload = _terminal_payload(record, result, status, output)
+        registry["records"][delegation_id] = record
         event_id = f"{delegation_id}:terminal:g{record['attempt']['generation']}"
         payload["event_id"] = event_id
         if archived_result is None and result is not None:
@@ -1672,7 +1598,7 @@ def enqueue_record_outbox(
         if delegation_id in set(registry.get("_invalid_record_ids", [])):
             return queued
         record = registry["records"].get(delegation_id)
-        if not isinstance(record, dict):
+        if not isinstance(record, dict) or import_pending(registry_path(profile_home).parent.parent, record):
             return queued
         try:
             canonical_terminal(registry, delegation_id)
@@ -1688,6 +1614,7 @@ def enqueue_record_outbox(
             created_at = event.get("created_at")
             if isinstance(created_at, (int, float)) and now - created_at > MAX_COMPLETION_REPLAY_AGE_SECONDS:
                 event.update(state="dropped", drop_reason="stale_completion", delivered_at=now)
+                logger.warning("async_delegation_outbox_dropped event_id=%s reason=stale_completion", event.get("event_id"))
                 continue
             event["queued_boot_id"] = current_boot_id
             queued.append(copy.deepcopy(event.get("payload") or {}))
@@ -1781,9 +1708,9 @@ def cancel_matching(
     by a DIFFERENT boot that is still ALIVE is skipped; a record owned by a
     dead boot (crash recovery) or carrying no owner (legacy) stays cancellable.
     """
-    if not registry_path(profile_home).exists():
+    if not units.has_registry(registry_path(profile_home)):
         return 0
-    count = 0
+    cancelled: list[str] = []
     with locked_registry(profile_home) as registry:
         now = time.time()
         invalid_record_ids = set(registry.get("_invalid_record_ids", []))
@@ -1865,8 +1792,10 @@ def cancel_matching(
                     event["state"] = "dropped"
                     event["drop_reason"] = "cancelled"
                     event["delivered_at"] = now
-            count += 1
-    return count
+            cancelled.append(str(delegation_id))
+    for delegation_id in cancelled:  # a unit still unwinding overwrites this with its children's own outcomes
+        settle_unfinished(delegation_id, "cancelled", f"stopped: {reason}", registry_path(profile_home).parent.parent)
+    return len(cancelled)
 
 
 def is_boot_id_alive(boot_id: str) -> bool:
@@ -1918,13 +1847,14 @@ def _restart_payload(
 
 
 def _fail_recovery_record(
-    record: dict[str, Any], error: str, now: float, *, emit_event: bool,
+    record: dict[str, Any], error: str, now: float, *, home: Path, emit_event: bool,
     event_suffix: str | None = None,
 ) -> None:
     record["state"] = "failed"
     record["updated_at"] = now
     record["terminal"] = {"status": "error", "error": _envelope_safe(error),
                           "completed_at": now}
+    settle_unfinished(str(record.get("delegation_id")), "error", error, home)
     # A checksum-valid record can carry a truthy NON-DICT route; `or {}` only
     # catches falsy values, so route.get() below would raise and abort the
     # whole claim_recoveries loop, stranding every later healthy delegation.
@@ -1977,6 +1907,7 @@ def claim_recoveries(
         return [], summary
     claimed: list[dict[str, Any]] = []
     now = time.time()
+    home = registry_path(profile_home).parent.parent
     with locked_registry(profile_home) as registry:
         invalid_record_ids = set(registry.get("_invalid_record_ids", []))
         for delegation_id, record in list(registry["records"].items()):
@@ -2025,6 +1956,7 @@ def claim_recoveries(
                     record,
                     error,
                     now,
+                    home=home,
                     emit_event=bool(route.get("platform") and route.get("session_key")),
                 )
                 summary["failed_validation"] += 1
@@ -2044,7 +1976,7 @@ def claim_recoveries(
                 continue
             summary["eligible"] += 1
             if now - float(record.get("created_at") or now) > ACTIVE_STALE_SECONDS:
-                _fail_recovery_record(record, "stale_record", now,
+                _fail_recovery_record(record, "stale_record", now, home=home,
                                       emit_event=True, event_suffix="stale")
                 continue
             # RC-1: a dead boot's claim with no executor-submission telemetry did
@@ -2053,7 +1985,7 @@ def claim_recoveries(
             if int(attempt.get("generation") or 0) > 0 and attempt.get("submitted_at") is None:
                 redispatch_count = max(0, redispatch_count - 1)
             if redispatch_count >= MAX_REDISPATCH_ATTEMPTS:
-                _fail_recovery_record(record, "restart_attempts_exhausted", now,
+                _fail_recovery_record(record, "restart_attempts_exhausted", now, home=home,
                                       emit_event=True, event_suffix="exhausted")
                 summary["exhausted"] += 1
                 logger.warning(
@@ -2217,7 +2149,7 @@ def claim_detached_adoptions(
     whose effect is not confirmed yet): the caller re-runs the pass later in the same boot."""
     adopted: list[dict[str, Any]] = []
     kill: list[dict[str, Any]] = []
-    if not registry_path(profile_home).exists():
+    if not units.has_registry(registry_path(profile_home)):
         return adopted, kill
     home = registry_path(profile_home).parent.parent
     unfenced = stand_down_unknown(home) if stand_down_unknown else []
@@ -2287,15 +2219,15 @@ def claim_detached_adoptions(
                 else:
                     record.pop("detached", None)
                 continue
-            if state not in {"running", "recoverable"}:
+            if state not in {"running", "recoverable", SET_ASIDE}:
                 continue
             if record.get("detached_fence") == attempt.get("attempt_id"):
                 continue  # its dispatcher stood this attempt down; claim_recoveries re-dispatches it
             owned_dirs.add(str(job_dir))
             owner = str(attempt.get("owner_boot_id") or "")
-            if state == "running" and (owner == current_boot_id or owner_alive(owner)):
+            if state != "recoverable" and (owner == current_boot_id or owner_alive(owner)):
                 continue
-            if now - float(record.get("created_at") or now) > ACTIVE_STALE_SECONDS:
+            if state != SET_ASIDE and now - float(record.get("created_at") or now) > ACTIVE_STALE_SECONDS:
                 killed_dirs.add(str(job_dir))
                 ident, known = _lookup_identity(identity, job_dir, block)
                 if ident:
@@ -2308,7 +2240,7 @@ def claim_detached_adoptions(
                                           "attempt_id": attempt.get("attempt_id")}
                 else:
                     record.pop("detached", None)
-                _fail_recovery_record(record, "stale_record", now, emit_event=True, event_suffix="stale")
+                _fail_recovery_record(record, "stale_record", now, home=home, emit_event=True, event_suffix="stale")
                 continue
             status = probe(job_dir, block)
             if status == "dead" and survivors is not None:
@@ -2409,42 +2341,6 @@ def _lookup_identity(identity, job_dir: Path, block) -> tuple[dict[str, Any] | N
         return None, False
 
 
-def _is_optional_number(value: Any) -> bool:
-    """True for None or a real finite number the consumers can actually use.
-
-    ``bool`` is a subclass of ``int``, so an ``isinstance`` check would accept
-    ``completed_at: true`` and persist it as timestamp ``1``.
-
-    An ``int`` must also survive the ``float()`` conversion the recovery and
-    replay loops perform: a checksum-valid ``created_at`` of ``10**400`` passes
-    a bare type check, then raises ``OverflowError`` mid-scan and aborts
-    recovery for every healthy delegation in the profile. A value the consumer
-    cannot convert is not a valid number.
-
-    ``float()`` is not the only conversion, and it is not the tightest one:
-    these numbers are bound as SQLite parameters, and sqlite3 refuses any int
-    outside the signed 64-bit range with ``OverflowError: Python int too large
-    to convert to SQLite INTEGER``. ``2 ** 100`` is a finite JSON integer whose
-    ``float()`` succeeds, so the isfinite check alone let it through validation
-    and it then raised out of the per-record recovery loop, aborting
-    restoration of every healthy sibling. Bound ints to what the consumer can
-    actually bind. Floats are NOT range-limited: sqlite3 binds any finite float
-    as REAL.
-    """
-    if value is None:
-        return True
-    if type(value) is int:
-        if not (_SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX):
-            return False
-        try:
-            return math.isfinite(float(value))
-        except (OverflowError, ValueError):
-            return False
-    if type(value) is float:
-        return math.isfinite(value)
-    return False
-
-
 def canonical_terminal(registry, delegation_id, path: Path | None = None):
     """Validate terminal identity for both canonical and mirror consumers.
 
@@ -2504,7 +2400,7 @@ def canonical_terminal(registry, delegation_id, path: Path | None = None):
         # terminal.result is a bounded preview; the full result lives in the sidecar. Without a
         # readable sidecar, None keeps the SQLite mirror's existing result_json instead of
         # overwriting it with the preview.
-        full = read_offloaded_record(path, record) if path is not None else None
+        full = units.full_record(path, record) if path is not None else None
         terminal = full.get("terminal") if isinstance(full, dict) else None
         result = terminal.get("result") if isinstance(terminal, dict) else None
         if not isinstance(result, dict):
@@ -2548,8 +2444,8 @@ def enqueue_pending_outbox(
         for delegation_id, record in registry["records"].items():
             if str(delegation_id) in invalid_record_ids:
                 continue
-            if not isinstance(record, dict):
-                continue
+            if not isinstance(record, dict) or import_pending(registry_path(profile_home).parent.parent, record):
+                continue  # held back: the card-end drain imports the unit's own store, then queues it
             try:
                 canonical_terminal(registry, delegation_id)
             except Exception:
@@ -2568,10 +2464,8 @@ def enqueue_pending_outbox(
                     continue
                 if event.get("queued_boot_id") == current_boot_id:
                     continue
-                # JSON outbox events need not have a legacy SQLite row. Apply
-                # the replay horizon here, before any consumer can inject them.
-                # Age the event, not the dispatch: a long-running task may have
-                # completed just now. Missing timestamps are not proof of age.
+                # The replay horizon, before a consumer can inject them: JSON events need not have a legacy SQLite
+                # row. It ages the event, not a long-running dispatch; a missing timestamp is not proof of age.
                 created_at = event.get("created_at")
                 if isinstance(created_at, (int, float)) and now - created_at > MAX_COMPLETION_REPLAY_AGE_SECONDS:
                     event["state"] = "dropped"

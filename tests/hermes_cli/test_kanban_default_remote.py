@@ -462,11 +462,9 @@ def test_i0_ignores_lines_not_from_the_gateway():
 
 def _run(conn, tid, *, outcome, summary="", event=None, host="ace-ai", ended=None):
     ended = int(ended or time.time())
-    cur = conn.execute("INSERT INTO task_runs (task_id, status, started_at, ended_at, outcome, summary) "
-                       "VALUES (?,?,?,?,?,?)", (tid, "done", ended - 60, ended, outcome, summary))
+    cur = conn.execute("INSERT INTO task_runs (task_id, status, started_at, ended_at, outcome, summary, host) "
+                       "VALUES (?,?,?,?,?,?,?)", (tid, "done", ended - 60, ended, outcome, summary, host))
     rid = cur.lastrowid
-    conn.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?,?,?,?,?)",
-                 (tid, rid, "worker_allocated", json.dumps({"host": host}), ended - 60))
     if event:
         conn.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
                      "VALUES (?,?,?,?,?)", (tid, rid, event, "{}", ended - 30))
@@ -548,7 +546,8 @@ def test_r10_a_second_placement_miss_parked_needs_input_is_still_a_gap(home, mon
         for host, want in (("ace-ai", "rerouted"), ("ci-box", "needs_input")):
             rid = kb.claim_task(conn, tid).current_run_id
             conn.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?,?,?,?,?)",
-                         (tid, rid, "worker_allocated", json.dumps({"host": host}), int(time.time())))
+                         (tid, rid, "spawned", "{}", int(time.time())))
+            conn.execute("UPDATE task_runs SET host=? WHERE id=?", (host, rid))
             conn.commit()
             assert pff.reroute_or_park(conn, tid, rid, pff.absent_line("imessage", host), placed_host=host) == want
             runs.append(rid)

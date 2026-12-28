@@ -80,10 +80,13 @@ def canonical_home_key(path: Path) -> str:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class ProfileScope:
-    """The profile a store handle is bound to: its resolved home folder and a label."""
+    """The profile a store handle is bound to: its resolved home folder and a label. ``store_dir`` is set for a store
+    of that profile kept outside its home folder (a delegation unit's own): the key, and so the identity and the file,
+    are that folder's, while ``profile_dir`` stays the home that configuration, identity and caches are read from."""
 
     profile_dir: Path
     name: str = field(compare=False)
+    store_dir: Path | None = field(default=None, compare=False)
     hermes_home_key: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -92,7 +95,14 @@ class ProfileScope:
         if not self.name:
             raise ValueError("ProfileScope.name must be non-empty")
         object.__setattr__(self, "profile_dir", _canonical_dir(self.profile_dir))
-        object.__setattr__(self, "hermes_home_key", os.path.normcase(str(self.profile_dir)))
+        if self.store_dir is not None:
+            object.__setattr__(self, "store_dir", _canonical_dir(self.store_dir))
+        object.__setattr__(self, "hermes_home_key", os.path.normcase(str(self.store_dir or self.profile_dir)))
+
+    @property
+    def home_scope(self) -> ProfileScope:
+        """The scope of the profile's home store: this one unless ``store_dir`` is set."""
+        return self if self.store_dir is None else ProfileScope(profile_dir=self.profile_dir, name=self.name)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, ProfileScope):

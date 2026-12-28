@@ -10,15 +10,20 @@ import pytest
 
 
 _SIGUSR2_CHILD = """
-import os, signal, sys, time
+import os, signal, sys, threading, time
 from types import SimpleNamespace
 sys.path.insert(0, sys.argv[2])
 from gateway.run_startup import GatewayStartupMixin
 runner = object.__new__(GatewayStartupMixin)
 runner.config = SimpleNamespace(log_dir=sys.argv[1])
 runner._start_install_faulthandler()
-print("ready", flush=True)
-time.sleep(30)
+def parked_worker():
+    time.sleep(30)
+threading.Thread(target=parked_worker, daemon=True).start()
+def main_loop():
+    print("ready", flush=True)
+    time.sleep(30)
+main_loop()
 """
 
 
@@ -45,4 +50,7 @@ def test_sigusr2_stack_dump_leaves_the_gateway_running(tmp_path):
         child.kill()
         child.wait()
     dump = (tmp_path / "gateway_faulthandler.log").read_text(encoding="utf-8")
-    assert "Thread 0x" in dump or "Current thread" in dump
+    # Only the thread that took the signal: walking another running thread's frames can segfault
+    # the gateway (python/cpython#116008; it did on 2026-12-26).
+    assert "in main_loop" in dump
+    assert "parked_worker" not in dump

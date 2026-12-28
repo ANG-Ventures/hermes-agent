@@ -741,7 +741,7 @@ def _refs_and_config(dest):
     return refs, sorted(line for line in cfg.splitlines() if not line.startswith("remote.origin.url "))
 
 
-@pytest.mark.parametrize("opts", [["--single-branch"], ["--no-tags"], ["--single-branch", "--no-tags", "-b", "feat"]])
+@pytest.mark.parametrize("opts", [["--single-branch"], ["--single-branch", "--no-tags", "-b", "feat"]])
 def test_kanban_clone_single_branch_and_no_tags_are_served_from_the_template(env, cow, monkeypatch, opts):
     """4 --single-branch and 1 --no-tags clones fell back ``unsupported_opts`` on the Studio (t_877a0b28):
     both only shape the registering clone's refs and remote config, never the working tree, so the cache
@@ -766,6 +766,62 @@ def test_kanban_clone_single_branch_and_no_tags_are_served_from_the_template(env
     assert row["opts_passed"] == [o for o in opts if o.startswith("--")]
 
 
+def _remote_refs(dest):
+    return set(_git("for-each-ref", "--format=%(refname:lstrip=2)", "refs/remotes", "refs/tags", cwd=dest).splitlines())
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_kanban_clone_fetches_one_branch_and_another_on_request(env, cow, monkeypatch, cached):
+    """Every clone downloaded all 1,837 hermes-home branches (t_d0295a8e). ``git fetch origin <b>`` must still
+    write ``origin/<b>``: that is how a worker resumes a PR branch."""
+    _git("tag", "v1", env["c3"], cwd=env["bare"])
+    if cached:
+        built(env)
+    dest = env["base"] / "ws" / "k"
+    assert _kanban_cli(["-q", URL, str(dest)], env["s"] if cached else wc.Settings(), monkeypatch) == 0
+    assert _remote_refs(dest) == {"origin/HEAD", "origin/main"}
+    _git("fetch", "-q", "origin", "feat", cwd=dest)
+    assert _remote_refs(dest) == {"origin/HEAD", "origin/main", "origin/feat"}
+    _git("checkout", "-q", "feat", cwd=dest)
+    assert _git("rev-parse", "HEAD", cwd=dest) == env["c3"]
+    _git("fetch", "-q", "origin", cwd=dest)
+    assert "v1" in _remote_refs(dest)                                   # a later fetch follows tags as before
+
+
+def test_kanban_clone_of_a_branch_has_the_default_branch_and_the_templates_commit(env, cow, monkeypatch):
+    """``origin/main`` is what a PR branch is diffed against. The template can be ahead of the mirror, so a branch
+    alone would lack the template's commit and write the whole tree (``far_commit``)."""
+    built(env)
+    (env["work"] / "later.txt").write_text("after the mirror was filled\n")
+    c4 = _commit(env["work"], "c4")
+    _git("push", "-q", str(env["bare"]), "main", cwd=env["work"])
+    wc.refresh(SLUG)
+    dest = env["base"] / "ws" / "k"
+    assert _kanban_cli(["-q", "-b", "feat", URL, str(dest)], env["s"], monkeypatch) == 0
+    assert _remote_refs(dest) == {"origin/HEAD", "origin/main", "origin/feat"}
+    assert _git("rev-parse", "origin/HEAD", cwd=dest) == c4 and _status(dest) == ""
+    row = log(env)[-1]
+    assert row["T"] == c4 and row["cow"] is True and row["reason"] is None
+
+
+def test_kanban_clone_no_single_branch_gets_every_branch_from_the_cache(env, cow, monkeypatch):
+    built(env)
+    dest = env["base"] / "ws" / "k"
+    assert _kanban_cli(["-q", "--no-single-branch", URL, str(dest)], env["s"], monkeypatch) == 0
+    assert _remote_refs(dest) == {"origin/HEAD", "origin/main", "origin/feat"}
+    assert log(env)[-1]["cow"] is True
+
+
+def test_a_create_row_names_the_priority_and_the_time_of_each_step(env, cow, monkeypatch):
+    """126 clones took over 60 s and the log could not say in which step or at which priority (t_d0295a8e)."""
+    built(env)
+    assert _kanban_cli(["-q", URL, str(env["base"] / "ws" / "k")], env["s"], monkeypatch) == 0
+    row = log(env)[-1]
+    assert set(row["steps_ms"]) == {"lock", "check", "copy", "verify", "mirror", "git_clone", "refs", "index"}
+    assert sum(row["steps_ms"].values()) <= row["ms"] + len(row["steps_ms"])
+    assert row["nice"] == os.getpriority(os.PRIO_PROCESS, 0) and ("background" in row) == (sys.platform == "darwin")
+
+
 def test_kanban_clone_single_branch_fallback_forwards_the_options(env, cow, monkeypatch):
     """No template: plain git gets --single-branch/--no-tags unchanged."""
     seen = []
@@ -777,7 +833,7 @@ def test_kanban_clone_single_branch_fallback_forwards_the_options(env, cow, monk
     assert row["reason"] == "no_template"
 
 
-@pytest.mark.parametrize("opts", [["--depth", "1"], ["--no-checkout"], ["--no-single-branch"], ["-o", "up"], ["-v"],
+@pytest.mark.parametrize("opts", [["--depth", "1"], ["--no-checkout"], ["-o", "up"], ["-v"],
                                   ["--filter", "tree:0"], ["--filter", "blob:none", "--depth", "1"]])
 def test_kanban_clone_options_the_cache_cannot_make_run_plain_with_a_row(env, cow, monkeypatch, opts):
     built(env)
@@ -903,6 +959,36 @@ def test_switch_and_templates_root_come_from_the_host_root_config(tmp_path, monk
     assert wc.templates_root() == ws / ".templates"
     (root / "config.yaml").write_text(": not yaml [")
     assert wc.settings().enabled is False                               # unreadable host config = OFF
+
+
+def test_a_card_loop_run_home_reads_the_pool_host_switch(tmp_path, monkeypatch):
+    """A card whose loop runs on a pool host has HERMES_HOME=~/.hermes-worker/runs/<run>/profiles/<p>. The run's
+    own root has no config.yaml, so the cache read off there while the host had it on (t_b1f717cf)."""
+    import base64
+    import io
+    import tarfile
+
+    from hermes_cli.kanban_loop_remote import make_home
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "fleet-drive").mkdir()
+    worker = tmp_path / ".hermes-worker"
+    worker.symlink_to(tmp_path / "fleet-drive")                     # ace-ai and ace-media: the root is a link
+    (worker / "config.yaml").write_text("worktree_cache:\n  enabled: true\n  scopes: [kanban_clone]\n")
+    buf = io.BytesIO()
+    tarfile.open(fileobj=buf, mode="w:gz").close()
+    home = make_home({"task": "t_x", "profile": "daedalus", "home": base64.b64encode(buf.getvalue()).decode(),
+                      "slots": [], "registry": ""}, worker / "runs")
+    monkeypatch.delenv(wc.ENV_TEMPLATES, raising=False)
+    monkeypatch.delenv(wc.ENV_SWITCH, raising=False)
+    for hermes_home in (home, worker):                              # the loop's shell, and the mirrors timer
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        assert wc.cache_active("kanban_clone", wc.settings()) is True
+        assert wc.templates_root() == worker / "kanban" / "workspaces" / ".templates"
+    other = tmp_path / "elsewhere" / "runs" / "r1"                  # any other runs/ directory is its own root
+    other.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(other / "profiles" / "p"))
+    assert wc.settings().enabled is False
 
 
 # --------------------------------------------------------------------------- templates root per volume (t_259301d7)

@@ -43,6 +43,8 @@ from agent.daemon_pool import DaemonThreadPoolExecutor
 from storage_user_copy import error_type_name
 from tools import async_delegation_store as _store
 from tools.delegation_store import spill
+from tools.delegation_store.held import registry_refusal
+from tools.delegation_unit_store import import_pending
 from tools.context import propagate_context_to_thread
 from agent.subagents.auto_resume import waiting_on_resume
 from agent.subagents.live_log import show_transcript_paths
@@ -627,9 +629,8 @@ def _offer_pending(completions, target_queue, *, startup: bool = False) -> int:
     for completion in completions:
         delegation_id = completion.delegation_id
         with _orphan_lock:
-            if (home, delegation_id) in _offered:
-                # The owner's explicit startup replay and the first-consume replay
-                # (process_registry.restore_completions) may both run: offer once.
+            if (home, delegation_id) in _offered or import_pending(producer_home, completion.event):
+                # Offered by the other replay (startup, first consume), or its unit's store is not imported yet.
                 continue
         evt = completion.event
         if isinstance(evt, dict):
@@ -1391,7 +1392,8 @@ def _single_status(result: dict[str, Any]) -> str:
     # No == on runner data (__eq__ is user-defined); the store guards hostile values. Default only when absent.
     status = _output._safe_get(result, "status")
     if status is None or (type(status) is str and not status):
-        return "completed"
+        error = _output._safe_get(result, "error")  # a refused build answers an error and no status (t_e3b71296)
+        return "error" if type(error) is str and error else "completed"
     return status
 
 
@@ -1416,8 +1418,7 @@ def preflight_admission(*, max_async_children: int, durable: bool) -> Optional[d
         rejection = _store.admission_refusal(profile_home=_registry_path().parent.parent,
                                              max_records=_MAX_REGISTRY_RECORDS)
         if rejection is not None:
-            return {"status": "rejected", "reason": rejection,
-                    "error": "Durable async delegation registry unavailable."}
+            return registry_refusal(rejection, _registry_path())
     return None
 
 
@@ -1482,8 +1483,7 @@ def _persist_durable_intents(records: list[dict[str, Any]]) -> Optional[dict[str
             for earlier in records[:i]:
                 _retract_durable_intent(earlier)
                 earlier.pop("attempt_id", None)  # a retry of a busy registry registers it afresh
-            return {"status": "rejected", "reason": rejection,
-                    "error": "Durable async delegation registry unavailable; no children started."}
+            return registry_refusal(rejection, _registry_path())
         record["attempt_id"] = durable["attempt"]["attempt_id"]
         record["registry_profile_home"] = str(profile_home)
     for record in records:
@@ -3021,12 +3021,11 @@ def recover_async_delegations(
                 result = value if isinstance(value, dict) else {}
                 child_results = result.get("results") or []
                 if child_results and all(
-                    item.get("status") not in {"completed", "success"}
-                    for item in child_results
+                    item.get("status") not in {"completed", "success"} for item in child_results
                 ):
                     status = "error"
                 else:
-                    status = result.get("status") or "completed"
+                    status = _single_status(result)
             except dd.HandedOff:
                 handed_off = True  # shutdown handed the re-dispatched child to the next boot
             except Exception as exc:

@@ -26,12 +26,14 @@ from .db_bootstrap import (
     add_column_if_missing,
     configure_connection,
     ensure_external_content_fts,
+    integrity_flagged,
     refuse_schema_version_too_new,
     run_versioned_migrations,
 )
 
 _DELETE_SESSION_SCOPE_TABLE = "temp_lcm_delete_session_scope"
 _DELETE_SESSION_SCOPE_INSERT_CHUNK = 512
+_SHARED_NODES_TABLE = "temp_lcm_shared_nodes"
 from .search_query import (
     AGE_DECAY_RATE,
     compute_search_candidate_cap,
@@ -289,8 +291,14 @@ class SummaryDAG:
     def stage_delete_session_scope(
         conn: sqlite3.Connection,
         session_ids: Sequence[str],
+        *,
+        keep_shared: bool = False,
     ) -> int:
-        """Stage an arbitrarily large caller-owned session scope in TEMP SQL."""
+        """Stage an arbitrarily large caller-owned session scope in TEMP SQL.
+
+        With ``keep_shared``, ``delete_node_batch`` leaves the scope's nodes that also summarize a session outside
+        it. They are found through the raw messages, so stage before those are deleted.
+        """
         normalized = tuple(sorted({str(value) for value in session_ids if value}))
         conn.execute(
             f"CREATE TEMP TABLE IF NOT EXISTS {_DELETE_SESSION_SCOPE_TABLE}("
@@ -302,7 +310,37 @@ class SummaryDAG:
                 f"INSERT INTO {_DELETE_SESSION_SCOPE_TABLE}(session_id) VALUES(?)",
                 ((value,) for value in normalized[offset:offset + _DELETE_SESSION_SCOPE_INSERT_CHUNK]),
             )
+        conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {_SHARED_NODES_TABLE}(node_id INTEGER PRIMARY KEY)")
+        conn.execute(f"DELETE FROM {_SHARED_NODES_TABLE}")
+        if keep_shared:
+            SummaryDAG._stage_shared_nodes(conn)
         return len(normalized)
+
+    @staticmethod
+    def _stage_shared_nodes(conn: sqlite3.Connection) -> None:
+        """Walk each scoped node's whole source tree to its raw messages. A source that is already gone proves
+        nothing and does not make a node shared."""
+        conn.execute(
+            f"""
+            WITH RECURSIVE walk(root_id, source_type, source_id) AS (
+                SELECT n.node_id, n.source_type, CAST(j.value AS INTEGER)
+                FROM {_DELETE_SESSION_SCOPE_TABLE} AS scope
+                JOIN summary_nodes AS n ON n.session_id = scope.session_id
+                JOIN json_each(n.source_ids) AS j
+                UNION
+                SELECT walk.root_id, child.source_type, CAST(j.value AS INTEGER)
+                FROM walk
+                JOIN summary_nodes AS child ON walk.source_type = 'nodes' AND child.node_id = walk.source_id
+                JOIN json_each(child.source_ids) AS j
+            )
+            INSERT INTO {_SHARED_NODES_TABLE}(node_id)
+            SELECT DISTINCT walk.root_id
+            FROM walk
+            JOIN messages AS m ON walk.source_type = 'messages' AND m.store_id = walk.source_id
+            WHERE NOT EXISTS (SELECT 1 FROM {_DELETE_SESSION_SCOPE_TABLE} AS scope
+                              WHERE scope.session_id = m.session_id)
+            """
+        )
 
     @staticmethod
     def delete_node_batch(
@@ -322,7 +360,7 @@ class SummaryDAG:
         limit = max(1, min(256, int(batch_size)))
         if not staged_scope and not SummaryDAG.stage_delete_session_scope(conn, session_ids):
             return []
-        where = "1 = 1"
+        where = f"n.node_id NOT IN (SELECT node_id FROM {_SHARED_NODES_TABLE})"
         args: list[object] = []
         order = "n.session_id, n.node_id"
         if min_depth is not None:
@@ -644,7 +682,11 @@ class SummaryDAG:
         # query with no term left after it. A raw natural-language question is
         # NOT one of those: it sanitizes to a term form the index answers, so it
         # stays on the FTS path (F31 §3).
-        if requires_like_fallback(query, safe_query):
+        # A flagged index can miss summaries without an error (same rule as MessageStore.search).
+        with self._db_lock:
+            assert self._conn is not None
+            flagged = integrity_flagged(self._conn, build_nodes_fts_spec())
+        if flagged or requires_like_fallback(query, safe_query):
             return self._search_like(query, session_id=session_id, limit=limit, sort=sort, source=source)
 
         order_by = _build_search_order_by(sort, "COALESCE(n.latest_at, n.created_at)")

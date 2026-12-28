@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 
 from agent.i18n import t
+from gateway.channel_pin import pick_refusal
 
 logger = logging.getLogger("gateway.run")
 
@@ -24,6 +25,8 @@ class GatewayInboundMoaMixin:
         moa_payload = event.get_command_args().strip()
         if not moa_payload:
             return True, moa_usage()
+        if refusal := pick_refusal(self, source):
+            return True, refusal
         preset = await default_preset()
         from gateway.session_policy import policy_for_source
         policy = policy_for_source(self, source)

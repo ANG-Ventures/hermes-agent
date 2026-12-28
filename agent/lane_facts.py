@@ -13,14 +13,15 @@ import re
 import threading
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Mapping, Optional
+from urllib.parse import urlsplit
 
-from agent.relay_lanes import _lane_table, grammar_pattern, unalias
+from agent.relay_lanes import _lane_table, box_pin, grammar_pattern, unalias
 from hermes_constants import hermes_home_key
 
 logger = logging.getLogger(__name__)
 
 CAPABILITIES = ("session_affinity", "lane_header", "error_class_v2", "seat_attribution",
-                "eligibility", "anthropic_body_cap")
+                "seat_receipt", "eligibility", "anthropic_body_cap", "conversation_envelope")
 
 Host = Literal["box", "local"]
 
@@ -57,7 +58,8 @@ class _Shape:
 
 @dataclass(frozen=True)
 class _Pool:
-    name: str
+    name: str                                  # as its row spells it
+    lane: str                                  # as lane_of spells it: claude-bapr for a row named claude-baprs
     capabilities: frozenset[str]
 
 
@@ -80,11 +82,15 @@ class _Grammar:
         return _Shape(m["family"], family.modes[m["mode"]] if m["mode"] else None, m["host"],
                       None if m["harness"] == family.harness else m["harness"])
 
+    def spell(self, shape: _Shape, face: str) -> str:
+        return f"{self.prefix}{shape.family}{shape.mode or ''}{shape.host}{face}{shape.harness or ''}"
+
 
 _HOSTS: dict[str, Host] = {"p": "box", "l": "local"}
 # A seat number, or the letter name a usage-registry row gives its seat (claude-alx-s).
 _TAIL = r"(?:-(?:(?P<n>0|[1-9][0-9]*)|(?P<word>[a-z]+)))?"
-_MALFORMED = (AttributeError, KeyError, TypeError, ValueError, re.error)
+_TEXT_FIELDS = ("transport", "mode", "aux", "env_url_var", "env_key_var", "env_key_fallback", "live_when")
+_MALFORMED = (AttributeError, KeyError, OverflowError, TypeError, ValueError, re.error)
 
 
 @dataclass
@@ -96,7 +102,9 @@ class _Home:
     aliases: dict[str, str] = field(default_factory=dict)
     grammar: Optional[_Grammar] = None         # the last good one
     table_read: Optional[dict[str, Any]] = None  # the table last compiled, good or bad
+    table_good: bool = False                   # the table on disk now is the one ``grammar`` came from
     seats: Optional[dict[str, str]] = None     # the seat names ``generation`` last counted
+    ever_pools: set[str] = field(default_factory=set)  # every pool published or read from a good table, in both spellings; only grows
 
 
 _lock = threading.Lock()
@@ -141,9 +149,22 @@ def _family(row: Mapping[str, Any], table: Mapping[str, Any]) -> _Family:
 
 
 def _row_capabilities(row: Mapping[str, Any]) -> frozenset[str]:
-    listed = row.get("capabilities")
-    # A name this runtime does not know comes from a newer table and has no reader here.
-    return frozenset(listed).intersection(CAPABILITIES) if isinstance(listed, list) else frozenset()
+    """The row's list. Raises ValueError for a row with a field of the wrong kind, or with no list at all
+    (a table older than capabilities): what such a table would grant is a guess."""
+    name, listed = row["name"], row.get("capabilities")
+    if not isinstance(listed, list) or not all(isinstance(word, str) for word in listed):
+        raise ValueError(f"{name}: capabilities is not a list of words")
+    relay, path = row.get("relay"), row.get("path")
+    if not isinstance(relay, str) or not isinstance(path, str) or not path.startswith("/"):
+        raise ValueError(f"{name}: relay or path is malformed")
+    url = urlsplit(relay)
+    if url.scheme not in ("http", "https") or not url.hostname or url.port == 0:   # .port raises for a bad one
+        raise ValueError(f"{name}: relay is no URL")
+    for key in _TEXT_FIELDS:
+        if not isinstance(row.get(key), (str, type(None))):
+            raise ValueError(f"{name}: {key} is not text")
+    # A word this runtime does not know comes from a newer table and has no reader here.
+    return frozenset(listed).intersection(CAPABILITIES)
 
 
 def _compile(table: dict[str, Any]) -> _Grammar:
@@ -171,7 +192,12 @@ def _compile(table: dict[str, Any]) -> _Grammar:
         shape = grammar.shape(m) if m else None
         if m is None or shape is None or m["face"] in grammar.pin_faces:
             raise ValueError(f"{row['name']!r} is not a pooled lane name")
-        pools[shape] = _Pool(row["name"], _row_capabilities(row))
+        # The usage-registry field that carries a lane's address. claude-cpr has none: no seat can serve it.
+        if not {f"{shape.family}.{shape.host}", f"{shape.family}.{shape.mode}.{shape.host}"} & set(table["url_fields"]):
+            raise ValueError(f"{row['name']!r} is a lane the usage registry has no field for")
+        if shape in pools:
+            raise ValueError(f"{row['name']!r} and {pools[shape].name!r} are one lane")
+        pools[shape] = _Pool(row["name"], grammar.spell(shape, m["face"]), _row_capabilities(row))
     return replace(grammar, pools=pools)
 
 
@@ -179,10 +205,10 @@ def _current_grammar(home: _Home) -> Optional[_Grammar]:
     table, what = _lane_table(), f"lane-names.json of {home.key}"
     with _lock:
         if table is None:
-            home.table_read = None
+            home.table_read, home.table_good = None, False
             _warn_once(what, "missing or not a JSON object")
         elif table != home.table_read:
-            home.table_read = table
+            home.table_read, home.table_good = table, False
             try:
                 fresh = _compile(table)
             except _MALFORMED as exc:
@@ -191,6 +217,8 @@ def _current_grammar(home: _Home) -> Optional[_Grammar]:
                 if fresh != home.grammar:
                     home.grammar, home.generation = fresh, _next_generation()
                 _warned.discard(what)
+                home.table_good = True
+                home.ever_pools.update(name for pool in fresh.pools.values() for name in (pool.name, pool.lane))
         return home.grammar
 
 
@@ -237,10 +265,9 @@ def _parse(grammar: _Grammar, name: str) -> Optional[LaneFacts]:
         return None
     family = grammar.families[shape.family]
     pool = grammar.pools.get(shape)
-    base = f"{grammar.prefix}{shape.family}{shape.mode or ''}{shape.host}{m['face']}{shape.harness or ''}"
     number = "" if seat is None else "-0" if seat == "local" else "-" + seat.removeprefix("sub-vps-")
     return LaneFacts(
-        name=base + number, family=shape.family, face="pin" if pinned else "pool",
+        name=grammar.spell(shape, m["face"]) + number, family=shape.family, face="pin" if pinned else "pool",
         host=_HOSTS[shape.host], mode=grammar.modes[shape.mode] if shape.mode else None,
         harness=grammar.harnesses[shape.harness or family.harness], seat=seat,
         pool=pool.name if pool and pinned else None, billing=family.billing,
@@ -249,8 +276,12 @@ def _parse(grammar: _Grammar, name: str) -> Optional[LaneFacts]:
 
 def register(facts: LaneFacts, aliases: tuple[str, ...] = ()) -> None:
     """Publish ``facts`` under its name and ``aliases`` for the bound home; the same name again replaces both."""
+    if not facts.capabilities <= set(CAPABILITIES):
+        facts = replace(facts, capabilities=facts.capabilities.intersection(CAPABILITIES))
     home = _bound_home()
     with _lock:
+        if facts.face == "pool":
+            home.ever_pools.add(facts.name)
         kept = {a: name for a, name in home.aliases.items() if name != facts.name}
         new_aliases = {**kept, **{a.strip().lower(): facts.name for a in aliases}}
         if home.published.get(facts.name) == facts and new_aliases == home.aliases:
@@ -277,6 +308,77 @@ def lane_of(provider: Optional[str]) -> Optional[LaneFacts]:
     grammar = _current_grammar(home)
     parsed = _parse(grammar, name) if grammar else None
     return (_published_facts(home, parsed.name) or parsed) if parsed else None
+
+
+def table_is_trusted() -> bool:
+    """Whether the bound home's lane-names.json, as it is on disk now, was accepted whole. :func:`lane_of`
+    may still answer from an older copy when it was not; a reader that grants something asks here first."""
+    home = _bound_home()
+    _current_grammar(home)
+    return home.table_good
+
+
+# What the runtime did for each pool before it read the table (ontology A1 L3, L4). These answer while there
+# is no table to trust, so a bad or missing file changes nothing. A new pool belongs in the table, not here.
+_A_POOL = frozenset({"eligibility", "seat_attribution", "seat_receipt", "session_affinity", "lane_header",
+                     "error_class_v2"})
+_TUI_POOL = frozenset({"seat_receipt", "lane_header", "error_class_v2"})
+WITHOUT_A_TABLE: Mapping[str, frozenset[str]] = {
+    "claude-apr": _A_POOL | {"anthropic_body_cap"}, "claude-alr": _A_POOL, "claude-alrs": _A_POOL,
+    "claude-alrf": _A_POOL, "claude-dalrs": _A_POOL, "claude-dalrf": _A_POOL,
+    "claude-bpr": _A_POOL - {"session_affinity", "lane_header"},
+    "claude-btpr": _TUI_POOL, "claude-bpr-tui": _TUI_POOL,
+    "claude-dtlr": _TUI_POOL, "claude-dtlrs": _TUI_POOL, "claude-dtlrf": _TUI_POOL,
+}
+
+
+def _pool_rows() -> Mapping[str, frozenset[str]]:
+    """Every pool and its words, from the table on disk now, not from what was published: a grant ends when
+    its table is replaced, refused or deleted, and an edited row counts from the next question."""
+    home = _bound_home()
+    grammar = _current_grammar(home)
+    if grammar is None or not home.table_good:
+        return WITHOUT_A_TABLE
+    return {pool.name: pool.capabilities for pool in grammar.pools.values()}
+
+
+def pools(capability: Optional[str] = None) -> frozenset[str]:
+    """The pools whose row lists ``capability``; every pool without one."""
+    return frozenset(name for name, words in _pool_rows().items() if capability is None or capability in words)
+
+
+def ever_pools() -> frozenset[str]:
+    """Every pool this process has known in the bound home, also after its row or its table is gone. For a
+    restriction, which must outlive the row; a grant asks :func:`pools`."""
+    home = _bound_home()
+    _current_grammar(home)
+    with _lock:
+        return frozenset(home.ever_pools)
+
+
+def pool_words(provider: Optional[str]) -> Optional[frozenset[str]]:
+    """What the row of the pool ``provider`` lists. None when the name has no row of its own: a pin, a vendor,
+    a pool nobody described. That is "unknown", never "cannot"."""
+    rows = _pool_rows()
+    if rows is WITHOUT_A_TABLE:
+        return rows.get(str(provider or "").strip().lower())
+    facts = lane_of(provider)
+    return rows.get(facts.name) if facts and facts.face == "pool" else None
+
+
+def pool_capabilities(provider: Optional[str]) -> frozenset[str]:
+    """What the pool ``provider`` may be granted; empty for a pin and for a name that is no pool."""
+    return pool_words(provider) or frozenset()
+
+
+def lane_capabilities(provider: Optional[str]) -> frozenset[str]:
+    """As :func:`pool_capabilities`, but a pin answers with its pool's row. A name the record does not know
+    (no table to trust, ``claude-apx-07``) is read as the box pin it spells."""
+    facts = lane_of(provider) if table_is_trusted() else None
+    if facts and facts.face == "pin":
+        return pool_capabilities(facts.pool)
+    pin = None if facts else box_pin(provider)
+    return pool_capabilities({"a": "claude-apr", "b": "claude-bpr"}.get(pin[0]) if pin else provider)
 
 
 def generation() -> int:

@@ -449,13 +449,40 @@ def test_marker_whose_run_cannot_be_proven_cut_off_is_retired_and_paged(home, le
                 "UPDATE executions SET status='unknown', error=?, finished_at=? WHERE id=?",
                 (executions._OWNER_WEDGED_REASON, datetime.now(timezone.utc).isoformat(),
                  owner.run_id))
+    marked = _job()["replay_pending"]["marked_at"]
     _restart()
     job = _job()
     assert "replay_pending" not in job
     assert job["enabled"] is False and job["state"] == "completed"
     assert _fire_if_due() == []
-    assert [k for k, _ in home.pages] == [f"uncertain-{JOB_ID}"]
+    assert [k for k, _ in home.pages] == [f"uncertain-{JOB_ID}-{_epoch(marked)}"]
     assert f"hermes cron resume {JOB_ID} --run-now" in home.pages[0][1]
+
+
+@pytest.mark.parametrize("record, field, kind", [
+    ("fire_claim", "at", "orphaned"),
+    ("run_claim", "at", "orphaned"),
+    ("replay_pending", "marked_at", "uncertain"),
+])
+def test_two_cutoffs_of_one_job_have_two_page_keys(home, monkeypatch, record, field, kind):
+    from cron import jobs, shutdown_replay
+
+    monkeypatch.setattr(jobs, "_claim_owner_is_dead", lambda claim: True)
+    _seed()
+    job = _job()
+    # Two boots over the same persisted record, then a different cutoff in the same second.
+    for stamp in ("2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00",
+                  "2025-01-01T00:00:00.000001+00:00", "unreadable", None):
+        _shift_clock(monkeypatch, 60)
+        jobs.save_jobs([{**job, record: {"by": "gone", field: stamp}}])
+        if kind == "orphaned":
+            assert shutdown_replay.release_orphaned_claims() == [JOB_ID]
+        else:
+            assert shutdown_replay.consume_replay_markers()[kind] == [JOB_ID]
+    key = f"{kind}-{JOB_ID}"
+    assert [k for k, _ in home.pages] == [
+        f"{key}-1735689600", f"{key}-1735689600", f"{key}-1735689600.000001", key, key,
+    ]
 
 
 def test_sigkill_mid_run_is_not_replayed_and_pages_once(home):
@@ -473,7 +500,7 @@ def test_sigkill_mid_run_is_not_replayed_and_pages_once(home):
     assert _fire_if_due() == []
     assert len(home.pages) == 1
     key, text = home.pages[0]
-    assert key == f"orphaned-{JOB_ID}"
+    assert key == f"orphaned-{JOB_ID}-{_epoch(killed['fire_claim']['at'])}"
     assert JOB_ID in text and "NOT replayed" in text
 
     _restart()
@@ -551,12 +578,17 @@ def test_gateway_stop_sweep_requests_replay_markers(monkeypatch):
     assert seen.get("replay_marker") is True
 
 
+def _epoch(stamp):
+    return str(datetime.fromisoformat(stamp).timestamp()).removesuffix(".0")
+
+
 def test_owner_gone_after_possible_delivery_is_uncertain(home):
     _seed()
     _owner(home.path, "ambiguous", signal.SIGTERM)
+    marked = _job()["replay_pending"]["marked_at"]
     _restart()
     assert _fire_if_due() == []
-    assert [key for key, _ in home.pages] == [f"uncertain-{JOB_ID}"]
+    assert [key for key, _ in home.pages] == [f"uncertain-{JOB_ID}-{_epoch(marked)}"]
 
 
 @pytest.mark.parametrize("change", ["recurring", "script"])

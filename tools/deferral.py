@@ -31,7 +31,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from hermes_cli import config as hermes_config
 from hermes_cli.config_defaults import DEFAULT_CONFIG
 from session_rules.recovery import (
-    BRIDGE_TOOL_NAMES, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, normalize_tool_call_entries,
+    BRIDGE_TOOL_NAMES, RENAMED_MEMORY_TOOLS, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME,
+    normalize_tool_call_entries,
 )
 from tools.registry import tool_error
 from tools.toolsets import _HERMES_CORE_TOOLS, CLIENT_SURFACE_TOOLSETS, TOOLSET_SESSION_PLATFORMS
@@ -335,7 +336,7 @@ class ToolSearchConfig:
             max_search_limit=max_search_limit,
             listing=_tri_state(raw.get("listing", "auto")),
             listing_max_tokens=_clamped_int(raw.get("listing_max_tokens"), 4000, 200, 60000),
-            defer_tools=(frozenset(str(n).strip() for n in defer_raw if str(n).strip())
+            defer_tools=(frozenset(RENAMED_MEMORY_TOOLS.get(n, n) for n in (str(raw).strip() for raw in defer_raw) if n)
                          if isinstance(defer_raw, (list, tuple, set)) else None))
 
 

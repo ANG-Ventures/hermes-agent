@@ -8,19 +8,25 @@ adapter is the thing under test. Every timing rule runs on an injected clock.
 import asyncio
 import json
 import logging
+import sqlite3
 from types import SimpleNamespace
 
 import aiohttp
 import pytest
 import pytest_asyncio
 
+from fabric.connector.buffer import KEEP_S, Buffer
 from fabric.connector.core import MAX_FRAME_BYTES, ConnectorServer
 from fabric.connector.discord.inbound import discord_descriptor
+from fabric.connector.holder import KeptShelf, open_buffer
 from fabric.connector.ownership import (
     COORDINATOR_DOWN_LINE,
     FENCED,
+    MAX_OFFERS,
     QUIET_CALL,
     QUIET_PATH,
+    SET_DOWN_SPAN_S,
+    TOO_LARGE_LINE,
     ChatOwnership,
 )
 from fabric.contracts import wire
@@ -45,13 +51,14 @@ FABRIC_ON = {"placement": {"sessions": "fabric"}}
 class Rig:
     """A holder on loopback: its platform, its coordinator and its clocks are the test's."""
 
-    def __init__(self):
+    def __init__(self, home="", buffer=None, keys=KEYS, dead_letter=None):
         self.clock, self.wall_ms, self.coordinator = 1000.0, NOW_MS, True
         self.sent, self.said, self.platform_result = [], [], {"success": True}
         self.server = ConnectorServer(lambda host: [SECRET] if host in (A, B) else [])
         self.server.front("999", discord_descriptor(2000, ["send", "edit", "typing"]))
-        self.own = ChatOwnership(self.server, KEYS, self._send, say=self._say, coordinator_up=self._coordinator_up,
-                                 clock=lambda: self.clock, wall_ms=lambda: self.wall_ms)
+        self.own = ChatOwnership(self.server, keys, self._send, say=self._say, coordinator_up=self._coordinator_up,
+                                 home=home, buffer=buffer, dead_letter=dead_letter, clock=lambda: self.clock,
+                                 wall_ms=lambda: self.wall_ms)
 
     async def _send(self, _link, frame):
         self.sent.append(frame["action"])
@@ -65,14 +72,14 @@ class Rig:
             raise ConnectionRefusedError("no route to the coordinator")
         return self.coordinator
 
-    def grant(self, session_id, host, epoch, expires_in_ms=60_000):
+    def grant(self, session_id, host, epoch, expires_in_ms=60_000, key_id=KEY_ID, key=KEY):
         return wire.sign_grant({"session_id": session_id, "host": host, "epoch": epoch,
                                 "expires_at_ms": self.wall_ms + expires_in_ms, "coordinator_epoch": 1,
-                                "held_until_ms": 0, "hold_reason": ""}, KEY_ID, KEY)
+                                "held_until_ms": 0, "hold_reason": ""}, key_id, key)
 
-    async def message(self, number, chat_id="13"):
+    async def message(self, number, chat_id="13", session_key="1"):
         """One message from the platform, as the inbound adapter hands it over."""
-        await self.own.take(SimpleNamespace(wire={
+        await self.own.take(SimpleNamespace(session_key=session_key, wire={
             "text": f"message {number}", "message_type": "text", "message_id": str(number),
             "source": {"platform": "discord", "chat_id": chat_id, "scope_id": "1"}}))
 
@@ -132,6 +139,11 @@ class Host:
             await self._write({"type": "inbound_ack", "bufferId": buffer_id})
         await self.call(op="fabric_hold")
 
+    async def failed(self, buffer_id, error):
+        """Say that the offer of *buffer_id* failed, then wait until the holder has read it."""
+        await self._write({"type": "inbound_failed", "bufferId": buffer_id, "error": error})
+        await self.call(op="fabric_hold")
+
     def messages(self):
         return [message_id for message_id, _ in self.inbound]
 
@@ -146,6 +158,21 @@ async def rig():
     made = Rig()
     await made.server.start("127.0.0.1", 0)
     yield made
+    await made.server.stop()
+
+
+@pytest_asyncio.fixture
+async def dial_home():
+    """A holder whose home is A, and how to dial it."""
+    made, hosts = Rig(home=A), []
+    await made.server.start("127.0.0.1", 0)
+
+    async def dial_one(host_id):
+        hosts.append(await Host.dial(made, host_id))
+        return hosts[-1]
+    yield made, dial_one
+    for host in hosts:
+        await host.close()
     await made.server.stop()
 
 
@@ -242,6 +269,102 @@ async def test_a_claimed_chat_goes_only_to_its_host_and_a_second_claim_is_refuse
     assert (a.messages(), b.messages()) == (["1"], ["2", "3"])
 
 
+@pytest.mark.asyncio
+async def test_two_users_sessions_in_one_channel_can_be_on_two_computers(rig, dial):
+    a, b = await dial(A), await dial(B)
+    for host, session_id, user in ((a, "s1", "42"), (b, "s2", "43")):
+        key = f"agent:main:discord:group:13:{user}"
+        assert await host.hold(rig.grant(session_id, host.id, 1), chat={"scope_id": key, "chat_id": "13"}) == {
+            session_id: ""}
+    await rig.message(1, session_key="agent:main:discord:group:13:42")
+    await rig.message(2, session_key="agent:main:discord:group:13:43")
+    await async_wait_until(lambda: a.inbound and b.inbound, what="both deliveries")
+    assert (a.messages(), b.messages()) == (["1"], ["2"])
+
+
+@pytest.mark.asyncio
+async def test_a_computer_the_holder_has_not_heard_for_45_s_no_longer_keeps_its_chat_from_another(rig, dial):
+    """5212bda54c18 (card t_e9af36c8): a computer that went down never releases, and after /new the chat's next
+    session, on another computer, was refused for good."""
+    a, b = await dial(A), await dial(B)
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    rig.clock += 44
+    assert await b.hold(rig.grant("s2", B, 1)) == {"s2": f"the chat is {A}'s"}
+    rig.clock += 1                          # a session whose holder is silent for 30 s has stopped itself by now
+    assert await b.hold(rig.grant("s2", B, 1)) == {"s2": ""}
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": f"the chat is {B}'s"}     # back, and the chat has gone
+    await rig.message(1)
+    await async_wait_until(lambda: b.inbound, what="the chat's message at its new computer")
+    assert a.inbound == []
+
+
+@pytest.mark.asyncio
+async def test_a_computer_that_lost_its_chat_to_another_cannot_speak_until_it_holds_a_chat_again(rig, dial):
+    """cbbc07cf5ac3: the silent computer's session kept its host and epoch, so a late frame of it still went out
+    into the chat the other computer now holds."""
+    a, b = await dial(A), await dial(B)
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    assert (await a.say("s1", 1, row="before"))["success"]
+    rig.clock += 45
+    assert await b.hold(rig.grant("s2", B, 1)) == {"s2": ""}
+    late = await a.say("s1", 1, row="late")
+    assert not late["success"] and late["code"] == "fenced" and len(rig.sent) == 1
+    assert await a.hold(rig.grant("s1", A, 1), chat=None) == {"s1": ""}    # a hold that names no chat gives none back
+    assert not (await a.say("s1", 1, row="late"))["success"]
+    assert (await b.say("s2", 1))["success"]
+    rig.clock += 45                                                         # B goes silent in turn: A takes it back
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    assert (await a.say("s1", 1, row="again"))["success"]
+
+
+@pytest.mark.asyncio
+async def test_a_newer_grant_that_names_no_chat_does_not_let_the_computer_that_lost_its_chat_speak(rig, dial):
+    """6f636c3341a5: a hold of the session under a newer epoch, or from another computer, dropped the mark while
+    the other computer's session still held the chat."""
+    a, b = await dial(A), await dial(B)
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    rig.clock += 45
+    assert await b.hold(rig.grant("s2", B, 1)) == {"s2": ""}               # B takes the chat A went silent in
+    assert await a.hold(rig.grant("s1", A, 2), chat=None) == {"s1": ""}    # A's session, a newer grant, no chat
+    late = await a.say("s1", 2, row="late")
+    assert not late["success"] and late["code"] == "fenced" and rig.sent == []
+    assert await b.hold(rig.grant("s1", B, 3), chat=None) == {"s1": ""}    # the session moves, still in no chat
+    assert not (await b.say("s1", 3, row="late"))["success"] and rig.sent == []
+    rig.clock += 45
+    assert await a.hold(rig.grant("s1", A, 4)) == {"s1": ""}               # it gets a chat again: it may speak
+    assert (await a.say("s1", 4, row="again"))["success"]
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_chat_went_to_another_on_the_same_computer_cannot_speak_into_it(rig, dial):
+    """28589b4cb4f5; model `same-computer-taker-unmarked` (card t_f608c341): only a taker on another computer
+    marked the session that lost the chat, so after /new on one computer the earlier session's late frame went out,
+    also once the newer session had released."""
+    a = await dial(A)
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    assert await a.hold(rig.grant("s1", A, 1), rig.grant("s2", A, 1)) == {"s1": "", "s2": ""}   # s2 takes the chat
+    late = await a.say("s1", 1, row="late")
+    assert not late["success"] and late["code"] == "fenced" and rig.sent == []
+    assert await a.hold(rig.grant("s1", A, 1), chat=None, release=[rig.grant("s2", A, 1)]) == {"s1": ""}
+    assert not (await a.say("s1", 1, row="late"))["success"] and rig.sent == []     # the chat is nobody's now
+
+
+@pytest.mark.asyncio
+async def test_a_release_does_not_let_the_session_speak_again_or_an_older_grant_return(rig, dial):
+    """6a6c92e24d35; models `release-clears-fence` and `release-forgets-epoch`: a release dropped the session's
+    record, and with it the mark and the epoch, so a hold that named no chat let it speak and a grant below the
+    one it released was taken."""
+    a, b = await dial(A), await dial(B)
+    assert await a.hold(rig.grant("s1", A, 2)) == {"s1": ""}
+    assert await a.hold(release=[rig.grant("s1", A, 2)]) == {}
+    assert await a.hold(rig.grant("s1", A, 2), chat=None) == {"s1": ""}             # held again, in no chat
+    assert not (await a.say("s1", 2, row="late"))["success"] and rig.sent == []
+    assert await a.hold(release=[rig.grant("s1", A, 2)]) == {}
+    assert "moved" in (await b.hold(rig.grant("s1", B, 1)))["s1"]                   # below what it released at
+    assert await b.hold(rig.grant("s1", B, 3)) == {"s1": ""}                        # it gets the chat: it may speak
+    assert (await b.say("s1", 3))["success"]
+
+
 # ---- the buffer and its acknowledgements ----------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -309,7 +432,7 @@ async def test_an_event_too_large_for_one_frame_is_dropped_and_what_follows_it_s
     a = await dial(A)
     await a.hold(rig.grant("s1", A, 1))
     with caplog.at_level(logging.ERROR, logger="fabric.connector.ownership"):
-        await rig.own.take(SimpleNamespace(wire={
+        await rig.own.take(SimpleNamespace(session_key="1", wire={
             "text": "x" * (MAX_FRAME_BYTES + 1), "message_type": "text", "message_id": "1",
             "source": {"platform": "discord", "chat_id": "13", "scope_id": "1"}}))
         await rig.message(2)
@@ -317,6 +440,423 @@ async def test_an_event_too_large_for_one_frame_is_dropped_and_what_follows_it_s
     assert a.messages() == ["2"]
     assert rig.own.buffer.unacked({("discord", "1", "13")})[0].event["message_id"] == "2"
     assert "dropped" in caplog.text
+    assert rig.said == [("13", TOO_LARGE_LINE)]
+
+
+# ---- the home gateway, and what outlives the holder -----------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_home_gets_and_answers_every_chat_no_other_computer_holds(dial_home):
+    rig, dial = dial_home
+    home, b = await dial(A), await dial(B)
+    await rig.message(1)
+    await async_wait_until(lambda: home.messages() == ["1"], what="the home has the message")
+    assert (await home.call(op="send", chat_id="13", content="no header"))["success"]
+    assert (await b.call(op="send", chat_id="13", content="not the home"))["code"] == FENCED
+
+    await b.hold(rig.grant("s1", B, 1))
+    await rig.message(2)
+    await async_wait_until(lambda: b.messages() == ["1", "2"], what="the new holder of the chat has its messages")
+    assert (await home.call(op="send", chat_id="13", content="too late"))["code"] == FENCED
+    assert (await home.call(op="send", chat_id="12", content="x", metadata={"thread_id": "13"}))["code"] == FENCED
+    assert (await home.call(op="send", chat_id="14", content="another chat"))["success"]
+    assert [sent["content"] for sent in rig.sent] == ["no header", "another chat"]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_that_goes_to_another_computer_during_a_write_takes_the_rest_with_it(dial_home, monkeypatch):
+    rig, dial = dial_home
+    b = await dial(B)
+    await rig.message(1)
+    await rig.message(2)                  # both wait for the home
+    deliver, written = rig.server.deliver, []
+
+    async def slow(host, event, buffer_id):
+        written.append((host, event["message_id"]))
+        if len(written) == 1:
+            await b.hold(rig.grant("s1", B, 1))
+        return await deliver(host, event, buffer_id)
+    monkeypatch.setattr(rig.server, "deliver", slow)
+    home = await dial(A)
+    await async_wait_until(lambda: b.messages() == ["1", "2"], what="the chat's new computer has both")
+    await home.call(op="get_chat_info", chat_id="13")
+    assert (home.messages(), [message for host, message in written if host == A]) == (["1"], ["1"])
+
+
+async def offer_fails(rig, *failing, ack=(), error="OperationalError: database is locked"):
+    """One link of the home A: it is written what waits, acknowledges *ack*, says of *failing* that their offer
+    failed, and goes."""
+    host = await Host.dial(rig, A)
+    waiting = len(rig.own.buffer.unacked(rig.own.buffer.chats()))
+    await async_wait_until(lambda: len(host.inbound) == waiting, what="what waits, on this link")
+    await host.ack(*ack)
+    for buffer_id in failing:
+        await host.failed(buffer_id, error)
+    await host.close()
+
+
+@pytest.mark.asyncio
+async def test_a_message_its_host_cannot_take_is_set_down_after_five_failed_offers(tmp_path):
+    """The 16:3x ruling, point 2: the holder counts the offers of a message its host said it could not take, in
+    its file. At the fifth, ten minutes after the first and with other messages taken meanwhile, the message goes
+    to the dead-letter sink and is offered no more; nobody acknowledged it. The chat's later messages overtake it.
+    A link that ends with no word of a message is no failed offer."""
+    path, set_down = tmp_path / "holder.db", []
+
+    async def holder(wall_ms=NOW_MS):
+        rig = Rig(home=A, buffer=Buffer(path=path), dead_letter=set_down.append)
+        rig.wall_ms = wall_ms
+        await rig.server.start("127.0.0.1", 0)
+        return rig
+
+    rig = await holder()
+    await rig.message(1)
+    for _link in range(MAX_OFFERS + 1):                        # a host that restarts, and says nothing of it
+        host = await Host.dial(rig, A)
+        await async_wait_until(lambda: host.messages() == ["1"], what="the message, on every link")
+        await host.close()
+    assert (set_down, rig.own.buffer.get("1").tries) == ([], ())
+
+    for offer in range(1, MAX_OFFERS):
+        host = await Host.dial(rig, A)
+        await async_wait_until(lambda: host.messages()[:1] == ["1"], what="the message again")
+        await rig.message(1 + offer)                           # a later message of the chat is not held back
+        await async_wait_until(lambda: len(host.inbound) == 2, what="the later message")
+        await host.ack(host.inbound[1][1])
+        await host.failed("1", f"RuntimeError: try {offer}")
+        stranger = await Host.dial(rig, B)
+        await stranger.failed("1", "not its chat's computer")  # counts for nothing
+        await stranger.close()
+        await host.close()
+        rig.wall_ms += int(SET_DOWN_SPAN_S * 1000) // (MAX_OFFERS - 1)
+        if offer == 2:                                         # the count outlives the holder
+            await rig.server.stop()
+            rig = await holder(rig.wall_ms)
+    assert (set_down, len(rig.own.buffer.get("1").tries)) == ([], MAX_OFFERS - 1)
+
+    host = await Host.dial(rig, A)
+    await async_wait_until(lambda: host.messages() == ["1"], what="the fifth offer")
+    await host.failed("1", "RuntimeError: try 5")
+    entry, = set_down
+    assert (entry.buffer_id, entry.event["text"]) == ("1", "message 1")
+    assert [one["error"] for one in entry.tries] == [f"RuntimeError: try {offer}" for offer in range(1, 6)]
+    assert rig.own.buffer.unacked(rig.own.buffer.chats()) == []
+    await host.close()
+    host = await Host.dial(rig, A)                             # offered no more, also after a restart
+    await rig.message(9)
+    await async_wait_until(lambda: host.messages() == ["9"], what="the next message alone")
+    await host.close()
+    await rig.server.stop()
+    assert Buffer(path=path).unacked({("discord", "1", "13")})[0].event["text"] == "message 9"
+
+
+@pytest.mark.asyncio
+async def test_one_outage_sets_nothing_down_however_many_links_it_drops(tmp_path):
+    """The fifth reader's H2: a store that fails at once for ten seconds while the link drops six times gave every
+    waiting message five failed offers. Five failures close together are one outage's, and so are five over any
+    time in which the host took nothing: the messages stay held. The one that still fails when the others are
+    taken is set down, and it alone."""
+    set_down = []
+    rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), dead_letter=set_down.append)
+    await rig.server.start("127.0.0.1", 0)
+    for number in (1, 2, 3):
+        await rig.message(number)
+    for _drop in range(MAX_OFFERS + 1):
+        await offer_fails(rig, "1", "2", "3")
+        rig.wall_ms += 1000
+    held = rig.own.buffer.unacked(rig.own.buffer.chats())
+    assert (set_down, [len(entry.tries) for entry in held]) == ([], [MAX_OFFERS] * 3)   # the first and the latest
+
+    rig.wall_ms += int(SET_DOWN_SPAN_S * 1000)                 # an outage of ten minutes: its host took nothing
+    await offer_fails(rig, "1", "2", "3")
+    assert (set_down, len(rig.own.buffer.unacked(rig.own.buffer.chats()))) == ([], 3)
+
+    await offer_fails(rig, "1", ack=("2", "3"))                # the store is back, and message 1 still fails
+    assert [entry.buffer_id for entry in set_down] == ["1"]
+    assert rig.own.buffer.unacked(rig.own.buffer.chats()) == []
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+async def test_five_failures_close_together_set_nothing_down_though_the_host_takes_others(tmp_path):
+    """The other half of the rule: a host that restarts six times in six seconds on one message, and takes the
+    others, has not shown that the message fails every time. Ten minutes after its first failure it has."""
+    set_down = []
+    rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), dead_letter=set_down.append)
+    await rig.server.start("127.0.0.1", 0)
+    await rig.message(1)
+    for drop in range(MAX_OFFERS + 1):
+        await rig.message(2 + drop)
+        await offer_fails(rig, "1", ack=(str(2 + drop),))
+        rig.wall_ms += 1000
+    assert (set_down, len(rig.own.buffer.get("1").tries)) == ([], MAX_OFFERS)
+    rig.wall_ms += int(SET_DOWN_SPAN_S * 1000)
+    await offer_fails(rig, "1")
+    assert [entry.buffer_id for entry in set_down] == ["1"]
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_offer_counts_once_and_only_on_the_link_it_was_made_on(tmp_path):
+    """The fifth reader's H1: a report says nothing of an offer but the one made on its own link. Said again, it
+    is the same failure; said of a message this link was not written, it is of an offer on a link that went."""
+    rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), dead_letter=lambda _entry: None)
+    await rig.server.start("127.0.0.1", 0)
+    await rig.message(1)
+    host = await Host.dial(rig, A)
+    await async_wait_until(lambda: host.messages() == ["1"], what="the offer")
+    for _again in range(MAX_OFFERS + 1):
+        await host.failed("1", "RuntimeError: the one offer")
+    assert len(rig.own.buffer.get("1").tries) == 1
+
+    await host._write({"type": "going_idle"})                  # what comes now waits for this host's next link
+    await async_wait_until(lambda: host.idle_acked, what="the idle acknowledgement")
+    await rig.message(2)
+    await host.failed("2", "RuntimeError: of an offer on a link that went")
+    assert (host.messages(), rig.own.buffer.get("2").tries) == (["1"], ())
+    await host.close()
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_message_that_cannot_be_set_down_stays(tmp_path):
+    """A dead-letter line that is not written leaves the message in the buffer: its next failed offer tries again."""
+    refusing, set_down = [OSError("disk full")], []
+
+    def sink(entry):
+        if refusing:
+            raise refusing.pop()
+        set_down.append(entry.buffer_id)
+    rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), dead_letter=sink)
+    await rig.server.start("127.0.0.1", 0)
+    await rig.message(1)
+    await rig.message(2)
+    await offer_fails(rig, "1", ack=("2",))
+    for _offer in range(1, MAX_OFFERS):
+        rig.wall_ms += int(SET_DOWN_SPAN_S * 1000) // (MAX_OFFERS - 1)
+        await offer_fails(rig, "1")
+    assert (set_down, refusing, rig.own.buffer.get("1") is not None) == ([], [], True)
+    await offer_fails(rig, "1")
+    assert (set_down, rig.own.buffer.get("1")) == (["1"], None)
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_holder_that_restarts_keeps_a_held_chat_for_the_computer_that_held_it(tmp_path):
+    """Prism ea12c2c5de1b: the home is back before the chat's computer, and the chat is not the home's."""
+    async def started():
+        rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"))
+        await rig.server.start("127.0.0.1", 0)
+        return rig
+    rig = await started()
+    b = await Host.dial(rig, B)
+    assert await b.hold(rig.grant("s1", B, 1)) == {"s1": ""}
+    assert await b.hold(rig.grant("s2", B, 1), chat={"scope_id": "1", "chat_id": "14"}) == {"s2": ""}
+    assert await b.hold(chat=None, release=[rig.grant("s2", B, 1)]) == {}
+    await b.close()
+    await rig.server.stop()
+
+    rig = await started()
+    home = await Host.dial(rig, A)
+    assert (await home.call(op="send", chat_id="13", content="no header"))["code"] == FENCED
+    assert (await home.call(op="send", chat_id="14", content="released before the restart"))["success"]
+    await rig.message(1)
+    b = await Host.dial(rig, B)
+    await async_wait_until(lambda: b.messages() == ["1"], what="the chat's computer has its message")
+    assert (await b.say("s1", 1))["success"]            # under the grant it showed the holder before this one
+    assert "the chat is msa2-4's" in (await home.hold(rig.grant("s9", A, 1)))["s9"]
+    assert (home.messages(), [sent["content"] for sent in rig.sent]) == (
+        [], ["released before the restart", "the reply"])
+    for host in (home, b):
+        await host.close()
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keys", [{"fleet-2": b"n" * 32}, {KEY_ID: b"n" * 32, "fleet-2": b"n" * 32}],
+                         ids=["key-removed", "key-replaced"])
+async def test_a_hold_kept_over_a_restart_is_worth_nothing_once_its_key_is_gone(tmp_path, keys):
+    """Prism f67f6f8bf209: the holder restarts with a keyring that no longer accepts the grant a session showed,
+    and its computer can still dial. The chat stays kept from the home, and that computer gets no message and sends
+    no frame until it shows a grant the keyring accepts. Nor does its ACK take a message it was never given off
+    the holder's hands (Prism 26c600d8f1e8)."""
+    async def started(keys):
+        rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), keys=keys)
+        await rig.server.start("127.0.0.1", 0)
+        return rig
+    rig = await started(KEYS)
+    b = await Host.dial(rig, B)
+    assert await b.hold(rig.grant("s1", B, 1)) == {"s1": ""}
+    await b.close()
+    await rig.server.stop()
+
+    rig = await started(keys)
+    await rig.message(1)
+    home, b = await Host.dial(rig, A), await Host.dial(rig, B)
+    assert (await b.say("s1", 1))["code"] == FENCED
+    await b.ack(*(entry.buffer_id for entry in rig.own.buffer.unacked(rig.own.buffer.chats())))
+    assert await b.hold(rig.grant("s1", B, 1)) != {"s1": ""}     # the old grant is no grant here
+    assert (await b.say("s1", 1))["code"] == FENCED
+    assert (await home.call(op="send", chat_id="13", content="no header"))["code"] == FENCED
+    assert (b.messages(), home.messages(), rig.sent) == ([], [], [])
+    assert await b.hold(rig.grant("s1", B, 1, key_id="fleet-2", key=b"n" * 32)) == {"s1": ""}
+    await async_wait_until(lambda: b.messages() == ["1"], what="the chat's computer has its message")
+    assert (await b.say("s1", 1))["success"]
+    for host in (home, b):
+        await host.close()
+    await rig.server.stop()
+
+    rig = await started(keys)                                    # and the grant kept now is the one that verifies
+    b = await Host.dial(rig, B)
+    assert (await b.say("s1", 1, row="row-2"))["success"]
+    await b.close()
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_takeover_the_file_did_not_take_whole_leaves_the_chat_with_the_session_that_had_it(tmp_path):
+    """Prism 9c80768e23af and 90d2c22a0ec9: the file gets a takeover's two rows together or neither, and a
+    write that fails changes nothing in memory, so the chat is never left with no session over a restart."""
+    path = tmp_path / "holder.db"
+
+    async def started():
+        rig = Rig(home=A, buffer=Buffer(path=path))
+        await rig.server.start("127.0.0.1", 0)
+        return rig
+    rig = await started()
+    b = await Host.dial(rig, B)
+    assert await b.hold(rig.grant("s1", B, 1)) == {"s1": ""}
+    file = sqlite3.connect(path)
+    with file:  # the file takes the first row of what comes next and fails on the second
+        file.execute("CREATE TRIGGER full BEFORE INSERT ON held WHEN NEW.session_id = 's3' "
+                     "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        file.execute("CREATE TRIGGER stuck BEFORE INSERT ON held WHEN NEW.host IS NULL "
+                     "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+    takeover = {"op": "fabric_hold", "holds": [{"grant": rig.grant("s3", B, 1), "chat": CHAT}]}
+    # The reader's F2: the hold the file refused gets no answer, and the one after it in the same call is heard.
+    takeover["holds"].append({"grant": rig.grant("s2", B, 1), "chat": {"scope_id": "1", "chat_id": "14"}})
+    assert (await b.call(**takeover))["held"] == {"s2": ""}
+    assert rig.own.owner(("discord", "1", "13")) == B and (await b.say("s1", 1))["success"]
+    assert rig.own.owner(("discord", "1", "14")) == B
+    released = await b.call(op="fabric_hold", release=[rig.grant("s1", B, 1)],
+                            holds=[{"grant": rig.grant("s2", B, 1), "chat": None}])
+    assert released["held"] == {"s2": ""}
+    assert rig.own.owner(("discord", "1", "13")) == B
+    await b.close()
+    await rig.server.stop()
+
+    rig = await started()
+    home = await Host.dial(rig, A)
+    assert (await home.call(op="send", chat_id="13", content="no header"))["code"] == FENCED
+    await rig.message(1)
+    with file:
+        file.execute("DROP TRIGGER full")
+    file.close()
+    b = await Host.dial(rig, B)
+    assert await b.hold(rig.grant("s3", B, 1)) == {"s3": ""}  # the same hold again is written this time
+    await async_wait_until(lambda: b.messages() == ["1"], what="the chat's computer has its message")
+    assert home.messages() == [] and sorted(row[0] for row in rig.own.buffer.held() if row[3]) == ["s2", "s3"]
+    for host in (home, b):
+        await host.close()
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_holder_that_restarts_still_refuses_a_session_that_lost_its_chat_and_a_grant_below_a_release(
+        tmp_path):
+    """The checked model's two marks (FAST-1d, skill verify-session-placement) are in the holder's file: a
+    restart between the loss of a chat and the session's next frame, or between a release at an epoch and a hold
+    below it, must not reopen what they close."""
+    async def stopped(rig, *hosts):
+        for host in hosts:
+            await host.close()
+        await rig.server.stop()
+
+    async def restarted(*before):
+        if before:
+            await stopped(*before)
+        rig = Rig(buffer=Buffer(path=tmp_path / "holder.db"))
+        await rig.server.start("127.0.0.1", 0)
+        return rig, await Host.dial(rig, A), await Host.dial(rig, B)
+    rig, a, b = await restarted()
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    assert await a.hold(rig.grant("s1", A, 1), rig.grant("s2", A, 1)) == {"s1": "", "s2": ""}   # s2 takes the chat
+    assert await b.hold(rig.grant("s3", B, 2), chat={"scope_id": "1", "chat_id": "14"}) == {"s3": ""}
+    assert await b.hold(release=[rig.grant("s3", B, 2)]) == {}
+
+    rig, a, b = await restarted(rig, a, b)
+    late = await a.say("s1", 1, row="late")             # still held at its epoch, and still without its chat
+    assert not late["success"] and late["code"] == FENCED and rig.sent == []
+    assert "moved" in (await a.hold(rig.grant("s3", A, 1), chat=None))["s3"]        # below what it released at
+    assert await b.hold(rig.grant("s3", B, 2), chat=None) == {"s3": ""}             # held again, in no chat
+    assert not (await b.say("s3", 2, row="late"))["success"] and rig.sent == []
+
+    rig, a, b = await restarted(rig, a, b)                    # the mark of a session held again is in the file too
+    assert not (await b.say("s3", 2, row="late"))["success"] and rig.sent == []
+    assert await b.hold(rig.grant("s3", B, 2), chat={"scope_id": "1", "chat_id": "14"}) == {"s3": ""}
+    assert (await b.say("s3", 2))["success"]            # only a chat of its own lifts it
+    await stopped(rig, a, b)
+
+
+@pytest.mark.asyncio
+async def test_a_hold_that_leaves_its_chat_out_is_refused(rig, dial):
+    a = await dial(A)
+    held = await a.call(op="fabric_hold", holds=[{"grant": rig.grant("s1", A, 1)}])
+    assert "name the session's chat" in held["held"]["s1"]
+    assert rig.own.owner(("discord", "1", "13")) is None
+
+
+def test_what_nobody_acknowledged_outlives_the_holder(tmp_path):
+    chat, path = ("discord", "1", "13"), tmp_path / "holder.db"
+    before = Buffer(path=path)
+    before.ack(before.add(chat, {"text": "taken"}, ["1", "2"]).buffer_id)
+    owed = before.add(chat, {"text": "owed"}, ["3"])
+    before.note_file("abc", "/cache/notes.txt")
+
+    after = Buffer(path=path)
+    assert [(entry.buffer_id, entry.event) for entry in after.unacked({chat})] == [(owed.buffer_id, {"text": "owed"})]
+    assert [after.has_taken(message_id) for message_id in ("1", "2", "3", "4")] == [True, True, True, False]
+    assert (after.file("abc"), after.file("abd")) == ("/cache/notes.txt", None)
+    assert after.add(chat, {"text": "new"}).buffer_id != owed.buffer_id
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_waiting_event_keeps_its_files_and_the_rest_is_forgotten_while_the_holder_runs(tmp_path, monkeypatch):
+    now = [1_000_000.0]
+    monkeypatch.setattr("fabric.connector.buffer.time", SimpleNamespace(time=lambda: now[0]))
+    note, buffer = tmp_path / "notes.txt", Buffer(path=tmp_path / "holder.db")
+    note.touch()
+    media_id = KeptShelf(buffer).put(note)
+    KeptShelf(buffer).put(note)                      # named by no event
+    chat = ("discord", "key", "13")
+    waiting = buffer.add(chat, {"media_urls": [f"http://127.0.0.1/relay/media/{media_id}"]}, ["1"])
+
+    now[0] += KEEP_S + 1
+    assert KeptShelf(buffer).get(media_id) == note   # the holder stayed up
+    buffer = Buffer(path=tmp_path / "holder.db")     # and after a restart
+    assert KeptShelf(buffer).get(media_id) == note
+    assert buffer._db.execute("SELECT count(*) FROM file").fetchone() == (1,)
+
+    buffer.ack(waiting.buffer_id)
+    buffer.add(chat, {"text": "the next message"}, ["2"])
+    assert KeptShelf(buffer).get(media_id) is None
+    assert (buffer.has_taken("1"), buffer.has_taken("2")) == (False, True)
+
+
+@pytest.mark.platforms("posix")
+def test_a_file_others_could_read_is_closed_to_them(tmp_path):
+    path = tmp_path / "holder.db"
+    path.touch()
+    path.chmod(0o644)
+    Buffer(path=path)
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_another_bot_in_the_same_home_gets_nothing_of_the_first(tmp_path):
+    chat = ("discord", "", "13")
+    open_buffer(tmp_path, "1").add(chat, {"text": "to the first bot"})
+    assert open_buffer(tmp_path, "2").chats() == set()
+    assert open_buffer(tmp_path, "1").chats() == {chat}
 
 
 # ---- the key on outbound frames -------------------------------------------------------------------------------------

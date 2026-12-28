@@ -15,6 +15,8 @@ from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli.model_policy import pinned_sub_provider_error
 
+pytestmark = pytest.mark.usefixtures("lane_names")
+
 
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):

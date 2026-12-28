@@ -9,11 +9,12 @@ from typing import Any, Iterable, Literal, Mapping
 
 from persistence.authority.admissions import (
     ANY_HEAD, AdmissionRecord, AdmissionWait, CapturedResult, AdmissionGate, ClaimedAdmission, SteerTransfers,
-    TurnBoundary, check_batch, check_return_batch, merged_wait, raise_gate, steer_replayed, stopped_result, wait_values, wait_view)
+    TurnBoundary, TurnRows, batch_after, check_batch, check_return_batch, check_turn_cause, has_facts, merged_wait, raise_gate, steer_replayed, stopped_result, wait_values, wait_view)
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
 
 from .._authority import session_runtime
+from ..gateway.turn_facts import drop_open_turn, end_open_turn, hold_overtaking, join_key, queued_rows, start_turn
 from . import admissions_rows as rows
 from .admissions_results import close_discarded_turn, compact_result, encode_result
 
@@ -27,7 +28,8 @@ class AdmissionWritesMixin:
     """The lifecycle writes; mixed into ``InMemoryAdmissionRepository``."""
 
     def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: Any = ANY_HEAD,
-              batch: tuple[str, ...] = ()) -> ClaimedAdmission | Literal[False] | None:
+              batch: tuple[str, ...] = (), turn_cause: str | None = None) -> ClaimedAdmission | Literal[False] | None:
+        check_turn_cause(turn_cause)
         batch = check_batch(None if head is ANY_HEAD else head, batch)
         state = self._state()
         with state.transaction() as staged:
@@ -44,16 +46,15 @@ class AdmissionWritesMixin:
                 raise rows.unknown("worker_execution", session_id)
             if blocked or workers:
                 return None
-            first = min((row for row in session_rows if row["status"] == "queued"),
-                        key=lambda row: row["intent"] != "redirect", default=None)
+            queue = queued_rows(staged.scope, authority, session_id)
+            first = authority["admissions"][queue[0].admission_id] if queue else None
             if head is not ANY_HEAD and (first["admission_id"] if first is not None else None) != head:
                 return False
             if first is None:
                 return None
-            queued = [row for row in session_rows if row["status"] == "queued" and row["seq"] > first["seq"]]
-            siblings = queued[:len(batch)]
-            if tuple(row["admission_id"] for row in siblings) != batch:
+            if batch and batch_after(queue, len(batch)) != batch:
                 return False
+            siblings = [authority["admissions"][sibling] for sibling in batch]
             if rows.held_requests(authority, session_id) & {row["request_id"] for row in (first, *siblings)}:
                 raise AuthorityRefusal("queue_held")
             entry = session_runtime(authority, rows._bound_id(session_id))
@@ -65,7 +66,10 @@ class AdmissionWritesMixin:
                 row.update(status="started", owner_epoch=epoch, generation=entry["generation"], transcript_mark=mark)
             rows.drop_claim_records(authority, *(row["admission_id"] for row in (first, *siblings)))
             claimed_siblings = tuple(rows.claimed(row, mark, queued_epoch) for row, queued_epoch in zip(siblings, queued_epochs[1:]))
-            return rows.claimed(first, mark, queued_epochs[0], claimed_siblings)
+            turn_id = None if turn_cause is None else start_turn(
+                staged.scope, session_id=session_id, head_admission_id=first["admission_id"], owner_epoch=epoch,
+                generation=entry["generation"], cause=turn_cause)
+            return rows.claimed(first, mark, queued_epochs[0], claimed_siblings, turn_id)
 
     def return_claim(self, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch: int | None,
                      batch: Mapping[str, int | None] | None = None) -> AdmissionRecord:
@@ -88,6 +92,7 @@ class AdmissionWritesMixin:
             if any(member["status"] != "started" for member in others):
                 raise rows.stale("admission", admission_id)
             check_return_batch((member["admission_id"] for member in others), batch)
+            drop_open_turn(staged.scope, row)
             for member in others:
                 member.update(status="queued", owner_epoch=batch[member["admission_id"]], generation=None, transcript_mark=None)  # type: ignore[index]
             row.update(status="queued", owner_epoch=queued_owner_epoch, generation=None, transcript_mark=None)
@@ -96,7 +101,7 @@ class AdmissionWritesMixin:
             return rows.record(row)
 
     def settle(self, *, epoch: int, admission_id: str, generation: int, outcome: str, result: Mapping[str, Any] | None = None,
-               transfers: SteerTransfers | None = None, boundary: TurnBoundary | None = None) -> AdmissionRecord:
+               transfers: SteerTransfers | None = None, boundary: TurnBoundary | None = None, turn_rows: TurnRows | None = None) -> AdmissionRecord:
         if outcome not in ("completed", "interrupted", "rejected", "failed"):
             raise AuthorityRefusal("invalid_params")
         state = self._state()
@@ -111,6 +116,7 @@ class AdmissionWritesMixin:
             if boundary is not None:
                 close_discarded_turn(staged.scope, self._turn_target(authority, staged.scope, target), boundary.notice,
                                      replace_after=boundary.replace_after, display_metadata=boundary.display_metadata)
+            end_open_turn(staged.scope, row, outcome, turn_rows, self._turn_target(authority, staged.scope, target))
             for member in members:
                 if result is not None:
                     self._store_result(authority, member, result)
@@ -244,10 +250,17 @@ class AdmissionWritesMixin:
             if any(row["status"] == "unknown" for row in old_rows):
                 return []
             moved = [row for row in old_rows if row["status"] == "queued" and row["principal_id"][:len(principal_prefix)] == principal_prefix]
+            ids = {row["admission_id"] for row in moved}
+            arrived = [row for row in queued_rows(staged.scope, authority, old_session_id) if row.admission_id in ids]
+            before = [*queued_rows(staged.scope, authority, new_session_id), *arrived]
             for row in moved:
                 row.update(target_session_id=new_session_id, lineage=[new_session_id], digest=rows.digest(new_session_id, row["payload"], row["intent"]))
             if moved:
                 rows.add_held(authority, new_session_id, rows.held_requests(authority, old_session_id) & {row["request_id"] for row in moved})
+                if has_facts(before):
+                    for key in dict.fromkeys(row.coalesce_key for row in arrived if row.coalesce_key is not None):
+                        before = join_key(staged.scope, authority, new_session_id, key, before)
+                    hold_overtaking(staged.scope, authority, new_session_id, before)
                 for sid in (old_session_id, new_session_id):
                     rows.bump_revision(authority, sid)
             return [row["admission_id"] for row in moved]
@@ -336,6 +349,7 @@ class AdmissionWritesMixin:
             close_discarded_turn(staged.scope, self._turn_target(authority, staged.scope, target), None if committed else notice,
                                  transcript_mark=row.get("transcript_mark"))
             rows.retire_workers(authority, row, row["owner_epoch"])
+            end_open_turn(staged.scope, row, outcome, None, self._turn_target(authority, staged.scope, target))
             state.failpoints.hit(SETTLE_FAILPOINT)
             for member in members:
                 member.update(status="terminal", outcome=outcome)

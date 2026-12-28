@@ -93,7 +93,8 @@ def _pool(name="ace-ai"):
     p.band, p.spill_reason = "paused", "load"
     p.config = kwp.PoolConfig(hosts=(name,), profiles=(OTHER, SOAK_PROFILE), pool_hosts=(host,),
                               studio_bound_skills=("amazon-cart-ops-local", "amazon-login", "browser-access",
-                                                   "ebay-seller-ops", "ebay-login"))
+                                                   "ebay-seller-ops", "ebay-login"),
+                              ssh_skills=frozenset())
     return p
 
 

@@ -76,6 +76,11 @@ class LocalSessionAdapter(BasePlatformAdapter):
     async def disconnect(self):
         self.sources.clear()
 
+    #: ``send`` publishes nothing (viewers read the event stream): a line a chat is owed is not taken as said
+    #: on its success, and goes into the reply of the turn instead (``gateway.fabric_turn``). An adapter without
+    #: this attribute shows what it sends.
+    send_shows_text = False
+
     async def send(self, chat_id, content, reply_to=None, metadata=None):
         # TurnRunner already publishes model/tool deltas and settlement exactly once.
         return SendResult(success=True, message_id=uuid.uuid4().hex)
@@ -661,7 +666,8 @@ def local_session_info(authority, ref):
         info['launch_request'] = json.loads(policy.request_json)
         from gateway.session_policy import declared_cache_scope
         # Fork capabilities the voice client feature-detects, as old main's create/resume/info sent them.
-        info.update(turn_system_context=True, declared_cache_scope=declared_cache_scope(policy) is not None)
+        info.update(turn_system_context=True, client_turn_id=True,
+                    declared_cache_scope=declared_cache_scope(policy) is not None)
         from gateway.session_client import policy_client
         if (client := policy_client(policy)) is not None:  # only a client that named itself
             info['client'] = client

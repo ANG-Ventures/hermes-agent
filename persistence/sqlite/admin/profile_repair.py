@@ -17,18 +17,21 @@ empty (no rows, no messages, no payload) without opening anything.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from contextlib import contextmanager
-from typing import Any, Iterable, Iterator, Literal, Mapping, Optional
+from typing import Any, Callable, Collection, Iterable, Iterator, Literal, Mapping, Optional
 
 from persistence.sqlite._state.common import _id_chunks, _placeholders as _session_ids_placeholders
 from persistence import SessionId, SessionLedgered
-from persistence.conversation.sessions import MAX_TITLE_LENGTH
-from persistence.core.admin import SessionCopyMarks
+from persistence.core.admin import (
+    MoveProgress, ProfileRepairAdmin, SessionCopyMarks, SessionFileMove, SessionFileRecord, SessionFileRelease,
+)
 from persistence.core.keys import session_key_profile
 from session_retention import emit_session_deleted
 from session_rules.route_entries import _session_key_namespace
 
 from .._holder import StoreHolder
+from .._schema_ddl import add_session_file_home, has_session_file_home
 from .._last_active import (
     _collect_orphan_effective_last_active_targets, _recompute_effective_last_active,
     _recompute_effective_last_active_for_session, _recompute_effective_last_active_many,
@@ -38,8 +41,9 @@ from ..conversation._store.core import _delete_unreferenced_system_prompts
 from ..conversation._store.local import API_BINDING_PREFIX, POLICY_PREFIX
 from ..gateway._local_lineage import _receipt
 from .._backend import translated
-from . import session_copy
+from . import moved_session, session_blocks, session_copy, session_file, session_move
 from ._base import AdminFile
+from .moved_session import _MESSAGE_MOVE_SKIP, _insert_row, _put_moved_row, _session_row_payload, _table_columns
 
 __all__ = ["SQLiteProfileRepairAdmin"]
 
@@ -140,17 +144,6 @@ def _stored_profile(value: Any) -> Optional[str]:
     return name or None
 
 
-def _table_columns(conn, table: str) -> list[str]:
-    return [row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")]
-
-
-# Columns a moved message must NOT carry over verbatim: ``id`` is reassigned by the target's
-# AUTOINCREMENT and ``display_order`` points at a message id of the SOURCE store; left NULL, the
-# ``messages_display_order_insert`` trigger recomputes it from ``display_identity`` (a content hash,
-# store-independent) or the new id.
-_MESSAGE_MOVE_SKIP = frozenset({"id", "display_order"})
-
-
 def _ledgered_session_ids(holder: StoreHolder) -> set[str]:
     """Sessions the gateway's durable ledger references (``session_admissions`` /
     ``worker_executions``, both ``ON DELETE RESTRICT``). A move copies only the transcript, so
@@ -167,13 +160,6 @@ def _ledgered_session_ids(holder: StoreHolder) -> set[str]:
             ids.update(r[0] for r in conn.execute("SELECT DISTINCT session_id FROM worker_executions"))
         return ids
     return holder._read_retrying_ioerr(_read)
-
-
-def _insert_row(conn, table: str, values: dict[str, Any], *, skip: frozenset) -> None:
-    columns = [c for c in _table_columns(conn, table) if c in values and c not in skip]
-    conn.execute(
-        f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
-        [values[c] for c in columns])
 
 
 class SQLiteProfileRepairAdmin(AdminFile):
@@ -344,21 +330,14 @@ class SQLiteProfileRepairAdmin(AdminFile):
             return None
 
         def _read(conn):
-            session = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-            if session is None:
+            row = _session_row_payload(conn, session_id, with_rows=True)
+            if row is None:
                 return None
-            def _stored(prompt_hash):
-                row = conn.execute("SELECT prompt FROM system_prompts WHERE hash = ?", (prompt_hash,)).fetchone()
-                return row[0] if row else None
-            prompt = _stored(session["system_prompt_hash"]) if session["system_prompt_hash"] else None
-            # The tools[] pin is content-addressed the same way; a legacy inline list resolves to None.
-            tool_pin = _stored(session["tool_names"]) if session["tool_names"] else None
             messages = [dict(r) for r in conn.execute(
                 "SELECT * FROM messages WHERE session_id = ? ORDER BY id", (session_id,))]
             usage = [dict(r) for r in conn.execute(
                 "SELECT * FROM session_model_usage WHERE session_id = ?", (session_id,))]
-            return {"session": dict(session), "system_prompt": prompt, "tool_pin": tool_pin, "messages": messages,
-                    "usage": usage}
+            return {**row, "messages": messages, "usage": usage}
         with self._reader() as holder:
             payload = holder._read_retrying_ioerr(_read)
             ledgered = payload is not None and session_id in _ledgered_session_ids(holder)
@@ -367,6 +346,16 @@ class SQLiteProfileRepairAdmin(AdminFile):
             # the session in both stores once the ledger's RESTRICT FK refuses the source delete.
             raise SessionLedgered(SessionId(session_id))
         return payload
+
+    def export_session_row(self, session_id: str) -> dict[str, Any] | None:
+        """The payload of :meth:`export_session_for_move` without ``messages`` and ``usage``, neither of which is
+        read. The source keeps the session, so one the gateway's ledger references is served too.
+        :meth:`import_moved_session` refuses it with ``replace``: it has no transcript to put in place of one. The
+        row is the source's as it stands, its message counters included."""
+        if self._absent():
+            return None
+        with self._reader() as holder:
+            return holder._read_retrying_ioerr(lambda conn: _session_row_payload(conn, session_id))
 
     def prepare_session_copy(self, *, remove: bool = False) -> bool:
         def _do(conn) -> bool:
@@ -389,6 +378,59 @@ class SQLiteProfileRepairAdmin(AdminFile):
         finally:
             holder.close()
 
+    def take_session_id_block(self, session_id: str) -> int:
+        with self._writer("take_session_id_block") as holder:
+            return holder._execute_write(lambda conn: session_blocks.take(conn, session_id))
+
+    def session_for_message_id(self, message_id: int) -> Optional[str]:
+        if self._absent():
+            return None
+        with self._reader() as holder:
+            return holder._read_retrying_ioerr(lambda conn: session_blocks.session_for(conn, message_id))
+
+    def prepare_session_files(self) -> int:
+        self._require_writable("prepare_session_files")
+        made = session_file.prepare_home(self.db_path.parent)  # every refusal comes before the store is touched
+        with self._writer("prepare_session_files") as holder:
+            if not holder._read_retrying_ioerr(has_session_file_home):
+                holder._execute_write(add_session_file_home)
+        return made
+
+    def session_file_descriptors(self) -> tuple[Optional[int], Optional[int]]:
+        return session_file.descriptor_budget()
+
+    def sessions_in_files(self) -> list[str]:
+        return [] if self._absent() else session_move.sessions_in_files(self)
+
+    def session_file_registry(self) -> list[SessionFileRecord]:
+        return [] if self._absent() else session_move.registry(self)
+
+    def session_file_record(self, path: Path) -> Optional[SessionFileRecord]:
+        return session_move.record_of(Path(path))
+
+    def set_session_file_aside(self, session_id: str) -> Optional[Path]:
+        return session_move.set_aside(self.db_path.parent, session_id)
+
+    def heat_session(self, session_id: str, *, source: Optional[str] = None,
+                     on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
+        return session_move.heat(self, session_id, source=source, on_step=on_step or (lambda step: None))
+
+    def fold_session(self, session_id: str, *, offline: bool = False,
+                     on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
+        self._require_writable("fold_session")
+        with translated():  # a failure of the session's file is the contract's error too, not a raw sqlite3 one
+            return session_move.fold(self, session_id, offline=offline, on_step=on_step or (lambda step: None))
+
+    def release_session_file(self, session_id: str, *, dry_run: bool = False,
+                             discard_file: bool = False) -> SessionFileRelease:
+        return session_move.release(self, session_id, dry_run=dry_run, discard_file=discard_file)
+
+    def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
+        return session_move.sweep(self, now=now)
+
+    def remove_session_files(self, session_ids: Iterable[str]) -> int:
+        return 0 if self._absent() else session_move.trash_removed(self, session_ids)
+
     def import_moved_session(
         self, payload: Mapping[str, Any], *, profile_name: str, replace: bool = False,
     ) -> Literal["present", "imported", "replaced"]:
@@ -403,41 +445,20 @@ class SQLiteProfileRepairAdmin(AdminFile):
         are unique per store only, so a title an unrelated row here already holds gets the moved
         row's id tail; the resident row keeps its name, since it is the one this profile's clients
         resolve by title."""
-        session = dict(payload["session"])
-        session_id = session["id"]
+        if replace and "messages" not in payload:
+            # A row alone (export_session_row) would replace the resident transcript with nothing.
+            raise ValueError("replace needs a payload with its messages")
+        session_id = payload["session"]["id"]
 
         def _do(conn) -> Literal["present", "imported", "replaced"]:
-            present = conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            present = conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is not None
             if present and not replace:
                 return "present"
-            session["profile_name"] = profile_name
-            parent_id = session.get("parent_session_id")
-            if parent_id and conn.execute("SELECT 1 FROM sessions WHERE id = ?", (parent_id,)).fetchone() is None:
-                session["parent_session_id"] = None
-            if present and not parent_id:
-                # The store it comes back from may not have held the parent, and dropped the link for that reason.
-                session.pop("parent_session_id", None)
-            title = session.get("title")
-            if title is not None and conn.execute(
-                    "SELECT 1 FROM sessions WHERE title = ? AND id != ?", (title, session_id)).fetchone():
-                suffix = f" ({session_id[-12:]})"
-                session["title"] = title[:MAX_TITLE_LENGTH - len(suffix)] + suffix
-            session["system_prompt_hash"] = StoreHolder._store_system_prompt(conn, payload.get("system_prompt"))
-            if payload.get("tool_pin") is not None or len(session.get("tool_names") or "") == 64:
-                # A pin hash means nothing in this store: re-store the pin, or drop an unresolvable ref.
-                session["tool_names"] = StoreHolder._store_system_prompt(conn, payload.get("tool_pin"))
             if present:
                 conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
-                conn.execute("DELETE FROM session_model_usage WHERE session_id = ?", (session_id,))
-                columns = [c for c in _table_columns(conn, "sessions") if c in session and c != "id"]
-                conn.execute(f"UPDATE sessions SET {', '.join(f'{c} = ?' for c in columns)} WHERE id = ?",
-                             [*(session[c] for c in columns), session_id])
-            else:
-                _insert_row(conn, "sessions", session, skip=frozenset())
+            _put_moved_row(conn, payload, profile_name, present=present)
             for message in payload.get("messages") or []:
                 _insert_row(conn, "messages", {**message, "session_id": session_id}, skip=_MESSAGE_MOVE_SKIP)
-            for usage in payload.get("usage") or []:
-                _insert_row(conn, "session_model_usage", {**usage, "session_id": session_id}, skip=frozenset())
             if present:
                 _delete_unreferenced_system_prompts(conn)
                 return "replaced"
@@ -445,12 +466,30 @@ class SQLiteProfileRepairAdmin(AdminFile):
         with self._writer("import_moved_session") as holder:
             return holder._execute_write(_do)
 
+    def wait_for_writers(self, patience_s: float) -> None:
+        self._require_writable("wait_for_writers")
+        with translated():
+            moved_session.wait_for_writers(self.db_path, patience_s)
+
+    def land_moved_session(
+        self, source: ProfileRepairAdmin, session_id: str, progress: MoveProgress, *, profile_name: str, hold_s: float,
+        deadline: float | None = None,
+    ) -> Literal["present", "imported", "partial", "differs"]:
+        return moved_session.land(self, source, session_id, progress, profile_name=profile_name, hold_s=hold_s,
+                                  deadline=deadline)
+
+    def moved_sessions_missing(
+        self, source: ProfileRepairAdmin, *, copies: Collection[str] = (), only: Collection[str] | None = None,
+    ) -> dict[str, str]:
+        return moved_session.missing(self, source, copies=copies, only=only)
+
     def delete_moved_session(self, session_id: str) -> bool:
         """Remove a session this store no longer owns after the target confirmed it. Children left
         behind are detached (the same FK rule as a session delete); topic bindings on the row
         cascade with it. Fires ``on_session_delete`` (``reason="profile_repair"``) after the commit."""
         def _do(conn) -> bool:
-            if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
+            # Read again here: the session may have gone to a file of its own since it was exported.
+            if _session_row_payload(conn, session_id, with_rows=True) is None:
                 return False
             orphaned_child_ids, affected_root_ids = _collect_orphan_effective_last_active_targets(
                 conn, [session_id])

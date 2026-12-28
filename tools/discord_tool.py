@@ -16,10 +16,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent.secret_scope import get_secret
+from gateway import thread_archive
 from tools.registry import registry, tool_error
 
 logger = logging.getLogger(__name__)
@@ -31,8 +33,12 @@ DISCORD_API_BASE = "https://discord.com/api/v10"
 # auto_archive_duration is Discord-native and DEPRECATED as an archiver: it now only
 # controls how long the thread stays in the channel LIST, not when it archives.
 DEFAULT_THREAD_AUTO_ARCHIVE_MINUTES = 10080
+DEFAULT_ARCHIVE_DELAY_S = 60
+MAX_ARCHIVE_DELAY_S = 7 * 24 * 3600
 _DISCORD_RESPONSE_BODY_MAX_BYTES = 4 * 1024 * 1024
 _DISCORD_ERROR_BODY_MAX_BYTES = 64 * 1024
+_REPLY_TO_CONTENT_CHARS = 300
+_REFERENCE_TYPE_FORWARD = 1  # message_reference.type; a reply is 0 or absent
 
 # Application flag bits (GET /applications/@me → "flags"); the *_LIMITED bit is the
 # <100-guild variant of the same intent.
@@ -248,13 +254,34 @@ def _member_summary(m: dict[str, Any], *, full: bool) -> dict[str, Any]:
     return row if full else {k: v for k, v in row.items() if k not in ("avatar", "joined_at", "premium_since")}
 
 
-def _message_summary(msg: dict[str, Any]) -> dict[str, Any]:
+def _author_summary(msg: dict[str, Any]) -> dict[str, Any]:
     author = msg.get("author", {})
     return {
+        "id": author.get("id"), "username": author.get("username"),
+        "display_name": author.get("global_name"), "bot": author.get("bot", False)}
+
+
+def _reply_to_summary(msg: dict[str, Any]) -> dict[str, Any]:
+    """``{"reply_to": {...}}`` for a message that references another one, else ``{}``. Discord sends
+    ``referenced_message: null`` for a deleted target and omits the key when it did not look it up."""
+    ref = msg.get("message_reference")
+    if not ref:
+        return {}
+    reply_to: dict[str, Any] = {"message_id": ref.get("message_id")}
+    target = msg.get("referenced_message")
+    if target:
+        reply_to.update(author=_author_summary(target), content=target.get("content", "")[:_REPLY_TO_CONTENT_CHARS])
+    elif "referenced_message" in msg:
+        reply_to["deleted"] = True
+    if ref.get("type") == _REFERENCE_TYPE_FORWARD:
+        reply_to["forwarded"] = True
+    return {"reply_to": reply_to}
+
+
+def _message_summary(msg: dict[str, Any]) -> dict[str, Any]:
+    return {
         "id": msg["id"], "content": msg.get("content", ""),
-        "author": {
-            "id": author.get("id"), "username": author.get("username"),
-            "display_name": author.get("global_name"), "bot": author.get("bot", False)},
+        "author": _author_summary(msg), **_reply_to_summary(msg),
         "timestamp": msg.get("timestamp"), "edited_timestamp": msg.get("edited_timestamp"),
         "attachments": [
             {"filename": a.get("filename"), "url": a.get("url"), "size": a.get("size")}
@@ -353,9 +380,15 @@ def _search_members(token: str, guild_id: str, query: str, limit: int = 20, **_k
 
 def _fetch_messages(
     token: str, channel_id: str, limit: int = 50,
-    before: Optional[str] = None, after: Optional[str] = None, **_kwargs: Any) -> str:
-    """``before``/``after`` are message snowflakes for reverse/forward pagination."""
+    before: Optional[str] = None, after: Optional[str] = None, message_id: Optional[str] = None,
+    **_kwargs: Any) -> str:
+    """``before``/``after`` are message snowflakes for reverse/forward pagination; ``message_id``
+    returns that one message instead of a page."""
     _validate_snowflake(channel_id, "channel_id")
+    if message_id:
+        _validate_snowflake(message_id, "message_id")
+        msg = _discord_request("GET", f"/channels/{channel_id}/messages/{message_id}", token)
+        return _listing("messages", [_message_summary(msg)])
     if before:
         _validate_snowflake(before, "before")
     if after:
@@ -397,6 +430,26 @@ def _create_thread(
     return json.dumps({"success": True, "thread_id": thread["id"], "name": thread.get("name")})
 
 
+def _archive_thread(token: str, channel_id: str, delay_s: Any = DEFAULT_ARCHIVE_DELAY_S, **_kwargs: Any) -> str:
+    """Hand the archive to the gateway: a reply posted after it would reopen the thread."""
+    _validate_snowflake(channel_id, "channel_id")
+    if isinstance(delay_s, bool) or not isinstance(delay_s, int) or not 0 <= delay_s <= MAX_ARCHIVE_DELAY_S:
+        raise ValueError(f"delay_s must be a whole number of seconds from 0 to {MAX_ARCHIVE_DELAY_S}, got {delay_s!r}")
+    thread = _discord_request("GET", f"/channels/{channel_id}", token)
+    kind = _channel_type_name(thread["type"])
+    if not kind.endswith("_thread"):
+        raise ValueError(f"{channel_id} is a {kind} channel, not a thread; only a thread can be archived")
+    if not thread_archive.gateway_serves_home():
+        return tool_error("No gateway is running for this profile, so nothing would archive the thread. Nothing was scheduled.")
+    due_at = thread_archive.request(str(channel_id), thread.get("name") or "", delay_s)
+    return json.dumps({
+        "success": True, "status": "scheduled", "thread_id": str(channel_id), "name": thread.get("name"),
+        "due_at": datetime.fromtimestamp(due_at).astimezone().isoformat(timespec="seconds"),
+        "message": "Scheduled, not archived yet. The gateway archives the thread at due_at, or about 30 s after the "
+                   "last turn in it if one is still running then. A failure is posted to #alerts. Any later message "
+                   "in the thread reopens it. This replaces any earlier request for the same thread."})
+
+
 def _mutation(method: str, path: str, message: str):
     """Body-less write action: ``path``/``message`` are format templates over the action kwargs."""
     path_id_fields = re.findall(r"\{(\w+)\}", path)
@@ -431,12 +484,14 @@ _ACTION_MANIFEST = [
     ("list_roles", _list_roles, "(guild_id)", "roles sorted by position"),
     ("member_info", _member_info, "(guild_id, user_id)", "lookup a specific member"),
     ("search_members", _search_members, "(guild_id, query)", "find members by name prefix"),
-    ("fetch_messages", _fetch_messages, "(channel_id)", "recent messages; optional before/after snowflakes"),
+    ("fetch_messages", _fetch_messages, "(channel_id)", "recent messages; optional before/after snowflakes, or message_id for that one message"),
     ("list_pins", _list_pins, "(channel_id)", "pinned messages in a channel"),
     ("pin_message", _pin_message, "(channel_id, message_id)", "pin a message"),
     ("unpin_message", _unpin_message, "(channel_id, message_id)", "unpin a message"),
     ("delete_message", _delete_message, "(channel_id, message_id)", "delete a message"),
     ("create_thread", _create_thread, "(channel_id, name)", "create a public thread; optional message_id anchor"),
+    ("archive_thread", _archive_thread, "(channel_id)",
+     "close a thread after delay_s, also the one you are talking in; reversible"),
     ("add_role", _add_role, "(guild_id, user_id, role_id)", "assign a role"),
     ("remove_role", _remove_role, "(guild_id, user_id, role_id)", "remove a role"),
 ]
@@ -525,6 +580,12 @@ _SCHEMA_PROPERTIES: dict[str, Any] = {
         "enum": [60, 1440, 4320, 10080],
         "description": "Minutes the thread stays in the channel list (create_thread, default 10080 = Discord max).",
     },
+    "delay_s": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": MAX_ARCHIVE_DELAY_S,
+        "description": f"Seconds to wait before archiving (archive_thread, default {DEFAULT_ARCHIVE_DELAY_S}).",
+    },
 }
 
 _CONTENT_NOTE = (
@@ -586,6 +647,7 @@ _ACTION_403_HINT = {
     "unpin_message": f"{_NO_MANAGE_MESSAGES}.",
     "delete_message": f"{_NO_MANAGE_MESSAGES}, or cannot view the channel/message.",
     "create_thread": "Bot lacks CREATE_PUBLIC_THREADS in this channel, or cannot view it.",
+    "archive_thread": "Bot lacks MANAGE_THREADS in this channel, or cannot view the thread.",
     "add_role": (
         f"{_ROLE_HIERARCHY} Roles can only be assigned below the bot's own position in the role hierarchy."),
     "remove_role": _ROLE_HIERARCHY,
@@ -613,7 +675,8 @@ def check_discord_tool_requirements() -> bool:
 # ── handlers ─────────────────────────────────────────────────────────────────
 _HANDLER_DEFAULTS = {
     "guild_id": "", "channel_id": "", "user_id": "", "role_id": "", "message_id": "", "query": "",
-    "name": "", "limit": 50, "before": "", "after": "", "auto_archive_duration": DEFAULT_THREAD_AUTO_ARCHIVE_MINUTES}
+    "name": "", "limit": 50, "before": "", "after": "", "auto_archive_duration": DEFAULT_THREAD_AUTO_ARCHIVE_MINUTES,
+    "delay_s": DEFAULT_ARCHIVE_DELAY_S}
 
 
 def _run_discord_action(action: str, valid_actions: dict[str, Any], tool_label: str, **params: Any) -> str:

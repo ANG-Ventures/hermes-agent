@@ -512,7 +512,8 @@ def get_custom_provider_extra_headers(
     provider_name: Optional[str] = None) -> dict[str, str]:
     """``extra_headers`` of the route's entry: the one *provider_name* names when it serves
     *base_url* (its own block or none: two named routes on one URL are two accounts, and one's
-    header never rides with the other's key), else the first route-matching entry declaring any.
+    header never rides with the other's key; a name with no entry there gets none), else, for a
+    route that has no name, the first route-matching entry declaring any.
     SECURITY: values may carry credentials — callers must never log them."""
     entries = list(_entries_for_route(base_url, custom_providers, config))
     if str(provider_name or "").strip().lower() == "custom":  # a bare custom runtime (custom_header_name)
@@ -521,9 +522,9 @@ def get_custom_provider_extra_headers(
         if decided:  # its own key picked its entry, or none: another account's header never rides along
             return normalize_extra_headers(keyed[1].get("extra_headers")) if keyed else {}
         provider_name = None
-    owner = _named_route_entry(entries, provider_name)
-    if owner is not None:
-        return normalize_extra_headers(owner.get("extra_headers"))
+    if str(provider_name or "").strip():
+        owner = _named_route_entry(entries, provider_name)
+        return normalize_extra_headers(owner.get("extra_headers")) if owner is not None else {}
     for entry in entries:
         headers = normalize_extra_headers(entry.get("extra_headers"))
         if headers:

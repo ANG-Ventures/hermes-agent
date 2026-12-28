@@ -151,11 +151,13 @@ def test_body_need_is_advice_not_a_hold(body, need):
     assert need in kwp.card_need_evidence(body)
 
 
-def test_a_covering_pool_host_still_narrows_the_take():
+def test_a_covering_pool_host_does_not_narrow_the_take():
+    """t_f1b1a9c8: a word is no requirement. The covering host is only preferred; the kill switch narrows as before."""
     pool = kwp.PoolConfig(hosts=("ci-box", "ace-ai"), profiles=("alpha",),
                           pool_hosts=(_host("ci-box"), _host("ace-ai")),
                           caps={"ace-ai": frozenset({"vault"})})
-    assert kwp.needs_allowed_hosts(VAULT, pool, prose_advisory=True) == ("ace-ai",)
+    assert kwp.needs_allowed_hosts(VAULT, pool, prose_advisory=True) is None
+    assert kwp.needs_allowed_hosts(VAULT, pool) == ("ace-ai",)
 
 
 def test_body_need_card_starts_on_a_pool_host_with_the_advisory_recorded(home, monkeypatch):
@@ -304,8 +306,8 @@ def test_absent_covering_host_does_not_narrow():
     plan = _away_plan(mbp_answers=False)
     assert plan.detail["mbp-2026"]["reachable"] is False
     assert kwp.absent_hosts(plan) == frozenset({"mbp-2026"})
-    assert kwp.needs_allowed_hosts(LAUNCHD, plan.config, prose_advisory=True) == ("mbp-2026",)
-    assert kwp.needs_allowed_hosts(LAUNCHD, plan.config, prose_advisory=True, absent=("MBP-2026",)) is None
+    assert kwp.needs_allowed_hosts(LAUNCHD, plan.config) == ("mbp-2026",)
+    assert kwp.needs_allowed_hosts(LAUNCHD, plan.config, absent=("MBP-2026",)) == ()
     assert kwp.needs_allowed_hosts(LAUNCHD, plan.config, absent=("mbp-2026",)) == ()
 
 
@@ -319,12 +321,25 @@ def test_card_needing_an_away_hosts_cap_lands_on_a_free_host_in_one_tick(home, m
         assert [a["need"] for a in _events(conn, tid, "allocation")[-1]["advisory"]] == ["studio_launchd"]
 
 
-def test_present_covering_host_still_narrows_the_take(home, monkeypatch):
+def test_present_covering_host_is_preferred(home, monkeypatch):
     _cfg(monkeypatch)
     with kb.connect_closing() as conn:
         tid = _card(conn, LAUNCHD)
         _res, spawned = _tick_on(conn, _away_plan(mbp_answers=True))
         assert spawned == [(tid, "mbp-2026")]
+        assert not _events(conn, tid, "allocation")[-1].get("advisory") and _advisory_comments(conn, tid) == []
+
+
+def test_a_full_covering_host_leaves_the_card_the_others(home, monkeypatch):
+    _cfg(monkeypatch)
+    plan = _away_plan(mbp_answers=True)
+    plan.slots["mbp-2026"] = 0
+    with kb.connect_closing() as conn:
+        tid = _card(conn, LAUNCHD)
+        assert _tick_on(conn, plan)[1] == [(tid, "ace-ai")]
+        # The run says what its host lacks, and the card tells its worker; a run on the covering host says nothing.
+        assert [a["need"] for a in _events(conn, tid, "allocation")[-1]["advisory"]] == ["studio_launchd"]
+        assert len(_advisory_comments(conn, tid)) == 1
 
 
 # -- t_82dd9b0f: a covering host that is DRAINING is no candidate either ---------
@@ -366,7 +381,7 @@ def test_card_needing_a_draining_hosts_cap_lands_on_an_active_host(home, monkeyp
         assert tid not in (res.placement_waits or {})
 
 
-def test_active_covering_host_still_narrows_after_the_drain_rule(home, monkeypatch):
+def test_active_covering_host_is_preferred_after_the_drain_rule(home, monkeypatch):
     _cfg(monkeypatch)
     with kb.connect_closing() as conn:
         tid = _card(conn, LAUNCHD_QUOTED)

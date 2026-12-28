@@ -426,6 +426,20 @@ def test_a_remembered_refusal_is_judged_again(board, released):
     assert got[held]["known"] == ["recorded"] and got[held]["releasable"] is False and clean not in got
 
 
+def test_json_beside_a_json_credential_leaves_and_a_barred_text_stays_barred(board):
+    """t_4cf76753: the keys and punctuation of a credential stored as JSON are no known secret; its value is."""
+    _vault(json.dumps({"access": OPAQUE, "type": "service_account"}))
+    shape = 'the file reads {"access": null, "type": "service_account"} here'
+    free, barred, held = _card(body=shape), _card(body=shape + ", noted"), _card(body=f"it was {OPAQUE} then")
+    with contextlib.closing(kb.connect()) as conn:
+        sr._mark_known(conn, lo.text_hash(shape + ", noted"))
+    out = cli("linear-sync")["stdout"]
+    assert _refused(free) not in out and _refused(barred) in out and _refused(held) in out, out
+    assert [i["description"] for i in board.issues.values()] == [shape] and OPAQUE not in board.sent_text()
+    got = {t["card"]: t["known"] for t in json.loads(cli("linear-secrets", "--json")["stdout"])["texts"]}
+    assert got == {barred: ["recorded"], held: ["password"]}
+
+
 def test_a_remembered_refusal_stays_while_the_stores_cannot_be_read(board):
     body = f"the wall screen is {LABEL}"
     card = _card(body=body)

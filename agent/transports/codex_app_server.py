@@ -17,7 +17,9 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from agent import execution
 from agent.deadline import kill_process_tree
+from agent.only_model_endpoint import require_model_endpoint
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from terminal_backends.local import served_model_cli_env
 
@@ -95,6 +97,7 @@ class CodexAppServerClient:
         self, codex_bin: str = "codex", codex_home: Optional[str] = None,
         extra_args: Optional[list[str]] = None, env: Optional[dict[str, str]] = None,
     ) -> None:
+        require_model_endpoint("", "codex app-server")  # its model calls leave from the child, unseen
         self._codex_bin = codex_bin
         # codex app-server runs a model-chosen agentic loop, so it needs the served profile's LLM provider
         # credentials (never the launch profile's during a routed turn), but no Tier-1 Hermes secret:
@@ -115,7 +118,7 @@ class CodexAppServerClient:
         # endpoint acts for this worker; grant it scope via its existing per-server
         # environment (the entry the runtime migration registers), never by granting
         # the whole executor process ownership.
-        owned_task = os.environ.get("HERMES_KANBAN_TASK") and is_dispatcher_owned_worker_context()
+        owned_task = execution.current().task_id and is_dispatcher_owned_worker_context()
         if owned_task:
             for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB"):
                 if key in os.environ:

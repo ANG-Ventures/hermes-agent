@@ -12,6 +12,8 @@ import pytest
 from hermes_cli.model_switch import ModelSwitchResult
 from tests.hermes_cli.test_cli_gateway_model_route import RecordingConnection, _agent, _model_routes
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 _CONFIRM_MESSAGE = "Large context: this switch re-reads the whole session."
 
 
@@ -513,3 +515,45 @@ def test_once_reasoning_admission_passes_the_real_submit_contract(monkeypatch, o
     (submit,) = _submits(conn)
     assert submit["model_override"].get("reasoning") == "high", submit
     assert canonical_param_problems(contract, submit) == [], submit
+
+
+@pytest.mark.parametrize("picked", ["before the first message", "with a live agent whose primary restore fails"])
+def test_a_kanban_worker_returns_to_the_session_model_after_model_once(monkeypatch, picked):
+    """A worker runs its own ``AIAgent``, whose ``switch_model`` takes no ``once`` / ``restore``: the restore
+    raised, and the session stayed on the one-turn model."""
+    from run_agent import AIAgent
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test")
+    monkeypatch.setattr("agent.model_metadata.get_model_context_length", lambda *a, **k: 200_000)
+    ran = []
+
+    def _turn(agent, **_):
+        ran.append((agent.model, agent.provider, str(agent.client.base_url).rstrip("/"), agent.client.api_key))
+        return {"final_response": "ok", "messages": [], "completed": True}
+
+    monkeypatch.setattr(AIAgent, "run_conversation", _turn)
+    cli_mod, stub, printed = _chat_cli(monkeypatch, RecordingConnection({}))
+    session = ("old/model", "openrouter", stub.base_url, "sk-old")
+    once = ("once/model", "deepseek", "https://api.deepseek.com/v1", "sk-deepseek")
+    _pick(monkeypatch, *once[:3], "chat_completions")
+    stub.agent = stub._session_db = None  # a worker opens its own store
+    stub._chat_expand_context_references = lambda message: (message, None)
+    if picked == "before the first message":
+        cli_mod.HermesCLI._handle_model_switch(stub, "/model once/model --provider deepseek --once")
+        assert stub.chat("the once turn") == "ok"
+    else:
+        assert stub._init_agent()
+        snapshot = stub._snapshot_model_runtime()
+        stub.model, stub.provider, stub.base_url, stub.api_key = once
+        stub.agent.switch_model(*once[:2], api_key=once[3], base_url=once[2], api_mode="chat_completions")
+
+        def _fail(*_a, **_k):
+            raise RuntimeError("client build failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("agent.agent_runtime_helpers._rebuild_primary_client", _fail)
+            stub._pending_one_turn_model_restore = snapshot
+            stub._chat_run_agent(SimpleNamespace(voice_input=False, stream_callback=None, result=None), "the once turn")
+    assert not [line for line in printed if "fail" in line.lower()], printed
+    assert (stub.model, stub.provider, stub.base_url, stub.api_key) == session
+    assert stub.chat("the turn after") == "ok"
+    assert ran == [once, session]

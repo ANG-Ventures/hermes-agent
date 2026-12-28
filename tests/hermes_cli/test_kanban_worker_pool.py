@@ -70,7 +70,7 @@ def _host(name="ace-ai", slots=2, priority=0, profiles=("alpha",), state="active
 def _plan(free=2, band="paused", hosts=None, probe=lambda h: (1.0, 16)):
     hosts = hosts if hosts is not None else [_host(slots=free)]
     p = kwp.plan(hosts, {}, probe=probe)
-    p.band, p.spill_reason = band, "load"
+    p.config, p.band, p.spill_reason = dataclasses.replace(p.config, ssh_skills=frozenset()), band, "load"
     return p
 
 
@@ -655,7 +655,7 @@ def test_reader_refuses_coexistence_with_retired_worker_hosts(tmp_path):
 # -- portable() (PRD §5.3, RC-1) --------------------------------------------
 
 _POOL = kwp.PoolConfig(hosts=("ace-ai", "ace-media"), profiles=("alpha",),
-                       studio_bound_skills=("mac-only",))
+                       studio_bound_skills=("mac-only",), ssh_skills=frozenset())
 
 
 def _portable(**over):
@@ -1556,14 +1556,14 @@ def test_count_running_by_placement_reads_one_snapshot(kanban_home, monkeypatch)
     real = kwp.running_by_host
     wrote = []
 
-    def finish_then_read(conn):
+    def finish_then_read(conn, **kw):
         # WAL: the write lands but the open read snapshot does not see it.
         with kb.connect_closing() as other:
             other.execute("PRAGMA busy_timeout=2000")  # a lock wait fails fast, not at 120 s
             other.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
             other.commit()
         wrote.append(tid)
-        return real(conn)
+        return real(conn, **kw)
 
     monkeypatch.setattr(kwp, "running_by_host", finish_then_read)
     assert kb.count_running_by_placement([{"slug": "default"}]) == {"default": (1, {"ace-ai": 1})}
@@ -2008,7 +2008,7 @@ def test_lost_binding_is_recorded_and_rebinding_is_a_new_transition(kanban_home)
             return _plan(free=1, band="spilling")
         plan = spill()
         plan.config = kwp.PoolConfig(hosts=plan.config.hosts, profiles=plan.config.profiles,
-                                     studio_bound_skills=("mac-only",), pool_hosts=plan.config.pool_hosts)
+                                     studio_bound_skills=("mac-only",), pool_hosts=plan.config.pool_hosts, ssh_skills=frozenset())
         _tick(conn, spillover=plan, spawn_limit=0, spawn_paused="spilling")
         assert _events(conn, card, "placement_affinity") == [
             {"host": "mac-studio", "rule": "studio_bound_skill", "matched_by": "skill:mac-only"}]
@@ -2103,7 +2103,7 @@ def _reach_cfg(rows, hosts=("ace-ai", "ace-media")):
     reach = {h: dict(r) for h, r in rows.items()}
     return kwp.PoolConfig(hosts=hosts, profiles=("alpha",), reach=reach,
                           reach_aliases=("ace-ai", "ace-media", "mac-studio-m3u"),
-                          reach_status="ok")
+                          reach_status="ok", ssh_skills=frozenset({"ssh-machines"}))
 
 
 def test_manifest_targets_reads_host_affinity_naming_a_fleet_host(tmp_path, monkeypatch):

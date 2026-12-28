@@ -22,6 +22,8 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli.goals import kanban_loop as kanban_goal_loop
 from hermes_cli.goals import manager as goal_manager
+
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"

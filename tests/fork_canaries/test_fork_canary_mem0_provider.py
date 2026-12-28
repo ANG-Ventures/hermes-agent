@@ -101,7 +101,7 @@ def test_configured_provider_is_the_forks_and_recall_reaches_the_model(agent, st
     provider = manager.get_provider("mem0")
     import sys
     assert Path(sys.modules[type(provider).__module__].__file__).resolve() == PLUGIN_DIR / "__init__.py"
-    assert {"mem0_profile", "mem0_search", "mem0_conclude"} <= agent.valid_tool_names
+    assert {"memory_profile", "memory_search", "memory_conclude"} <= agent.valid_tool_names
 
     store.rows.append({"id": "seed", "memory": "The NAS lives at 192.168.1.50.", "metadata": {}, "score": 0.9})
     result = agent.run_conversation("which address does the storage server have", conversation_history=[])
@@ -118,7 +118,7 @@ def test_a_fact_saved_while_the_store_is_down_is_queued_and_lands_later(agent, s
 
     store.fail_adds = 1
     reply = json.loads(agent._memory_manager.handle_tool_call(
-        "mem0_conclude", {"conclusion": "Ace keeps the spare key at the office."}))
+        "memory_conclude", {"conclusion": "Ace keeps the spare key at the office."}))
     assert reply.get("queued") is True, f"the fact was lost instead of queued: {reply}"
     assert_queue_in_temp_home(agent._memory_manager.get_provider("mem0"), home)
     assert wait_until(lambda: [r["memory"] for r in store.rows] == ["Ace keeps the spare key at the office."]), \

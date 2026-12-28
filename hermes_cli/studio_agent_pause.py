@@ -14,11 +14,18 @@ Every place that starts an agent asks :func:`wait_reason` (or :func:`state`) fir
 ``scripts/check_studio_agent_pause_sites.py``, which fails CI on a new one. A start that waits is listed under
 ``state/studio-agent-waiting/`` (:func:`waiting`, :func:`sync_waiting`), which ``fleet-pause`` counts.
 
-Kanban dispatch and recurring agent cron jobs also ask :func:`load_hold` (t_5cacdb6f): the agent start line, which holds
-new starts by itself while this host's run queue is long. Only those two: their queue survives a gateway restart. A
-delegated child, a wake child or a review fork has no such queue, so the line never holds one. The rule, its numbers and its kill switch are ``fleet_placement/admission.py``
+Kanban dispatch also asks :func:`load_hold` (t_5cacdb6f): the agent start line, which holds new starts by itself while
+this host's run queue is long. Recurring agent cron jobs ask it only with config ``studio_agent_pause.hold_cron_jobs: true``
+(:func:`cron_wait`, t_78822fe4), because the line can be set to hold for good. A delegated child, a wake child or a review
+fork has no queue that survives a gateway restart, so the line never holds one. The rule, its numbers and its kill switch
+are ``fleet_placement/admission.py``
 ``admit_start`` and hermes-home ``fleet/allocation-policy.json`` ``agent_start_line``. Two differences from the pause:
 a pool host is no way around it, because the agent loop runs here wherever its commands run; and it ends by itself.
+
+``mode: "recording"`` (t_f906ef9e, hermes-home ``scripts/recording-mode.py``) is the pause for the hours the owner films on
+this host. Three things differ. A pool host is no way around it, for kanban runs and for delegated children alike, because
+their agent loop runs here (a card whose loop runs on its pool host still starts). And the recurring cron jobs named in the
+file's ``cron_hold`` list (ids of script jobs) skip their slots: :func:`held_cron_jobs`.
 """
 
 from __future__ import annotations
@@ -40,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 #: Code of the wait reason (``studio_agent_pause (<detail>)``, the kanban placement-wait grammar).
 CODE = "studio_agent_pause"
+RECORDING = "recording"
 MARKER_NAME = "studio-agent-pause.json"
 WAITING_DIR_NAME = "studio-agent-waiting"
 _READ_CAP = 64 * 1024
@@ -123,23 +131,61 @@ def wait_reason() -> Optional[str]:
     return f"{CODE} ({text[:200].replace('(', '[').replace(')', ']')})"
 
 
+def recording() -> Optional[dict]:
+    """The live pause record when it is a recording, else None. Never raises."""
+    doc = state()
+    return doc if doc is not None and doc.get("mode") == RECORDING else None
+
+
+def held_cron_jobs() -> frozenset:
+    """Ids of the recurring cron jobs that skip their slots while the owner records. Never raises.
+    The list is script jobs only: recurring agent jobs are held by the pause itself and fire once when it ends."""
+    ids = (recording() or {}).get("cron_hold")
+    return frozenset(i for i in ids if isinstance(i, str)) if isinstance(ids, list) else frozenset()
+
+
 def load_hold(*, book: bool = False) -> Optional[str]:
     """``studio_load (<why>)`` while new starts wait for this host's run queue to shorten, else None. Never raises.
+    During a recording it is :func:`wait_reason`: no start whose loop runs here, whatever the load.
 
     ``book=True`` counts one start when the answer is None: ask it right before the start, once per start."""
+    if recording() is not None:
+        why = wait_reason()
+        if why is not None:             # None: it ended between the two reads
+            return why
     from hermes_cli.fleet_placement import admission
     return admission.admit_start(_state_dir().parent, book=book)
 
 
-def start_wait() -> Optional[str]:
-    """Why a new agent may not start on this host now (the pause, else the start line), or None."""
-    return wait_reason() or load_hold()
+def cron_wait() -> Optional[str]:
+    """Why a recurring agent cron job may not start on this host now, or None. Never raises.
+
+    The pause file always holds it. The start line does so only with config ``studio_agent_pause.hold_cron_jobs`` on."""
+    return wait_reason() or (load_hold() if _start_line_holds_cron() else None)
+
+
+def _start_line_holds_cron() -> bool:
+    try:
+        from hermes_cli.config import load_config_readonly
+        from utils.env import is_truthy_value
+        section = load_config_readonly().get("studio_agent_pause")
+        return isinstance(section, dict) and is_truthy_value(section.get("hold_cron_jobs"))
+    except Exception:
+        logger.warning("studio_agent_pause.hold_cron_jobs not read, taken as false", exc_info=True)
+        return False
 
 
 def is_load_wait(reason) -> bool:
-    """Is ``reason`` a string :func:`load_hold` made?"""
+    """Is ``reason`` a wait the start line caused: a string :func:`load_hold` made, or ``no_loop_host`` for a card whose
+    loop belongs on a pool host while the line holds here?"""
+    return str(reason or "").startswith(tuple(f"{code} " for code in load_wait_codes()))
+
+
+def load_wait_codes() -> Tuple[str, ...]:
+    """The code of every wait reason :func:`is_load_wait` accepts."""
     from hermes_cli.fleet_placement import admission
-    return str(reason or "").startswith(admission.START_CODE + " ")
+    from hermes_cli.kanban_loop_host import NO_LOOP_HOST
+    return admission.START_CODE, NO_LOOP_HOST
 
 
 def exempt_cron_jobs() -> Tuple[str, ...]:

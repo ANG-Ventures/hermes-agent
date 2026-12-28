@@ -22,6 +22,7 @@ from gateway.platforms.api_server_authority_runs import _authority, interrupt_cl
 from gateway.platforms.api_server_store import authority_store
 from gateway.session_authority import admission_row
 from gateway.session_contract import SessionActor, SessionRef
+from gateway.session_queue_hold import queue_order
 from gateway.session_queued_controls import transfer_to_running
 from persistence import AuthorityRefusal
 from persistence.authority.vocabulary import STEERING
@@ -50,6 +51,9 @@ def _running_head(rows, row):
     """The started claim ahead of *row* in its FIFO, ``None`` when nothing is running ahead, or
     ``False`` when the session is idle (nothing at all ahead: the run starts)."""
     ahead = [r for r in rows if r["seq"] < row["seq"]]
+    if any(r.get("author_kind") for r in rows):  # with facts a person's later row runs before this one
+        order = {r["admission_id"]: queue_order(r) for r in rows}
+        ahead = [r for r in rows if order[r["admission_id"]] < order.get(row["admission_id"], queue_order(row))]
     if not ahead:
         return False
     return next((r for r in ahead if r["status"] == "started"), None)

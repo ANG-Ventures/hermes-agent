@@ -64,7 +64,7 @@ def _resolve_target(target: _StoredRow, message: NewMessage) -> RowOutcome:
         kept = {name: getattr(target.message, name) for name in _METADATA_FIELDS}
         kept.update({name: getattr(message, name) or getattr(target.message, name) for name in _IDENTITY_FIELDS})
         # Who wrote the row stays, unless the rewrite folded another message in: then the caller's value (none, when the two differ) is the true one.
-        folded = not set(kept["absorbed_message_uids"] or ()) <= set(target.message.absorbed_message_uids or ())
+        folded = message.merged_turn or not set(kept["absorbed_message_uids"] or ()) <= set(target.message.absorbed_message_uids or ())
         kept["origin"] = message.origin if folded else target.message.origin
         # The typed-ask stamp names the content it was taken from: new content the caller sends without it removes it.
         stamped = kept["display_metadata"] or {}
@@ -326,7 +326,7 @@ class MessageWritesMixin(MessageBase):
         if row is None:
             return False
         if row.visibility is RowVisibility.ACTIVE:
-            self._deactivate(scope, session_id, row)
+            row.visibility = RowVisibility.REWOUND   # the counters drop the row with it
         return True
 
     def _deactivate(self, scope: ProfileScope, session_id: SessionId, row: _StoredRow) -> None:

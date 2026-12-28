@@ -23,6 +23,19 @@ logger = logging.getLogger(__name__)
 _warned: set[Path] = set()
 
 
+def bot_chat_instructions(job: dict) -> str:
+    """The scrubbed prompt *job* ran under, with the text a person gave for this run alone; empty for a script-only
+    job, which never uses a prompt it still stores. The text an event fired the run with is data from outside, not
+    an instruction, and stays with the run."""
+    from cron.scheduler_delivery import _redact_cron_payload
+    if job.get("no_agent"):
+        return ""
+    prompt, run_prompt = (str(job.get(key) or "").strip() for key in ("prompt", "_run_prompt"))
+    if run_prompt and not job.get("_run_prompt_from_event"):  # the heading the run itself saw (scheduler_prompt._build_job_prompt)
+        prompt = f"{prompt}\n\n## Run Context\n{run_prompt}".strip()
+    return _redact_cron_payload(prompt, "job prompt", url_credentials=True)
+
+
 def defer(key: str, job: dict, content: str, home: Path, *, for_failure: bool) -> None:
     """Park one never-admitted output under its delivery id; a later tick hands it to the owner."""
     import time
@@ -31,7 +44,8 @@ def defer(key: str, job: dict, content: str, home: Path, *, for_failure: bool) -
     path = root / f"{key}.json"
     if not path.exists():  # an existing record (queued or already transferred) keeps its status
         atomic_json_write(path, dict(
-            id=key, status="queued", job={k: job[k] for k in ("id", "name", "execution_id") if k in job}, content=content,
+            id=key, status="queued", content=content,
+            job={k: job[k] for k in ("id", "name", "execution_id") if k in job} | {"prompt": bot_chat_instructions(job)},
             home=str(home), for_failure=for_failure, sequence=time.time_ns()), fsync_dir=True, mode=0o600)
 
 

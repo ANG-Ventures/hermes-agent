@@ -14,7 +14,7 @@ import time
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_out as lo
-from tests.hermes_cli.test_kanban_linear_comment_index import _seed
+from tests.hermes_cli.linear_busiest_card import _seed
 from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, _configured
 from tests.hermes_cli.test_kanban_linear_split_index import CHECKPOINT, SPLIT, _cold
 from tests.hermes_cli.test_kanban_linear_split_index import _board as _split_board

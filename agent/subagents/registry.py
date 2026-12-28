@@ -11,7 +11,7 @@ from typing import Any, Dict, Iterator, List, Optional
 from agent.agent_init_session import agent_interface
 from agent.interrupt_compat import request_hard_interrupt
 from agent.runtime_session_store import call_off_event_loop
-from agent.subagents.live_log import show_transcript_paths
+from agent.subagents.live_log import live_transcript_root, show_transcript_paths
 from tools.registry import tool_error
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -433,6 +433,13 @@ def _list_payload(parent_agent: Any) -> dict[str, Any]:
             "No live subagents right now. Children that already finished "
             "have delivered (or will deliver) their results as normal "
             "completion messages — there is nothing to steer or stop."
+        )
+    if show_paths:
+        from agent.subagents.spawn import _parent_live_home  # health: allow PLC0415 -- spawn imports this module
+        payload["finished_results"] = (
+            "A finished unit is not listed here, even while its result waits for your turn to end. Read it now at "
+            f"{live_transcript_root(_parent_live_home(parent_agent))}/<delegation_id>/manifest.json: each task's "
+            "`status`, and `result`, the file with its full answer."
         )
     return payload
 

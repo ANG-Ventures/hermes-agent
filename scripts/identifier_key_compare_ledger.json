@@ -112,7 +112,7 @@
    "why": "board slugs are canonical lower-case: _normalize_board_slug folds then validates against ^[a-z0-9][a-z0-9-_]{0,63}$, every writer goes through it, so the fold is the canonicalization applied on both sides, not a lossy compare.",
    "where": "hermes_cli/kanban_db.py:1692 _board_path"
   },
-  "hermes_cli/kanban_db.py::_can_adopt_home::affix::session_id::if session_id.startswith(\"cron_\"):": {
+  "hermes_cli/kanban_db.py::_can_adopt_home::affix::session_id::if session_id.startswith(\"cron_\") or harness_of(session_id):": {
    "verdict": "kept",
    "why": "`cron_` is the session-KIND prefix the scheduler mints; the test is a kind check, not a compare of two session keys.",
    "where": "hermes_cli/kanban_db.py:5165 _can_adopt_home"
@@ -266,6 +266,21 @@
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
    "where": "hermes_cli/kanban_handback_head.py:138 _cached"
+  },
+  "hermes_cli/kanban_records_prs.py::_key::fold::repo::return repo.strip().lower(), int(number)": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive; card_prs stores the lower-case name, so this fold is the one place that makes the stored key and every compare on it is exact.",
+   "where": "hermes_cli/kanban_records_prs.py:51 _key"
+  },
+  "hermes_cli/kanban_open_pr.py::assignee_first::fold::repo::declared = {(r.repo.lower(), r.number)": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
+   "where": "hermes_cli/kanban_open_pr.py:145 assignee_first"
+  },
+  "hermes_cli/kanban_open_pr.py::assignee_first._q::fold::repo::short = {\"timeout\": GATING_TIMEOUT_SECONDS} if not declared or (repo.lower(), number) in declared else {}": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
+   "where": "hermes_cli/kanban_open_pr.py:149 assignee_first._q"
   },
   "hermes_cli/kanban_open_pr.py::_binds::fold::repo::return (closed_ref.repo.lower(), closed_ref.number) in subject or (None, closed_ref.number) in subject": {
    "verdict": "kept",
@@ -621,6 +636,11 @@
    "verdict": "kept",
    "why": "`%<number>%` is a candidate prefilter on run-metadata JSON; each matched row is re-parsed by _run_meta_pr_keys and intersected with the exact `owner/repo#N` key, so the LIKE cannot admit a wrong PR.",
    "where": "hermes_cli/kanban_sign_grants.py:188 authored_pr_keys"
+  },
+  "hermes_cli/kanban_linear_relations.py::_boards_own::affix::actor_profile::return not made or not (made[-1].actor_profile or \"\").startswith(\"linear:\") # none: pruned while the card was closed": {
+   "verdict": "kept",
+   "why": "`linear:` is the actor-KIND prefix the Linear sync binds for a person's change (event_actor(f\"linear:{user id}\")); the test asks whether Linear or the board wrote the link, it does not compare two actor keys, and startswith is byte-exact.",
+   "where": "hermes_cli/kanban_linear_relations.py:101 _boards_own (t_51c4e13b)"
   },
   "hermes_cli/kanban_open_pr.py::_target_key::fold::repo::return closed_ref.repo.lower(), int(m.group(1))": {
    "verdict": "kept",

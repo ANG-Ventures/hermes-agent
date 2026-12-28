@@ -245,6 +245,26 @@ def nonspawnable(assignee: Any) -> bool:
     return exists is not None and not exists(str(assignee))
 
 
+def park_facts(conn: Any, task_id: str, event_id: Any) -> dict:
+    """Why the card was parked and how many schedule_elapsed wakes it has had, for the wake that just fired."""
+    from hermes_cli import kanban_db as kb
+
+    parked_for = None
+    wakes = 0
+    for row in kb.schedule_wake_history(conn, task_id, event_id):
+        if row["kind"] == "schedule_elapsed":
+            wakes += 1
+            continue
+        try:
+            park = json.loads(row["payload"] or "{}")
+        except ValueError:
+            park = {}
+        reason = park.get("reason") if isinstance(park, dict) else None
+        if row["kind"] == "scheduled" or str(reason or "").strip():
+            parked_for = reason
+    return {"parked_for": _clip(parked_for, 400), "wakes": wakes}
+
+
 def is_stuck(kind: str, payload: Optional[dict]) -> bool:
     if kind in STUCK_KINDS:
         return True
@@ -428,8 +448,17 @@ def describe(item: dict) -> str:
         out = (f"done, and it was the last blocker of {kids}; those children are now "
                "unblocked: arm or dispatch them")
     elif trig == TRIGGER_WOKE_NONSPAWNABLE:
-        return (f"scheduled wake elapsed; card is assigned to {item.get('assignee') or '?'} and cannot "
-                "auto-spawn — decide: reassign to a worker or do it")
+        prefix = f"scheduled wake elapsed; card is assigned to {item.get('assignee') or '?'} and cannot auto-spawn"
+        if item.get("assignee") != "human:apollo":
+            return prefix + " — decide: reassign to a worker or do it"
+        if item.get("idle_todo"):
+            prefix = "undated human:apollo todo has been quiet for 24 hours"
+        reason = json.dumps(item.get("parked_for") or "no reason given", ensure_ascii=False)
+        history = f"; it was parked for: {reason}" if not item.get("idle_todo") else ""
+        return (f"{prefix}. This is wake {item.get('wakes') or 1}{history}. Take the first that fits. "
+                "(1) What was asked for is done: close the card and put any leftover on its own card. "
+                "(2) The next step is ours: assign it to a worker or do it in this turn. "
+                "(3) Someone outside the fleet owes the next move: park it again and name who and what")
     elif trig == TRIGGER_RED_HANDBACK:
         out = f"handed back for review but the PR cannot land ({item.get('pr_state')})"
     elif trig == TRIGGER_REVIEW_DEADMAN:
@@ -921,6 +950,18 @@ def resolve_settings() -> tuple[bool, tuple[str, ...]]:
     return bool(enabled), tuple(str(p).strip() for p in profiles if str(p).strip())
 
 
+def _active_profile(runner: Any) -> str:
+    try:
+        return runner._active_profile_name() or "default"  # noqa: SLF001
+    except Exception:  # health: allow BLE001 -- a runner that cannot name its profile runs the default one
+        return "default"
+
+
+def owner_profile_of(runner: Any, entry: Any) -> str:
+    """The profile the ``kanban.wake_owner_profiles`` gate judges a home session by: its own, else the gateway's."""
+    return str(getattr(getattr(entry, "origin", None), "profile", None) or _active_profile(runner))
+
+
 # --- scan (worker thread) ---------------------------------------------------
 
 
@@ -942,10 +983,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
     from hermes_cli import kanban_delegations_board as _kdb
 
     if boards is None:
-        try:
-            boards = kb.list_boards(include_archived=False)
-        except Exception:
-            boards = [kb.read_board_metadata(kb.DEFAULT_BOARD)]
+        boards = kb.sweep_boards()
     queued = 0
     seen: set[str] = set()
     memo: dict = {}
@@ -1105,6 +1143,8 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
                         (r["task_id"], r["id"])).fetchone():
             return None   # another home's dispatcher on a shared board claimed it after the wake
         item.update(trigger=TRIGGER_WOKE_NONSPAWNABLE, assignee=str(r["assignee"]))
+        if r["assignee"] == "human:apollo":
+            item.update(idle_todo=bool((payload or {}).get("idle_todo")), **park_facts(conn, r["task_id"], r["id"]))
     elif kind == "review_requested":
         # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the
         # operator writes a fresh review_requested that wakes as usual.
@@ -1405,11 +1445,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     if not enabled:
         return 0
     suppress_cfgs: dict[str, _ns.SuppressConfig] = {}
-    try:
-        active = runner._active_profile_name()  # noqa: SLF001
-    except Exception:
-        active = "default"
-    hosted = {active} | {str(p) for p in (getattr(runner, "_profile_adapters", None) or {})}
+    hosted = {_active_profile(runner)} | {str(p) for p in (getattr(runner, "_profile_adapters", None) or {})}
     if not hosted & set(profiles):
         return 0  # a worker-only gateway hosts no operator session: skip the scan
     if getattr(runner, "_draining", False):
@@ -1476,8 +1512,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             continue
         # The operator gate applies to the OWNER's profile: one multiplexing
         # gateway serves several profiles from one store (Prism P1).
-        owner_profile = str(getattr(getattr(entry, "origin", None), "profile", None)
-                            or active or "default")
+        owner_profile = owner_profile_of(runner, entry)
         if entry is None or not is_chat_origin(entry) or owner_profile not in profiles:
             why = ("no live session-store entry for home " + repr(card["home_sid"]) if entry is None
                    else "home is not a chat origin" if not is_chat_origin(entry)

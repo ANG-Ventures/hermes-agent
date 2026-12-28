@@ -233,10 +233,12 @@ needs the intended account and, for a non-default unit, the same service home.
 
 ### Stack dump on demand (`SIGUSR2`)
 
-On Linux and macOS, `kill -USR2 <gateway pid>` appends a dump of every thread's
-stack to `~/.hermes/logs/gateway_faulthandler.log` and the gateway keeps
-running — use it to see what a stalled or misbehaving gateway is doing without
-restarting it.
+On Linux and macOS, `kill -USR2 <gateway pid>` appends the stack of the thread
+that receives the signal, normally the main thread with the event loop, to
+`~/.hermes/logs/gateway_faulthandler.log` and the gateway keeps running — use it
+to see what a stalled or misbehaving gateway is doing without restarting it.
+Other threads are left out, because reading their stacks while they run can
+crash the interpreter. Use `py-spy dump --nonblocking --pid <gateway pid>` for them.
 
 ### Built-in event-loop liveness watchdog
 
@@ -394,8 +396,9 @@ gateway:
   Only platforms with an entry in `owner_ids` count. What he types in the desktop app, web dashboard, CLI or through
   the API server cancels nothing, unless it answers the question itself.
 - The call is placed only when the text was confirmed as received. At most 8 texts go out per day. Calls have no cap of their own.
-- Open questions are kept in memory: a restart forgets them. If a gateway on the host restarted, reconnected or
-  stopped reporting since the question, nothing is sent.
+- Open questions are kept in memory: a restart forgets them ([filed asks](#open-asks-in-the-owners-inbox) are timed again). If a gateway on the host restarted or reconnected
+  since the question, nothing is sent. While one is starting, does not report or is behind with reading, the text or call waits, at most 15
+  minutes past its time; then the question is dropped.
 - Nothing is sent either while a gateway runs a platform from `owner_ids` that is down or cannot report every inbound
   event. Discord, Telegram and Matrix can; Discord cannot while the bot is in a voice channel, and Telegram cannot in
   [webhook mode](telegram.md#webhook-mode). A platform without an id is ignored: a message from him there does not stop
@@ -432,9 +435,21 @@ answers one and closes it. The note repeats on each of his messages while an ask
 gateway:
   owner_inbox:
     note: true            # default; false = no note
+    reach: false          # default; true = text and call him about blocking asks
 ```
 
 The lookup may take at most 2 seconds. If it fails or the script is absent, the turn runs without the note.
+
+With `reach: true`, [reaching the owner](#reaching-the-owner-about-a-blocking-question) also covers the open asks that
+were filed as blocking. After 15 silent minutes since the filing, `approve.py text` texts him that ask. 15 minutes after
+a delivered text he gets one call that reads out every open blocking ask (`approve.py blocking-brief`). An ask that he
+has cancelled, or that an earlier call read out, is left out: the call then gives only the id and question of each other
+ask. Asks that do not block never text or call. The same rules apply: any activity from him cancels for good, at most 8 texts a day, the `OFF` file, and
+nothing for an ask that is being timed when a gateway on the host reconnects or another gateway restarts. Only the
+gateway of the default profile does this. When it restarts itself, the 15 minutes of each open blocking ask start again
+once it listens, unless that ask was already texted, or was cancelled by any activity from him or a text or call by hand
+since the filing, the daily limit or the `OFF` file. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
+about filed asks. `reach` is read from the root `config.yaml` when the gateway starts, and needs `owner_ids`.
 
 ### Session continuity
 
@@ -470,9 +485,29 @@ Details:
 
 - `model`, `provider`, and `system_prompt` are optional. Unset fields fall back to the global defaults. A room can also set intentional silence with `allow_silence`, which overrides the platform's own `allow_silence` (below).
 - Lookup order is exact channel/thread id first, then the **parent** channel/forum id — so Discord threads inherit their parent channel's override automatically.
-- Resolution priority for the model is: session `/model` override → `channel_overrides` → global config. A user running `/model` in a chat still wins over the channel default.
+- Resolution priority for the model is: session `/model` override → `channel_overrides` → global config. A user running `/model` in a chat still wins over the channel default, unless the entry sets `pin: true`.
+- `pin: true` fixes the channel's model: `/model <name>`, the model picker and `/moa` are refused there with one line naming the channel's model, and a model someone picked in that chat earlier is ignored. One exception: a saved pick on a subscription login (an OAuth provider such as `openai-codex`, `xai-oauth` or `anthropic`) outranks `channel_overrides` entirely, so it keeps running, on the top-level fallback chain, until `/model reset`. `/model reset` works in a pinned channel and clears any saved pick.
+- `fallback_providers` gives the channel its own [fallback chain](../features/fallback-providers.md), in the same shape as the top-level key. When it is set, a turn in that channel uses only this chain after its primary; the top-level chain is not appended. `[]` means no fallback. Unset uses the top-level chain.
 - The `system_prompt` override replaces the global gateway prompt for that channel (it is ephemeral — injected per turn, not stored in history).
-- `idle_compact_after_seconds` sets [`compression.idle_compact_after_seconds`](../configuration.mdx#context-compression) for that channel only: a positive value compacts this channel's idle chats after that many seconds (in the background, before the next message), `0` turns idle compaction off there even when the global value is on. Unset keeps the global value. It is a channel policy, so it also applies after `/new`; like the other `channel_overrides` fields, an edit takes effect after a gateway restart.
+- `idle_compact_after_seconds` sets [`compression.idle_compact_after_seconds`](../configuration.mdx#context-compression) for that channel only: a positive value compacts this channel's idle chats after that many seconds (in the background, before the next message), `0` turns idle compaction off there even when the global value is on. Unset keeps the global value. It is a channel policy, so it also applies after `/new`.
+- A running gateway picks up `channel_overrides` edits in `config.yaml` within about 30 seconds, from the next turn on. A gateway started with an explicit `--config` file needs a restart.
+
+To keep a channel (here a forum and every post in it) on chosen models only, set all three:
+
+```yaml
+platforms:
+  discord:
+    channel_overrides:
+      "123456789012345678":        # forum channel id; posts inherit it
+        model: anthropic/claude-sonnet-4.6
+        provider: anthropic
+        pin: true
+        fallback_providers:
+          - provider: openrouter
+            model: anthropic/claude-sonnet-4.6
+```
+
+The chain covers the channel's turns, `/bg` tasks and the subagents that inherit it. Auxiliary calls (compression, titles) keep their own [auxiliary settings](../configuration.mdx).
 
 ## Per-Platform and Per-Room Intentional Silence
 

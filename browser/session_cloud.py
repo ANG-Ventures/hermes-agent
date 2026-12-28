@@ -15,6 +15,12 @@ from typing import Any, Callable, Optional
 from agent.browser_provider import BrowserProvider
 from hermes_constants import get_hermes_home_override, hermes_home_key
 from tools.tool_backend_helpers import normalize_browser_cloud_provider
+# Stale-module bridge: tools.browser_tool reaches this module before hermes_cli.config, so a pre-handoff
+# updater's cached ``utils`` (one file, not a package) must be dropped first. See hermes_cli.stale_modules.
+from hermes_cli.stale_modules import drop_stale_root_modules
+
+drop_stale_root_modules()
+
 from utils.env import is_truthy_value
 
 logger = logging.getLogger(__name__)

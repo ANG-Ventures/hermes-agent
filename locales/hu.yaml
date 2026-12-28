@@ -111,6 +111,9 @@ gateway:
     active_ago: " · {seconds} mp-e volt aktív"
   approve:
     no_pending: "Nincs jóváhagyásra váró parancs."
+    restart_other_target: "⛔ Nincs jóváhagyva: ez csak ezt az átjárót indítja újra, az üzeneted pedig mást nevez meg. Ennek az újraindításához küldd el önmagában: /approve."
+    restart_already_used: "⛔ Nincs jóváhagyva: ezt az /approve üzenetet már felhasználtad. Egy jóváhagyás egy újraindításra szól. Újabb újraindításhoz küldj új /approve üzenetet."
+    restart_unrecorded: "⛔ Nincs jóváhagyva: a jóváhagyást nem sikerült rögzíteni, így kétszer is számíthatna. Ellenőrizd az átjáró lemezét, majd küldd el újra: /approve."
     once_singular: "✅ Parancs jóváhagyva. Az ügynök folytatja..."
     once_plural: "✅ Parancsok jóváhagyva ({count} parancs). Az ügynök folytatja..."
     session_singular: "✅ Parancs jóváhagyva (minta jóváhagyva ehhez a munkamenethez). Az ügynök folytatja..."
@@ -1392,6 +1395,7 @@ platform:
         arg_name: "Melyik skill fusson"
         arg_args: "Opcionális argumentumok a skillnek"
         unknown: "Ismeretlen skill: `{name}`. Kezdj el gépelni az automatikus kiegészítéshez."
+        loading: "A skillek listája még töltődik. Próbáld újra kicsit később: `{name}`."
       auto_args_description: "Argumentumok: {args_hint}"
       auto_description_fallback: "/{name} futtatása"
     forum:

@@ -208,13 +208,13 @@ def test_totals_count_rows_and_tool_call_entries(backend, scope_a):
     assert totals(backend, scope_a, SESSION) == Totals(5, 5, 0)
 
 
-def test_deactivation_leaves_totals_until_a_recounting_write(backend, scope_a):
+def test_deactivation_by_kind_leaves_totals_until_a_recounting_write(backend, scope_a):
     repo = backend.open(scope_a).messages
     repo.append(SESSION, msg("u0", i=0))
-    called = repo.append(SESSION, msg("a1", i=1, role="assistant", tool_calls=tool_calls(2, "d")))
+    repo.append(SESSION, msg("a1", i=1, role="assistant", tool_calls=tool_calls(2, "d"), display_kind="note"))
     repo.append(SESSION, msg("u2", i=2))
-    assert repo.deactivate_message(SESSION, called)
-    # CONTRACT: deactivate_message writes no counter, so the totals keep the deactivated row and its calls; a later insert bumps them from there.
+    assert repo.deactivate_messages_by_display_kind(SESSION, "note") == 1
+    # CONTRACT: a deactivation by kind writes no counter (deactivate_message does), so the totals keep the deactivated row and its calls; a later insert bumps them from there.
     assert totals(backend, scope_a, SESSION) == Totals(3, 2, 0)
     repo.append(SESSION, msg("u3", i=3))
     assert totals(backend, scope_a, SESSION) == Totals(4, 2, 0)

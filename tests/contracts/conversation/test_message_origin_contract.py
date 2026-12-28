@@ -78,3 +78,13 @@ def test_reordering_the_absorbed_uids_folds_nothing_in(store):
     assert outcome.disposition is RowDisposition.REPAIRED and _origins(store) == ["wake"]
     store.messages.append_batch(SID, [replace(edit, db_row_snapshot=outcome.db_row_snapshot, absorbed_message_uids=(b, a, c))])
     assert _origins(store) == [None]
+
+
+def test_a_rewrite_that_joined_a_row_without_a_uid_takes_the_callers_origin(store):
+    outcome = store.messages.append_batch(SID, [NewMessage("user", "one", timestamp=1.0, origin="wake")]).outcomes[0]
+    joined = NewMessage("user", "one\n\nship it", repair_target=outcome.id, db_row_snapshot=outcome.db_row_snapshot,
+                        message_uid=outcome.message_uid, merged_turn=True)
+    outcome = store.messages.append_batch(SID, [joined]).outcomes[0]
+    # CONTRACT: no uid records the join, so the caller says so; the row then takes the caller's origin: none.
+    assert outcome.disposition is RowDisposition.REPAIRED and _origins(store) == [None]
+    assert NewMessage.from_live({"role": "user", "content": "x", "_merged_turn_prefix": ""}).merged_turn

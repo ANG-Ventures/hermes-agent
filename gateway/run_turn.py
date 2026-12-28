@@ -26,6 +26,7 @@ from agent.async_utils import consume_detached_task_result
 from gateway import inbound_record, inbox_log, owner_inbox_note
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
+from gateway.fabric_turn import run_off_host
 from gateway.goal_chain import droppable_goal_turn, mark_goal_chain, shed_goal_prompt
 from gateway.platform_registry import registered_trait
 from gateway.platforms.base_asks import reply_reached_turn
@@ -40,6 +41,7 @@ from gateway.response_filters import (
 )
 from gateway.wake_kind import STEER, wake_display_metadata
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
+from gateway.run_runtime import note_turn_timeout
 from gateway.session import (
     SessionSource, _session_key_namespace, build_channel_continuity_note, build_session_context,
 )
@@ -210,6 +212,7 @@ from gateway.run_turn_prepare import GatewayTurnPrepareMixin, RouteOrigin  # Rou
 from gateway.run_background import GatewayBackgroundMixin
 from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
 from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
+from gateway.run_turn_final_reconcile import settle_final_media
 
 
 class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin):
@@ -503,7 +506,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             model, runtime = self._resolve_session_agent_runtime(
                 source=source, session_key=session_key, user_config=_load_gateway_config(),
             )
-            route, force_provider = {k: runtime.get(k) for k in ("provider", "base_url", "api_key")}, None
+            route, force_provider = {k: runtime.get(k) for k in ("provider", "requested_provider", "base_url", "api_key")}, None
         else:
             from gateway.session_info_route import channel_override_route
             model, route, force_provider = channel_override_route(source and self._serving_channel_config(source), source)
@@ -1478,7 +1481,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
         *Inactivity* timeout (agent.gateway_timeout / HERMES_AGENT_TIMEOUT, env wins; 0 = unlimited),
         not wall-clock. The daemon watchdog is independent of asyncio: cgroup memory reclaim can
-        starve the loop that runs the normal timeout poll."""
+        starve the loop that runs the normal timeout poll (#76115)."""
         from gateway.run import _float_env, _watch_gateway_turn_inactivity
         from terminal_backends.process_registry import process_registry
         agent_holder, session_key, run_generation = turn_ctx.agent_holder, turn_ctx.session_key, turn_ctx.run_generation
@@ -1489,9 +1492,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
         # background=true processes survive a turn: reap only children created by THIS turn on timeout.
         _turn_task_id = turn_ctx.session_id or ""
-        # The daemon watchdog is independent of asyncio: cgroup memory reclaim may starve the event loop
-        # that runs the normal timeout poll, but it need not also postpone cleanup until the loop recovers
-        # (#76115).
         _turn_process_baseline = process_registry.snapshot_running_ids(_turn_task_id)
         turn_ctx.process_task_id = _turn_task_id
         turn_ctx.process_baseline = _turn_process_baseline
@@ -1596,6 +1596,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             _secs_ago, worker.agent_timeout, session_key, _last_desc, _iter_n, _iter_max,
             _cur_tool or "none",
         )
+        note_turn_timeout(self)
         if _timed_out_agent:
             request_hard_interrupt(_timed_out_agent, _INTERRUPT_REASON_TIMEOUT, tool_reason=_INTERRUPT_TOOL_REASON_TIMEOUT)
         _timeout_mins = int(worker.agent_timeout // 60) or 1
@@ -1639,6 +1640,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     # The watchdog's interrupt freed the agent: its reply is the loop's placeholder, which
                     # shaping blanks, so the person is told instead (_hmwa_shape_agent_response).
                     result["watchdog_timeout_minutes"] = int((worker.agent_timeout or 0) // 60) or 1
+                    note_turn_timeout(self)
                 return result
             if worker.agent_timeout is not None:
                 if worker.timeout_fired.is_set():
@@ -2012,9 +2014,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Delivery uses the finalized task result (empty/failure normalization), not raw ``result``.
         _delivery_result = response if isinstance(response, dict) else (result or {})
         first_response = _delivery_result.get("final_response", "")
+        await settle_final_media(_sc, first_response)
         _already_streamed = self._run_agent_stream_confirmed_final_delivery(
-            _sc, first_response, previewed=bool(_delivery_result.get("response_previewed")),
-        )
+            _sc, first_response, previewed=bool(_delivery_result.get("response_previewed")))
         _silent = False
         # Same placeholder rule as the normal path (_hmwa_shape_agent_response).
         if _is_model_authored_interrupt_placeholder(_delivery_result, first_response, session_key):
@@ -2385,8 +2387,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             return
         _final = response.get("final_response") or ""
         _is_empty_sentinel = not _final or _final == "(empty)"
-        # response_previewed: only suppress if that EXACT text was delivered, not unrelated commentary.
-        # Unrelated commentary/progress must not be mistaken for the final response (#14238).
+        await settle_final_media(_sc, _final)
+        # response_previewed: only suppress if that EXACT text was delivered, not unrelated commentary (#14238).
         _previewed = bool(response.get("response_previewed"))
         _content_delivered = bool(_sc and getattr(_sc, "final_content_delivered", False))
         # #71643: a *successful* finalize edit can still carry only the last preview snapshot — deltas
@@ -2403,8 +2405,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             if callable(_matcher):
                 with suppress(Exception):
                     _stale_finalized = _matcher(_final) is False
-            if _stale_finalized:
-                _content_delivered = False
+            _content_delivered = not _stale_finalized
         # Plugin hooks may append content after streaming finished — then send the final version.
         _transformed = bool(response.get("response_transformed"))
         # Suppress the normal send only when the actual final reply reached the user.
@@ -2450,7 +2451,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # Unconfirmed final, one real preview on screen (a flood-frozen bubble, a cancelled
             # consumer): finish it in place; a plain final send would post the answer twice.
             await edit_streamed_message(
-                _sc, source, response, _sc._clean_for_display(_final), sk=_sk,
+                _sc, source, response, _sc._settled_clean(_final), sk=_sk,  # the string whose length was checked
                 ok=("Finished streamed preview %s in place for session %s (final not confirmed).", _sc.message_id, _sk),
                 fail_result="Unconfirmed-final preview edit failed for session %s (%s); sending normally.",
                 fail_exc="Unconfirmed-final preview edit failed for session %s: %s; sending normally.")
@@ -2593,12 +2594,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 bound_session_key, expected_session_key,
             )
 
-        if self._get_proxy_url():
-            result = await self._run_agent_via_proxy(
-                message=message, context_prompt=context_prompt, history=history, source=source,
-                session_id=session_id, session_key=session_key, run_generation=run_generation,
-                event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat,
-            )
+        result = await run_off_host(  # the conversation's pinned pool host, else the proxy; None: it runs here
+            self, message=message, context_prompt=context_prompt, history=history, source=source,
+            session_id=session_id, session_key=session_key, run_generation=run_generation,
+            event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat, channel_prompt=channel_prompt)
+        if result is not None:
             # The remote turn is this admission's executed turn (``TurnRunner.run_sync`` records
             # the local one): without it a finite run would settle as a no-execution refusal.
             from gateway.session_results import execution_result

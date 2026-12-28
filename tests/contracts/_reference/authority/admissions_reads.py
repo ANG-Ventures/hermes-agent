@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
 from persistence.authority.admissions import AdmissionRecord, AdmissionResult, AdmissionWait, SteerEvidence, wait_view
@@ -69,7 +70,9 @@ class AdmissionReadsMixin:
     def list(self, *, session_id: str, pending_only: bool = True) -> list[AdmissionRecord]:
         pending = bool(pending_only)
         selected = rows.session_rows(self._committed(), session_id)
-        return [rows.record(r) for r in selected if not pending or r["status"] in _PENDING]
+        facts = self._tables().get("admission_facts", {})
+        return [replace(rows.record(r), **{name: facts.get(r["admission_id"], {}).get(name) for name in ("author_kind", "rank")})
+                for r in selected if not pending or r["status"] in _PENDING]
 
     def get(self, *, admission_id: str) -> AdmissionRecord | None:
         row = rows.lookup(self._committed(), admission_id)

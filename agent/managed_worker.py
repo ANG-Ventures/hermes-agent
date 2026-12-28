@@ -447,6 +447,13 @@ def tool_frame(call_id, name, args, *result):
     return json.loads(json.dumps(frame, default=str))
 
 
+def tool_start_frame(call_id, name, args):
+    """``tool_frame`` plus the client's name for this turn; an unnamed turn's frame is unchanged."""
+    from gateway.session_surface import surface_client_turn_id
+    client_turn_id = surface_client_turn_id()
+    return {**tool_frame(call_id, name, args), **({'client_turn_id': client_turn_id} if client_turn_id else {})}
+
+
 def _adopt_worker(rpc, scope, channel):
     """``worker.adopt`` for this turn's reservation. A detachable worker's owner can change while
     adoption is in flight: the successor's newer epoch is accepted only once that successor has
@@ -501,6 +508,8 @@ def execute(frame, channel, controls_in=None):
     store.records_tool_dispatch = owner_requests_tool_dispatch(frame)
     from gateway.session_kanban import bind_worker_context
     bind_worker_context(frame)
+    from agent.execution import enter_process_from_env
+    enter_process_from_env()  # only now: a card's variables come in the frame, not in this process's start
     # Background processes a previous admission of this session started outlive that worker
     # (F24); adopt them so process_manage in this turn can poll and kill them.
     from terminal_backends.process_registry import process_registry
@@ -542,7 +551,7 @@ def execute(frame, channel, controls_in=None):
                 **routing_agent_kwargs(policy.config(), policy.model, policy.provider, policy.base_url),
                 stream_delta_callback=lambda text: channel.send('delta', text=text) if text else None,
                 clarify_callback=controls.clarify,
-                tool_start_callback=lambda call_id, name, args: channel.send('tool.start', **tool_frame(call_id, name, args)),
+                tool_start_callback=lambda call_id, name, args: channel.send('tool.start', **tool_start_frame(call_id, name, args)),
                 tool_complete_callback=lambda call_id, name, args, result: channel.send('tool.complete',
                                                                                          **tool_frame(call_id, name, args, result)))
             controls.agent = agent

@@ -44,7 +44,7 @@ import threading
 import time
 from pathlib import Path
 from types import MappingProxyType
-from typing import Iterable, List, Mapping, Optional, Sequence
+from typing import Callable, Iterable, List, Mapping, Optional, Sequence
 
 SCHEMA = 1
 DEFAULT_SETTLE_S = 90.0     # a lease older than (sample.at - this) is assumed inside the sample (2 x 30 s sampler + slack)
@@ -88,6 +88,11 @@ class Lease:
     growth_owner: Optional[str] = None   # the authenticated door identity (``ci@<host>``) whose door rows it covers
     # t_1e5701d1 (598bc0706042): the ledger row's consumer. A door row nets a growth item only when it is the owner's.
     consumer: Optional[str] = None
+    unit_id: Optional[str] = None        # the door unit this lease let start (the row's unit_id); None = not a door start
+    # t_ec66068c (D6-19), the phase rule: from when the job can be in a sample. inf = it has not started, else when it
+    # started; None = not known, so the lease keeps the age rule. Read only with ``by_phase`` (counted_from, phase_leases).
+    phase_from: Optional[float] = None
+    by_phase: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -115,21 +120,6 @@ class GrowthReport:
 #: a_hi - this is the lower bound of a report's read time when the publication names no earlier receipt (cold start):
 #: two COMMIT_CLOCK_SKEW_S-style bounds (clock offset + transit, both assumed <= 5 s, the fleet's NTP assumption).
 GROWTH_SKEW_S = 10.0
-
-
-def _door_unit(job_id, owner: str, consumer: Optional[str] = None) -> Optional[str]:
-    """The door unit id of a ledger row booked by allocd's start door for ``owner`` (job_id
-    ``["door", owner, unit]``, consumer ``owner``), else None. The door books that shape under the owner's own token;
-    the job_id text alone is not trusted (t_1e5701d1, 598bc0706042): the row's consumer must be the owner too."""
-    if consumer != owner or not isinstance(job_id, str) or not job_id.startswith('["door",'):
-        return None
-    try:
-        v = json.loads(job_id)
-    except ValueError:
-        return None
-    if isinstance(v, list) and len(v) == 3 and v[0] == "door" and v[1] == owner and isinstance(v[2], str):
-        return v[2]
-    return None
 
 
 def growth_balance(le: "Lease", sample_at: Optional[float], doors: Mapping[str, tuple]) -> float:
@@ -235,6 +225,9 @@ class Limits:
                                        # cpu_busy window, so it is in the sample and not charged again
                                        # (config/fleet-hosts.json hosts.<id>.settle_s = that host's sampler window).
                                        # An explicit settle_s argument to admit() wins; DEFAULT_SETTLE_S = the rule before
+    ram_settle: tuple = ()             # t_e25aa78b: ((base job class, seconds), ...), the RAM cutoff per class: how much
+                                       # newer than a start the sample must be to show that start's RAM (config/
+                                       # fleet-hosts.json ram_settle_s, measured). () = DEFAULT_SETTLE_S for every class
     swap_return: bool = False          # t_3ba7e819: charge swap_return_check(sample) on the mem_gb axis, once per verdict
                                        # (config/fleet-hosts.json hosts.<id>.mem_swap_return). False = the rule before
 
@@ -391,10 +384,21 @@ def _num(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+def counted_from(le: Lease) -> float:
+    """The time a lease's settle and ramp clocks count from: its admit time (the age rule), or by phase the time its job
+    started, and never while the job has not started."""
+    return le.phase_from if le.by_phase and le.phase_from is not None else le.at
+
+
+def phase_leases(leases: Iterable[Lease]) -> List[Lease]:
+    """The same leases under the phase rule. One whose phase is not known (phase_from None) stays under the age rule."""
+    return [le if le.phase_from is None else dataclasses.replace(le, by_phase=True) for le in leases]
+
+
 def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], *,
                 settle_s: float = DEFAULT_SETTLE_S, ramp: Optional[Mapping[str, float]] = None,
                 now: Optional[float] = None, by_sample_age: bool = False,
-                cpu_settle_s: Optional[float] = None) -> Estimate:
+                cpu_settle_s: Optional[float] = None, ram_settle: Optional[Mapping[str, float]] = None) -> Estimate:
     """Sum of the leases on ``host`` the sample cannot show yet. A lease admitted before (sample.at - settle_s) is in
     the sample already; counting it again would double-book the job (the load1 double-count of t_bfb88c23).
 
@@ -412,7 +416,17 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
 
     ``cpu_settle_s`` (Limits.settle_s, t_19259706): the CPU cutoff only. A lease admitted before (sample_at -
     cpu_settle_s) ran through the whole cpu_busy window, so its CPU is not charged again; its RAM / GPU and the ramp's
-    length keep ``settle_s`` (Prism 0e3b36bf01b8, 7f0d029d8dc5). None = settle_s for every axis (the rule before)."""
+    length keep ``settle_s`` (Prism 0e3b36bf01b8, 7f0d029d8dc5). None = settle_s for every axis (the rule before).
+
+    ``ram_settle`` ({base job class: seconds}, Limits.ram_settle, t_e25aa78b): the RAM cutoff of that class. A class
+    without a row keeps ``settle_s``; commitments and growth rows have their own RAM rule and never read it.
+
+    A ``by_phase`` lease (t_ec66068c) counts every one of these times from its job's start instead of its admit time,
+    and is charged in full until that start (counted_from)."""
+    def owes_ram(le: Lease) -> bool:
+        cut = (ram_settle or {}).get(le.job_class.split(":", 1)[0], settle_s)
+        return sample_at is None or counted_from(le) > float(sample_at) - cut
+
     cpu_cut = settle_s if cpu_settle_s is None else float(cpu_settle_s)
     ramp_s = settle_s
     if by_sample_age and _num(now) and sample_at is not None and _num(sample_at):
@@ -427,14 +441,13 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
         for le in leases:
             if le.growth or le.commit_gb is not None:
                 continue
-            for o in owners:
-                unit = _door_unit(le.job_id, o, le.consumer)
-                if unit is not None:
-                    rest = sample_at is None or le.at > float(sample_at) - settle_s
-                    doors[o][unit] = (le.at, float(le.need.ram_gb) if rest else 0.0)
+            if le.unit_id is not None and le.consumer in owners:
+                doors[le.consumer][le.unit_id] = (le.at, float(le.need.ram_gb) if owes_ram(le) else 0.0)
     for le in leases:
-        in_rest = sample_at is None or le.at > float(sample_at) - settle_s
-        in_cpu = sample_at is None or le.at > float(sample_at) - cpu_cut
+        since = counted_from(le)
+        in_rest = sample_at is None or since > float(sample_at) - settle_s
+        in_cpu = sample_at is None or since > float(sample_at) - cpu_cut
+        in_ram = owes_ram(le)
         if le.growth:
             # t_ffdc1bd8: RAM = the published obligations at this sample (growth_balance), at any age; no cpu/gpu
             tot = tot.plus(Estimate(ram_gb=growth_balance(le, sample_at, doors.get(le.growth_owner, {}))))
@@ -444,18 +457,28 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
             tot = tot.plus(Estimate(cpus=cpu_balance(le, sample_at) if in_cpu else 0.0, ram_gb=commit_balance(le, sample_at),
                                     gpu_mib=le.need.gpu_mib if in_rest else 0.0))
             continue
-        if in_rest or in_cpu:
+        if in_rest or in_cpu or in_ram:
             need = le.need
             r = (ramp or {}).get(le.job_class)
-            if (not le.holdback and math.isfinite(le.at) and _num(r) and 0 <= r < need.cpus and _num(now)
-                    and float(now) - le.at < ramp_s):
+            if (not le.holdback and math.isfinite(since) and _num(r) and 0 <= r < need.cpus and _num(now)
+                    and float(now) - since < ramp_s):
                 need = dataclasses.replace(need, cpus=float(r))
             if not in_cpu:
                 need = dataclasses.replace(need, cpus=0.0)
+            if not in_ram:
+                need = dataclasses.replace(need, ram_gb=0.0)
             if not in_rest:
-                need = dataclasses.replace(need, ram_gb=0.0, gpu_mib=0.0)
+                need = dataclasses.replace(need, gpu_mib=0.0)
             tot = tot.plus(need)
     return tot
+
+
+def group_charge(n: int, mean_gb: float, sd_gb: float, today_gb: float, k: float) -> float:
+    """t_41191d93: the RAM ``n`` unsettled leases of one class need together: n average runs plus ``k`` standard
+    deviations of their sum (independent runs: sd * sqrt(n)), never more than ``today_gb``, their live_leases() sum.
+    A p90 per lease is right for one job; summed over 10 to 30 it assumes nearly all of them are large. No verdict
+    reads this: allocd records it beside a memory refusal (shadow)."""
+    return min(float(today_gb), n * float(mean_gb) + float(k) * float(sd_gb) * math.sqrt(n))
 
 
 def ceilings(sample: Mapping, limits: Limits = Limits()) -> dict:
@@ -477,6 +500,7 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
           limits: Limits = Limits(), settle_s: Optional[float] = None,
           slice_mem: Optional[SliceMem] = None, now: Optional[float] = None) -> Verdict:
     cpu_settle = limits.settle_s if settle_s is None else settle_s   # the host's sampler window: CPU cutoff only
+    ram_settle = dict(limits.ram_settle) if settle_s is None else {}
     settle_s = DEFAULT_SETTLE_S if settle_s is None else settle_s
     host = host or str(sample.get("host") or "")
     if not host:                           # no host: no lease can match, so every in-flight lease would be ignored
@@ -494,7 +518,7 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
     at = sample.get("at")
     ramp = dict(limits.ramp_cpus)
     held = live_leases(leases, host, at, settle_s=settle_s, ramp=ramp, now=now, by_sample_age=limits.ramp_by_sample_age,
-                      cpu_settle_s=cpu_settle)
+                      cpu_settle_s=cpu_settle, ram_settle=ram_settle)
     free: dict = {}
     # an unmeasured axis is noted and the rest still computed: a MEASURED saturation names the refusal ahead of it,
     # so the band reads hot, not unknown, when memory refuses and cpu_busy is missing (t_f64c6d34, Prism d60feae165ed)
@@ -504,7 +528,7 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
             unmeasured.append(("slice_mem_gb", f"unmeasured:slice_mem_gb ({slice_mem.name})"))
         else:
             inside = [le for le in leases if any(le.job_class.startswith(c) for c in slice_mem.classes)]
-            held_slice = live_leases(inside, host, sample.get("at"), settle_s=settle_s)
+            held_slice = live_leases(inside, host, sample.get("at"), settle_s=settle_s, ram_settle=ram_settle)
             free["slice_mem_gb"] = (float(slice_mem.limit_gb) - float(slice_mem.current_gb)
                                     - held_slice.ram_gb - need.ram_gb)
 
@@ -552,7 +576,8 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
             # fleet_at never passed placement's freshness check: extend the ramp only for a fresh one (Prism e835788ce8dd)
             fresh = _num(now) and float(now) - float(fleet_at) <= SAMPLE_STALE_AFTER_S
             held_fleet = live_leases(leases, host, fleet_at, settle_s=settle_s, ramp=ramp, now=now,
-                                     by_sample_age=limits.ramp_by_sample_age and fresh, cpu_settle_s=cpu_settle)
+                                     by_sample_age=limits.ramp_by_sample_age and fresh, cpu_settle_s=cpu_settle,
+                                     ram_settle=ram_settle)
     for ax, (cap, spec) in caps.items():
         key, used = f"fleet_cap_{ax}", sample.get(FLEET_CAP_AXES[ax][0])
         if cap is None or not _num(used):
@@ -621,6 +646,11 @@ def score(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
 # lower class sees that queue's next few units as a lease, so it stops short of the line and leaves them room.
 HOST_LINE = 0.90             # Ace standing ruling: no host above 90 % busy, whatever the mix
 DEFAULT_ORDER = ("main", "prism", "interactive", "kanban", "ci", "test-gate", "batch")
+# t_e25aa78b (owner rulings 2026-12-27, Discord 1586760592147095604 and 1586827855076270189): may a worker start pass an
+# EARLIER waiting start of another workload (CI, Prism) on a host? fcfs: no. room-for-waiting: only when the host has
+# room for both. resources-only: whenever the worker itself fits, so the waiting start waits. An asap start is never passed.
+WORKER_ORDERS = ("fcfs", "room-for-waiting", "resources-only")
+WORKER_WORKLOAD = "kanban"
 DEFAULT_HOLDBACK_UNITS = 2   # "a few units": per higher class with queued demand, at most this many of its units
 
 
@@ -636,6 +666,7 @@ class Priority:
     verdict_trust_cpu: float = 2.0
     asap_max_units_per_host: int = 2
     preempt_budget_per_tick: int = 0
+    worker_order: str = "fcfs"         # one of WORKER_ORDERS (t_e25aa78b)
     classes: Mapping = dataclasses.field(default_factory=dict)
 
     def rank(self, workload: str) -> int:
@@ -651,6 +682,7 @@ class WaitingUnit:
     need: Estimate
     asap: bool = False
     id: str = ""
+    ordered: bool = False      # not interchangeable with its workload's other units (admission_demand.unit_ordered)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -679,6 +711,17 @@ class Demand:
     verdict: Optional[DoorVerdict] = None
     at: Optional[float] = None
     hosts: int = 1     # how many hosts this class-wide queue was published for; its units start on only one of them
+
+
+def worker_passes(workload: str, d: Demand, u: WaitingUnit, registry: Priority, fits_beside: Callable[[Estimate], bool]) -> bool:
+    """Whether a start of ``workload`` may go ahead of ``u``, a waiting start of ``d``'s workload (WORKER_ORDERS).
+    ``fits_beside(need)``: the host has room for this start and for ``need`` too. A unit that states no memory is
+    counted at its class's published estimate."""
+    if workload != WORKER_WORKLOAD or u.asap or registry.worker_order == "fcfs":
+        return False
+    if registry.worker_order == "resources-only":
+        return True
+    return fits_beside(u.need if u.need.ram_gb > 0 else dataclasses.replace(u.need, ram_gb=d.unit.ram_gb))
 
 
 def plan(workload: str, host: str, sample: Mapping, my_units: int, door: Iterable[Demand],
@@ -728,6 +771,12 @@ def plan(workload: str, host: str, sample: Mapping, my_units: int, door: Iterabl
                 return (0 if urgent else 1, rank, u.at, u.id, d.workload)
             return (0 if urgent else 1, u.at, rank, u.id, d.workload)
 
+        def fits_beside(other: Estimate) -> bool:
+            return admit_class(sample, workload, need.plus(other), leases, priority=registry, limits=limits, host=host,
+                               slice_mem=slice_mem, settle_s=settle_s, now=now).ok
+
+        candidates = [(d, u) for d, u in candidates if d.workload == workload
+                      or not worker_passes(workload, d, u, registry, fits_beside)]
         mine = [key(d, u) for d, u in candidates if d.workload == workload]
         if own_unit is not None:
             mine = [key(Demand(workload, 0, need), dataclasses.replace(own_unit, at=min(own_unit.at, now)))]
@@ -777,10 +826,17 @@ def holdback(workload: str, demand: Iterable[Demand], priority: Priority, host: 
     holding 2 units each for one 4-13 card queue). Units the class's dispatcher routed to this host (door ``waiting``)
     are held as they are, never fewer than the class-wide share (Prism e98e931e05d5). A class-wide queue published for
     ``d.hosts`` hosts shares its holdback_units out across them, at least one whole unit per host (a fraction of a unit
-    protects no start)."""
+    protects no start).
+
+    A worker that may pass every waiting start (worker_order resources-only) has nothing held back from it, as at the
+    start door, unless one of them is urgent. spawn-only has no arrival order to pass, so the holdback stays there."""
     mine, out = priority.rank(workload), []
+    passes = (workload == WORKER_WORKLOAD and priority.worker_order == "resources-only"
+              and priority.priority_mode != "spawn-only")
     for d in demand:
         if d.queued <= 0 or priority.rank(d.workload) >= mine or priority.holdback_units <= 0:
+            continue
+        if passes and not any(u.asap for u in d.waiting):
             continue
         share = min(int(d.queued), -(-priority.holdback_units // max(1, int(d.hosts))))
         n = min(max(len(d.waiting), share), priority.holdback_units)
@@ -909,8 +965,14 @@ def start_step(load1: float, now: float, state: Mapping, line: Mapping) -> dict:
 
 
 def _start_reason(held: Mapping, line: Mapping) -> str:
-    """Constant for the length of one hold, so a queue that records its wait reason records it once."""
-    return (f"{START_CODE} (held since {time.strftime('%H:%M', time.localtime(held['since']))}: load {held['load1']:.0f} "
+    """Constant for the length of one hold, so a queue that records its wait reason records it once. A ``hold`` of 1 or
+    less is a closed host, not a load line: it names the row's ``closed_by`` and what starts a card, and no load."""
+    since = f"{START_CODE} (held since {time.strftime('%H:%M', time.localtime(held['since']))}: "
+    if line["hold"] <= 1:
+        by = f" ({line['closed_by']})" if line.get("closed_by") else ""
+        return (f"{since}no agent loop starts on this host{by}; a card starts on a pool host that is green in "
+                "state/loop-host-readiness.txt and has its provider's door)")
+    return (f"{since}load {held['load1']:.0f} "
             f"tasks / {os.cpu_count() or '?'}t "
             f"and {held['recent']} starts in the last {line['ramp_s'] / 60:.0f} min reached {line['hold']:.0f}; "
             f"starts again under {line['release']:.0f})")

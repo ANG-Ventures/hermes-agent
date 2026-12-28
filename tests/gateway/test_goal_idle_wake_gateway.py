@@ -9,7 +9,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
-from hermes_cli.goals import manager as goals
+from hermes_cli.goals import manager as goals, status_due
 
 
 class _Adapter(BasePlatformAdapter):
@@ -736,7 +736,7 @@ async def test_a_due_report_wakes_a_parked_goal_and_its_turn_is_not_judged(rig, 
     await _drain(adapter)
     await runner._goal_idle_wake_scan()                      # asked once, not on every poll
     await _drain(adapter)
-    assert [e.text.startswith(goals.GOAL_REPORT_PREFIX) for e in received] == [True]
+    assert [e.text.startswith(status_due.GOAL_REPORT_PREFIX) for e in received] == [True]
     assert goals.load_goal("goal-sess").waiting_until > time.time()
 
     async def _manager(*_a, **_kw):
@@ -748,7 +748,34 @@ async def test_a_due_report_wakes_a_parked_goal_and_its_turn_is_not_judged(rig, 
     await runner._post_turn_goal_continuation(
         session_entry=entry, source=None, final_response="Needs Ace: pick A or B", event=received[0])
     assert judged == [] and goals.load_goal("goal-sess").status == "active"
+    assert goals.load_goal("goal-sess").last_status_at == 0.0   # no status in that reply
+    await runner._post_turn_goal_continuation(
+        session_entry=entry, source=None, final_response="⊙ goal status\n- done: x", event=received[0])
+    assert judged == [] and goals.load_goal("goal-sess").last_status_at > time.time() - 60
     received[0]._goal_chain_not_self = True                  # a worker result drained into it is judged
     await runner._post_turn_goal_continuation(
         session_entry=entry, source=None, final_response="Needs Ace: pick A or B", event=received[0])
     assert len(judged) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag, moves", [(None, True), ("interrupted", False), ("failed", False)])
+async def test_a_status_due_turns_block_moves_the_floor_only_when_the_turn_completed(rig, monkeypatch, flag, moves):
+    from gateway.session_results import execution_result
+    runner, _adapter, _received, _key = rig
+    await asyncio.to_thread(lambda: goals.GoalManager("goal-sess").set("ship it"))
+    entry = runner.session_store.list_sessions()[0]
+
+    async def session(*_a, **_kw):
+        return entry
+
+    monkeypatch.setattr(type(runner), "async_session_store", SimpleNamespace(get_or_create_session=session))
+    event = SimpleNamespace(text=status_due.GOAL_REPORT_PREFIX, message_id="m1", metadata={}, _received_at=None)
+    token = execution_result.set({"result": {flag: True}} if flag else {})
+    try:
+        await runner._run_post_turn_hooks(
+            agent_result="⊙ goal status\n- done: x", source=entry.origin, is_internal=True, event=event,
+            parts=("goal continuation",))
+    finally:
+        execution_result.reset(token)
+    assert (goals.load_goal("goal-sess").last_status_at > 0) is moves

@@ -4,6 +4,7 @@ import { recommendedJsRules } from '../oxlint.config.shared.mts'
 
 export default defineConfig({
   plugins: ['eslint', 'typescript', 'react'],
+  jsPlugins: ['outtrue'],
   categories: { correctness: 'off' },
   env: { builtin: true, browser: true },
   options: { typeAware: true, reportUnusedDisableDirectives: 'error' },
@@ -63,7 +64,11 @@ export default defineConfig({
         'react-hooks/set-state-in-effect': 'warn',
         'react-hooks/refs': 'warn',
         'react-hooks/preserve-manual-memoization': 'warn',
-        'react-hooks/static-components': 'warn'
+        'react-hooks/static-components': 'warn',
+        // A Tailwind transition that omits the property it animates jumps instead of moving
+        'outtrue/transition-covers-change': 'error',
+        // A truncating or wrapping flex item without min-w-0 lets a long URL overflow its row
+        'outtrue/complete-truncation': 'error'
       }
     }
   ]

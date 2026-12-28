@@ -169,8 +169,13 @@ def _append(record: Dict[str, Any], filename: str = JOURNAL_FILENAME) -> None:
             # on disk as an unparseable line — deliberately: the guard reports
             # it rather than silently swallowing evidence of a crash.
             prefix = "" if _ends_with_newline(path) else "\n"
+            line = json.dumps(record, ensure_ascii=False)
+            try:
+                line.encode("utf-8")
+            except UnicodeEncodeError:  # a lone surrogate: escaped, the line is not lost
+                line = json.dumps(record)
             with open(path, "a", encoding="utf-8") as f:
-                f.write(prefix + json.dumps(record, ensure_ascii=False) + "\n")
+                f.write(prefix + line + "\n")
                 f.flush()
                 os.fsync(f.fileno())
     except Exception:
@@ -178,8 +183,9 @@ def _append(record: Dict[str, Any], filename: str = JOURNAL_FILENAME) -> None:
 
 
 def record_created(job_id: str, *, name: Optional[str] = None,
-                   actor: Optional[str] = None, enabled: Optional[bool] = None) -> None:
-    """Journal an intentional job creation (``enabled``: the toggle it was created with)."""
+                   actor: Optional[str] = None, enabled: Optional[bool] = None,
+                   reason: Optional[str] = None) -> None:
+    """Journal an intentional job creation (``enabled``: its toggle; ``reason``: a cleared retirement)."""
     if not job_id:
         return
     rec = {
@@ -191,6 +197,8 @@ def record_created(job_id: str, *, name: Optional[str] = None,
     }
     if enabled is not None:
         rec["enabled"] = bool(enabled)
+    if reason:
+        rec["reason"] = reason
     _append(rec)
 
 
@@ -239,6 +247,18 @@ def record_updated(job_id: str, fields: Dict[str, Dict[str, Any]], *, name: Opti
     }, EDITS_FILENAME)
 
 
+def record_retirement_cleared(job_id: str, retirements: List[str], job: Optional[Dict[str, Any]], *,
+                              by: str, why: str) -> None:
+    """Journal that a person cleared the *retirements* (their ``at`` values) of a job: ``created`` when *job* is
+    back (a last ``removed`` reads as a resurrection), else an edit (a ``created`` reads as a lost job)."""
+    if job is not None:
+        record_created(job_id, name=job.get("name"), actor=by, enabled=bool(job.get("enabled", True)),
+                       reason=f"retirement cleared: {why}")
+    else:
+        record_updated(job_id, {"retired": {"from": retirements, "to": None}, "why": {"from": None, "to": why}},
+                       actor=by)
+
+
 def _default_actor() -> str:
     """Best-effort writer identity: which process asked for this."""
     return f"{os.path.basename(os.environ.get('HERMES_ACTOR', '') or 'hermes')}:{os.getpid()}"
@@ -250,8 +270,10 @@ def caller_attribution() -> str:
     A bare ``hermes:<pid>`` names a process that is gone by the time anyone reads the journal
     (t_9da8a02b: ten unowned pauses of one row). Best effort: any part that cannot be read is left out.
     """
+    from hermes_cli.kanban_identity import inherited_card  # a script that imports cron.jobs is named too
+
     parts = [f"{label} {value}" for label, value in (
-        ("card", (os.environ.get("HERMES_KANBAN_TASK") or "").strip()),
+        ("card", inherited_card() or ""),
         ("session", (os.environ.get("HERMES_SESSION_ID") or "").strip()),
     ) if value]
     ppid = os.getppid()
@@ -693,6 +715,7 @@ __all__ = [
     "read_entries_with_health",
     "record_created",
     "record_removed",
+    "record_retirement_cleared",
     "record_toggled",
     "record_updated",
 ]

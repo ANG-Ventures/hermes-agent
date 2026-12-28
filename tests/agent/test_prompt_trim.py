@@ -1,5 +1,6 @@
 """``agent.prompt_trim``: a profile's sessions start without the skills index, and either off switch restores today's
 prompt byte for byte at the next session start."""
+import base64
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +10,8 @@ from agent import prompt_builder as pb
 from agent.prompt_trim import OFF_FILE, SKILLS_POINTER, drop_soul_sections, profile_prompt_trim
 from agent.skills_index_delta import stage_skills_index_note
 from run_agent import AIAgent
+from hermes_cli.kanban_loop_remote import make_home
+from hermes_cli.kanban_loop_stub import home_tar
 
 SOUL = """# Smith: SOUL.md
 
@@ -35,6 +38,10 @@ TOOLS = ("terminal", "skills_list", "skill_view", "skill_manage", "skill_search"
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # Not this checkout: its live `git status` is in the prompt, and one that times out makes two builds differ.
+    empty = tmp_path / "cwd"
+    empty.mkdir()
+    monkeypatch.chdir(empty)
     pb.clear_skills_system_prompt_cache(clear_snapshot=True)
     (tmp_path / "SOUL.md").write_text(SOUL, encoding="utf-8")
     skill = tmp_path / "skills" / "devops" / "docker-ops" / "SKILL.md"
@@ -81,6 +88,25 @@ def test_each_off_switch_restores_todays_prompt_at_the_next_start(home, switch):
         (home / OFF_FILE).touch()
     assert _start()[1] == today
     assert running._build_system_prompt() == trimmed      # a running conversation keeps its own prompt
+
+
+def test_the_off_file_reaches_a_worker_on_a_pool_host(home, tmp_path, monkeypatch):
+    """Its home is a copy without the file, packed on the board's host and unpacked on the pool host."""
+    def dispatched():
+        start = {"task": "t_1", "profile": "smith", "slots": {}, "registry": "",
+                 "home": base64.b64encode(home_tar(home)).decode()}
+        return make_home(start, tmp_path / "runs")
+
+    _trim(home, True)
+    before = dispatched()
+    assert profile_prompt_trim(before).drop_soul_sections == ("Voice",)
+    (home / OFF_FILE).touch()
+    after = dispatched()
+    assert profile_prompt_trim(after) is None
+    assert sorted(p.name for p in after.iterdir()) == sorted(p.name for p in before.iterdir())  # nothing more is copied
+    monkeypatch.setenv("HERMES_HOME", str(after))
+    prompt = _start()[1]
+    assert SKILLS_POINTER not in prompt and "## Voice" in prompt and "# Finishing the job" in prompt
 
 
 def test_the_index_stays_where_skill_search_is_missing_and_for_subagents(home):

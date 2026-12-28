@@ -18,6 +18,7 @@ import pytest
 import hermes_yaml as yaml
 
 import gateway.run as gateway_run
+from agent import execution
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.session import SessionSource
@@ -296,9 +297,11 @@ def test_refused_for_kanban_workers_and_cron_before_any_speed_check(monkeypatch)
     from gateway.session_context import clear_session_vars, set_session_vars
 
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_x")
+    monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())  # as every entry point does at start
     with patch("gateway.run._gateway_runner_ref", return_value=object()):
         assert "kanban workers" in json.loads(registry.dispatch("session_model", {"action": "set", "speed": "fast"}))["error"]
     monkeypatch.delenv("HERMES_KANBAN_TASK")
+    monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())  # as every entry point does at start
     tokens = set_session_vars(session_key="k", cron_session="1")
     try:
         with patch("gateway.run._gateway_runner_ref", return_value=object()):

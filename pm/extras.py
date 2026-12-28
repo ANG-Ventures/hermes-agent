@@ -225,12 +225,131 @@ def install_hint(extra: str) -> str:
     return f"hermes pm install --extra {extra}"
 
 
-def ensure_import(extra: str) -> None:
-    """Make an extra available: no-op when the anchor imports, otherwise
-    sync the venv with the extra enabled. Raises InstallError on failure
-    — including when a platform gate excludes this machine."""
-    if available(extra):
+# Extras whose installed version counts, not only the import: the remote service refuses old clients
+# (Microsoft answers edge-tts 7.2.7 with 403). Long-lived hosts lag the pins of many other extras
+# that still work, so each entry here is a decision, not a default.
+_PIN_IS_MINIMUM = frozenset({"edge-tts"})
+_UPGRADE_TRIED: set[str] = set()  # one upgrade attempt per process: a refusal must not cost every call
+_EXPLAINED: set[str] = set()
+
+
+def _pin(extra: str) -> str:
+    """The extra's one ``name==version`` requirement in pyproject.toml, or its bare name when that
+    cannot be read: the pin words a message about a failed install and must not replace its error."""
+    import tomllib
+
+    from pm.paths import repo_root
+
+    try:
+        with (repo_root() / "pyproject.toml").open("rb") as f:
+            return tomllib.load(f)["project"]["optional-dependencies"][extra][0]
+    except (OSError, KeyError, ValueError):
+        return extra
+
+
+def _outdated(extra: str) -> str | None:
+    """The installed version when it is older than the pin of a ``_PIN_IS_MINIMUM`` extra, else None.
+    An unknown version (no package metadata) is not called old."""
+    if extra not in _PIN_IS_MINIMUM:
+        return None
+    import importlib.metadata
+
+    try:
+        from packaging.version import Version
+
+        name, _, pinned = _pin(extra).partition("==")
+        installed = importlib.metadata.version(name)
+        return installed if Version(installed) < Version(pinned) else None
+    except (ImportError, TypeError, ValueError):  # no readable pin or version (TypeError: a dist-info without one)
+        return None
+
+
+def _selected_holds_pin(extra: str) -> bool:
+    """Does the selected environment, which this process may not run from, hold the extra at its pin or
+    newer? Read from package metadata, never imported; anything unreadable is a no."""
+    import importlib.metadata
+
+    from pm.environments import selected_venv, site_packages
+    from pm.paths import repo_root
+
+    try:
+        from packaging.version import Version
+
+        name, _, pinned = _pin(extra).partition("==")
+        path = [str(site_packages(selected_venv(repo_root())))]
+        return any(Version(dist.version) >= Version(pinned)
+                   for dist in importlib.metadata.distributions(name=name, path=path))
+    except (ImportError, TypeError, ValueError):  # TypeError: a dist-info that names no version
+        return False
+
+
+def install_command(extra: str) -> str:
+    """The command that gives *this install* a ``_PIN_IS_MINIMUM`` extra.
+
+    ``hermes pm install`` builds a new environment. An install whose supervisor owns the checkout's
+    venv, or whose environment is on another Python than the lock's, never loads that one, so its
+    own venv is upgraded in place.
+    """
+    import shlex
+
+    from pm.environments import _checkout_venv, selected_venv, venv_python
+    from pm.install import python_move
+    from pm.paths import repo_root
+
+    root = repo_root()
+    if python_move() is None and _checkout_venv(root) is None:
+        return install_hint(extra)
+    return f"uv pip install --python {shlex.quote(str(venv_python(selected_venv(root))))} {_pin(extra)}"
+
+
+def _explain_failed_install(extra: str, outdated: str | None, exc: Exception) -> None:
+    """Log once per process what to run: callers fall back to the old or missing package silently."""
+    if extra not in _PIN_IS_MINIMUM or extra in _EXPLAINED:
         return
+    _EXPLAINED.add(extra)
+    import logging
+
+    log = logging.getLogger(__name__)
+    state = f"{outdated} is older than the pinned version" if outdated else "is not installed"
+    cause = getattr(exc, "cause", exc)
+    try:
+        from pm.environments_adopt import restart_needed
+        from pm.paths import repo_root
+
+        # A newer generation another process published may lack the extra: restarting would change nothing.
+        if restart_needed(repo_root()) and _selected_holds_pin(extra):
+            remedy = "restart Hermes to load the new one"
+        else:
+            command = install_command(extra)
+            # ``hermes pm install`` publishes a generation this process does not load; an in-place install is
+            # visible at once, unless the caller goes on to import the old version, which the process keeps.
+            restart = outdated or command == install_hint(extra)
+            remedy = f"run: {command}" + (", then restart Hermes" if restart else "")
+        log.warning("%s %s (needs %s) and was not installed automatically: %s; %s",
+                    extra, state, _pin(extra), cause, remedy)
+    except Exception:  # the caller re-raises *exc*: an explanation must never replace the error it explains
+        log.warning("%s %s and was not installed automatically: %s", extra, state, cause, exc_info=True)
+
+
+def ensure_import(extra: str) -> None:
+    """Make an extra available: no-op when the anchor imports (and, for a ``_PIN_IS_MINIMUM``
+    extra, is not older than its pin), otherwise sync the venv with the extra enabled. Raises
+    InstallError on failure — including when a platform gate excludes this machine. An older
+    package stays importable after a failed upgrade, which is tried once per process."""
+    outdated = None
+    if available(extra):
+        outdated = _outdated(extra)
+        if outdated is None or extra in _UPGRADE_TRIED:
+            return
+        _UPGRADE_TRIED.add(extra)
+    try:
+        _install(extra, outdated)
+    except Exception as exc:
+        _explain_failed_install(extra, outdated, exc)
+        raise
+
+
+def _install(extra: str, outdated: str | None) -> None:
     if not extra_supported(extra):
         from pm.package import InstallError
 
@@ -240,6 +359,18 @@ def ensure_import(extra: str) -> None:
             f"extra {extra!r} is not supported on this platform "
             f"(gate: {marker!r}); the adapter degrades without it",
         )
+    if extra in _PIN_IS_MINIMUM:
+        from pm.environments import _checkout_venv
+        from pm.install import _refuse_python_move
+        from pm.package import InstallError
+        from pm.paths import repo_root
+
+        if (owned := _checkout_venv(repo_root())) is not None:
+            # A sync would publish an environment this process never imports from, and look like success.
+            raise InstallError("venv", f"the supervisor that started Hermes owns {owned}",
+                               f"run: {install_command(extra)}")
+        # The PM worker refuses this too, but starting it may first download PM's own runtime.
+        _refuse_python_move()
     import sys
     from pm.package import InstallError
 
@@ -256,7 +387,8 @@ def ensure_import(extra: str) -> None:
         app_running = True
     if not app_running and sys.stdin.isatty() and sys.stdout.isatty():
         try:
-            answer = input(f"\nThis needs Hermes' optional {extra!r} feature, which isn't installed yet.\n"
+            state = f"but version {outdated} is too old" if outdated else "which isn't installed yet"
+            answer = input(f"\nThis needs Hermes' optional {extra!r} feature, {state}.\n"
                            "Install it now? [Y/n] ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             answer = "n"

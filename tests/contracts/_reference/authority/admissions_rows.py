@@ -120,10 +120,11 @@ def record(row: Mapping[str, Any]) -> AdmissionRecord:
     )
 
 
-def claimed(row: Mapping[str, Any], mark: int, queued_owner_epoch: Any, batch: tuple[ClaimedAdmission, ...] = ()) -> ClaimedAdmission:
+def claimed(row: Mapping[str, Any], mark: int, queued_owner_epoch: Any, batch: tuple[ClaimedAdmission, ...] = (),
+            turn_id: str | None = None) -> ClaimedAdmission:
     base = record(row)
     return ClaimedAdmission(**{f.name: getattr(base, f.name) for f in fields(AdmissionRecord)}, transcript_mark=mark, queued_owner_epoch=queued_owner_epoch,
-                            batch=batch)
+                            batch=batch, turn_id=turn_id)
 
 
 def execution_rows(authority: Mapping[str, Any], row: Mapping[str, Any]) -> list[dict[str, Any]]:

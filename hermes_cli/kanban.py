@@ -29,11 +29,13 @@ kbd = Module("hermes_cli.kanban_db_dispatch")
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_linear_holds as klh
+from hermes_cli import kanban_records_schema as _krs
+from hermes_cli import kanban_started_by as _ksb
 from hermes_cli import kanban_swarm as ks
 from hermes_cli import kanban_workflow
 from hermes_cli.kanban_output import (
     _ATTACHMENT_FIELDS, _RUNS_RUN_FIELDS, _SHOW_RUN_FIELDS, _STATUS_ICONS, _TASK_DICT_FIELDS,
-    _bulk_apply, _err, _fmt_counts, _fmt_ts, _json_out, _obj_dict, _print_json,
+    _bulk_apply, _err, _fmt_counts, _fmt_ts, _json_out, _obj_dict, _print_json, _say_created,
 )
 # ``_fmt_task_line`` / ``_task_to_dict`` are defined below, not imported: the fork
 # versions carry the workspace-refusal flag, pin badge and home/pin/no_worker
@@ -54,6 +56,7 @@ from hermes_cli.kanban_parser import (
 )
 from hermes_cli.kanban_pr_freshness import DraftPrError
 from hermes_cli.kanban_branch_base import StaleBaseError
+from hermes_cli import kanban_close_receipts
 from hermes_cli.kanban_open_pr import ClosedUnmergedPrError, RoutedPrOpenError
 from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
@@ -369,8 +372,15 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
         return _dispatch_boards(args)
 
     # `locate` reads every board read-only; it must not initialise (or depend on) any one board.
-    if action == "locate":
+    if action in ("locate", "linear-watch"):   # linear-watch: the same, for every Linear board
         return _dispatch_verb(action, args)
+
+    # A records verb with nothing to write (its switch is off, or the branch names no card) needs no board.
+    if action == "records":
+        from hermes_cli.kanban_records import nothing_to_do
+
+        if nothing_to_do(args) is not None:
+            return _dispatch_verb(action, args)
 
     # Marker file only: a containment pause/resume must work while the board DB is broken.
     if action in ("dispatch-pause", "dispatch-resume"):
@@ -446,11 +456,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 
             board = resolved or kb.get_current_board()
             try:
-                section = kbs._board_owner_kanban_section()
-                kbs.large_enrollment(kbs.linear_board_entry(section, board))
-                kbs.recovery_checkpoint(kbs.linear_board_entry(section, board))
-                kbs.withheld_texts(kbs.linear_board_entry(section, board))
-                kbs.checkpoint_as_of(kbs.linear_board_entry(section, board))
+                kbs.check_switches(kbs.linear_board_entry(kbs._board_owner_kanban_section(), board))
             except ValueError as exc:
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
@@ -560,8 +566,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 # --- Linear backend (kanban.backend.boards.<slug>: linear) ---
 
 def _dispatch_verb(action: str, args: argparse.Namespace) -> int:
-    """THE one place a ``_HANDLERS`` subcommand runs: every one goes through :func:`_run_linear_verb` (no verb list)."""
-    return _run_linear_verb(action, args, _HANDLERS[action])
+    """THE one place a ``_HANDLERS`` verb runs: all but ``linear-watch``, which writes no board, through :func:`_run_linear_verb`."""
+    return _HANDLERS[action](args) if action == "linear-watch" else _run_linear_verb(action, args, _HANDLERS[action])
 
 
 def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
@@ -578,7 +584,7 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
     marks = verb_marks(target)
     if not marks:
         return int(handler(args) or 0)
-    want_json, buf = getattr(args, "json", False), io.StringIO()
+    want_json, buf = getattr(args, "json", False) or getattr(args, "as_json", False), io.StringIO()
     with contextlib.redirect_stdout(buf) if want_json else contextlib.nullcontext():
         rc = int(handler(args) or 0)
     targets = [getattr(args, n, None) for n in ("task_id", "parent_id", "child_id")]
@@ -709,7 +715,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "archive", "dispatch", "admit", "studio-override", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review", "sendback",
-    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret",
+    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret", "records",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -1113,21 +1119,21 @@ def _cmd_create(args: argparse.Namespace) -> int:
         return kvi.refuse("create", "title is empty")
     from hermes_cli import kanban_requires_words as _krw
     unknown_ok = (getattr(args, "requires_unknown_ok", None) or "").strip()
-    if unknown_ok and kb._process_is_gateway():  # operator flag: not from a gateway chat (Prism b882bd7e5b1c)
+    if unknown_ok and kb.asked_from_gateway():  # operator flag: not from a gateway chat (Prism b882bd7e5b1c)
         return _err("kanban create: --requires-unknown-ok is an operator CLI flag; run it from a terminal", 2)
     unknown = _krw.refusal(args.body)
     if unknown and not unknown_ok:
         return _err(f"kanban create: {unknown}", 2)
     from hermes_cli import kanban_studio_browser_pin as _ksbp
     studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
-    if studio_pin_ok and kb._process_is_gateway():  # operator flag, as --requires-unknown-ok
+    if studio_pin_ok and kb.asked_from_gateway():  # operator flag, as --requires-unknown-ok
         return _err("kanban create: --studio-pin-ok is an operator CLI flag; run it from a terminal", 2)
     studio_pin = _ksbp.refusal(args.body)
     if studio_pin and not studio_pin_ok:
         return _err(f"kanban create: {studio_pin}", 2)
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
-    if retired_ok and (kb._process_is_gateway() or WEB_CHAT_SURFACE.get()
+    if retired_ok and (kb.asked_from_gateway() or WEB_CHAT_SURFACE.get()
                         or (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0")):  # operator flag; not gateway/web chat
         return _err("kanban create: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
     retired = _krr.refusal(args.body)
@@ -1144,25 +1150,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    if getattr(args, "unhomed", False):
-        if getattr(args, "session", None) is not None or (getattr(args, "home", None) or "").strip():
-            print("kanban: --unhomed is exclusive with --session/--home", file=sys.stderr)
-            return 2
-        args.session = "none"
-    home_flag = (getattr(args, "home", None) or "").strip()
-    if home_flag:
-        if getattr(args, "session", None) is not None:
-            print("kanban: --home and --session are mutually exclusive", file=sys.stderr)
-            return 2
-        if home_flag == "operator":
-            home_flag = kb.OPERATOR_HOME_SESSION
-        if not kb.is_operator_home(home_flag):
-            print(
-                f"kanban: --home: expected 'operator' or 'operator:<name>', got {home_flag!r}",
-                file=sys.stderr,
-            )
-            return 2
-        args.session = home_flag
+    if (why := kvi.apply_home_flags(args)):
+        return _err(why, 2)
     until = None
     if getattr(args, "until", None):
         try:
@@ -1224,6 +1213,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 idempotency_key=getattr(args, "idempotency_key", None),
                 signature=getattr(args, "signature", None),
                 signature_reuse=getattr(args, "signature_reuse", True),
+                started_by=getattr(args, "started_by", None),
+                owner_notices=getattr(args, "owner_notices", None),
                 max_runtime_seconds=max_runtime,
                 skills=getattr(args, "skills", None) or None,
                 max_retries=max_retries,
@@ -1286,6 +1277,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 home_fallback=bool(boomerang) and not is_dispatcher_owned_worker_context())
             from hermes_cli.kanban_boomerang_default import wake_route
             route = wake_route(conn, task_id)
+            card_origin = _krs.card_origin(conn, task_id)
+            origin_ask = _ksb.ask_line(card_origin, task_id, getattr(args, "started_by", None),
+                                       getattr(args, "owner_notices", None))
             from hermes_cli.kanban_create_placement import preview_line
             placement_line = None if getattr(args, "json", False) else preview_line(conn, task_id)
     except ValueError as exc:
@@ -1309,9 +1303,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         # t_d59f722a: the home the card was BORN with, so a loader can assert it.
         _print_json(dict(_task_to_dict(task), home=("unhomed" if task.unhomed else task.session_id),
-                         wake_route=route))
+                         wake_route=route, card_origin=dict(card_origin, ask=origin_ask)))
     else:
-        print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
+        _say_created(task_id, task)
         from hermes_cli.model_registry import slot_store_note
         if (_canon := slot_store_note(getattr(args, "model_override", None), task.model_override)):
             print(f"Model {_canon}")
@@ -1338,6 +1332,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
             print(f"placement: {task_id}: auto-derived requires: studio-state from CARD_NEEDS", file=sys.stderr)
         for warning in create_warnings(task).values():
             print(f"\n⚠  {task_id}: {warning}", file=sys.stderr)
+        if origin_ask:
+            print(f"\n{task_id}: {origin_ask}", file=sys.stderr)
         for _note in _placement_notes:
             print(f"placement: {task_id}: {_note}", file=sys.stderr)
         if placement_line:  # t_0a5740f3: where the card will run and which line decided it
@@ -1461,7 +1457,9 @@ def _cmd_list(args: argparse.Namespace) -> int:
         except Exception:
             refusals = {}
         held = klh.holds(conn, tasks)
-    if _json_out(args, [{**_task_to_dict(t), **klh.field(held.get(t.id))} for t in tasks]):
+        origins = _krs.card_origins(conn) if getattr(args, "json", False) else {}
+    if _json_out(args, [{**_task_to_dict(t), **klh.field(held.get(t.id)),
+                         **({"card_origin": origins[t.id]} if t.id in origins else {})} for t in tasks]):
         return 0
     # Passive discoverability: only multi-board users see which board this is.
     try:
@@ -1684,6 +1682,13 @@ def _show_recovered(args: argparse.Namespace, board: Optional[str]) -> Optional[
     return kls.cli_show(staged, reader)
 
 
+def _cmd_records(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_records import cmd_records
+
+    refusal = _web_chat_child_refusal("records")   # a browser cli.exec child, as dispatch-pause
+    return _err(refusal) if refusal else cmd_records(args)
+
+
 def _cmd_cost(args: argparse.Namespace) -> int:
     from hermes_cli import kanban_cost
 
@@ -1747,6 +1752,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
         except kb.sqlite3.Error:  # older/minimal board schema
             placement = None
         level = kbn.card_level(task.boomerang_wake, kbn.list_notify_subs(conn, task.id))
+        card_origin = _krs.card_origin(conn, task.id)
         try:
             from hermes_cli import kanban_pr_owner as kpo
 
@@ -1763,6 +1769,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
             "task": _task_to_dict(task),
             "home": _home_label(task.session_id, unhomed=task.unhomed),
             "level": level,
+            "card_origin": card_origin,
             "latest_summary": latest_summary,
             "diagnostics": [d.to_dict() for d in diagnostics],
             "workspace_refusal": refusal, **klh.field(held),
@@ -1805,6 +1812,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
     if task.no_worker:
         field("dispatch", "operator-only")
     field("level", level)
+    field("started", _ksb.show_line(card_origin))
     field("session", task.session_id or (kb.UNHOMED_SESSION if task.unhomed else "-"))
     field("home", _home_label(task.session_id, unhomed=task.unhomed))
     if task.tenant:
@@ -3351,19 +3359,19 @@ def _cmd_claim_unheld(args: argparse.Namespace) -> int:
                 return 1
             claim, kw = kb.claim_review_task, {"session_ref": session_ref, "operator_claim": True}
         else:
-            claim, kw = kb.claim_task, {}
+            from hermes_cli.kanban_db_graph import claim_by_hand     # refused while the last run may live on a pool host
+            claim, kw = claim_by_hand, {}
         try:
             task = kb.gated_claim(conn, args.task_id, claim, ttl_seconds=args.ttl, **kw)
         except RuntimeError as exc:
-            if str(getattr(exc, "code", "")).startswith("linear_"):   # kanban_linear_out.LinearOutRefused
+            if str(getattr(exc, "code", "")).startswith(("linear_", "loop_host_")):   # LinearOutRefused, HostRunLives
                 return _err(str(exc))
             raise
         if task is None:
             existing = kb.SqliteRecordStore(conn).get_task(args.task_id)
             if existing is None:
                 return _err(f"no such task: {args.task_id}")
-            return _err(f"cannot claim {args.task_id}: status={existing.status} "
-                        f"lock={existing.claim_lock or '(none)'}")
+            return _err(f"cannot claim {args.task_id}: status={existing.status} lock={existing.claim_lock or '(none)'}")
         workspace = kbw.resolve_workspace(task)
         kbw.set_workspace_path(conn, task.id, str(workspace))
     print(f"Claimed {task.id}\nWorkspace: {workspace}")
@@ -3797,27 +3805,22 @@ def _cmd_complete(args: argparse.Namespace) -> int:
         return _err(
             "kanban: --survivor-unbound only relaxes the task-id binding on an explicit "
             "--survivor-ref/--survivor-pr claim; pass one, or drop the flag.", 2)
-    metadata = None
-    if raw_meta:
-        try:
-            metadata = json.loads(raw_meta)
-            if not isinstance(metadata, dict):
-                raise ValueError("must be a JSON object")
-        except (ValueError, json.JSONDecodeError) as exc:
-            return kvi.refuse("complete", f"--metadata wants a JSON object ({exc})")
+    try:
+        metadata = kvi.metadata_object(raw_meta)
+    except ValueError as exc:
+        return kvi.refuse("complete", f"--metadata wants a JSON object ({exc})")
     failed: list[str] = []
     no_receipt = False
     with kbc.connect_closing() as conn:
         for tid in ids:
-            # Goal-mode judge gate (mirrors tools/kanban_tools.py). Apply it
-            # to every terminal handoff so request-review cannot bypass the
-            # acceptance contract that protects complete.
-            # A superseded close has no work for the judge to grade; gating it
-            # would push the worker back into exiting silently.
-            gate_err = None if (superseded_by is not None or external is not None) else _goal_gate_error(
-                conn, tid, (summary or args.result or "").strip(), "completion",
-                "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
-                "Provide evidence matching the task's acceptance criteria.")
+            # An operator's close waits for the handback's follow-ups. Then the goal-mode judge gate (mirrors
+            # tools/kanban_tools.py), on every terminal handoff so request-review cannot bypass the acceptance
+            # contract. A superseded close has no work to grade; gating it would make the worker exit silently.
+            gate_err = kanban_close_receipts.refusal(tid, _profile_author()) or (
+                None if (superseded_by is not None or external is not None) else _goal_gate_error(
+                    conn, tid, (summary or args.result or "").strip(), "completion",
+                    "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
+                    "Provide evidence matching the task's acceptance criteria."))
             if gate_err:
                 print(gate_err, file=sys.stderr)
                 failed.append(tid)
@@ -3945,16 +3948,12 @@ def _cmd_priority(args: argparse.Namespace) -> int:
 
 def _cmd_edit(args: argparse.Namespace) -> int:
     raw_meta = getattr(args, "metadata", None)
-    metadata = None
-    if raw_meta:
-        try:
-            metadata = json.loads(raw_meta)
-            if not isinstance(metadata, dict):
-                raise ValueError("must be a JSON object")
-        except (ValueError, json.JSONDecodeError) as exc:
-            return _err(
-                f"kanban: --metadata wants a JSON object, e.g. "
-                f"--metadata '{{\"base_guard_override\": \"<reason>\"}}' ({exc})", 2)
+    try:
+        metadata = kvi.metadata_object(raw_meta)
+    except ValueError as exc:
+        return _err(
+            f"kanban: --metadata wants a JSON object, e.g. "
+            f"--metadata '{{\"base_guard_override\": \"<reason>\"}}' ({exc})", 2)
 
     model_override = getattr(args, "model_override", None)
     clear_model = bool(getattr(args, "clear_model", False))
@@ -3992,38 +3991,42 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     do_skills = bool(add_skills) or clear_skills
     asap_arg = getattr(args, "asap", None)
     boomerang_arg = getattr(args, "boomerang_wake", None)
+    started_by, owner_notices = getattr(args, "started_by", None), getattr(args, "owner_notices", None)
+    do_origin = started_by is not None or owner_notices is not None
 
     if result is None and (summary is not None or raw_meta is not None):
         return _err("kanban edit: --summary and --metadata require --result", 2)
     if (not do_result and not do_fields and not do_model and not do_session
             and no_worker is None and new_priority is None and page is None and not do_skills
-            and boomerang_arg is None and asap_arg is None):
+            and boomerang_arg is None and asap_arg is None and not do_origin):
         return _err(
             "kanban: nothing to edit (pass --title, --body, --result, --model, --clear-model, "
             "--session, --priority, --no-worker, --worker-ok, --no-page, --page, "
-            "--skill, --clear-skills, --boomerang-wake or --no-boomerang-wake)", 2)
+            "--skill, --clear-skills, --started-by, --owner-notices, --boomerang-wake or "
+            "--no-boomerang-wake)", 2)
     from hermes_cli import kanban_requires_words as _krw
     unknown_ok = (getattr(args, "requires_unknown_ok", None) or "").strip()
-    if unknown_ok and kb._process_is_gateway():  # operator flag: not from a gateway chat (Prism b882bd7e5b1c)
+    if unknown_ok and kb.asked_from_gateway():  # operator flag: not from a gateway chat (Prism b882bd7e5b1c)
         return _err("kanban edit: --requires-unknown-ok is an operator CLI flag; run it from a terminal", 2)
     unknown = _krw.refusal(body) if body is not None else None
     if unknown and not unknown_ok:
         return _err(f"kanban edit: {unknown}", 2)
     from hermes_cli import kanban_studio_browser_pin as _ksbp
     studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
-    if studio_pin_ok and kb._process_is_gateway():  # operator flag, as on create
+    if studio_pin_ok and kb.asked_from_gateway():  # operator flag, as on create
         return _err("kanban edit: --studio-pin-ok is an operator CLI flag; run it from a terminal", 2)
     studio_pin = _ksbp.refusal(body) if body is not None else None
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
-    if retired_ok and (kb._process_is_gateway() or WEB_CHAT_SURFACE.get()
+    if retired_ok and (kb.asked_from_gateway() or WEB_CHAT_SURFACE.get()
                         or (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0")):  # operator flag, as on create
         return _err("kanban edit: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
     retired = _krr.refusal(body) if body is not None else None
-    # Before any independent edit (--priority etc.) commits: a refused body must change nothing (Prism 7d7839735a85).
+    # Before any independent edit (--priority etc.) commits: a refused body or fact must change nothing (Prism 7d7839735a85).
     from hermes_cli.kanban_close_on_main import check_body as _close_on_main
     try:
         _close_on_main(body, "edit")
+        _ksb.check_edit(started_by, owner_notices)
     except ValueError as exc:
         return _err(str(exc), 2)
 
@@ -4051,6 +4054,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             except PermissionError as exc:
                 return _err(str(exc))
             print(f"{args.task_id}: ASAP {'on' if asap_arg else 'off'}")
+        if do_origin:
+            if not _krs.edit_card_origin(conn, args.task_id, started_by, owner_notices, _profile_author()):
+                return _err(f"cannot edit {args.task_id} (unknown id)")
+            print(f"{args.task_id}: started by: {_ksb.show_line(_krs.card_origin(conn, args.task_id))}")
         if new_priority is not None and not _set_priority(conn, args.task_id, new_priority):
             return 1
         if no_worker is not None:
@@ -4460,14 +4467,10 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
     if json_meta is not None:
         args.metadata = json.dumps(json_meta)
     raw_metadata = getattr(args, "metadata", None)
-    metadata = None
-    if raw_metadata:
-        try:
-            metadata = json.loads(raw_metadata)
-            if not isinstance(metadata, dict):
-                raise ValueError("must be a JSON object")
-        except (ValueError, json.JSONDecodeError) as exc:
-            return kvi.refuse("request-review", f"--metadata wants a JSON object ({exc})")
+    try:
+        metadata = kvi.metadata_object(raw_metadata)
+    except ValueError as exc:
+        return kvi.refuse("request-review", f"--metadata wants a JSON object ({exc})")
     reviewer = getattr(args, "reviewer", None)
     with kbc.connect_closing() as conn:
         gate_err = _goal_gate_error(
@@ -5868,19 +5871,20 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             keys = ("namespace", "team_id", "workspace_id")
             real = kbs.real_text_approved(enr)
-            attributed = kbs.comment_attribution_approved(enr)
             send = isinstance(enr, dict) and "send" in enr   # B2: optional, inline (absent) or deferred
             intake_on = isinstance(enr, dict) and kbs.INTAKE_KEY in enr   # t_4cc00b6b: optional
             scope = isinstance(enr, dict) and kbs.INTAKE_SCOPE_KEY in enr
             mi = isinstance(enr, dict) and kbs.MORATORIUM_INTAKE_KEY in enr   # t_b4f6da79: optional, never required
             if (not isinstance(enr, dict)
                     or (set(enr) - ({"real_text"} if real else set()) - ({"send"} if send else set())
-                        - ({kbs.ATTRIBUTION_KEY} if attributed else set())
+                        - kbs.approved_keys(enr)
                         - ({kbs.ENROLLMENT_PROFILE_KEY} if large else set())
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
-                              - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
-                              - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
+                              - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set()) - {kbs.PARTS_KEY}
+                              - {kbs.PERSON_RELATIONS_KEY, kbs.PERSON_EDITS_KEY}
+                              - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY,
+                                 kbs.REENROL_KEY, kbs.DRIFT_CHECK_KEY, kbs.MASKED_TEXTS_KEY, *kbs.HISTORY_KEYS})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -5892,9 +5896,9 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             enr = kbs._linear_entry(section, board)
             if enr is None:
                 return _err(f"kanban: refused: kanban.linear.boards.{board} requires non-empty {', '.join(keys)}", 2)
-        refused = kbs.person_moves_refusal(board)   # an enrolled board too: never read as an empty or absent list
+        refused = kbs.person_lists_refusal(board)   # an enrolled board too: never read as an empty or absent list
         if refused:
-            return _err(f"kanban: refused: kanban.linear.boards.{board}.{kbs.PERSON_MOVES_KEY} {refused}", 2)
+            return _err(f"kanban: refused: kanban.linear.boards.{board}.{refused}", 2)
         try:   # every poll, enrol and flush below takes the board sync lock
             if dry_run:
                 return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)
@@ -5978,8 +5982,12 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_linear_moves as moves
-    from hermes_cli import kanban_linear_say as say, kanban_mirror_sender as kms, linear_client as lc
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_drift as drift
+    from hermes_cli import kanban_linear_history as history, kanban_linear_moves as moves
+    from hermes_cli import kanban_linear_panel as panel, kanban_linear_quota as lq
+    from hermes_cli import kanban_linear_relations as relations, kanban_linear_say as say
+    from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
+    from hermes_cli.kanban_linear_request import QuotaPaced
 
     def _fail(msg: str, rc: int = 1):
         return _err(msg, rc), None
@@ -5992,20 +6000,22 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         tr = unbound.bind(conn, dry_run=dry_run)
     except klt.TransportRefused as exc:
         return _fail(f"kanban: refused: {exc.code}", 2)
+    except QuotaPaced as exc:
+        return say.quota_exit(exc, enr["namespace"], args), None
     except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
         print(f"viewer: failed: {type(exc).__name__}: {exc}")
         return 3, None
     try:
         lo.enroll(conn, enr["namespace"], board=board, large=tr.large,   # idempotent for the same namespace and board
                   compact=tr.compact_index, attribution=tr.attribution,   # t_eb9d3edf: format + label preflight
-                  split=tr.split_index)
+                  split=tr.split_index, continues=bool(enr.get(kbs.REENROL_KEY)))
         if dry_run:   # the scratch copy is by design not the board's own file: its enrollment, as enrolled
             capture = cap.enrollment(conn)
         else:
             _board, _settings, capture = lo.linear_settings(conn)   # the same check, now on the enrolled file
     except lo.LinearOutRefused as exc:
         return _fail(f"kanban: {exc}", 2)
-    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_checkpoint as checkpoint
+    from hermes_cli import kanban_linear_checkpoint as checkpoint
     checkpoint_on = False
     if not dry_run:
         try:
@@ -6024,14 +6034,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
             if "local changes" in str(exc):
                 print("checkpoint: bootstrap never syncs; run an ordinary linear-sync first, then bootstrap again")
             return 3, tr
-        if got["already_clean"]:
-            print(f"checkpoint: confirmed generation={got['generation']}; already clean, nothing read")
-        else:
-            print(f"checkpoint: bootstrapped generation={got['generation']} cards={got['cards']} "
-                  f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
-                  f"excluded={got['excluded']} withheld={got['withheld']} unscoped_issues={got['unscoped']}"
-                  f"{say.withheld_texts_note(got[checkpoint.TEXTS])}; "
-                  "projected records only")
+        print(say.bootstrapped(got))
         return 0, tr
     if getattr(args, "attribution_upgrade", False):
         return _linear_attribution_upgrade(conn, board, enr, capture, tr, checkpoint_on), tr
@@ -6042,36 +6045,33 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                               intake_scope_hold=kbs.intake_scope_hold(board, enr) if creators is not None else None,
                               moratorium_creator=((enr[kbs.MORATORIUM_INTAKE_KEY] or "")
                                                   if kbs.MORATORIUM_INTAKE_KEY in enr else None))
-    held, polled = 0, int(time.time())   # before the first read: a later change in Linear may be missed by this poll
+    held, paced, polled = 0, None, int(time.time())   # before the first read: this poll may miss a later change in Linear
+    tr.reserve = 0.0 if dry_run else lq.SYNC_RESERVE   # a dry run counts the whole board, or says that it did not
+    found, tr.drift = drift.Found(), drift.window(conn, tr.comment_parts) if enr.get(kbs.DRIFT_CHECK_KEY) else None
     try:
         rep = li.poll(conn, inbound, tr)
+        found = drift.check(conn, tr)
         if kbs.PERSON_MOVES_KEY in enr:   # t_4ddd96ba: a person's status moves, applied or answered before the flush
             for line in moves.settle(conn, tr, enr[kbs.PERSON_MOVES_KEY], dry_run=dry_run):
                 print(line)
-        lo.reconcile_status_requests(conn, tr)
+        moves.reconcile_status_requests(conn, tr)
         print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
+    except QuotaPaced as exc:
+        paced, polled, rep = exc, None, li.PollReport()
     except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
         held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
-    for iid, outcome, task_id, _reason in rep.intake:   # t_4cc00b6b: native intake, one line per new card
-        if outcome == kli.CREATED:
-            status = kb.get_task(conn, task_id).status if kb.get_task(conn, task_id) else "missing"
-            print(f"intake: created {task_id} ({status}) from issue {iid}")
-    for iid, task_id, why in rep.intake_staged:
-        print(f"intake: staged {task_id}: {why}")
-    for iid, task_id, why in rep.intake_promotion_held:   # bound evidence changed or missing: stays staged
-        held += 1
-        print(f"intake: promotion held {task_id} (issue {iid}): {why}")
-    for iid, reason, candidate in rep.intake_held:   # a collision or tombstone: never mapped onto another card
-        held += 1
-        print(f"intake: held issue {iid}{f' (id {candidate})' if candidate else ''}: {reason}")
-    if tr.native_skipped:  # issues without a kanban record that this board does not take in
-        print(f"native: skipped {len(tr.native_skipped)} issue(s) without a kanban record")
-    with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
-        lo.refresh_excluded(conn)
-    print(lo.disposition_text(conn))
+    held, paced, polled = found.outcome(held, paced, polled)
+    lines, failed = say.intake_report(conn, rep, tr.native_skipped)
+    held += failed
+    sys.stdout.write(lines + drift.report(found))
+    lines, failed = relations.settle(conn, tr, enr, polled, dry_run=dry_run)   # t_51c4e13b: before the links go out
+    held += failed
+    sys.stdout.write(lines)
+    lo.refresh_scope(conn, tr)   # P2: reopened or newly linked cards are in before the cards to send are listed
+    sys.stdout.write(f"{lo.disposition_text(conn)}{lo.left_behind_text(conn)}\n{tr.parts_warning()}")
     cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
     cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
     todo = []
@@ -6079,7 +6079,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     for card in refused:
         held += 1
         print(f"{lo.PENDING} {card}: card {card}: {lo.CARD_ID}")
-    for card in sorted(cards.difference(refused)):
+    for card in sorted(cards.difference(refused, (c for c in found.lines if lo.drift_stop(conn, c)))):
         hold = lo.conflict_hold(conn, card)
         if hold:   # the local decision: nothing is sent for a held card
             held += 1
@@ -6087,25 +6087,33 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
             continue
         if lo.sendable(conn, card):
             todo.append(card)
+    if tr.reserve and lo.enrolling(conn, todo):
+        tr.reserve = lq.ENROL_RESERVE
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
+    tr.send_pointers()   # before the read that lets the checkpoint go on; history links and the live panel write later
+    polled = polled if drift.settle(conn, tr) else None
     lines, failed, unsent = say.flush_report(outs, todo)
     held += failed
-    sys.stdout.write(lines + lo.past_cap_text(conn))
-    if tr.secret_texts:   # t_a8b33652: this run's decisions; a refused card counts its first refused text
-        states = list(tr.secret_texts.values())
-        print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
+    gone, failed = relations.remove(conn, tr, enr, polled, dry_run=dry_run)   # the answered ones: their comment is there
+    held += failed
+    quota_lines, failed = say.quota_report(tr.quota, enr["namespace"], tr.quota_paced or paced,
+                                           any(o.sent for o in outs.values()))
+    held += failed or (dry_run and bool(tr.quota_paced or paced))
+    sys.stdout.write(lines + gone + lo.past_cap_text(conn) + say.secret_texts_note(tr.secret_texts))
     # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
     # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, at the time of the poll:
     # without one it can only end the older witness.
-    if checkpoint_on and (refused or (polled is not None if enr.get(checkpoint.AS_OF)
-                                      else held == (unsent if enr.get(checkpoint.TEXTS) else 0))):
+    if checkpoint_on and (refused or polled is not None and (
+            enr.get(checkpoint.AS_OF) or held == (unsent if enr.get(checkpoint.TEXTS) else 0))):
         try:
             witness = checkpoint.publish(conn, board, enr, capture, tr, polled)
             print(f"checkpoint: confirmed generation={witness['generation']}{say.as_of_note(witness.get(checkpoint.AS_OF))}"
                   f"{say.withheld_texts_note(witness.get(checkpoint.TEXTS))}; projected records only")
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
-    return (3 if held else 0), tr
+    sys.stdout.write(history.report(conn, tr, enr, capture, dry_run=dry_run) + quota_lines)   # last: display only
+    panel.sync(conn, tr, enr, capture, rep, dry_run=dry_run)   # t_3fe03113: display only, never the rc
+    return (3 if held or found.lines else 0), tr
 
 
 def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, *, post=None,
@@ -6228,22 +6236,23 @@ def _cmd_linear_secrets(args: argparse.Namespace) -> int:
     refusal = _web_chat_child_refusal("linear-secrets")
     if refusal:
         return _err(refusal)
-    from hermes_cli import kanban_linear_out as lo, kanban_linear_secret_release as sr
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_mask as km, kanban_linear_out as lo
+    from hermes_cli import kanban_linear_secret_release as sr
     if not kb.kanban_db_path().exists():
         return _err("kanban: linear-secrets: no board database to read", 2)
     try:
         with kbc.connect_closing(readonly=True) as conn, kbc.linear_dry_run_copy(conn) as copy:
-            texts = sr.triage(copy)
+            texts = sr.triage(copy, keep_sent=bool((kbs.linear_enrollment(kb.get_current_board()) or {}).get(kbs.REENROL_KEY)))
     except lo.LinearOutRefused as exc:
         return _err(f"kanban: linear-secrets: {exc.code}: {exc}", 2)
-    counts = {s: sum(t["state"] == s for t in texts) for s in (sr.RELEASED, sr.REFUSED)}
+    counts = {s: sum(t["state"] == s for t in texts) for s in (sr.RELEASED, sr.REFUSED, km.MASKED)}
     if getattr(args, "json", False):
         print(json.dumps({**counts, "texts": texts}, indent=2))
         return 0
     for t in texts:
         print(f"{t['card']} {t['field']} rules={','.join(t['rules']) or '-'} known={','.join(t['known']) or '-'} "
               f"length={t['length']} {t['state']} releasable={'yes' if t['releasable'] else 'no'}")
-    print(f"secret texts: released={counts[sr.RELEASED]} refused={counts[sr.REFUSED]}; no text is shown, read the card")
+    print("secret texts:", *(f"{s}={n}" for s, n in counts.items()), end="; no text is shown, read the card\n")
     return 0
 
 
@@ -6296,7 +6305,9 @@ _HANDLERS = {
     "gc": _cmd_gc, "home-lint": _cmd_home_lint, "obligation": _cmd_obligation,
     "reclaim-workspaces": _cmd_reclaim_workspaces, "linear-sync": _cmd_linear_sync,
     "linear-unenrol": _cmd_linear_unenrol, "linear-release": _cmd_linear_release,
+    "linear-watch": _lazy_handler("hermes_cli.kanban_linear_watch", "verb"),
     "linear-secrets": _cmd_linear_secrets, "linear-release-secret": _cmd_linear_release_secret,
+    "records": _cmd_records,
 }
 
 
@@ -6329,9 +6340,8 @@ Read-only commands are safe while an agent is running.\
 
 # Verbs a chat surface may not run (Apollo ruling, t_af2197c9): the board-wide dispatch pause and the board-wide
 # Linear operator verbs (t_87c7b92b) run from a shell, or from chat only by a sender on the gateway's admin list.
-_CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume",
-                                      "linear-sync", "linear-unenrol", "linear-release",
-                                      "linear-secrets", "linear-release-secret"})
+_CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume", "linear-sync", "linear-watch", "records",
+                                      "linear-unenrol", "linear-release", "linear-secrets", "linear-release-secret"})
 
 
 def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from") -> str:

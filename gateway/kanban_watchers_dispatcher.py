@@ -14,7 +14,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from gateway.kanban_watchers_common import _board_slugs, _cap_int, _positive_int_setting, logger
+from gateway.kanban_watchers_common import (
+    _board_slugs, _cap_int, _kanban_dispatch_allowed, _positive_int_setting, logger,
+)
 
 
 def _kbc():
@@ -307,7 +309,8 @@ class _KanbanDispatcher:
             # dispatch_once runs off-turn, where get_secret fails closed (#151126).
             with _default_profile_secret_scope(), _kb.pin_first_board_resolution():
                 conn = _kbc().connect(board=slug)
-                return _kbd().dispatch_once(conn, board=slug, **kwargs)
+                return _kbd().dispatch_once(conn, board=slug, lock_wait_s=_kbd().TICK_LOCK_WAIT_S,
+                                            may_dispatch=_kanban_dispatch_allowed, **kwargs)
         except Exception as exc:
             if self.is_corrupt_board_db_error(exc):
                 self.disabled_corrupt_boards[slug] = (fingerprint, time.monotonic())

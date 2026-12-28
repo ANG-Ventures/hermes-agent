@@ -1,6 +1,5 @@
-"""``UsageAnalytics`` on SQLite: the dashboard's usage and model reads (hermes_cli/web_routers/analytics.py,
-hermes_cli/web_server_profiles.py) and the insights reads (agent/insights.py), one statement each, rows as fresh
-dicts."""
+"""``UsageAnalytics`` on SQLite: the dashboard's usage ledger (folded by agent/usage_ledger.py) and the insights
+reads (agent/insights.py), one statement each, rows as fresh dicts."""
 
 from __future__ import annotations
 
@@ -27,6 +26,18 @@ def _scoped(before: str, after: str = "", *, alias: str = "s.") -> tuple[str, st
     return before + after, before + src + after
 
 
+_LEDGER_COUNTERS = ("api_call_count", "input_tokens", "output_tokens", "cache_read_tokens", "reasoning_tokens",
+                    "estimated_cost_usd", "actual_cost_usd")
+_LEDGER_SESSION_KEYS = ("session_id", "day", "started_at", "model", "billing_provider", "tool_call_count", *_LEDGER_COUNTERS)
+_LEDGER_USAGE_KEYS = ("model", "billing_provider", "task", *_LEDGER_COUNTERS, "last_seen")
+_LEDGER_SESSION_COLUMNS = ("s.id, date(s.started_at, 'unixepoch', 'localtime'), "
+                           + ", ".join(f"s.{key}" for key in _LEDGER_SESSION_KEYS[2:]))
+_LEDGER_SESSIONS_SQL = f"SELECT {_LEDGER_SESSION_COLUMNS} FROM sessions s WHERE s.started_at > ?"
+# One statement, so the sessions and their per-call rows are one snapshot.
+_LEDGER_SQL = (f"SELECT {_LEDGER_SESSION_COLUMNS}, {', '.join(f'u.{key}' for key in _LEDGER_USAGE_KEYS)}"
+               " FROM sessions s LEFT JOIN session_model_usage u ON u.session_id = s.id WHERE s.started_at > ?")
+
+
 class _InsightQueries:
     """The insights statements of one store. ``INDEXED BY`` pins the partial index so the plan is deterministic on a
     fresh store; a store without the index (an older writer's file opened read-only) runs the unpinned variants, and
@@ -44,10 +55,12 @@ class _InsightQueries:
         alias="",
     )
 
+    # CROSS JOIN fixes the join order: the window's sessions first (idx_sessions_started), then their messages. The
+    # planner's own order scans the whole message index, so 7 days cost as much as 30 (t_d0295a8e).
     _MESSAGES_ASSISTANT_CALLS_INDEX = "idx_messages_assistant_calls_by_session"
     _ASSISTANT_CALLS = (
-        f" FROM messages m INDEXED BY {_MESSAGES_ASSISTANT_CALLS_INDEX}"
-        " JOIN sessions s ON s.id = m.session_id"
+        f" FROM sessions s CROSS JOIN messages m INDEXED BY {_MESSAGES_ASSISTANT_CALLS_INDEX}"
+        " ON m.session_id = s.id"
         " WHERE s.started_at >= ?"
     )
     _GET_TOOL_CALLS_ALL, _GET_TOOL_CALLS_WITH_SOURCE = _scoped(
@@ -62,8 +75,8 @@ class _InsightQueries:
     )
     _GET_TOOL_NAMES_ALL, _GET_TOOL_NAMES_WITH_SOURCE = _scoped(
         """SELECT m.session_id, m.tool_name, COUNT(*) as count
-                   FROM messages m
-                   JOIN sessions s ON s.id = m.session_id
+                   FROM sessions s
+                   CROSS JOIN messages m ON m.session_id = s.id
                    WHERE s.started_at >= ?""",
         """
                      AND m.role = 'tool' AND m.tool_name IS NOT NULL
@@ -149,154 +162,27 @@ class SQLiteUsageAnalytics:
         with refusals(holder), holder._read_ctx_with_timeout(self._insight_wait(holder)) as conn:
             return [dict(row) for row in self._insights(conn)._query(conn, base, started_since, source)]
 
-    # ── dashboard reads ───────────────────────────────────────────────────────
+    # ── dashboard read ────────────────────────────────────────────────────────
 
-    def daily_usage(self, *, started_after: float) -> list[dict[str, JsonValue]]:
-        holder = self._store.holder()
-        with refusals(holder), holder._read_ctx() as conn:
-            return [dict(r) for r in conn.execute("""
-            SELECT date(started_at, 'unixepoch', 'localtime') as day,
-                   SUM(input_tokens) as input_tokens,
-                   SUM(output_tokens) as output_tokens,
-                   SUM(cache_read_tokens) as cache_read_tokens,
-                   SUM(reasoning_tokens) as reasoning_tokens,
-                   COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
-                   COALESCE(SUM(actual_cost_usd), 0) as actual_cost,
-                   COUNT(*) as sessions,
-                   SUM(COALESCE(api_call_count, 0)) as api_calls
-            FROM sessions WHERE started_at > ?
-            GROUP BY day ORDER BY day
-        """, (started_after,)).fetchall()]
-
-    def session_usage_by_model(self, *, started_after: float) -> list[dict[str, JsonValue]]:
-        holder = self._store.holder()
-        with refusals(holder), holder._read_ctx() as conn:
-            return [dict(r) for r in conn.execute("""
-            SELECT model,
-                   SUM(input_tokens) as input_tokens,
-                   SUM(output_tokens) as output_tokens,
-                   COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
-                   COUNT(*) as sessions,
-                   SUM(COALESCE(api_call_count, 0)) as api_calls
-            FROM sessions WHERE started_at > ? AND model IS NOT NULL
-            GROUP BY model ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC
-        """, (started_after,)).fetchall()]
-
-    def session_usage_totals(self, *, started_after: float, model_rows_only: bool = False) -> dict[str, JsonValue]:
-        holder = self._store.holder()
-        with refusals(holder), holder._read_ctx() as conn:
-            if not model_rows_only:
-                return dict(conn.execute("""
-            SELECT SUM(input_tokens) as total_input,
-                   SUM(output_tokens) as total_output,
-                   SUM(cache_read_tokens) as total_cache_read,
-                   SUM(reasoning_tokens) as total_reasoning,
-                   COALESCE(SUM(estimated_cost_usd), 0) as total_estimated_cost,
-                   COALESCE(SUM(actual_cost_usd), 0) as total_actual_cost,
-                   COUNT(*) as total_sessions,
-                   SUM(COALESCE(api_call_count, 0)) as total_api_calls
-            FROM sessions WHERE started_at > ?
-        """, (started_after,)).fetchone())
-            return dict(conn.execute("""
-            SELECT SUM(input_tokens) as total_input,
-                   SUM(output_tokens) as total_output,
-                   SUM(cache_read_tokens) as total_cache_read,
-                   SUM(reasoning_tokens) as total_reasoning,
-                   COALESCE(SUM(estimated_cost_usd), 0) as total_estimated_cost,
-                   COALESCE(SUM(actual_cost_usd), 0) as total_actual_cost,
-                   COUNT(*) as total_sessions,
-                   SUM(COALESCE(api_call_count, 0)) as total_api_calls
-            FROM sessions WHERE started_at > ? AND model IS NOT NULL AND model != ''
-        """, (started_after,)).fetchone())
-
-    def session_usage_by_route(self, *, started_after: float) -> list[dict[str, JsonValue]]:
-        holder = self._store.holder()
-        with refusals(holder), holder._read_ctx() as conn:
-            return [dict(r) for r in conn.execute("""
-                SELECT model,
-                       billing_provider,
-                       SUM(input_tokens) as input_tokens,
-                       SUM(output_tokens) as output_tokens,
-                       SUM(cache_read_tokens) as cache_read_tokens,
-                       SUM(reasoning_tokens) as reasoning_tokens,
-                       COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
-                       COALESCE(SUM(actual_cost_usd), 0) as actual_cost,
-                       COUNT(*) as sessions,
-                       SUM(COALESCE(api_call_count, 0)) as api_calls,
-                       SUM(tool_call_count) as tool_calls,
-                       MAX(started_at) as last_used_at,
-                       AVG(input_tokens + output_tokens) as avg_tokens_per_session
-                FROM sessions WHERE started_at > ? AND model IS NOT NULL AND model != ''
-                GROUP BY model, billing_provider
-                ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC
-            """, (started_after,)).fetchall()]
-
-    def session_tool_calls_by_route(self, *, started_after: float) -> list[dict[str, JsonValue]]:
-        holder = self._store.holder()
-        with refusals(holder), holder._read_ctx() as conn:
-            return [dict(r) for r in conn.execute("""
-        SELECT model, billing_provider, SUM(COALESCE(tool_call_count, 0)) as tool_calls
-        FROM sessions WHERE started_at > ? AND model IS NOT NULL AND model != ''
-        GROUP BY model, billing_provider
-    """, (started_after,)).fetchall()]
-
-    def call_usage_by_route(self, *, started_after: float) -> list[dict[str, JsonValue]]:
+    def usage_ledger(self, *, started_after: float) -> list[dict[str, JsonValue]]:
         holder = self._store.holder()
         with refusals(holder), holder._read_ctx() as conn:
             try:
-                cur = conn.execute("""
-                SELECT u.model,
-                       u.billing_provider,
-                       SUM(u.input_tokens) as input_tokens,
-                       SUM(u.output_tokens) as output_tokens,
-                       SUM(u.cache_read_tokens) as cache_read_tokens,
-                       SUM(u.reasoning_tokens) as reasoning_tokens,
-                       COALESCE(SUM(u.estimated_cost_usd), 0) as estimated_cost,
-                       COALESCE(SUM(u.actual_cost_usd), 0) as actual_cost,
-                       COUNT(DISTINCT u.session_id) as sessions,
-                       SUM(COALESCE(u.api_call_count, 0)) as api_calls,
-                       MAX(u.last_seen) as last_used_at,
-                       AVG(u.input_tokens + u.output_tokens) as avg_tokens_per_session
-                FROM session_model_usage u
-                JOIN sessions s ON s.id = u.session_id
-                WHERE s.started_at > ? AND u.model IS NOT NULL AND u.model != ''
-                      AND u.task = ''
-                GROUP BY u.model, u.billing_provider
-                ORDER BY SUM(u.input_tokens) + SUM(u.output_tokens) DESC
-            """, (started_after,))
-                return [dict(r) for r in cur.fetchall()]
+                rows = conn.execute(_LEDGER_SQL, (started_after,)).fetchall()
             except sqlite3.OperationalError as exc:
                 if not schema_not_built(exc):
                     raise
-                return []  # a store from before the per-call usage rows
-
-    def auxiliary_usage_by_model_task(self, *, started_after: float) -> list[dict[str, JsonValue]]:
-        holder = self._store.holder()
-        with refusals(holder), holder._read_ctx() as conn:
-            try:
-                cur = conn.execute("""
-            SELECT u.model,
-                   u.task,
-                   u.billing_provider,
-                   SUM(u.input_tokens) as input_tokens,
-                   SUM(u.output_tokens) as output_tokens,
-                   SUM(u.cache_read_tokens) as cache_read_tokens,
-                   SUM(u.reasoning_tokens) as reasoning_tokens,
-                   COALESCE(SUM(u.estimated_cost_usd), 0) as estimated_cost,
-                   COUNT(DISTINCT u.session_id) as sessions,
-                   SUM(COALESCE(u.api_call_count, 0)) as api_calls,
-                   MAX(u.last_seen) as last_used_at
-            FROM session_model_usage u
-            JOIN sessions s ON s.id = u.session_id
-            WHERE s.started_at > ? AND u.task != ''
-            GROUP BY u.model, u.task, u.billing_provider
-            ORDER BY SUM(u.input_tokens) + SUM(u.output_tokens) DESC
-        """, (started_after,))
-                return [dict(r) for r in cur.fetchall()]
-            except sqlite3.OperationalError as exc:
-                if not schema_not_built(exc):
-                    raise
-                return []  # a store from before the task dimension
+                # A store from before the per-call rows or their task dimension: counters only.
+                rows = conn.execute(_LEDGER_SESSIONS_SQL, (started_after,)).fetchall()
+        width = len(_LEDGER_SESSION_KEYS)
+        sessions: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            session = sessions.get(row[0])
+            if session is None:
+                session = sessions[row[0]] = {**dict(zip(_LEDGER_SESSION_KEYS, row)), "usage": []}
+            if len(row) > width and row[width] is not None:
+                session["usage"].append(dict(zip(_LEDGER_USAGE_KEYS, tuple(row)[width:])))
+        return list(sessions.values())
 
     # ── insights reads ────────────────────────────────────────────────────────
 

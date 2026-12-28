@@ -25,7 +25,7 @@ from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_
 from gateway.session import SessionSource
 from gateway.relay.descriptor import CapabilityDescriptor
 from gateway.relay.redial_backoff import DEFAULT_FIRST_WINDOW_S, DEFAULT_MAX_WINDOW_S, RedialBackoff
-from gateway.relay.transport import InboundHandler, RelayCredentialsMissing
+from gateway.relay.transport import InboundHandler, RedeliveryNeeded, RelayCredentialsMissing
 from hermes_cli.urllib_security import require_tls_or_loopback
 
 logger = logging.getLogger(__name__)
@@ -68,6 +68,8 @@ _RECONNECT_DELIVERY_OPS = frozenset({"send", "send_media", "follow_up", "edit", 
 # Bound on each of the three sequential teardown awaits (supervisor, reader,
 # ws.close) so a wedged peer cannot stall adapter.disconnect past the runner's
 # default 5s budget.
+#: Dials that may end on the same undecodable frame before a holder is told of it instead (``_undecodable``).
+_UNDECODABLE_DIALS = 3
 _TEARDOWN_AWAIT_TIMEOUT_S = 1.0
 # Max drain for in-flight outbound frames at disconnect: long enough for a
 # platform edit round-trip through the connector, short enough that shutdown
@@ -462,6 +464,8 @@ class WebSocketRelayTransport:
         # send wrote nothing; nothing read off the wire can assert that.
         self.write_attempts = 0
         self._inbound_acks: set[asyncio.Task[None]] = set()  # ACKs of off-reader admissions
+        self._dropped_link: Any = None  # the socket last closed for a RedeliveryNeeded
+        self._undecoded: dict[str, int] = {}  # bufferId -> the dials that met its frame and could not decode it
         self._interrupt_inbound_handler: Any = None
         self._passthrough_handler: Any = None
         # `_descriptor` is the FIRST (primary-identity) descriptor; the map holds
@@ -732,6 +736,14 @@ class WebSocketRelayTransport:
     def is_platform_ready(self, platform: str) -> bool:
         return not self._closing and self._ws is not None and platform in self._descriptors_by_platform
 
+    async def wait_platform_ready(self, platform: str, wait_s: float) -> None:
+        """Until *platform* is ready on a link, at most *wait_s*; at once on a transport that will have none."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(wait_s):
+                while not (self._closing or self._auth_revoked or self.is_platform_ready(platform)):
+                    self._wake_progress.clear()
+                    await self._wake_progress.wait()
+
     def set_interrupt_inbound_handler(self, handler: Any) -> None:
         """Register the callback for connector->gateway interrupt_inbound frames."""
         self._interrupt_inbound_handler = handler
@@ -832,6 +844,39 @@ class WebSocketRelayTransport:
             await self._send({"type": "inbound_ack", "bufferId": buffer_id})
         except Exception:
             logger.debug("relay: inbound_ack send failed for %s", buffer_id)
+
+    async def _send_inbound_failed(self, buffer_id: str, failure: BaseException | str, link: Any) -> None:
+        """Behind a Discord holder only: say that this offer of a buffered frame failed, and with what. The frame
+        stays unacknowledged either way. The holder counts the failures of a message over its links and stops
+        offering one that fails every time (``fabric.connector.ownership``); any other connector is sent nothing.
+
+        *link* is the socket the frame came on, and the only one the report is written to: once it is no longer
+        this transport's, the holder has offered the frame again, and a report now would count against that offer."""
+        from gateway.relay.holder_switch import discord_holder
+        try:
+            if discord_holder() is None or link is None or link is not self._ws:
+                return
+            error = failure if isinstance(failure, str) else f"{type(failure).__name__}: {failure}"
+            self.write_attempts += 1
+            await link.send(json.dumps({"type": "inbound_failed", "bufferId": buffer_id, "error": error[:300]}) + "\n")
+        except Exception:  # health: allow BLE001 -- as the ACK beside it: the frame stays unacknowledged either way
+            logger.debug("relay: inbound_failed send failed for %s", buffer_id, exc_info=True)
+
+    async def _undecodable(self, buffer_id: str, failure: Exception, link: Any) -> bool:
+        """A buffered frame whose event cannot be decoded. On main it ends the reader, the link is dialled again,
+        the connector gives the frame again, and so on without end. Behind a Discord holder the third dial that
+        meets the same frame, and every one after it, keeps its reader and reports a failed offer instead, so the
+        holder sets the frame down as any message that fails every time. True when it was reported."""
+        from gateway.relay.holder_switch import discord_holder
+        if discord_holder() is None:
+            return False
+        self._undecoded[buffer_id] = self._undecoded.get(buffer_id, 0) + 1
+        if self._undecoded[buffer_id] < _UNDECODABLE_DIALS:
+            return False
+        logger.error("relay: frame %s cannot be decoded (dial %d on it); left unacknowledged, reported to the holder",
+                     buffer_id, self._undecoded[buffer_id], exc_info=failure)
+        await self._send_inbound_failed(buffer_id, failure, link)
+        return True
 
     async def _wait_for_reconnect(self, platform: Optional[str], action: dict[str, Any]) -> bool:
         """Wait for the addressed identity on a fresh socket before writing a frame."""
@@ -1226,39 +1271,90 @@ class WebSocketRelayTransport:
         self._wake_progress.set()
 
     async def _on_inbound(self, frame: dict[str, Any]) -> None:
+        buffer_id = frame.get("bufferId")
+        link = self._ws if buffer_id else None  # what a RedeliveryNeeded names
         if self._inbound is None:
+            if buffer_id:
+                await self._send_inbound_failed(str(buffer_id), "no inbound handler is set", link)
             return
         from gateway.session_ingress_context import relay_callback
-        event = _event_from_wire(frame.get("event", {}))
+        try:
+            event = _event_from_wire(frame.get("event", {}))
+        except Exception as failure:
+            if not buffer_id or not await self._undecodable(str(buffer_id), failure, link):
+                raise
+            return
+        if link is not None and link is self._dropped_link:
+            # The close of this link is on its way, and the connector gives this frame again on the next, behind
+            # the ones it has no ACK for: admitted now, it would run before them.
+            return
+        setattr(event, "_relay_link", link)
         try:
             with relay_callback(self, event):
                 admitting = await self._inbound(event)
-        except Exception:
+        except Exception as failure:
             # A handler failure is not a socket failure: keep this reader, withhold the
             # ACK so the connector redelivers the buffered frame later.
             logger.exception("relay: inbound handler failed; frame left unacknowledged")
+            if buffer_id:
+                await self._send_inbound_failed(str(buffer_id), failure, link)
             return
         # A replayed buffered delivery carries a bufferId; ack AFTER the handler
         # has taken it so the connector advances its cursor (no dup).
-        buffer_id = frame.get("bufferId")
         if admitting is not None:
+            if link is not None and link is self._dropped_link:
+                # The link was dropped while the handler prepared this frame (its media): the same as above, and
+                # the admission, which has not run a step yet, never does.
+                admitting.cancel()
+                return
             # Admitted off this reader (plugin hooks may await a send only this reader answers).
-            admitting.add_done_callback(lambda done: self._ack_admitted(done, buffer_id))
+            admitting.add_done_callback(lambda done: self._ack_admitted(done, buffer_id, event.source, link))
         elif buffer_id:
             await self._send_inbound_ack(str(buffer_id))
 
-    def _ack_admitted(self, admission: asyncio.Task, buffer_id: Optional[str]) -> None:
+    def _ack_admitted(self, admission: asyncio.Task, buffer_id: Optional[str], source: SessionSource,
+                      link: Any = None) -> None:
         """ACK a frame once its off-reader admission committed (or was permanently refused); a
-        cancelled or failed one stays unacknowledged, as above, so the connector redelivers it."""
+        cancelled or failed one stays unacknowledged, as above, so the connector redelivers it. A holder is told
+        of every such end of a buffered frame, with its reason, on the frame's own *link*."""
         if admission.cancelled() or admission.exception() is not None:
-            if not admission.cancelled():
-                logger.error("relay: inbound handler failed; frame left unacknowledged",
-                             exc_info=admission.exception())
+            failure = None if admission.cancelled() else admission.exception()
+            drop = None
+            if failure is not None:
+                if buffer_id:
+                    logger.error("relay: inbound handler failed; frame left unacknowledged", exc_info=failure)
+                else:
+                    logger.error("relay: inbound handler failed for a %s message in chat %s that came with no "
+                                 "bufferId: the connector cannot give it again, it is lost",
+                                 source.platform.value, source.chat_id, exc_info=failure)
+                if (isinstance(failure, RedeliveryNeeded) and failure.link is self._ws is not None
+                        and failure.link is not self._dropped_link):  # once, however many gave up with it
+                    drop = self._dropped_link = failure.link
+            if drop is not None or (buffer_id and not self._closing):  # a transport that is closing tells nobody
+                said = failure or "CancelledError: its admission was cancelled"
+                told = asyncio.create_task(self._report_failed(buffer_id, said, link, drop))
+                self._inbound_acks.add(told)
+                told.add_done_callback(self._inbound_acks.discard)
             return
         if buffer_id:
             ack = asyncio.create_task(self._send_inbound_ack(str(buffer_id)))
             self._inbound_acks.add(ack)
             ack.add_done_callback(self._inbound_acks.discard)
+
+    async def _report_failed(self, buffer_id: Optional[str], failure: BaseException | str, link: Any,
+                             drop: Any) -> None:
+        """The report of a failed admission, then the close of *drop* when the failure asked for it: the report
+        goes out on the link it is about, before that link goes."""
+        if buffer_id:
+            await self._send_inbound_failed(str(buffer_id), failure, link)
+        if drop is not None:
+            await self._drop_link(drop)
+
+    async def _drop_link(self, ws: Any) -> None:
+        """Close *ws* so its reader ends and the usual re-dial follows: the connector then writes again, in order,
+        what this gateway has not acknowledged."""
+        logger.warning("relay: dropping the link so the connector gives its unacknowledged frames again")
+        await _await_bounded(ws.close())
 
     async def _on_going_idle_ack(self, frame: dict[str, Any]) -> None:
         if self._going_idle_ack is not None and not self._going_idle_ack.done():

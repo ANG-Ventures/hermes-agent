@@ -830,7 +830,7 @@ def test_heartbeat_extends_claim_expires(worker_env):
 
 
 def _expire_claim(conn, tid):
-    conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
+    conn.execute("UPDATE task_runs SET claim_expires = 1 WHERE task_id = ? AND ended_at IS NULL", (tid,))
     conn.commit()
 
 
@@ -2096,15 +2096,15 @@ def test_attach_requires_source_digest(worker_env):
 def test_attach_rejects_corrupt_disk_write_without_row(worker_env, monkeypatch):
     import base64
     import hashlib
-    from pathlib import Path
-    from hermes_cli import kanban_db as kb
+    import io
+    from hermes_cli import kanban_attachment_files, kanban_db as kb
     from tools import kanban_tools as kt
 
-    original_write = Path.write_bytes
-    def corrupt_write(path, data):
-        return original_write(path, data.replace(b"     ", b" "))
+    class CorruptFile(io.FileIO):
+        def write(self, data):
+            return super().write(data.replace(b"     ", b" "))
 
-    monkeypatch.setattr(Path, "write_bytes", corrupt_write)
+    monkeypatch.setattr(kanban_attachment_files, "create_new", lambda free: (path := free(), CorruptFile(path, "xb")))
     payload = b"column     aligned\n" * 400
     out = json.loads(kt._handle_attach({
         "task_id": worker_env, "filename": "artifact.txt",

@@ -465,6 +465,8 @@ class ToolStartPayload(Payload):
     args_text: str | None = None
     preview: str | None = None
     labels: list[ToolLabel] | None = None
+    # The ``prompt.submit.client_turn_id`` of the run this call belongs to; absent when it was not named.
+    client_turn_id: str | None = None
 
 
 event("tool.start", ToolStartPayload, doc="A tool call began (stable id + full args).")

@@ -36,6 +36,7 @@ Each context engine lives in `plugins/context_engine/<name>/`:
 plugins/context_engine/lcm/
 ├── __init__.py      # exports the ContextEngine subclass
 ├── plugin.yaml      # metadata (name, description, version)
+├── cli.py           # optional, bundled engines only: register_cli(parser) and <name>_command(args) add `hermes <name>`
 └── ...              # any other modules your engine needs
 ```
 
@@ -120,6 +121,10 @@ Hermes calls `bind_host(host)` once on each agent's engine instance, after const
 
 When an agent starts a compaction attempt, Hermes calls `on_compaction_started(CompactionStarted)` before it calls your `compress()`: the attempt id, the owner, the trigger (`"auto"`, `"manual"`, `"overflow"`, ...), the approximate token count, the focus topic and the input rows as read-only mappings. Exactly one `on_compaction_ended(CompactionEnded)` follows for that attempt; match them by `attempt_id`, because a timed-out attempt can end after its retry has started. `committed` is `True` when the agent kept your rows as `session_id`'s history and `False` when it discarded them (your `compress()` raised, made no progress, the attempt was cancelled or superseded). For a manual `/compress` whose host commits its own history transaction, the event waits until that transaction commits or rolls back. Hermes logs and ignores an exception from either hook.
 
+### Deleted chats
+
+An engine instance exists only while an agent does, so a process that just deletes a chat (`hermes sessions delete`) has none to notify. A bundled engine with its own store defines a module-level `forget_sessions(session_ids, hermes_home)` in its `__init__.py`; Hermes calls it for the engine `context.engine` names, after a delete commits. An engine you install yourself registers the [`on_session_delete`](../user-guide/features/hooks.md#on_session_delete) hook as a general plugin instead.
+
 ### Session storage
 
 An engine that keeps per-session state reads the session store through two hooks:
@@ -127,7 +132,7 @@ An engine that keeps per-session state reads the session store through two hooks
 - `bind_session_state(session_db, session_id, persistence=None)`, when your engine defines it, runs each time an agent binds a session to the engine: at agent start, after `/new`, `/resume` or `/branch`, on a gateway hygiene pass, and when a cold `/compress` builds a one-off engine. The first two arguments can arrive by position.
 - `on_session_start(session_id, **kwargs)` carries `session_db` and `persistence` in `kwargs` only when an agent adopts a continuation that another compression already created. The notice after the agent's own compression, and the calls at agent start and after `/new`, carry neither, so keep the handle `bind_session_state` received.
 
-`persistence` is the agent's storage interface handle (`persistence_assembly.Persistence`): `persistence.sessions.get(session_id)`, `persistence.messages.read_transcript(session_id)` and the other repositories in the [plugin guide's replacement table](./plugins/index.md#hermes_state-deprecated-use-the-storage-interface). Hermes passes it only to a hook whose signature names `persistence` or takes `**kwargs`, so an engine whose bind takes the two arguments alone keeps working. `session_db` is the deprecated `hermes_state.SessionDB` over the same store and is removed with `hermes_state` in v0.27.0; read through `persistence` instead. An engine with a session hook that cannot take `persistence` gets a `DeprecationWarning` naming its class, once per process.
+`persistence` is the agent's storage interface handle (`persistence_assembly.Persistence`): `persistence.sessions.get(session_id)`, `persistence.messages.read_transcript(session_id)` and the other repositories in the [plugin guide's replacement table](./plugins/index.md#hermes_state-deprecated-use-the-storage-interface). Hermes passes it only to a hook whose signature names `persistence` or takes `**kwargs`, so an engine whose bind takes the two arguments alone keeps working. `session_db` is the deprecated `hermes_state.SessionDB` over the same store and is removed with `hermes_state` in v1.3.0; read through `persistence` instead. An engine with a session hook that cannot take `persistence` gets a `DeprecationWarning` naming its class, once per process.
 
 ## Per-turn context selection and observation
 

@@ -43,8 +43,10 @@ _WORKER = textwrap.dedent(
     from plugins.blackbox import store
     from hermes_cli import lifecycle
     import cli  # noqa: F401  (the handler imports its helpers from cli)
+    from agent.execution import enter_process_from_env
     from hermes_cli.cli_single_query import _install_single_query_signal_handlers
 
+    enter_process_from_env()  # as hermes_cli.main does
     tid, state_db, ready = sys.argv[1:4]
     sid = tid.split(":")[0]
     blackbox._config = lambda: {"enabled": True, "alerts_enabled": False,

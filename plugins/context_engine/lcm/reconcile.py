@@ -21,9 +21,14 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import sqlite3
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
+from session_rules.turns import stamp_message_uid
+
+from . import host_uid
 from .externalize import (
     extract_externalized_ref,
     externalized_tool_result_has_persisted_output_marker,
@@ -43,10 +48,13 @@ from .ingest_protection import (
     recover_hermes_persisted_output_with_file_stat,
     redact_sensitive_value,
 )
-from .message_content import normalize_content_value, text_content_for_pattern_matching
+from .message_content import normalize_content_value, scrub_surrogates, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
 
 import logging
+
+if TYPE_CHECKING:
+    from .engine import LCMEngine
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +79,7 @@ _USER_ROW_WRAPPER_PREFIXES = (
 )
 
 
-class ReconcileMixin:
+class ReconcileMixin(host_uid.HostUidMixin):
     @staticmethod
     def _canonicalize_tool_call_identity_value(value: Any) -> Any:
         if isinstance(value, dict):
@@ -269,7 +277,7 @@ class ReconcileMixin:
                     )
                 elif recovered_identity_content is not None:
                     content = recovered_identity_content
-        tool_calls = msg.get("tool_calls")
+        tool_calls = scrub_surrogates(msg.get("tool_calls"))
         if stored_row:
             session_id = str(msg.get("session_id") or self._session_id or "")
             content = self._restore_ingest_payload_placeholders_in_content_identity(
@@ -290,7 +298,7 @@ class ReconcileMixin:
         return (
             role,
             content,
-            str(msg.get("tool_call_id") or ""),
+            scrub_surrogates(str(msg.get("tool_call_id") or "")),
             tool_calls_identity,
         )
 
@@ -1050,6 +1058,280 @@ class ReconcileMixin:
         )
         return 0
 
+    def _skip_stored_replay_tail(
+        self: LCMEngine,
+        messages: List[Dict[str, Any]],
+        replay_messages: List[Dict[str, Any]],
+        cursor: int,
+        *,
+        reconciled_this_call: bool,
+        reconcile_consumed_durable_tail: bool,
+    ) -> int:
+        """The cursor moved past the leading rows from ``cursor`` on that are the stored tail of a compacted replay.
+
+        Compacted-replay suffix-overlap guard (dup-on-replay fix). After a compaction the active context replayed on
+        a restart/re-bind is [scaffold/summary head] + [fresh tail of already-stored rows]. The scaffold head breaks
+        prefix-based replay proof, so the cursor only skips the head and the (already-stored) fresh tail gets
+        re-ingested as duplicates. When, and ONLY when, the head carries scaffold evidence (proving this is a
+        post-compaction replay, never a genuinely-new tail-only delta), drop the leading run that already exists as
+        the stored tail. Gating on scaffold evidence preserves the deliberate dup-over-loss guarantee for anchorless
+        deltas.
+
+        FORK GUARD RETAINED (not superseded). An earlier merge disabled it, believing
+        ``_find_reconciled_cursor_for_store_tail`` subsumed it. It does NOT (test_dup_on_replay_fix fails without it):
+        a replay whose reconcile only skipped the scaffold head (no durable rows consumed) still re-ingests the tail.
+        Double-counting is avoided by suppressing the guard when the reconcile already consumed the durable tail.
+        """
+        new_messages = replay_messages[cursor:]
+        if not new_messages or reconcile_consumed_durable_tail:
+            return cursor
+        overlap = self._compacted_replay_stored_tail_overlap(new_messages, messages[cursor:], replay_messages)
+        if overlap == 0 and reconciled_this_call:
+            # Re-bind replay whose fresh tail is not an exact stored suffix
+            # (store-only rows interleaved): match it against the stored rows
+            # since its anchor instead (t_0877ab8b).
+            overlap = self._rebind_replay_stored_window_overlap(new_messages, replay_messages)
+        if overlap > 0:
+            self._record_ingest_reconciliation(
+                action="skipped overlap",
+                reason="skipped already-stored compacted tail",
+                cursor=cursor + overlap,
+                incoming=len(messages),
+                session_count=self._store.get_session_count(self._session_id),
+                stored_tail_count=overlap,
+            )
+            logger.debug(
+                "LCM skipped %d already-stored rows after compacted replay: session=%s",
+                overlap,
+                self._session_id,
+            )
+        return cursor + overlap
+
+    # -- The host's message ids (fork-only; docs/ontology/a1-providers-messages-cron.md, section 5) ----------
+
+    @contextlib.contextmanager
+    def _comparison_guard(self: LCMEngine, what: str) -> Iterator[None]:
+        """Everything ``shadow`` does beyond ``content`` runs in here, so no error in it can change, lose or stop what
+        is stored. Logged once per session and error type; only SQLite's own text, as another error may quote a
+        message."""
+        try:
+            yield
+        except Exception as exc:  # health: allow BLE001 -- a diagnostic never fails an ingest; a traceback may quote a message
+            with contextlib.suppress(Exception):
+                if host_uid.first_time(self._store, "failed", what, self._session_id, type(exc).__name__):
+                    logger.warning("LCM host id %s failed, today's answer stands: session=%s error=%s %s", what,
+                                   self._session_id, type(exc).__name__, exc if isinstance(exc, sqlite3.Error) else "")
+
+    def _known_host_uids(self: LCMEngine, messages: List[Dict[str, Any]]) -> Optional[dict[str, host_uid.Known]]:
+        """In mode ``uid``, the stored row of each host id on ``messages``; ``None`` when text alone decides this
+        call: another mode, no ids, a list that may hold stored rows without an id (a mixed history can store rows
+        again), or a failed lookup (which must never read as "stored" or as "new")."""
+        if self._config.replay_identity != "uid":
+            return None
+        uids = [uid for msg in messages for uid in host_uid.uids_of(msg)]
+        if not uids:
+            return None
+        try:
+            known = host_uid.known(self._store, self._session_id, uids)
+            self._emitted_uids.update(uid for uid, hit in known.items() if hit.via == "emitted")
+            if not host_uid.has_unbound_rows(self._store, self._session_id):
+                return known
+            places = [
+                min((known[uid].store_id for uid in own), default=None) if known.keys() >= set(own) else None
+                for own in (host_uid.uids_of(msg) for msg in messages if not self._is_left_out_of_the_store(msg, known))
+            ]
+            if not self._may_hold_unbound_rows(places):
+                return known
+            # On a resume the rows are about to be bound, and this is asked again.
+            if not self._ingest_cursor_needs_reconcile and host_uid.first_time(
+                self._store, "refused", self._session_id
+            ):
+                logger.warning("lcm.replay_identity=uid is refused for session=%s: it has stored rows without a "
+                               "host id. This session compares text, as in content.", self._session_id)
+            return None
+        except (sqlite3.Error, ValueError) as exc:
+            logger.warning("LCM host id lookup failed, this call compares text: session=%s error=%s: %s",
+                           self._session_id, type(exc).__name__, exc)
+            return None
+
+    def _rows_the_text_matcher_reads(
+        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]], ignored: List[bool],
+    ) -> List[Dict[str, Any]]:
+        """The replay rows; the host's own row where that one names a saved tool output or an ignore pattern drops it."""
+        return [
+            original
+            if (
+                str(original.get("role") or "") == "tool"
+                and _is_hermes_persisted_output_marker(normalize_content_value(original.get("content")) or "")
+                and self._has_any_durable_persisted_output_payload_for_marker(original)
+            ) or (self._compiled_ignore_message_patterns and ignored[idx])
+            else replay
+            for idx, (original, replay) in enumerate(zip(messages, replay_messages))
+        ]
+
+    def _emit_row(self: LCMEngine, row: Dict[str, Any], kind: str, node_ids: Sequence[int] = ()) -> Dict[str, Any]:
+        """``row``, which the engine itself puts into the live context; in mode ``uid`` it gets its id now and is
+        listed under it. The host would give it one only when it saves the compacted list, and the engine never hears
+        which. ``getattr``: tests and recovery paths build the engine without ``__init__``."""
+        if getattr(getattr(self, "_config", None), "replay_identity", None) == "uid":
+            with self._comparison_guard("record of an emitted row"):
+                uid = stamp_message_uid(row)
+                host_uid.record_emitted(self._store, self._session_id, uid, kind, node_ids)
+                self._emitted_uids.add(uid)
+        return row
+
+    def _is_emitted_row(self: LCMEngine, msg: Dict[str, Any]) -> bool:
+        """Whether the engine wrote the whole row into the live context itself, by its id: a row the host merged a
+        message into holds that person's words too. False says nothing: only mode ``uid`` lists them, and rows from
+        before that are known by their wording."""
+        return (bool(emitted := getattr(self, "_emitted_uids", None)) and msg.get("message_uid") in emitted
+                and not msg.get("_absorbed_message_uids"))
+
+    def _is_left_out_of_the_store(self: LCMEngine, msg: Dict[str, Any], known: dict[str, host_uid.Known]) -> bool:
+        """A row the engine wrote into the live context itself, or one the ignore patterns drop. The host gives it an
+        id like any other, and the store never gets that id. An engine row the host merged a new message into is not
+        left out: it holds that person's words."""
+        own, *merged = host_uid.uids_of(msg) or [""]
+        engine_row = (own in known and known[own].via == "emitted" or self._is_replayed_context_scaffold_message(msg)
+                      or self._is_preserved_todo_context_message(msg))
+        return (engine_row and all(uid in known for uid in merged)) or self._is_ignored_row(msg)
+
+    def _is_ignored_row(self: LCMEngine, msg: Dict[str, Any]) -> bool:
+        text = text_content_for_pattern_matching(msg.get("content")) or ""
+        return (
+            self._matches_ignore_message_patterns(msg)
+            or self._is_ignored_active_replay_placeholder(msg, text)
+            or self._is_volatile_ignored_quarantine_placeholder(msg, text)
+        )
+
+    def _rows_missed_by_text(
+        self: LCMEngine, messages: List[Dict[str, Any]], indexes: Iterable[int], known: dict[str, host_uid.Known]
+    ) -> list[int]:
+        """Rows of ``indexes``, which today counts as stored, whose id no stored row has."""
+        return [
+            idx for idx in indexes
+            if not all(uid in known for uid in host_uid.uids_of(messages[idx]))
+            and not self._is_left_out_of_the_store(messages[idx], known)
+        ]
+
+    def _host_uid_scan_start(
+        self: LCMEngine, messages: List[Dict[str, Any]], cursor: int, known: Optional[dict[str, host_uid.Known]]
+    ) -> int:
+        """Where masking and payload checks treat rows as incoming: the cursor, or an earlier row ``uid`` stores."""
+        if known is None:
+            return cursor
+        return min([cursor, *self._rows_missed_by_text(messages, range(cursor), known)])
+
+    def _rows_to_store(
+        self: LCMEngine,
+        messages: List[Dict[str, Any]],
+        replay_messages: List[Dict[str, Any]],
+        start: int,
+        known: Optional[dict[str, host_uid.Known]],
+        *,
+        ignored: List[bool],
+        reconciled_this_call: bool,
+    ) -> list[int]:
+        """Indexes of the rows to store. Today's answer is every row from ``start``. The ids answer for each row that
+        has one; ``uid`` uses their answer, ``shadow`` uses today's and logs each difference. ``ignored`` marks the
+        rows this ingest drops, also those only their stored copy shows to match an ignore pattern."""
+        todays = list(range(start, len(messages)))
+        if self._config.replay_identity == "shadow":
+            if reconciled_this_call:
+                self._host_uid_seen = None
+            with self._comparison_guard("comparison"):
+                self._log_id_differences(messages, replay_messages, start, ignored)
+        if known is None:
+            return todays
+        with_id = self._rows_missed_by_text(messages, range(start), known)
+        with_id += [idx for idx in todays if host_uid.uids_of(messages[idx]) and not self._is_ignored_row(messages[idx])]
+        # An ignored row is never stored, so its id must not make a later row with that id a repeat.
+        with_id = [idx for idx in with_id if not ignored[idx]]
+        new = {with_id[at] for at in host_uid.new_rows([messages[idx] for idx in with_id], known)}
+        again = [idx for idx in with_id if idx not in new]
+        self._count_changed_texts(replay_messages, [idx for idx in again if idx >= start], known)
+        return sorted(new.union(todays).difference(again))
+
+    def _log_id_differences(
+        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]], start: int,
+        ignored: List[bool],
+    ) -> None:
+        """``shadow``: log each row where the ids and today's answer differ. Compares the rows today stores and the
+        earlier ones not compared since the last rebind."""
+        seen = self._host_uid_seen
+        if seen is None or seen.session_id != self._session_id:
+            seen = self._host_uid_seen = host_uid.Seen(self._session_id)
+        uids = {
+            idx: own for idx, msg in enumerate(messages)
+            if (own := host_uid.uids_of(msg)) and (idx >= start or not seen.compared.issuperset(own))
+        }
+        if not uids:
+            return
+        known = host_uid.known(self._store, self._session_id, [uid for own in uids.values() for uid in own], seen)
+        missed = self._rows_missed_by_text(messages, [idx for idx in uids if idx < start], known)
+        if missed and host_uid.has_unbound_rows(self._store, self._session_id, seen):
+            missed = []  # the unknown id may be that row's: stored before the ids, or before the host gave it one
+        with_id = missed + [idx for idx in uids if idx >= start and not self._is_ignored_row(messages[idx])]
+        with_id = [idx for idx in with_id if not ignored[idx]]
+        new = {with_id[at] for at in host_uid.new_rows([messages[idx] for idx in with_id], known)}
+        again = [idx for idx in with_id if idx >= start and idx not in new]
+        self._count_changed_texts(replay_messages, again, known)
+        for idx in sorted([*again, *new.intersection(missed)]):
+            uid = uids[idx][0]
+            if host_uid.first_time(self._store, "mismatch", self._session_id, uid):
+                hit = known.get(uid)
+                logger.info(
+                    "record_mismatch name=lcm_replay_identity key=%s session=%s today=%s by_id=%s role=%s "
+                    "via=%s store_id=%s",
+                    uid, self._session_id, *(("new", "stored") if idx >= start else ("stored", "new")),
+                    messages[idx].get("role"), hit.via if hit else None, hit.store_id if hit else None,
+                )
+        for own in uids.values():
+            seen.compared.update(own)
+
+    def _count_changed_texts(
+        self: LCMEngine, replay_messages: List[Dict[str, Any]], again: list[int], known: dict[str, host_uid.Known]
+    ) -> None:
+        """Count rows of ``again`` whose text differs from the first row with their id, once per id. The first text
+        stays: the host shortens old tool results in place, and the store exists to keep the original. A merged row
+        differs from its first part by design and is not counted."""
+        hits = {idx: known.get(uids[0]) for idx in again if len(uids := host_uid.uids_of(replay_messages[idx])) == 1}
+        if not hits:
+            return
+        with self._comparison_guard("text comparison"):  # only the count is lost, never a new row
+            stored = self._store.get_batch([hit.store_id for hit in hits.values() if hit and hit.via == "uid"])
+            with self._replay_identity_memo_scope():
+                for idx, hit in hits.items():
+                    self._count_changed_text(replay_messages, idx, hit, stored)
+
+    def _count_changed_text(
+        self: LCMEngine, replay_messages: List[Dict[str, Any]], idx: int, hit: Optional[host_uid.Known],
+        stored: dict[int, Dict[str, Any]],
+    ) -> None:
+        msg = replay_messages[idx]
+        uid = msg["message_uid"]
+        if hit is None:  # the first row with this id is in the same list
+            kept = self._message_replay_identity(next(m for m in replay_messages if m.get("message_uid") == uid))
+        elif hit.store_id in stored and hit.via == "uid":
+            kept = self._message_replay_identity(stored[hit.store_id], stored_row=True)
+        else:
+            return
+        strip = self._strip_inline_persisted_output_metadata
+        if strip(kept) != strip(self._message_replay_identity(msg)) and host_uid.first_time(
+            self._store, "changed", self._session_id, uid
+        ):
+            self._uid_text_changed_count += 1
+            logger.info("uid_text_changed key=%s session=%s role=%s count=%d",
+                        uid, self._session_id, msg.get("role"), self._uid_text_changed_count)
+
+    def _record_compaction_child(self: LCMEngine, parent: str, child: str) -> None:
+        """Remember that ``child`` continues ``parent``, whose raw rows stay where they are."""
+        if self._config.replay_identity not in ("shadow", "uid"):
+            return
+        self._host_uid_seen = None
+        with self._comparison_guard("compaction chain write"):
+            host_uid.extend_chain(self._store, parent, child)
+
     def _tool_call_anchored_replay_cursor(
         self,
         messages: List[Dict[str, Any]],
@@ -1436,12 +1718,46 @@ class ReconcileMixin:
         next_cache[store_id] = (key, identity, cleanup_identity)
         return identity, cleanup_identity
 
-    def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
+    def _get_store_id_map_for_messages(self: LCMEngine, messages: List[Dict[str, Any]]) -> dict[int, int]:
+        """Map live rows (by ``id()``) to their stored rows after the compaction frontier. ``uid`` takes the row with
+        the message's id, and compares text only for rows the ids cannot decide; ``shadow`` logs the differences."""
+        mode = self._config.replay_identity
+        rows = None
+        if mode == "uid":
+            with self._comparison_guard("row map"):
+                rows = self._store_id_map_by_host_uid(messages)
+                if not rows.undecided:
+                    self._count_placeholder_identities(messages)
+                    return rows.by_id
         # Each active message's identity is needed up to three times per call.
         with self._replay_identity_memo_scope():
-            return self._compute_store_id_map_for_messages(messages)
+            by_text = self._compute_store_id_map_for_messages(messages, rows)
+        if mode == "shadow":
+            with self._comparison_guard("row map"):
+                self._log_row_map_differences(messages, by_text)
+        return {**by_text, **rows.by_id} if rows else by_text
 
-    def _compute_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
+    def _count_placeholder_identities(self: LCMEngine, messages: List[Dict[str, Any]]) -> dict[tuple[str, str, str, str], int]:
+        counts: dict[tuple[str, str, str, str], int] = {}
+        for msg in messages:
+            msg_content = normalize_content_value(msg.get("content")) or ""
+            if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
+                raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
+                counts[raw_identity] = counts.get(raw_identity, 0) + 1
+        self._current_compress_placeholder_identity_counts = counts
+        return counts
+
+    def _stored_rows_after_frontier(self: LCMEngine) -> List[Dict[str, Any]]:
+        found: List[Dict[str, Any]] = []
+        after = self._last_compacted_store_id
+        while page := self._store.get_session_messages_after(self._session_id, after_store_id=after):
+            found.extend(page)
+            after = page[-1]["store_id"]
+        return found
+
+    def _compute_store_id_map_for_messages(
+        self: LCMEngine, messages: List[Dict[str, Any]], rows: Optional[host_uid.RowMap] = None
+    ) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
 
         Matching starts strictly after ``_last_compacted_store_id`` so repeated
@@ -1451,24 +1767,24 @@ class ReconcileMixin:
         the store has, the surplus earliest active occurrences are treated as
         synthetic/carry-over and left unmapped so they cannot steal later stored
         literal copies with the same content.
+
+        With ``rows``, only the messages the ids leave undecided are mapped, each to a row the ids allow.
         """
-        candidates: list[Dict[str, Any]] = []
-        next_candidate_after = self._last_compacted_store_id
-        while True:
-            page = self._store.get_session_messages_after(
-                self._session_id,
-                after_store_id=next_candidate_after,
-            )
-            if not page:
-                break
-            candidates.extend(page)
-            next_candidate_after = page[-1]["store_id"]
-        active_identity_counts: dict[tuple[Any, ...], int] = {}
+        placeholder_identity_counts = self._count_placeholder_identities(messages)
+        candidates = self._stored_rows_after_frontier()
+        if rows is not None:
+            messages = [msg for msg in messages if id(msg) in rows.undecided]
+            candidates = rows.left_for_text(candidates)
+
+        def group(msg: Dict[str, Any]) -> tuple[tuple[Any, ...], Any]:
+            """Messages that compete for the same stored rows: one text, and one place between the rows known by id."""
+            return self._message_replay_identity(msg), rows and rows.span(id(msg))
+
+        active_groups: dict[tuple[Any, ...], list[Dict[str, Any]]] = {}
         for msg in messages:
-            identity = self._message_replay_identity(msg)
-            active_identity_counts[identity] = active_identity_counts.get(identity, 0) + 1
-        stored_identity_counts: dict[tuple[Any, ...], int] = {}
-        stored_cleanup_identity_counts: dict[tuple[Any, ...], int] = {}
+            active_groups.setdefault(group(msg), []).append(msg)
+        stored_identity_places: dict[tuple[Any, ...], list[int]] = {}
+        stored_cleanup_identity_places: dict[tuple[Any, ...], list[int]] = {}
         # Capture each candidate's identity (and its cleanup variant) here - both
         # are already computed for the counts below, so this adds no work. The
         # match-probe loops reuse them instead of recomputing
@@ -1486,7 +1802,7 @@ class ReconcileMixin:
         # candidates so it never outgrows the live backlog.
         previous_stored_cache = getattr(self, "_stored_row_identity_cache", None) or {}
         next_stored_cache: dict[int, tuple[tuple[Any, ...], tuple[Any, ...], Optional[tuple[Any, ...]]]] = {}
-        for stored in candidates:
+        for place, stored in enumerate(candidates):
             identity, cleanup_identity = self._cached_stored_row_identities(
                 stored,
                 previous_stored_cache,
@@ -1494,11 +1810,9 @@ class ReconcileMixin:
             )
             stored_identities.append(identity)
             stored_cleanup_identities.append(cleanup_identity)
-            stored_identity_counts[identity] = stored_identity_counts.get(identity, 0) + 1
+            stored_identity_places.setdefault(identity, []).append(place)
             if cleanup_identity is not None:
-                stored_cleanup_identity_counts[cleanup_identity] = (
-                    stored_cleanup_identity_counts.get(cleanup_identity, 0) + 1
-                )
+                stored_cleanup_identity_places.setdefault(cleanup_identity, []).append(place)
         self._stored_row_identity_cache = next_stored_cache
 
         # Lazily memoize raw-placeholder identities: only the placeholder-ref
@@ -1519,42 +1833,36 @@ class ReconcileMixin:
             "_generated_ignored_active_replay_placeholder_message_ids",
             set(),
         )
-        for identity, active_count in active_identity_counts.items():
-            wanted_cleanup_identity = self._active_cleanup_replay_identity(identity)
-            stored_exact = stored_identity_counts.get(identity, 0)
-            stored_cleanup = 0
-            if wanted_cleanup_identity is not None:
-                stored_cleanup = stored_cleanup_identity_counts.get(wanted_cleanup_identity, 0)
-            stored_available = max(stored_exact, stored_cleanup)
-            if active_count > stored_available:
-                surplus_count = active_count - stored_available
-                for msg in messages:
-                    if surplus_count <= 0:
-                        break
-                    if id(msg) not in generated_placeholder_message_ids:
-                        continue
-                    if self._message_replay_identity(msg) != identity:
-                        continue
-                    generated_surplus_skip_message_ids.add(id(msg))
-                    surplus_count -= 1
-                if surplus_count > 0:
-                    active_surplus_skips[identity] = surplus_count
 
-        placeholder_identity_counts: dict[tuple[str, str, str, str], int] = {}
-        for msg in messages:
-            msg_content = normalize_content_value(msg.get("content")) or ""
-            if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
-                raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
-                placeholder_identity_counts[raw_identity] = placeholder_identity_counts.get(raw_identity, 0) + 1
-        self._current_compress_placeholder_identity_counts = placeholder_identity_counts
+        def allowed(msg: Dict[str, Any], probe_idx: int) -> bool:
+            return rows is None or rows.may_be(id(msg), candidates[probe_idx]["store_id"])
+
+        for key, members in active_groups.items():
+            wanted_cleanup_identity = self._active_cleanup_replay_identity(key[0])
+            stored_available = max(
+                sum(any(allowed(msg, place) for msg in members) for place in places)
+                for places in (stored_identity_places.get(key[0], ()),
+                               stored_cleanup_identity_places.get(wanted_cleanup_identity or (), ()))
+            )
+            surplus_count = len(members) - stored_available
+            for msg in members:
+                if surplus_count <= 0:
+                    break
+                if id(msg) not in generated_placeholder_message_ids:
+                    continue
+                generated_surplus_skip_message_ids.add(id(msg))
+                surplus_count -= 1
+            if surplus_count > 0:
+                active_surplus_skips[key] = surplus_count
 
         def find_raw_placeholder_match_index(
+            msg: Dict[str, Any],
             raw_identity: tuple[str, str, str, str],
             start_idx: int,
         ) -> int | None:
             probe_idx = start_idx
             while probe_idx < len(candidates):
-                if stored_raw_placeholder_identity(probe_idx) == raw_identity:
+                if stored_raw_placeholder_identity(probe_idx) == raw_identity and allowed(msg, probe_idx):
                     return probe_idx
                 probe_idx += 1
             return None
@@ -1563,7 +1871,7 @@ class ReconcileMixin:
             msg_content = normalize_content_value(msg.get("content")) or ""
             if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
                 raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
-                raw_match_idx = find_raw_placeholder_match_index(raw_identity, start_idx)
+                raw_match_idx = find_raw_placeholder_match_index(msg, raw_identity, start_idx)
                 if raw_match_idx is not None:
                     return raw_match_idx
 
@@ -1571,13 +1879,11 @@ class ReconcileMixin:
             wanted_cleanup_identity = self._active_cleanup_replay_identity(message_identity)
             probe_idx = start_idx
             while probe_idx < len(candidates):
-                stored_identity = stored_identities[probe_idx]
-                if stored_identity == message_identity:
-                    return probe_idx
                 if (
-                    wanted_cleanup_identity is not None
+                    stored_identities[probe_idx] == message_identity
+                    or wanted_cleanup_identity is not None
                     and stored_cleanup_identities[probe_idx] == wanted_cleanup_identity
-                ):
+                ) and allowed(msg, probe_idx):
                     return probe_idx
                 probe_idx += 1
             return None
@@ -1597,17 +1903,16 @@ class ReconcileMixin:
                     and self._content_has_externalized_placeholder_ref(msg_content)
                 ):
                     raw_identity = self._raw_externalized_placeholder_replay_identity(remaining_msg)
-                    raw_match_idx = find_raw_placeholder_match_index(raw_identity, probe_idx)
+                    raw_match_idx = find_raw_placeholder_match_index(remaining_msg, raw_identity, probe_idx)
                     if raw_match_idx is not None:
                         matched_message_ids.add(id(remaining_msg))
                         probe_idx = raw_match_idx + 1
                         continue
-                message_identity = self._message_replay_identity(remaining_msg)
                 if id(remaining_msg) in generated_surplus_skip_message_ids:
                     continue
-                surplus = local_surplus_skips.get(message_identity, 0)
+                surplus = local_surplus_skips.get(key := group(remaining_msg), 0)
                 if surplus > 0:
-                    local_surplus_skips[message_identity] = surplus - 1
+                    local_surplus_skips[key] = surplus - 1
                     continue
                 match_idx = find_message_match_index(remaining_msg, probe_idx)
                 if match_idx is None:
@@ -1623,14 +1928,14 @@ class ReconcileMixin:
             if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
                 raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
                 if placeholder_identity_counts.get(raw_identity, 0) > 1:
-                    match_idx = find_raw_placeholder_match_index(raw_identity, store_idx)
+                    match_idx = find_raw_placeholder_match_index(msg, raw_identity, store_idx)
                     if match_idx is not None:
                         ids_by_message_id[id(msg)] = candidates[match_idx]["store_id"]
                         store_idx = match_idx + 1
                 else:
                     # Prefer a later duplicate only when it does not orphan
                     # later active messages that still need monotonic mapping.
-                    first_match_idx = find_raw_placeholder_match_index(raw_identity, store_idx)
+                    first_match_idx = find_raw_placeholder_match_index(msg, raw_identity, store_idx)
                     if first_match_idx is not None:
                         baseline_suffix_ids = matched_remaining_message_ids(
                             msg_idx + 1,
@@ -1642,7 +1947,7 @@ class ReconcileMixin:
                     probe_idx = len(candidates) - 1
                     while first_match_idx is not None and probe_idx >= first_match_idx:
                         stored = candidates[probe_idx]
-                        if stored_raw_placeholder_identity(probe_idx) == raw_identity:
+                        if stored_raw_placeholder_identity(probe_idx) == raw_identity and allowed(msg, probe_idx):
                             candidate_suffix_ids = matched_remaining_message_ids(
                                 msg_idx + 1,
                                 probe_idx + 1,
@@ -1657,12 +1962,11 @@ class ReconcileMixin:
                         probe_idx -= 1
                 if id(msg) in ids_by_message_id:
                     continue
-            message_identity = self._message_replay_identity(msg)
             if id(msg) in generated_surplus_skip_message_ids:
                 continue
-            surplus = active_surplus_skips.get(message_identity, 0)
+            surplus = active_surplus_skips.get(key := group(msg), 0)
             if surplus > 0:
-                active_surplus_skips[message_identity] = surplus - 1
+                active_surplus_skips[key] = surplus - 1
                 continue
             match_idx = find_message_match_index(msg, store_idx)
             if match_idx is not None:

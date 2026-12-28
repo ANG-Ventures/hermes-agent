@@ -1,6 +1,7 @@
 """agent.process_env_files: sourced once at agent-process start, inherited by
 every child (t_45c11886 -- process-spawned gh must ride the profile's lane)."""
 
+import json
 import os
 import stat
 
@@ -150,3 +151,51 @@ def test_relative_configured_path_is_sourced_from_cwd(tmp_path, monkeypatch):
         or os.path.isabs(files[0])
     env = {"PATH": "/usr/bin:/bin"}
     assert pef.apply_process_env_files(_cfg("lane.sh"), env).get("PEF_REL") == (None, "ok")
+
+
+_CARD = {"HERMES_KANBAN_TASK": "t_1", "HERMES_KANBAN_OWNER_PID": "1", "HERMES_DELEGATED_CHILD_CONTEXT": "1"}
+
+
+@pytest.mark.parametrize("given", [_CARD, {}], ids=["below-a-card", "no-card"])
+@pytest.mark.parametrize("line", ["export {}=from-file", "unset {}"], ids=["export", "unset"])
+def test_a_sourced_file_never_changes_a_launch_only_name(tmp_path, monkeypatch, caplog, given, line):
+    """Which card and which home a process is comes from its launch: not from a sourced file, nor from a child's undo."""
+    given = {**given, "HERMES_HOME": str(tmp_path)}
+    names = sorted({*_CARD, "HERMES_HOME"})
+    text = "".join(line.format(name) + "\n" for name in names)
+    cfg = _cfg(_write(tmp_path / "lane.sh", text + "export PEF_ORDINARY=ok\n"))
+    monkeypatch.setenv("PEF_ORDINARY", "before")
+    for name in names:
+        monkeypatch.setenv(name, given.get(name, "x"))  # so that monkeypatch removes what the apply leaves
+        if name not in given:
+            monkeypatch.delenv(name)
+
+    def held(env):
+        return {name: env[name] for name in names if name in env}
+
+    with caplog.at_level("WARNING", logger="hermes_cli.env_loader"):
+        for _ in range(2):
+            assert set(pef.apply_process_env_files(cfg)) <= {"PEF_ORDINARY"}
+    assert held(os.environ) == given
+    assert os.environ["PEF_ORDINARY"] == "ok"
+    assert json.loads(os.environ[pef._INHERITED_ENV]) == {"PEF_ORDINARY": "before"}
+    ignored = names if line.startswith("export") else sorted(given)  # unsetting an absent name is no change
+    for name in names:
+        assert caplog.text.count(f"launch-only key {name} ") == (name in ignored)
+
+    child = pef.strip_overlay(dict(os.environ))
+    assert held(child) == given
+    assert child["PEF_ORDINARY"] == "before"
+
+
+def test_an_inherited_overlay_never_restores_a_launch_only_name(tmp_path, monkeypatch):
+    """An overlay record from a parent (one that still wrote such names) cannot change them in this process's children."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_1")
+    monkeypatch.setenv("HERMES_KANBAN_OWNER_PID", "1")
+    monkeypatch.setenv("PEF_ORDINARY", "ok")
+    monkeypatch.setenv(pef._INHERITED_ENV, json.dumps(
+        {"HERMES_KANBAN_TASK": "t_2", "HERMES_KANBAN_OWNER_PID": None, "PEF_ORDINARY": "before"}))
+    pef.apply_process_env_files({})
+    child = pef.strip_overlay(dict(os.environ))
+    assert (child["HERMES_KANBAN_TASK"], child["HERMES_KANBAN_OWNER_PID"]) == ("t_1", "1")
+    assert child["PEF_ORDINARY"] == "before"

@@ -34,6 +34,7 @@ import time
 from agent.managed_worker import encode_frame, outbox_dir, read_frame
 from gateway.session_contract import DetachedHoldWindow, SessionRef
 from gateway.session_persistence import authority_persistence
+from persistence.authority.admissions import claim_order
 from persistence.core.errors import AuthorityRefusal
 from persistence.workers.executions import UNVERIFIED_CHECK_OFFSETS_S
 
@@ -116,6 +117,8 @@ def _resume_row(persistence, admission):
                 and r.owner_epoch == admission.owner_epoch and r.generation == admission.generation]
     if not siblings:
         return row
+    if any(r['author_kind'] for r in siblings):  # the batch's own order: a moved row may precede an older one
+        siblings.sort(key=lambda r: claim_order(intent=r['intent'], author_kind=r['author_kind'], rank=r['rank'], seq=r['seq']))
     from gateway.session_queue_batch import compile_claim
     return dict(compile_claim(row, [row, *siblings]), batch_rows=siblings)
 

@@ -22,13 +22,12 @@ import tempfile
 import threading
 import time
 import socket
-from dataclasses import dataclass
-from dataclasses import field
+from dataclasses import dataclass, field
 from agent.deadline import poll_until
-from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
+from hermes_cli.kanban_slow_write import TimedConnection, TxnClock
+from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing, is_busy_error
 from pathlib import Path
-from typing import Any
-from typing import Optional
+from typing import Any, Optional
 
 # ---------------------------------------------------------------------------
 # Connection helpers
@@ -94,9 +93,8 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
         _refuse_archived_tombstone(path)
     conn = connect_tracked(
         path,
-        connect_fn=sqlite3.connect,
-        isolation_level=None,
-        timeout=busy_timeout_ms / 1000.0,
+        connect_fn=sqlite3.connect, factory=TimedConnection,
+        isolation_level=None, timeout=busy_timeout_ms / 1000.0,
     )
     try:
         # The (dev, ino) of the file this connection has OPEN, for board_for_conn: the path can be
@@ -245,16 +243,14 @@ def _cross_process_init_lock(path: Path):
 
 
 @contextlib.contextmanager
-def _dispatch_tick_lock(db_path: Path):
-    """Non-blocking single-writer guard around one dispatcher tick; yields
-    ``True`` if this process holds the board's ``.dispatch.lock``, else
-    ``False`` (caller skips the tick).
+def _dispatch_tick_lock(db_path: Path, who: str = ""):
+    """One non-blocking try at the board's ``.dispatch.lock``, the single-writer
+    guard around a dispatcher tick; yields ``True`` if this process holds it.
+    ``who`` names a holder other than a tick in the stamp. A caller that waits
+    polls this (``kanban_dispatch_turn.tick_lock`` for the tick).
 
-    Two dispatchers (e.g. an orphan gateway escaping its service cgroup) both
-    pass ``busy_timeout`` and race on WAL frames — the root cause of
-    multi-writer corruption; this is defense-in-depth behind
-    ``_guard_supervised_gateway_conflict``. Non-blocking on purpose: the
-    gateway's async watcher must never stall; the loser retries next interval.
+    Two dispatchers both pass ``busy_timeout`` and race on WAL frames — the
+    root cause of multi-writer corruption.
     Without ``fcntl``/``msvcrt`` it degrades to a no-op (yields ``True``).
 
     Motivation (issue #35240): a ``hermes gateway run --replace`` / ``gateway restart`` invoked from a shell
@@ -282,8 +278,8 @@ def _dispatch_tick_lock(db_path: Path):
     state = None
     try:
         if acquired and handle is not None:
-            _stamp_tick_lock(handle)
-            state = _HeldTickLock(handle)
+            _stamp_tick_lock(handle, who)
+            state = _HeldTickLock(handle, who)
             _HELD_TICK_LOCKS[str(lock_path)] = state
         yield acquired
     finally:
@@ -310,14 +306,14 @@ def _tick_lock_path(db_path: Path) -> Path:
     return db_path.with_name(db_path.name + ".dispatch.lock")
 
 
-def _stamp_tick_lock(handle) -> None:
+def _stamp_tick_lock(handle, who: str = "") -> None:
     try:
         # Keep byte zero for msvcrt; never replace/unlink a lock inode.
         handle.truncate(1)
         handle.write(_kb.json.dumps({
             "pid": _kb.os.getpid(),
             "monotonic": time.monotonic(),
-            "acquire_site": "hermes_cli.kanban_db:_dispatch_tick_lock",
+            "acquire_site": "hermes_cli.kanban_db:_dispatch_tick_lock" + (f" ({who})" if who else ""),
         }).encode("utf-8"))
         handle.flush()
     except OSError:
@@ -328,8 +324,8 @@ class _HeldTickLock:
     """The open lock file of a tick lock THIS process acquired; ``held`` is False while a
     :class:`TickLockWindow` has handed it back."""
 
-    def __init__(self, handle):
-        self.handle = handle
+    def __init__(self, handle, who: str = ""):
+        self.handle, self.who = handle, who
         self.held = True
 
 
@@ -399,7 +395,7 @@ class TickLockWindow:
     def hold(self) -> bool:
         """Take the lock back, waiting as long as it takes: every holder now keeps it only for decisions.
         True when it was handed back, i.e. the board may have moved since this tick last read it."""
-        if not self.released:
+        if self._state is None or not self.released:
             return False
         start = self._clock()
         warn_at = start + self.WARN_EVERY_S
@@ -416,7 +412,7 @@ class TickLockWindow:
                 warn_at = now + self.WARN_EVERY_S
             time.sleep(self.POLL_S)
         self._state.held = True
-        _stamp_tick_lock(self._state.handle)
+        _stamp_tick_lock(self._state.handle, self._state.who)
         now = self._clock()
         self._unlocked_s += now - self._released_since
         self._held_since, self._released_since = now, None
@@ -1276,7 +1272,7 @@ def _refuse_archived_tombstone(path: Path) -> None:
             raw = json.loads(tombstone.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return
-        if isinstance(raw, dict) and raw.get("archived"):
+        if isinstance(raw, dict) and _kb.board_archived(path.parent.name, raw):
             raise ValueError(
                 f"kanban board {path.parent.name!r} is archived; "
                 "refusing to recreate its database"
@@ -1314,7 +1310,7 @@ def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
     if not slug or slug == _kb.DEFAULT_BOARD:
         return
     meta = _kb.read_board_metadata(slug)
-    if meta.get("archived"):
+    if _kb.board_archived(slug, meta):
         raise ValueError(f"kanban board {slug!r} is archived; refusing to recreate its database")
     if not _kb.board_metadata_path(slug).exists():
         raise ValueError(f"kanban board {slug!r} does not exist; create it with `hermes kanban boards create {slug}`")
@@ -1382,6 +1378,8 @@ def connect(
             return _kb._connect_delegated_child(path)
         return _connect_readonly(path)
     _kb._assert_live_board_write_allowed(path)
+    from hermes_cli.kanban_coordinator import refuse_if_away
+    refuse_if_away(path)  # the board moved to another computer: this file is a stale copy (t_5eb5b001)
     _kb._refuse_noncanonical_board_path(path)  # before the mkdir (t_1462ab0d)
     if kanban_path_is_fenced(path):
         # Reads must not enter schema/backfill write transactions. Never create a
@@ -1633,7 +1631,7 @@ _LATER_TASK_COLUMNS = (
     ("signature", "signature TEXT"),
 )
 _NOTIFY_SUB_COLUMNS = (
-    ("last_ping_event_id", "last_ping_event_id INTEGER NOT NULL DEFAULT 0"),
+    ("last_ping_event_id", "last_ping_event_id INTEGER NOT NULL DEFAULT 0"), ("open_claim", "open_claim TEXT"),
     ("notifier_profile", "notifier_profile TEXT"),
     ("delivery_mode", "delivery_mode TEXT NOT NULL DEFAULT 'notify'"),
     ("chat_type", "chat_type TEXT"),
@@ -1817,7 +1815,6 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         for name, ddl in _TASK_RUN_COLUMNS:
             if name not in run_cols:
                 _add_column_if_missing(conn, "task_runs", name, ddl)
-        _backfill_legacy_inflight_runs(conn)
 
     # One-shot event-kind rename: old names still worked but were awkward on
     # the wire. Fires once per DB — after the UPDATE no rows match.
@@ -1869,6 +1866,7 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     _rebuild_drifted_tables(conn)
     # After the rebuild: a rebuilt kanban_notify_subs drops extra indexes.
     _kb._ensure_single_waker_index(conn)
+    _settle_open_runs(conn)   # after the rebuild too: it renumbers the runs and drops their indexes
     # Per-tick reads (t_f6296902): spawned events of the last 24 h, open runs on closed cards and
     # rate-limited closes. After the rebuild, which drops a table's indexes, and only over columns
     # a legacy table actually has (same reason as the ``tasks`` indexes above).
@@ -1952,59 +1950,57 @@ def backfill_workspace_of(conn: sqlite3.Connection) -> int:
     return n
 
 
+def _settle_open_runs(conn: sqlite3.Connection) -> None:
+    if _table_exists(conn, "task_runs"):   # not on a partial board
+        from hermes_cli import kanban_records_schema as _krs
+        _krs.end_finished_runs(conn)
+        _backfill_legacy_inflight_runs(conn)
+        _krs.enforce_one_open_run(conn, _kb._stamp_no_worker_class)
+
+
 def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:
     """One-shot backfill: tasks 'running' before runs existed carried
     claim_lock / claim_expires / worker_pid on the task row; synthesize a
     matching task_runs row so end-run / heartbeat have something to write.
-    write_txn serializes against concurrent dispatchers, and the per-row
-    UPDATE uses ``current_run_id IS NULL`` as a CAS guard so a racing claim
-    can't produce an orphaned row."""
+    write_txn serializes against concurrent dispatchers."""
     with write_txn(conn, allow_nested=True):
         inflight = conn.execute(
-            "SELECT id, assignee, claim_lock, claim_expires, worker_pid, "
+            "SELECT id, assignee, claim_lock, claim_expires, worker_pid, worker_started_at, "
             "       max_runtime_seconds, last_heartbeat_at, started_at "
             "FROM tasks "
             "WHERE status = 'running' AND current_run_id IS NULL"
         ).fetchall()
         for row in inflight:
+            unlinked = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND ended_at IS NULL",
+                                    (row["id"],)).fetchone()[0]
+            if unlinked is not None:   # a second open run is refused: the card gets its pointer back
+                conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (unlinked, row["id"]))
+                continue
             started = row["started_at"] or int(time.time())
             cur = conn.execute(
                 """
                 INSERT INTO task_runs (
                     task_id, profile, status,
-                    claim_lock, claim_expires, worker_pid,
+                    claim_lock, claim_expires, worker_pid, worker_started_at,
                     max_runtime_seconds, last_heartbeat_at,
                     started_at
-                ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row["id"], row["assignee"], row["claim_lock"],
-                    row["claim_expires"], row["worker_pid"],
+                    row["claim_expires"], row["worker_pid"], row["worker_started_at"],
                     row["max_runtime_seconds"], row["last_heartbeat_at"],
                     started,
                 ),
             )
-            # CAS: only install the pointer if nothing claimed the task
-            # since our SELECT (belt-and-suspenders under write_txn). On
-            # failure mark the orphan run row reclaimed so it doesn't
-            # look in-flight.
-            upd = conn.execute(
-                "UPDATE tasks SET current_run_id = ? "
-                "WHERE id = ? AND current_run_id IS NULL",
-                (cur.lastrowid, row["id"]),
-            )
-            if upd.rowcount != 1:
-                conn.execute(
-                    "UPDATE task_runs SET status = 'reclaimed', "
-                    "    outcome = 'reclaimed', ended_at = ? "
-                    "WHERE id = ?",
-                    (int(time.time()), cur.lastrowid),
-                )
+            conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (cur.lastrowid, row["id"]))
 
 # Legacy DBs used a ``TEXT PRIMARY KEY`` id (nullable ``TEXT last_event_id``
 # for ``kanban_notify_subs``); the additive migrations can't change a column
 # type, so drift requires a rebuild. Each entry pairs the canonical CREATE
-# TABLE with the indexes DROP TABLE takes down with it.
+# TABLE with the indexes DROP TABLE takes down with it. ``idx_runs_one_open`` and the claim
+# triggers of ``task_runs`` are not listed: ``enforce_one_open_run`` puts them back after the
+# rebuild, because a board with two open runs for one card must open without the index.
 # ``test_rebuilt_schema_matches_fresh`` guards this against SCHEMA_SQL drift.
 # The current schema uses ``INTEGER PRIMARY KEY AUTOINCREMENT`` / ``INTEGER NOT NULL DEFAULT 0``. ``CREATE
 # TABLE IF NOT EXISTS`` skips existing tables regardless of schema and ``_add_column_if_missing`` only adds
@@ -2058,7 +2054,7 @@ _REBUILD_SPECS = {
         " delivery_metadata TEXT, created_at INTEGER NOT NULL,"
         " last_event_id INTEGER NOT NULL DEFAULT 0,"
         " last_ping_event_id INTEGER NOT NULL DEFAULT 0,"
-        " conversation_id TEXT,"
+        " conversation_id TEXT, open_claim TEXT,"
         " PRIMARY KEY (task_id, platform, chat_id, thread_id))",
         ("CREATE INDEX idx_notify_task ON kanban_notify_subs(task_id)",),
     ),
@@ -2169,20 +2165,13 @@ _BUSY_RETRY_MIN_S = 0.020  # 20ms
 _BUSY_RETRY_MAX_S = 0.150  # 150ms
 
 
-def _is_busy_error(exc: BaseException) -> bool:
-    return isinstance(exc, sqlite3.OperationalError) and (
-        "database is locked" in str(exc).lower()
-        or "database is busy" in str(exc).lower()
-    )
-
-
 def _execute_boundary_with_retry(conn: sqlite3.Connection, sql: str) -> None:
     for attempt in range(_BUSY_MAX_RETRIES + 1):
         try:
             conn.execute(sql)
             return
         except sqlite3.OperationalError as exc:
-            if not _is_busy_error(exc) or attempt == _BUSY_MAX_RETRIES:
+            if not is_busy_error(exc) or attempt == _BUSY_MAX_RETRIES:
                 raise
             time.sleep(random.uniform(_BUSY_RETRY_MIN_S, _BUSY_RETRY_MAX_S))
 
@@ -2272,6 +2261,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     since those side effects would fire while the outer txn can still roll back.
     """
     from hermes_cli.kanban_linear_checkpoint import name_refusal
+    from hermes_cli.kanban_lock_time import commit
 
     _kb._assert_not_delegated_child_mutation(_main_db_file(conn))
     if getattr(conn, "in_transaction", False):
@@ -2298,40 +2288,45 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
             conn.execute(f"RELEASE {savepoint}")
         return
 
-    _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
-    _post_commit_open(conn)
+    clock = TxnClock(conn)
     try:
-        _kb._recheck_pending_operator_gate(conn)
-        guarded_before = _kb._recheck_pending_home_session(conn)
-        yield conn
-        if guarded_before is not None:
-            _kb._record_pending_foreign_action(conn, guarded_before)
-    except Exception as exc:
-        # SQLite may already have auto-rolled-back (EIO, contention, corruption);
-        # don't let this secondary failure shadow the real one.
-        with contextlib.suppress(sqlite3.OperationalError):
-            conn.execute("ROLLBACK")
-        _post_commit_drop(conn)
-        name_refusal(conn, exc)
-        raise
-    else:
+        with clock:
+            _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
         try:
-            _execute_boundary_with_retry(conn, "COMMIT")
-        except Exception:
-            # COMMIT exhausted retries with the txn still open; roll back so the
-            # connection isn't poisoned for the next BEGIN IMMEDIATE.
+            _post_commit_open(conn)
+            _kb._recheck_pending_operator_gate(conn)
+            guarded_before = _kb._recheck_pending_home_session(conn)
+            yield conn
+            if guarded_before is not None:
+                _kb._record_pending_foreign_action(conn, guarded_before)
+        except BaseException as exc:    # a Ctrl-C too: the next write on this connection needs it closed
+            # SQLite may already have auto-rolled-back (EIO, contention, corruption): that must not hide the real error.
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("ROLLBACK")
+            clock.ended()
             _post_commit_drop(conn)
+            name_refusal(conn, exc)
             raise
-        _post_commit_run(conn)
-        # Post-commit torn-extend check — raise now rather than silently corrupt.
-        _check_file_length_invariant(conn)
-        # Cross-board home index (t_11f2cf60): mirror the cards this commit
-        # (or any earlier event-writing commit on this board) touched, from
-        # the committed rows. Every guarded mutator and every execution-lane
-        # writer commits here. Best-effort, never raises.
-        _kb._sync_home_index(conn)
+        else:
+            try:
+                commit(conn, clock)
+            except BaseException:
+                # COMMIT exhausted retries or a Ctrl-C came first, with the txn still open; roll back so the next
+                # BEGIN IMMEDIATE can run.
+                with contextlib.suppress(sqlite3.OperationalError):
+                    conn.execute("ROLLBACK")
+                clock.ended()
+                _post_commit_drop(conn)
+                raise
+            clock.ended()
+            _post_commit_run(conn)
+            # Post-commit torn-extend check — raise now rather than silently corrupt.
+            _check_file_length_invariant(conn)
+            # Cross-board home index (t_11f2cf60): mirror the cards this board's commits touched, from the committed
+            # rows. Every guarded mutator and execution-lane writer commits here. Best-effort, never raises.
+            _kb._sync_home_index(conn)
+    finally:
+        clock.detach()      # a KeyboardInterrupt can come between the branches above
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.

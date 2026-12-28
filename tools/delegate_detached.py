@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from hermes_cli._startup_fast import project_root_str
 from tools import macos_spawn
 
 logger = logging.getLogger(__name__)
@@ -36,7 +37,7 @@ SCHEMA_VERSION = 1  # spec.json / heartbeat.json / result.json protocol between 
 HEARTBEAT_SECONDS = 10.0
 SIGKILL_GRACE_SECONDS = 30.0
 POLL_SECONDS = 1.0
-_RUNTIME_ROOT = Path(__file__).resolve().parent.parent
+_RUNTIME_ROOT = Path(project_root_str())
 WORKER_BOOT_MARKER = "_HERMES_DETACHED_WORKER_BOOT"  # set by spawn_child, consumed by _boot_dependencies
 
 
@@ -594,10 +595,21 @@ def bind_parent_store(parent: Any, store: Any) -> None:
     setattr(parent, "persistence", store)
 
 
-def _acquire_session_db():
+def _acquire_session_db(attempt_id: Optional[str] = None, route: Optional[dict[str, Any]] = None):
+    """The store a unit's children write: the profile's, or the attempt's own under ``delegation.unit_store: own``.
+    Only the kanban runner names its attempt: a detached or recovered unit has no card whose end imports the file."""
+    from agent.subagents.config import _get_unit_store  # health: allow PLC0415 -- a detached child imports this module before its dependencies are activated
+
     try:
         from persistence_assembly import open_persistence, profile_scope
 
+        if attempt_id and _get_unit_store() == "own":
+            from tools.delegation_unit_store import open_unit_store  # health: allow PLC0415 -- as above
+
+            try:
+                return open_unit_store(attempt_id, (route or {}).get("parent_session_id"))
+            except Exception:
+                logger.warning("delegation unit %s: own store unavailable; using the profile's", attempt_id, exc_info=True)
         return open_persistence(profile_scope(), eager=True)
     except Exception:
         logger.warning("detached delegation: session store unavailable; child transcripts will not persist",
@@ -844,6 +856,7 @@ def _child_main(job_dir: Path, *, code_moved: Optional[str] = None) -> int:
         GatewayStartupMixin._register_config_hooks(
             "shell-hook/webhook registration failed in detached delegation child", level=logging.WARNING)
         heartbeat.set_phase("agent")
+        from agent.subagents.auth_lock_retry import with_auth_lock_retry  # health: allow PLC0415 -- third-party deps boot first
         from hermes_cli.config import load_config
         from gateway.run import _resolve_runtime_agent_kwargs, _resolve_runtime_agent_kwargs_for_provider
 
@@ -851,8 +864,9 @@ def _child_main(job_dir: Path, *, code_moved: Optional[str] = None) -> int:
         continuation = spec.get("continuation")
         runner, _interrupt, parent = build_parent_and_runner(
             record, continuation, (load_config() or {}).get("delegation") or {},
-            resolve_default=_resolve_runtime_agent_kwargs,
-            resolve_for_provider=_resolve_runtime_agent_kwargs_for_provider,
+            resolve_default=lambda: with_auth_lock_retry(_resolve_runtime_agent_kwargs),
+            resolve_for_provider=lambda provider, **kw: with_auth_lock_retry(
+                lambda: _resolve_runtime_agent_kwargs_for_provider(provider, **kw)),
             source="gateway_recovery" if continuation else "gateway_detached",
         )
         parent_box["parent"] = parent
@@ -900,10 +914,19 @@ def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tools.delegate_detached")
     parser.add_argument("--job", required=True)
     args = parser.parse_args(argv)
+    job_dir = Path(args.job)
+    boot_env = dict(os.environ)  # a restarted unit boots its dependencies again: the marker is still in here
     _boot_dependencies()
+    # health: allow PLC0415 -- the agent package loads jiter: not before the dependency boot
+    from agent.execution import enter_process_from_env
     from tools.delegation_code_pin import pin_code
 
-    return _child_main(Path(args.job), code_moved=pin_code())
+    code_moved = pin_code(
+        restart_env=boot_env,
+        # A new phase is progress to the gateway's stall monitor, which sees nothing else while a unit loads.
+        on_restart=lambda number: _Heartbeat(job_dir).set_phase(f"code restart {number}"))
+    enter_process_from_env("delegation_unit")  # after the pin: it loads the CLI, which enters
+    return _child_main(job_dir, code_moved=code_moved)
 
 
 if __name__ == "__main__":

@@ -239,7 +239,7 @@ async def test_model_reset_db_commit_survives_json_mirror_failure(
     )
     db = open_persistence(profile_scope(home=tmp_path))
     sessions_dir = tmp_path / "gateway-sessions"
-    store = SessionStore(sessions_dir, GatewayConfig())
+    store = SessionStore(sessions_dir, GatewayConfig(write_sessions_json=True))
     # ``store._db = x`` pins this store to one storage handle.
     store._db = db
     runner = _make_runner()
@@ -299,7 +299,7 @@ async def test_model_reset_db_failure_rolls_back_memory_and_reports_failure(
     )
     db = open_persistence(profile_scope(home=tmp_path))
     sessions_dir = tmp_path / "gateway-sessions"
-    store = SessionStore(sessions_dir, GatewayConfig())
+    store = SessionStore(sessions_dir, GatewayConfig(write_sessions_json=True))
     # ``store._db = x`` pins this store to one storage handle.
     store._db = db
     runner = _make_runner()

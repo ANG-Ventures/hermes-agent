@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import logging
+import os
 from pathlib import Path
 import sys
 import threading
@@ -468,6 +469,95 @@ def _stop_spawning_managed(authority, workers, reason):
         stops[sid] = generation
         stopped += 1
     return stopped
+
+
+def note_stop(authority, session_id, generation, cause):
+    """``records.turn_facts``: why this running turn is being stopped, called on the owner loop before the interrupt
+    goes out. The first cause of a turn wins. Nothing waits for the write, so a busy store never holds up a Stop."""
+    from gateway.session_viewer_close import CLIENT_GONE
+    live = getattr(authority, 'sessions', {}).get(session_id)
+    if live is None or not _first_stop(authority, live, generation):
+        return
+    if live.event_stream.execution.get('admission_id') in getattr(authority, 'client_gone_turns', ()):
+        cause = CLIENT_GONE  # the Stop ``_stop_client_gone`` sends in the absent person's place
+    live.stop_cause = (generation, cause)
+    _store_stops(authority, [(session_id, generation)], cause)
+
+
+def note_running_stop(runner, cause, stopped):
+    """``note_stop`` for the active profile's executing turns whose ``LiveSession`` *stopped* picks, for a caller that
+    interrupts the agent itself. A chat on the in-process queue has none."""
+    from gateway.session_authorities import active_authority
+    from gateway.session_runtime_workers import executing_sessions
+    authority = active_authority(runner)
+    for session_id, live, generation in list(executing_sessions(authority)):
+        if stopped(live):
+            note_stop(authority, session_id, generation, cause)
+
+
+def note_turn_timeout(runner):
+    """The turn this task executes was cut for inactivity."""
+    from gateway.session_ingress import executing_session
+    executing = executing_session.get()
+    note_running_stop(runner, 'timeout', lambda live: live is executing)
+
+
+def note_drain_stops(runner):
+    """The drain ran out: ``restart`` and this restart's id on every turn it cuts, one transaction per profile."""
+    from gateway.session_runtime_workers import executing_sessions
+    for authority in _authorities(runner):
+        cut = []
+        for session_id, live, generation in list(executing_sessions(authority)):
+            if _first_stop(authority, live, generation) and not _outlives_stop(authority, session_id, live, generation):
+                live.stop_cause = (generation, 'restart')
+                cut.append((session_id, generation))
+        if cut:
+            _store_stops(authority, cut, 'restart', _own_restart_id)
+
+
+def _first_stop(authority, live, generation):
+    """No cause is noted for this turn yet, and it has not returned its result (nothing is left to stop)."""
+    return ((getattr(live, 'stop_cause', None) or (None,))[0] != generation
+            and live.event_stream.execution.get('admission_id') not in authority.pending_results)
+
+
+def _outlives_stop(authority, session_id, live, generation):
+    """``stop_authority_turns`` hands this turn's detached worker to the next owner instead of stopping it."""
+    worker = getattr(authority, '_managed_workers', {}).get(session_id)
+    return (generation == getattr(live, 'handed_off_generation', None)
+            or session_id in getattr(authority, '_managed_reattaching', {})
+            or (worker is not None and worker.detachable and not worker.stop.is_set()))
+
+
+def _own_restart_id():
+    """The id this life's exit record will carry (``lifecycle_ledger.mark_exited``), or None."""
+    from gateway.fork_ext.unclean_restart_notice import shutdown_restart_id
+    from gateway.lifecycle_ledger import _read_json, get_lifecycle_sentinel_path
+    try:
+        sentinel = _read_json(get_lifecycle_sentinel_path()) or {}
+        return shutdown_restart_id(sentinel, None) if sentinel.get('pid') == os.getpid() else None
+    except Exception:
+        logger.debug('Restart identity lookup failed', exc_info=True)
+        return None
+
+
+def _store_stops(authority, turns, cause, restart_id=lambda: None):
+    """Write the causes in a daemon thread: neither a full worker pool nor process exit waits for a stuck store."""
+    from agent.memory_provider import spawn_context_thread
+    from gateway.session_persistence import authority_persistence
+    from gateway.session_results import turn_facts_mode
+
+    def write():
+        try:
+            store = authority_persistence(authority)
+            if turn_facts_mode(store) != 'off':
+                store.turn_facts.stop_running(turns=turns, cause=cause, restart_id=restart_id())
+        except Exception:  # health: allow BLE001 -- a turn stops with or without its record
+            logger.warning('Stop cause %s of %d turn(s) not stored', cause, len(turns), exc_info=True)
+    try:
+        spawn_context_thread(write, name='turn-stop-cause').start()
+    except RuntimeError:  # no thread to be had: the Stop still goes out
+        logger.warning('Stop cause %s of %d turn(s) not stored', cause, len(turns), exc_info=True)
 
 
 def stop_managed_turns(runner, reason=None):

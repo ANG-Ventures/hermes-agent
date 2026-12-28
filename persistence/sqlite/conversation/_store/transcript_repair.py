@@ -6,7 +6,7 @@ import hashlib
 import sqlite3
 from typing import Any, Callable, Mapping
 from session_rules.turns import (
-    ABSORBED_MESSAGE_UIDS, MESSAGE_UID, ORIGIN, TOOL_CALL_UIDS, TYPED_ASK, _DB_PERSISTED_MARKER, message_uid_or_none, is_content_blank,
+    ABSORBED_MESSAGE_UIDS, MERGED_TURN_PREFIX, MESSAGE_UID, ORIGIN, TOOL_CALL_UIDS, TYPED_ASK, _DB_PERSISTED_MARKER, message_uid_or_none, is_content_blank,
 )
 from persistence.sqlite.conversation._store.sql_common import _id_chunks, _placeholders
 from persistence.sqlite.conversation._store.identity import _fill_missing_tool_call_uids, _restore_row_identity, _uid_list
@@ -276,7 +276,7 @@ def resolve_and_repair_transcript_batch(
                     # "unknown", not NULL.
                     serialized = {**serialized, "token_count": target_row["token_count"]}
                 if any(target_row[column] != serialized[column] for column in _OWNED_COLUMNS):
-                    _rewrite_row(conn, session_id, target_row, serialized)
+                    _rewrite_row(conn, session_id, target_row, serialized, joined=MERGED_TURN_PREFIX in msg)
                     wrote = True
                 hand_back = True
         elif role == "assistant" and is_content_blank(decode_content_fn(target_row["content"])):
@@ -322,8 +322,11 @@ def _rewrite_row(
     session_id: str,
     target_row: Mapping[str, Any],
     serialized: Mapping[str, Any],
+    *,
+    joined: bool = False,
 ) -> None:
-    """Rewrite one durable payload whose digest matched the live dict's last committed version."""
+    """Rewrite one durable payload whose digest matched the live dict's last committed version. ``joined``: the live
+    dict holds another user row's text, which a row without a uid leaves no other trace of."""
     old_identity = target_row["display_identity"]
     old_peer_ids = [
         int(row["id"])
@@ -341,7 +344,7 @@ def _rewrite_row(
     values = [serialized[column] for column in _OWNED_COLUMNS]
     if target_row["role"] == "tool" and target_row["content"] != serialized["content"]:
         assignments += ", api_content = NULL"  # replay would send the old bytes instead of the rewrite
-    if not set(_uid_list(serialized["absorbed_message_uids"])) <= set(_uid_list(target_row["absorbed_message_uids"])):
+    if joined or not set(_uid_list(serialized["absorbed_message_uids"])) <= set(_uid_list(target_row["absorbed_message_uids"])):
         # The rewrite folded another message in, so the live dict's origin (none, when the two differ) is the true one.
         assignments += ", origin = ?"
         values.append(serialized[ORIGIN])

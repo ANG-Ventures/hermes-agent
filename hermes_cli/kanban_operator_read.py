@@ -7,7 +7,7 @@ them.
 
 :func:`refusal` refuses a create body that carries neither (or both) of
 
-    operator-read: required
+    operator-read: required            (with or without `` -- <why>``; FORMS says what each holds)
     operator-read: not-needed -- <reason>
 
 when the caller holds the operator token, names no minter (``--created-by`` left at ``user``), is not a worker or
@@ -23,6 +23,9 @@ from typing import Optional
 # 72a7ee9fbdd033a1806b65137011bb4ed46462e1 (t_90d8166f): the marker counts ANYWHERE in the body unless a backtick or
 # a quote (' " and the curly forms) sits directly before it. The approver, the lander and the handback hold read it.
 REQUIRED_RE = re.compile(r"(?i)(?<![`'\"\u2018\u2019\u201c\u201d])operator-read:\s*required\b")
+# hermes-home scripts/lib/operator_read.py NAMED, copied verbatim (hermes-home#20550, t_79b50dbb): the line with a
+# reason holds the PR whatever paths it changes, in every repo; the bare line holds only kept-class paths.
+NAMED_RE = re.compile(REQUIRED_RE.pattern + r"[ \t]*(?:--|\u2014)[^\n]*[^\W_]")
 # Same placement rule as REQUIRED_RE (t_f231642e). Safe because REQUIRED_RE equals FLAG: whenever the approver sees
 # `required`, this check sees it too and refuses "carries both", so a not-needed match can never let a body through
 # that the approver holds. The quote guard keeps a quoted example from passing as the declaration.
@@ -32,7 +35,10 @@ NOT_NEEDED_RE = re.compile(
 _REASON_CHAR_RE = re.compile(r"[^\W_]")
 # The refusal message's own placeholder, pasted as is, is not a reason either.
 PLACEHOLDER = "<reason>"
-FORMS = "'operator-read: required' or 'operator-read: not-needed -- <reason>'"
+# What each form does is hermes-home's landing rule (scripts/lib/merge_policy.py operator_needed); this text only names it.
+FORMS = ("'operator-read: required -- <why>' (holds any PR of the card), "
+         "'operator-read: required' (holds only a PR that changes a kept path, every PR while auto-approve is paused) or "
+         "'operator-read: not-needed -- <reason>' (adds no hold; a kept path still waits for the operator)")
 
 
 def _is_reason(text: str) -> bool:

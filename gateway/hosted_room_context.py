@@ -93,11 +93,13 @@ def scheduled_post_kind(actor: Mapping[str, Any] | None) -> str | None:
 
 def post_scheduled_message(
     store: Persistence, *, placement: HostedPlacement, room_id: Any, job_id: str, job_name: str, run_key: str,
-    text: str, notice: bool = False, now: float | None = None,
+    text: str, notice: bool = False, instructions: str = "", now: float | None = None,
 ) -> dict[str, Any]:
     """Append one cron output to a room. Idempotent per ``run_key``: a retried delivery of the same run
-    returns the original event instead of posting twice."""
-    from gateway.hosted_room_discussion import MAX_USER_TEXT_BYTES, validate_user_payload
+    returns the original event instead of posting twice. ``instructions``: what the job was told, kept beside
+    the text of a post that @mentions somebody and shown only in member prompts."""
+    from gateway.hosted_room_discussion import (
+        _MENTION_RE, MAX_JOB_INSTRUCTIONS_BYTES, MAX_USER_TEXT_BYTES, _truncate_utf8_text, validate_user_payload)
 
     state = _local_authority(store, placement, room_id)
     digest = hashlib.sha256("\0".join((str(state["room_id"]), job_id, run_key, str(notice))).encode()).hexdigest()
@@ -105,6 +107,9 @@ def post_scheduled_message(
     if len(text.encode("utf-8")) > MAX_USER_TEXT_BYTES:
         text = text.encode("utf-8")[:MAX_USER_TEXT_BYTES - len(suffix.encode())].decode("utf-8", "ignore") + suffix
     payload = validate_user_payload({"text": text, "thread_id": f"cron-{digest[:24]}"})
+    if instructions and not notice and _MENTION_RE.search(text):
+        payload["job_instructions"] = _truncate_utf8_text(
+            instructions, max_bytes=MAX_JOB_INSTRUCTIONS_BYTES, suffix="\n[Instructions truncated to fit the room.]")
     prefix = SCHEDULED_NOTICE_PREFIX if notice else SCHEDULED_POST_PREFIX
     job_label = re.sub(r"[^A-Za-z0-9._:-]", "-", job_id)[: hosted_rooms.MAX_ACTOR_ID_CHARS - len(prefix)] or "job"
     actor = {"kind": "user", "id": f"{prefix}{job_label}",

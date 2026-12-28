@@ -24,6 +24,9 @@ import shlex
 import subprocess
 from typing import Callable, Dict, List, Mapping, MutableMapping, Optional, Tuple
 
+from agent import execution
+from hermes_cli import kanban_workspaces as _kws
+from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_worker_pool import PLACED_EVENT, PoolHost, _ssh_argv, identity_args, worker_guarded  # noqa: F401
 from hermes_cli.kanban_workspace_policy import WorkspaceUnavailable
 
@@ -312,8 +315,7 @@ def _run_ident_probe(profile: str, workspace: str, env: Mapping[str, str], *, wi
     if without_profile_git:
         argv.append("--without-profile-git")
     child_env = dict(env)
-    # The code that decides is the code that probes: pin the child to this dispatcher's tree.
-    child_env["PYTHONPATH"] = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    child_env["PYTHONPATH"] = project_root_str()  # the code that decides is the code that probes
     try:
         proc = runner(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
                       timeout=_IDENT_PROBE_TIMEOUT_SECONDS, stdin=subprocess.DEVNULL, env=child_env,
@@ -691,7 +693,7 @@ CARRY_TICK_SCAN_SECONDS = 5.0
 # CARRY_TIMEOUT_SECONDS): long enough for any tree under the caps, so a big one does not fail the spawn.
 CARRY_SPAWN_WALK_SECONDS = 30.0
 CARRY_WAIT_FORGET_SECONDS = 900
-CARRIED_EVENT = "workspace_carried"
+CARRIED_EVENT = _kws.CARRIED_EVENT
 # portable() bind rule of a carried card: once carried, every later run binds to the host holding the copy
 # (custody, independent of placement.continuation); the Studio original is never run against or carried again.
 CARRY_BIND_RULE = "workspace_carry"
@@ -720,31 +722,23 @@ def carry_path_safe(path: Optional[str]) -> bool:
 
 
 def carried_host(conn, task_id: str, workspace_path: Optional[str]) -> Optional[str]:
-    """The pool host holding this card's carried workspace, or None. The newest carry event counts, and only while
-    the card still points at that workspace (an operator who re-pointed it has moved it on)."""
-    row = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind=? ORDER BY id DESC LIMIT 1",
-                       (task_id, CARRIED_EVENT)).fetchone()
-    if row is None:
+    """The pool host holding this card's carried workspace, or None. Records that cannot be read name a host no pool
+    has, so the card waits (``kanban_workspaces.read``)."""
+    if workspace_path is None:
         return None
-    try:
-        doc = json.loads(row[0] or "{}")
-    except (TypeError, ValueError):
-        return None
-    host = doc.get("host")
-    # Either spelling the carry recorded counts: the stored path at carry time and the path the claim then
-    # persisted (Prism 34bd0265a601: the persisted one is what the row holds on every later run).
-    if not isinstance(host, str) or not host or workspace_path is None \
-            or workspace_path not in (doc.get("workspace"), doc.get("path")):
-        return None
-    return host.lower()
+    path = workspace_path
+    return _kws.read(conn, task_id, "carried_host", old=lambda: _kws.carried_host_by_event(conn, task_id, path),
+                     new=lambda: _kws.carried_to(conn, task_id, path), unreadable=_kws.UNREADABLE_HOST)
 
 
 def carried_ids(conn, task_ids) -> set:
-    """The subset of ``task_ids`` with any carry event (one query; :func:`carried_host` decides custody)."""
+    """The ``task_ids`` that may have been carried (one query; :func:`carried_host` decides custody)."""
     ids = [t for t in task_ids if t]
     if not ids:
         return set()
     marks = ",".join("?" * len(ids))
+    if _kws.record_switch.mode(_kws.NAME) == "on":
+        return set(ids)   # an event that is gone must not hide a row
     return {r[0] for r in conn.execute(f"SELECT DISTINCT task_id FROM task_events WHERE kind=? AND task_id IN ({marks})",
                                        (CARRIED_EVENT, *ids))}
 
@@ -758,16 +752,9 @@ def carry_path_shared(conn, task_id: str, workspace_path: Optional[str]) -> bool
     if conn.execute("SELECT 1 FROM tasks WHERE id<>? AND workspace_path=? LIMIT 1",
                     (task_id, workspace_path)).fetchone():
         return True
-    needle = json.dumps(workspace_path)
-    for (payload,) in conn.execute("SELECT payload FROM task_events WHERE kind=? AND task_id<>? AND instr(payload, ?) > 0",
-                                   (CARRIED_EVENT, task_id, needle)):
-        try:
-            doc = json.loads(payload or "{}")
-        except (TypeError, ValueError):
-            return True
-        if workspace_path in (doc.get("workspace"), doc.get("path")):
-            return True
-    return False
+    path = workspace_path
+    return _kws.read(conn, task_id, "carry_path_shared", old=lambda: _kws.carried_by_another_event(conn, task_id, path),
+                     new=lambda: _kws.carried_by_another(conn, task_id, path), unreadable=True)
 
 
 class CarryScanBudget:
@@ -2006,21 +1993,17 @@ def reapply_failures() -> int:
 def _record_reapply_failure(count: int) -> None:
     """Write the counter onto THIS run's metadata now (survives an abrupt
     death); ``kanban_db._end_run`` carries the key through the run's close."""
-    task_id = os.environ.get("HERMES_KANBAN_TASK")
-    try:
-        run_id = int(os.environ.get("HERMES_KANBAN_RUN_ID") or "")
-    except ValueError:
-        return
-    if not task_id:
+    now = execution.current()
+    if not now.task_id or now.run_id is None:
         return
     try:
         from hermes_cli import kanban_db as kb
 
         conn = kb.connect()
         try:
-            kb.merge_run_metadata(conn, run_id, {REAPPLY_FAILED_KEY: int(count)},
+            kb.merge_run_metadata(conn, now.run_id, {REAPPLY_FAILED_KEY: int(count)},
                                   keep_max=(REAPPLY_FAILED_KEY,))
         finally:
             conn.close()
     except Exception:
-        _log.debug("could not record %s on run %s", REAPPLY_FAILED_KEY, run_id, exc_info=True)
+        _log.debug("could not record %s on run %s", REAPPLY_FAILED_KEY, now.run_id, exc_info=True)

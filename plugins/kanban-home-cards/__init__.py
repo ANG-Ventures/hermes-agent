@@ -48,7 +48,6 @@ Invariants (spec plans/2026-09-24_session-start-home-cards.md §5):
 from __future__ import annotations
 
 import logging
-import os
 import sqlite3
 import threading
 import time
@@ -222,8 +221,13 @@ def query_cards(ids: Sequence[str]) -> list[dict]:
 
 
 # ── gates (I1, I6, R3) ──────────────────────────────────────────────────────
+def _process_role() -> str:
+    """``ctx.process_role()`` once :func:`register` has run."""
+    return ""
+
+
 def _excluded(platform: str) -> Optional[str]:
-    if os.environ.get("HERMES_KANBAN_TASK"):
+    if _process_role() == "worker":
         return "kanban-worker"
     try:
         from agent.delegation_context import is_delegated_child_process_context
@@ -266,13 +270,16 @@ def _recently_injected(history: Any) -> bool:
 
 def _state_db_path() -> Path:
     try:
-        from hermes_state import _default_db_path
+        from persistence_assembly import profile_scope, store_location
 
-        return Path(_default_db_path())
+        location = store_location(profile_scope())
     except Exception:
+        location = None
+    if location is None:
         from hermes_constants import get_hermes_home
 
-        return get_hermes_home() / "state.db"
+        location = get_hermes_home() / "state.db"
+    return location
 
 
 _DEDUPE_SQL = """
@@ -537,4 +544,6 @@ def on_pre_llm_call(
 
 
 def register(ctx) -> None:
+    global _process_role
+    _process_role = ctx.process_role
     ctx.register_hook("pre_llm_call", on_pre_llm_call)

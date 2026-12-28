@@ -11,7 +11,7 @@ Applying one delta:
 
 ``task`` on a delta names a per-turn route (``voice_chat``): its calls count in the session counters and land in their own attribution row, which never becomes the recent route and is summed by ``auxiliary_usage_by_task``.
 
-``UsageAnalytics`` is the read-only analytics surface over the same store: the dashboard's usage and model reads and the insights reads, one verb per read. Each returns fresh mutable dicts keyed by the names its docstring lists. Aggregates follow SQL: a sum over no rows or only unset cells is ``None`` (a sum documented as 0 when unset is 0 then), a count is 0, an average over no rows ``None``, and a distinct count counts sessions once. The dashboard reads take sessions started strictly after ``started_after``; the insights reads take sessions started at or after ``started_since`` and, with a non-empty ``source``, only sessions of that source plus ``local`` sessions whose creating surface is that source. Per-call usage rows are the attribution rows, with an unset provider, base URL or mode as ``''``. No analytics read drains the usage queue.
+``UsageAnalytics`` is the read-only analytics surface over the same store: the dashboard's usage ledger and the insights reads, one verb per read. Each returns fresh mutable dicts keyed by the names its docstring lists. Aggregates follow SQL: a sum over no rows or only unset cells is ``None`` and a count is 0. The dashboard read takes sessions started strictly after ``started_after``; the insights reads take sessions started at or after ``started_since`` and, with a non-empty ``source``, only sessions of that source plus ``local`` sessions whose creating surface is that source. Per-call usage rows are the attribution rows, with an unset provider, base URL or mode as ``''``. No analytics read drains the usage queue.
 """
 
 from __future__ import annotations
@@ -225,34 +225,10 @@ class UsageRepository(Protocol):
 class UsageAnalytics(Protocol):
     """Usage analytics of one profile's store (module docstring); every verb is one read. The runtime check is an assembly diagnostic only."""
 
-    # ── dashboard reads: sessions started after ``started_after`` ─────────────
+    # ── dashboard read: sessions started after ``started_after`` ──────────────
 
-    def daily_usage(self, *, started_after: float) -> list[dict[str, JsonValue]]:
-        """Sessions grouped by the local calendar day of ``started_at`` in the process timezone (``day``, ``YYYY-MM-DD``), ordered by day: ``input_tokens``, ``output_tokens``, ``cache_read_tokens``, ``reasoning_tokens``, ``estimated_cost`` and ``actual_cost`` (0 when unset), ``sessions`` and ``api_calls``."""
-        ...
-
-    def session_usage_by_model(self, *, started_after: float) -> list[dict[str, JsonValue]]:
-        """Sessions with a model (an empty model is its own group) grouped by ``model``, ordered by input plus output tokens descending, ties unordered: ``input_tokens``, ``output_tokens``, ``estimated_cost`` (0 when unset), ``sessions`` and ``api_calls``."""
-        ...
-
-    def session_usage_totals(self, *, started_after: float, model_rows_only: bool = False) -> dict[str, JsonValue]:
-        """One row over the sessions, with ``model_rows_only`` only those with a non-empty model: ``total_input``, ``total_output``, ``total_cache_read``, ``total_reasoning``, ``total_estimated_cost`` and ``total_actual_cost`` (0 when unset), ``total_sessions`` and ``total_api_calls``."""
-        ...
-
-    def session_usage_by_route(self, *, started_after: float) -> list[dict[str, JsonValue]]:
-        """Sessions with a non-empty model grouped by (``model``, ``billing_provider``), ordered by input plus output tokens descending, ties unordered: the four token sums, ``estimated_cost`` and ``actual_cost`` (0 when unset), ``sessions``, ``api_calls``, ``tool_calls`` (the stored tool-call counts summed, ``None`` when every cell is unset), ``last_used_at`` (the latest ``started_at``) and ``avg_tokens_per_session``."""
-        ...
-
-    def session_tool_calls_by_route(self, *, started_after: float) -> list[dict[str, JsonValue]]:
-        """Sessions with a non-empty model grouped by (``model``, ``billing_provider``), unordered: ``tool_calls``, the stored tool-call counts summed with an unset cell as 0."""
-        ...
-
-    def call_usage_by_route(self, *, started_after: float) -> list[dict[str, JsonValue]]:
-        """Main-loop per-call usage rows (no task) of the sessions grouped by (``model``, ``billing_provider``), ordered by input plus output tokens descending, ties unordered: the four token sums, ``estimated_cost``, ``actual_cost``, ``sessions`` (distinct), ``api_calls``, ``last_used_at`` (the latest row write) and ``avg_tokens_per_session`` (mean input plus output tokens per usage row). ``[]`` on a store that predates per-call usage rows."""
-        ...
-
-    def auxiliary_usage_by_model_task(self, *, started_after: float) -> list[dict[str, JsonValue]]:
-        """Per-call usage rows with a task of the sessions grouped by (``model``, ``task``, ``billing_provider``), ordered by input plus output tokens descending, ties unordered: the four token sums, ``estimated_cost``, ``sessions`` (distinct), ``api_calls`` and ``last_used_at``. ``[]`` on a store that predates the task dimension."""
+    def usage_ledger(self, *, started_after: float) -> list[dict[str, JsonValue]]:
+        """Every session of the window with its per-call usage rows, unordered, as one snapshot: ``session_id``, ``day`` (the local calendar day of ``started_at`` in the process timezone, ``YYYY-MM-DD``), ``started_at``, ``model``, ``billing_provider``, ``tool_call_count`` and the session counters ``api_call_count``, ``input_tokens``, ``output_tokens``, ``cache_read_tokens``, ``reasoning_tokens``, ``estimated_cost_usd`` and ``actual_cost_usd``, as stored; ``usage`` lists its per-call usage rows (any task, main loop ``''``), unordered: ``model``, ``billing_provider``, ``task``, the same counters and ``last_seen``. Every ``usage`` is ``[]`` on a store that predates the per-call rows or their task dimension. The verb does not aggregate: ``agent/usage_ledger.py`` is the one fold every dashboard figure comes from."""
         ...
 
     # ── insights reads: sessions started at or after ``started_since`` ────────

@@ -33,10 +33,12 @@ import logging
 import os
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from cron import run_outcome
 from hermes_time import now as _hermes_now
 
 logger = logging.getLogger("cron.scheduler")
@@ -50,6 +52,12 @@ _SUFFIXES = (".json", ".pid", ".rc", ".rc.tmp", ".out", ".err")
 # A record with no script identity at all (no note_pid, no shim .pid) this long after begin():
 # the shim never started (its first act writes .pid), so no exit status can ever arrive.
 _NO_SCRIPT_GRACE_SECONDS = 60
+# Passes (one at startup, then every 5 minutes) that may fail to write a run's outcome to the ledger before
+# the job is graded without it: a busy ledger gets another try, a broken one does not hide the result.
+_LEDGER_PASSES = 3
+# Failed passes per record. In memory, because the disk that refuses the ledger would refuse a counter
+# file too; a restart starts the count again.
+_ledger_failures: Dict[str, int] = {}
 
 # argv[1] = record base path, the rest = the script argv. The shim is this interpreter run in
 # isolated mode with the stdlib only, so the job's PATH and PYTHON* env cannot decide whether the
@@ -173,6 +181,7 @@ def note_pid(base: Path, pid: int) -> None:
 def discard(base: Optional[Path]) -> None:
     if base is None:
         return
+    _ledger_failures.pop(str(base), None)
     for suffix in _SUFFIXES:
         try:
             os.unlink(str(base) + suffix)
@@ -234,7 +243,7 @@ def _script_alive(meta: Dict[str, Any], base: Path) -> Optional[bool]:
     return int(started) + START_TIME_DRIFT_TOLERANCE >= int(owner_started)
 
 
-def _tail(path: Path) -> str:
+def _captured(path: Path) -> str:
     # Redact the whole capture BEFORE cutting the tail: a cut can drop the context the redactor
     # keys on (``SERVICE_TOKEN=``) and keep the value (Prism 63cb77dd5537). The normal run path
     # redacts its whole in-memory output too, so this costs no more than that path.
@@ -248,7 +257,12 @@ def _tail(path: Path) -> str:
 
         text = redact_sensitive_text(text)
     except Exception:
+        logger.warning("could not redact captured script output", exc_info=True)
         return "[REDACTED - redaction failed]" if text else ""
+    return text
+
+
+def _tail(text: str) -> str:
     tail = text.encode("utf-8")[-_OUTPUT_TAIL_BYTES:]
     return tail.decode("utf-8", errors="ignore").strip()
 
@@ -300,12 +314,45 @@ def _newer_attempt(latest: Optional[Dict[str, Any]], execution_id: str,
 APPLIED, SKIPPED, RETRY = "applied", "skipped", "retry"
 
 
+def _store_settled(job_id: str, execution_id: str, base: Path, doc: str, stem: str,
+                   outcome: run_outcome.RunOutcome) -> bool:
+    """Save the output doc and the ledger columns; True when the job may be graded now.
+
+    Each is tried even when the other fails: a newer attempt drops the record before a retry gets to it.
+    An unsaved doc is retried for as long as the record lives, since the record holds the only copy.
+    """
+    from cron.executions import record_settled_outcome
+    from cron.jobs import save_job_output
+
+    saved = True
+    try:
+        save_job_output(job_id, doc, stem=stem)
+    except Exception:
+        saved = False
+        logger.warning("Job '%s': could not save settled output; script outcome %s kept for "
+                       "a later pass", job_id, execution_id, exc_info=True)
+    try:
+        with run_outcome.scope(job_id, execution_id):
+            run_outcome.note(outcome)
+            record_settled_outcome(execution_id)
+    except Exception:
+        failures = _ledger_failures[str(base)] = _ledger_failures.get(str(base), 0) + 1
+        if failures < _LEDGER_PASSES:
+            logger.warning("Job '%s': could not write the outcome of run %s to the ledger (pass %d of %d); "
+                           "kept for a later pass", job_id, execution_id, failures, _LEDGER_PASSES,
+                           exc_info=True)
+            return False
+        logger.warning("Job '%s': gave up writing the outcome of run %s to the ledger after %d passes; its "
+                       "ledger row stays without one", job_id, execution_id, failures, exc_info=True)
+    return saved
+
+
 def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     """Grade the job by the script's real exit code.
 
     APPLIED: ``jobs.json`` was written. SKIPPED: the outcome must never be applied (a newer
     attempt, the job deleted, or another settler already consumed the record). RETRY: the job's
-    fire fence could not be taken; keep the record for a later pass.
+    fire fence could not be taken, or ``_store_settled`` asks for another pass; keep the record.
 
     The whole consumption happens under one fire fence: the record is re-read (``rc`` passed in
     was read outside it), applied, its output saved and the record removed before the fence is
@@ -313,9 +360,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     nothing (Prism e9387d975af3), and an attempt that finishes meanwhile cannot be overwritten.
     """
     from cron.executions import latest_execution
-    from cron.jobs import (
-        _fire_job_lock, correct_counted_run_outcome, get_job, mark_job_run, save_job_output,
-    )
+    from cron.jobs import _fire_job_lock, correct_counted_run_outcome, get_job, mark_job_run
 
     job_id = str(meta["job_id"])
     execution_id = str(meta["execution_id"])
@@ -338,12 +383,8 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
             return SKIPPED
         # The profile's configured zone, like every other cron stamp (hermes_time.now()), so the
         # reconcile/claimed_at comparisons see one zone (Prism 2146c280fe76 / a73e1cb4acd6).
-        finished_iso = datetime.fromtimestamp(finished, tz=_hermes_now().tzinfo).isoformat()
-        success = rc == 0
-        error = None
-        if not success:
-            error = (f"Script exited with code {rc} (read from the script's own exit status "
-                     "after the scheduler restarted mid-run)")
+        finished_at = datetime.fromtimestamp(finished, tz=_hermes_now().tzinfo)
+        finished_iso = finished_at.isoformat()
         latest = latest_execution(job_id)
         if _newer_attempt(latest, execution_id, meta):
             # A newer attempt exists (an interval job fired again, or someone ran it by hand):
@@ -370,8 +411,17 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
             discard(base)
             return SKIPPED
         name = job.get("name") or job_id
-        stdout = _tail(Path(str(base) + ".out"))
-        stderr = _tail(Path(str(base) + ".err"))
+        stdout, stderr = _captured(Path(str(base) + ".out")), _captured(Path(str(base) + ".err"))
+        # ``rc`` is the shim's shell convention: 128+N may be a signal or the script's own exit, so it is
+        # kept as read. The output goes to the doc below, never into the error text.
+        outcome = replace(
+            run_outcome.from_exit(
+                rc, stdout, stderr, findings_rc=job.get("findings_rc") if job.get("no_agent") else None),
+            stdout="", stderr="",
+            detail="(read from the script's own exit status after the scheduler restarted mid-run)")
+        stdout, stderr = _tail(stdout), _tail(stderr)
+        success = outcome.kind == "ok"
+        error = None if success else run_outcome.sentence(outcome)
         doc = (
             f"# Cron Job: {name}\n\n**Job ID:** {job_id}\n"
             f"**Run Time:** {finished_iso}\n**Mode:** no_agent (script, settled after restart)\n\n"
@@ -382,23 +432,23 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
             + (f"\n\nstderr:\n{stderr}" if stderr else "")
             + "\n"
         )
-        # Save the output BEFORE grading the run: with the owner dead the record holds the only
-        # copy, so a failed save keeps it and grades nothing; the next pass retries both
-        # (Prism 90a59cadf99a). Grading first would count the run twice on that retry.
-        try:
-            save_job_output(job_id, doc)
-        except Exception:
-            logger.warning("Job '%s': could not save settled output; script outcome %s kept for "
-                           "a later pass", job_id, execution_id, exc_info=True)
+        # Save the output and the ledger columns BEFORE grading the run: with the owner dead the
+        # record holds the only copy, so a failed save keeps it and grades nothing; the next pass
+        # retries (Prism 90a59cadf99a). Grading first would count the run twice on that retry. The
+        # doc is named after the run, so a retry overwrites its own copy instead of adding one.
+        stem = f"{finished_at.strftime('%Y-%m-%d_%H-%M-%S')}_{execution_id}"
+        if not _store_settled(job_id, execution_id, base, doc, stem, outcome):
             return RETRY
         # The fence is held (re-entrant), so a False below means the job vanished: SKIPPED.
-        if already_counted:
-            # Replace the unknown/interrupted stamp; never count the run a second time
-            # (repeat, next_run_at and streaks were advanced by that first write).
-            applied = correct_counted_run_outcome(job_id, success, error,
-                                                  last_run_at=finished_iso)
-        else:
-            applied = mark_job_run(job_id, success, error)
+        with run_outcome.scope(job_id, execution_id):
+            run_outcome.note(outcome)
+            if already_counted:
+                # Replace the unknown/interrupted stamp; never count the run a second time
+                # (repeat, next_run_at and streaks were advanced by that first write).
+                applied = correct_counted_run_outcome(job_id, success, error,
+                                                      last_run_at=finished_iso)
+            else:
+                applied = mark_job_run(job_id, success, error)
         if not applied:
             discard(base)
             return SKIPPED

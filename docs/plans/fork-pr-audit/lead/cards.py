@@ -2,6 +2,7 @@
 import sys, os, re, json, collections
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import *
+import rulings
 
 ROW = json.load(open(L + 'rows.json', encoding='utf-8'))
 REG = json.loads(sh('git show origin/main:docs/sync/fork-features.json'))
@@ -26,7 +27,8 @@ def branches(v):
 
 
 def main():
-    card_rows = {k: v for k, v in ROW.items() if v['final'] in ('DROP', 'UPSTREAM') and not v.get('follows')}
+    card_rows = {k: v for k, v in ROW.items() if v['final'] in ('DROP', 'UPSTREAM') and not v.get('follows')
+                 and k not in rulings.REVERSED}  # already removed: no revert is owed
     assigned = {}
     groups = []
     for name, ks in UNITS:

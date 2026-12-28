@@ -29,6 +29,7 @@ from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.owner_reach import Asked
 from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
 from gateway.platforms.base_exec_approval import card_reason_with_why, ea_default_reason_text
+from gateway.run_config_loaders import ephemeral_prompt_for_turn
 from gateway.run_resume_evidence import ResumeEvidence, resume_evidence_history
 from gateway.turn_context import TurnAbandoned, TurnContext, turn_abandoned
 from hermes_cli.config import cfg_get
@@ -1261,8 +1262,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             _auto_continue_freshness_window, _build_resume_pending_message,
             _clear_resume_summary_only_for_human_turn, _describe_inflight_tool_calls,
             _is_fresh_gateway_interruption, _last_transcript_timestamp, _prepare_resume_pending_message,
-            _resume_reason_phrase, _uses_telegram_observed_group_context, build_resume_recovery_note,
-        )
+            _uses_telegram_observed_group_context, build_resume_recovery_note)
+        from gateway.auto_resume import _resume_reason_phrase, fallback_has_standing_work
         ctx = self._ctx
         persist_override: Optional[Any] = ctx.persist_user_message
         from gateway.session_cli_turn import cli_turn
@@ -1309,6 +1310,20 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 # fallback reason) in _startup_resume_modes; this is its ONLY consumer — without it
                 # every unattended resume gets the report-and-ask note and drops the unfinished work.
                 disposition = (getattr(self._runner, "_startup_resume_modes", None) or {}).get(ctx.session_key, {})
+                # A human message can supersede the queued synthetic wake. In
+                # always mode carry the unfinished work into that same turn,
+                # never schedule a second one or override an explicit veto.
+                from gateway.run import _is_messaging_resume_source, _resume_interrupted_turns_mode
+                if (entry is not None and ctx.session_key and not disposition and had_text and ctx.inbound_message_id
+                        and not ctx.persist_user_display_kind and not ctx.wake_progress_header
+                        and _resume_interrupted_turns_mode() == "always"
+                        and _is_messaging_resume_source(ctx.source)
+                        and resume_reason in self._runner._AUTO_RESUME_REASONS
+                        and entry.session_id == ctx.session_id and mark_is_fresh
+                        and not entry.suspended and getattr(entry, "user_stopped_at", None) is None
+                        and not self._runner._stop_latched(ctx.session_key)
+                        and getattr(self._runner, "_boot_resume_has_work", {}).get(ctx.session_key) is not False):
+                    disposition = {"mode": "auto"}
                 raw_user_text = ctx.message
                 # The stored rows before alternation repair: that repair prunes the unanswered calls from
                 # ctx.history, and agent_history had its dangling tool tails stripped. ctx.history answers
@@ -1322,7 +1337,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     auto_fallback_reason=disposition.get("reason"),
                     resume_kind=getattr(entry, "resume_kind", None),
                     resume_handoff=getattr(entry, "resume_handoff", None),
-                    inflight_note=inflight_note,
+                    inflight_note=inflight_note, standing_work=fallback_has_standing_work(disposition, ctx.session_id),
                 )
                 # Persist the RAW user text, even when empty (the boot auto-resume turn). The note is
                 # API-only: persisted as a non-empty user row it became the next resume's turn
@@ -1482,7 +1497,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     _close_steer()
                 return {"final_response": "", "messages": [], "api_calls": 0, "interrupted": True,
                         "completed": False, "stale_run_generation": True}
-            from gateway.session_results import execution_result
+            from gateway.session_results import execution_result, run_as_claimed
             captured = execution_result.get()
             before = (getattr(agent, 'session_prompt_tokens', 0) or 0,
                       getattr(agent, 'session_completion_tokens', 0) or 0)
@@ -1498,7 +1513,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 try:
                     if turn_abandoned(ctx):  # history and attachment preparation can outlive the turn
                         raise TurnAbandoned(ctx.session_key)
-                    result = agent.run_conversation(api_message, **kwargs)
+                    result = run_as_claimed(agent, api_message, kwargs)
                 finally:
                     agent._silence_marker_needs_reply = False
             if captured is not None:
@@ -1646,17 +1661,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         api = api_execution.get()
         if api is not None:
             return api['settings'].get('ephemeral_system_prompt') or ''
-        combined = ctx.context_prompt or ""
-        for extra in (
-            (ctx.channel_prompt or "").strip(),
-            self._runner._get_system_prompt_for_channel(
-                ctx.source.platform, ctx.source.chat_id or "", thread_id=getattr(ctx.source, "thread_id", None),
-                parent_id=getattr(ctx.source, "parent_chat_id", None), source=ctx.source,
-            ),
-        ):
-            if extra:
-                combined = (combined + "\n\n" + extra).strip()
-        return combined
+        return ephemeral_prompt_for_turn(self._runner, ctx.source, ctx.context_prompt, ctx.channel_prompt)
 
     def _append_auto_media_tags(self, final_response: str, result, agent_history, history_media_paths) -> str:
         """Append MEDIA:<path> tags from tool results (e.g. TTS) that the model's final text omits, so

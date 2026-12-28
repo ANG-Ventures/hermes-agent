@@ -9,6 +9,7 @@ No backend-specific exception (sqlite3.Error, driver timeouts) ever crosses the 
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import Enum
 from typing import Literal, Optional
 
@@ -34,6 +35,7 @@ __all__ = [
     "FenceStale",
     "HandoffUnsettled",
     "HeldRowRewritten",
+    "LockWait",
     "MalformedSchema",
     "NotFound",
     "PermanentStoreError",
@@ -43,9 +45,12 @@ __all__ = [
     "PruneRowUnresolved",
     "RetiredSessionError",
     "RewindRefusalReason",
-    "RewindWouldOrphanError",
     "RewindRefused",
+    "RewindWouldOrphanError",
     "SearchIndexCorrupt",
+    "SessionFileDamaged",
+    "SessionFileMissing",
+    "SessionFileRefused",
     "SessionLedgered",
     "SessionRowMissing",
     "SessionWriteGuarded",
@@ -227,16 +232,28 @@ class TransientStoreError(PersistenceError):
         self.reason = reason
 
 
+@dataclass(frozen=True)
+class LockWait:
+    """One write that gave up waiting for the store's lock: which write, for how long, and behind whom (raw
+    diagnostic text that can hold another process's command line: redact it before showing it)."""
+
+    write: str
+    waited_s: float
+    holder: str
+
+
 class StoreContention(TransientStoreError):
     """Another writer holds the store or a lock on it; retrying after a wait may succeed.
 
     The one transient condition a waiter polls through (the turn-lease wait); every other ``TransientStoreError`` propagates to the caller at once.
+    ``lock_wait`` names the refused write and its holder when a write waited its whole patience.
     """
 
     cause = "locked"
 
-    def __init__(self, *args: object, reason: Optional[str] = "busy") -> None:
+    def __init__(self, *args: object, reason: Optional[str] = "busy", lock_wait: Optional[LockWait] = None) -> None:
         super().__init__(*args, reason=reason)
+        self.lock_wait = lock_wait
 
 
 class DiskFull(TransientStoreError):
@@ -273,6 +290,31 @@ class DeclarativeDrift(PermanentStoreError, RuntimeError):
     def __init__(self, detail: str, *, owned: bool = False) -> None:
         super().__init__(detail)
         self.owned = owned
+
+
+class SessionFileMissing(PermanentStoreError):
+    """The registry says a session's turn data is in its own file and that file is not there. It is never made again: only ``heat`` makes one."""
+
+    def __init__(self, session_id: str, path: object) -> None:
+        self.session_id, self.path = session_id, str(path)
+        super().__init__(f"session {session_id!r} has no file at {path}; `hermes sessions release {session_id} "
+                         "--accept-loss` gives it back to state.db with what state.db holds")
+
+
+class SessionFileDamaged(CorruptStoreError):
+    """A session's own file cannot be read as one; the session keeps what the home file holds."""
+
+    def __init__(self, session_id: str, path: object, detail: str) -> None:
+        self.session_id, self.path = session_id, str(path)
+        super().__init__(f"the file of session {session_id!r} at {path} is damaged: {detail}")
+
+
+class SessionFileRefused(PermanentStoreError):
+    """A session-file verb was refused before it changed anything; ``reason`` is one word for the caller to branch on (``state``: the registry row is not in the state the verb needs, or does not name this file; ``unprepared``; ``host``; ``in_use``; ``name``; ``changed``; ``differs``; ``home_written``; ``present``; ``unknown``: whether the file is there could not be told; ``empty``: the file is there and holds nothing). A write the store's guard triggers refuse for a session in its file is raised as this class too (``state``)."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        self.reason = reason
+        super().__init__(message)
 
 
 class StoreUnavailable(PersistenceError):

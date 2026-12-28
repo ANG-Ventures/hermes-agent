@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import time
 from typing import Any, MutableMapping, Optional
-from session_rules.fork_markers import OVERSIZED_USER_PROMPT, STEER_ORIGIN_HEADER, UNANSWERED_VOICE_NOTE_KEY
+from session_rules.fork_markers import OVERSIZED_USER_PROMPT, STEER_ORIGIN_HEADER, UNANSWERED_VOICE_NOTE_KEY, steer_origin_names
 from session_rules.checkpoints import newest_checkpoint_carrier as _newest_checkpoint_carrier, without_checkpoints
 from session_rules.tool_call_uids import tool_call_uid_map
 from session_rules.turns import (
@@ -1166,19 +1166,6 @@ def set_user_message_content(holder: StoreHolder, session_id: str, row_id: int, 
         row_id, display_metadata_patch)
 
 
-def deactivate_message(holder: StoreHolder, session_id: str, row_id: int) -> int:
-    """Deactivate ONE known row (id-addressed, idempotent; returns the affected row count). Used by
-    the queued-prompt drain: the row written at accept time sits ahead of the in-flight turn's
-    assistant reply, and the drain re-appends an identical row at the transcript end — leaving the
-    early row active would put two user rows before that reply and the alternation repair would
-    glue the two turns into one. The durable row is preserved (inactive), never deleted."""
-    if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
-        return 0
-    return holder._write_rowcount(
-        "UPDATE messages SET active = 0 WHERE id = ? AND session_id = ?",
-        (row_id, session_id))
-
-
 def resolve_active_row_id(holder: StoreHolder, session_id: str, row_id: int) -> Optional[int]:
     """The active row that still carries *row_id*'s message: *row_id* itself while active, else the one
     row an in-place compaction re-sequenced it into (``_clone_message_rows`` copies role, content and
@@ -1201,7 +1188,7 @@ def deactivate_messages_by_display_kind(holder: StoreHolder, session_id: str, di
     The durable counterpart to the in-memory strip a self-replacing pivot performs: the in-memory path
     drops the prior entry so N pivots leave one, but a durable append has no such step, so every switch
     left another active row and all of them replayed on resume. Rows are preserved (inactive), never
-    deleted — the same contract as :meth:`deactivate_message`, keyed by class instead of by id.
+    deleted. Unlike ``deactivate_message`` this leaves the session's counters as they are.
     """
     if not session_id or not display_kind:
         return 0
@@ -2249,17 +2236,17 @@ def has_steered_platform_message_id(holder: StoreHolder, session_id: str, platfo
     Restart redelivery (Discord backfill, Telegram redelivery) must count that as present, or it
     replays an already-answered message as a new turn (2026-10-18 #hypercube double answer).
     A steer row whose content holds the turn's prompt (#132165) keeps the envelope in ``api_content``.
-    ``instr`` is an exact substring match (no LIKE wildcards); the header is ``json.dumps`` output,
-    so the id is a quoted string or a bare int.
+    ``instr`` only narrows the rows: a steer can quote another message's id, so the parsed origin JSON decides.
     """
     mid = str(platform_message_id)
     quoted, bare = f'"message_id": "{mid}"', f'"message_id": {mid},'
-    return holder._read_one(
-        "SELECT 1 FROM messages WHERE session_id = ?1 AND role = 'user' AND ("
+    rows = holder._read_all(
+        "SELECT content, CASE WHEN display_kind = ?5 THEN api_content END FROM messages WHERE session_id = ?1 AND role = 'user' AND ("
         "(instr(content, ?2) > 0 AND (instr(content, ?3) > 0 OR instr(content, ?4) > 0)) OR "
         "(display_kind = ?5 AND instr(api_content, ?2) > 0 "
-        "AND (instr(api_content, ?3) > 0 OR instr(api_content, ?4) > 0))) LIMIT 1",
-        (session_id, STEER_ORIGIN_HEADER, quoted, bare, STEER_DISPLAY_KIND)) is not None
+        "AND (instr(api_content, ?3) > 0 OR instr(api_content, ?4) > 0)))",
+        (session_id, STEER_ORIGIN_HEADER, quoted, bare, STEER_DISPLAY_KIND))
+    return any(steer_origin_names(text, mid) for row in rows for text in row)
 
 
 def _is_explicit_fork_child_row(holder: ReadHolder, session: dict[str, Any], *, include_reset: bool = False) -> bool:

@@ -137,6 +137,16 @@ def test_append_completion_note_refuses_a_new_note_under_a_live_turn(backend, sc
     assert len(repo.read_transcript(S)) == 7
 
 
+def test_deactivate_message_takes_an_active_row_off_the_counters_once(backend, scope_a):
+    ids = dialogue(backend, scope_a)
+    repo = backend.open(scope_a).messages
+    before = totals(backend, scope_a, S)
+    for _ in range(2):
+        assert repo.deactivate_message(S, ids[4]) is True
+        assert totals(backend, scope_a, S).message_count == before.message_count - 1
+    assert repo.deactivate_message(SessionId("nobody"), ids[0]) is False
+
+
 def test_deactivate_messages_by_display_kind_rewinds_only_live_rows_of_the_kind(backend, scope_a):
     dialogue(backend, scope_a)
     repo = backend.open(scope_a).messages

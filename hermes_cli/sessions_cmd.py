@@ -17,7 +17,9 @@ from pathlib import Path
 from hermes_cli.cli_hint import hint_arg
 from hermes_cli.cli_output import print_truncated
 from hermes_cli.sessions_cmd_browse import _relative_time, _session_browse_picker
-from persistence.core.errors import PersistenceError, PermanentStoreError, AuthorityRefusal, SessionWriteGuarded
+from persistence.core.errors import (
+    AuthorityRefusal, PermanentStoreError, PersistenceError, SessionFileRefused, SessionWriteGuarded,
+)
 from persistence.housekeeping.maintenance import PruneCriteria
 from session_retention import prune_with_cleanup
 
@@ -738,6 +740,12 @@ def _cmd_delete(args, *, persistence=None):
     except SessionWriteGuarded as exc:
         print(f"Cannot delete active session: {exc}")
         return 1
+    except SessionFileRefused:
+        # Only under a provider that does not read session files: `sqlite-sessions` gives the file up and deletes.
+        print(f"Cannot delete session '{resolved_session_id}': it, or a delegate child of it, is in a SQLite file of "
+              "its own, which this profile's persistence.provider does not read. Check the files back in with: "
+              "hermes sessions fold --all")
+        return 1
     except AuthorityRefusal as exc:
         # The ledger refuses to delete a session with accepted, unfinished turns; say what to do.
         if exc.reason == 'unknown_execution':
@@ -850,7 +858,11 @@ def _cmd_prune_or_archive(args, action, *, persistence=None):
     except ValueError as e:
         print(f"Error: {e}")
         return 1
-    if not prune and not any(v for k, v in filters.items() if k != "older_than_days"):
+    # A zero maximum narrows the selection; a zero minimum does not.
+    if not prune and not any(
+        v is not None if k.startswith("max_") else v
+        for k, v in filters.items() if k != "older_than_days"
+    ):
         print("Refusing to archive every ended session: pass at least one "
               "filter (e.g. --newer-than 5h, --source cli, --title codex).")
         return 1
@@ -917,9 +929,16 @@ def _cmd_prune_or_archive(args, action, *, persistence=None):
         except (GatewayClientError, OSError, TimeoutError) as exc:
             return report_owner_failure(exc)
     elif prune:
-        outcome = prune_with_cleanup(
-            persistence, persistence.scope.profile_dir, _sessions_dir(), **bounds, criteria=criteria,
-            exclude_active_write_guards=True, media_root=_media_root())
+        try:
+            outcome = prune_with_cleanup(
+                persistence, persistence.scope.profile_dir, _sessions_dir(), **bounds, criteria=criteria,
+                exclude_active_write_guards=True, media_root=_media_root())
+        except SessionFileRefused as exc:
+            # Only under a provider that does not read session files: `sqlite-sessions` leaves such a session out.
+            print(f"Pruned {len(getattr(exc, 'committed_ids', ()))} session(s), then stopped: a session these "
+                  "filters match is in a SQLite file of its own, which this profile's persistence.provider does not "
+                  "read. Check the files back in with: hermes sessions fold --all")
+            return 1
         print(f"Pruned {outcome.count} session(s).")
     else:
         from session_retention import archive_sessions
@@ -1449,6 +1468,11 @@ def _cmd_set_journal_mode(args):
     return cmd_set_journal_mode(args)
 
 
+def _cmd_session_files(args):
+    from hermes_cli.sessions_cmd_files import cmd_session_files
+    return cmd_session_files(args)
+
+
 def _cmd_discard(args):
     from hermes_cli.sessions_discard import cmd_discard
     return cmd_discard(args)
@@ -1459,12 +1483,20 @@ def _cmd_adopt(args):
     return cmd_adopt(args)
 
 
+def _cmd_import_unit(args):
+    from hermes_cli.sessions_cmd_import_unit import cmd_import_unit
+    return cmd_import_unit(args)
+
+
 _PRE_DB_HANDLERS = {
     "repair": _cmd_repair, "recover": _cmd_recover, "import": _cmd_import,
     "repair-profiles": _cmd_repair_profiles,  # opens every profile's store itself
     "set-journal-mode": _cmd_set_journal_mode,  # offline: must not open the store it converts
     "discard": _cmd_discard,  # a gateway control (prompt.resolve_unknown), never a direct store write
+    "import-unit": _cmd_import_unit,  # opens the unit's store and the profile's itself
     "adopt": _cmd_adopt,  # native resumes on the owner; reads its own store read-only
+    # a session's own file: each opens the profile-repair door itself
+    "prepare": _cmd_session_files, "heat": _cmd_session_files, "fold": _cmd_session_files, "release": _cmd_session_files,
 }
 _OBSERVATIONAL_DB_ACTIONS = frozenset({"list", "stats", "pinned"})
 _DB_HANDLERS = {

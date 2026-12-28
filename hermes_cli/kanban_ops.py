@@ -130,7 +130,7 @@ def _one_shot_load_gate(conn, args, config, additive, defer=False):
 
 def _recent_local_starts(since: float) -> list:
     """``started_at`` of every run started at/after ``since`` on ANY live board of
-    this host that did NOT run on a pool host (no worker_placed event; Prism
+    this host that runs or is starting here (``RUN_HOST_SQL``; Prism
     9f811a3f59ff). Cross-board, like the running count: another board's spawn
     is the same load on this host (Prism d88c700fe427). Each DB file once; an
     unreadable board contributes nothing (its running count reads unknown)."""
@@ -147,9 +147,8 @@ def _recent_local_starts(since: float) -> list:
             seen.add(path)
             with kbc.connect_closing(board=slug) as bconn:
                 out.extend(float(r[0]) for r in bconn.execute(
-                    "SELECT r.started_at FROM task_runs r WHERE r.started_at >= ? AND NOT EXISTS ("
-                    "SELECT 1 FROM task_events e WHERE e.run_id = r.id AND e.kind IN (?, ?))",
-                    (int(since), "worker_placed", "worker_allocated")).fetchall())
+                    f"SELECT r.started_at FROM task_runs r WHERE r.started_at >= ? AND {_kwp.RUN_HOST_SQL} = ?",
+                    (int(since), _kwp.PIN_STUDIO)).fetchall())
         except Exception:
             continue
     return out

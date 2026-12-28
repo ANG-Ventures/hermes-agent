@@ -13,6 +13,7 @@ resumption is ``auto_resume`` (gated on ``delegation.auto_resume``), which reads
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -23,6 +24,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from agent.kanban_turn_recovery import STORAGE_BUSY_REASON
+from agent.subagents.config import _get_storage_retry
 from utils.git import run_git
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -57,9 +60,10 @@ def _settings() -> tuple[float, int]:
     return ttl, cap
 
 
-def classify(entry: dict[str, Any], stop_cause: Optional[str]) -> tuple[str, Optional[str], Optional[float]]:
+def classify(entry: dict[str, Any], stop_cause: Optional[str],
+             at: Optional[float] = None) -> tuple[str, Optional[str], Optional[float]]:
     """``(state, resume_mode, next_attempt_at)`` for a stopped child's result entry. ``state`` is ``resumable``
-    (pinned), ``completed`` or ``stopped`` (a person or the parent stopped it: no pin)."""
+    (pinned), ``completed`` or ``stopped`` (a person or the parent stopped it: no pin). *at*: when it stopped (now)."""
     status, exit_reason = entry.get("status"), entry.get("exit_reason")
     if status == "completed" and exit_reason == "completed":
         return "completed", None, None
@@ -73,7 +77,9 @@ def classify(entry: dict[str, Any], stop_cause: Optional[str]) -> tuple[str, Opt
             "billing", "rate_limit", "upstream_rate_limit"):
         return "resumable", AUTO_AT, float(resets_at)
     mode, delay = _MODE_BY_REASON.get(reason, (ON_FIX, None))
-    return "resumable", mode, (time.time() + delay if delay else None)
+    if reason == STORAGE_BUSY_REASON and _get_storage_retry():
+        mode, delay = AUTO_AT, 5 * 60.0
+    return "resumable", mode, ((at or time.time()) + delay if delay else None)
 
 
 # ── storage ────────────────────────────────────────────────────────────────
@@ -90,7 +96,7 @@ def _db_path_for(parent_agent: Any = None) -> Any:
     from persistence_assembly import Persistence, profile_scope
     db = getattr(parent_agent, "_session_db", None)
     if isinstance(db, Persistence):
-        return db.scope
+        return db.scope.home_scope  # boot recovery and the parent look there, not in a unit's own store
     path = getattr(db, "db_path", None)
     if isinstance(path, (str, Path)):
         return Path(path)
@@ -147,11 +153,11 @@ def _subagent_write(record: dict[str, Any], *, state: str, pinned: bool, expires
 
 
 def _upsert(ledger, sid: str, record: dict[str, Any], *, state: str, pinned: bool, expires_at: Optional[float],
-            stop_cause: Optional[str] = None, expected: Any, limits: Any = None) -> bool:
+            stop_cause: Optional[str] = None, expected: Any, limits: Any = None, patient: bool = False) -> bool:
     """Write the whole row while the stored one is still *expected* (None: no row yet); False when it moved."""
     return ledger.put_subagent(subagent_id=sid, write=_subagent_write(
         record, state=state, pinned=pinned, expires_at=expires_at, stop_cause=stop_cause), expected=expected,
-        limits=limits)
+        limits=limits, patient=patient)
 
 
 def _apply_limits(ledger) -> None:
@@ -296,7 +302,7 @@ def record_start(run: Any) -> None:
             "auto_first_stopped_at": earlier.get("auto_first_stopped_at")}
     durable: dict[str, Any] = {"db": path, "cwd": cwd, "start_main": start_trees[0] if start_trees else None,
                                "baselines": dict(earlier.get("repo_baselines") or {}), "lock": threading.RLock(),
-                               "auto": auto}
+                               "auto": auto, "run_started_at": time.time()}
     _note_repo(durable["baselines"], durable["start_main"], cwd)
 
     def _do(ledger):
@@ -318,7 +324,7 @@ def record_start(run: Any) -> None:
                       # Kept across continues: a tree the child made in an earlier run is still its own.
                       "worktrees_at_start": prev.get("worktrees_at_start") or start_trees,
                       # A promise belongs to one stop: this run's own stop (or boot recovery) makes it afresh.
-                      "run_origin": origin, "run_started_at": time.time(), "auto_promised": False, **auto}
+                      "run_origin": origin, "run_started_at": durable["run_started_at"], "auto_promised": False, **auto}
             record["repo_baselines"] = durable["baselines"]
             # A running record pins too (its paths are resolved at sweep time): a crash before boot recovery ran
             # must not hand its tree to the sweep. Bounded by the same TTL.
@@ -438,16 +444,17 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
     durable = getattr(run.child, "_delegate_durable", None)
     if not run.subagent_id or not isinstance(durable, dict):
         return
+    durable["stopped_at"] = at = time.time()  # the promise and the record count from here, however late it lands
     durable["cwd"] = _child_cwd(run) or durable.get("cwd")  # before cleanup drops the child's cwd record
     if not _flush(durable):
         return  # no record to continue from: the entry must not offer a resume
-    state, mode, next_at = classify(entry, stop_cause_live(run))
+    state, mode, next_at = classify(entry, stop_cause_live(run), at)
     if state == "resumable":
         entry["resume_mode"] = mode
         if getattr(run.child, "_delegation_unit_id", None) and not durable["auto"]["auto_off"]:
             from agent.subagents.auto_resume import promise
             from agent.subagents.auto_resume import gave_up, gave_up_line
-            candidate = {**durable["auto"], "resume_mode": mode, "next_attempt_at": next_at}
+            candidate = {**durable["auto"], "resume_mode": mode, "next_attempt_at": next_at, "stopped_at": at}
             if auto := promise(candidate):
                 # A crash can leave only the pre-join partial; the eventual report needs its task index.
                 entry["subagent_id"] = run.subagent_id
@@ -460,61 +467,79 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
 
 
 def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
-    """The child's run ended and its resources are closed: its outcome, resume mode, last cwd and pins."""
+    """The child's run ended and its resources are closed: its outcome, resume mode, last cwd and pins.
+
+    The store may still be the busy one that ended the turn, so the write waits as long as a transcript write. One
+    refused even then is queued in this process (``retry_hand_backs``): until it lands the row says ``running`` under
+    a live owner, which refuses every continue and hides the child from the scheduler. The queue dies with the process:
+    after a crash or a shutdown the row has a dead owner, and boot recovery ends it with an unknown outcome."""
     durable = getattr(run.child, "_delegate_durable", None)
     sid = run.subagent_id
     if not isinstance(durable, dict) or not sid:
         return
     entry = entry or {"status": "unknown"}
     cwd = durable.get("cwd") or _child_cwd(run)
-    live_cause = stop_cause_live(run)
+    live_cause, stopped_at = stop_cause_live(run), durable.get("stopped_at") or time.time()
     # The segment it stopped in: with ``compression.in_place: false`` each rotation moved it to a new session.
     session_id = getattr(run.child, "session_id", None)
 
-    def _do(ledger):
+    def _do(ledger, patient, queued):
         for _ in range(_CAS_TRIES):
             stored = ledger.get_subagent(subagent_id=sid)
+            if queued and (stored is None or (stored.state.value, stored.document.get("run_started_at"))
+                           != ("running", durable["run_started_at"])):
+                return None  # the row moved on, or a newer run of this child has it
             record = _as_record(stored) or {}
             if isinstance(session_id, str) and session_id:
                 record["session_id"] = session_id
             record["auto_promised"] = bool(durable.get("promised"))
             if durable.get("gave_up"):
                 record["auto_gave_up"] = record["auto_note"] = durable["gave_up"]
-            if _finish(ledger, sid, record, entry, live_cause or record.get("stop_cause"), cwd=cwd, expected=stored):
+            if _finish(ledger, sid, record, entry, live_cause or record.get("stop_cause"), cwd=cwd, expected=stored,
+                       patient=patient, at=stopped_at):
                 return True
         return None
+
+    def _land(*, patient=False, queued=True) -> bool:
+        return _write(durable.get("db"), lambda ledger: _do(ledger, patient, queued), on_error=False) is not False
 
     with durable["lock"]:
         flushed = _flush(durable)
         durable["stopped"] = True  # no start retry may run after the stop, landed or not
         if flushed:  # never a partial row (no goal, route or owners) the parent cannot claim
-            _write(durable.get("db"), _do)
+            # A shutdown does not wait: boot recovery finishes the row of a process that is gone.
+            if not _land(patient=live_cause != GATEWAY_SHUTDOWN, queued=False):
+                scope = contextvars.copy_context()  # the retry runs in whichever profile's tick comes first
+                with _PENDING_HAND_BACKS_LOCK:
+                    _PENDING_HAND_BACKS.append(lambda: scope.run(_land))
 
 
 def _finish(ledger, sid: str, record: dict[str, Any], entry: dict[str, Any], cause: Optional[str], *,
-            cwd: Optional[str], expected: Any, pins: Optional[list[str]] = None) -> bool:
+            cwd: Optional[str], expected: Any, pins: Optional[list[str]] = None, patient: bool = False,
+            at: Optional[float] = None) -> bool:
     """Write the stopped record while the row is still *expected*, with the limits in the same write; False when it
     moved. *pins*: its pin paths computed before the write (git probes take seconds; no write may wait on them)."""
-    document, columns = _stopped(record, entry, cause, cwd=cwd, pins=pins)
-    return _upsert(ledger, sid, document, **columns, expected=expected, limits=_limits())
+    document, columns = _stopped(record, entry, cause, cwd=cwd, pins=pins, at=at)
+    return _upsert(ledger, sid, document, **columns, expected=expected, limits=_limits(), patient=patient)
 
 
 def _stopped(record: dict[str, Any], entry: dict[str, Any], cause: Optional[str], *, cwd: Optional[str],
-             pins: Optional[list[str]] = None) -> tuple[dict[str, Any], dict[str, Any]]:
-    """``(record, columns)`` of the stopped record ``_upsert`` writes."""
+             pins: Optional[list[str]] = None, at: Optional[float] = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``(record, columns)`` of the stopped record ``_upsert`` writes, for a stop *at* that time (now)."""
     ttl, _cap = _settings()
-    state, mode, next_at = classify(entry, cause)
+    at = at or time.time()
+    state, mode, next_at = classify(entry, cause, at)
     record = {**record, "cwd": cwd or record.get("cwd"), "outcome": entry.get("status"), "resume_mode": mode,
               "next_attempt_at": next_at, "failure_reason": entry.get("failure_reason"),
               "failure_resets_at": entry.get("failure_resets_at"), "usage_limit": entry.get("usage_limit"),
-              "stopped_at": time.time()}
+              "stopped_at": at}
     if state == "resumable" and not record.get("auto_first_stopped_at"):
         record["auto_first_stopped_at"] = record["stopped_at"]
     if isinstance(entry.get("worktree"), dict):
         record["worktree"] = {**(record.get("worktree") or {}), **entry["worktree"]}
     record["pin_paths"] = (_pin_paths(record) if pins is None else pins) if state == "resumable" else []
     return record, {"state": state, "pinned": state == "resumable" and bool(record["pin_paths"]),
-                    "expires_at": time.time() + ttl * 3600, "stop_cause": cause}
+                    "expires_at": at + ttl * 3600, "stop_cause": cause}
 
 
 def note_gateway_shutdown() -> int:
@@ -644,6 +669,9 @@ def claim(parent_agent: Any, sid: str) -> tuple[Optional[dict[str, Any]], Option
     if not _owns_subagent_record(owned, parent_agent):
         return None, None
     if record.get("state") in ("running", "claimed"):
+        if record.get("owner_pid") == os.getpid():  # its stop record may still be queued here
+            retry_hand_backs()
+            record = _write(path, lambda ledger: _row(ledger, sid)) or record
         record = _reclaim_dead_owner(path, sid, record) or record
     if record.get("state") not in _FINISHED:
         return None, (f"Subagent '{sid}' is still running or being continued. Try again shortly; if this persists, "
@@ -697,8 +725,9 @@ def release_unstarted(child: Any, *, admission_failed: bool = False) -> bool:
     return committed
 
 
-# Hand-backs whose write failed (``release_unstarted``): a row left ``claimed`` by this live process is invisible to
-# the scheduler and to boot recovery, so a promised child would never report while the process lives.
+# Hand-backs (``release_unstarted``) and stop records (``record_stop``) whose write failed: a row left ``claimed`` or
+# ``running`` by this live process is invisible to the scheduler and to boot recovery, so a promised child would never
+# report while the process lives.
 _PENDING_HAND_BACKS: list[Callable[[], bool]] = []
 _PENDING_HAND_BACKS_LOCK = threading.Lock()
 

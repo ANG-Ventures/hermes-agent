@@ -18,17 +18,18 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Collection, Dict, Iterator, List, Optional
 
 from cron import executions as _executions
+from cron.run_outcome import RunOutcome
 from hermes_constants import get_hermes_home
 from hermes_time import now as _hermes_now
 
 # Optional test override (mirrors ``cron.executions.EXECUTIONS_FILE``).
 EXECUTIONS_FILE: Optional[Path] = None
 
-# ``resolved``: the job ran OK after the failure (auto); ``closed``: the operator acked the signature
-# and wants it silent. Only ``closed`` is terminal; a repeat of a resolved error re-opens it.
+# ``resolved``: the job ran OK after the failure, or was removed (auto); ``closed``: the operator acked the
+# signature and wants it silent. Only ``closed`` is terminal; a repeat of a resolved error re-opens it.
 INCIDENT_STATES = ("detected", "alerted", "resolved", "closed")
 _FAILURE_TYPE_ORDER = (
     ("rate_limit", (r"\b429\b", "rate limit", "usage limit", "quota")),
@@ -50,24 +51,26 @@ _DURATION_RE = re.compile(
 _lock = threading.RLock()
 
 
-def _db_path() -> Path:
+def _db_path(cron_dir: Optional[Path] = None) -> Path:
     """Shared cron DB path. The ``cron.executions`` override wins when installed so redirecting the
     executions ledger also redirects the incident table (they must stay in the SAME database); then
-    this module's own override, then the canonical profile home."""
+    this module's own override, then *cron_dir* (a store the caller names), then the canonical profile home."""
     for override in (_executions.EXECUTIONS_FILE, EXECUTIONS_FILE):
         if override is not None:
             return Path(override)
+    if cron_dir is not None:
+        return cron_dir / "executions.db"
     return get_hermes_home().resolve() / "cron" / "executions.db"
 
 
-def _connect() -> sqlite3.Connection:
+def _connect(cron_dir: Optional[Path] = None) -> sqlite3.Connection:
     # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
     # ``hermes_cli.sqlite_util`` / ``cron.jobs`` cached, so new names must be resolved at call time,
     # not at import time (the guarantee cron/ledger.py used to carry, see e24c8499).
     from cron.jobs import _ensure_cron_dir
     from hermes_cli.sqlite_util import open_db
 
-    path = _db_path()
+    path = _db_path(cron_dir)
     _ensure_cron_dir(path.parent)
     return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_initialize_schema)
 
@@ -104,10 +107,10 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
+def _transaction(cron_dir: Optional[Path] = None) -> Iterator[sqlite3.Connection]:
     from hermes_cli.sqlite_util import transaction
 
-    with _lock, transaction(_connect()) as conn:
+    with _lock, transaction(_connect(cron_dir)) as conn:
         yield conn
 
 
@@ -128,7 +131,7 @@ def _redact_error(error: str) -> str:
     return text[:MAX_ERROR_CHARS]
 
 
-def _error_signature(job_id: str, error: str) -> str:
+def _error_signature(job_id: str, error: str, outcome: Optional[RunOutcome] = None) -> str:
     """Dedup key: stable for same job + same normalized error prefix. A script that printed
     FINDINGS signs on them, not on a status line above them (t_c7381202), and signs the WHOLE
     findings text: it is the script's own stable statement, so no cut decides identity. Raw output
@@ -137,9 +140,9 @@ def _error_signature(job_id: str, error: str) -> str:
     beside the findings is signed after the body (t_7597d9ad, ruling:t_7597d9ad-signature)."""
     from cron.script_findings import failure_key_parts, script_findings
 
-    body, tail = failure_key_parts(error)
+    body, tail = failure_key_parts(error, outcome)
     normalized = _normalize_error(body or "")
-    if script_findings(error) is None:
+    if script_findings(error, outcome) is None:
         normalized = _DURATION_RE.sub("#s", normalized)[:_MAX_SIGNATURE_ERROR_CHARS]
     if tail:
         normalized += f"\nstderr-tail:{tail}"
@@ -167,15 +170,16 @@ def _classify_failure_type(error: str) -> str:
 
 def upsert_incident(
     job_id: str, error: str, *, job_name: Optional[str] = None, failure_type: Optional[str] = None,
-    output_file: Optional[str] = None,
+    output_file: Optional[str] = None, outcome: Optional[RunOutcome] = None,
 ) -> tuple[str, bool]:
     """Record (or refresh) the incident for ``job_id`` + ``error``; returns ``(incident_id,
     is_new)``. An existing row for the signature refreshes
     ``last_seen_at``/``error``/``failure_type``/``output_file`` and keeps its state — a ``closed`` incident stays
     closed, while a ``resolved`` one (job recovered, then broke the same way again) re-opens as
-    ``detected`` so the operator is alerted once more. A changed error text mints a new incident."""
+    ``detected`` so the operator is alerted once more. A changed error text mints a new incident.
+    ``outcome``: how the run's script ended, when it ran one."""
     job_id = str(job_id or "")
-    sig = _error_signature(job_id, error)
+    sig = _error_signature(job_id, error, outcome)
     stored_error = _redact_error(error)
     incident_id = _incident_id(job_id, sig)
     now = _hermes_now().isoformat()
@@ -213,7 +217,8 @@ def set_incident_state(incident_id: str, state: str) -> bool:
     """Transition an incident's lifecycle state; return whether it changed. ``closed`` is terminal
     for that signature (re-open happens by a changed error minting a NEW incident). Unknown states
     are rejected (no-op, ``False``). ``alerted`` also stamps ``alerted_at`` — every time, so the
-    cooldown reminder (see ``cron.scheduler._upsert_incident_for_failure``) restarts its window."""
+    cooldown reminder (see ``cron.scheduler._upsert_incident_for_failure``) restarts its window. A notice that lands
+    after its incident was resolved (job removed or recovered while it was queued) stamps the time and leaves it resolved."""
     if state not in INCIDENT_STATES:
         return False
     now = _hermes_now().isoformat()
@@ -225,10 +230,11 @@ def set_incident_state(incident_id: str, state: str) -> bool:
             return False
         if state == "alerted":
             conn.execute(
-                "UPDATE cron_incidents SET state='alerted', alerted_at=? WHERE id=?",
+                "UPDATE cron_incidents SET alerted_at=?, state=CASE WHEN state='resolved' THEN state ELSE 'alerted' END"
+                " WHERE id=?",
                 (now, incident_id),
             )
-            return True
+            return row["state"] != "resolved"
         if row["state"] == state:
             return False
         if state == "closed":
@@ -273,6 +279,21 @@ def resolve_delivery_incidents(job_id: str) -> int:
     every other incident before its own send is known, so it must not touch these: otherwise a
     lane that refuses every run would re-open (and re-notify) on every tick."""
     return _resolve_open(job_id, "failure_type = ?")
+
+
+def resolve_incidents_of_removed_jobs(job_ids: Collection[str], cron_dir: Optional[Path] = None) -> int:
+    """Mark every open incident of these removed jobs ``resolved``; returns how many. Nothing else can end them: a
+    removed job never runs or sends again. The rows stay as history and ``acked_at`` stays empty, because nobody
+    acknowledged them; a job created later under the same id alerts again. *cron_dir* is the store the jobs
+    were removed from (default: the active home's): one process serves several, and two may hold the same id. A store
+    without a ledger gets none."""
+    if not job_ids or not _db_path(cron_dir).exists():
+        return 0
+    now = _hermes_now().isoformat()
+    with _transaction(cron_dir) as conn:
+        return sum(conn.execute(
+            "UPDATE cron_incidents SET state='resolved', closed_at=? WHERE job_id=? AND state IN ('detected', 'alerted')",
+            (now, str(job_id))).rowcount for job_id in job_ids)
 
 
 def _resolve_open(job_id: str, type_clause: str) -> int:

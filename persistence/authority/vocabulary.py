@@ -10,9 +10,12 @@ from typing import Any
 
 __all__ = [
     "ADMISSION_QUEUE_MAX",
+    "ADMISSION_WAKE_MAX",
     "ADMITTED_REQUEST_CONFLICT",
+    "AUTHOR_KINDS",
     "CRON_PRINCIPAL_ID",
     "CRON_REQUEST_PREFIX",
+    "DIGEST_KEY_PREFIX",
     "LEGACY_CREATION_SOURCES",
     "LEGACY_LOCAL_SOURCES",
     "NOT_CLIENT_LABELS",
@@ -22,10 +25,20 @@ __all__ = [
     "OwnerRule",
     "admission_fingerprint",
     "retry_input",
+    "unnamed_input",
 ]
 
 #: Queued inputs one session holds; ``admit`` refuses the next with ``queue_full``.
 ADMISSION_QUEUE_MAX = 32
+
+#: Queued wakes one session holds beside those (``AdmissionFacts.is_wake``); neither side counts the other's rows.
+ADMISSION_WAKE_MAX = 8
+
+#: Who wrote an input (``AdmissionFacts.author_kind``; the ``admission_facts`` CHECK set).
+AUTHOR_KINDS = frozenset({"person", "wake", "goal", "cron", "api", "plugin", "resume"})
+
+#: A wake whose ``coalesce_key`` starts so carries the wakes past the limit: never counted, never refused by it.
+DIGEST_KEY_PREFIX = "digest:"
 
 #: The field and detail of the one ``admission_conflict`` that proves the request was already admitted: this principal's request id on this target holds an admission with another payload. Every other conflict (route, binding, lineage) carries no such proof, so a client tells them apart by this field.
 ADMITTED_REQUEST_CONFLICT = {"field": "request_id", "detail": "this request id was already admitted with another payload"}
@@ -78,11 +91,22 @@ REPLY_SURFACES = frozenset({"desktop", "cli", "tui"})
 def retry_input(payload: Any) -> Any:
     """An upgrade between send and retry can change both the owner's client stamp and the
     negotiated reply format. Keep the first admission's values but omit both from its digest.
+    So is the client's name for the turn: the store may have dropped it (``unnamed_input``).
     HUD and live voice carry distinct user intent and still participate in the comparison."""
     surface = payload.get("surface_v1") if isinstance(payload, dict) else None
     if not isinstance(surface, dict) or not surface:
         return payload
-    rest = {key: value for key, value in surface.items() if key != "client"}
+    rest = {key: value for key, value in surface.items() if key not in ("client", "client_turn_id")}
     if rest.get("surface") in REPLY_SURFACES:
         del rest["surface"]
+    return {key: value for key, value in payload.items() if key != "surface_v1"} | ({"surface_v1": rest} if rest else {})
+
+
+def unnamed_input(payload: Any) -> Any:
+    """``payload`` without the client's name for the turn (``surface_v1.client_turn_id``), which belongs only
+    to a run that starts from this input: one admitted behind other pending input is stored without it."""
+    surface = payload.get("surface_v1") if isinstance(payload, dict) else None
+    if not isinstance(surface, dict) or "client_turn_id" not in surface:
+        return payload
+    rest = {key: value for key, value in surface.items() if key != "client_turn_id"}
     return {key: value for key, value in payload.items() if key != "surface_v1"} | ({"surface_v1": rest} if rest else {})

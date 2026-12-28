@@ -8,7 +8,6 @@ and neither replaces a name the user typed."""
 import itertools
 import json
 import logging
-import os
 import re
 import threading
 import time
@@ -17,6 +16,7 @@ import weakref
 from contextlib import suppress
 from typing import Any, Callable, Optional
 
+from agent import execution
 from agent.auxiliary_client import call_llm
 from agent.context_compressor import LEGACY_SUMMARY_PREFIX
 from agent.delegation_context import is_dispatcher_owned_worker_context
@@ -909,7 +909,7 @@ def _session_is_untitled(session_db, session_id: str, *, persistence=None) -> bo
 def _kanban_task_title() -> Optional[str]:
     """Kanban worker: the card's title, or ``Kanban task <id>`` when the board can't be read; None elsewhere
     (including delegate_task children of the worker, which inherit the env var but are not the card)."""
-    task_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    task_id = execution.current().task_id
     if not task_id or not is_dispatcher_owned_worker_context():
         return None
     try:

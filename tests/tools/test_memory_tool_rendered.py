@@ -56,7 +56,7 @@ def test_write_never_changes_a_rendered_file(home, target, op):
 
     assert path.read_text(encoding="utf-8") == RENDERED[target]
     assert result["success"] is False and result.get("done") is True
-    assert "mem0_conclude" in result["error"]
+    assert "memory_conclude" in result["error"]
     assert "fleet/memory-templates/" in result["error"]
 
 

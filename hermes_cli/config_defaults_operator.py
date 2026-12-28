@@ -17,5 +17,7 @@ OPERATOR_DEFAULTS: dict[str, Any] = {
     # When a message from an owner id (owner_reach.owner_ids) arrives in a chat with open inbox asks, add a note
     # naming them to its turn, so the session can close the one he answered. The asks come from
     # <root>/scripts/approvals/approve.py; without that script there is no note. Read per message.
-    "owner_inbox": {"note": True},
+    # reach: owner_reach also covers the open asks filed as blocking: a text 15 silent minutes after the filing, then one
+    # call for all of them. Same owner_ids, limits and stop file. Read at start from the root config only.
+    "owner_inbox": {"note": True, "reach": False},
 }

@@ -710,3 +710,109 @@ def test_full_actual_is_recorded(tmp_path):
     got = placement.record_usage(row, {"cpus": 1.5, "ram_gb": 12, "gpu_mib": 6000}, now=T0, path=usage)
     assert got is not None and (got["cpus"], got["ram_gb"], got["gpu_mib"]) == (1.5, 12.0, 6000.0)
     assert len(usage.read_text(encoding="utf-8").splitlines()) == 1
+
+
+# -- D6-18: a launched worker reports its start (allocd /started -> the row's phase) ----------------------------------
+
+@pytest.fixture
+def allocd_started(home, monkeypatch):
+    """The fake allocd plus ``/started`` (scripts/allocd.py do_started) over the vendored ledger; also the
+    ``(reservation, start_ref, consumer)`` of every report."""
+    from tests.hermes_cli.test_kanban_allocd_route import FakeAllocd
+    from hermes_cli.fleet_placement import alloc_client
+
+    class WithStarted(FakeAllocd):
+        def route(self, path, req):
+            if path != "/started":
+                return super().route(path, req)
+            out = placement.started(req["reservation_id"], req["start_ref"])
+            return (410, {"gone": True}) if out is None else (200, out)
+
+    fake, real = WithStarted(), alloc_client.started
+    fake.told = []
+
+    def started(rid, ref, **kw):
+        fake.told.append((rid, ref, kw["consumer"]))
+        return real(rid, ref, **kw)
+
+    monkeypatch.setattr(alloc_client, "started", started)
+    monkeypatch.setenv("ALLOCD_URL", fake.url)
+    yield fake
+    fake.close()
+
+
+def _join_reports():
+    from tests.hermes_cli.test_kanban_allocd_route import _join_start_reports
+    _join_start_reports()
+
+
+def _start(conn, home, *, pool, n=1):
+    """``n`` cards through the real dispatch tick -> their ``<task>:<run>`` refs."""
+    import time as _t
+    if not pool:
+        table = json.loads(json.dumps(TABLE))
+        table["hosts"]["ci-box"]["aliases"].append("local")        # this host has a ledger row too
+        (home / "config" / "fleet-hosts.json").write_text(json.dumps(table), encoding="utf-8")
+    ids = [kb.create_task(conn, title=f"c{i}", assignee="alpha") for i in range(n)]
+    kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: FAKE_PID, max_spawn=64, spawn_paused=None, spawn_limit=0 if pool else None,
+                      spillover=_plan(home, Fleet(), now=_t.time()) if pool else None, reconcile_orphans=False)
+    return [f"{t}:{conn.execute('SELECT current_run_id FROM tasks WHERE id=?', (t,)).fetchone()[0]}" for t in ids]
+
+
+@pytest.mark.parametrize("pool", [False, True], ids=["local", "pool"])
+def test_a_launched_workers_row_reads_started_with_its_run(home, allocd_started, pool):
+    with kb.connect_closing() as conn:
+        (ref,) = _start(conn, home, pool=pool)
+        _join_reports()
+        (row,) = _ledger_rows(home)
+        assert (row["phase"], row["start_ref"]) == ("started", ref)
+        kind = "worker_allocated" if pool else kh.LOCAL_ADMITTED_EVENT
+        assert conn.execute("SELECT count(*) FROM task_events WHERE kind = ?", (kind,)).fetchone()[0] == 1
+
+
+def test_a_door_start_is_reported_as_the_doors_owner(home, allocd_started):
+    """The door retags the row to kanban@<host> and run_reservation leaves it alone, so the receipt names both."""
+    from tests.hermes_cli import test_kanban_allocd_route as route
+    route._door_on(home)
+    conn, tid, run_id, rid, host, _target = route._dispatch_on(home, door_on=True)
+    conn.close()
+    _join_reports()
+    (row,) = _ledger_rows(home)
+    assert rid is None and allocd_started.told == [(row["id"], f"{tid}:{run_id}", f"kanban@{host}")]
+    assert (row["phase"], row["start_ref"]) == ("started", f"{tid}:{run_id}")
+
+
+def test_the_replacement_reservation_is_the_one_reported(home, allocd_started):
+    with kb.connect_closing() as conn:
+        (ref,) = _start(conn, home, pool=True)
+        _join_reports()
+        tid, run_id = ref.split(":")
+        payload = json.loads(conn.execute("SELECT payload FROM task_events WHERE kind='worker_allocated'").fetchone()[0])
+        payload[kh.RESERVATION_VIA_KEY] = kh.VIA_ALLOC_CLIENT
+        conn.execute("UPDATE task_events SET payload=? WHERE kind='worker_allocated'", (json.dumps(payload),))
+        conn.commit()
+        assert kh.record_replacement(conn, tid, payload[kh.RESERVATION_KEY], "r-new")
+        kh.report_started(conn, tid, int(run_id))
+        _join_reports()
+    assert allocd_started.told[-1] == ("r-new", ref, "kanban")
+
+
+def test_a_silent_allocator_holds_neither_the_workers_nor_the_tick(home, monkeypatch, caplog):
+    """A listener that never answers: four starts would cost four client limits if the tick waited for each."""
+    import socket
+    import time as _t
+    from hermes_cli.fleet_placement import alloc_client
+    took = []
+    real = kh.report_started
+    monkeypatch.setattr(kh, "report_started", lambda *a: (took.append(-_t.monotonic()), real(*a),
+                                                          took.append(took.pop() + _t.monotonic())))
+    with socket.create_server(("127.0.0.1", 0)) as dead, caplog.at_level("DEBUG", logger=kh.__name__):
+        monkeypatch.setenv("ALLOCD_URL", f"http://127.0.0.1:{dead.getsockname()[1]}")
+        with kb.connect_closing() as conn:
+            refs = _start(conn, home, pool=True, n=4)
+            assert conn.execute("SELECT count(*) FROM tasks WHERE status='running' AND worker_pid=?",
+                                (FAKE_PID,)).fetchone()[0] == 4
+        assert len(took) == 4 and sum(took) < alloc_client.STARTED_TIMEOUT_S
+        _join_reports()
+    said = [r for r in caplog.records if "as started" in r.getMessage()]
+    assert sorted(r.levelname for r in said) == ["DEBUG"] * 4 and all(any(x in r.getMessage() for r in said) for x in refs)

@@ -25,6 +25,12 @@ class InboundEvent:
     event: MessageEvent
     wire: dict[str, Any]
 
+    @property
+    def message_ids(self) -> list[str]:
+        """The Discord messages in it: the adapter joins the parts of a long one."""
+        joined = getattr(self.event, "_constituent_message_ids", None)
+        return joined or [str(self.event.message_id)] if self.event.message_id else []
+
 
 #: Takes an event over. Raising means it was not taken.
 Sink = Callable[[InboundEvent], Awaitable[None]]

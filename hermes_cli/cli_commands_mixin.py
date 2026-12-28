@@ -1132,8 +1132,8 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
             print(_t("curator.failed", error=exc))
 
     def _handle_kanban_command(self, cmd: str):
-        """Handle /kanban — strip the leading ``/kanban`` and hand the rest to ``kanban.run_slash``."""
-        from hermes_cli.kanban import run_slash
+        """Handle /kanban — strip the leading ``/kanban``; ``run_slash`` asks the board's home when the board is away."""
+        from hermes_cli.kanban_coordinator import run_slash
         rest = cmd.strip().lstrip("/")
         if rest.startswith("kanban"):
             rest = rest[len("kanban"):].lstrip()
@@ -1427,7 +1427,7 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         runtime = turn_route["runtime"]
         main_runtime = {
             "model": turn_route["model"],
-            **{k: runtime.get(k) for k in ("provider", "base_url", "api_key", "api_mode")},
+            **{k: runtime.get(k) for k in ("provider", "requested_provider", "base_url", "api_key", "api_mode")},
             "session_id": getattr(parent_agent, "session_id", None),
         }
         preview = _ellipsize(question, 60)

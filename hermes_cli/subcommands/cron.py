@@ -50,6 +50,13 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     _flag(cron_list, "--all", help="Include disabled and completed jobs")
     _flag(cron_list, "--json", help="Emit raw job records as JSON instead of the human table")
 
+    cron_view = cron_subparsers.add_parser(
+        "view", help="Print every job with its run state and open occurrences, for scripts",
+        description="Read the whole cron store at once, read-only. Exit 3 with nothing on stdout: "
+                    "the store could not be read.")
+    _flag(cron_view, "--json", required=True, help="Print JSON (the only supported format)")
+    cron_view.add_argument("--job", metavar="ID", help="Only this job; an unknown ID gives an empty list")
+
     cron_create = cron_subparsers.add_parser(
         "create", aliases=["add"], help="Create a scheduled job")
     cron_create.add_argument("schedule", help="Schedule like '30m', 'every 2h', or '0 9 * * *'")
@@ -256,13 +263,15 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
 
     # cron incidents — durable failure incidents (list/ack)
     cron_incidents = cron_subparsers.add_parser(
-        "incidents", help="List or acknowledge durable cron failure incidents")
+        "incidents", help="List, acknowledge or clean up durable cron failure incidents")
     cron_incidents.add_argument("--state", choices=["detected", "alerted", "resolved", "closed"],
         help="Filter incidents by lifecycle state")
     cron_incidents.add_argument(
-        "incident_action", nargs="?", default="list", choices=["list", "ack"],
-        help="Action (default: list)")
+        "incident_action", nargs="?", default="list", choices=["list", "ack", "close-removed"],
+        help="Action (default: list). close-removed: end the open incidents of jobs that no longer exist "
+             "(prints them; changes nothing without --apply)")
     cron_incidents.add_argument("incident_id", nargs="?", help="Incident ID to acknowledge (ack)")
+    cron_incidents.add_argument("--apply", action="store_true", help="With close-removed: write the change")
 
     # notepad: per-job durable KV, injected into the job prompt each run.
     cron_notepad = cron_subparsers.add_parser(
@@ -296,6 +305,10 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         "--lane", choices=["all", "agent", "script"], default="all",
         help="Lane to tick (cron/lanes.py): 'agent' leaves the script lane and its "
              ".tick-script.lock to the script runner (default: all)")
+    cron_tick.add_argument(
+        "--named-rows-only", action="store_true",
+        help="A second scheduler beside the main one: run only the jobs whose runs_on names this "
+             "computer. Refused (exit 2) when this computer is not in config/fleet-hosts.json")
     cron_runner = cron_subparsers.add_parser(
         "runner", help="Run the cron script runner (plain-script jobs outside the gateway)")
     cron_runner.add_argument(

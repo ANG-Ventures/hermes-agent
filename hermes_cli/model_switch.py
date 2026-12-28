@@ -20,7 +20,7 @@ from hermes_cli import provider_seam
 from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider
 from agent.models_dev import (
     ModelCapabilities, ModelInfo, get_model_capabilities, get_model_info, list_provider_models)
-from utils import base_url_host_matches, base_url_hostname, base_url_origin
+from utils import base_url_host_matches, base_url_hostname, base_url_origin, is_unrouted_base_url
 # Re-exported: callers/tests patch hermes_cli.model_switch.<name>.
 from hermes_cli.model_switch_providers import (
     _NativePickerModelList, _collect_authed_provider_slugs, _credential_pool_is_usable,
@@ -115,12 +115,6 @@ _HERMES_MODEL_WARNING = (
 #   match:    NousResearch/Hermes-3-Llama-3.1-70B, hermes-4-405b, openrouter/hermes3:70b
 #   no match: hermes-brain:qwen3-14b-ctx16k, qwen3:14b, claude-opus-4-6
 _NOUS_HERMES_NON_AGENTIC_RE = re.compile(r"(?:^|[/:])hermes[-_ ]?[34](?:[-_.:]|$)", re.IGNORECASE)
-
-# Numbered Claude failover lanes (``claude-apx-N`` / ``claude-bpx-N``) are auto-failover
-# plumbing, not hand-selectable providers; the un-numbered front-door rows stay visible.
-# Consumed by ``list_picker_providers`` and ``inventory.build_models_payload``.
-_PICKER_HIDDEN_FAILOVER_LANE_RE = re.compile(r"^claude-(?:apx|bpx)-\d+$")
-
 
 # Opaque proxy model IDs (Palantir Foundry: ``ri.language-model-service..language-model.<slug>``)
 # are noise in status output; the provider_label already carries the routing context. Stripped
@@ -619,7 +613,10 @@ def resolve_startup_model_arg(
     _typed = re.split(r"[:/]", raw, maxsplit=1)
     provider_seam.refresh("typed", _typed[0] if len(_typed) > 1 else raw)
     try:
-        direct = startup_alias_for(raw)
+        # None lets parse_model_input consult the bound profile for stored routes.
+        custom_ids = None if user_providers is None and custom_providers is None else custom_provider_ids(
+            user_providers, custom_providers)
+        direct = startup_alias_for(raw, custom_ids=custom_ids)
         if direct is not None and direct.from_plugin:
             return direct.provider, direct.model
         inline = _parse_inline_provider_model(
@@ -2257,7 +2254,7 @@ def model_selection_config_updates(result: ModelSwitchResult, current_model_cfg:
     model_cfg = current_model_cfg if isinstance(current_model_cfg, dict) else {}
     updates: dict[str, Any] = {
         "default": result.new_model, "provider": result.target_provider,
-        "base_url": result.base_url or None, "api_mode": result.api_mode or None,
+        "base_url": None if is_unrouted_base_url(result.base_url) else result.base_url or None, "api_mode": result.api_mode or None,
     }
     if "context_length" in model_cfg:
         if should_clear_context_pin(

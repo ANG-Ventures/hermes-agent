@@ -28,8 +28,8 @@ def test_export_reads_appended_messages(backend, scope_a, imported):
     assert [message.content for message in exported.messages] == expected
     with pytest.raises(ExportTooLarge):
         store_a.maintenance.assert_export_safe(sid, 1)
-    # Deactivating a row leaves the stored counters as they were; the default export reads live rows only.
+    # Deactivating a row takes it and its tool call off the stored counters; the default export reads live rows only.
     assert store_a.messages.deactivate_message(sid, tool_id)
     exported = store_a.maintenance.export_session(sid)
-    assert (exported.session.message_count, exported.session.tool_call_count) == (len(expected), 1)
+    assert (exported.session.message_count, exported.session.tool_call_count) == (len(expected) - 1, 0)
     assert [message.content for message in exported.messages] == [content for content in expected if content != "tool call"]

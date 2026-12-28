@@ -73,8 +73,8 @@ async def admit_message(authority, event):
         if exc.reason == 'runtime_draining' and runner._draining:
             # A restart's after-turn wait or a stop refused it before commit: the same notice the
             # in-process path gives, not a turn error that offers a /retry into the drain (#152410).
-            from agent.i18n import t
-            return t('gateway.busy.drain_rejected_new_work', action=runner._status_action_gerund())
+            from gateway.drain_notice import drain_notice
+            return drain_notice(runner, event, 'drain_rejected_new_work')
         if exc.reason == 'admission_conflict' and exc.field == ADMITTED_REQUEST_CONFLICT['field']:
             # The provider id is already admitted with other content (a redelivery of the same message
             # resolves to its row in ``reconcile_native_retry``): the earlier message is the one that runs.
@@ -371,6 +371,8 @@ async def _execute_claimed(authority, ref, row):
     native = row['admission_id'] in authority.native_waiters
     authority.native_waiters.discard(row['admission_id'])
     if 'native_text_v1' in row['payload']:
+        from gateway.session_ingress_context import relay_link_ready
+        await relay_link_ready(authority.runner, row['payload']['native_text_v1'].get('provenance'))
         event = restore_native(row['payload'], authority.runner)
     else:
         from gateway.session_ingress_media import restore_attachments
@@ -399,7 +401,7 @@ async def _execute_claimed(authority, ref, row):
         home = restore_provenance(authority.runner, event.source, provenance)
     from gateway.config import Platform
     from gateway.session_api_turn import api_execution, prepare_api_execution
-    from gateway.session_results import execution_result
+    from gateway.session_results import claimed_turn, execution_result
     is_api = live.source.platform == Platform.API_SERVER
     if not (event.internal or is_api or live.source.platform == Platform.LOCAL):
         # The claim on a chat route (native or a viewer's submit): a /new before the turn resolves
@@ -422,6 +424,7 @@ async def _execute_claimed(authority, ref, row):
     api_token = api_execution.set(None)
     captured = {}
     result_token = execution_result.set(captured)
+    turn_token = claimed_turn.set([row['turn_id']] if row.get('turn_id') else None)
     token = executing_admission.set(True)
     # This drain, not the handler's unwind, releases the turn's crash marker (see below).
     event._turn_marker_handoff = True
@@ -485,6 +488,7 @@ async def _execute_claimed(authority, ref, row):
             await _release_turn_marker(authority, event)
         executing_admission.reset(token)
         execution_result.reset(result_token)
+        claimed_turn.reset(turn_token)
         api_execution.reset(api_token)
         admission_author.reset(author_token)
         viewer_turn.reset(viewer_token)

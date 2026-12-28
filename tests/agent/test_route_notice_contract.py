@@ -17,6 +17,8 @@ import pytest
 
 from agent import fallback_policy as fp
 
+pytestmark = pytest.mark.usefixtures("claude_lane_table")
+
 UTC = dt.timezone.utc
 
 
@@ -204,8 +206,6 @@ import pathlib as _pathlib
 
 _REPO = _pathlib.Path(__file__).resolve().parents[2]
 _NOTICE_WORDS = ("Model fallback", "Model recovery")
-# Recognizers READ a finished notice (prefix match); they never build one.
-_NOTICE_RECOGNIZERS = {("gateway/run.py", "_is_model_route_change_status")}
 _BUILDER = ("agent/chat_completion_helpers.py", "_emit_fallback_announce")
 
 
@@ -234,7 +234,7 @@ def _violations(files):
     bad = []
     for path, rel in files:
         for lineno, fn in _notice_strings(path, rel):
-            if (rel, fn) == _BUILDER or (rel, fn) in _NOTICE_RECOGNIZERS:
+            if (rel, fn) == _BUILDER:
                 continue
             bad.append(f"{rel}:{lineno} in {fn}")
     return bad

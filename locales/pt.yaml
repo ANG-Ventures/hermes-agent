@@ -111,6 +111,9 @@ gateway:
     active_ago: " · ativo há {seconds}s"
   approve:
     no_pending: "Não há nenhum comando pendente para aprovar."
+    restart_other_target: "⛔ Não aprovado: isto reinicia apenas este gateway e a tua mensagem refere outra coisa. Envia só /approve para reiniciar este."
+    restart_already_used: "⛔ Não aprovado: essa mensagem /approve já foi usada. Uma aprovação cobre um reinício. Envia um novo /approve para reiniciar outra vez."
+    restart_unrecorded: "⛔ Não aprovado: não foi possível registar a aprovação, que poderia contar duas vezes. Verifica o disco do gateway e envia /approve de novo."
     once_singular: "✅ Comando aprovado. O agente está a retomar..."
     once_plural: "✅ Comandos aprovados ({count} comandos). O agente está a retomar..."
     session_singular: "✅ Comando aprovado (padrão aprovado para esta sessão). O agente está a retomar..."
@@ -1375,6 +1378,7 @@ platform:
         arg_name: "Qual skill executar"
         arg_args: "Argumentos opcionais para a skill"
         unknown: "Skill desconhecida: `{name}`. Comece a digitar para ver sugestões de preenchimento automático."
+        loading: "A lista de skills ainda está carregando. Tente `{name}` novamente em instantes."
       auto_args_description: "Argumentos: {args_hint}"
       auto_description_fallback: "Executar /{name}"
     forum:

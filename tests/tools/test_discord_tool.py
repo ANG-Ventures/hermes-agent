@@ -263,6 +263,32 @@ class TestFetchMessages:
         assert result["count"] == 1
         assert result["messages"][0]["content"] == "Hello world"
         assert result["messages"][0]["author"]["username"] == "user1"
+        assert "reply_to" not in result["messages"][0]
+
+    @pytest.mark.parametrize("extra, expected", [
+        ({"message_reference": {"type": 0, "message_id": "900"},
+          "referenced_message": {"id": "900", "content": "x" * 400, "author": {"id": "9", "username": "apollo", "bot": True}}},
+         {"message_id": "900", "content": "x" * 300,
+          "author": {"id": "9", "username": "apollo", "display_name": None, "bot": True}}),
+        ({"message_reference": {"message_id": "900"}, "referenced_message": None},
+         {"message_id": "900", "deleted": True}),
+        ({"message_reference": {"message_id": "900"}}, {"message_id": "900"}),   # Discord did not look it up
+        ({"message_reference": {"type": 1, "message_id": "900"}}, {"message_id": "900", "forwarded": True}),
+    ])
+    @patch("tools.discord_tool._discord_request")
+    def test_fetch_messages_shows_what_a_message_replies_to(self, mock_req, extra, expected, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        mock_req.return_value = [{"id": "1001", "content": "fix this", "author": {"id": "42"}, **extra}]
+        result = json.loads(discord_core(action="fetch_messages", channel_id="11"))
+        assert result["messages"][0]["reply_to"] == expected
+
+    @patch("tools.discord_tool._discord_request")
+    def test_fetch_by_message_id_returns_that_message(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        mock_req.return_value = {"id": "1001", "content": "the one asked for", "author": {"id": "42"}}
+        result = json.loads(discord_core(action="fetch_messages", channel_id="11", message_id="1001", limit=1))
+        mock_req.assert_called_once_with("GET", "/channels/11/messages/1001", "test-token")
+        assert (result["count"], result["messages"][0]["id"]) == (1, "1001")
 
 
 # ---------------------------------------------------------------------------

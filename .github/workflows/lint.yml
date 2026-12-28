@@ -78,25 +78,17 @@ jobs:
       # if another fails, emitting grouped output, exact rule IDs and GitHub annotations.
       # A pull request judges what its diff against the base tip can affect (`--changed`: a
       # guard whose own code or baseline changed still runs whole; rules in
-      # scripts/code_health/scope.py); a push runs every guard on the whole tree.
-      # Fork: this step holds the guards that already blocked here, plus the design-token check.
+      # scripts/code_health/scope.py); a push runs every guard on the whole tree. The main run is
+      # the backstop for a PR landed over a red or on a stale base: it reds, and the fleet's main-red pager
+      # reports it. Never make a guard here report only: from the 2026-12-23 parity merge to
+      # t_176d02e9 nine of them were, and main held 65 findings with a green job.
       - name: Run static guards
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: >-
           just check ${{ inputs.event_name == 'pull_request' && '--changed --base HEAD^1' || '--full' }}
           --only ${{ inputs.python
-            && 'footguns,config-writers,os-marker-fakes,desktop-design-tokens'
+            && 'footguns,config-writers,os-marker-fakes,desktop-design-tokens,detached-spawns,config-readers,install-root,backend-imports,dotenv-readers,profile-create-entry,tool-discovery,packaged-imports,shims'
             || 'desktop-design-tokens' }}
-
-      # Fork: detached-spawns and config-readers were report only here before parity slice 3 (parity s2
-      # lane 18 ledger); the rest are new from upstream and fork-only code has not been ruled on yet.
-      # Move a name to the step above once the whole tree passes it.
-      - name: Run static guards the fork does not enforce yet (report only)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
-        continue-on-error: true
-        run: >-
-          just check ${{ inputs.event_name == 'pull_request' && '--changed --base HEAD^1' || '--full' }}
-          --only detached-spawns,config-readers,install-root,backend-imports,dotenv-readers,profile-create-entry,tool-discovery,packaged-imports,shims
 
       # ── Fork-only static guards (blocking unless a step says report only, python lane) ─────
 

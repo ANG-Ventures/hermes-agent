@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 os.environ["HERMES_QUIET"] = "1"  # suppress our modules' startup chatter
 
 
+from agent import execution
 from agent.turn_lineage import launched_by_hermes_turn
 from hermes_cli.cli_agent_setup_mixin import CLIAgentSetupMixin, kanban_worker_in_process
 from hermes_cli.cli_commands_mixin import CLICommandsMixin
@@ -615,11 +616,9 @@ def _goal_loop_run_id(task_id: str) -> "int | None":
     keeps the legacy unguarded behavior for non-dispatcher contexts (a human
     running the loop by hand) rather than hard-failing them.
     """
-    import os as _os
-
-    if _os.environ.get("HERMES_KANBAN_TASK") != task_id:
+    if execution.current().task_id != task_id:
         return None
-    raw = _os.environ.get("HERMES_KANBAN_RUN_ID")
+    raw = os.environ.get("HERMES_KANBAN_RUN_ID")
     if not raw:
         return None
     try:
@@ -1619,15 +1618,15 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             db = getattr(self, "_session_db", None) or (
                 getattr(self.agent, "_session_db", None) if self.agent else None
             )
+            query = {"source": "cli", "within_seconds": 24 * 3600}  # a day: a long-stale interrupt must not nag forever
             if db is None:
-                from hermes_state import SessionDB
-                db = SessionDB()
-            if not hasattr(db, "most_recent_interrupt_close_session"):
+                from persistence_assembly import open_persistence, profile_scope
+                with open_persistence(profile_scope()) as store:
+                    hit = store.fork.most_recent_interrupt_close_session(**query)
+            elif not hasattr(db, "most_recent_interrupt_close_session"):
                 return
-            # Bound to a day so a long-stale interrupt doesn't nag forever.
-            hit = db.most_recent_interrupt_close_session(
-                source="cli", within_seconds=24 * 3600
-            )
+            else:
+                hit = db.most_recent_interrupt_close_session(**query)
             if not hit:
                 return
             title = (hit.get("title") or "").strip()
@@ -1899,7 +1898,7 @@ def _build_cli_from_args(model, toolsets, provider, reasoning, api_key, base_url
         cli._preload_skills_thread = threading.Thread(target=_load_preloaded_skills, name="skills-preload", daemon=True)
         # A kanban worker renders skills (template vars, inline shell) only after its Layer 0
         # placement gate passed (t_ecfd5591): cli_single_query starts it, finalize is the backstop.
-        if not os.environ.get("HERMES_KANBAN_TASK"):
+        if not execution.current().task_id:
             cli.start_preloaded_skills()
     return cli
 
@@ -2096,7 +2095,6 @@ def main(
 
     atexit.register(_run_cleanup)  # interactive mode registers again in run() (idempotent)
     _install_single_query_signal_handlers(cli)
-
     if query or image:
         _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json=output_format == "stream-json")
         return
@@ -2105,5 +2103,6 @@ def main(
 
 if __name__ == "__main__":
     import fire
-
+    from agent.execution import enter_process_from_env
+    enter_process_from_env()  # ``hermes`` does this in hermes_cli.main, which this start bypasses
     fire.Fire(main)

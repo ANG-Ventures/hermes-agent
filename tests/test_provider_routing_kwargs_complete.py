@@ -77,7 +77,10 @@ def test_no_agent_construction_passes_a_partial_routing_filter_set():
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
-                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(rel))
+                text = path.read_text(encoding="utf-8")
+                if not any(name in text for name in ROUTING_KWARGS):
+                    continue  # a site spells at least one name; parsing all ~4,800 files cost 20 s of CPU
+                tree = ast.parse(text, filename=str(rel))
         except (SyntaxError, UnicodeDecodeError):
             continue
         for lineno, kind, missing in partial_sites(tree):

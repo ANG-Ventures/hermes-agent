@@ -126,6 +126,7 @@ async def test_the_gateway_loop_applies_a_cap_edit_and_stays_quiet_otherwise(har
     caps = []
 
     def dispatch(*_args, **kwargs):
+        assert kwargs["lock_wait_s"] == 15  # the gateway tick waits its turn for the board lock (t_3e5a3881)
         caps.append(kwargs["max_in_progress"])
         if len(caps) == 1:
             _write(cfg_path, base + "9\n")

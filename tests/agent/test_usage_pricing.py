@@ -2394,6 +2394,21 @@ def test_gemini_25_pro_prices_at_gemini_38_flash_rates_after_reroute(monkeypatch
             estimate_usage_cost("gemini-3.8-flash", usage, provider="google").amount_usd, now
 
 
+def test_gemini_35_flash_prices_at_gemini_36_flash_rates_after_reroute(monkeypatch):
+    """Google routes gemini-3.5-flash to gemini-3.6-flash, so both price the same on either side of
+    the 2027-01-01 switch (t_20d54e5a)."""
+    from datetime import datetime
+
+    import agent.usage_pricing as up
+
+    usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    for now in (datetime(2026, 12, 31, 23, 59, tzinfo=UTC), datetime(2027, 1, 1, tzinfo=UTC)):
+        monkeypatch.setattr(up, "_UTC_NOW", lambda now=now: now)
+        got = estimate_usage_cost("gemini-3.5-flash", usage, provider="google").amount_usd
+        assert got is not None
+        assert got == estimate_usage_cost("gemini-3.6-flash", usage, provider="google").amount_usd, now
+
+
 def test_billing_provider_accepts_model_setup_spelling():
     # Prism 5def86d32cb5: model setup saves model.provider custom:gemini-bridge.
     from agent.usage_pricing import billing_provider_with_requested as b

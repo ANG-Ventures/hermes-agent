@@ -30,12 +30,13 @@ from hermes_cli.process_identity import (
     own_process_groups, register_child, release_process_group_once_empty, spawn_env, spawned_by_this_process)
 from hermes_constants import get_hermes_home, hermes_home_key
 from pm.environments import site_import_paths
+from terminal_backends.loop_oom_order import command_prefix
 from tools import browser_harness_lease as harness_lease
 from tools.browser_harness_dirs import (
     daemon_env, daemon_identity, harness_current_target, harness_owner, harness_pid_file,
     namespace_harness_dirs, sidecar_daemon_name)
 from browser.lightpanda import merge_sane_path
-from browser import session_lifecycle
+from browser import named, session_lifecycle
 from browser.session import REAL_PROFILE_SUFFIX, register_real_profile_session
 from browser.session_lifecycle import record_session_created_targets
 from terminal_backends.local import served_profile_child_env
@@ -476,7 +477,8 @@ def _resolve_backend_cdp(env: dict, task_id: Optional[str], session_name: str = 
                          force_local_sidecar: bool = False) -> Optional[str]:
     """Point the harness at the configured backend's CDP endpoint; error string on failure.
 
-    Precedence: (1) ``BU_CDP_WS``/``BU_CDP_URL`` already in env (operator override); (2) ``BROWSER_CDP_URL``
+    Precedence: the chat's named browser, which nothing here may replace (``browser/named.py``); then
+    (1) ``BU_CDP_WS``/``BU_CDP_URL`` already in env (operator override); (2) ``BROWSER_CDP_URL``
     env / ``browser.cdp_url`` (``/browser connect``); (3) a cloud provider via ``browser_session.get_session_info``
     (per-key cache, expiry, reaper, atexit; a provider failure falls back to a local browser);
     (4) the local engine — ``browser.engine: lightpanda`` or Hermes' packaged Chromium via the launcher
@@ -489,6 +491,13 @@ def _resolve_backend_cdp(env: dict, task_id: Optional[str], session_name: str = 
     ``force_local_sidecar`` skips step (3): the call runs on the local engine under the ``::local`` cache
     key (hybrid routing; see ``browser_url_policy.hybrid_routes_locally``). It sits BELOW the two operator overrides, and the
     sidecar verdict never fires while a CDP override is set."""
+    choice = named.current()
+    if choice.error:
+        return choice.error
+    if choice.name:
+        env.pop("BU_CDP_URL", None)
+        env["BU_CDP_WS"] = choice.ws_url
+        return None
     if _has_cdp_env(env):
         return None
     from browser.session import get_session_info
@@ -787,7 +796,7 @@ def _run_cli_killing_process_group(cmd, code, env, timeout):
     blocks on pipe EOF forever — so the tool call, plus its activity heartbeat, wedges (#106244).
     """
     proc = subprocess.Popen(
-        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        [*command_prefix(), *cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", env=env, **_group_popen_kwargs(),
     )
     try:

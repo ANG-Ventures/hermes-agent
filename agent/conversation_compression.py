@@ -65,11 +65,14 @@ from agent.conversation_compression_telemetry import (
 )
 from agent.manual_compression_feedback import compression_aborted_warning
 from agent.memory_provider import PRE_COMPRESS_CHECKPOINT_API_VERSION
+from agent.notice_text import NoticeKind, NoticeText
 from storage_user_copy import error_type_name
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_request_tokens_rough
+from agent.session_persistence import origin_parts, record_origin_parts, replace_context_note, settle_origin_spans
 from agent.session_activity import ActivityProvenance, compaction_persists_session_activity, normalize_activity_provenance
 from agent.usage_anchor import set_usage_anchor
 from process_identity import holder_namespace_token
+from session_rules.origin import stamp as stamp_origin
 from session_rules.session_ids import new_session_id as mint_session_id
 from agent.conversation_compression_watermark import held_archive_watermark, held_history_predates_commit
 from agent.conversation_compression_store import (
@@ -1616,7 +1619,7 @@ def context_engine_session_db(agent, session_db):
         import hermes_state
 
         plugin_db = agent._context_engine_session_db = hermes_state._engine_session_db(
-            agent.context_compressor, session_db.scope.profile_dir / "state.db", read_only=session_db.read_only)
+            agent.context_compressor, (session_db.scope.store_dir or session_db.scope.profile_dir) / "state.db", read_only=session_db.read_only)
     return plugin_db
 
 
@@ -2053,9 +2056,8 @@ def _emit_feasibility_notice(agent: Any, msg: str) -> None:
     unchanged verdict must not re-warn on each `/model --once` restore or fallback cycle (#114707)."""
     if getattr(agent, "_last_feasibility_notice", None) == msg:
         return
-    agent._last_feasibility_notice = msg
-    agent._compression_warning = msg
-    agent._emit_warning(msg)
+    agent._last_feasibility_notice = agent._compression_warning = NoticeText(msg, NoticeKind.AUXILIARY_FAILURE)
+    agent._emit_warning(agent._compression_warning)
 
 
 def _lower_threshold_to_aux_context(
@@ -2274,9 +2276,9 @@ def replay_compression_warning(agent: Any) -> None:
     msg = getattr(agent, "_compression_warning", None)
     if msg and agent.status_callback:
         # Replayed as a classified diagnostic so every sink applies its own policy snapshot.
-        from gateway.warning_notifications import DiagnosticText
+        from gateway.warning_notifications import as_diagnostic
         with contextlib.suppress(Exception):
-            agent.status_callback("lifecycle", DiagnosticText(msg))
+            agent.status_callback("lifecycle", as_diagnostic(msg))
 
 
 def conversation_history_after_compression(
@@ -2392,6 +2394,7 @@ def _merge_anchor_into_user_message(target: dict, anchor: dict) -> None:
     and synthetic flags are cleared."""
     anchor_content = anchor.get("content")
     target_content = target.get("content")
+    parts = [*(origin_parts(anchor) or ()), *(origin_parts(target) or ())]
     if isinstance(anchor_content, list) or isinstance(target_content, list):
 
         def _parts(content: Any) -> list:
@@ -2408,6 +2411,7 @@ def _merge_anchor_into_user_message(target: dict, anchor: dict) -> None:
     from session_rules.turns import record_absorbed_message
 
     record_absorbed_message(target, anchor, dropped_leads=True)
+    record_origin_parts(target, parts)
 
 
 CompressedUserTurnOutcome = Literal[
@@ -2461,11 +2465,8 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
     if any(ContextCompressor._has_merged_inflight_replay(message) for message in compressed):
         # The in-flight request was restated onto the summary carrier (#100818); an anchor would duplicate it.
         return "already_present"
-    # One reversed scan over BOTH kinds: scanning steer then user would let an older
-    # consumed steer outrank a newer real user request and replay it.
-    # One reversed positional scan: the anchor is whichever intent-bearing row is LAST in the original
-    # transcript — a real ``role=user`` turn or a steer marker riding inside a ``role=tool`` result. See
-    # #100053.
+    # One reversed scan over BOTH kinds (#100053), a real ``role=user`` turn or a steer marker inside a ``role=tool``
+    # result: scanning steer then user would let an older consumed steer outrank a newer real request and replay it.
     for message in reversed(original_messages):
         if _is_real_user_message(message):
             return _insert_real_user_anchor(compressed, _fresh_compaction_message_copy(message))
@@ -2473,9 +2474,12 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
             continue
         steer_text = _extract_steer_text_from_message(message)
         if steer_text:
-            return _insert_real_user_anchor(compressed, {"role": "user", "content": steer_text})
+            return _insert_real_user_anchor(compressed, {"role": "user", "content": steer_text, "origin": "steer"})
     from agent.conversation_compression_reply_anchor import _continuation_marker_outcome
-    return _continuation_marker_outcome(original_messages, compressed)
+    outcome = _continuation_marker_outcome(original_messages, compressed)
+    if outcome == "placeholder_appended":
+        stamp_origin(compressed[-1], "continuation")
+    return outcome
 
 
 def _messages_match_scoped_identity(left: Any, right: Any) -> bool:
@@ -3270,25 +3274,20 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
                     agent._repair_message_sequence(compressed)
             else:
                 strip_stale_todo_snapshot_from_merge_prefix(_todo_message)
-                _replace_message_content(_todo_message, _todo_stripped)
+                replace_context_note(_todo_message, _todo_stripped, _todo_stripped)
                 # No longer todo-only scaffolding; other synthetic flags stay authoritative and
                 # _is_real_user_message() recomputes provenance from content + flags.
                 _todo_message.pop("_todo_snapshot_synthetic", None)
             break
     if todo_snapshot:
         # If this boundary pruned skill bodies, the policy behind the todos is gone:
-        # add a reload notice after TODO_INJECTION_HEADER so both strip together.
-        # Retention parity (#84718): the snapshot below re-injects the imperative verbatim. If this same
-        # boundary pruned skill bodies to [SKILL_PRUNED: ...] markers, the policy that governed those tasks
-        # is gone — couple a reload instruction to the snapshot so the imperative never crosses the boundary
-        # alone.
+        # add a reload notice after TODO_INJECTION_HEADER so both strip together (#84718).
         _reload_notice = _pruned_skill_reload_notice(compressed)
         if _reload_notice:
             todo_snapshot = f"{todo_snapshot}\n\n{_reload_notice}"
         # Closes the block, so the next strip keeps a user turn merged after it (#137652).
         todo_snapshot = close_todo_snapshot(todo_snapshot)
-        # Fold the snapshot into a trailing REAL user msg (no synthetic user/user pair);
-        # strip old snapshots first. Scaffolding tails must not absorb it (provenance).
+        # Fold the snapshot into a trailing REAL user msg (no synthetic user/user pair).
         # Any snapshot merged at an earlier boundary is stripped first so repeated compactions refresh
         # rather than accumulate todo state (#26981). Scaffolding tails (continuation marker, summary
         # handoff, a bare stale snapshot row) must never absorb the snapshot: merging would upgrade them to
@@ -3303,18 +3302,18 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
             _probe["content"] = _stripped
             if _is_real_user_message(_probe):
                 _snapshot_text = f"\n\n{todo_snapshot}" if isinstance(_stripped, str) and _stripped else todo_snapshot
-                _replace_message_content(_tail, _append_text_to_content(_stripped, _snapshot_text))
+                replace_context_note(_tail, _stripped, _append_text_to_content(_stripped, _snapshot_text), todo_snapshot)
                 merged = True
             elif (
                 _stripped != _tail.get("content") and not _message_text({"role": "user", "content": _stripped}).strip()
             ):
                 # The tail was nothing but an earlier snapshot row —
                 # refresh it in place instead of stacking a duplicate.
-                _replace_message_content(_tail, todo_snapshot)
+                replace_context_note(_tail, "", todo_snapshot, todo_snapshot)
                 _tail["_todo_snapshot_synthetic"] = True
                 merged = True
         if not merged:
-            compressed.append({"role": "user", "content": todo_snapshot, "_todo_snapshot_synthetic": True})
+            compressed.append({"role": "user", "content": todo_snapshot, "origin": "context_note", "_todo_snapshot_synthetic": True})
 
 
 def _wire_view(messages: Optional[list]) -> list:
@@ -3597,7 +3596,8 @@ def _warn_summary_or_aux_fallback(agent: Any) -> None:
     if summary_error:
         if getattr(agent, "_last_compression_summary_warning", None) != summary_error:
             agent._last_compression_summary_warning = summary_error
-            agent._emit_warning(f"⚠️ Compression summary failed: {summary_error}. Inserted a fallback context marker.")
+            msg = f"⚠️ Compression summary failed: {summary_error}. Inserted a fallback context marker."
+            agent._emit_warning(NoticeText(msg, NoticeKind.AUXILIARY_FAILURE))
     else:
         # Aux model may have errored and been recovered on main; tell the user their
         # auxiliary.compression.model is broken even though compression succeeded.
@@ -3607,14 +3607,12 @@ def _warn_summary_or_aux_fallback(agent: Any) -> None:
         _aux_key = (_aux_fail_model, _aux_fail_err)
         if _aux_fail_model and getattr(agent, "_last_aux_fallback_warning_key", None) != _aux_key:
             agent._last_aux_fallback_warning_key = _aux_key
-            logger.warning(
-                "Configured compression model %r failed (%s); recovered using the main model.",
-                _aux_fail_model, _aux_fail_err or "unknown error",
-            )
-            agent._emit_warning(
+            logger.warning("Configured compression model %r failed (%s); recovered using the main model.",
+                           _aux_fail_model, _aux_fail_err or "unknown error")
+            agent._emit_warning(NoticeText(
                 f"ℹ Configured compression model '{_aux_fail_model}' failed, so Hermes summarised "
-                "with your main model instead. Check auxiliary.compression.model in your config."
-            )
+                "with your main model instead. Check auxiliary.compression.model in your config.",
+                NoticeKind.AUXILIARY_FAILURE))
 
 
 def _reset_read_dedup_caches(task_id: str, *, session_id: str = "") -> None:
@@ -5033,10 +5031,9 @@ def compress_context(
                 )
                 return messages, _existing_sp
         _warn_summary_or_aux_fallback(agent)
-        # A just-delivered reply the engine folded away must stay live or the
-        # next render drops it from the surface (#118900). It runs FIRST: the
-        # todo fold rewrites the trailing user row, and both later passes place themselves around the tail, so the
-        # reply has to be back in its chronological slot before they look.
+        # A just-delivered reply the engine folded away must stay live or the next render drops it from the surface
+        # (#118900). It runs FIRST: the todo fold rewrites the trailing user row, and both later passes place
+        # themselves around the tail, so the reply has to be back in its chronological slot before they look.
         from agent.conversation_compression_reply_anchor import _ensure_compressed_keeps_last_assistant_reply
 
         # `/compress here N` hands only the HEAD in as `messages` and carries the kept tail
@@ -5053,6 +5050,7 @@ def compress_context(
             )
         _fold_todo_snapshot(agent, compressed)
         compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
+        settle_origin_spans(compressed)
         from agent.turn_context import carry_turn_sidecar_into_compacted
         carry_turn_sidecar_into_compacted(agent, compressed)
         new_system_prompt = _rebuild_system_prompt_at_boundary(

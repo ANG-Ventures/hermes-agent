@@ -41,7 +41,7 @@ _REASONING_FIELDS = ("reasoning", "reasoning_content", *_SIDECARS)
 _METADATA_FIELDS = ("display_kind", "display_metadata", "api_content", "codex_reasoning_items", "platform_message_id")
 _IDENTITY_FIELDS = ("message_uid", "absorbed_message_uids", "tool_call_uids", "tool_call_uid")
 _LIVE_MISSING_METADATA = ("display_kind", "display_metadata")
-_UNOWNED_FIELDS = frozenset({"role", "timestamp", "repair_target", "db_row_snapshot", "data_use", "restored_from_store", "tool_write_retry", "origin", *_METADATA_FIELDS, *_IDENTITY_FIELDS})
+_UNOWNED_FIELDS = frozenset({"role", "timestamp", "repair_target", "db_row_snapshot", "data_use", "restored_from_store", "tool_write_retry", "merged_turn", "origin", *_METADATA_FIELDS, *_IDENTITY_FIELDS})
 _OWNED_FIELDS = tuple(f.name for f in fields(NewMessage) if f.name not in _UNOWNED_FIELDS)
 _PR_URL = re.compile("/pull/", re.IGNORECASE | re.ASCII)
 # Multimodal content is stored NUL-sentinel-prefixed, and SQL ``length()`` counts characters before the first NUL.
@@ -115,7 +115,7 @@ class _StoredRow:
 class _Transcript:
     rows: list[_StoredRow] = field(default_factory=list)
     rewind_count: int = 0
-    # The store keeps message/tool-call counters that inserts bump and recounting writes (replace, rewind, compaction) set to the active rows; deactivation and an owned rewrite leave them alone. The skew is what those non-counting writes moved since the last recount.
+    # The store keeps message/tool-call counters that inserts bump and recounting writes (replace, rewind, compaction) set to the active rows, and ``deactivate_message`` takes its row off; a deactivation by kind or of queue rows and an owned rewrite leave them alone. The skew is what those non-counting writes moved since the last recount.
     counter_skew_messages: int = 0
     counter_skew_tool_calls: int = 0
 

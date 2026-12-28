@@ -1,7 +1,7 @@
 """gbrain document-recall leg for the mem0 plugin (Phase 2b, 2026-07-08).
 
 The only document leg (the qmd leg was retired 2026-08-28): when the `mem0_gbrain`
-config block sets `enabled: true`, the prefetch + mem0_search document lanes call the
+config block sets `enabled: true`, the prefetch + memory_search document lanes call the
 warm gbrain serve (loopback MCP-over-HTTP, OAuth 2.1 client_credentials).
 
 Design:
@@ -11,6 +11,7 @@ Design:
 - degraded-safe: ANY failure -> [] — a down gbrain must never break a turn;
 - returns the pointer shape [{file, title, score, line, docid}] so the
   hits ride the existing rendering / budget / intent-gate machinery unchanged.
+  `text_chars` > 0 adds `text`, the matched passage, to the first hits (README "Note text in recall").
   `file` carries the gbrain page slug (the brain's stable identifier — resolvable
   via `rail.sh graph <slug>` / the `get_page` op); `docid` is "gbrain:<page_id>".
 
@@ -30,13 +31,13 @@ import os
 import socket
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlencode, urlparse
 
 try:
-    from .config_schema import MissingConfigKey, gbrain_block, require  # noqa: F401  (re-exported)
+    from .config_schema import MissingConfigKey, gbrain_block, private_slug_prefixes, require  # noqa: F401  (re-exported)
 except ImportError:  # loaded as a top-level module (tests)
-    from config_schema import MissingConfigKey, gbrain_block, require  # type: ignore  # noqa: F401
+    from config_schema import MissingConfigKey, gbrain_block, private_slug_prefixes, require  # type: ignore  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,7 @@ GBRAIN_DEFAULTS: Dict[str, Any] = {
     "prefetch_limit": 3,
     "search_limit": 5,
     "intent_min_tokens": 1,    # floor for is_lookup_intent; the leader-word set is the real gate
+    "text_chars": 0,           # passage text handed over per lookup, all hits together; 0 = names only
 }
 
 # leading tokens that mark a NON-lookup turn (affirmation / imperative-action) — D-9/INV-7
@@ -96,6 +98,14 @@ def load_gbrain_config(raw: Optional[dict]) -> Dict[str, Any]:
     return cfg
 
 
+def text_budget(cfg: Dict[str, Any]) -> int:
+    """`text_chars` as a count; anything that is not a positive number is 0, names only."""
+    try:
+        return max(0, int(cfg.get("text_chars") or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def endpoint(cfg: Dict[str, Any], block: str = "mem0_gbrain") -> Tuple[str, str]:
     """(url, creds_path) from a loaded config, or MissingConfigKey naming the unset key under
     `block`, the name gbrain_block() picked."""
@@ -103,6 +113,73 @@ def endpoint(cfg: Dict[str, Any], block: str = "mem0_gbrain") -> Tuple[str, str]
 
 
 _ENDPOINT_KEYS = ("url", "creds_path")
+
+# Rows asked for on top of the caller's limit when prefixes are hidden, so a private page takes no slot.
+HIDDEN_EXTRA_ROWS = 20
+
+
+def hidden_prefixes(raw: Any, *chat_ids: Any) -> Tuple[str, ...]:
+    """The configured private prefixes an agent in this chat/thread must not see. No id is on no list.
+    ValueError on a malformed `private_slug_prefixes`."""
+    here = {str(i) for i in chat_ids if i}
+    return tuple(p.lower() for p, ids in private_slug_prefixes(raw).items() if here.isdisjoint(ids))
+
+
+def leg_state(block: str, raw: Any, cfg: Dict[str, Any], truthy: Callable[[Any], bool],
+              *chat_ids: Any) -> Tuple[bool, bool, bool, Tuple[str, ...]]:
+    """(enabled, prefetch on, search on, prefixes hidden from this chat) for a loaded config. A privacy
+    filter that cannot be read turns the leg off, with one logged error."""
+    enabled = truthy(cfg.get("enabled", False))
+    hidden: Tuple[str, ...] = ()
+    try:
+        hidden = hidden_prefixes(raw, *chat_ids)
+    except ValueError as e:
+        if enabled:
+            logger.error("gbrain document leg off: %s.%s", block, e)
+        enabled = False
+    return (enabled, enabled and truthy(cfg.get("prefetch_enabled", True)),
+            enabled and truthy(cfg.get("search_enabled", True)), hidden)
+
+
+def visible(rows: List[Dict[str, Any]], hidden: Tuple[str, ...], limit: int) -> List[Dict[str, Any]]:
+    """The first `limit` rows whose slug is under no hidden prefix."""
+    return [r for r in rows if not r["file"].lower().startswith(hidden)][:limit]
+
+
+_MIN_PASSAGE_CHARS = 200  # a shorter remainder of the budget is not worth a cut passage
+
+
+def fill_passages(rows: List[Dict[str, Any]], budget: int) -> List[Dict[str, Any]]:
+    """Best hit first, keep passage text until `budget` characters are spent; later rows stay names only."""
+    for row in rows:
+        text = row.pop("text", "")
+        if not text or (len(text) > budget and budget < _MIN_PASSAGE_CHARS):
+            continue
+        row["text"] = text if len(text) <= budget else text[:budget].rstrip() + " [cut]"
+        budget -= min(len(text), budget)
+    return rows
+
+
+class TurnDocs:
+    """One turn's own document search, run beside its memory search and read once by that turn."""
+
+    def __init__(self, search: Callable[[], List[Dict[str, Any]]], spawn: Callable[..., threading.Thread]):
+        self._search = search
+        self._rows: List[Dict[str, Any]] = []
+        self._done = threading.Event()
+        spawn(self._run, name="mem0-turn-docs").start()
+
+    def _run(self) -> None:
+        try:
+            self._rows = self._search()
+        finally:
+            self._done.set()
+
+    def block(self, deadline: float) -> str:
+        """The rendered hits, or "" when the search is not done by `deadline` (time.monotonic())."""
+        done = self._done.wait(timeout=max(0.0, deadline - time.monotonic()))
+        logger.info("gbrain.turn_docs outcome=%s hits=%d", "ok" if done else "timeout", len(self._rows) if done else 0)
+        return render_gbrain_block(self._rows) if done else ""
 
 
 def _read_client_creds(creds_path: str) -> Optional[Dict[str, str]]:
@@ -240,13 +317,13 @@ def gate_score(row: Dict[str, Any]) -> float:
     return float((fused if fused is not None else row.get("score", 0)) or 0)
 
 
-def parse_gbrain_results(payload: Any, min_score: float) -> List[Dict[str, Any]]:
+def parse_gbrain_results(payload: Any, min_score: float, with_text: bool = False) -> List[Dict[str, Any]]:
     """Pure: map a `search` tools/call response to the pointer shape.
 
     GROUND-TRUTHED response shape (v0.42.x, 2026-07-08): the MCP result carries
     result.content[0].text = a JSON ARRAY of rows, each with slug / page_id /
-    title / score (float) / chunk_text / ... . Pointers only — chunk_text is
-    DROPPED (INV-5: never inject document bodies).
+    title / score (float) / chunk_text / ... . chunk_text is DROPPED (INV-5: no document
+    bodies by default) unless `with_text`, which keeps it as `text`.
     """
     try:
         result = (payload or {}).get("result", {})
@@ -280,6 +357,7 @@ def parse_gbrain_results(payload: Any, min_score: float) -> List[Dict[str, Any]]
             "score": round(score, 4),
             "line": 0,                        # gbrain chunks carry no line numbers
             "docid": f"gbrain:{page_id}" if page_id is not None else "gbrain:",
+            **({"text": str(r.get("chunk_text") or "").strip()} if with_text else {}),
         })
     return out
 
@@ -295,6 +373,8 @@ def render_gbrain_block(hits: List[Dict[str, Any]]) -> str:
         pct = f"{round(float(h.get('score', 0)) * 100)}%"
         title = h.get("title") or h.get("file", "")
         lines.append(f"- {h.get('file','')} — {title} ({pct})")
+        # Indented: a heading or bullet inside a note never reads as part of the recall block's own list.
+        lines.extend(f"  | {ln}" for ln in h.get("text", "").splitlines() if ln.strip())
     return "\n".join(lines)
 
 
@@ -323,7 +403,7 @@ def join_blocks(mem0_block: str, docs_block: str) -> str:
 
 
 def gbrain_search(query: str, *, limit: int, min_score: float, deadline_s: float,
-                  url: str, creds_path: str,
+                  url: str, creds_path: str, with_text: bool = False,
                   ) -> List[Dict[str, Any]]:
     """Hard-cancellable `search` op against the warm gbrain serve. ANY failure -> [].
 
@@ -402,7 +482,7 @@ def gbrain_search(query: str, *, limit: int, min_score: float, deadline_s: float
         payload = _extract_json(data)
         if payload is None:
             return []
-        return parse_gbrain_results(payload, min_score)
+        return parse_gbrain_results(payload, min_score, with_text)
     except Exception as e:  # degraded-safe: ANY failure -> []
         logger.debug("gbrain_search degraded: %s", e)
         return []

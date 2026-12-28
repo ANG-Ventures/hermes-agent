@@ -17,20 +17,20 @@ from pathlib import Path
 
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field, fields, replace
-from typing import Callable, Dict, List, Optional, Any, Literal, NamedTuple
+from typing import Callable, ClassVar, Dict, List, Optional, Any, Literal, NamedTuple
 
 from .config import Platform, GatewayConfig, HomeChannel, session_isolation_flags
 from .whatsapp_identity import canonical_whatsapp_identifier
-from utils import atomic_replace
+from utils import atomic_replace, is_unrouted_base_url
 from agent.persistent_reasoning import is_persistent_config
 from gateway.session_detached import detached_route_of
 from gateway.session_identity import BROADCAST_DM_PLATFORMS, receiving_bridge_home, transport_profile_of
-from gateway.session_persistence import SessionPersistenceMixin, _DB_UNPINNED, _SESSIONS_JSON_README
+from gateway.session_persistence import ConversationWriter, RoutingFile, SessionPersistenceMixin, RESUME_RESET, _DB_UNPINNED, _SESSIONS_JSON_README
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
 from gateway.session_room_shape import SessionRoomShapeMixin, _matrix_ids
 from gateway.session_routing_state import RoutingIndexState
-from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso
+from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso, _reset_resume, stamp_cut_turn
 from gateway.session_transcript import SessionTranscriptMixin
 # Inverse of _session_key_namespace, defined in the neutral session_keys module (storage must not import gateway).
 from persistence.core.errors import RewindWouldOrphanError, TransientStoreError
@@ -570,7 +570,7 @@ def sanitize_model_override(override: Optional[dict[str, Any]]) -> Optional[dict
         return None
     cleaned = {
         k: str(v) for k, v in override.items()
-        if k in PERSISTABLE_MODEL_OVERRIDE_KEYS and v not in (None, "")
+        if k in PERSISTABLE_MODEL_OVERRIDE_KEYS and v not in (None, "") and not (k == "base_url" and is_unrouted_base_url(v))
     }
     return cleaned or None
 
@@ -620,6 +620,8 @@ class SessionEntry:
     resume_pending: bool = False
     resume_reason: Optional[str] = None  # e.g. "restart_timeout"
     last_resume_marked_at: Optional[datetime] = None
+    # Start of the turn the mark stands for (``reply_answers_cut_turn``).
+    resume_turn_started_at: Optional[datetime] = None
     # Durable marker of the executing turn; CAS-cleared on normal unwind, left behind by
     # SIGKILL/OOM so unclean startup recovers the exact session instead of guessing.
     active_turn_token: Optional[str] = None
@@ -724,6 +726,52 @@ class SessionEntry:
         "is_fresh_reset", "was_auto_reset", "auto_reset_reason", "reset_had_activity",
         "prev_session_id",
     )
+    # The fields set since ``track_changes``, equal value or not; None: not tracked. Not a dataclass field:
+    # never saved, compared, or passed on by ``replace``.
+    touched: ClassVar[Optional[set[str]]] = None
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        object.__setattr__(self, name, value)
+        if self.touched is not None:
+            self.touched.add(name)
+
+    def track_changes(self, *touched: str) -> None:
+        """Note every field set from here on: this route was read or made while state.db could not be read, and
+        only those fields go over the row it has (``reconciled``)."""
+        # Its own copy: ``to_dict`` hands out the live dict, and the loaded row must not change with it.
+        object.__setattr__(self, "metadata", dict(self.metadata))
+        object.__setattr__(self, "touched", set(touched))
+
+    def stop_tracking(self) -> None:
+        object.__setattr__(self, "touched", None)
+
+    def reconciled(self, durable: "SessionEntry", loaded: dict[str, Any]) -> "SessionEntry":
+        """This key's route after an outage start, now that state.db answers with *durable*. *loaded*: the row
+        that start took from sessions.json (empty: it had none)."""
+        touched = self.touched
+        if touched is None:
+            return self  # a /new, /resume or the like made here: the user's newest word on this chat
+        same_start = durable.session_id == loaded.get("session_id")
+        moved_on = "session_id" in touched and same_start  # compressed here: still that conversation
+        if self.session_id != durable.session_id and not moved_on:
+            if same_start:
+                return self  # the session both name had ended, and routing replaced it here
+            # The start knew no route, or an older one, only because it could not read state.db.
+            if "updated_at" in touched:
+                durable.updated_at = self.updated_at
+            if "yolo" in touched and durable.yolo and not self.yolo:
+                durable.yolo = self.yolo  # an OFF holds for the chat; an ON was given to the other session
+            if "user_stopped_at" in touched and self.user_stopped_at is not None:
+                for name in ("user_stopped_at", "user_stopped_boot_id", "user_stopped_message_id", *RESUME_RESET):
+                    setattr(durable, name, getattr(self, name))
+            return durable
+        known = loaded.get("metadata") or {}
+        mine = {name: value for name, value in self.metadata.items() if name not in known or known[name] != value}
+        for item in fields(self):
+            if item.name not in touched:
+                setattr(self, item.name, getattr(durable, item.name))  # in place: a running turn holds this entry
+        self.metadata = {**durable.metadata, **mine}  # written key by key, so *touched* does not name them
+        return self
 
     def to_dict(self) -> dict[str, Any]:
         result = {
@@ -737,6 +785,7 @@ class SessionEntry:
         # ``yolo`` keeps the pre-tri-state meaning (ON only) for older readers; ``yolo_toggle`` is authoritative.
         result["yolo"], result["yolo_toggle"] = self.yolo is True, self.yolo
         result["last_resume_marked_at"] = _iso(self.last_resume_marked_at)
+        result["resume_turn_started_at"] = _iso(self.resume_turn_started_at)
         result["active_turn_token"] = self.active_turn_token
         result["active_turn_started_at"] = _iso(self.active_turn_started_at)
         result.update((name, getattr(self, name)) for name in self._RESET_FIELDS)
@@ -827,6 +876,7 @@ class SessionEntry:
             display_name=data.get("display_name"), platform=platform,
             chat_type=data.get("chat_type", "dm"), metadata=dict(data.get("metadata") or {}),
             last_resume_marked_at=_parse_iso(data.get("last_resume_marked_at")),
+            resume_turn_started_at=_parse_iso(data.get("resume_turn_started_at")),
             active_turn_token=token, active_turn_started_at=started_at,
             had_any_turn=data.get("had_any_turn", False),
             resume_kind=data.get("resume_kind"),
@@ -1238,27 +1288,12 @@ class SessionStore(
         self.sessions_dir = sessions_dir
         self.config = config
         self._routing_state = RoutingIndexState()  # every routing-index field; see gateway/session_routing_state.py
+        self._conversations = ConversationWriter(self)
         self._valid_routing_keys: set[str] = set()
         self._reported_session_key_conflicts: set[tuple[str, str]] = set()
         self.on_session_key_conflict: Optional[Callable[[Any], None]] = None
         self.source_resolver: Optional[Callable[[SessionSource], None]] = None
-        # --- sessions.json mirror writer (off the event loop) --------------
-        # The legacy mirror is written with mkstemp + fsync + os.replace.  On
-        # the live Apollo gateway (2026-09-20) that rename blocked the event
-        # loop for >=30s, reached per turn from clear_resume_pending -> _save.
-        # When a running loop is on the calling thread the write is handed to
-        # this single writer thread, which COALESCES: N back-to-back saves
-        # collapse into one rename of the newest snapshot.
-        self._sessions_json_cv = threading.Condition(threading.Lock())
-        self._sessions_json_pending: Optional[
-            tuple[int, int, dict[str, Any], frozenset]
-        ] = None
-        self._sessions_json_writer: Optional[threading.Thread] = None
-        self._sessions_json_writer_stop = False
-        # Bumped every time the writer finishes a pending snapshot; lets
-        # flush() wait for durability without polling the filesystem.
-        self._sessions_json_written_seq = 0
-        self._sessions_json_queued_seq = 0
+        self._routing_file_state = RoutingFile()
         self._inflight_lock = threading.Lock()
         self._inflight_sessions: dict[str, _SessionFlight] = {}
         # An unscoped legacy Slack key is claimed once per process (two workspaces must not both
@@ -1275,7 +1310,7 @@ class SessionStore(
         # SessionTranscriptMixin._rebuild_fts_once for the cooldown this gates.
         self._fts_rebuild_last_attempt_at: Optional[float] = None
         self._has_active_processes_fn = has_active_processes_fn
-        self._write_sessions_json = bool(getattr(config, "write_sessions_json", True))
+        self._write_sessions_json = bool(getattr(config, "write_sessions_json", False))
 
         # Storage handles are cached per profile and resolved for the active scope per call, never bound
         # once: a multiplexed gateway serves every profile from ONE process and a handle frozen to
@@ -1441,7 +1476,7 @@ class SessionStore(
         if decision.restore_owner is not None:
             self._route_restore(decision, session_key)
         if decision.needs_recover and decision.prev_session_id is None:
-            self._route_recover(decision, session_key, source, now)
+            self._route_recover(decision, session_key, source, now, observed)
         create_kwargs = None
         if decision.entry is None:
             create_kwargs = self._route_create(
@@ -1569,7 +1604,8 @@ class SessionStore(
         return True
 
     def _route_recover(
-        self, decision: _RouteDecision, session_key: str, source: SessionSource, now: datetime
+        self, decision: _RouteDecision, session_key: str, source: SessionSource, now: datetime,
+        observed: Optional[SessionEntry] = None,
     ) -> None:
         """Adopt a recoverable state.db row, or schedule its reset (no lock held on entry)."""
         recovered = self._query_recoverable_session(session_key=session_key, source=source, now=now)
@@ -1577,6 +1613,7 @@ class SessionStore(
             return
         self._reopen_session_row(session_key, recovered.session_id)
         with self._lock:
+            self._track_outage_route_locked(recovered, observed)
             decision.entry = self._entries.setdefault(session_key, recovered)
         decision.needs_save = True
 
@@ -1592,7 +1629,9 @@ class SessionStore(
             current = self._entries.get(session_key)
             restored = current is not None and current.session_id == child
             if restored:
-                self._entries[session_key] = current = self._owner_route_entry(current, owner)
+                handed_back = self._owner_route_entry(current, owner)
+                self._track_outage_route_locked(handed_back, current)
+                self._entries[session_key] = current = handed_back
             decision.entry = current
         decision.needs_save = True
         if restored:
@@ -1621,6 +1660,8 @@ class SessionStore(
         with self._lock:
             current = self._entries.get(session_key)
             if current is None or (force_new and current is observed):
+                if not force_new and decision.reset_reason is None:
+                    self._track_outage_route_locked(candidate, observed)
                 self._entries[session_key] = current = candidate
                 self._lazy("_rows_pending", set).add(session_id)  # the caller settles it once create_kwargs land
         decision.entry = current
@@ -1760,9 +1801,9 @@ class SessionStore(
         """Persist the lane's ``/yolo`` bypass (None: back to the launch policy); False when the key has no
         entry yet or it is unchanged."""
         def _apply(entry: SessionEntry):
-            if entry.yolo is enabled:
-                return False
-            entry.yolo = enabled
+            changed = entry.yolo is not enabled
+            entry.yolo = enabled  # set even when equal: after an outage start this is the user's word, not the file's
+            return changed
         return self._update_entry(session_key, _apply)
 
     def get_model_override(self, session_key: str) -> Optional[dict[str, str]]:
@@ -1879,6 +1920,7 @@ class SessionStore(
             return 0
         old_ns, new_ns = named_profile_key_prefix(old), named_profile_key_prefix(new)
         self._ensure_loaded()
+        rename = self._profile_rename(old, new)
         with self._lock:
             held = self._state.unparsed_routes
             moving = [key for key in self._entries if key.startswith(old_ns)]
@@ -1904,7 +1946,9 @@ class SessionStore(
                 held[new_key] = {**data, "session_key": new_key,
                                  "origin": {**origin, "profile": new} if origin.get("profile") == old else origin}
             self._state.drop_routes_locked([*moving, *moving_held])
+            self._profile_renamed_locked(rename)  # before the save lists the new keys
             save = self._routing_save_locked(*(new_ns + key[len(old_ns):] for key in moving)) if moving or moving_held else None
+        self._record_profile_rename(rename)  # the profile's conversations without a route move too
         if save is not None:
             self._persist_routing_data(*save)
         return len(moving) + len(moving_held)
@@ -2187,16 +2231,10 @@ class SessionStore(
             for key in trial_retired:
                 entries.pop(key, None)
             entries[canonical] = trial[canonical]
+            self._conversation_moved(canonical, aliases)
             retired_keys |= trial_retired
             merged += trial_merged
         return merged, retired_keys
-
-    def _retired_routes_save_locked(self, retired_keys: set) -> tuple[dict[str, Any], int]:
-        """The save of a fold just applied to the live index: drops what is still kept under the retired
-        keys (a held row, the fence of an earlier write), so no later write brings an alias back. Lock
-        held; persist it, with ``retired_keys``, after releasing the lock."""
-        self._state.drop_routes_locked([key for key in retired_keys if key not in self._entries])
-        return self._routing_save_locked(*(key for key in retired_keys if key in self._entries))
 
     def _rewind_via_undo_core(
         self, session_id: str, n: int
@@ -2349,6 +2387,8 @@ class SessionStore(
                 )
                 groups.setdefault(canonical, []).append((key, entry))
             merged, retired_keys = self._merge_alias_groups(groups, self._entries)
+            for canonical, aliases in groups.items():
+                self._conversation_moved(canonical, aliases)
             save = self._retired_routes_save_locked(retired_keys) if merged else None
         if save is not None:
             self._persist_routing_data(*save, retired_keys=retired_keys)
@@ -2412,6 +2452,7 @@ class SessionStore(
         resume_kind: Optional[str] = None,
         resume_handoff: Optional[str] = None,
         resume_request_id: Optional[str] = None,
+        turn_started_at: Optional[datetime] = None,
     ) -> bool:
         """Apply a resume mark without persistence while ``_lock`` is held."""
         entry = self._entries.get(session_key)
@@ -2451,98 +2492,8 @@ class SessionStore(
         entry.resume_handoff = resume_handoff
         entry.resume_request_id = resume_request_id
         entry.last_resume_marked_at = _now()
+        stamp_cut_turn(entry, turn_started_at)
         return True
-
-    def _sessions_json_writer_loop(self) -> None:
-        """Drain the pending snapshot until stopped. One rename per wakeup."""
-        from gateway.routing_identity import SessionKeyConflict
-
-        while True:
-            with self._sessions_json_cv:
-                while (
-                    self._sessions_json_pending is None
-                    and not self._sessions_json_writer_stop
-                ):
-                    self._sessions_json_cv.wait()
-                if (
-                    self._sessions_json_pending is None
-                    and self._sessions_json_writer_stop
-                ):
-                    return
-            seq = 0
-            try:
-                with self._state.mirror_write_lock:
-                    with self._sessions_json_cv:
-                        pending = self._sessions_json_pending
-                        if pending is None:
-                            continue  # a newer inline write took its place
-                        seq, _generation, data, retired = pending
-                        self._sessions_json_pending = None
-                    self._save_sessions_json(
-                        data, **({"retired_keys": tuple(retired)} if retired else {})
-                    )
-            except SessionKeyConflict as exc:
-                self._reject_session_key_conflict(exc)
-            except Exception as exc:
-                # state.db already committed (see _dispatch_sessions_json_save:
-                # the mirror only runs off-thread when db_saved was True), so a
-                # mirror failure must not take the process down.
-                logger.warning(
-                    "gateway.session: deferred sessions.json mirror save "
-                    "failed after state.db commit: %s",
-                    exc,
-                )
-            finally:
-                with self._sessions_json_cv:
-                    # ``seq`` is the queue position of the snapshot just
-                    # written.  Coalescing means one write can satisfy several
-                    # queued positions, so the watermark jumps to seq rather
-                    # than incrementing -- that is what lets a waiter that
-                    # queued at position N return as soon as a write numbered
-                    # >= N lands.
-                    self._sessions_json_written_seq = max(self._sessions_json_written_seq, seq)
-                    self._sessions_json_cv.notify_all()
-
-    def _queue_sessions_json_save(
-        self,
-        data: dict[str, Any],
-        generation: int,
-        *,
-        retired_keys=(),
-    ) -> None:
-        """Hand the newest snapshot to the single writer thread.
-
-        Coalescing: only ONE pending snapshot is kept.  A newer generation
-        replaces an older one that has not been written yet, so N back-to-back
-        saves collapse into one mkstemp+fsync+rename.  Retired keys accumulate
-        across coalesced snapshots -- dropping them would let a superseded
-        write resurrect a key the newer snapshot deliberately retired.
-        """
-        with self._sessions_json_cv:
-            pending = self._sessions_json_pending
-            merged_retired = frozenset(retired_keys)
-            if pending is not None:
-                prev_seq, prev_gen, prev_data, prev_retired = pending
-                merged_retired = prev_retired | merged_retired
-                if prev_gen > generation:
-                    # A newer snapshot is already queued; keep it, but carry
-                    # this one's retired keys forward.
-                    self._sessions_json_pending = (
-                        prev_seq,
-                        prev_gen,
-                        prev_data,
-                        merged_retired,
-                    )
-                    return
-            self._sessions_json_queued_seq += 1
-            self._sessions_json_pending = (
-                self._sessions_json_queued_seq,
-                generation,
-                data,
-                merged_retired,
-            )
-            self._ensure_sessions_json_writer_locked()
-            self._sessions_json_cv.notify_all()
 
     def mark_user_stopped(
         self,
@@ -2647,7 +2598,7 @@ class SessionStore(
             and last_message_id >= 0
             else None
         )
-        self._clear_resume_pending_entry(entry)
+        _reset_resume(entry)
         return True
 
     def clear_stale_resume_pending(self, max_age_seconds: float) -> int:
@@ -2675,7 +2626,7 @@ class SessionStore(
                 newest_activity = entry.last_resume_marked_at
             if newest_activity >= cutoff:
                 return False
-            self._clear_resume_pending_entry(entry)
+            _reset_resume(entry)
             cleared.append((entry.session_key, max(0.0, (now - newest_activity).total_seconds())))
             return True
 
@@ -2943,6 +2894,7 @@ class SessionStore(
             entry.resume_pending = True
             entry.resume_reason = "restart_interrupted"
             entry.last_resume_marked_at = _now()
+            stamp_cut_turn(entry)
             return True
 
         return self._update_all_entries_locked(_mark_if_recent)
@@ -3000,23 +2952,6 @@ class SessionStore(
                     logger.exception("Session route conflict notification failed")
         raise conflict
 
-    def drain_sessions_json_writes(self, timeout: float = 10.0) -> bool:
-        """Block until every queued mirror write has been attempted.
-
-        For shutdown and for tests that need the on-disk file to be current.
-        Returns False on timeout.
-        """
-        deadline = time.monotonic() + timeout
-        with self._sessions_json_cv:
-            target = self._sessions_json_queued_seq
-            while self._sessions_json_written_seq < target:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                if not self._sessions_json_cv.wait(remaining):
-                    return False
-        return True
-
     @staticmethod
     def _loop_is_running() -> bool:
         """True when the CALLING thread is running an asyncio event loop.
@@ -3047,20 +2982,6 @@ class SessionStore(
         except Exception:
             logger.debug("turn handoff discard failed for %s", session_key, exc_info=True)
 
-    def _ensure_sessions_json_writer_locked(self) -> None:
-        """Start the writer thread on first use. Caller holds the condition."""
-        thread = self._sessions_json_writer
-        if thread is not None and thread.is_alive():
-            return
-        self._sessions_json_writer_stop = False
-        thread = threading.Thread(
-            target=self._sessions_json_writer_loop,
-            name="sessions-json-writer",
-            daemon=True,
-        )
-        self._sessions_json_writer = thread
-        thread.start()
-
     def _chat_pin_key(self, session_key: str, entry: Optional[SessionEntry] = None):
         entry = entry or self._entries.get(session_key)
         parts = session_key.split(":")
@@ -3073,19 +2994,6 @@ class SessionStore(
         if parts[2] == "discord":
             return parts[1], "discord", parts[4]
         return None
-
-    def stop_sessions_json_writer(self, timeout: float = 10.0) -> bool:
-        """Drain, then retire the writer thread."""
-        drained = self.drain_sessions_json_writes(timeout=timeout)
-        with self._sessions_json_cv:
-            self._sessions_json_writer_stop = True
-            thread = self._sessions_json_writer
-            self._sessions_json_cv.notify_all()
-        if thread is not None:
-            thread.join(timeout=timeout)
-        with self._sessions_json_cv:
-            self._sessions_json_writer = None
-        return drained
 
     def _find_session_key_conflict(self, candidate=None, *, entries: Optional[dict[str, SessionEntry]] = None):
         from gateway.routing_identity import SessionKeyConflict, assert_unique_routing_entries
@@ -3103,20 +3011,8 @@ class SessionStore(
     def flush(self) -> None:
         """Synchronously persist current in-memory session entries."""
         self._save_index()
-        # The save may have handed the legacy mirror to the writer thread (it
-        # does whenever the caller is on an event loop).  ``flush`` promises a
-        # durable write, so wait for the queue to drain before returning.
+        # A save on an event loop queues its sessions.json write; ``flush`` promises a durable one.
         self.drain_sessions_json_writes()
-
-    @staticmethod
-    def _clear_resume_pending_entry(entry: SessionEntry) -> None:
-        """Clear all durable recovery-marker fields on one entry."""
-        entry.resume_pending = False
-        entry.resume_reason = None
-        entry.resume_kind = None
-        entry.resume_handoff = None
-        entry.resume_request_id = None
-        entry.last_resume_marked_at = None
 
     def get_chat_model_pin(self, session_key: str):
         """Return (present, identity); a present NULL explicitly clears a pin."""

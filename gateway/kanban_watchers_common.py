@@ -54,16 +54,8 @@ async def _to_thread_process_service(func: Callable[..., Any], /, *args: Any) ->
     return await asyncio.to_thread(_run_in_fresh_context, func, *args)
 
 
-def _list_boards(kb: Any) -> list:
-    """Enumerate live boards; fall back to the default board when listing fails."""
-    try:
-        return kb.list_boards(include_archived=False)
-    except Exception:
-        return [kb.read_board_metadata(kb.DEFAULT_BOARD)]
-
-
 def _board_slugs(kb: Any) -> list:
-    return [b.get("slug") or kb.DEFAULT_BOARD for b in _list_boards(kb)]
+    return [b.get("slug") or kb.DEFAULT_BOARD for b in kb.sweep_boards()]
 
 
 def _cap_int(raw: Any) -> Optional[int]:
@@ -140,6 +132,9 @@ def _kanban_dispatch_allowed() -> bool:
     else:
         if check_paused("kanban", logger):
             return False
+    from gateway.kanban_pointer_fault import board_is_here
+    if not board_is_here():  # the board lives on another computer (t_5eb5b001), or the pointer cannot be read
+        return False
     try:
         from hermes_cli.kanban_dispatch_pause import check as dispatch_paused
     except ImportError:

@@ -11,6 +11,8 @@ import pytest
 from cron import jobs
 from cron.scheduler import _resolve_job_fallback_chain
 
+pytestmark = pytest.mark.usefixtures("lane_names")
+
 MODEL = "claude-fable-5-1"
 GLOBAL = [{"provider": "claude-alr", "model": MODEL}, {"provider": "claude-dtlr", "model": MODEL}]
 
@@ -27,6 +29,7 @@ def served(monkeypatch):
     monkeypatch.setattr(jobs, "_require_known_job_route", lambda *a, **k: None)
     monkeypatch.setattr(jobs, "_resolve_stored_model_pair", lambda m, p: (m, p))
     monkeypatch.setattr("hermes_cli.model_policy.validate_worker_model", lambda *a, **k: None)
+    monkeypatch.setattr("hermes_cli.model_policy.sub_pin_admission_error", lambda name: None)
     return refuse
 
 
@@ -36,9 +39,9 @@ def _create(tmp_path, **kw):
         return next(j for j in jobs.load_jobs() if j["id"] == job["id"])
 
 
-@pytest.mark.parametrize("lane", ["claude-alr", "claude-apr", "claude-alrf", "claude-ahpx-3"])
+@pytest.mark.parametrize("lane", ["claude-alr", "claude-apr", "claude-alrf", "claude-alx-3"])
 def test_a_lane_pin_gets_dtlr_then_btpr(tmp_path, served, lane):
-    job = _create(tmp_path, model=MODEL, provider=lane)
+    job = _create(tmp_path, model=MODEL, provider=lane, pin_sub_reason="seat test")
     assert job["fallback"] == [{"provider": "claude-dtlr", "model": MODEL},
                                {"provider": "claude-btpr", "model": MODEL}]
     assert job["allow_cross_provider_fallback"] is True

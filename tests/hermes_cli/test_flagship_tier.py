@@ -1,0 +1,226 @@
+"""A registry row's ``tier: flagship`` bans an id for workers and crons even when its name has none of the
+three flagship words (ontology A1 M2, t_e2ff2e1c). The word test stays; the tier only adds matches."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from cron.fork_ext.fable_refusal import CronFlagshipRefused, admit
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import model_policy as mp
+
+NEW = "gpt-9-nova"
+#: A built-in id: its row is never read for price or window, but its tier must count.
+BUILTIN = "claude-opus-5-5"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch, proven_operator):
+    root = tmp_path / ".hermes"
+    (root / "config").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    _rows(root, {NEW: {"tier": "flagship"}, "claude-nova-9-1": {"tier": "flagship"},
+                 "gpt-9-sol": {"context": 1000}, "gpt-9-astra": {"context": 1000}})
+    (root / "config" / "model-slots.json").write_text(json.dumps({"slots": {"nova": NEW, "sol": "gpt-9-sol"}}))
+    return root
+
+
+def _rows(root, rows):
+    (root / "config" / "model-meta.json").write_text(json.dumps({"models": rows}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("model", [
+    NEW, "GPT-9-Nova", f"cpa/{NEW}", f"openrouter/openai/{NEW}", "nova", "cpa/nova", f"{NEW}-900k",
+    "claude-nova-9.1", "claude-nova-9-1-20270101",
+    f"openai-codex:{NEW}", f"openai-codex:{NEW}-900k", "anthropic:claude-nova-9.1", f"openai/{NEW}:free",
+])
+def test_tier_row_matches_every_spelling(home, model):
+    assert mp.flagship_model_match(model, {}) == "tier: flagship"
+    with pytest.raises(ValueError, match="orchestrator-only"):
+        mp.validate_worker_model(model, config={})
+
+
+@pytest.mark.parametrize("key, model", [
+    (f"{NEW}:free", f"custom:openai/{NEW}:free"), (f"{NEW}:free", f"openrouter/openai/{NEW}:free"),
+    (f"{NEW}:free", f"custom:{NEW}:free"), (f"openai/{NEW}", f"custom:openai/{NEW}:free"),
+    (f"openai/{NEW}", f"openrouter/openai/{NEW}-900k"),
+])
+def test_tagged_or_vendor_row_key_is_found_behind_a_route_prefix(home, key, model):
+    _rows(home, {key: {"tier": "flagship"}})
+    with pytest.raises(CronFlagshipRefused):
+        admit("j", model, None)
+    assert mp.flagship_model_match(NEW, {}) == "tier: flagship"  # a tag is a price plan, not another model
+
+
+@pytest.mark.parametrize("key, model, provider", [
+    ("z-ai/glm-5.3", "glm-5.3", "nvidia"),  # agent_init restores the vendor from the static catalog
+    ("nvidia/nemotron-3-ultra-550b-a55b", "nemotron-3-ultra-550b-a55b", "nvidia"),
+    (f"openai/{NEW}", "nova", "openrouter"),  # a slot's id gets the vendor prefix
+])
+def test_the_id_a_provider_turns_the_name_into_is_checked(home, key, model, provider):
+    _rows(home, {key: {"tier": "flagship"}})
+    with pytest.raises(CronFlagshipRefused):
+        admit("j", model, None)  # no provider in hand: any provider's spelling counts
+    with pytest.raises(ValueError, match="orchestrator-only"):
+        mp.validate_worker_model(f"{provider}/{model}", config={})
+    assert mp.flagship_model_match(model, {}, provider) == "tier: flagship"
+    assert mp.flagship_model_match(model, {}, "custom") is None  # custom sends the name as given
+
+
+@pytest.mark.parametrize("key", [
+    "anthropic/claude-nova-9-1:free", "anthropic/claude-nova-9-1", "anthropic/claude-nova-9.1:free"])
+@pytest.mark.parametrize("model", [
+    "anthropic/claude-nova-9-1:free", "anthropic/claude-nova-9.1:free", "anthropic/claude-nova-9-1-20270101:free",
+    "custom:anthropic/claude-nova-9-1-20270101:free", "openrouter/anthropic/claude-nova-9.1-20270101:free",
+    "claude-nova-9-1", "claude-nova-9.1", "claude-nova-9-1-20261227", "anthropic/claude-nova-9.1",
+    "claude-nova-9.1:beta",
+])
+def test_vendor_and_tag_row_covers_every_spelling_tagged_or_not(home, key, model):
+    _rows(home, {key: {"tier": "flagship"}, "claude-nova-9-1": {"tier": "standard"}})
+    with pytest.raises(CronFlagshipRefused):
+        admit("j", model, None)
+    with pytest.raises(ValueError, match="orchestrator-only"):
+        mp.validate_worker_model(model, config={})
+    for other in (f"{NEW}:free", "claude-nova-9-2:free", "claude-nova-9-2", "free"):
+        assert mp.flagship_model_match(other, {}) is None
+
+
+@pytest.mark.parametrize("key, model", [
+    ("free", f"{NEW}:free"), ("free", f"custom:{NEW}:free"), ("free", f"openrouter/openai/{NEW}:free"),
+    (NEW, f"custom:qwen3:{NEW}"), (NEW, f"other:{NEW}"),
+])
+def test_a_tag_is_never_read_as_a_model_id(home, key, model):
+    _rows(home, {key: {"tier": "flagship"}})
+    assert mp.flagship_model_match(model, {}) is None
+    assert mp.flagship_model_match(key, {}) == "tier: flagship"
+
+
+def test_worker_dispatch_refuses_a_tier_flagship_until_overridden(home, all_assignees_spawnable):
+    kb.init_db()
+    spawned = []
+    with kb.connect() as conn:
+        with pytest.raises(ValueError, match="orchestrator-only"):
+            kb.create_task(conn, title="pinned", assignee="worker", model_override=NEW)
+        task_id = kb.create_task(conn, title="row written by hand", assignee="worker")
+        conn.execute("UPDATE tasks SET model_override = ? WHERE id = ?", (NEW, task_id))
+        conn.commit()
+        refused = kbd.dispatch_once(conn, spawn_fn=lambda task, ws: spawned.append(task.id))
+        assert (refused.flagship_refused, spawned) == ([task_id], [])
+        kb.add_comment(conn, task_id, "apollo", "flagship override: approved")
+        kbd.dispatch_once(conn, spawn_fn=lambda task, ws: spawned.append(task.id))
+    assert spawned == [task_id]
+
+
+def test_cron_run_refuses_a_tier_flagship(home):
+    sol = {"provider": "cpa", "model": "gpt-9-sol"}
+    with pytest.raises(CronFlagshipRefused):
+        admit("j", NEW, None)
+    with pytest.raises(CronFlagshipRefused):
+        admit("j", f"openai-codex:{NEW}", None)  # the agent strips the prefix after this check
+    route = admit("j", "gpt-9-sol", [{"provider": "cpa", "model": NEW}, sol])
+    assert (route.chain, route.refused) == ([sol], [f"cpa/{NEW}"])
+
+
+def test_word_test_stays_without_a_row_or_a_tier(home):
+    assert mp.flagship_model_match("claude-fable-9", {}) == "fable"  # no row
+    assert mp.flagship_model_match("gpt-9-astra", {}) == "astra"  # a row without a tier
+    for ordinary in ("gpt-9-sol", "sol", "gpt-9-nova-mini", "no-such-model", "openai-codex:gpt-9-sol", "qwen3:8b"):
+        assert mp.flagship_model_match(ordinary, {}) is None
+
+
+def test_a_miss_spells_the_name_for_every_provider_only_once(home, monkeypatch):
+    """The dispatcher asks for every candidate card of a tick; one miss is dozens of normalizations."""
+    from hermes_cli import model_normalize
+
+    real, calls = model_normalize.normalize_model_for_provider, []
+    monkeypatch.setattr(model_normalize, "normalize_model_for_provider", lambda *a: calls.append(a) or real(*a))
+    mp.flagship_model_match("gpt-9-sol", {})  # provider discovery is done after this
+    calls.clear()
+    assert mp.flagship_model_match("kimi-k9", {}) is None
+    once = len(calls)
+    for _ in range(99):
+        assert mp.flagship_model_match("kimi-k9", {}) is None
+    assert (once > 0, len(calls)) == (True, once)
+
+
+def test_a_remembered_miss_ends_when_what_it_was_read_from_changes(home):
+    from hermes_cli import provider_seam
+
+    named, late = f"custom:box:{NEW}", f"late-provider:{NEW}"
+    assert [mp.flagship_model_match(m, {}) for m in (named, late, "gpt-9-sol")] == [None] * 3
+    (home / "config.yaml").write_text(json.dumps({"providers": {"box": {"base_url": "http://127.0.0.1:1/v1"}}}))
+    assert mp.flagship_model_match(named, {}) == "tier: flagship"
+    before = provider_seam.snapshot()
+    try:
+        provider_seam.publish({"_KNOWN_PROVIDER_NAMES": ["late-provider"]})
+        assert mp.flagship_model_match(late, {}) == "tier: flagship"
+    finally:
+        provider_seam._restore(before)
+    _rows(home, {"gpt-9-sol": {"tier": "flagship"}})
+    assert mp.flagship_model_match("gpt-9-sol", {}) == "tier: flagship"
+    assert mp.flagship_model_match("sol", {}) == "tier: flagship"
+
+
+def test_builtin_id_reads_its_tier(home):
+    from agent.model_identity import model_identity
+
+    assert model_identity(BUILTIN).builtin
+    assert mp.flagship_model_match(BUILTIN, {}) is None
+    _rows(home, {BUILTIN: {"tier": "flagship"}})
+    assert mp.flagship_model_match(BUILTIN, {}) == "tier: flagship"
+
+
+@pytest.mark.parametrize("words", [["ultra-worker"], ["fable", "astra", "mythos"]])
+def test_configured_list_is_the_whole_ban_for_workers_but_not_for_crons(home, words):
+    (home / "config.yaml").write_text(json.dumps({"kanban": {"banned_worker_model_substrings": words}}))
+    assert mp.flagship_model_match(NEW) is None
+    assert mp.flagship_model_match(f"{words[0]}-1") == words[0]
+    with pytest.raises(CronFlagshipRefused):
+        admit("j", NEW, None)
+
+
+@pytest.mark.parametrize("text", ["{torn", "[]", '{"models": {"gpt-9-nova": {"tier": 3}}}', None])
+def test_view_never_read_well_leaves_the_word_test(home, text):
+    path = home / "config" / "model-meta.json"
+    path.unlink()
+    if text is not None:
+        path.write_text(text)
+    assert mp.flagship_model_match(NEW, {}) is None
+    assert mp.flagship_model_match("claude-fable-5-2", {}) == "fable"
+
+
+@pytest.mark.parametrize("text", [
+    "{torn", "[]", "{}", '{"models": []}', '{"models": {}}', '{"models": {"gpt-9-nova": 3}}', None,
+    *(json.dumps({"models": {NEW: {"tier": tier}}}) for tier in (3, None, "", ["flagship"])),
+])
+def test_bad_registry_keeps_the_last_good_tiers(home, text):
+    from hermes_cli.model_registry import registry_context_length
+
+    path = home / "config" / "model-meta.json"
+    assert registry_context_length("gpt-9-sol") == 1000  # any reader of the view primes the tiers
+    for _ in range(2):  # a second bad read does not lose them either
+        path.unlink(missing_ok=True)
+        if text is not None:
+            path.write_text(text)
+        assert mp.flagship_model_match(NEW, {}) == "tier: flagship"
+        with pytest.raises(CronFlagshipRefused):
+            admit("j", NEW, None)
+        assert mp.flagship_model_match("gpt-9-sol", {}) is None
+    _rows(home, {NEW: {"context": 1000}})  # a good registry without the tier lifts the ban
+    assert mp.flagship_model_match(NEW, {}) is None
+
+
+def test_one_bad_row_leaves_the_other_rows_as_written(home):
+    assert mp.flagship_model_match(NEW, {})
+    _rows(home, {NEW: {"tier": 3}, "gpt-9-sol": {"tier": "flagship"}, "claude-nova-9-1": {}})
+    assert [bool(mp.flagship_model_match(m, {})) for m in (NEW, "gpt-9-sol", "claude-nova-9-1")] == [True, True, False]
+
+
+def test_profile_allowance_covers_a_tier_flagship_default(home):
+    cfg = {"kanban": {"flagship_profile_allowances": {"tiresias": "Ace D1"}}}
+    assert mp.profile_flagship_allowance("tiresias", NEW, cfg) == "Ace D1"
+    assert mp.profile_flagship_allowance("other", NEW, cfg) is None

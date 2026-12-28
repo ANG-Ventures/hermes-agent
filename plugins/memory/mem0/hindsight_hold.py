@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from . import window
+from .tool_names import current_name
 
 logger = logging.getLogger(__name__)
 
@@ -80,9 +81,19 @@ def held_ids(tool: str, agent_id: str) -> int:
     for line in held():
         with contextlib.suppress(ValueError):
             e = json.loads(line)
-            if (e["tool"], e["agent_id"]) == (tool, agent_id) and not e["args"].get("restore"):
+            if (current_name(e["tool"]), e["agent_id"]) == (tool, agent_id) and not e["args"].get("restore"):
                 n += len(e["args"].get("memory_ids") or [])
     return n
+
+
+def held_names() -> set:
+    """Every memory id that a held call names."""
+    out: set = set()
+    for line in held():
+        with contextlib.suppress(ValueError, KeyError, AttributeError):
+            args = json.loads(line)["args"]
+            out.update([*(args.get("memory_ids") or []), *filter(None, [args.get("memory_id")])])
+    return out
 
 
 # ---- hold -----------------------------------------------------------------------------------------
@@ -186,16 +197,16 @@ def _provider(entry: Dict[str, Any]):
 def _apply(entry: Dict[str, Any]) -> str:
     """"", or why a stored correction left the old fact live for good. Raises when the row must stay or be set aside."""
     from .capture_drain import _classify_add_error
-    tool, args = entry["tool"], entry["args"]
+    tool, args = current_name(entry["tool"]), entry["args"]
     errors: List[Exception] = []
     try:
         with _profile(entry["home"]):
             p = _provider(entry)
-            if tool == "mem0_conclude":
+            if tool == "memory_conclude":
                 if not p._queued_conclude_landed(args):
                     p._land_queued_conclude(args)
                 return ""
-            out = p.remember(**args) if tool == "mem0_remember" else json.loads(p.handle_tool_call(tool, args))
+            out = p.remember(**args) if tool == "memory_remember" else json.loads(p.handle_tool_call(tool, args))
         if (why := str(out.get("not_retired") or "")).startswith("hiding it failed"):
             raise StoreError(why)  # the correction is stored, the old fact still live: the next run hides it
         if out.get("error"):  # one per id when there are ids: a row is rejected only if every failed id was
@@ -276,7 +287,7 @@ def dry_run() -> int:
     for line in held():
         try:
             e = _parse(line)
-            verb = e["tool"].removeprefix("mem0_") if not e["args"].get("restore") else "restore"
+            verb = current_name(e["tool"]).removeprefix("memory_") if not e["args"].get("restore") else "restore"
             ids = len(e["args"].get("memory_ids") or []) or int(bool(e["args"].get("memory_id")))
             key = (verb, e["agent_id"], e["target"].partition("#")[2])
             try:

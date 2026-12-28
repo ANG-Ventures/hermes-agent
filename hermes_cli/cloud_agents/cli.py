@@ -27,8 +27,9 @@ _BLOCKED = {
     "rollout_capacity": "Hermes Cloud is not taking new agents right now. Join the waitlist on Nous Portal.",
     "insufficient_balance": "Your team needs at least ${min:g} of credit on Nous Portal to create an agent.",
 }
-_REPLACES = ("This replaces {name} with this Hermes: its memory, persona, skills, conversations, scheduled "
-             "jobs, agents, settings and API keys become this machine's. {name} keeps its Nous Portal "
+_REPLACES = ("This replaces {name} with this Hermes: its memory, persona, skills, the default agent's "
+             "conversations, scheduled jobs, agents, settings and API keys become this machine's. The conversations "
+             "of your other agents are not sent. {name} keeps its Nous Portal "
              "sign-in, model and provider, Hermes Cloud tools, dashboard sign-in and scheduler settings, "
              "and takes a backup of itself first, so you can undo it.")
 _NEW_NAME_MAX = 64

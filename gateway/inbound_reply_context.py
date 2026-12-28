@@ -12,6 +12,8 @@ import asyncio
 import logging
 from typing import Any, Awaitable, Callable, Optional
 
+from session_rules.fork_markers import defuse_steer_origin
+
 # The ``cron.wrap_response`` header (cron/scheduler_delivery.py); unwrapped deliveries carry no marker.
 CRON_DELIVERY_PREFIX = "Cronjob Response: "
 # rich_sent_store tag on every message a wrapped delivery was split into: only the first chunk
@@ -80,7 +82,7 @@ def reply_pointer(reply_text: str, *, own_message: bool = False, replied_to: Opt
     A quoted bot message sent before its tool-call markup was stripped (#61217) has the markup
     redacted, on every platform, so it never re-enters the model as reply context."""
     from agent.message_sanitization import strip_internal_markup
-    reply_text = strip_internal_markup(reply_text) or ""
+    reply_text = defuse_steer_origin(strip_internal_markup(reply_text) or "")
     if not reply_text.lstrip().startswith(CRON_DELIVERY_PREFIX) and replied_to and replied_to[2]:
         from gateway import rich_sent_store
         platform, chat_id, message_id = replied_to
@@ -96,3 +98,28 @@ def reply_pointer(reply_text: str, *, own_message: bool = False, replied_to: Opt
         )
     who = " your previous message" if own_message else ""
     return f'[Replying to{who}: "{reply_text}"]'
+
+
+def with_reply_pointer(event: Any, source: Any, message_text: str) -> str:
+    """*message_text* behind the pointer to the message *event* replies to, for a turn-opening message and a
+    mid-turn steer alike; unchanged when it is no reply or the quoted text is gone (a deleted message)."""
+    if not (getattr(event, "reply_to_text", None) and event.reply_to_message_id):
+        return message_text
+    # Always inject the reply-to pointer even when the quoted text is already in history:
+    # it's disambiguation (*which* prior message), not deduplication.
+    # Adapters resolve the original message (or the user's native partial quote).
+    # A preview here silently loses later list items and code; keep that context intact.
+    pointer = reply_pointer(
+        str(event.reply_to_text), own_message=bool(getattr(event, "reply_to_is_own_message", False)),
+        replied_to=(source.platform, source.chat_id, event.reply_to_message_id))
+    return f"{pointer}\n\n{message_text}"
+
+
+def steer_body(event: Any, source: Any, text: str) -> str:
+    """The words of a mid-turn steer, as they go under its origin envelope: behind the reply pointer, and through
+    the inbound card mask, which only turn-opening messages pass otherwise (agent/turn_context.py). An origin
+    envelope the sender pasted is defused; a leftover steer's own is real, and redelivery reads it."""
+    from agent.redact_cards import mask_user_message_content
+    if not getattr(event, "_leftover_steer", False):
+        text = defuse_steer_origin(text)
+    return mask_user_message_content(with_reply_pointer(event, source, text))

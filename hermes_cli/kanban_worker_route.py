@@ -21,6 +21,8 @@ import os
 from types import SimpleNamespace
 from typing import Optional
 
+from agent import execution
+
 logger = logging.getLogger(__name__)
 
 WORKER_ROUTE_SUBSTITUTED_EVENT = "worker_route_substituted"
@@ -28,7 +30,7 @@ WORKER_ROUTE_PIN_REFUSED_EVENT = "worker_route_pin_refused"
 
 
 def _is_owning_worker() -> bool:
-    if not os.environ.get("HERMES_KANBAN_TASK"):
+    if not execution.current().task_id:
         return False
     try:
         from agent.delegation_context import owns_kanban_worker_authority
@@ -60,7 +62,7 @@ def pinned_worker_provider(explicit_provider: Optional[str]) -> Optional[str]:
 
 
 def _append_run_event(kind: str, payload: dict) -> bool:
-    task_id = os.environ.get("HERMES_KANBAN_TASK")
+    task_id = execution.current().task_id
     if not task_id or not _is_owning_worker():
         return False
     run_raw = os.environ.get("HERMES_KANBAN_RUN_ID")
@@ -100,7 +102,7 @@ def record_worker_route_substitution(
     (failover mid-turn). ``to_provider`` is the pool that actually serves the
     run, so ``rate_limit_circuits`` charges a rate-limited close to it.
     """
-    if not os.environ.get("HERMES_KANBAN_TASK"):
+    if not execution.current().task_id:
         return False
     payload = {
         "stage": stage,
@@ -113,7 +115,7 @@ def record_worker_route_substitution(
         payload["reason"] = str(reason)[:300]
     logger.warning(
         "PHASE=kanban_worker_route_substituted task=%s stage=%s %s/%s -> %s/%s reason=%s",
-        os.environ.get("HERMES_KANBAN_TASK"), stage, from_provider, from_model,
+        execution.current().task_id, stage, from_provider, from_model,
         to_provider, to_model, payload.get("reason"),
     )
     return _append_run_event(WORKER_ROUTE_SUBSTITUTED_EVENT, payload)
@@ -142,7 +144,7 @@ def record_worker_route_pin_refused(
         payload["reason"] = str(reason)[:300]
     logger.warning(
         "PHASE=kanban_worker_route_pin_refused task=%s stage=%s provider=%s model=%s rate_limited=%s reason=%s",
-        os.environ.get("HERMES_KANBAN_TASK"), stage, provider, model, rate_limited, payload.get("reason"),
+        execution.current().task_id, stage, provider, model, rate_limited, payload.get("reason"),
     )
     return _append_run_event(WORKER_ROUTE_PIN_REFUSED_EVENT, payload)
 
@@ -204,7 +206,7 @@ def card_pinned_route() -> tuple:
     when the board cannot be read: an unreadable pin must not strand a worker
     without its fallback chain.
     """
-    task_id = os.environ.get("HERMES_KANBAN_TASK")
+    task_id = execution.current().task_id
     if not task_id or not _is_owning_worker():
         return None, None
     if task_id in _card_pin_cache:
@@ -293,7 +295,7 @@ def _fallback_flagship_unauthorized(to_model) -> bool:
             from hermes_constants import get_default_hermes_root
 
             path = get_default_hermes_root() / "config.yaml"
-            if path.exists() and path.stat().st_size:
+            if path.exists() and path.stat().st_size:  # config-reader: ok — byte size only: a host policy that did not read must refuse
                 return True     # the host policy exists but did not read: fail closed
         if not any(is_firepower_model(to_model, cfg) for cfg in (load_config(), host)):
             return False
@@ -301,7 +303,7 @@ def _fallback_flagship_unauthorized(to_model) -> bool:
 
         conn = kb.connect()
         try:
-            return not kb._card_flagship_authorized(conn, os.environ.get("HERMES_KANBAN_TASK") or "")
+            return not kb._card_flagship_authorized(conn, execution.current().task_id or "")
         finally:
             conn.close()
     except Exception:
@@ -407,12 +409,12 @@ def apply_pin_refusal_to_result(agent, result):
         # Exit as a real failure so the dispatcher books ``provider_rejected`` and counts it.
         logger.warning(
             "PHASE=kanban_worker_pin_provider_rejected task=%s status=%s",
-            os.environ.get("HERMES_KANBAN_TASK"), rejected,
+            execution.current().task_id, rejected,
         )
         return result
     logger.warning(
         "PHASE=kanban_worker_pin_refused_exit task=%s original_failure_reason=%s",
-        os.environ.get("HERMES_KANBAN_TASK"), result.get("failure_reason"),
+        execution.current().task_id, result.get("failure_reason"),
     )
     result["failure_reason"] = PINNED_PROVIDER_FAILURE_REASON
     return result
@@ -569,7 +571,7 @@ def mark_live_route_unsupported(agent, *, reason: str) -> None:
     next-dispatch), and any live event already pending is refused on the
     board rather than silently dropped. Never raises.
     """
-    task_id = os.environ.get("HERMES_KANBAN_TASK")
+    task_id = execution.current().task_id
     if not task_id or not _is_owning_worker() or not _bound_live_agent(agent):
         return
     try:
@@ -663,7 +665,7 @@ def apply_pending_live_route(agent, *, iteration: int, active_system_prompt=None
     failover does). Never raises: a failed poll or switch leaves the worker on
     its current route and is recorded as ``route_switch_refused``.
     """
-    task_id = os.environ.get("HERMES_KANBAN_TASK")
+    task_id = execution.current().task_id
     if not task_id or not _is_owning_worker() or not _bound_live_agent(agent):
         return active_system_prompt
     try:

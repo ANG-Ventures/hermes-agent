@@ -3,8 +3,10 @@
 The job's output becomes one message in the room's log, labelled with the job's name. It starts a round
 only for the members it @mentions (``@all`` addresses everyone); without a mention it is only a message in
 the room, so a feed of scheduled results never makes every Bot answer it. Failure notices never start a
-round. The post is appended to the hosting gateway's room store directly; the room worker picks it up on
-its next poll, so delivery does not need the Desktop open. A room store is a home and a placement: the home's
+round. A post that @mentions somebody also records the job's own instructions, for the prompts of the
+members it reaches: they act on the output, so the job's limits hold for them. The post is appended to the
+hosting gateway's room store directly; the room worker picks it up on its next poll, so delivery does not
+need the Desktop open. A room store is a home and a placement: the home's
 ``state.db`` (``'profile'``) or its install's ``shared-state.db`` (``'shared'``), reached through a storage
 handle on that home; the probes create and migrate nothing.
 """
@@ -101,6 +103,7 @@ def _serves(store: RoomStore, room_id: str) -> bool:
 
 def deliver_to_room(job: dict, content: str, address: str, *, for_failure: bool = False) -> Optional[str]:
     """Post one cron output into a hosted room. None on success, else an error string."""
+    from cron.bot_chat_legacy import bot_chat_instructions
     from cron.scheduler_delivery import _redact_cron_payload
     from gateway.hosted_room_context import post_scheduled_message
     from gateway.hosted_rooms import AuthorityConflictError
@@ -125,7 +128,8 @@ def deliver_to_room(job: dict, content: str, address: str, *, for_failure: bool 
             event = post_scheduled_message(
                 handle, placement=store[1], room_id=room_id, job_id=job_id,
                 job_name=_redact_cron_payload(str(job.get("name") or job_id), "job name"),
-                run_key=run_key, text=_redact_cron_payload(content, "room payload"), notice=for_failure)
+                run_key=run_key, text=_redact_cron_payload(content, "room payload"), notice=for_failure,
+                instructions=bot_chat_instructions(job))
         logger.info("Job '%s': %s Group Chat %s (seq %s)", job_id,
                     "already posted this run to" if event.get("idempotent") else "posted to", room_id, event.get("seq"))
         return None

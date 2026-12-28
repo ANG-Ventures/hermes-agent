@@ -61,7 +61,7 @@ def _ev(conn, tid, kind, payload, run_id=None, created=None):
 
 
 def _run(conn, tid, status="running"):
-    return conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at) VALUES (?, 'alpha', ?, ?)",
+    return conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, host) VALUES (?, 'alpha', ?, ?, 'zeta-box')",
                         (tid, status, NOW - 200)).lastrowid
 
 
@@ -135,9 +135,6 @@ READERS = {
         lambda c, i: [(rid, via) for _t, rid, via in
                       __import__("hermes_cli.kanban_headroom", fromlist=["x"]).running_reservations(c)],
         lambda v: v == [("res-1", None)]),
-    "worker_pool.running_by_host": (
-        lambda c, i: __import__("hermes_cli.kanban_worker_pool", fromlist=["x"]).running_by_host(c),
-        lambda v: v == {"zeta-box": 1}),
     "placement_view._running": (
         lambda c, i: _strip_ids(__import__("hermes_cli.kanban_placement_view", fromlist=["x"])._running(c),
                                 "task_id", "run_id"),
@@ -170,16 +167,13 @@ READERS = {
                       __import__("hermes_cli.kanban_db_dispatch", fromlist=["x"])._wait_history(
                           c, [i["held"]], NOW - 10_000)[0].get(i["held"], [])],
         lambda v: v == ["pause_hold"]),
-    "studio_allowlist._spent_on_studio": (
-        lambda c, i: __import__("hermes_cli.kanban_studio_allowlist", fromlist=["x"])._spent_on_studio(
-            c, i["running"], 0),
-        lambda v: v is False),  # the run is on a pool host, so a --once override is NOT spent
     "studio_allowlist._episode_events": (
         lambda c, i: [k for k, _c, _p in __import__("hermes_cli.kanban_studio_allowlist", fromlist=["x"])
                       ._episode_events(c, i["held"], ())],
         lambda v: v == []),  # an open (uncleared) wait is not an episode end on either name
     "continuation.backfill_origin_hosts": (
-        lambda c, i: (__import__("hermes_cli.kanban_continuation", fromlist=["x"]).backfill_origin_hosts(c),
+        lambda c, i: (c.execute("UPDATE task_runs SET host=NULL") and
+                      __import__("hermes_cli.kanban_continuation", fromlist=["x"]).backfill_origin_hosts(c),
                       c.execute("SELECT host FROM task_runs WHERE id=?", (i["run"],)).fetchone()[0]),
         lambda v: v == (1, "zeta-box")),
     "placement_gates.KIND_GUARD_SQL": (

@@ -184,6 +184,16 @@ def _stop_in_child(tmp_path, **opts):
     return log, child.returncode, {**marks, "exit": ended_at - marks["stop_begins_at"]}
 
 
+def _resume_marks(home) -> int:
+    """How many routes the next start finds marked to resume."""
+    db = sqlite3.connect(home / "state.db")
+    try:
+        rows = db.execute("SELECT entry_json FROM gateway_routing").fetchall()
+    finally:
+        db.close()
+    return sum(1 for (entry,) in rows if json.loads(entry).get("resume_pending"))
+
+
 def _recorded_rows(home):
     [ledger] = home.rglob("turns.db")
     with sqlite3.connect(ledger) as conn:
@@ -201,8 +211,7 @@ def test_a_stop_with_busy_turns_ends_before_the_watchdog(tmp_path):
     assert marks["exit"] < EXIT_TIMEOUT_S, log
     assert f"0 of {TURNS} agent(s) finalized" in log, log
 
-    entries = json.loads((tmp_path / "sessions" / "sessions.json").read_text(encoding="utf-8"))
-    assert sum(1 for e in entries.values() if isinstance(e, dict) and e.get("resume_pending")) == TURNS
+    assert _resume_marks(tmp_path) == TURNS
     assert _recorded_rows(tmp_path) == sorted(marks["stop_turn_ids"]), log
 
 
@@ -280,8 +289,7 @@ def test_a_stop_with_many_turns_cuts_its_drain(tmp_path):
     assert log.count(f"Shutdown drain cut to 1.0s (from 30.0s): {TURNS} turn(s) running at its start") == 1, log
     assert f"with {TURNS} active agent(s)" in log, "the turns are interrupted as after a full drain\n" + log
     assert marks["stop"] < 30.0, log
-    entries = json.loads((tmp_path / "sessions" / "sessions.json").read_text(encoding="utf-8"))
-    assert sum(1 for e in entries.values() if isinstance(e, dict) and e.get("resume_pending")) == TURNS
+    assert _resume_marks(tmp_path) == TURNS
     assert _recorded_rows(tmp_path) == sorted(marks["stop_turn_ids"]), log
 
 

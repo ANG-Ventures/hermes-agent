@@ -12,6 +12,8 @@ from typing import Any, Iterator
 
 import logging
 
+from agent import execution
+
 logger = logging.getLogger(__name__)
 
 # "Never set here" (falls back to os.environ for CLI/cron) vs "" = explicitly cleared (no fallback).
@@ -248,12 +250,15 @@ def set_session_vars(
     # subprocess-env bridge uses this to switch from "os.environ fallback" to
     # "ContextVar-authoritative, strip on _UNSET" — see session_context_engaged.
     engage_session_context()
+    # A binding without a key is not a turn (a cron job, a settings page). Before the variables: a key set before a
+    # fault would stay.
+    turn = [execution.push_turn(session_id)] if session_key else []
     values = (
         platform, source, chat_id, chat_type, chat_name, thread_id, user_id, user_id_alt,
         user_name, scope_id, session_key, session_id, ui_session_id, message_id, profile,
         cron_session, parent_chat_id, user_id if actor_id is None else actor_id, user_name if actor_name is None else actor_name,
     )
-    tokens = [var.set(value) for var, value in zip(_SESSION_VARS, values)]
+    tokens = turn + [var.set(value) for var, value in zip(_SESSION_VARS, values)]
     tokens.append(_SESSION_ASYNC_DELIVERY.set(bool(async_delivery)))
     tokens.append(_SESSION_HISTORY_DELIVERY.set(_UNSET if session_history_delivery is None else session_history_delivery))
     tokens.append(_SESSION_TURN_EVENT.set(turn_event))
@@ -297,6 +302,7 @@ def clear_session_vars(tokens: list) -> None:
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
     _SESSION_TURN_EVENT.set(None)
+    execution.leave_turn()
     _runtime_cwd("clear_session_cwd")
 
 
@@ -311,6 +317,7 @@ def reset_session_vars() -> list:
     tokens.append(_SESSION_ASYNC_DELIVERY.set(_UNSET))
     tokens.append(_SESSION_HISTORY_DELIVERY.set(_UNSET))
     tokens.append(_SESSION_TURN_EVENT.set(None))
+    tokens.append(execution.leave_turn())
     try:
         # The logical cwd goes back to "never bound" too (not "" — that is the
         # cleared state), and its token joins the list so the restore is total.
@@ -580,11 +587,12 @@ def declare_stateless_channel() -> None:
 def async_delivery_supported() -> bool:
     """Whether the current session can deliver a background completion later.  False for
     stateless channels (:func:`declare_stateless_channel`), Kanban workers
-    (``HERMES_KANBAN_TASK``: one-shot subprocesses whose parent disappears after the turn) and
+    (one-shot subprocesses whose parent disappears after the turn, and what runs below one) and
     registered worker processes: a managed worker exits at its turn boundary, so detached work
     it scheduled would be lost (recovered ``unknown``) and its completion queue has no reader."""
     from agent.runtime_session_store import is_worker_process
-    if os.environ.get("HERMES_KANBAN_TASK") or is_worker_process():
+    from hermes_cli.kanban_identity import inherited_card
+    if inherited_card() or is_worker_process():
         return False
     value = _SESSION_ASYNC_DELIVERY.get()
     return True if value is _UNSET else bool(value)

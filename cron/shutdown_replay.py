@@ -138,8 +138,16 @@ def _parse(ts: Any) -> Optional[datetime]:
 
     try:
         return _ensure_aware(datetime.fromisoformat(str(ts)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _cutoff_key(key: str, started: Optional[datetime]) -> str:
+    if started is None:
+        return key
+    # Preserve subsecond cutoffs while keeping whole epochs integral.
+    epoch = f"{started.timestamp():.6f}".rstrip("0").rstrip(".")
+    return f"{key}-{epoch}"
 
 
 def _max_age_s() -> float:
@@ -240,7 +248,8 @@ def release_orphaned_claims() -> List[str]:
             if _execution_live(job_id):
                 continue
             name = job.get("name") or job_id
-            owner = (job.get("fire_claim") or job.get("run_claim") or {}).get("by")
+            claim = job.get("fire_claim") or job.get("run_claim") or {}
+            owner = claim.get("by")
             job["fire_claim"] = None
             if job.get("run_claim") is not None:
                 job["run_claim"] = None
@@ -250,7 +259,8 @@ def release_orphaned_claims() -> List[str]:
                 "cron.shutdown_replay.orphaned_claim job='%s' id=%s owner=%s: claim owner is "
                 "gone and left no replay marker (hard kill); released, not replayed",
                 name, job_id, owner)
-            pages.append((f"orphaned-{job_id}", (
+            key = _cutoff_key(f"orphaned-{job_id}", _parse(claim.get("at")))
+            pages.append((key, (
                 f"cron job '{name}' ({job_id}) was claimed by {owner}, which died without a "
                 f"shutdown drain (hard kill). Its claim was released; the run was NOT replayed "
                 f"because nothing can tell whether it finished. If it did not, re-run it: "
@@ -318,7 +328,10 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                     "cron.shutdown_replay.%s job='%s' id=%s run_id=%s age=%s: %s; retired, "
                     "not replayed", kind, name, job_id, run_id,
                     None if age is None else int(age), why)
-                pages.append((f"{kind}-{job_id}", (
+                key = f"{kind}-{job_id}"
+                if kind == "uncertain":
+                    key = _cutoff_key(key, marked_at)
+                pages.append((key, (
                     f"cron one-shot '{name}' ({job_id}) was interrupted by a gateway shutdown, "
                     f"but it was not re-run: {why}. Re-run it by hand: {_rerun_command(job)}")))
                 continue

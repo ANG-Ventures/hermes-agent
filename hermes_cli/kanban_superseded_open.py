@@ -90,6 +90,20 @@ def _names_card(thread: dict, task_id: str) -> bool:
                if isinstance(c, dict) and trusted(c.get("login"), c.get("assoc")))
 
 
+def named_successor(closed_ref, thread) -> Optional[tuple]:
+    """``(repo, n, token line)`` of the PR ``closed_ref``'s trusted close token names (whatever that PR's state);
+    None for no token, another token, a sha target or the PR itself."""
+    tok, rest = close_token(thread.get("comments"))
+    m = _REF.match(rest.lstrip(": ")) if tok in FOLLOW else None
+    if not m:
+        return None
+    repo = m.group(1) or m.group(3) or closed_ref.repo
+    number = int(m.group(2) or m.group(4) or m.group(5))
+    if _pr_key(repo, number) == _pr_key(closed_ref.repo, closed_ref.number):
+        return None
+    return repo, number, f"CLOSED: {tok} {rest}"[:200]
+
+
 def successor(closed_ref, task_id: str, *, thread_fn: ThreadFn, query_fn) -> Optional[tuple]:
     """``(repo, n, token line)`` of the OPEN fleet PR ``closed_ref``'s trusted close token names, when that PR names
     ``task_id``; None otherwise (no token, a sha target, not open, unreadable, or it does not name the card)."""
@@ -97,16 +111,10 @@ def successor(closed_ref, task_id: str, *, thread_fn: ThreadFn, query_fn) -> Opt
     thread = thread_fn(closed_ref.repo, closed_ref.number)
     if not isinstance(thread, dict):
         return None
-    tok, rest = close_token(thread.get("comments"))
-    if tok not in FOLLOW:
+    named = named_successor(closed_ref, thread)
+    if named is None:
         return None
-    m = _REF.match(rest.lstrip(": "))
-    if not m:
-        return None
-    repo = m.group(1) or m.group(3) or closed_ref.repo
-    number = int(m.group(2) or m.group(4) or m.group(5))
-    if _pr_key(repo, number) == _pr_key(closed_ref.repo, closed_ref.number):
-        return None
+    repo, number, line = named
     if repo.split("/", 1)[0].lower() not in _open_pr.FLEET_OWNERS:
         return None
     try:
@@ -118,7 +126,7 @@ def successor(closed_ref, task_id: str, *, thread_fn: ThreadFn, query_fn) -> Opt
     succ = thread_fn(repo, number)
     if not isinstance(succ, dict) or not _names_card(succ, task_id):
         return None
-    return repo, number, f"CLOSED: {tok} {rest}"[:200]
+    return repo, number, line
 
 
 def park_targets(task_id: str, closed, *, superseded_by: Optional[str], query_fn,
@@ -313,6 +321,9 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
     event + the route comment."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_open_pr as _open_pr
+    from hermes_cli import kanban_records as _krec
+    from hermes_cli import kanban_records_prs as _krp
+    from hermes_cli import kanban_records_reviews as _krv
     closed = {t["closed"].lower() for t in targets}
     keep = [p for p in own_prs if str(p).lower() not in closed]
     own = list(dict.fromkeys(keep + [t["successor"] for t in targets]))
@@ -323,7 +334,7 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
     text = "\n".join(x for x in (note, summary, result) if x)
     meta = _drop_closed_refs(dict(metadata or {}), closed, _open_pr)  # Prism 41184b66e3f3
     meta.update(own_prs=own, auto_routed_open_prs=own, routed_pr_superseded={"targets": targets})
-    with kb.write_txn(conn):
+    with _krec.journal_at_commit(conn), kb.write_txn(conn):
         trow = conn.execute("SELECT assignee, status, claim_lock, current_run_id, worker_pid, worker_started_at "
                             "FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if trow is None:
@@ -352,8 +363,10 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
             meta["routed_artifacts"] = carried
         run_id = kb._end_or_synthesize_run(conn, task_id, outcome="review_requested", status="review",
                                            summary=text, metadata=meta, synthesize=True, profile=implementer)
+        _krp.record_handback(conn, task_id, meta, run_id=run_id, superseded=closed)
         kb._append_event(conn, task_id, "review_requested",
                          {"summary": note[:400], "implementer": implementer, "reviewer": reviewer}, run_id=run_id)
+        _krv.record_review(conn, task_id, implementer, reviewer, status=trow["status"], run_id=trow["current_run_id"])
         kb._append_event(conn, task_id, "routed_pr_superseded", {"targets": targets, "own_prs": own})
     kb.add_comment(conn, task_id, "kanban", _open_pr.route_comment(refs))
     return True

@@ -37,6 +37,7 @@ from hermes_cli.fleet_placement import alloc_client
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_headroom as kh
+from hermes_cli import kanban_placement_reasons as _pr
 from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli.fleet_placement import placement
 from hermes_cli import allocation_policy as pp
@@ -46,6 +47,14 @@ JOB_FIELDS = tuple(f.name for f in dataclasses.fields(placement.Job))
 
 
 # -- a fake allocd: allocd's /admit, /release, /renew over the vendored scorer ---------------
+
+def _join_start_reports():
+    """Wait for the ``/started`` reports, which kanban_headroom.report_started sends off the tick's thread."""
+    for t in threading.enumerate():
+        if t.name.startswith("alloc-started-"):
+            t.join(10)
+            assert not t.is_alive()
+
 
 class FakeAllocd:
     """``scripts/allocd.py`` do_admit / do_release / do_renew (hermes-home@58a2aeb6d3)
@@ -145,7 +154,7 @@ class FakeAllocd:
             if req.get("unified") is True:
                 out["unified"] = True
             return 200, out
-        return 409, {"refused": True, "reason": d.reason}
+        return 409, {"refused": True, "reason": d.reason, "hosts": d.as_row()["hosts"]}
 
     def authorize(self, req):
         """allocd's door authorize with an existing capacity lease: the SAME row is retagged to the pair identity
@@ -440,8 +449,64 @@ def test_on_refusal_is_final_and_named(home, allocd):
     plan = _plan(home, f, now=time.time())
     plan.signal.allocd = kh.ALLOCD_ON
     assert plan.take("alpha", job_id="t_on2") is None
-    assert plan.refusal == "pool_unavailable (allocd: no_headroom)"
+    code, detail = _pr.split_reason(plan.refusal)
+    assert code == "pool_unavailable"
+    word, *hosts = detail.split("; ")
+    assert word == "allocd: no_headroom"
+    assert [h.split(": ")[0] for h in hosts] == ["ace-ai", "ace-media", "ci-box"]
+    assert all(h.split(": ")[1].startswith("no_headroom:mem") for h in hosts)
     assert not placement._read_ledger(home / placement.RESERVATIONS_REL)["rows"]
+
+
+QUEUED = "excluded:queued_behind door:ci unit waiting since 1798307682 (cpu)"
+
+
+def _refuse(allocd, monkeypatch, hosts):
+    monkeypatch.setattr(allocd, "admit", lambda req: (409, {
+        "refused": True, "reason": "all_closed",
+        "hosts": {h: {"eligible": False, "reason": why} for h, why in hosts.items()}}))
+
+
+def test_the_wait_event_carries_each_hosts_own_reason(request, allocd, monkeypatch):
+    """t_3e5a3881: the board said ``all_closed`` for hosts that were queued behind CI, not full. A later tick
+    with other hosts in the answer is the same hold, so it writes no second row."""
+    root, f = request.getfixturevalue("home"), Fleet()
+    _pressure_from_fleet(root, f)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha")
+        for hosts in ({"ci-box": QUEUED, "ace-ai": "saturated:mem_gb -1.54"}, {"ace-media": QUEUED}):
+            _refuse(allocd, monkeypatch, hosts)
+            plan = _plan(root, f, now=time.time())
+            plan.signal.allocd = kh.ALLOCD_ON
+            kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: FAKE_PID, max_spawn=4, spawn_paused="gate",
+                              spawn_limit=0, spillover=plan, reconcile_orphans=False)
+        [payload] = [json.loads(r[0]) for r in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'allocation_wait'", (tid,))]
+    assert payload["code"] == "pool_unavailable" and payload["host"] == "allocd"
+    assert payload["detail"] == f"allocd: all_closed; ace-ai: saturated:mem_gb -1.54; ci-box: {QUEUED}"
+
+
+def test_host_reasons_are_bounded_to_whole_hosts():
+    text = _pr.allocd_refusal("all_closed", {"hosts": {f"host-{i:02d}": {"reason": "x; y" * 100} for i in range(40)}})
+    assert len(text) <= _pr.HOST_REASONS_MAX
+    *rows, more = text.split("; ")[1:]
+    assert more == f"+{40 - len(rows)} more"
+    assert {len(r) for r in rows} == {len("host-00: ") + _pr.HOST_REASON_MAX}
+    assert _pr.allocd_refusal("allocd_slow", None) == "allocd: allocd_slow"
+    assert len(_pr.allocd_refusal("x" * 5000, {"hosts": {"a": {"reason": "y" * 5000}}})) <= _pr.HOST_REASONS_MAX
+
+
+def test_a_host_dropped_before_the_ask_is_logged_once_per_tick(request, allocd, monkeypatch, caplog):
+    root, f = request.getfixturevalue("home"), Fleet()
+    _pressure_from_fleet(root, f)
+    plan = _plan(root, f, now=time.time())
+    plan.signal.allocd = kh.ALLOCD_ON
+    monkeypatch.setattr(kh, "unified_filter", lambda plan, names, job: (
+        [n for n in names if n != "ci-box"], {"ci-box": "saturated:mem_gb -2.57"}))
+    with caplog.at_level("INFO", logger=kwp.__name__):
+        assert plan.take("alpha", job_id="t_a") and plan.take("alpha", job_id="t_b")
+    assert [m for m in caplog.messages if "hosts not asked" in m] == [
+        "kanban pool: t_a: hosts not asked: ci-box: saturated:mem_gb -2.57"]
 
 
 def test_on_candidates_are_filtered_before_allocd(home, allocd):
@@ -535,18 +600,11 @@ def test_on_retry_of_a_card_never_reuses_the_previous_runs_live_row(home, allocd
     assert [r["id"] for r in live if r["until"] > time.time()] == [second]
 
 
-def test_admission_key_is_stable_inside_one_admit_across_the_fallback(home, monkeypatch):
-    """The one key alloc_client.admit gets is the one its fallback reuses: allocd
-    unreachable -> the fallback books under that same key (one row, no double admit)."""
-    seen = []
-    real = alloc_client._fallback_admit
-
-    def spy(consumer, **kw):
-        seen.append(kw["job_id"])
-        return real(consumer, **kw)
-
+def test_unreachable_allocd_starts_nothing_and_books_nothing(home, monkeypatch):  # health: allow F811 -- pytest fixture
+    """allocd is the only writer of its ledger: with no answer from it the take is refused with the reason, on
+    allocd's own host too, and no row is written that a later booking could double."""
     monkeypatch.setenv("ALLOCD_URL", "http://127.0.0.1:9")          # refused: a liveness fault
-    monkeypatch.setattr(alloc_client, "_fallback_admit", spy)
+    monkeypatch.setattr(alloc_client, "ledger_is_local", lambda table=None, root=None: True)
     calls = []
     real_admit = alloc_client.admit
 
@@ -559,9 +617,37 @@ def test_admission_key_is_stable_inside_one_admit_across_the_fallback(home, monk
     _pressure_from_fleet(home, f)
     plan = _plan(home, f, now=time.time())
     plan.signal.allocd = kh.ALLOCD_ON
-    plan.take("alpha", job_id="t_fb")
+    assert plan.take("alpha", job_id="t_fb") is None
+    assert "allocd_unreachable_remote" in plan.refusal
     assert len(calls) == 1 and calls[0].startswith("t_fb#")
-    assert seen == calls                                  # the fallback replays the SAME key
+    assert not placement.live_reservations(home / placement.RESERVATIONS_REL)
+
+
+def test_a_lost_admit_reply_does_not_book_a_second_row(home, allocd, monkeypatch):  # health: allow F811 -- pytest fixture
+    """allocd books the start but its reply is lost: the card's next take gets that row back, not a second one that
+    would hold room on a host until its TTL (Prism 987baa50e8d8)."""
+    monkeypatch.setattr(alloc_client, "ledger_is_local", lambda table=None, root=None: True)
+    monkeypatch.setattr(kh, "_DEFERRED", {})
+    booked = []
+    real_route = allocd.route
+
+    def route(path, req):
+        code, body = real_route(path, req)
+        if path == "/admit" and not booked:
+            booked.append(body["reservation_id"])
+            return 500, {"error": "reply lost"}
+        return code, body
+
+    monkeypatch.setattr(allocd, "route", route)
+    f = Fleet()
+    _pressure_from_fleet(home, f)
+    plan = _plan(home, f, now=time.time())
+    plan.signal.allocd = kh.ALLOCD_ON
+    assert plan.take("alpha", job_id="t_lost") is None
+    assert "allocd_unreachable_remote" in plan.refusal
+    assert plan.take("alpha", job_id="t_lost") is not None
+    rows = placement._read_ledger(home / placement.RESERVATIONS_REL)["rows"]
+    assert [r["id"] for r in rows] == booked
 
 
 def test_replacement_reservation_survives_a_restart(home, allocd, monkeypatch):
@@ -675,11 +761,14 @@ def test_dispatch_off_worker_placed_has_no_route_marker(home, monkeypatch):
                               spillover=plan, reconcile_orphans=False)
             payload = json.loads(conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
                                               (tid, "worker_allocated")).fetchone()[0])
+            run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
             kb.complete_task(conn, tid, summary="done")
+        _join_start_reports()
     finally:
         loud.close()
     assert kh.RESERVATION_KEY in payload and kh.RESERVATION_VIA_KEY not in payload
-    assert loud.requests == []
+    # booked in-process: the one request is the start report
+    assert loud.requests == [("/started", {"reservation_id": payload[kh.RESERVATION_KEY], "start_ref": f"{tid}:{run_id}"})]
 
 
 
@@ -733,6 +822,37 @@ def test_run_end_release_carries_actual_source_and_host(home, allocd, monkeypatc
     assert not placement.live_reservations(home / placement.RESERVATIONS_REL)
     [row] = _usage_rows(home)
     assert row["host"] == host and row["ram_gb"] == 1.25
+
+
+@pytest.mark.parametrize("row_gone", [False, True])
+def test_a_release_allocd_missed_runs_again_next_tick(home, allocd, monkeypatch, caplog, row_gone):  # health: allow F811 -- pytest fixture
+    """Prism 12b1f9851818: allocd is down when the run ends. The row holds room only until a tick finds allocd up
+    again (or the row gone), not until its TTL; the run's measured use arrives with the late release."""
+    monkeypatch.setattr(kh, "measure_run_footprint",
+                        lambda fp: {"host": fp["host"], "cpus": 0.4, "ram_gb": 1.25, "gpu_mib": 0.0})
+    rows = home / placement.RESERVATIONS_REL
+
+    def tick():
+        with kb.connect_closing() as c:
+            kbd.dispatch_once(c, spawn_fn=lambda *a, **k: FAKE_PID, max_spawn=0, reconcile_orphans=False)
+
+    conn, tid, run_id, rid, host, _target = _dispatch_on(home)
+    with caplog.at_level("WARNING", logger=kh.__name__):
+        with monkeypatch.context() as down:
+            down.setenv("ALLOCD_URL", "http://127.0.0.1:9")       # connection refused
+            kb.complete_task(conn, tid, summary="done")
+            conn.close()                                          # the ending process may be gone by the next tick
+            tick()
+            tick()
+        assert placement.live_reservations(rows)
+        if row_gone:
+            placement.release(rid, path=rows)
+        tick()
+        assert not placement.live_reservations(rows)
+        tick()
+    assert len(_releases(allocd, rid)) == 1                       # settled: never asked again
+    assert len([m for m in caplog.messages if rid in m]) == 1     # logged once, not once a tick
+    assert [r["ram_gb"] for r in _usage_rows(home)] == ([] if row_gone else [1.25])
 
 
 def test_measurement_failure_still_releases_without_actual(home, allocd, monkeypatch, caplog):
@@ -794,6 +914,7 @@ def test_a_pinned_runs_peak_is_recorded_like_any_other(home, allocd, monkeypatch
 
     monkeypatch.setattr(kh, "measure_run_footprint", measure)
     conn, tid, run_id = _dispatch_pinned(home)
+    rid = kh.run_reservation(conn, tid, run_id)[0]
     try:
         kb.complete_task(conn, tid, summary="done")
     finally:
@@ -803,7 +924,9 @@ def test_a_pinned_runs_peak_is_recorded_like_any_other(home, allocd, monkeypatch
     assert (row["host"], row["job_id"], row["ram_gb"], row["cpu_s"]) == ("ace-media", tid, 0.481, 120.0)
     assert row["class"] == placement.job_class_for("kanban")
     assert not placement.live_reservations(home / placement.RESERVATIONS_REL)
-    assert allocd.requests == []                                                # still booked and released in-process
+    _join_start_reports()
+    # still booked and released in-process: the one request is the start report
+    assert allocd.requests == [("/started", {"reservation_id": rid, "start_ref": f"{tid}:{run_id}"})]
 
 
 @pytest.mark.parametrize("measured_on,logged", [(None, "carries no actual"), ("some-other-box", "actual not recorded")])

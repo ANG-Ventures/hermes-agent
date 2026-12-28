@@ -721,6 +721,15 @@ def _last(conn, task_id: str, workspace: Optional[str]) -> Optional[Tuple[str, d
     return row[0], doc
 
 
+def append_event(conn, task_id: str, kind: str, payload: dict) -> None:
+    """A carry event of the card, and its ``workspaces`` row."""
+    from hermes_cli import kanban_db as _kdb
+    from hermes_cli import kanban_workspaces as _kws
+    if kind in _KINDS:
+        _kws.carrying(conn, task_id, str(payload["path"]), ended=kind != STARTED_EVENT)
+    _kdb._append_event(conn, task_id, kind, payload)
+
+
 def inflight_host(task_id: str, workspace: Optional[str]) -> Optional[str]:
     """The host this process's carry of the card is copying to or has finished copying to: the card is pinned
     there until it is claimed. None when no such job (a restarted dispatcher places afresh; :func:`stale_host`

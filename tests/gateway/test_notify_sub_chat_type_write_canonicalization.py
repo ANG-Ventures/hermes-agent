@@ -28,10 +28,14 @@ from gateway.routing_identity import canonical_chat_type
 
 ROOT = Path(__file__).resolve().parents[2]
 
-#: Every site that persists a chat_type onto a notify subscription.
+#: Every site that persists a chat_type onto a notify subscription, and the call that persists it.
 WRITE_SITES = (
-    ("tools/kanban_tools.py", "_subscribe_calling_session"),
-    ("gateway/slash_commands.py", None),  # kanban slash-command subscribe
+    ("tools/kanban_tools.py", "add_notify_sub"),
+    # The kanban slash-command subscribe: the gateway canonicalizes, then hands the fields to
+    # subscribe_chat, which runs here or (board away) on the board's home ...
+    ("gateway/slash_commands.py", "subscribe_chat"),
+    # ... where add_notify_sub canonicalizes again before the INSERT, on whichever computer writes the row.
+    ("hermes_cli/kanban_db_notify.py", "add_notify_sub"),
 )
 
 
@@ -63,16 +67,16 @@ def _calls_canonicalizer(path: Path) -> bool:
     return False
 
 
-@pytest.mark.parametrize("relative,_owner", WRITE_SITES)
-def test_every_notify_sub_writer_canonicalizes(relative, _owner):
+@pytest.mark.parametrize("relative,writer", WRITE_SITES)
+def test_every_notify_sub_writer_canonicalizes(relative, writer):
     """LINT: a writer that persists a raw chat_type re-creates the bug class.
 
-    Gated on the file actually calling add_notify_sub, so an unrelated module
+    Gated on the file actually calling its writer, so an unrelated module
     is never flagged and the rule cannot pass vacuously if the writer moves.
     """
     path = ROOT / relative
     source = path.read_text(encoding="utf-8")
-    assert "add_notify_sub" in source, (
+    assert f"{writer}(" in source, (
         f"{relative} no longer writes notify subs — this lint is pointed at a "
         "file that moved; re-derive WRITE_SITES rather than deleting the case"
     )

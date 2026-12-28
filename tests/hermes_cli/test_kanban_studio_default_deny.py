@@ -34,6 +34,8 @@ def _cfg(home, enabled=None, allow=None):
         if allow is not None:
             text += "      allow: [" + ", ".join(allow) + "]\n"
     (home / "config.yaml").write_text(text)
+    if allow and not (home / "config" / "fleet-hosts.json").exists():
+        _hosts(home)
 
 
 def _route(conn, tid):
@@ -61,6 +63,78 @@ def test_on_and_not_allowlisted_waits_naming_the_capability(kanban_home):
     assert route[0] == "wait", route
     assert route[1].startswith("studio_default_deny:studio-state ("), route
     assert "declared" in route[1] and "no pool host" in route[1]
+
+
+def _hosts(home, **policy):
+    path = home / "config" / "fleet-hosts.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"hosts": {
+        "mac-studio": {"lifecycle": {"profile": "work"}},
+        "operator": {"lifecycle": {"profile": "dispatcher", **policy}},
+    }}))
+    return path
+
+
+def test_dispatcher_admission_wins_and_logs_once(kanban_home, caplog, monkeypatch):
+    _cfg(kanban_home, True, ["other"])
+    _hosts(kanban_home, admission={"default": "deny", "capabilities": ["studio-state"]})
+    monkeypatch.setattr(ksa, "_logged_conflict", False, raising=False)
+    with kb.connect_closing() as conn:
+        tid = _card(conn)
+        assert _route(conn, tid)[0] == "local"
+        _cfg(kanban_home, True, ["studio-state"])
+        _hosts(kanban_home, admission={"default": "deny", "capabilities": []})
+        assert _route(conn, tid)[0] == "wait"
+    assert sum("studio_default_deny.allow" in m and "ignored" in m for m in caplog.messages) == 1
+
+
+@pytest.mark.parametrize("block", [None, {}, {"default": "allow", "capabilities": ["studio-state"]},
+                                   {"default": "deny", "capabilities": "studio-state"},
+                                   {"default": "deny", "capabilities": ["studio-state", 1]}])
+def test_invalid_admission_holds(kanban_home, block):
+    _cfg(kanban_home, True, ["studio-state"])
+    _hosts(kanban_home, admission=block)
+    with kb.connect_closing() as conn:
+        route, reason = _route(conn, _card(conn))
+        assert route == "wait" and "fleet-hosts.json" in reason
+
+
+def test_admission_snapshot_per_tick(kanban_home, monkeypatch):
+    from hermes_cli import kanban_pause_hold as pause
+    from hermes_cli.kanban_tick_steps import scope
+    _cfg(kanban_home, True, ["studio-state"])
+    path = _hosts(kanban_home)
+    reads = []
+    read = type(path).read_text
+
+    def count(p, *args, **kwargs):
+        if p == path:
+            reads.append(p)
+        return read(p, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), "read_text", count)
+    with kb.connect_closing() as conn:
+        tid = _card(conn)
+        for bad in (None, "{", '{"hosts": {}}'):
+            if bad is None:
+                path.unlink()
+            else:
+                path.write_text(bad)
+            with scope():
+                reads.clear()
+                for _ in range(2):
+                    route, reason = _route(conn, tid)
+                    assert route == "wait" and "fleet-hosts.json" in reason
+                assert pause._host_names("operator", {}) == {"operator"}
+                assert len(reads) == 1
+        for alias in ("first", "second"):
+            doc = {"hosts": {"operator": {"aliases": [alias], "lifecycle": {"profile": "dispatcher"}}}}
+            path.write_text(json.dumps(doc))
+            with scope():
+                reads.clear()
+                assert _route(conn, tid)[0] == "local"
+                assert pause._host_names("operator", {}) == {"operator", alias}
+                assert len(reads) == 1
 
 
 def test_on_and_allowlisted_runs_local(kanban_home):
@@ -163,11 +237,10 @@ def test_once_override_releases_one_run_then_asks_again(operator):
 
 
 def _spawn_run(conn, tid, host=None):
-    """One run's start events: ``worker_placed`` naming ``host`` (None = a Studio start, no event), then ``spawned``."""
-    run_id = conn.execute("SELECT COALESCE(MAX(run_id), 0) + 1 FROM task_events").fetchone()[0]
+    """One ended run on ``host`` (None = a Studio start) and its ``spawned`` event."""
     with kb.write_txn(conn):
-        if host is not None:
-            kb._append_event(conn, tid, "worker_allocated", {"host": host, "pid": 1}, run_id=run_id)
+        run_id = conn.execute("INSERT INTO task_runs (task_id, status, started_at, ended_at, host) VALUES (?, 'done', 1, 1, ?)",
+                              (tid, host or "studio")).lastrowid
         kb._append_event(conn, tid, "spawned", {"pid": 1}, run_id=run_id)
 
 
@@ -196,7 +269,7 @@ def test_once_override_spent_by_a_studio_run_and_refuses_the_second(operator):
         assert ksa.unspent_override_note(conn, tid) is None
 
 
-def test_worker_placed_with_studio_host_name_spends_it(operator):
+def test_run_with_studio_host_name_spends_it(operator):
     with kb.connect_closing() as conn:
         tid = _card(conn)
         ksa.override(conn, tid, "studio-state", "reads the live board db", actor="apollo")

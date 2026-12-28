@@ -32,17 +32,18 @@ from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import (
     _SAFE_COPY_BASE_BUDGET_S, _SAFE_COPY_BUDGET_PER_GB_S, _SAFE_COPY_STALL_DEADLINE_S, _safe_copy_budget_s, _safe_copy_db)
+from hermes_cli.backup_snapshot_prune import contained, prune_automatic_snapshots
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
 from hermes_cli.profiles_initialization import is_profile_staging
 from hermes_cli.import_record import protected_destination, record_plain_restore_start
 from hermes_cli.home_data_layout import (
-    BRIDGE_LOG_PARTS, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, PROVIDER_PLUGIN_SNAPSHOT_PARTS, SECRET_CACHE_FILES,
-    external_lands_on_proxy_token, is_proxy_token_path, profile_root_entry)
+    BRIDGE_LOG_PARTS, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, PROFILE_HISTORY_STORES, PROVIDER_PLUGIN_SNAPSHOT_PARTS,
+    SECRET_CACHE_FILES, external_lands_on_proxy_token, is_proxy_token_path, profile_root_entry)
 from hermes_cli.sizefmt import format_bytes as _format_size
 
 from hermes_cli.backup_restore import (
-    ExternalPlan, external_restore_roots,
+    ExternalPlan, external_restore_roots, left_out_record, print_left_out,
     _count_cron_jobs,
     _count_kanban_rows,
     _count_session_rows,
@@ -51,10 +52,10 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file,
+    _is_store_file, _snapshot_epochs_restorable, seal_session_unit, is_session_file, quick_snapshot_entries,
+    restore_session_files, session_files_restorable,
     _print_replaced_data_warnings,
     _restore_auth_json,
-    _restore_destination_epoch,
     _restore_snapshot_entry,
     _safe_restore_db,
     _set_config_path_value,
@@ -252,12 +253,8 @@ _EXCLUDED_ROOT_FILE_PATH_GLOBS = (
     ("var", "ledger", "*.db.bak*"),         # ledger.db rollback copies left by repair cards (3.3 GiB)
     ("recovery", "*", "*-repair", "*.db"),  # incident repair workdirs' pre-apply/dry-run state.db copies (7.6 GiB);
                                             # the incident's reports and evidence next to them stay in
-    # Per-profile hot SQLite stores (daedalus 23 GiB, daedalus-opus 14 GiB). The quick tier snapshots the
-    # ROOT's state.db (and aegis's); a worker profile's own session/LCM history is transcript state, and the
-    # nightly restic machine lane carries profiles/*/ off-box.
-    ("profiles", "*", "state.db"),
-    ("profiles", "*", "lcm.db"),
-    ("profiles", "*", "lcm-archive.db"),
+    # Per-profile hot SQLite stores (daedalus 23 GiB); restic carries them nightly, left_out_record names them.
+    *(("profiles", "*", store) for store in PROFILE_HISTORY_STORES),
     # var/land-requests/<ulid>.done.json + .result.json pairs are NOT a path rule: see _is_stale_land_pair.
 )
 
@@ -1150,6 +1147,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     files_to_add, cron_homes = _split_cron_pairs(files_to_add)
     with _atomic_output_path(out_path) as archive_path, zipfile.ZipFile(
             archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.comment = left_out = left_out_record(hermes_root)
         # ``--routines-paused``: the names of the jobs paused in the archive's copies (None: archive them as they are).
         paused_names: Optional[list[str]] = [] if getattr(args, "routines_paused", False) else None
         total_bytes = _write_zip_entries(
@@ -1247,6 +1245,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
               "(not portable):\n" + "\n".join(f"    {p}" for p in sorted(skipped_external)[:10]))
     if skipped_dirs:
         print("\n  Excluded directories:\n" + "\n".join(f"    {d}/" for d in sorted(skipped_dirs)))
+    print_left_out(left_out)
     if vanished:
         _print_capped(f"\n  WARN: {len(vanished)} file(s) were deleted after the scan listed them "
                       "(not archived, not an error):", vanished, "  ")
@@ -1421,6 +1420,7 @@ def run_import(args) -> Optional[int]:
             _print_capped(f"\n  Warnings ({len(errors)} files skipped):", errors, "")
 
         _print_replaced_data_warnings(db_shrunk, kanban_shrunk, _snapshot_recovery_hint)
+        print_left_out(zf.comment)
 
         if skipped_runtime:
             print(
@@ -1705,7 +1705,7 @@ def _revive_gateway_after_import(hermes_root: Path) -> None:
 # --- Quick state snapshots (used by /snapshot slash command and hermes backup --quick) ---
 
 # Critical state files (relative to HERMES_HOME) for quick snapshots; everything else is
-# regeneratable or managed separately (skills, repo, sessions/). Entries may be files OR
+# regeneratable or managed separately (skills, repo, transcripts; session SQLite files are added). Files OR
 # directories (recursive); missing entries are skipped. Pairing data lives in platform JSON blobs
 # outside state.db, so it is listed explicitly — ``hermes update`` snapshots this set (#15733).
 _QUICK_STATE_FILES = (
@@ -1950,12 +1950,7 @@ def create_quick_snapshot(
     """Create one atomic quick snapshot while holding the shared backup slot."""
     home = hermes_home or get_hermes_home()
     with _backup_operation_lock(home):
-        return _create_quick_snapshot_locked(
-            label=label,
-            hermes_home=home,
-            keep=keep,
-            max_file_size=max_file_size,
-        )
+        return _create_quick_snapshot_locked(label=label, hermes_home=home, keep=keep, max_file_size=max_file_size)
 
 
 def _create_quick_snapshot_locked(
@@ -1966,8 +1961,8 @@ def _create_quick_snapshot_locked(
 ) -> Optional[str]:
     """Create a quick state snapshot of critical files.
 
-    Copies STATE_FILES to a timestamped directory under state-snapshots/.
-    Auto-prunes old snapshots beyond the keep limit.
+    Copies STATE_FILES to a timestamped directory under state-snapshots/, then
+    prunes older ones (:mod:`hermes_cli.backup_snapshot_prune` states the rule for updates).
 
     Args:
         max_file_size: When set, individual files larger than this many bytes
@@ -2021,7 +2016,8 @@ def _create_quick_snapshot_locked(
     if os.name != "nt":
         os.chmod(root, 0o700)
     staging_dir.mkdir(mode=0o700, exist_ok=False)
-    _sweep_stale_partials(root)  # runs even when this snapshot ends incomplete and skips the prune
+    with contained(root):  # runs even when this snapshot ends incomplete and skips the prune
+        _sweep_stale_partials(root)
     logger.info("quick snapshot phase=copy status=started id=%s", snap_id)
 
     manifest: dict[str, int] = {}  # rel_path -> file size
@@ -2032,7 +2028,7 @@ def _create_quick_snapshot_locked(
     # recoverable database.
     oversized_skipped: list[str] = []
 
-    for rel in _QUICK_STATE_FILES:
+    for rel in quick_snapshot_entries(_QUICK_STATE_FILES, home, manifest):  # with each session's own file
         if rel == _CRON_RUNTIME_REL:
             continue  # captured with jobs.json, below
         if rel == _CRON_JOBS_REL:
@@ -2132,6 +2128,7 @@ def _create_quick_snapshot_locked(
         except (OSError, PermissionError) as exc:
             logger.warning("Could not snapshot %s: %s", rel, exc)
 
+    session_files = seal_session_unit(manifest, staging_dir, failed_dbs, oversized_skipped)
     if failed_dbs:
         # Critical: update path used to log-and-continue with exit 0, so a
         # missing state.db backup looked like a successful pre-update snapshot
@@ -2163,9 +2160,10 @@ def _create_quick_snapshot_locked(
         "id": snap_id,
         "timestamp": ts,
         "label": label,
+        "rotated": keep is not None,  # taken by an automatic rotation, not by a person
         "file_count": len(manifest),
         "total_size": sum(manifest.values()),
-        "files": manifest,
+        "files": manifest, "session_files": session_files,  # the registry state.db holds: one unit with it
         "failed_dbs": failed_dbs,
         "oversized_skipped": oversized_skipped,
     }
@@ -2176,38 +2174,10 @@ def _create_quick_snapshot_locked(
     # a published snapshot, so its files must not read back as zeros after a crash).
     publish_private_tree(staging_dir, snap_dir)
 
-    # Auto-prune. Defaults preserve historical manual /snapshot behavior; callers
-    # with known high-churn safety snapshots (for example pre-update) can pass a
-    # smaller keep value so large state.db copies do not accumulate indefinitely.
-    # #68805 review: skip pruning when a present DB failed to capture OR was
-    # skipped for size — either way the snapshot is incomplete and the older
-    # snapshot may contain the only recoverable database.
-    incomplete = failed_dbs or oversized_skipped
-    if not incomplete:
-        _prune_quick_snapshots(root, keep=_QUICK_DEFAULT_KEEP if keep is None else keep)
-    else:
-        if oversized_skipped:
-            print(
-                "  ⚠ Skipping snapshot prune: DB file(s) skipped for size: "
-                + ", ".join(oversized_skipped)
-            )
-            logger.warning(
-                "Quick snapshot skipped oversized DB file(s): %s",
-                ", ".join(oversized_skipped),
-            )
-        logger.warning(
-            "Skipping snapshot prune because %d DB(s) failed to capture "
-            "and/or %d were oversized — preserving older snapshots as "
-            "recovery source",
-            len(failed_dbs), len(oversized_skipped),
-        )
-
-    logger.info(
-        "quick snapshot phase=copy status=complete id=%s files=%d bytes=%d",
-        snap_id,
-        len(manifest),
-        sum(manifest.values()),
-    )
+    with contained(root):  # the snapshot is saved: nothing from here on may lose its id
+        _rotate_quick_snapshots(root, snap_id, label, keep, failed_dbs, oversized_skipped)
+        logger.info("quick snapshot phase=copy status=complete id=%s files=%d bytes=%d",
+                    snap_id, len(manifest), sum(manifest.values()))
     return snap_id
 
 
@@ -2291,19 +2261,6 @@ def restore_quick_snapshot(
         return False
 
 
-def _snapshot_epochs_restorable(files, entry_paths) -> bool:
-    """False (logged) when any listed ``state.db`` destination cannot prove its runtime epoch."""
-    for rel in files:
-        entry = entry_paths(rel)
-        if entry and entry[0].exists() and "state.db" in (entry[1].name, entry[1].resolve().name):
-            try:
-                _restore_destination_epoch(entry[1])
-            except OSError as exc:
-                logger.error("%s", exc)
-                return False
-    return True
-
-
 def quick_snapshot_dir(snapshot_id: str, hermes_home: Optional[Path] = None) -> Optional[Path]:
     """The directory of a restorable quick snapshot, or None for an invalid or missing id."""
     root = _quick_snapshot_root(hermes_home)
@@ -2354,16 +2311,16 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
         if rel == _CRON_RUNTIME_REL:
             continue  # restored with jobs.json under the cron store's own lock
         entry = _entry_paths(rel)
-        if entry and entry[1].suffix == ".db":
+        if entry and entry[1].suffix == ".db" and not is_session_file(rel):  # a session file's home is ``home``
             homes.update([entry[1].absolute().parent, entry[1].resolve().parent])
     with exclusive_maintenance(homes):
         # Epoch safety is a whole-profile preflight: copying config first would
         # both partially roll back the profile and report a refused DB as success.
-        if not _snapshot_epochs_restorable(files, _entry_paths):
+        if not (_snapshot_epochs_restorable(files, _entry_paths) and session_files_restorable(meta, _entry_paths, home)):
             return False
 
         restored = 0
-        auth_restore_failed = False
+        auth_restore_failed = state_restored = False
         if _CRON_JOBS_REL in files or _CRON_RUNTIME_REL in files:
             # I4 (t_82c613d9): the pair is restored as ONE unit under the cron store lock. A snapshot
             # without runtime_state.db (taken before #2287) clears the live rows: its jobs.json
@@ -2383,8 +2340,8 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
             except (store_pair.PairRefused, OSError, RuntimeError) as exc:
                 logger.error("Failed to restore the cron store pair from %s: %s", snapshot_id, exc)
         for rel in files:
-            if rel in (_CRON_JOBS_REL, _CRON_RUNTIME_REL):
-                continue
+            if rel in (_CRON_JOBS_REL, _CRON_RUNTIME_REL) or is_session_file(rel):
+                continue  # session files: after state.db, below
             entry = _entry_paths(rel)
             if entry is None:
                 logger.error("Manifest path traversal blocked: %s", rel)
@@ -2401,11 +2358,14 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
             dst.parent.mkdir(parents=True, exist_ok=True)
             if _restore_snapshot_entry(rel, src, dst):
                 restored += 1
+                state_restored = state_restored or rel == "state.db"
             elif rel == "auth.json":
                 auth_restore_failed = True
+        session_files, sessions_failed = restore_session_files(meta, _entry_paths, home, state_restored=state_restored)
+        restored += session_files
 
     logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
-    return restored > 0 and not auth_restore_failed
+    return restored > 0 and not auth_restore_failed and not sessions_failed
 
 
 def restore_cron_jobs_if_emptied(
@@ -2802,40 +2762,38 @@ def _sweep_stale_partials(root: Path, max_age_s: float = _QUICK_PARTIAL_MAX_AGE_
     return deleted
 
 
-def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> int:
-    """Remove oldest quick snapshots beyond the keep limit. Returns count deleted.
-    Stale ``.partial`` staging dirs from killed runs are swept first (not counted)."""
-    if not root.exists():
-        return 0
-    _sweep_stale_partials(root)
-
-    dirs = sorted(
-        (
-            d
-            for d in root.iterdir()
-            if d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".partial")
-        ),
-        key=lambda d: d.name,
-        reverse=True,
-    )
-
-    deleted = 0
+def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> list[str]:
+    """Remove the oldest quick snapshots beyond ``keep``, whoever took them; return their ids."""
+    _sweep_stale_partials(root)  # staging dirs from killed runs, not in the returned ids
+    dirs = _newest_first(root, lambda d: d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".partial"))
+    deleted = []
     for d in dirs[keep:]:
         try:
             shutil.rmtree(d)
-            deleted += 1
+            deleted.append(d.name)
         except OSError as exc:
             logger.warning("Failed to prune snapshot %s: %s", d.name, exc)
-
     return deleted
 
 
-def prune_quick_snapshots(
-    keep: int = _QUICK_DEFAULT_KEEP,
-    hermes_home: Optional[Path] = None,
-) -> int:
+def _rotate_quick_snapshots(root: Path, new_id: str, label: Optional[str], keep: Optional[int],
+                            failed_dbs: list[str], oversized: list[str]) -> None:
+    """Prune after ``new_id`` was saved, unless it is incomplete: an older snapshot may then hold the only
+    recoverable database (#68805). An explicit ``keep`` is an automatic rotation, which spares a person's snapshots."""
+    if failed_dbs or oversized:
+        if oversized:
+            print("  ⚠ Skipping snapshot prune: DB file(s) skipped for size: " + ", ".join(oversized))
+        logger.warning("Skipping snapshot prune: DB(s) failed to capture: %s; oversized: %s — preserving older "
+                       "snapshots as recovery source", failed_dbs, oversized)
+    elif keep is None:
+        _prune_quick_snapshots(root)
+    else:
+        prune_automatic_snapshots(root, new_id, label, keep)
+
+
+def prune_quick_snapshots(keep: int = _QUICK_DEFAULT_KEEP, hermes_home: Optional[Path] = None) -> int:
     """Manually prune quick snapshots. Returns count deleted."""
-    return _prune_quick_snapshots(_quick_snapshot_root(hermes_home), keep=keep)
+    return len(_prune_quick_snapshots(_quick_snapshot_root(hermes_home), keep=keep))
 
 
 def cmd_backup(args) -> None:
@@ -2919,6 +2877,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
     try:
         with _atomic_output_path(out_path, _publish_path) as archive_path, zipfile.ZipFile(
                 archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            zf.comment = left_out_record(hermes_root)
             _write_zip_entries(
                 zf, plain_files, out_path, on_db_failure=_db_failure, track_bytes=False,
                 on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"),

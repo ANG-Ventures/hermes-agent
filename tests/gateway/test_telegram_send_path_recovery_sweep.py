@@ -97,7 +97,7 @@ async def test_a_refusal_whose_failed_row_lands_after_recovery_is_still_swept(mo
     runner = _Runner()
     adapter, generation = _degraded_adapter(runner)
     marked = []
-    monkeypatch.setattr(ledger, "mark_failed", lambda oid, error: marked.append((oid, error)))
+    monkeypatch.setattr(ledger, "mark_failed", lambda oid, error, *, error_kind, retry_after: marked.append((oid, error)))
     notice_open, release_notice = asyncio.Event(), asyncio.Event()
 
     async def _send_with_retry(**_kw):
@@ -157,7 +157,7 @@ async def test_stopping_a_profile_mid_recovery_leaves_no_reply_stranded(tmp_path
         return rows
     monkeypatch.setattr(ledger, "sweep_failed_for_runtime", _sweep)
 
-    async def _clear(_session_key):
+    async def _clear(_session_key, **_kw):
         if stop_during == "resume_clear" and not stopped.is_set():
             stop_point.set()
             await asyncio.Event().wait()

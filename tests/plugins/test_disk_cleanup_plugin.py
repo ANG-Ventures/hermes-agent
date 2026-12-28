@@ -17,6 +17,7 @@ import itertools
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone, UTC
@@ -251,6 +252,59 @@ class TestProfileUserTreesNeverCleaned:
 
         assert keep.exists(), "empty dir inside workspace/ must survive the sweep"
         assert not sweepable.exists(), "unprotected empty dirs are still swept"
+
+
+def _git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+
+
+class TestSweepKeepsGitStoresUsable:
+    """Packing a git store's refs leaves ``refs/`` holding only empty dirs; git rejects the repo
+    once the sweep removes them."""
+
+    def test_pruned_checkpoint_store_survives(self, _isolate_env, tmp_path):
+        from agent.checkpoints.maintenance import prune_checkpoints
+        from agent.checkpoints.manager import CheckpointManager, _store_path
+
+        project, deleted = tmp_path / "project", tmp_path / "deleted"
+        mgr = CheckpointManager(enabled=True)
+        for p in (project, deleted):
+            p.mkdir()
+            (p / "main.py").write_text("one\n")
+            assert mgr.ensure_checkpoint(str(p), "before sweep")
+        shutil.rmtree(deleted)
+        assert prune_checkpoints()["deleted_orphan"] == 1  # a prune that deletes something runs git gc
+        store = _store_path()
+        assert not [p for p in (store / "refs").rglob("*") if p.is_file()], "precondition: refs are packed"
+
+        _load_lib().quick()
+
+        fsck = _git(store, "fsck")
+        assert fsck.returncode == 0, fsck.stderr
+        (project / "main.py").write_text("two\n")
+        mgr.new_turn()
+        assert mgr.ensure_checkpoint(str(project), "after sweep")
+        assert [c["reason"] for c in mgr.list_checkpoints(str(project))] == ["after sweep", "before sweep"]
+
+    @pytest.mark.parametrize("rel", [
+        "mirrors/owner/repo.git",
+        "sandboxes/docker/default/workspace/repo.git",
+        "plugin-data/some-plugin/repo.git",
+    ])
+    def test_packed_bare_repo_survives(self, _isolate_env, rel):
+        repo = _isolate_env / rel
+        repo.mkdir(parents=True)
+        assert _git(repo, "init", "--bare").returncode == 0
+        tree = _git(repo, "hash-object", "-w", "-t", "tree", os.devnull).stdout.strip()
+        commit = _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                      "commit-tree", tree, "-m", "c").stdout.strip()
+        assert _git(repo, "update-ref", "refs/heads/main", commit).returncode == 0
+        assert _git(repo, "gc", "--quiet").returncode == 0
+
+        _load_lib().quick()
+
+        shown = _git(repo, "rev-parse", "refs/heads/main")
+        assert (shown.returncode, shown.stdout.strip()) == (0, commit), shown.stderr
 
 
 class TestProtectedDirsNeverRmtreed:

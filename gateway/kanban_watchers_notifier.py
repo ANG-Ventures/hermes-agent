@@ -1,16 +1,20 @@
 """Kanban notifier: claim terminal task events per subscription and deliver them.
 
-``GatewayKanbanWatchersMixin._kanban_notifier_watcher`` owns the loop and
-the GC cadence; the per-tick claim (``_notifier_collect``) and the
-per-subscription delivery (``_KanbanNotification``) live here.
+``GatewayKanbanWatchersMixin._kanban_notifier_watcher`` owns the loop, the GC
+cadence and the delivery; the per-tick claim it calls (``_notifier_collect``)
+lives here, with the board on this computer or on its home. ``_KanbanNotification``
+is the per-subscription delivery the loop does not use.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import re
-from functools import partial
+import socket
+import time
+from functools import lru_cache, partial
 from pathlib import Path
 import weakref
 from typing import Any, Callable, Optional
@@ -18,7 +22,7 @@ from typing import Any, Callable, Optional
 from agent.i18n import t
 
 from gateway.kanban_notify_failures import format_timed_out_notice, is_capped_error
-from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
+from gateway.kanban_watchers_common import _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
 
 
@@ -45,7 +49,7 @@ def _pin_first():
 # "status" covers dashboard drag-drop and `_set_status_direct()`.
 # ``review_requested`` wakes the origin like a block but is not one;
 # the task is not archived so later review cycles keep notifying.
-TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
+TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "stalled", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
 # Kinds that hand a decision back to the origin, which must take a turn.
 # status/archived/unblocked are bookkeeping.
 _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
@@ -168,13 +172,31 @@ def _platform_names(mapping: Any) -> set[str]:
     return {getattr(platform, "value", str(platform)).lower() for platform in mapping}
 
 
+def live_platform_names(runner: Any) -> set[str]:
+    """The platforms *runner* can post to with the primary's adapters, one behind its relay included."""
+    from gateway.config import Platform
+    from gateway.relay.obligation_replay import relay_fronted_platforms, relay_platform_ready
+    relay = runner.adapters.get(Platform.RELAY)
+    return _platform_names(runner.adapters) | _platform_names(
+        platform for platform in relay_fronted_platforms(relay) if relay_platform_ready(relay, platform))
+
+
+def ready_relay(runner: Any, platform: Any, profile: Optional[str]) -> Any:
+    """The relay that fronts *platform* for *profile*, while its link is up. During an outage there is no adapter, so
+    an event stays unclaimed: a failed send counts towards dropping its subscription."""
+    from gateway.relay.obligation_replay import relay_platform_ready
+    relay = runner._fronting_relay(platform, profile)
+    return relay if relay is not None and relay_platform_ready(relay, platform) else None
+
+
 def _adapter_for_subscription(runner: Any, platform: Any, sub: dict, owner_profile: Optional[str]) -> Any:
     """Resolve a durable route without turning a missing secondary bot into primary authority."""
-    adapter = runner._authorization_adapter(platform, owner_profile)
+    adapter = runner._authorization_adapter(platform, owner_profile) or ready_relay(runner, platform, owner_profile)
     config = getattr(runner, "config", None)
     if not getattr(config, "multiplex_profiles", False):
         return adapter
-    primary = runner.adapters.get(platform)
+    # The primary's relay is the primary bot too: what it borrows it to passes the route gate below.
+    primary = runner.adapters.get(platform) or ready_relay(runner, platform, None)
     if adapter is not None and adapter is not primary:
         return adapter
     profile = owner_profile or getattr(runner, "_kanban_notifier_profile", None)
@@ -289,63 +311,557 @@ async def _entered_as(served_profile: str, scope: Any):
         yield served_profile
 
 
+# --- The board on another computer (hermes_cli.kanban_coordinator READERS) ---
+# A gateway whose board is away keeps routing and delivering; what reads or writes the board runs on its home.
+
+SUB_OPS = frozenset({"advance_notify_cursor", "rewind_notify_cursor", "remove_notify_sub", "record_notify_ping",
+                     "give_up_claim"})
+
+
+def _sub_key(sub: dict) -> dict:
+    return {"task_id": sub["task_id"], "platform": sub["platform"], "chat_id": sub["chat_id"],
+            "thread_id": sub.get("thread_id") or ""}
+
+
+#: A claimant on another computer cannot be asked whether it lives: its claim counts as left after this long.
+# limit-reason: longer than any tick measured (minutes); a card's home moves between hosts rarely
+FOREIGN_CLAIM_S = 3600
+
+#: A batch whose delivery ends the process would be claimed again at every restart, with all others behind it.
+# limit-reason: operator ruling 2026-12-27: the third gateway that dies with a batch is the last that gets it
+MAX_CLAIMS = 3
+
+
+@lru_cache(maxsize=1)
+def _claim_host() -> str:
+    """This computer in a claim: its id in the fleet host list, whatever its hostname reads (the list has the aliases);
+    the short hostname when there is no list or it does not know the name. Read once: a process keeps its name."""
+    from gateway.slash_host import this_host
+    return this_host()
+
+
+def claimant_id() -> str:
+    """This gateway process, in a subscription's ``open_claim``."""
+    from gateway.status import get_current_boot_id
+    return f"{_claim_host()}|{get_current_boot_id()}"
+
+
+_CLAIM_NO = itertools.count(1)
+
+
+def _stamp(tries: int = 1) -> str:
+    """What a claim of this process made now says after its cursors (``kanban_db_notify.OpenClaim``)."""
+    return f"{int(time.time())}:{next(_CLAIM_NO)}:{tries}:{claimant_id()}"
+
+
+def _claimant_lives(claim: Any) -> bool:
+    """Whether the gateway process of ``claim`` still runs: on this computer the process table says so."""
+    from gateway.status import _pid_exists, is_boot_id_alive
+    host, _, boot_id = claim.claimant.partition("|")
+    if host != _claim_host():
+        return time.time() - claim.at <= FOREIGN_CLAIM_S
+    pid, _, started = boot_id.partition(":")
+    # No start time: psutil could not read it when the claim was made. The pid alone decides then.
+    return is_boot_id_alive(boot_id) if started else pid.isdigit() and _pid_exists(int(pid))
+
+
+def unwritten_settles(runner: Any) -> set:
+    """The claims (``open_claim``) of the batches this process delivered and could not settle on the board. A claim is
+    found under any key: the subscription may have moved to another chat during the delivery."""
+    if not hasattr(runner, "_kanban_unwritten_settles"):
+        runner._kanban_unwritten_settles = set()
+    return runner._kanban_unwritten_settles
+
+
+def _board_slugs_once(kb: Any):
+    """Each live board's slug, once per database file: several slugs map to one DB when HERMES_KANBAN_DB pins the
+    board path. Call under ``_pin_first()``: on a dispatcher-pinned box each enumerated slug must map to the pinned
+    DB, never to that slug's own (empty) physical file."""
+    seen_db_paths: set[str] = set()
+    for board_meta in kb.sweep_boards():
+        slug = board_meta.get("slug") or kb.DEFAULT_BOARD
+        db_path = board_meta.get("db_path")
+        try:
+            resolved_db_path = str(Path(db_path).expanduser().resolve()) if db_path else str(kb.kanban_db_path(slug).resolve())
+        except (OSError, RuntimeError, ValueError):
+            resolved_db_path = f"slug:{slug}"
+        if resolved_db_path in seen_db_paths:
+            logger.debug("kanban notifier: skipping duplicate board slug %s for DB %s", slug, resolved_db_path)
+            continue
+        seen_db_paths.add(resolved_db_path)
+        yield slug
+
+
+def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> Any:
+    """``kanban_db_notify.<op>`` for one subscription on its board, on the computer that has the board. A cursor write
+    ends the claim ``sub`` was claimed with (its ``open_claim``) and no other."""
+    from hermes_cli import kanban_coordinator as kco
+    from hermes_cli.kanban_db_ioerr import note_board_ioerr
+    if op not in SUB_OPS:
+        raise ValueError(f"{op} is not a subscription operation")
+    if op in ("advance_notify_cursor", "rewind_notify_cursor") and sub.get("open_claim"):
+        extra.setdefault("claim", sub["open_claim"])
+    pointer = kco.away()
+    if pointer is not None:
+        return kco.at_home("notify-sub-op", pointer, board=board, op=op, sub=_sub_key(sub), **extra)
+    # Cursor writes are machine flow: the sub's board slug must resolve through the env pin on a
+    # dispatcher-pinned box (same as the notifier tick), or advance/rewind land on a per-slug DB the
+    # notifier never reads and cursors silently reset.
+    with _pin_first():
+        conn = None
+        try:
+            conn = _kbc().connect(board=board)
+            return getattr(_kbn(), op)(conn, **_sub_key(sub), **extra)
+        except Exception as exc:
+            note_board_ioerr(exc, where=f"notifier:{op}", board=board, conn=conn)
+            raise
+        finally:
+            if conn is not None:
+                conn.close()
+
+
+def _has_news(conn: Any, sub: dict) -> bool:
+    return bool(_kbn().unseen_events_for_sub(conn, **_sub_key(sub), kinds=TERMINAL_KINDS)[1])
+
+
+def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> list[dict]:
+    """On the board's home: the subscriptions of ``profiles`` that have unseen events (``news``) or a claim nobody
+    settled, as ``{board, sub, news}``. Nothing is claimed: the asking gateway first drops those it has no adapter for.
+    ``gc_days`` runs the stale-sub sweep."""
+    from hermes_cli import kanban_db as kb
+    out: list[dict] = []
+    with _pin_first():
+        for slug in _board_slugs_once(kb):
+            with contextlib.closing(_kbc().connect(board=slug)) as conn:
+                if gc_days:
+                    _kbn().purge_stale_done_notify_subs(conn, max_age_days=gc_days)
+                for sub in _kbn().list_notify_subs(conn, notifier_profiles=set(profiles), include_unowned=include_unowned):
+                    news = _has_news(conn, sub)
+                    if news or sub.get("open_claim"):
+                        out.append({"board": slug, "sub": sub, "news": news})
+    return out
+
+
+def home_claim(items: list) -> list[dict]:
+    """On the board's home: claim each ``{board, task_id, platform, chat_id, thread_id, how}``'s unseen events, ``how``
+    from ``_Collector._claim_how``. One row per item that had any, with ``i`` its place in ``items``."""
+    from dataclasses import asdict
+    from hermes_cli import kanban_db as kb
+    out: list[dict] = []
+    with _pin_first(), contextlib.ExitStack() as stack:
+        conns: dict = {}
+        for i, item in enumerate(items):
+            board = item["board"]
+            if board not in conns:
+                conns[board] = stack.enter_context(contextlib.closing(_kbc().connect(board=board)))
+            key = {k: item[k] for k in ("task_id", "platform", "chat_id", "thread_id")}
+            how = item.get("how", {})
+            old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
+                conns[board], **key, kinds=TERMINAL_KINDS, **how)
+            if events:
+                task = kb.get_task(conns[board], item["task_id"])
+                out.append({"i": i, "old_cursor": old_cursor, "cursor": cursor, "events": [asdict(ev) for ev in events],
+                            "claim": _kbn().claim_text(old_cursor, cursor, how.get("stamp")),
+                            "task": asdict(task) if task else None})
+    return out
+
+
 # --- Collection (runs in a worker thread) ---
+# One collector: the gateway's notifier loop calls it every tick. Per claimed subscription it returns the events and
+# what the delivery loop decides with. That is in two parts. ``_local_inputs`` reads this gateway's own state (the
+# card's home chat from state.db, who made each event, the owning profile's kanban.notify_suppress, the red PRs it
+# already woke for). ``board_facts`` reads the board. With the board here both run in this thread on one connection;
+# with the board away the same ``board_facts`` runs on its home (``home_facts``), given the local inputs.
+
+_EVENT_KEYED_FACTS = ("suppressed", "close_gates", "wake_noise", "red_state", "red_keys", "ready_state")
+
+
+def _suppress_cfg_wire(cfg: Any) -> dict:
+    return {"enabled": cfg.enabled, "kinds": sorted(cfg.kinds), "self_window_s": cfg.self_window_s,
+            "closers": list(cfg.closers), "actionable_only": cfg.actionable_only}
+
+
+def _suppress_cfg_from_wire(wire: dict) -> Any:
+    from gateway import kanban_notify_suppress as _ns
+    return _ns.SuppressConfig(enabled=bool(wire["enabled"]), kinds=frozenset(wire["kinds"]),
+                              self_window_s=int(wire["self_window_s"]), closers=tuple(wire["closers"]),
+                              actionable_only=bool(wire["actionable_only"]))
+
+
+def _actionable_only(sub: dict, platform: str, cfg: Any) -> bool:
+    """S5 (t_4f6afb67) applies: notify+wake only (the line still posts, so the owner is told; a wake-only sub's wake
+    IS the delivery, d9c37a52d911), never api_server."""
+    return ((sub.get("delivery_mode") or "notify") == "notify+wake" and platform != "api_server"
+            and cfg.enabled and cfg.actionable_only)
+
+
+def _line_and_wake(sub: dict, platform: str) -> bool:
+    """The sub has a chat line beside its wake: not wake-only, not api_server (whose self-post is the delivery)."""
+    return (sub.get("delivery_mode") or "notify") != "wake" and platform != "api_server"
+
+
+class _TickFacts:
+    """What one tick shares between subscriptions: one memoised GitHub read per PR."""
+
+    def __init__(self, close_gate_query: Any = None) -> None:
+        from gateway import kanban_owner_wake as _ow
+        from hermes_cli import kanban_open_pr as _open_pr
+        # t_dcc4ed08: one memoised REST oracle per tick for the landed-close-gate check on changes_requested events.
+        self.close_gate_query = close_gate_query or _open_pr.memo_query()
+        self.red_health = _ow.default_pr_health()
+        self.red_memo: dict = {}
+
+
+def _suppressed_lines(conn: Any, sub: dict, events: list, ask: dict, cfg: Any, platform: str) -> dict:
+    """t_4c7da648: the redundant-notification filter, ``{event id: why}``. It reads task_comments. Never on a sub
+    whose ONLY delivery is the wake: there is no chat echo to cut, and a delegated child's completion must still
+    reach its parent (FleetReview d9c37a52d911)."""
+    from gateway import kanban_notify_suppress as _ns
+    suppressed: dict[int, str] = {}
+    if not (cfg.enabled and _line_and_wake(sub, platform) and any(ev.kind in cfg.kinds for ev in events)):
+        return suppressed
+    # Home-side evidence (home session, its operator, its APPROVE) applies only when THIS subscription is the
+    # home chat (Prism P1 03f8b8156055).
+    ctx = _ns.card_context(conn, sub["task_id"], ask["home_sid"], ask["home_profile"])
+    for ev in events:
+        red, why = _ns.is_redundant(
+            ev, ctx, {"self_event_ids": ask["self_ids"], "is_home": ask["sub_is_home"]}, cfg)
+        if red:
+            suppressed[ev.id] = why
+    return suppressed
+
+
+def _home_echo_ids(conn: Any, sub: dict, events: list, ask: dict, cfg: Any, platform: str) -> set:
+    """t_68aa9e4a: events the card's own home session made (who acted, as recorded). No wake, no lifecycle-inbox
+    item. Decision kinds only, and never a run the dispatcher wrote. Kill switch: kanban.notify_suppress.enabled."""
+    from gateway import kanban_notify_suppress as _ns
+    home_sid = ask["home_sid"]
+    if not (bool(home_sid) and cfg.enabled and _line_and_wake(sub, platform)):
+        return set()
+    cand = [ev for ev in events if _ns.is_home_actor(ev, home_sid)]
+    disp_runs = _ns.dispatcher_run_ids(conn, cand) if cand else ()
+    return {ev.id for ev in cand if _ns.is_home_actor(ev, home_sid, disp_runs)}
+
+
+def _close_gates(kb: Any, conn: Any, sub: dict, events: list, tick: _TickFacts) -> dict:
+    from gateway import kanban_close_gate as _cg
+    close_gates: dict = {}
+    for ev in events:
+        if ev.kind != "changes_requested":
+            continue
+        try:
+            gate = _cg.classify(kb, conn, sub["task_id"], ev, tick.close_gate_query)
+        except Exception as exc:  # health: allow BLE001 -- an unread close gate leaves the send-back an ordinary one
+            logger.debug("kanban notifier: close-gate read failed for %s: %s", sub["task_id"], exc)
+            gate = None
+        if gate:
+            close_gates[ev.id] = gate
+    return close_gates
+
+
+class _WakeNoise:
+    """Events whose WAKE carries no decision for the owner (S5, t_4f6afb67): ``noise`` is ev.id -> reason. The line
+    still posts; the wake is withheld and a notify_suppressed receipt lands on the card. A red or dirty PR on a
+    review_requested rides this wake (``red_state`` / ``red_keys``, t_b1d26df7), so the owner-wake sends no second
+    turn for the same event."""
+
+    def __init__(self, kb: Any, conn: Any, sub: dict, task: Any, ask: dict, cfg: Any, platform: str,
+                 tick: _TickFacts, suppressed: dict, home_echo: set) -> None:
+        self.kb, self.conn, self.sub, self.task, self.ask, self.cfg, self.tick = kb, conn, sub, task, ask, cfg, tick
+        self.suppressed, self.home_echo = suppressed, home_echo
+        self.s5 = _actionable_only(sub, platform, cfg)
+        self.s5_home = self.s5 and ask["sub_is_home"]
+        self.noise: dict = {}
+        self.home_noise: set = set()      # noise ids set by the home-echo rule
+        self.red_state: dict = {}
+        self.red_keys: dict = {}
+
+    def _echo_or_route(self, ev: Any) -> Optional[str]:
+        """Why this event is an echo or an automatic route, else None."""
+        from gateway import kanban_notify_suppress as _ns
+        home_sid = self.ask["home_sid"]
+        # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the operator
+        # wakes it later.
+        if ev.kind == "review_requested" and self.kb.is_review_hold_assignee((ev.payload or {}).get("reviewer")):
+            return "review-hold"
+        # t_fa08b93d: an operator-homed card has no home chat; the operator's own transition is still an echo.
+        if (self.s5_home and _ns.is_own_echo(ev, home_sid, True)) or (
+                self.s5 and _ns.is_operator_own_echo(ev, home_sid, self.ask["receiver"])):
+            return _ns.REASON_OWN_ECHO
+        # t_68aa9e4a: the card's home session made it, and the sub sits in another chat: no wake. A line-suppressed
+        # event has its receipt already and never wakes.
+        if ev.id in self.home_echo and ev.id not in self.suppressed:
+            self.home_noise.add(ev.id)
+            return _ns.REASON_OWN_ECHO
+        if self.s5 and _ns.is_auto_route(ev, self.cfg):
+            return _ns.REASON_AUTO_ROUTE
+        return None
+
+    def _red_handback(self, ev: Any) -> None:
+        from gateway import kanban_notify_suppress as _ns
+        from gateway import kanban_owner_wake as _ow
+        task_id = self.sub["task_id"]
+        try:
+            verdict = _ow.handback_pr_verdict(
+                self.kb, self.conn, {"id": task_id, "result": getattr(self.task, "result", None)},
+                ev.payload, ev.run_id, self.tick.red_health, self.tick.red_memo)
+        except Exception as exc:  # health: allow BLE001 -- PrHealthUnknown or any failed read: the wake goes out
+            # Unknown health: leave it to the owner-wake, which retries until GitHub answers.
+            logger.debug("kanban notifier: PR state for %s unread: %s", task_id, exc)
+            return
+        if not verdict["state"]:
+            return
+        self.red_state[ev.id] = verdict["state"]
+        self.red_keys[ev.id] = verdict["keys"]
+        why_red = _ns.red_handback_noise(verdict["keys"], self.ask["red_seen"]) if self.s5 else None
+        if why_red:
+            self.noise[ev.id] = why_red
+
+    def judge(self, ev: Any) -> None:
+        from gateway import kanban_owner_wake as _ow
+        why = self._echo_or_route(ev)
+        if why:
+            self.noise[ev.id] = why
+            return
+        # t_26ebe71a: a gave_up / stuck run on a card approved at its head with a land in flight is the lander's,
+        # not news.
+        if self.s5 and ev.kind in _ow.STUCK_KINDS and getattr(self.task, "status", None) in ("review", "running"):
+            from hermes_cli import kanban_terminal_pending as _tp
+            if _tp.terminal_pending(self.conn, self.sub["task_id"]) is not None:
+                self.noise[ev.id] = _tp.REASON
+            return
+        if ev.kind == "review_requested":
+            self._red_handback(ev)
+
+
+def _ready_children(kb: Any, conn: Any, sub: dict, events: list, wake: _WakeNoise) -> dict:
+    """t_f3323c8a W8c: the children a completed close unblocked ride THIS wake too (owner-wake's
+    last_blocker_done), one turn not two."""
+    from gateway import kanban_owner_wake as _ow
+    ready_state: dict = {}
+    for ev in events:
+        if ev.kind != "completed":
+            continue
+        try:
+            kids = _ow.gated_ready_children(kb, conn, sub["task_id"])
+        except Exception as exc:  # health: allow BLE001 -- unread children: the wake goes out without them
+            logger.debug("kanban notifier: ready children of %s unread: %s", sub["task_id"], exc)
+            kids = []
+        if kids:
+            ready_state[ev.id] = kids
+            # t_68aa9e4a (Prism 2b14404c2794): the home's own close that made children ready still wakes, for the
+            # children ("arm or dispatch"); its inbox item stays out.
+            if ev.id in wake.home_noise:
+                wake.noise.pop(ev.id, None)
+    return ready_state
+
+
+def _boomerang_candidates(kb: Any, conn: Any, slug: str, sub: dict, events: list, task: Any, skip: set,
+                          tick: _TickFacts) -> dict:
+    """Boomerang v2 P3b (spec §5.5): events whose wake a boomerang-wake child takes instead. AFTER the suppressor."""
+    from gateway import kanban_boomerang_wake as _ah
+    try:
+        return _ah.collect_candidates(kb, conn, slug, task, events, skip=skip,
+                                      pr_health=tick.red_health, memo=tick.red_memo)
+    except Exception as exc:  # health: allow BLE001 -- a failed gate hands nothing to a child: every wake surfaces
+        logger.warning("kanban notifier: boomerang-wake gate for %s failed (%s); surfacing", sub["task_id"], exc)
+        return {}
+
+
+def board_facts(kb: Any, conn: Any, slug: str, sub: dict, events: list, task: Any, ask: dict,
+                tick: _TickFacts) -> dict:
+    """What the board says about one claimed batch. ``ask`` is the asking gateway's ``_local_inputs``; everything
+    else is read through ``conn``, so this runs wherever the board is."""
+    cfg = _suppress_cfg_from_wire(ask["cfg"])
+    platform = (sub.get("platform") or "").lower()
+    wake_mode = (sub.get("delivery_mode") or "notify") in ("notify+wake", "wake")
+    suppressed = _suppressed_lines(conn, sub, events, ask, cfg, platform)
+    home_echo = _home_echo_ids(conn, sub, events, ask, cfg, platform)
+    close_gates = _close_gates(kb, conn, sub, events, tick)
+    wake = _WakeNoise(kb, conn, sub, task, ask, cfg, platform, tick, suppressed, home_echo)
+    ready_state: dict = {}
+    if wake_mode:
+        for ev in events:
+            wake.judge(ev)
+        ready_state = _ready_children(kb, conn, sub, events, wake)
+    auto = (_boomerang_candidates(kb, conn, slug, sub, events, task, set(suppressed) | set(wake.noise), tick)
+            if ask["auto"] and wake_mode else {})
+    return {"suppressed": suppressed, "home_echo_ids": home_echo, "close_gates": close_gates,
+            "wake_noise": wake.noise, "red_state": wake.red_state, "red_keys": wake.red_keys,
+            "ready_state": ready_state, "auto": auto}
+
+
+def _readable_payloads(events: list) -> list:
+    """The events, a payload that is JSON but no object dropped: everything after the claim reads payloads by key.
+    The event still posts, without its details."""
+    for ev in events:
+        if ev.payload is not None and not isinstance(ev.payload, dict):
+            logger.warning("kanban notifier: event %s (%s) of %s has a payload that is no object (%s); it is "
+                           "delivered without it", ev.id, ev.kind, ev.task_id, type(ev.payload).__name__)
+            ev.payload = None
+    return events
+
+
+def _no_facts() -> dict:
+    return {**{key: {} for key in _EVENT_KEYED_FACTS}, "home_echo_ids": set(), "auto": {}}
+
+
+def home_facts(items: list) -> list:
+    """On the board's home: ``board_facts`` for each ``{board, sub, events, ask}`` a gateway claimed, in order. One
+    answer per item; an item that cannot be read answers ``{"error": ...}`` and the others still answer."""
+    from hermes_cli import kanban_db as kb
+    out: list = []
+    tick = _TickFacts()
+    with _pin_first(), contextlib.ExitStack() as stack:
+        conns: dict = {}
+        for item in items:
+            try:
+                board, sub = item["board"], item["sub"]
+                if board not in conns:
+                    conns[board] = stack.enter_context(contextlib.closing(_kbc().connect(board=board)))
+                conn = conns[board]
+                facts = board_facts(kb, conn, board, sub, [kb.Event(**ev) for ev in item["events"]],
+                                    kb.get_task(conn, sub["task_id"]), {**item["ask"], "auto": False}, tick)
+                facts.pop("auto")
+                out.append({**facts, "home_echo_ids": sorted(facts["home_echo_ids"])})
+            except Exception as exc:  # health: allow BLE001 -- one unreadable item must not cost the others their answer
+                logger.warning("kanban notifier: board facts for %s unread: %s", item.get("sub"), exc, exc_info=True)
+                out.append({"error": f"{type(exc).__name__}: {exc}"})
+    return out
+
+
+def _facts_from_wire(got: dict) -> dict:
+    """``home_facts``' answer as ``board_facts`` returns it: JSON made the event ids strings and the set a list."""
+    facts = {key: {int(ev_id): value for ev_id, value in (got.get(key) or {}).items()} for key in _EVENT_KEYED_FACTS}
+    return {**facts, "home_echo_ids": {int(ev_id) for ev_id in got.get("home_echo_ids") or ()}, "auto": {}}
 
 
 class _Collector:
-    """One tick's claim state: which profiles/platforms this gateway serves and the GC gate."""
+    """One tick's claim: the profiles and platforms this gateway serves, the GC gate, and the tick's shared reads."""
 
-    def __init__(self, runner: Any, kb: Any, *, notifier_profile: Optional[str], gc_due: bool, gc_retention_days: int) -> None:
+    def __init__(self, runner: Any, kb: Any, *, notifier_profile: Optional[str], gc_due: bool, gc_retention_days: int,
+                 home_cache: Any = None) -> None:
+        from gateway import kanban_boomerang_wake as _ah
+        from gateway import kanban_home_route as _hr
         self.runner = runner
         self.kb = kb
         self.notifier_profile = notifier_profile
         self.gc_due = gc_due
         self.gc_retention_days = gc_retention_days
+        self.home_cache = home_cache if home_cache is not None else _hr.HomeCache()
         self.deliveries: list[dict] = []
+        # This tick claims one batch only: one that already ended all but the last gateway it may have (_claim_how).
+        self.alone, self.alone_taken = getattr(runner, "_kanban_last_claim_due", False), False
+        runner._kanban_last_claim_due = False
+        # kanban.notify_suppress (t_4c7da648), re-read per tick, per OWNING profile: a multiplexing gateway serves
+        # several profiles from this one loop and each subscription's owner sets its own policy (Prism P1
+        # dc5a880e1f16).
+        self._suppress_cfgs: dict[str, Any] = {}
+        self.tick = _TickFacts(getattr(runner, "_kanban_close_gate_query", None))
+        self.auto_on = _ah.enabled()
         self.include_unowned = runner._owns_kanban_dispatcher_lock()
         self.profile_adapters = getattr(runner, "_profile_adapters", {})
         self.notifier_profiles = {notifier_profile}
         self.notifier_profiles.update(str(p).strip() for p in self.profile_adapters if str(p).strip())
+        # A served profile with a route and no adapter of its own delivers through the primary bot; `_routable`
+        # decides per subscription.
         config = getattr(runner, "config", None)
         if getattr(config, "multiplex_profiles", False):
             self.notifier_profiles.update(
                 route.profile for route in config.profile_routes
                 if route.enabled and route.platform in _platform_names(runner.adapters)
             )
-        # Include every platform any secondary profile has live. This is only a
-        # coarse pre-filter; exact destination authorization runs before claim
-        # and again at delivery, rewinding if the route or adapter changed.
-        self.active_platforms = _platform_names(runner.adapters).union(
+        # Widen to every platform any secondary profile has live, not just the default profile's. This is only a
+        # coarse pre-filter to skip claiming events for subs nobody can possibly deliver: the precise per-profile
+        # check (gateway/authz_mixin.py::_authorization_adapter, which forbids default-profile fallback) still runs
+        # at delivery time, rewinding the claim if it resolves to None. Without this, a subscription owned by a
+        # secondary profile on a platform the DEFAULT profile never connected was dropped before ever being claimed,
+        # and no rewind applies to an unclaimed event.
+        self.active_platforms = live_platform_names(runner).union(
             *(_platform_names(m) for m in self.profile_adapters.values()))
 
     def collect(self) -> list[dict]:
         if not self.active_platforms:
             logger.debug("kanban notifier: no connected adapters; skipping tick")
             return self.deliveries
-        # Poll each resolved DB path once: several slugs can map to one DB when
-        # HERMES_KANBAN_DB pins the board path. The whole tick resolves pin-first:
-        # on a dispatcher-pinned box each enumerated slug must map to the pinned
-        # DB, never to that slug's own (empty) physical file.
+        from hermes_cli.kanban_coordinator import away
+        pointer = away()
+        if pointer is not None:
+            return self._collect_at_home(pointer)
+        # Enumerate every board on disk, but poll each resolved DB path once. Multiple slugs can point at the same
+        # DB when HERMES_KANBAN_DB pins the board path; without this guard one gateway could collect the same
+        # subscription/event more than once before advancing the cursor. The extent spans each loop BODY, not just
+        # the path resolve: the body's `count_notify_subs(board=slug)` and `connect(board=slug)` re-resolve
+        # internally and would otherwise land outside it.
         kb = self.kb
-        with _pin_first():
-            seen_db_paths: set[str] = set()
-            for board_meta in _list_boards(kb):
-                slug = board_meta.get("slug") or kb.DEFAULT_BOARD
-                db_path = board_meta.get("db_path")
-                try:
-                    resolved_db_path = str(Path(db_path).expanduser().resolve()) if db_path else str(kb.kanban_db_path(slug).resolve())
-                except Exception:
-                    resolved_db_path = f"slug:{slug}"
-                if resolved_db_path in seen_db_paths:
-                    logger.debug("kanban notifier: skipping duplicate board slug %s for DB %s", slug, resolved_db_path)
-                    continue
-                seen_db_paths.add(resolved_db_path)
+        seen_db_paths: set[str] = set()
+        for board_meta in kb.enumerating_each(kb.sweep_boards()):
+            slug = board_meta.get("slug") or kb.DEFAULT_BOARD
+            db_path = board_meta.get("db_path")
+            try:
+                resolved_db_path = str(Path(db_path).expanduser().resolve()) if db_path else str(kb.kanban_db_path(slug).resolve())
+            except Exception:  # health: allow BLE001 -- a board whose path will not resolve is still polled, keyed by its slug
+                resolved_db_path = f"slug:{slug}"
+            if resolved_db_path in seen_db_paths:
+                logger.debug("kanban notifier: skipping duplicate board slug %s for DB %s", slug, resolved_db_path)
+                continue
+            seen_db_paths.add(resolved_db_path)
+            try:
                 self.collect_board(slug)
+            except Exception as exc:  # health: allow BLE001 -- the claims of the boards before it are still delivered
+                logger.warning("kanban notifier: board %s skipped this tick: %s", slug, exc)
         return self.deliveries
 
+    # -- the board on another computer --
+
+    def _collect_at_home(self, pointer: Any) -> list[dict]:
+        """The board is on another computer: its home lists and claims, this gateway routes and delivers."""
+        from hermes_cli.kanban_coordinator import KanbanBoardAway, at_home
+        try:
+            pending = at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
+                              include_unowned=self.include_unowned,
+                              gc_days=self.gc_retention_days if self.gc_due else 0)
+            wanted = [{**item, "how": how} for item in pending if self._routable(item["sub"]) and (
+                how := self._claim_how(item["board"], item["sub"], lambda item=item: item["news"])) is not None]
+            claimed = at_home("notify-claim", pointer, items=[
+                {"board": item["board"], **_sub_key(item["sub"]), "how": item["how"]} for item in wanted]) if wanted else []
+        except KanbanBoardAway as exc:
+            logger.debug("kanban notifier: the board's home did not answer: %s", exc)
+            return self.deliveries
+        if not claimed:
+            return self.deliveries
+        rows: list[dict[str, Any]] = [
+            {"sub": {**wanted[got["i"]]["sub"], "open_claim": got.get("claim")},
+             "old_cursor": got["old_cursor"], "cursor": got["cursor"], "board": wanted[got["i"]]["board"], "events": _readable_payloads([self.kb.Event(**ev) for ev in got["events"]]),
+             "task": self.kb.Task(**got["task"]) if got["task"] else None} for got in claimed]
+        # Boomerang-wake keeps its retry counters in a file on THIS computer and its child works the card: off
+        # while the board is away, so every wake surfaces (what its stop file does).
+        ready = [(got, row, inputs) for got, row in zip(claimed, rows) if (inputs := self._inputs_or_put_back(row))]
+        claimed, rows, local = [r[0] for r in ready], [r[1] for r in ready], [r[2] for r in ready]
+        try:
+            answers = at_home("notify-facts", pointer, items=[
+                {"board": row["board"], "sub": row["sub"], "events": got["events"],
+                 "ask": {**ask, "self_ids": sorted(ask["self_ids"])}}
+                for row, got, (_extra, ask) in zip(rows, claimed, local)])
+        except Exception as exc:  # health: allow BLE001 -- the cursors have moved: a call that times out, too, costs only the facts
+            answers = [{"error": str(exc)}] * len(rows)
+        for row, (extra, _ask), answer in zip(rows, local, answers):
+            if "error" in answer:
+                # The claim already moved the cursor on the home, so these events are delivered. Without the
+                # board's facts nothing is withheld: the chat gets a line or a wake too many, never one too few.
+                logger.warning("kanban notifier: no board facts for %s from the board's home (%s); delivering "
+                               "without the redundant-notification filters", row["sub"]["task_id"], answer["error"])
+            facts = _no_facts() if "error" in answer else _facts_from_wire(answer)
+            self.deliveries.append(self._delivery(row, extra, facts))
+        return self.deliveries
+
+    # -- the board on this computer --
+
     def _board_has_subs(self, slug: str) -> bool:
-        """Cheap read-only probe before the writable connect() (schema init, WAL
-        sidecars, checkpoints); a probe failure falls back to the writable open."""
+        """Zero-subscription early exit: a cheap read-only probe BEFORE the writable `connect()`. A board with no
+        subscriptions has nothing to notify, and the writable open (schema init/migration on first open, WAL/-shm
+        sidecars, checkpoint traffic) is the per-tick cost this skip avoids. A probe failure falls back to the
+        writable open."""
         try:
             count = _kbn().count_notify_subs(
                 board=slug, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
@@ -359,53 +875,222 @@ class _Collector:
         return count != 0
 
     def _gc_stale_subs(self, conn: Any, slug: str) -> None:
-        """Best-effort stale-sub sweep: a failed sweep never blocks delivery; the next hourly gate retries."""
+        """Hourly (plus once at startup) stale-sub GC: drop subscriptions for tasks that have been ``done``
+        untouched past the retention window. Best-effort: a failed sweep never blocks delivery; the next hourly
+        gate retries it."""
         try:
             _purged = _kbn().purge_stale_done_notify_subs(conn, max_age_days=self.gc_retention_days)
             if _purged:
-                logger.info("kanban notifier: purged %d stale done/blocked-task subscription(s) on board %s (retention %dd)",
+                logger.info("kanban notifier: purged %d stale done-task subscription(s) on board %s (retention %dd)",
                             _purged, slug, self.gc_retention_days)
         except Exception as _gc_exc:
             logger.debug("kanban notifier: stale-sub GC failed for board %s: %s", slug, _gc_exc)
 
-    def _claim_for_sub(self, conn: Any, slug: str, sub: dict) -> Optional[dict]:
-        """Claim one subscription's unseen events; None when skipped or nothing new."""
+    def _routable(self, sub: dict) -> bool:
+        """Whether this gateway may claim for the subscription's destination right now. Durable route check BEFORE
+        claiming (upstream bdd7192bcf/5579fd5cdf): a served profile with no adapter of its own may still deliver
+        through the primary bot (profile_routes-pinned chat, or an api_server session its own store owns); one that
+        resolves to nothing is skipped unclaimed. A platform string no adapter class knows is claimed: delivery
+        advances the cursor past it."""
         owner_profile = sub.get("notifier_profile") or None
         platform = (sub.get("platform") or "").lower()
         if platform not in self.active_platforms:
             logger.debug("kanban notifier: subscription for %s on %s skipped; adapter not connected",
                          sub.get("task_id"), platform or "<missing>")
-            return None
+            return False
         from gateway.config import Platform
-        if _adapter_for_subscription(self.runner, Platform(platform), sub, owner_profile or self.notifier_profile) is None:
+        try:
+            route_plat = Platform(platform)
+        except ValueError:
+            return True
+        if _adapter_for_subscription(self.runner, route_plat, sub, owner_profile or self.notifier_profile) is None:
+            logger.debug("kanban notifier: subscription for %s owned by profile %s has no deliverable adapter on %s; "
+                         "skipping", sub.get("task_id"), owner_profile or self.notifier_profile, platform)
             _warn_anchorless_thread_sub_once(sub, platform)
+            return False
+        return True
+
+    def _suppress_cfg_for(self, profile: Optional[str]) -> Any:
+        from gateway import kanban_notify_suppress as _ns
+        name = (profile or self.notifier_profile or "default").strip() or "default"
+        if name not in self._suppress_cfgs:
+            home = None
+            if getattr(getattr(self.runner, "config", None), "multiplex_profiles", False):
+                try:
+                    from hermes_cli.profiles import get_profile_dir
+                    home = get_profile_dir(name)
+                except Exception:  # health: allow BLE001 -- a profile that will not resolve gets the launch profile's policy
+                    home = None
+            self._suppress_cfgs[name] = _ns.resolve_config(home)
+        return self._suppress_cfgs[name]
+
+    def _local_inputs(self, slug: str, sub: dict, events: list, task: Any, *, auto: bool) -> tuple[dict, dict]:
+        """What only this gateway knows about one claimed batch: ``(extra, ask)``. ``extra`` goes into the delivery
+        as it is; ``ask`` is what ``board_facts`` needs from here, and JSON can carry it."""
+        from gateway import kanban_home_route as _hr
+        from gateway import kanban_owner_wake as _ow
+        from gateway import kanban_watchers as _kw
+        owner_profile = sub.get("notifier_profile") or None
+        platform = (sub.get("platform") or "").lower()
+        # The ping carries the card's home so a session receiving a forwarded ping can tell whether the card is its
+        # own. Resolved here (worker thread), never on the event loop. t_808bc8e6: the same read also resolves the
+        # card's home CHAT, cached per card.
+        home_sid = getattr(task, "session_id", None) if task else None
+        home_row, home_res = self.home_cache.get(slug, sub["task_id"], home_sid)
+        self_ids = _kw.self_caused_event_ids(sub, events)
+        cfg = self._suppress_cfg_for(owner_profile)
+        ask = {
+            "cfg": _suppress_cfg_wire(cfg),
+            "home_sid": home_sid,
+            "home_profile": (home_row or {}).get("profile_name") or (sub.get("notifier_profile") or self.notifier_profile),
+            "sub_is_home": _hr.same_chat(getattr(home_res, "target", None), platform,
+                                         sub.get("chat_id"), sub.get("thread_id")),
+            "self_ids": self_ids,
+            "receiver": sub.get("notifier_profile") or self.notifier_profile,
+            "red_seen": _ow.runner_state(self.runner).red_seen if _actionable_only(sub, platform, cfg) else {},
+            "auto": auto,
+        }
+        extra = {"home": _kw.format_home_line(home_sid, home_row), "home_res": home_res, "self_event_ids": self_ids}
+        return extra, ask
+
+    def _claim_how(self, slug: str, sub: dict, news: Callable[[], bool]) -> Optional[dict]:
+        """How this tick claims the subscription: ``stamp`` and ``take_over`` of ``claim_unseen_events_for_sub``. None:
+        not in this tick. ``news``: whether the card has events behind the cursor.
+
+        An ``open_claim`` is a batch nobody settled: its gateway was killed, or this one could not put it back. A tick
+        collects only after it has ended every batch of the tick before, so a claim of this process is never one still
+        in delivery. The batch is claimed again by itself, and what is new after it: only its own events count its
+        tries. The last gateway that gets a batch (``MAX_CLAIMS``) delivers it in a tick of its own, whatever led to
+        the claim: when that one dies as well, it was this batch and none that was claimed beside it."""
+        raw = sub.get("open_claim")
+        if raw is None:
+            return None if self.alone else {"stamp": _stamp()}
+        claim = _kbn().OpenClaim.parse(raw)
+        if claim is None or claim.new_cursor != sub["last_event_id"]:
+            if self.alone:
+                return None
+            logger.info("kanban notifier: open claim %s of %s is not at its cursor (%s) any more; cleared",
+                        raw, sub["task_id"], sub["last_event_id"])
+            return {"stamp": _stamp(), "take_over": raw}
+        if raw in unwritten_settles(self.runner):
+            try:   # delivered, only the board did not take it
+                sub_op(slug, "advance_notify_cursor", sub, new_cursor=claim.new_cursor)
+            except Exception as exc:  # health: allow BLE001 -- the next tick tries again
+                logger.debug("kanban notifier: settled claim of %s still open: %s", sub["task_id"], exc)
+                return None
+            unwritten_settles(self.runner).discard(raw)
+            return None if self.alone else {"stamp": _stamp()}
+        tries = min(claim.tries + 1, MAX_CLAIMS)
+        if claim.claimant == claimant_id():   # not put back: no gateway died of it
+            tries = claim.tries
+        elif _claimant_lives(claim):
+            # On another computer it may be dead all the same, and here it may hang: news on the card do not wait for it.
+            elsewhere = not claim.claimant.startswith(f"{_claim_host()}|") or time.time() - claim.at > FOREIGN_CLAIM_S
+            if not elsewhere or not news():
+                return None
+        elif claim.tries >= MAX_CLAIMS:
+            self._give_up(slug, sub, claim)
+            return None
+        if tries >= MAX_CLAIMS:
+            if not self.alone or self.deliveries or self.alone_taken:
+                self.runner._kanban_last_claim_due = True   # the next tick is for one of these
+                return None
+            self.alone_taken = True
+        elif self.alone:
+            return None
+        logger.info("kanban notifier: events %d-%d of %s were claimed by %s and not settled; delivering them again "
+                    "(claim %d of %d)", claim.old_cursor + 1, claim.new_cursor, sub["task_id"], claim.claimant,
+                    tries, MAX_CLAIMS)
+        return {"stamp": _stamp(tries), "take_over": raw}
+
+    @staticmethod
+    def _give_up(slug: str, sub: dict, claim: Any) -> None:
+        """The batch every gateway died with: paged (once per batch), ended, and named in a comment on its card."""
+        from gateway.shutdown_forensics import start_page
+        fault = (f"kanban notifier: events {claim.old_cursor + 1}-{claim.new_cursor} of {sub['task_id']} (board {slug}) given "
+                f"up: {claim.tries} gateways ended while they delivered them to {sub['platform']}:{sub['chat_id']}")
+        logger.error("%s", fault)
+        key = f"{slug}:{':'.join(_sub_key(sub).values())}:{claim.old_cursor}-{claim.new_cursor}"
+        if not start_page("kanban-notifier-batch", key, f"⚠️ {fault}. The card has a comment that names them."):
+            logger.error("kanban notifier: the batch of %s that was given up was not paged", sub["task_id"])
+        sub_op(slug, "give_up_claim", sub, claim=str(claim), kinds=list(TERMINAL_KINDS))
+
+    def _put_back(self, slug: str, sub: dict, cursor: int, old_cursor: int, events: list) -> None:
+        """Rewind a claim nothing was delivered of."""
+        try:
+            sub_op(slug, "rewind_notify_cursor", sub, claimed_cursor=cursor, old_cursor=old_cursor)
+        except Exception as exc:  # health: allow BLE001 -- the caller reports the error that led here
+            logger.error("kanban notifier: claim for %s on board %s not put back, events %s may be lost: %s",
+                         sub["task_id"], slug, [ev.id for ev in events], exc)
+
+    def _inputs_or_put_back(self, row: dict) -> Optional[tuple[dict, dict]]:
+        """``_local_inputs`` of a claimed row; None when they cannot be read, its claim put back."""
+        try:
+            return self._local_inputs(row["board"], row["sub"], row["events"], row["task"], auto=False)
+        except Exception as exc:  # health: allow BLE001 -- the other claims of the tick are still delivered
+            logger.warning("kanban notifier: subscription for %s on board %s failed: %s",
+                           row["sub"]["task_id"], row["board"], exc)
+            self._put_back(row["board"], row["sub"], row["cursor"], row["old_cursor"], row["events"])
+            return None
+
+    @staticmethod
+    def _delivery(row: dict, extra: dict, facts: dict) -> dict:
+        auto = facts["auto"]
+        return {**row, **extra, **{key: facts[key] for key in (*_EVENT_KEYED_FACTS, "home_echo_ids")},
+                **({"auto": auto} if auto else {})}
+
+    def _claim_for_sub(self, conn: Any, slug: str, sub: dict) -> Optional[dict]:
+        """Claim one subscription's unseen events and read what the delivery decides with; None when skipped or
+        nothing new."""
+        from hermes_cli.kanban_db_ioerr import note_board_ioerr
+        how = self._claim_how(slug, sub, lambda: _has_news(conn, sub)) if self._routable(sub) else None
+        if how is None:
             return None
         old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
             conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
-            thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS,
+            thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS, **how,
         )
         if not events:
             return None
-        task = self.kb.get_task(conn, sub["task_id"])
+        # The cursor has moved: from here a failure puts it back or delivers with less.
+        sub = {**sub, "open_claim": _kbn().claim_text(old_cursor, cursor, how["stamp"])}
+        events = _readable_payloads(events)
+        try:
+            task = self.kb.get_task(conn, sub["task_id"])
+            extra, ask = self._local_inputs(slug, sub, events, task, auto=self.auto_on)
+        except Exception:
+            self._put_back(slug, sub, cursor, old_cursor, events)
+            raise
+        try:
+            facts = board_facts(self.kb, conn, slug, sub, events, task, ask, self.tick)
+        except Exception as exc:  # health: allow BLE001 -- a line or a wake too many, never one too few
+            logger.warning("kanban notifier: no board facts for %s on board %s (%s); delivering without the "
+                           "redundant-notification filters", sub["task_id"], slug, exc)
+            note_board_ioerr(exc, where="notifier:facts", board=slug, conn=conn)
+            facts = _no_facts()
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
-        return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug}
+        return self._delivery({"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events,
+                               "task": task, "board": slug}, extra, facts)
 
     def collect_board(self, slug: str) -> None:
         """Claim events on one board, appending delivery dicts to ``deliveries``."""
+        from hermes_cli.kanban_db_ioerr import note_board_ioerr
         if not self._board_has_subs(slug):
             return
         try:
-            conn = _kbc().connect(board=slug)
+            conn = self.kb.connect(board=slug)
         except Exception as exc:
             logger.debug("kanban notifier: cannot open board %s: %s", slug, exc)
+            note_board_ioerr(exc, where="notifier:connect", board=slug)
             return
         try:
             if self.gc_due:
                 self._gc_stale_subs(conn, slug)
-            # No explicit init_db(): connect() already runs the migration once per
-            # process, and init_db() would re-run it on a second connection racing
-            # the first.
+            # No explicit init_db(): `connect()` runs the schema + idempotent migration on first open per process,
+            # and `init_db()` busts the per-process cache and re-runs the migration on a *second* connection, which
+            # races the first (a noisy `duplicate column name` traceback and intermittent "database is locked",
+            # issue #21378, on every gateway start against a legacy DB).
             subs = _kbn().list_notify_subs(conn, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
             if not subs:
                 logger.debug("kanban notifier: board %s has no subscriptions", slug)
@@ -415,14 +1100,20 @@ class _Collector:
                     if claimed is not None:
                         self.deliveries.append(claimed)
                 except Exception as sub_exc:
-                    # One bad subscription must not block the rest of the tick.
+                    # Isolate per-subscription failures so one bad subscription cannot block delivery for all
+                    # other subscriptions in this tick.
                     logger.warning("kanban notifier: subscription for %s on board %s failed: %s",
                                    sub.get("task_id"), slug, sub_exc)
+                    note_board_ioerr(sub_exc, where="notifier:collect", board=slug, conn=conn)
+        except Exception as exc:
+            note_board_ioerr(exc, where="notifier:collect", board=slug, conn=conn)
+            raise
         finally:
             conn.close()
 
 
-def _notifier_collect(runner: Any, kb: Any, *, notifier_profile: Optional[str], gc_due: bool, gc_retention_days: int) -> list[dict]:
+def _notifier_collect(runner: Any, kb: Any, *, notifier_profile: Optional[str], gc_due: bool, gc_retention_days: int,
+                      home_cache: Any = None) -> list[dict]:
     """Claim unseen terminal events for every owned subscription on every board.
 
     Each gateway polls only subscriptions owned by profiles whose adapters it
@@ -431,6 +1122,7 @@ def _notifier_collect(runner: Any, kb: Any, *, notifier_profile: Optional[str], 
     """
     return _Collector(
         runner, kb, notifier_profile=notifier_profile, gc_due=gc_due, gc_retention_days=gc_retention_days,
+        home_cache=home_cache,
     ).collect()
 
 

@@ -646,7 +646,7 @@ def test_the_operator_cli_renders_the_override_hint(board, unrelated, monkeypatc
 
 
 @pytest.mark.parametrize("grant", ["HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"])
-def test_the_worker_cli_withholds_the_override_hint(board, unrelated, monkeypatch, capsys, grant):
+def test_the_worker_cli_withholds_the_override_hint(board, unrelated, monkeypatch, capsys, grant, execution_from_env):
     tid = _claimed_card(board)
     # A task grant must name THIS card (upstream's ``_worker_run_id_for`` refuses
     # cross-card mutation before the survivor gate runs); the run grant is opaque.

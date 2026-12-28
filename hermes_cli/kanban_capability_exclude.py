@@ -22,8 +22,6 @@ from __future__ import annotations
 import dataclasses
 from typing import Iterable, Mapping, Optional, Tuple
 
-from hermes_cli import kanban_placement_reasons as _pr
-
 KNOB = "capability_block_excludes_host"
 WAIT_CODE = "capability_host_excluded"
 
@@ -36,10 +34,11 @@ def enabled(kanban_cfg: Optional[Mapping]) -> bool:
 
 def failed_host(conn, task_id: str) -> Optional[Tuple[str, int, str]]:
     """``(host, run_id, reason)`` when the card's latest run ended blocked kind=capability on a pool host
-    (its ``worker_allocated`` event names the host); None otherwise (no run, a later run, another block
-    kind, a local run). Read through the store verbs (``latest_run``, then ``list_events`` only for a
+    (``kanban_worker_pool.run_host``); None otherwise (no run, a later run, another block kind, a local run,
+    a run that started no worker). Read through the store verbs (``latest_run``, then ``list_events`` only for a
     blocked run). Unreadable rows read as None: this only ever narrows a pick."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_worker_pool as kwp
 
     try:
         run = kb.latest_run(conn, task_id)
@@ -47,16 +46,14 @@ def failed_host(conn, task_id: str) -> Optional[Tuple[str, int, str]]:
             return None
         run_id = int(run.id)
         events = [e for e in kb.list_events(conn, task_id) if e.run_id == run_id]
+        host = kwp.run_host(conn, run_id)
     except Exception:
         return None
-    placed_kinds = set(_pr.kind_names(_pr.WORKER_PLACED_EVENT))
     blk = next((e for e in reversed(events) if e.kind in ("blocked", "block_loop_detected")), None)
     payload = blk.payload if blk is not None and isinstance(blk.payload, dict) else {}
     if payload.get("kind") != "capability":
         return None
-    placed = next((e for e in reversed(events) if e.kind in placed_kinds), None)
-    host = placed.payload.get("host") if placed is not None and isinstance(placed.payload, dict) else None
-    if not isinstance(host, str) or not host:
+    if not host or host == kwp.PIN_STUDIO:
         return None
     return host, run_id, str(payload.get("reason") or "")
 

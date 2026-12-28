@@ -30,7 +30,7 @@ from persistence.sqlite.conversation._store.sql_common import (
 from persistence.sqlite.conversation._store.compression import (
     _CHAIN_CAP, _UNSET_CREATED_SQL, get_compression_chain, get_compression_tip,
 )
-from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE, _delete_unreferenced_system_prompts, _session_row_dict
+from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE, _delete_unreferenced_system_prompts, _session_row_dict, without_unrouted_address
 from persistence.sqlite.conversation._store.messages import _bump_conversation_generation, _display_messages_from_conn, _is_explicit_fork_child_row
 from persistence.sqlite.conversation._store.portability import _compact_session_cols
 from persistence.sqlite.conversation._store.write_guards import _guarded_ids
@@ -255,13 +255,13 @@ def _collect_delegate_child_ids(conn, parent_ids: list[str]) -> list[str]:
 
 
 def _delete_delegate_children(
-    conn, parent_ids: list[str], *, media_root: str, orphaned_child_ids: Optional[list[str]] = None,
+    conn, parent_ids: list[str], *, media_root: str, orphaned_child_ids: Optional[list[str]] = None, files: bool = False,
 ) -> list[str]:
     """Cascade-delete delegate children; ``orphaned_child_ids`` (when given) receives the ids of
     stragglers orphaned below so the caller can recompute their denormalized recency."""
     ids = _collect_delegate_child_ids(conn, parent_ids)
     from persistence.sqlite.conversation._store.retirement import retire_sessions
-    retire_sessions(conn, ids, media_root=media_root)
+    retire_sessions(conn, ids, media_root=media_root, files=files)
     for chunk in _id_chunks(ids):
         ph = _session_ids_placeholders(chunk)
         conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
@@ -844,7 +844,7 @@ def _merge_model_config_json(
             config.pop(key, None)
         else:
             config[key] = value
-    return json.dumps(config) if config else None
+    return json.dumps(config) if (config := without_unrouted_address(config)) else None
 
 
 def patch_session_model_config(holder: StoreHolder, session_id: str, patch: dict[str, Any]) -> None:
@@ -1930,11 +1930,11 @@ def delete_session(
             for covered_id, expected in expected_display_messages.items()
         ):
             return False
-        from persistence.sqlite.conversation._store.retirement import retire_sessions
-        retire_sessions(conn, scope, media_root=media_root)
+        from persistence.sqlite.conversation._store.retirement import FILE_STORES, retire_sessions
+        retire_sessions(conn, scope, media_root=media_root, files=holder in FILE_STORES)
         orphaned_child_ids: list[str] = []
         delegate_ids = _delete_delegate_children(
-            conn, scope, media_root=media_root, orphaned_child_ids=orphaned_child_ids)
+            conn, scope, media_root=media_root, orphaned_child_ids=orphaned_child_ids, files=holder in FILE_STORES)
         direct_orphans, affected_root_ids = _collect_orphan_effective_last_active_targets(conn, scope)
         orphaned_child_ids.extend(direct_orphans)
         for sid in scope:  # orphan remaining children (branches) so FK is satisfied
@@ -1993,12 +1993,12 @@ def delete_session_if_empty(holder: StoreHolder, session_id: str, sessions_dir: 
                 """,
             (session_id,),
         ).fetchone()
-        if eligible is None:
+        from persistence.sqlite.conversation._store.retirement import FILE_STORES, _in_files, retire_sessions
+        if eligible is None or (holder in FILE_STORES and _in_files(conn, [session_id])):  # in a file: its rows are there
             return False
         # Same BEGIN IMMEDIATE transaction as the check above: retire the ledger rows
         # (ON DELETE RESTRICT) and delete without re-evaluating eligibility. Housekeeping, not
         # a user delete: its fence ages out at the horizon (an untitled row is never a Bot Chat).
-        from persistence.sqlite.conversation._store.retirement import retire_sessions
         retire_sessions(conn, [session_id], expiring=[session_id], media_root=media_root)
         conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         _delete_unreferenced_system_prompts(conn)
@@ -2009,7 +2009,7 @@ def delete_session_if_empty(holder: StoreHolder, session_id: str, sessions_dir: 
 def delete_sessions(
     holder: StoreHolder, session_ids: list[str], sessions_dir: Optional[Path] = None,
     exclude_active_write_guards: bool = False, skipped_ids: Optional[list[str]] = None,
-    include_compression_chain: bool = False, *, media_root: str,
+    include_compression_chain: bool = False, *, media_root: str, keep_in_files: bool = False,
 ) -> tuple[int, tuple[str, ...]]:
     """Bulk delete with :meth:`delete_session` semantics per row, in ONE transaction. Unknown ids
     are skipped (UI selection can race another tab's delete). With ``exclude_active_write_guards``, rows
@@ -2022,7 +2022,7 @@ def delete_sessions(
     via :meth:`_expand_compression_lineage` — the dashboard rows carry chain-tip ids, so
     without the expansion a "deleted" conversation resurfaces as the previous chain link on
     the next list reload (#57543). The returned count still reflects the *requested* rows,
-    not the expanded chain links, so the caller's toast matches the user's selection."""
+    not the expanded chain links, so the caller's toast matches the user's selection. ``keep_in_files`` (a prune, not the owner's delete): ``retirement.roots_at_home``."""
     unique_ids = list({sid for sid in session_ids or () if isinstance(sid, str) and sid})
     if not unique_ids:
         return 0, ()
@@ -2040,11 +2040,11 @@ def delete_sessions(
             if include_compression_chain:
                 return _expand_compression_lineage(holder, conn, ids)
             return list(dict.fromkeys(x for sid in ids for x in owned_lineage_ids(conn, sid)))
+        from persistence.sqlite.conversation._store.retirement import _LIVE_LEDGER_SQL, roots_at_home
         # Expand BEFORE the guard pass so a guarded lineage member (active turn lease /
         # compression lock anywhere in it) keeps its selected root listed too.
-        expanded = expand(existing)
+        expanded = expand(existing := roots_at_home(holder, conn, existing, expand, skipped_ids, keep_in_files))
         guard_pool = [*expanded, *_collect_delegate_child_ids(conn, expanded)]
-        from persistence.sqlite.conversation._store.retirement import _LIVE_LEDGER_SQL
 
         def _guarded_or_busy(ids):  # queued/started/unknown ledger work would refuse the whole batch at retirement
             return _guarded_ids(holder, conn, ids) or any(conn.execute(_LIVE_LEDGER_SQL, (x, x)).fetchone() for x in ids)
@@ -2075,11 +2075,11 @@ def delete_sessions(
             if not existing:
                 return 0
             expanded = expand(existing)
-        from persistence.sqlite.conversation._store.retirement import retire_sessions
-        retire_sessions(conn, expanded, media_root=media_root)
+        from persistence.sqlite.conversation._store.retirement import FILE_STORES, retire_sessions
+        retire_sessions(conn, expanded, media_root=media_root, files=holder in FILE_STORES)
         orphaned_child_ids: list[str] = []
         delegate_ids = _delete_delegate_children(
-            conn, expanded, media_root=media_root, orphaned_child_ids=orphaned_child_ids)
+            conn, expanded, media_root=media_root, orphaned_child_ids=orphaned_child_ids, files=holder in FILE_STORES)
         direct_orphans, affected_root_ids = _collect_orphan_effective_last_active_targets(conn, expanded)
         orphaned_child_ids.extend(direct_orphans)
         for chunk in _id_chunks(expanded):
@@ -2125,8 +2125,8 @@ def delete_empty_sessions(holder: StoreHolder, sessions_dir: Optional[Path] = No
         session_ids = {row["id"] for row in conn.execute(
             f"SELECT id FROM sessions WHERE {_EMPTY_SWEEP_WHERE}"
         ).fetchall()}
-        from persistence.sqlite.conversation._store.retirement import retire_prunable
-        session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root)
+        from persistence.sqlite.conversation._store.retirement import FILE_STORES, retire_prunable
+        session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root, files=holder in FILE_STORES)
         if not session_ids:
             return 0
         orphaned_child_ids, affected_root_ids = _collect_orphan_effective_last_active_targets(

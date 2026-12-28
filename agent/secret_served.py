@@ -944,7 +944,7 @@ def _record_stat(path: str):
     return st.st_ctime_ns, st.st_size, st.st_ino
 
 
-def _served_needles(root: Path, dirs: tuple, records: dict):
+def _served_needles(root: Path, dirs: tuple, records: dict, cfg: dict):
     """(token, class) of every value served to any session, by the class of its row. A row whose record is gone has
     no value to look for; a list, a row or a record that is there and cannot be read raises. Each record's stat, taken
     before it is read, goes in ``records``: a row may name one outside every cache directory."""
@@ -976,7 +976,7 @@ def _served_needles(root: Path, dirs: tuple, records: dict):
                     raise ValueError("unreadable served record")
                 continue
             if cls != _PAGE_CLASS:
-                yield from ((tok, cls) for tok in sn.needle_tokens(value, cls))
+                yield from ((tok, cls) for tok in sn.needle_tokens(value, cls, cfg))
                 continue
             # The registered value counts whole. Its lines, and its words when it holds a digit (_load), are page text:
             # prose, so a date or a plain word among them is noise (on 2026-12-22 one date refused 4 live comments).
@@ -1002,7 +1002,7 @@ def _stores_needles(root: Path, dirs: tuple, records: dict) -> tuple:
             if cls in sn.PAGED:
                 forms.update((f, cls) for f in _written(tok) if f not in forms)
     # whole: _forms would split a page's text into its noise lines again
-    for tok, cls in _served_needles(root, dirs, records):
+    for tok, cls in _served_needles(root, dirs, records, cfg):
         forms.update((f, cls) for f in _written(tok) if f not in forms)
     return _trie_regex(forms), forms
 

@@ -9,11 +9,17 @@ example the session-end timeout budget).
 from __future__ import annotations
 
 import functools
+import logging
+import re
 import sqlite3
+import sys
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from typing import Iterator, List
+
+logger = logging.getLogger(__name__)
 
 
 def _is_sqlite_locked_error(exc: BaseException) -> bool:
@@ -27,6 +33,18 @@ def _is_sqlite_locked_error(exc: BaseException) -> bool:
             return True
         current = current.__cause__ or current.__context__
     return False
+
+
+_NOTHING_ABOUT_THE_DATA = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_PROTOCOL,
+                                     sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_FULL})
+
+
+def says_nothing_about_the_data(exc: BaseException) -> bool:
+    """A lock, an interrupt, a full disk or a closed connection stopped the statement: no evidence of damage."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF in _NOTHING_ABOUT_THE_DATA
+    return isinstance(exc, StoreClosed) or _is_sqlite_locked_error(exc)
 
 
 def _sqlite_busy_timeout_ms(conn: sqlite3.Connection) -> int:
@@ -100,6 +118,139 @@ class StoreClosed(sqlite3.Error):
     """
 
 
+_LEDGERED_CALLS = frozenset({"execute", "executemany", "executescript", "commit", "rollback"})
+_MAYBE_AN_OLD_SCHEMA = re.compile(r"no such (?:table|column)|has no column named")
+_COMMIT = re.compile(r"\s*(?:COMMIT|END)\b", re.I)
+_WRITE = re.compile(
+    r"\s*(?:(?P<begin>BEGIN\s+(?:IMMEDIATE|EXCLUSIVE))\b"
+    r"|CREATE\s+TEMP(?:ORARY)?\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`\[]?(?P<temp>\w+)"
+    r"|(?:INSERT|REPLACE|UPDATE|DELETE|CREATE|DROP|ALTER)\s+(?:OR\s+\w+\s+)?(?:UNIQUE\s+|VIRTUAL\s+)?"
+    r"(?:(?:INTO|FROM|TABLE|INDEX|TRIGGER)\s+)?(?:IF\s+(?:NOT\s+)?EXISTS\s+)?[\"`\[]?(?P<table>(?!TEMP\b)\w+))", re.I)
+_LEDGER_PLUMBING = frozenset({"_write_transaction", "_begin_write", "__enter__", "wrapper", "wrapped", "execute"})
+
+
+class _HoldLedger:
+    """Records one connection's holds of the ``lcm.db`` write lock of 2 s or more, in the format and with the code
+    state.db uses (``persistence_assembly.write_lock_ledger``), under ``<lcm.db>.lockholders/history.jsonl``.
+    It only observes: it never runs SQL of its own, and never opens, commits or rolls back a transaction.
+    Every method runs under the connection's guard lock. Off: ``lcm.lock_hold_ledger: false``."""
+
+    __slots__ = ("_api", "_path", "_temp_tables", "_token")
+
+    def __init__(self, api, path: str) -> None:
+        self._api, self._path, self._token = api, path, None
+        self._temp_tables: set[str] = set()  # a write to one never takes the lock on lcm.db
+
+    def run(self, raw: sqlite3.Connection, name: str, args: tuple, kwargs: dict):
+        """Call ``raw.<name>`` and note where the write lock was taken and let go."""
+        sql = args[0] if name != "commit" and args and isinstance(args[0], str) else ""
+        if self._token is not None:
+            if name == "commit" or _COMMIT.match(sql):
+                self._api.hold_committing(self._token)
+            try:
+                return getattr(raw, name)(*args, **kwargs)
+            finally:
+                self.settle(raw)
+        write = _WRITE.match(sql)
+        if write is not None and write["temp"]:
+            self._temp_tables.add(write["temp"].lower())
+        if write is None or write["temp"] or (write["table"] or "").lower() in self._temp_tables:
+            return getattr(raw, name)(*args, **kwargs)
+        self._api.ensure_watchdog()
+        began = self._api.hold_clock()
+        try:
+            result = getattr(raw, name)(*args, **kwargs)
+        except sqlite3.IntegrityError:  # it had the lock, and keeps it while the caller's transaction is open
+            self._wait_plus_hold(raw, began)
+            raise
+        if write["begin"]:
+            self._token = self._api.hold_started(self._path, _write_op(), defer=True,
+                                                 waited_s=round(time.monotonic() - began[0], 1))
+        else:
+            self._wait_plus_hold(raw, began)
+        return result
+
+    def _wait_plus_hold(self, raw: sqlite3.Connection, began: tuple) -> None:
+        """The lock was taken somewhere inside one statement (Python's implicit transaction, a SAVEPOINT, autocommit),
+        so the wait for it cannot be told from the hold. ``held_s`` runs from before that statement and is an upper
+        bound; without ``first_stmt_s``, the statement's own time, it is a lower bound."""
+        self._token = self._api.hold_started(self._path, _write_op(), defer=True, began=began, includes_wait=True,
+                                             first_stmt_s=round(time.monotonic() - began[0], 1))
+        self.settle(raw)
+
+    def run_exit(self, raw: sqlite3.Connection, exc: tuple):
+        """``with conn:`` ends: a commit, or a rollback when the block raised."""
+        if self._token is not None and exc[0] is None:
+            self._api.hold_committing(self._token)
+        try:
+            return raw.__exit__(*exc)
+        finally:
+            self.settle(raw)
+
+    def settle(self, raw: sqlite3.Connection) -> None:
+        if self._token is not None and not raw.in_transaction:
+            self.ended()
+
+    def ended(self) -> None:
+        token, self._token = self._token, None
+        self._api.hold_ended(token)
+
+
+def _write_op() -> str:
+    """``<module>.<function>`` of the LCM code that took the lock; never raises."""
+    try:
+        frame = sys._getframe(2)
+        for _ in range(14):
+            if frame is None:
+                break
+            code = frame.f_code
+            stem = code.co_filename.replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".py")
+            if stem not in ("sqlite_util", "contextlib") and code.co_name not in _LEDGER_PLUMBING:
+                return f"{stem}.{code.co_name}"
+            frame = frame.f_back
+    except Exception:  # health: allow BLE001 -- an audit hook may deny frame access; attribution must not stop a write
+        logger.debug("LCM lock-hold ledger could not name a write", exc_info=True)
+    return "write"
+
+
+def _hold_ledger(raw: sqlite3.Connection) -> _HoldLedger | None:
+    """The ledger for *raw*, or None: switched off, not a file, or LCM running outside Hermes."""
+    try:
+        from .config import lock_hold_ledger_enabled
+
+        path = raw.execute("PRAGMA database_list").fetchone()[2]
+        if not path or not lock_hold_ledger_enabled():
+            return None
+        from persistence_assembly import write_lock_ledger
+
+        return _HoldLedger(write_lock_ledger(), path)
+    except Exception:  # health: allow BLE001 -- diagnostics only: never the reason a store does not open
+        logger.debug("LCM lock-hold ledger unavailable", exc_info=True)
+        return None
+
+
+@contextmanager
+def _no_half_open_transaction(raw: sqlite3.Connection) -> Iterator[None]:
+    """Undo the BEGIN that Python issued for a write statement that then failed; runs under the guard lock.
+
+    Python opens a deferred transaction before the first INSERT/UPDATE/DELETE. When SQLite refuses that
+    statement (``database is locked``) the transaction stays open. The next read on the connection pins its
+    snapshot, and once anybody else has written, every later write here fails with SQLITE_BUSY_SNAPSHOT, at
+    once and with the lock free, until something rolls back (t_1792b8ac: a session whose summaries failed for
+    hours). Only a transaction that this one call opened and that changed no row is undone, so a caller's own
+    transaction, rows kept by ``INSERT OR FAIL`` and a failed constraint stay the caller's business.
+    """
+    was_open, changes = raw.in_transaction, raw.total_changes
+    try:
+        yield
+    except sqlite3.IntegrityError:
+        raise
+    except BaseException:
+        if not was_open and raw.in_transaction and raw.total_changes == changes:
+            raw.rollback()
+        raise
+
+
 class GuardedConnection:
     """A ``check_same_thread=False`` connection whose every use and whose ``close()`` share one lock.
 
@@ -111,9 +262,10 @@ class GuardedConnection:
     The lock is a leaf: nothing acquires another lock while holding it.
     """
 
-    __slots__ = ("_raw", "_guard_lock", "_closed")
+    __slots__ = ("_raw", "_guard_lock", "_closed", "_ledger")
 
     def __init__(self, raw: sqlite3.Connection) -> None:
+        object.__setattr__(self, "_ledger", _hold_ledger(raw))
         object.__setattr__(self, "_raw", raw)
         object.__setattr__(self, "_guard_lock", threading.RLock())
         object.__setattr__(self, "_closed", False)
@@ -123,9 +275,27 @@ class GuardedConnection:
             raise StoreClosed("LCM sqlite connection is closed")
         return self._raw
 
+    def _run(self, raw: sqlite3.Connection, name: str, args: tuple, kwargs: dict):
+        if name not in _LEDGERED_CALLS:
+            return getattr(raw, name)(*args, **kwargs)
+        with _no_half_open_transaction(raw):
+            if self._ledger is not None:
+                return self._ledger.run(raw, name, args, kwargs)
+            return getattr(raw, name)(*args, **kwargs)
+
     def _call(self, name: str, *args, **kwargs):
         with self._guard_lock:
-            result = getattr(self._live(), name)(*args, **kwargs)
+            raw = self._live()
+            try:
+                result = self._run(raw, name, args, kwargs)
+            except sqlite3.OperationalError as exc:
+                if name != "execute" or not _MAYBE_AN_OLD_SCHEMA.search(str(exc)):
+                    raise
+                # Another connection may have changed the schema, as an index rebuild does. SQLite notices that
+                # when a statement starts to run, but this one failed before, on a trigger or table that is gone.
+                # Any read that runs loads the schema anew; the failed statement has changed nothing.
+                raw.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                result = self._run(raw, name, args, kwargs)
             return GuardedCursor(result, self) if isinstance(result, sqlite3.Cursor) else result
 
     def __getattr__(self, name: str):
@@ -148,7 +318,10 @@ class GuardedConnection:
 
     def __exit__(self, *exc):
         with self._guard_lock:
-            return self._live().__exit__(*exc)
+            raw = self._live()
+            if self._ledger is None:
+                return raw.__exit__(*exc)
+            return self._ledger.run_exit(raw, exc)
 
     def backup(self, target, *args, **kwargs):
         if isinstance(target, GuardedConnection):
@@ -165,7 +338,11 @@ class GuardedConnection:
             if self._closed:
                 return
             object.__setattr__(self, "_closed", True)
-            self._raw.close()
+            try:
+                self._raw.close()
+            finally:
+                if self._ledger is not None:
+                    self._ledger.ended()  # closing rolls an open transaction back
 
 
 class GuardedCursor:

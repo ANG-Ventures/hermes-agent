@@ -193,7 +193,7 @@ def _inchannel_seed_allowed(*, is_dm: bool, user_id: Optional[str]) -> bool:
     return bool(is_dm or user_id)
 
 
-def _redact_cron_payload(text: str, what: str) -> str:
+def _redact_cron_payload(text: str, what: str, *, url_credentials: bool = False) -> str:
     """Fail-closed secret redaction for anything a cron job emits outward.
 
     Every outward lane — chat message, session mirror, bot-chat turn — must apply the same policy,
@@ -202,12 +202,13 @@ def _redact_cron_payload(text: str, what: str) -> str:
     user's own logs and must not be able to turn scrubbing off on the way out to a chat (same
     reasoning as ``agent/subagents/live_log.py``). Empty input is returned as-is; any failure
     inside the redactor replaces the payload entirely rather than letting an unscanned value out.
+    ``url_credentials`` also masks ``?token=`` and the like, which a delivered output keeps so its links work.
     """
     if not text:
         return text
     try:
         from agent.redact import redact_sensitive_text
-        return redact_sensitive_text(text, force=True)
+        return redact_sensitive_text(text, force=True, redact_url_credentials=url_credentials)
     except Exception as e:
         logger.warning("Failed to redact secrets from cron %s: %s", what, e)
         return "[REDACTED - redaction failed]"
@@ -304,7 +305,7 @@ def _seed_cron_session(
     scope_id (Slack team id) are all part of it, so callers pass exactly what the reply carries."""
     from gateway.config import Platform
     from gateway.session import SessionSource
-    from gateway.mirror import mirror_to_session
+    from gateway.mirror import Mirror, mirror_to_session
     seeded_session_id: Optional[str] = None
     session_store = getattr(adapter, "_session_store", None)
     if session_store is not None:
@@ -329,11 +330,11 @@ def _seed_cron_session(
             # bails on populated chats.
             _entry = session_store.get_or_create_session(dest_source)
             seeded_session_id = getattr(_entry, "session_id", None)
-    return mirror_to_session(
-        platform_name, str(chat_id), _cron_mirror_message(job, text),
-        source_label="cron", thread_id=thread_id, user_id=user_id, role="user",
-        session_id=seeded_session_id,
-    )
+    mirrored = mirror_to_session(
+        platform_name, str(chat_id), _cron_mirror_message(job, text), source_label="cron",
+        thread_id=thread_id, user_id=user_id, role="user", session_id=seeded_session_id)
+    # Written is seeded, also when not "mirrored" (a chat on a pool computer): else it is written twice.
+    return mirrored is Mirror.WRITTEN or bool(mirrored)
 
 
 def _seed_cron_thread_session(
@@ -786,20 +787,19 @@ def _get_standalone_send_timeout() -> int:
 
 
 def bot_chat_message(job: dict, content: str) -> str:
-    """The inbound Bot Chat turn text for one cron output.
+    """The inbound Bot Chat turn text for one cron output, after the prompt of the job that made it.
 
-    Outward lane: this text becomes an inbound turn in another profile's Bot Chat through the
-    live owner's durable admission record, so it gets the same fail-closed scrub as the chat
-    message and the session mirror; the admitted record carries the scrubbed copy, never the raw
-    output.
+    The turn is told to act, so it needs the limits the job ran under. Outward lane (the live owner's
+    durable admission record): every part gets the chat message's fail-closed scrub, never the raw text.
     """
+    from cron.bot_chat_legacy import bot_chat_instructions
     content = _redact_cron_payload(content, "bot-chat payload")
     job_name = _redact_cron_payload(job.get("name", job.get("id", "?")), "job name")
-    return (
-        f'[Cronjob "{job_name}" output — '
-        f"scheduled job, not the user. Review it, act on anything that needs action, and "
-        f"summarize for the chat.]\n\n{content}"
-    )
+    prompt = bot_chat_instructions(job)
+    rules = ("" if not prompt else " The job's own instructions come first, then its output. The job already ran: do "
+             f"not run it again, but every limit in its instructions applies to you too.]\n\n## Job instructions\n{prompt}\n\n## Job output")
+    return (f'[Cronjob "{job_name}" output — scheduled job, not the user. Review it, act on anything that needs '
+            f'action, and summarize for the chat.{rules or "]"}\n\n{content}')
 
 
 def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
@@ -1277,15 +1277,15 @@ def _resolve_target_transport(
     else:
         # Relay-fronted platforms have NO standalone fallback (the connector owns the credential),
         # so surface that instead of the native configured/enabled gate, which misdiagnoses them.
-        from gateway.relay import relay_fronted_platforms
-        if platform_name in relay_fronted_platforms():
+        from gateway.relay import holder_switch, relay_fronted_platforms
+        own = holder_switch.send_only(config.platforms.get(platform))  # the holder has the connection, we the token
+        if own is None and platform_name in relay_fronted_platforms():
             return None, (
                 f"platform '{platform_name}' is relay-fronted and has no "
-                "live gateway transport; start the gateway (its ticker "
-                "owns relay-fronted delivery and will fire the job on "
-                "schedule)"
+                "live gateway transport; start the gateway (its ticker owns "
+                "relay-fronted delivery and will fire the job on schedule)"
             )
-        pconfig = config.platforms.get(platform)
+        pconfig = own or config.platforms.get(platform)
         runtime_adapter = None
 
     if transport is not None and (transport.is_relay or pconfig is None):
@@ -1381,7 +1381,7 @@ def _live_send_text(
     """Schedule the text send on the gateway loop; returns ``(adapter_ok, timed_out, message_id)``.
     Re-raises a real send error so the caller falls through to standalone."""
     from agent.async_utils import safe_schedule_threadsafe
-    from gateway.delivery import DeliveryRouter, DeliveryTarget, PartialDeliveryError
+    from gateway.delivery import DeliveryRouter, DeliveryTarget
     job = t.job
     router = DeliveryRouter(t.config, t.target_adapters)
     route_target = DeliveryTarget(
@@ -1431,14 +1431,9 @@ def _live_send_text(
             "to avoid duplicate)",
             job["id"], t.platform_name, t.chat_id)
         return True, True, None
-    except PartialDeliveryError as ex:
-        # The head of a split send is already on screen: a standalone resend would duplicate it.
-        raw = getattr(ex.result, "raw_response", None) or {}
-        _note_target_error(
-            job, f"live adapter send to {t.where} delivered {raw.get('delivered_chunks', '?')} of "
-            f"{raw.get('total_chunks', '?')} chunks, then failed: {ex}", delivery_errors)
-        return True, False, None
     except Exception as ex:
+        if _live_send_was_cut(t, ex, delivery_errors):
+            return True, False, None
         # Real send error (not a slow confirmation): fall through to standalone. The router raises
         # a failed SendResult's error string, so this is where send_path_degraded arrives. The
         # adapter's retryable verdict rides DeliverySendError.send_retryable (None if it didn't).
@@ -2133,5 +2128,5 @@ from cron.scheduler_delivery_media import _send_media_via_adapter
 from cron import scheduler_preflight as _preflight
 from cron import scheduler_script as _script
 from cron.scheduler_delivery_standalone import (
-    _queue_for_live_reconnect, _standalone_send)
+    _live_send_was_cut, _queue_for_live_reconnect, _standalone_send)
 from cron import scheduler_delivery_unloaded as _unloaded

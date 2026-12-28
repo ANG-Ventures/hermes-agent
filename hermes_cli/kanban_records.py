@@ -1,0 +1,404 @@
+"""Typed card records: what every record slice shares (ontology D1, slice A1).
+
+* :func:`write`: the one way a kernel write adds its record rows, under ``records.<name>``
+  (:mod:`hermes_cli.record_switch`).
+* :func:`journal_at_commit`: what a refused record must not leave in the recovery journal.
+* :func:`read_everywhere` and the two errors: a read is complete or it raises, never an empty answer for a board that
+  could not be read.
+* ``hermes kanban records ...``: each record module adds its verbs in :func:`setup_parser`.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import contextvars
+import dataclasses
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import sys
+from typing import Any, Callable, Iterator, Optional, TypeVar
+
+from hermes_cli import record_switch
+
+_log = logging.getLogger(__name__)
+T = TypeVar("T")
+
+
+class RecordsUnreadable(RuntimeError):
+    """A board could not be read (locked, corrupt, cannot be opened). Never reported as an empty answer."""
+
+
+class RecordsAbsent(RecordsUnreadable):
+    """The table does not exist on this board yet."""
+
+
+# --- write --------------------------------------------------------------------------------------
+
+_SPARE_PAGES, _SPARE_BYTES, _WAIT_MS = 4096, 64 << 20, 2000
+_DAMAGED: set[Optional[str]] = set()   # board files in which this process found a damaged page
+
+
+def _leave_room(conn: sqlite3.Connection, path: Optional[str]) -> None:
+    """Raise when the board file is near its page limit or its disk near full: a shadow row must not take the pages the
+    next board write needs."""
+    limit, used, free = (conn.execute(f"PRAGMA {p}").fetchone()[0]
+                         for p in ("max_page_count", "page_count", "freelist_count"))
+    if limit - used + free < _SPARE_PAGES or (
+            path and shutil.disk_usage(os.path.dirname(path)).free < _SPARE_BYTES):
+        raise sqlite3.OperationalError("the board file or its disk is almost full")
+
+
+def failed(name: str, exc: BaseException) -> None:
+    _log.warning("kanban records: %s failed in shadow, its rows are rolled back (%s: %s)", name, type(exc).__name__, exc)
+
+
+def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable[[], object]) -> None:
+    wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute(f"PRAGMA busy_timeout = {_WAIT_MS}")   # the board write is done: its caller does not wait long for us
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        fn()
+        _leave_room(conn, path)   # after the rows: they count, whatever their size
+        conn.execute("COMMIT")
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        conn.execute(f"PRAGMA busy_timeout = {wait}")
+
+
+def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_statement: bool = False,
+          when: Optional[Callable[[], object]] = None) -> None:
+    """Run ``fn``, which writes rows of record ``name``. ``off``: nothing. ``on``: in the caller's transaction, and a
+    failure fails the board write.
+
+    ``shadow``: after the caller's commit, in a transaction of its own. A full file, a damaged page or an I/O error
+    makes SQLite drop the whole transaction, and no savepoint survives that, so a shadow row never shares one with the
+    board write. A failure logs one line. Another process may write in between: ``fn`` must judge by what
+    :func:`prepare` read inside the board's transaction, not by what is newest when it runs. ``when``, asked before
+    that transaction opens: is there anything to write? Until then nothing may read a record table: a damaged page
+    fails a transaction that only reads it, too.
+
+    ``in_statement``: called by a trigger. A statement outside any transaction has no commit to wait for, so ``fn``
+    then runs inside it: small rows only, and each statement of ``fn`` right without the next."""
+    mode = record_switch.mode(name)
+    if mode == "off":
+        return
+    if mode == "on":
+        fn()
+        return
+    from hermes_cli.kanban_db_connect import _main_db_file, on_commit
+
+    def shadow() -> None:
+        path = _main_db_file(conn)
+        if path in _DAMAGED:
+            return
+        try:
+            if when is not None and not when():
+                return
+            if in_statement and not deferred:
+                _leave_room(conn, path)
+                fn()
+            else:
+                _own_transaction(conn, path, fn)
+        except Exception as exc:  # health: allow BLE001 -- whatever fails here, the board write stands; it is logged
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_CORRUPT:
+                _DAMAGED.add(path)
+            failed(name, exc)
+
+    deferred = conn.in_transaction
+    on_commit(conn, shadow)   # at once when no transaction is open
+
+
+def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
+    """``fn()``: what a later :func:`write` needs, read at the time of the board write, or before its lock when it is
+    slow. None when ``name`` is off, or when ``fn`` failed in shadow."""
+    mode = record_switch.mode(name)
+    if mode == "off":
+        return None
+    try:
+        return fn()
+    except Exception as exc:
+        if mode == "on":
+            raise
+        failed(name, exc)
+        return None
+
+
+# The kanban journal is a file: a rollback does not take its lines back. In ``on`` a refused record rolls back a whole
+# board write, so a verb that journals before its record holds its lines until the commit.
+_AT_COMMIT: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_journal_at_commit", default=False)
+_LEFT: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar("kanban_records_left_review", default=None)
+
+
+@contextlib.contextmanager
+def journal_at_commit(conn: sqlite3.Connection) -> Iterator[None]:
+    """Put it around the ``write_txn`` of a verb that writes records. Holds journal lines only when a record switch is
+    ``on``. Inside a caller's transaction it does what the caller does: lines it held alone would be overtaken by the
+    caller's later ones, and lines it let through would outlive the caller's refusal.
+
+    Such a verb names the end of a review itself. The cards it took out of review (:func:`left_review`) are looked at
+    once more after its commit, so that a verb which forgot leaves a record too."""
+    at_commit = _AT_COMMIT.set(_AT_COMMIT.get() if conn.in_transaction else "on" in record_switch.modes().values())
+    outer = _LEFT.get()
+    left = _LEFT.set([] if outer is None else outer)
+    try:
+        yield
+        moved = [] if outer is not None else _LEFT.get() or []
+    finally:
+        _LEFT.reset(left)
+        _AT_COMMIT.reset(at_commit)
+    if moved:
+        from hermes_cli.kanban_records_reviews import record_exit
+
+        for task_id in dict.fromkeys(moved):
+            try:
+                record_exit(conn, task_id)
+            except Exception as exc:  # health: allow BLE001 -- the board write is committed: too late to fail it; logged
+                failed("reviews", exc)
+
+
+def in_verb() -> bool:
+    return _LEFT.get() is not None
+
+
+def left_review(task_id: str) -> bool:
+    """A status write took the card out of review. True: a verb is running and will be asked about it."""
+    left = _LEFT.get()
+    if left is None:
+        return False
+    left.append(task_id)
+    return True
+
+
+def end_named(task_id: str) -> None:
+    """The verb names the end of the card's review: no second look."""
+    left = _LEFT.get()
+    if left and task_id in left:
+        left[:] = [t for t in left if t != task_id]
+
+
+def journal(conn: sqlite3.Connection, line: Callable[[], object]) -> None:
+    """Write a journal line now, or once the transaction commits (:func:`journal_at_commit`), in the same order."""
+    if not _AT_COMMIT.get():
+        line()
+        return
+    from hermes_cli.kanban_db_connect import on_commit
+
+    on_commit(conn, line)
+
+
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def coverage_records(body: str) -> list[dict]:
+    """The ``review_coverage:`` records of a comment: lines that start with it, outside a code block. A quoted or
+    fenced record is somebody else's words."""
+    from hermes_cli.kanban_db import _review_coverage_payload
+
+    out, fence = [], ""
+    for line in body.splitlines():
+        m = _FENCE.match(line)
+        if fence:
+            if m and m[1].startswith(fence) and not m[2].strip():
+                fence = ""
+            continue
+        if m and not (m[1][0] == "`" and "`" in m[2]):
+            fence = m[1]
+            continue
+        payload = None if line.startswith(("    ", "\t")) else _review_coverage_payload(line)
+        if payload is None:
+            continue
+        try:
+            record = json.loads(payload)
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            out.append(record)
+    return out
+
+
+# The verdict rows are read more strictly than ``records.prs`` above: as the landing gate reads a comment.
+_TOP_FENCE = re.compile(r"(`{3,}|~{3,})(.*)$")
+_FENCE_ELSEWHERE = re.compile(r"[ \t>*+\-\d.)]*(?:`{3,}|~{3,})")
+_INDENTED_FENCE = re.compile(r" {1,3}(?:`{3,}|~{3,})")
+
+
+def _prose(lines: list[str]) -> set[int]:
+    """Which lines of a comment are outside its code blocks, as the landing gate reads it (hermes-home
+    scripts/review_of_record.py, ``prose_index``). Only a fence at column 0 is followed to its end. One inside a list
+    item or a quote ends the read: where it closes depends on its container, and a quoted approval must never pass for
+    the writer's own."""
+    out: set[int] = set()
+    fence = ""
+    for i, line in enumerate(lines):
+        m = _TOP_FENCE.match(line)
+        if fence:
+            if m and m[1].startswith(fence) and not m[2].strip():
+                fence = ""
+            elif _INDENTED_FENCE.match(line):
+                break
+        elif m and not (m[1][0] == "`" and "`" in m[2]):
+            fence = m[1]
+        elif _FENCE_ELSEWHERE.match(line):
+            break
+        elif not line.expandtabs(4).startswith("    "):
+            out.add(i)
+    return out
+
+
+@dataclasses.dataclass(frozen=True)
+class Posted:
+    """A ``review_coverage:`` line of a comment."""
+    text: str      # the JSON as posted
+    record: dict
+    prose: bool    # outside a code block
+
+
+def coverage_lines(body: str) -> tuple[list[Posted], list[str]]:
+    """The records of a comment, and its other lines. A line in backticks is a quote, as for the landing gate, which
+    reads only a line that starts with ``review_coverage:``."""
+    from hermes_cli.kanban_db import _review_coverage_payload
+
+    lines = body.splitlines()
+    prose, posted, rest = _prose(lines), [], []
+    for i, line in enumerate(lines):
+        payload = _review_coverage_payload(line) if line.strip().startswith("review_coverage:") else None
+        try:
+            record = json.loads(payload) if payload is not None else None
+        except ValueError:
+            record = None
+        if isinstance(record, dict):
+            posted.append(Posted(str(payload), record, i in prose))
+        else:
+            rest.append(line)
+    return posted, rest
+
+
+def caller_proof() -> tuple[str, str]:
+    """``(who, proof)`` of this process (design note D1, section 3.3), worked out from the process, never from a label."""
+    from hermes_cli import kanban_identity as ident
+    from hermes_cli.profiles import current_profile_name
+
+    who = current_profile_name("user") or "user"
+    worker = ident.worker_ancestor_profile()
+    if worker:
+        return worker, "worker_run"
+    if ident.is_operator_label(who):
+        return who, "operator" if ident.operator_label_proven(who) else "unverified"
+    return who, "machine"
+
+
+def comment_proof(author: str, *, run_id: Optional[int], grant_id: Optional[str]) -> str:
+    """The proof of a comment stored as ``author`` by this process. The label only ever lowers it: ``operator`` needs an
+    operator label AND :func:`kanban_identity.operator_label_proven`."""
+    from hermes_cli import kanban_identity as ident
+
+    if grant_id:
+        return "grant"
+    if run_id is not None or ident.worker_ancestor_profile():
+        return "worker_run"
+    if author.startswith(ident.UNVERIFIED_AUTHOR_PREFIX):
+        return "unverified"
+    if not ident.is_operator_label(author):
+        return "machine"
+    return "operator" if ident.operator_label_proven(author) else "unverified"
+
+
+def own_run(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """The card's current run, when this process runs under the worker the dispatcher stamped on it; else None. The
+    ``HERMES_KANBAN_*`` environment proves nothing: any process can set it. Call it under the write lock."""
+    from hermes_cli.kanban_db_dispatch import _fingerprints_agree, _process_fingerprint
+    from hermes_cli.kanban_identity import _ancestry
+
+    row = conn.execute("SELECT r.id, r.worker_pid, r.worker_started_at FROM tasks t JOIN task_runs r "
+                       "ON r.id = t.current_run_id AND r.task_id = t.id WHERE t.id = ? AND r.ended_at IS NULL",
+                       (task_id,)).fetchone()
+    if row is None or row[1] not in _ancestry() or "|" not in str(row[2]):
+        return None
+    return int(row[0]) if _fingerprints_agree(str(row[2]), _process_fingerprint(row[1])) else None
+
+
+# --- read ---------------------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def _reading(what) -> Iterator[None]:
+    try:
+        yield
+    except RecordsUnreadable:
+        raise
+    except Exception as exc:
+        raise RecordsUnreadable(f"kanban records: {what}: {type(exc).__name__}: {exc}") from exc
+
+
+def _layout() -> list:
+    """``(slug, path)`` of every board ``board_of_task`` searches, plus the ``HERMES_KANBAN_DB`` pin's (the caller
+    chose it, archived or not). A board directory without a ``kanban.db`` holds no card; a missing default board is
+    unreadable."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_board_registry import searched_boards
+
+    pin = kb.raw_db_pin()
+    pinned = kb.pinned_board()
+    boards, _, _ = searched_boards(keep=pinned)
+    if pinned == kb.PINNED_SLUG:
+        boards.append((kb.PINNED_SLUG, kb.Path(pin).expanduser()))
+    return [(slug, path) for slug, path in boards if slug == kb.DEFAULT_BOARD or path.exists()]
+
+
+def card_facts(conn: sqlite3.Connection, task_id: str) -> Optional[dict[str, Any]]:
+    """What a dispatcher turn is decided on: the card's row, its newest comment that is not the dispatcher's own (the turn
+    itself may have written one) and the board's newest run. None for a card that is gone."""
+    row = conn.execute(
+        "SELECT t.*, (SELECT MAX(id) FROM task_runs) AS _board_run, "
+        "(SELECT MAX(id) FROM task_comments WHERE task_id = t.id "
+        "AND author NOT IN ('dispatcher', 'kanban-dispatcher')) AS _comment "
+        "FROM tasks t WHERE t.id = ?", (task_id,)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def read_everywhere(cls: type[T], table: str, tail: str, args: tuple) -> list[T]:
+    """``cls`` rows (the table's columns plus ``board``) from every board. ``tail`` is the SQL after the table name."""
+    from hermes_cli import kanban_db as kb
+
+    out: list[T] = []
+    with _reading("boards"):
+        boards = _layout()
+    for slug, path in boards:
+        with _reading(path), contextlib.closing(kb.connect_readonly(path)) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+                if conn.execute("SELECT 1 FROM tasks LIMIT 1").fetchone():
+                    raise RecordsAbsent(f"kanban records: {path}: no table {table}")
+                continue   # an abandoned board directory with no card has no record either
+            cur = conn.execute(f"SELECT * FROM {table} {tail}", args)
+            names = [c[0] for c in cur.description]
+            out += [cls(**dict(zip(names, row)), board=slug) for row in cur]
+    return out
+
+
+# --- hermes kanban records ... ------------------------------------------------------------------
+
+def setup_parser(p: argparse.ArgumentParser) -> None:
+    from hermes_cli import kanban_records_prs
+
+    kanban_records_prs.setup_parser(p.add_subparsers(dest="records_verb", required=True))
+
+
+def nothing_to_do(args: argparse.Namespace) -> Optional[tuple[int, str]]:
+    """``(exit code, why)`` when the verb writes nothing, so the CLI opens no board for it. Else None, with
+    ``args.task_id`` set, from which the CLI finds the board."""
+    if record_switch.mode(args.records_switch) == "off":
+        return args.records_off_rc, f"records.{args.records_switch} is off: nothing written"
+    return args.records_prepare(args) if hasattr(args, "records_prepare") else None
+
+
+def cmd_records(args: argparse.Namespace) -> int:
+    nothing = nothing_to_do(args)
+    if nothing is None:
+        return args.records_run(args)
+    print(nothing[1], file=sys.stderr)
+    return nothing[0]

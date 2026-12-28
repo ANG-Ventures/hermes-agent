@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from agent.secret_scope import get_secret, get_secret_str
 from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, success_response
+from agent.only_model_endpoint import admit_model_client
 from plugins.image_gen._common import (
     GPT_IMAGE_2_API_MODEL as API_MODEL, GPT_IMAGE_2_DEFAULT as DEFAULT_MODEL, GPT_IMAGE_2_TIERS,
     StaticImageGenProvider, collect_source_images, error_factory, import_openai, load_image_gen_config,
@@ -89,7 +90,7 @@ def _build_client(openai: Any, base_url: str, api_key: str) -> Any:
     http_client = build_keepalive_http_client(base_url)
     if http_client is not None:
         kwargs["http_client"] = http_client
-    return openai.OpenAI(**kwargs)
+    return admit_model_client(openai.OpenAI(**kwargs))
 
 
 def _load_image_bytes(ref: str) -> tuple[bytes, str]:

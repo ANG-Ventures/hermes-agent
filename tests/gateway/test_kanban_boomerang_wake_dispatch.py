@@ -27,6 +27,7 @@ from gateway.session import SessionSource, SessionStore
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_notify as kbn
 from hermes_state import SessionDB
+from tests.gateway._kanban_wake_tick import tick as _tick
 
 CHAT = "1553876718639390760"
 HUMAN = "117431298246705156"
@@ -119,27 +120,17 @@ def env(tmp_path, monkeypatch):
 
 
 def _kill(env, entry) -> None:
-    """The child is gone (a restart empties the in-process registry)."""
+    """The child is gone (a restart empties the in-process registry). A claim whose child ran says ``running``."""
     env["alive"].discard(entry["key"])
+    ah.BoomerangWakeState().update_claim(entry["key"], state="running", unless_state=("terminal", "cancelled", "executing"))
 
 
-def _tick(env) -> list:
-    runner, mp = env["runner"], env["monkeypatch"]
-    runner._running = True
-    real_sleep = asyncio.sleep
-
-    async def fake_sleep(delay):
-        if delay == 5:
-            return None
-        runner._running = False
-        await real_sleep(0)
-
-    mp.setattr(asyncio, "sleep", fake_sleep)
-    try:
-        asyncio.run(runner._kanban_notifier_watcher(interval=1))
-    finally:
-        mp.setattr(asyncio, "sleep", real_sleep)
-    return env["adapter"].handled
+def _reconcile(env, **kw) -> int:
+    """One reconcile and what it started: a redispatched wake reads its card again before its child starts."""
+    async def go():
+        ah._INFLIGHT.clear()   # the tasks of the loop before
+        return await ah.reconcile(env["runner"], **kw), await asyncio.gather(*ah._INFLIGHT.values())
+    return asyncio.run(go())[0]
 
 
 def _card(env, *, auto=True, title="card", **kw) -> str:
@@ -851,8 +842,10 @@ def test_stale_read_comment_survives_a_restart_once(env):
     assert _claims()[entry["key"]]["state"] != ah.STATE_TERMINAL
     # next boot: the child is gone; reconcile redispatches the same wake under a new delegation id
     _kill(env, entry)
-    assert asyncio.run(ah.reconcile(env["runner"])) == 1
+    _dirty(env, 71)   # as the restart reads the PR; it merges while the second child runs
+    assert _reconcile(env) == 1
     [new] = env["dispatched"][1:]
+    env["health"][(REPO, 71)] = {"state": "merged"}
     assert new["key"] == entry["key"] + "#restart1" and new["delegation_id"] != entry["delegation_id"]
     _run(env, new, "completed", _verdict(new, "surface", summary="found a loosened guard after the merge"))
     comments = _stale_read_comments(tid)
@@ -1265,13 +1258,13 @@ def test_block_lost_child_reconciles_to_owner_once(env):
     state = ah.BoomerangWakeState()
     # t_a256e37c: the first cut spends the wake's restart retry (quiet redispatch, no second
     # blocked-budget spend); the redispatched assessment cut again reconciles to the owner once.
-    asyncio.run(ah.reconcile(env["runner"], state=state))
+    _reconcile(env, state=state)
     redo = env["dispatched"][-1]
     assert redo["key"] == entry["key"] + "#restart1" and not redo.get("blocked_budget_exhausted")
     assert state.blocked_spent(tid) == 1 and state.retries(tid) == 0 and env["adapter"].handled == []
     _kill(env, redo)
-    asyncio.run(ah.reconcile(env["runner"], state=state))
-    asyncio.run(ah.reconcile(env["runner"], state=state))
+    _reconcile(env, state=state)
+    _reconcile(env, state=state)
     assert len(env["dispatched"]) == 2
     assert len(env["adapter"].handled) == 1
     assert "blocked assessment lost" in env["adapter"].handled[0].text
@@ -1671,7 +1664,7 @@ def test_shutdown_interrupted_child_leaves_claim_open_then_redispatches_on_next_
         runner._shutdown_event.set()
     with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
         _run(env, entry, status, final)
-        assert asyncio.run(ah.reconcile(runner)) == 0, "the draining gateway must leave the claim to the next boot"
+        assert _reconcile(env) == 0, "the draining gateway must leave the claim to the next boot"
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["state"] in ah.OPEN_STATES and not claim["resurfaced"] and claim["interrupted_by_shutdown"]
     assert env["adapter"].sent == [] and env["adapter"].handled == []
@@ -1680,7 +1673,7 @@ def test_shutdown_interrupted_child_leaves_claim_open_then_redispatches_on_next_
     runner._shutdown_event = asyncio.Event()
     _kill(env, entry)
     with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
-        assert asyncio.run(ah.reconcile(runner)) == 1
+        assert _reconcile(env) == 1
     state = ah.BoomerangWakeState()
     old = state.get_claim(entry["key"])
     assert old["state"] == ah.STATE_TERMINAL and old["outcome"] == "redispatched_after_restart"
@@ -2142,7 +2135,7 @@ def test_restart_killed_child_is_redispatched_once_quietly(env, caplog):
     entry = _claimed_entry(env, tid, state=ah.STATE_EXECUTING)
     _kill(env, entry)
     with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
-        assert asyncio.run(ah.reconcile(env["runner"])) == 1
+        assert _reconcile(env) == 1
     state = ah.BoomerangWakeState()
     assert state.restart_spent(tid) == 1 and state.retries(tid) == 0
     old = state.get_claim(entry["key"])
@@ -2158,7 +2151,7 @@ def test_restart_killed_child_is_redispatched_once_quietly(env, caplog):
     assert [r.getMessage() for r in caplog.records if "redispatched after" in r.getMessage()] == [
         f"kanban boomerang-wake: {tid} redispatched after gateway restart (retry 1/1) "
         f"delegation={new['delegation_id']}"]
-    assert asyncio.run(ah.reconcile(env["runner"])) == 0, "the live redispatched child was touched"
+    assert _reconcile(env) == 0, "the live redispatched child was touched"
 
 
 def test_restart_gap_between_successor_and_close_is_healed_quietly(env, caplog):
@@ -2195,7 +2188,7 @@ def test_restart_with_moved_card_or_expired_budget_is_lost(env):
         kb.archive_task(conn, moved)
     old = _card(env, title="old")
     _worker_close(old)
-    b = _claimed_entry(env, old, state=ah.STATE_RUNNING, claimed_at=time.time() - 46 * 60)
+    b = _claimed_entry(env, old, state=ah.STATE_RUNNING, slot_at=time.time() - 46 * 60)
     _kill(env, a)
     _kill(env, b)
     assert asyncio.run(ah.reconcile(env["runner"])) == 2
@@ -2213,7 +2206,7 @@ def test_redispatched_child_that_fails_is_not_retried_again(env):
     _worker_close(tid)
     entry = _claimed_entry(env, tid, state=ah.STATE_RUNNING)
     _kill(env, entry)
-    asyncio.run(ah.reconcile(env["runner"]))
+    _reconcile(env)
     new = env["dispatched"][-1]
     _run(env, ah.BoomerangWakeState().get_claim(new["key"]), "failed", "rate_limit")
     assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: child failed") for s in env["adapter"].sent)
@@ -2223,10 +2216,10 @@ def test_redispatched_child_that_fails_is_not_retried_again(env):
     _worker_close(again)
     first = _claimed_entry(env, again, state=ah.STATE_RUNNING)
     _kill(env, first)
-    asyncio.run(ah.reconcile(env["runner"]))
+    _reconcile(env)
     second = env["dispatched"][-1]
     _kill(env, second)
-    asyncio.run(ah.reconcile(env["runner"]))
+    _reconcile(env)
     assert env["dispatched"][-1] is second, "a redispatched child was redispatched again"
     assert ah.BoomerangWakeState().get_claim(second["key"])["reason"] == "gateway restart, retry spent"
     with kb.connect_closing() as conn:
@@ -2421,7 +2414,7 @@ def test_restart_completed_wake_without_verdict_redispatches_verification(env):
     _worker_close(tid)
     entry = _claimed_entry(env, tid, state=ah.STATE_RUNNING)
     _kill(env, entry)
-    assert asyncio.run(ah.reconcile(env["runner"])) == 1
+    assert _reconcile(env) == 1
     old = ah.BoomerangWakeState().get_claim(entry["key"])
     assert old["outcome"] == "redispatched_after_restart", old["outcome"]
     [new] = env["dispatched"][1:]
@@ -2436,11 +2429,11 @@ def test_redispatched_verification_killed_again_is_lost_once(env):
     _worker_close(tid)
     entry = _claimed_entry(env, tid, state=ah.STATE_RUNNING)
     _kill(env, entry)
-    asyncio.run(ah.reconcile(env["runner"]))
+    _reconcile(env)
     new = env["dispatched"][-1]
     _kill(env, new)
-    assert asyncio.run(ah.reconcile(env["runner"])) == 1
-    assert asyncio.run(ah.reconcile(env["runner"])) == 0
+    assert _reconcile(env) == 1
+    assert _reconcile(env) == 0
     assert env["dispatched"][-1] is new and len(env["dispatched"]) == 2
     assert [s for s in env["adapter"].sent if "boomerang-wake lost" in s] == [
         f"⚠️ boomerang-wake lost {tid} (reason: gateway restart, retry spent)"]
@@ -2465,8 +2458,7 @@ def test_restart_review_wake_with_verdict_on_board_still_warns(env):
 def test_ac14_live_child_past_max_cancelled_first_late_handoff_dropped(env):
     tid = _card(env)
     _worker_close(tid)
-    entry = _claimed_entry(env, tid)
-    ah.BoomerangWakeState().update_claim(entry["key"], claimed_at=time.time() - 46 * 60)
+    entry = _claimed_entry(env, tid, slot_at=time.time() - 46 * 60)
     order: list = []
     release = threading.Event()
 
@@ -3171,7 +3163,7 @@ def test_restart_retry_resets_after_a_handled_wake(env, caplog):
     _worker_close(tid)
     first = _claimed_entry(env, tid, state=ah.STATE_RUNNING)
     _kill(env, first)
-    assert asyncio.run(ah.reconcile(env["runner"])) == 1
+    assert _reconcile(env) == 1
     redo = env["dispatched"][-1]
     state = ah.BoomerangWakeState()
     assert state.retries(tid) == 0 and state.restart_spent(tid) == 1
@@ -3184,32 +3176,12 @@ def test_restart_retry_resets_after_a_handled_wake(env, caplog):
     second = _claimed_entry(env, tid, state=ah.STATE_RUNNING)
     _kill(env, second)
     with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
-        assert asyncio.run(ah.reconcile(env["runner"])) == 1
+        assert _reconcile(env) == 1
     old = state.get_claim(second["key"])
     assert old["state"] == ah.STATE_TERMINAL and old["outcome"] == "redispatched_after_restart"
     assert env["dispatched"][-1]["key"] == old["redispatched_as"]
     assert env["adapter"].sent == sent_before and len(env["adapter"].handled) == turns_before, "a chat line was posted"
     assert " lost reason=" not in caplog.text
-
-
-def test_retry_child_cut_again_is_lost_once_with_per_wake_budget(env):
-    """Restart cut -> redispatch -> the retry child is cut too: one lost line, wake re-delivered."""
-    tid = _card(env)
-    _worker_close(tid)
-    entry = _claimed_entry(env, tid, state=ah.STATE_RUNNING)
-    _kill(env, entry)
-    asyncio.run(ah.reconcile(env["runner"]))
-    redo = env["dispatched"][-1]
-    _kill(env, redo)
-    assert asyncio.run(ah.reconcile(env["runner"])) == 1
-    assert asyncio.run(ah.reconcile(env["runner"])) == 0
-    assert env["dispatched"][-1] is redo and len(env["dispatched"]) == 2
-    assert [s for s in env["adapter"].sent if "boomerang-wake lost" in s] == [
-        f"⚠️ boomerang-wake lost {tid} (reason: gateway restart, retry spent)"]
-    assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
-    state = ah.BoomerangWakeState()
-    assert state.get_claim(redo["key"])["outcome"] == "lost"
-    assert state.restart_spent(tid) == 1, "a lost wake refunded the restart retry"
 
 
 def test_crash_budget_stays_per_card_after_a_handled_wake(env):
@@ -4179,7 +4151,7 @@ def test_desk_control_kanban_dispatcher_comment_alone_is_noise(env):
 _KERNEL_NOISE = {
     "terminal_worker_reaped": {"pid": 17622, "prev_pid": 17622, "host_local": True, "terminated": True},
     "dispatch_collision_peer_warning": {"task_id": "t_69e2adef", "paths": [".github/ci/suites.json"]},
-    "door_released": {"reservation_id": "e5214b0c8e2a", "consumer": "kanban@ci-box", "host": "ci-box"},
+    **dict.fromkeys(("door_released", "placement_release_owed", "placement_release_settled"), {"host": "ci-box"}),
 }
 
 

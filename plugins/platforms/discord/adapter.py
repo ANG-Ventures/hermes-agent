@@ -415,6 +415,8 @@ try:
 except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
+from plugins.platforms.discord.restart_backfill_window import (
+    ConnectionOutageState, DiscordOutageMixin, already_taken, anchor_epoch, read_missed_window, warn_uncovered_span)
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -865,7 +867,7 @@ class _DiscordDeadChannelTracker:
             return str(channel_id or "").strip() in self._ids
 
 
-class _DiscordRestartRecoveryState:
+class _DiscordRestartRecoveryState(ConnectionOutageState):
     """Durable state for restart drain-window message recovery (SPEC D-4).
 
     Two artifacts, atomic-JSON persisted under the gateway state dir (mirrors
@@ -879,6 +881,8 @@ class _DiscordRestartRecoveryState:
        active channels.
     2. ``shutdown_ts``: float epoch written on graceful shutdown — the scan
        anchor for backfill-on-reconnect.
+    3. ``connection_lost_ts``: float epoch of the first loss of the current
+       outage; present only until a reconnect sweep completes.
 
     Persistence is COALESCED and OFF-LOOP: ``mark_channel_active`` only updates
     memory and wakes a ``CoalescingJsonWriter`` thread, which writes at most once
@@ -939,6 +943,7 @@ class _DiscordRestartRecoveryState:
                     self._active_channels[str(cid)] = float(ts)
                 except (TypeError, ValueError):
                     continue
+        self._load_outage(data.get("connection_lost_ts"))
         raw_shutdown = data.get("shutdown_ts")
         if raw_shutdown is not None:
             try:
@@ -963,6 +968,7 @@ class _DiscordRestartRecoveryState:
             return {
                 "active_channels": dict(self._active_channels),
                 "shutdown_ts": self._shutdown_ts,
+                **self._outage_snapshot(),
             }
 
     def mark_channel_active(self, channel_id: Any, *, now: Optional[float] = None) -> None:
@@ -1185,6 +1191,7 @@ from plugins.platforms.discord.standalone_rest import (
 from plugins.platforms.discord.adapter_opus import load_opus_codec
 from plugins.platforms.discord.adapter_authorization import DiscordAuthorizationMixin, is_automated_message
 from plugins.platforms.discord.adapter_slash_auth import DiscordSlashAuthMixin
+from plugins.platforms.discord.adapter_skill_catalog import DiscordSkillCatalogMixin
 from plugins.platforms.discord.adapter_live_gates import DiscordLiveGatesMixin
 from plugins.platforms.discord.adapter_command_sync import DiscordCommandSyncMixin, app_command_scopes
 from plugins.platforms.discord.adapter_thread_titles import DiscordThreadTitlesMixin, SemanticThreadRenames
@@ -1192,6 +1199,7 @@ from plugins.platforms.discord.adapter_voice_info import DiscordVoiceInfoMixin
 from plugins.platforms.discord.voice.grok_voice import DiscordVoiceCallTransport
 from plugins.platforms.discord.adapter_owner_intake import DiscordOwnerIntakeMixin
 from plugins.platforms.discord.adapter_reactions import DiscordReactionsMixin
+from plugins.platforms.discord.split_send import DiscordSplitSendMixin
 from plugins.platforms.discord.adapter_vault_code import DiscordVaultCodeMixin, build_vault_code_view
 
 
@@ -1254,7 +1262,8 @@ def _unwrap_backticked_urls(content: str) -> str:
 
 
 class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
-                     DiscordSlashAuthMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, DiscordOwnerIntakeMixin, BasePlatformAdapter):
+                     DiscordSlashAuthMixin, DiscordSkillCatalogMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, DiscordOwnerIntakeMixin, DiscordOutageMixin,
+                     DiscordSplitSendMixin, BasePlatformAdapter):
     """Discord bot adapter: guild/DM messages, threads, slash commands, button approvals, reactions."""
 
     MAX_MESSAGE_LENGTH = 2000
@@ -1585,6 +1594,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 logger.info("[%s] Connected as %s", adapter_self.name, adapter_self._client.user)
                 await adapter_self._resolve_allowed_usernames()
                 adapter_self._ready_event.set()
+                adapter_self._start_skill_catalog_scan()
                 if adapter_self._post_connect_task and not adapter_self._post_connect_task.done():
                     adapter_self._post_connect_task.cancel()
                 adapter_self._post_connect_task = asyncio.create_task(
@@ -1689,11 +1699,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         ):
                             receiver.refresh_credentials("membership change")
 
-            # Register slash commands. Off the event loop: it builds the
-            # /skill catalog (~1000 skill paths of filesystem work), and on
-            # the loop thread that convoys with any GIL-busy thread into a
-            # loop wedge the liveness watchdog kills (t_620ba53d). Safe in a
-            # worker thread: the client is not started yet, so nothing else
+            # Register slash commands, off the event loop (t_620ba53d). The /skill catalog scan is
+            # not part of it: under load that takes minutes, connect() has 30 s (t_f3f0981e).
+            # Safe in a worker thread: the client is not started yet, so nothing else
             # touches the command tree until this returns.
             if self._slash_commands:
                 await asyncio.to_thread(self._register_slash_commands)
@@ -2333,7 +2341,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             except Exception:
                 logger.debug("[%s] %s shutdown flush failed", self.name, label, exc_info=True)
 
-        await _flush("restart-recovery", "_restart_recovery", shutdown_ts=time.time())
+        stopped_at = time.time()
+        # A stop starts an outage too: failed connects after it re-stamp shutdown_ts, never the loss time.
+        self._note_connection_lost(stopped_at)
+        await _flush("restart-recovery", "_restart_recovery", shutdown_ts=stopped_at)
         await _flush("non-conversational ids", "_nonconversational_messages")
         await _flush("dead-channel ids", "_dead_channels")
         # Cancel the liveness probe first so it can't fire a spurious fatal
@@ -2362,7 +2373,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 await self._client.close()
             except Exception as e:  # pragma: no cover - defensive logging
                 logger.warning("[%s] Error during disconnect: %s", self.name, e, exc_info=True)
-        for task in (self._post_connect_task, self._missed_message_backfill_task):
+        for task in (self._post_connect_task, self._missed_message_backfill_task, self._skill_catalog_task):
             if task and not task.done():
                 task.cancel()
                 try:
@@ -3491,7 +3502,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             thread_id = None
             if metadata and metadata.get("thread_id"):
                 thread_id = metadata["thread_id"]
-            nonconversational = _metadata_marks_nonconversational(metadata)
             final_delivery = bool(metadata and metadata.get("notify"))
 
             _target = thread_id or chat_id
@@ -3517,69 +3527,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
             formatted = self.format_message(content)
             chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
-            message_ids = []
-            reference = self._reply_reference_for_send(reply_to, channel)
-            for i, chunk in enumerate(chunks):
-                if self._reply_to_mode == "all":
-                    chunk_reference = reference
-                else:  # "first" (default) or "off"
-                    chunk_reference = reference if i == 0 else None
-                try:
-                    msg = await channel.send(content=chunk, reference=chunk_reference)
-                except Exception as e:
-                    if chunk_reference is not None and self._is_reply_reference_rejected(e):
-                        logger.warning(
-                            "[%s] Reply target %s rejected the reply reference; retrying send without reply reference",
-                            self.name, reply_to,
-                        )
-                        reference = None
-                        msg = await channel.send(content=chunk, reference=None)
-                    else:
-                        raise
-                message_ids.append(str(msg.id))
-            # Track the last sent message for history backfill (skips the full history scan).
-            if message_ids:
-                _target_id = thread_id or chat_id
-                if nonconversational:
-                    self._nonconversational_messages.mark_many(message_ids)
-                elif not _looks_like_nonconversational_history_message(content):
-                    self._last_self_message_id[_target_id] = message_ids[-1]
-                    # Drain-window recovery (D-4): a conversational outbound send
-                    # marks this channel active, so bot-post-only surfaces like
-                    # #logs/#alerts — where the bot posts but a user only
-                    # occasionally replies — are covered by the reconnect
-                    # backfill even when the drain-window message arrives after
-                    # the websocket has already closed (sub-window-2, where no
-                    # inbound mark can fire). Keyed by the effective channel
-                    # (thread id or channel id), matching D-6.
-                    try:
-                        self._restart_recovery.mark_channel_active(_target_id)
-                    except Exception:
-                        logger.debug(
-                            "[%s] restart-recovery outbound mark failed",
-                            self.name,
-                            exc_info=True,
-                        )
-
-            result = SendResult(
-                success=True,
-                message_id=message_ids[0] if message_ids else None,
-                raw_response={"message_ids": message_ids}
-            )
+            result = await self._send_chunks(
+                channel, str(_target), chunks, [], reply_to=reply_to, metadata=metadata, content=content)
             return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
-        except Exception as e:  # pragma: no cover - defensive logging
-            if _is_unknown_channel_error(e):
-                await self._mark_channel_dead(
-                    (metadata or {}).get("thread_id") or chat_id, e
-                )
-                result = SendResult(success=False, error=str(e), error_kind="not_found")
-            elif _is_discord_transport_error(e):
-                logger.error("[%s] Failed to send Discord message: %s", self.name, e, exc_info=True)
-                # Connection-shaped failure: runtime-retryable marker so the reconnect sweep can replay it.
-                result = SendResult(success=False, error="send_path_degraded", retryable=True)
-            else:
-                logger.error("[%s] Failed to send Discord message: %s", self.name, e, exc_info=True)
-                result = SendResult(success=False, error=str(e))
+        except Exception as e:  # health: allow BLE001 -- _failed_send logs the traceback and types the result
+            result = await self._failed_send(e, (metadata or {}).get("thread_id") or chat_id)
             return await self._record_response_async(reply_to, result, content, bool(metadata and metadata.get("notify")), metadata)
 
     @staticmethod
@@ -3647,7 +3599,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 "[%s] Failed to create forum thread with file in %s: %s", self.name,
                 getattr(forum_channel, "id", "?"), e,
             )
-            return SendResult(success=False, error=f"Forum thread creation failed: {e}")
+            return SendResult(success=False, error=f"Forum thread creation failed: {'timed out' if isinstance(e, TimeoutError) and not request_never_left(e) else e}")
         _thread_channel, thread_id, starter_msg, message_id = self._forum_thread_parts(thread)
         if file is not None or files:
             attachments = getattr(starter_msg, "attachments", None) or []
@@ -5416,9 +5368,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             self._skill_entries: list[tuple[str, str, str]] = []
             self._skill_lookup: dict[str, tuple[str, str]] = {}
             self._skill_group_reserved_names: set[str] = set(existing_names)
-            self._refresh_skill_catalog_state()
-            if not self._skill_entries:
-                return
+            # No scan here: connect() waits for this. on_ready starts it (_start_skill_catalog_scan).
+            self._skill_catalog_loading = True
 
             async def _autocomplete_name(interaction: discord.Interaction, current: str) -> list:
                 """Filter skills by typed prefix against name and description (Discord caps at 25).
@@ -5454,8 +5405,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     return
                 entry = self._skill_lookup.get(name)
                 if not entry:
-                    await interaction.response.send_message(
-                        t("platform.discord.command.skill.unknown", name=name), ephemeral=True)
+                    text = (t("platform.discord.command.skill.loading", name=name) if self._skill_catalog_loading
+                            else t("platform.discord.command.skill.unknown", name=name))
+                    await interaction.response.send_message(text, ephemeral=True)
                     return
                 _desc, cmd_key = entry
                 await self._run_simple_slash(interaction, f"{cmd_key} {args}".strip())
@@ -5464,50 +5416,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 callback=_skill_handler,
             )
             tree.add_command(cmd)
-            logger.info(
-                "[%s] Registered /skill command with %d skill(s) via autocomplete",
-                self.name, len(self._skill_entries),
-            )
-            if self._skill_group_hidden_count:
-                logger.info(
-                    "[%s] %d skill(s) filtered out of /skill (name clamp / reserved)",
-                    self.name, self._skill_group_hidden_count,
-                )
+            logger.info("[%s] Registered /skill command; its catalog loads once Discord is ready", self.name)
         except Exception as exc:
             logger.warning("[%s] Failed to register /skill command: %s", self.name, exc)
-
-    def _refresh_skill_catalog_state(self) -> None:
-        """Re-scan disk and repopulate ``self._skill_entries``/``_skill_lookup`` in place.
-        No Discord API calls: autocomplete and handler read these attributes directly."""
-        from hermes_cli.commands_platforms import discord_skill_commands_by_category
-        reserved = getattr(self, "_skill_group_reserved_names", set())
-        categories, uncategorized, hidden = discord_skill_commands_by_category(
-            reserved_names=set(reserved),
-        )
-        entries: list[tuple[str, str, str]] = list(uncategorized)
-        for cat_skills in categories.values():
-            entries.extend(cat_skills)
-        # Stable alphabetical order so autocomplete is predictable across restarts.
-        entries.sort(key=lambda t: t[0])
-        self._skill_entries = entries
-        self._skill_lookup = {n: (d, k) for n, d, k in entries}
-        self._skill_group_hidden_count = hidden
-
-    async def refresh_skill_group(self) -> tuple[int, int]:
-        """Rescan skills and refresh live ``/skill`` autocomplete; returns ``(new_count, hidden_count)``.
-        Called after ``reload_skills``; no ``tree.sync()`` since autocomplete options are dynamic."""
-        try:
-            await asyncio.to_thread(self._refresh_skill_catalog_state)
-        except Exception as exc:
-            logger.warning(
-                "[%s] Failed to refresh /skill autocomplete after reload: %s", self.name, exc,
-            )
-            return (len(getattr(self, "_skill_entries", [])), 0)
-        logger.info(
-            "[%s] Refreshed /skill autocomplete: %d skill(s) available (%d filtered)", self.name,
-            len(self._skill_entries), self._skill_group_hidden_count,
-        )
-        return (len(self._skill_entries), self._skill_group_hidden_count)
 
     def _interaction_guild_id(self, interaction: discord.Interaction) -> Optional[str]:
         """Resolve the guild id of a slash interaction (mirrors the message path)."""
@@ -5977,44 +5888,19 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     # ── Restart drain-window recovery: the reconnect sweep (Phase 3) ─────────
 
     def _restart_backfill_anchor_snowflake(
-        self, now: float, lookback_s: float
+        self, now: float, lookback_s: float, *, outage: bool = True
     ) -> _Snowflake:
-        """Compute the ``after=`` anchor for the history scan (D-3).
-
-        ``ANCHOR = max(shutdown_ts - margin, now - lookback)`` as a Discord
-        snowflake. Two bounds, and the ``max`` picks the more-recent (tighter):
-
-        - ``shutdown_ts - margin`` — the "since we went down" anchor. The
-          graceful ``shutdown_ts`` is stamped in ``disconnect()`` at drain-END
-          (the adapter tears down *after* the up-to-180s agent drain), but the
-          lost messages arrived *during* that drain — i.e. up to a full
-          drain-duration BEFORE ``shutdown_ts``. So ``margin`` must exceed the
-          drain window (default 180s) + the reconnect gap to reach back before
-          the earliest lost message. ``_RESTART_BACKFILL_ANCHOR_MARGIN_S`` = 300
-          (180s drain + 120s headroom, matching the safe-restart budgets).
-        - ``now - lookback`` — the absolute floor (default 900s) that bounds a
-          multi-hour outage so we never scan hours of history (accepting that a
-          >lookback outage misses its oldest messages; documented R-5).
-
-        With ``margin`` (300s) < ``lookback`` (900s), a normal short restart
-        anchors at ``shutdown_ts - 300`` (a tight ~5-min scan that still reaches
-        before the drain), and only a long outage falls back to the floor. The
-        earlier bug used ``lookback`` as the margin, which made
-        ``shutdown_ts - lookback ≤ now - lookback = floor`` in every case — the
-        ``shutdown_ts`` branch was dead and every scan silently used the floor.
-        Over-broad is always safe — the transcript authority (INV-1) dedups
-        anything already processed; the anchor only bounds how far back to look,
-        never correctness.
-        """
-        floor = now - lookback_s
-        shutdown_ts = self._restart_recovery.shutdown_ts
-        if shutdown_ts is not None:
-            anchor_epoch = max(shutdown_ts - _RESTART_BACKFILL_ANCHOR_MARGIN_S, floor)
-        else:
-            anchor_epoch = floor
+        """The ``after=`` anchor for the history scan (D-3), as a Discord snowflake; see ``anchor_epoch``.
+        ``outage=False`` leaves the connection loss out: the anchor from the shutdown alone."""
+        lost_ts = self._restart_recovery.connection_lost_ts if outage else None
+        warn_uncovered_span(self.name, now=now, lookback_s=lookback_s, connection_lost_ts=lost_ts)
+        anchor = anchor_epoch(
+            now=now, lookback_s=lookback_s, margin_s=_RESTART_BACKFILL_ANCHOR_MARGIN_S,
+            shutdown_ts=self._restart_recovery.shutdown_ts, connection_lost_ts=lost_ts,
+        )
         # Discord snowflake: (ms_since_discord_epoch << 22). Discord epoch =
         # 2015-01-01T00:00:00Z = 1420070400000 ms.
-        anchor_ms = int(anchor_epoch * 1000) - 1420070400000
+        anchor_ms = int(anchor * 1000) - 1420070400000
         anchor_ms = max(anchor_ms, 0)
         return _Snowflake(anchor_ms << 22)
 
@@ -6140,7 +6026,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             per_channel_limit = self._discord_restart_backfill_limit()
             max_channels = self._discord_restart_backfill_max_channels()
 
+            losses = self._restart_recovery.connection_losses
             anchor = self._restart_backfill_anchor_snowflake(now, lookback_s)
+            restart_anchor = self._restart_backfill_anchor_snowflake(now, lookback_s, outage=False)
             channel_ids = self._restart_recovery.recent_channels(lookback_s, now=now)
             # Channels quiet for longer than the lookback can still have a message
             # sent DURING the restart. Add the known ones the client cache says
@@ -6149,6 +6037,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 anchor, exclude=set(channel_ids), now=now
             )
             if not channel_ids:
+                self._restart_recovery.mark_outage_swept(losses, floor=now - lookback_s)
                 return  # first boot / no recent activity (D-9)
             channel_ids = channel_ids[:max_channels]
 
@@ -6157,9 +6046,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             skipped_held = 0
             reinject_failed = 0
             unanswerable_channels = 0
+            unread_channels = 0
             scanned_channels = 0
-
-            store = getattr(self, "_session_store", None)
 
             for channel_id in channel_ids:
                 # Per-channel fail-open: one bad channel never aborts the sweep
@@ -6177,11 +6065,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
                     # Collect candidates oldest-first so re-injection order ==
                     # execution order (INV-5).
-                    candidates: list[Any] = []
-                    async for msg in channel.history(
-                        after=anchor, oldest_first=True, limit=per_channel_limit
-                    ):
-                        candidates.append(msg)
+                    candidates, read_ok = await read_missed_window(
+                        channel, anchor=anchor, restart_anchor=restart_anchor, limit=per_channel_limit)
+                    unread_channels += not read_ok
 
                     channel_unanswerable = False
                     for msg in candidates:
@@ -6204,23 +6090,16 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
                         # Transcript authority check with the INV-9 answerability
                         # gate: recover ONLY on a positive "absent" answer.
-                        if session_id is not None and store is not None:
-                            answered, present = store.has_platform_message_id_answerable(
-                                session_id, msg_id
-                            )
-                            if not answered:
-                                # Unanswerable authority: fail toward no-dup —
-                                # skip THIS channel's recovery for the sweep
-                                # (INV-9). Do not recover anything we cannot
-                                # confirm is absent.
-                                channel_unanswerable = True
-                                break
-                            if present:
-                                skipped_in_transcript += 1
-                                continue
-                        # session_id is None ⇒ no session ever for this channel ⇒
-                        # nothing persisted ⇒ vacuously absent ⇒ recover through
-                        # the normal auth path (D-7).
+                        answered, present = already_taken(self, session_id, msg_id)
+                        if not answered:
+                            # Unanswerable authority: fail toward no-dup — skip THIS channel's recovery
+                            # for the sweep (INV-9). Do not recover anything we cannot confirm is absent.
+                            channel_unanswerable = True
+                            break
+                        if present:
+                            skipped_in_transcript += 1
+                            continue
+                        # Absent from every session ⇒ recover through the normal auth path (D-7).
 
                         # Re-inject through the FULL normal handler (INV-4): same
                         # dedup / self / system / bot / allowlist / mention gates
@@ -6248,6 +6127,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     if channel_unanswerable:
                         unanswerable_channels += 1
                 except Exception:
+                    unread_channels += 1
                     logger.debug(
                         "[%s] backfill: channel %s sweep failed (fail-open)",
                         self.name, channel_id, exc_info=True,
@@ -6270,6 +6150,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 self.name, scanned_channels, reinject_attempts, skipped_in_transcript,
                 skipped_held, reinject_failed, unanswerable_channels,
             )
+            self._restart_recovery.mark_outage_swept(
+                losses, floor=now - lookback_s,
+                recovered=not (reinject_failed or unanswerable_channels or unread_channels))
 
     def _history_message_is_conversational(
         self, msg: Any, *, include_other_bots: bool = False
@@ -6993,7 +6876,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     ) -> SendResult:
         """``clarify(wait=false)``: one message per question, with buttons that never expire
         (``ask_buttons.py``). Irreversible questions, and every question whose buttons cannot be used,
-        share one typed message. Returns the first failure, else the first message."""
+        share one typed message. Returns the first failure, else the first message, whose ``raw_response["questions"]``
+        are the questions it holds."""
         typed, results = [], []
         for question in questions:
             sent = None if question["irreversible"] else await ask_buttons.send(
@@ -7001,11 +6885,18 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if sent is None:
                 typed.append(question)
             else:
-                results.append(sent)
+                results.append((sent, [question]))
         if typed:
-            results.append(await super().send_ask(
-                chat_id, typed, source=source, session_key=session_key, metadata=metadata))
-        return next((r for r in results if not r.success), results[0])
+            results.append((await super().send_ask(
+                chat_id, typed, source=source, session_key=session_key, metadata=metadata), typed))
+        result, held = next((r for r in results if not r[0].success), results[0])
+        raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+        result.raw_response = {**raw, "questions": held}
+        return result
+
+    async def chat_link(self, chat_id: str) -> str:
+        channel = await self._resolve_channel(chat_id)
+        return f"https://discord.com/channels/{channel.guild.id}/{channel.id}" if getattr(channel, "guild", None) else ""
 
     @property
     def asks_have_buttons(self) -> bool:

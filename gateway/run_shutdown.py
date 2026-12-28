@@ -31,7 +31,7 @@ from gateway.restart import (
     resolve_max_actionable_teardown_reserve_s, resolve_stop_drain_deadline_s,
 )
 from gateway.run_common import _UNSET
-from gateway.run_runtime import interrupt_side_agents, managed_turn_count, stop_managed_turns
+from gateway.run_runtime import interrupt_side_agents, managed_turn_count, note_drain_stops, stop_managed_turns
 from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged_managed_turn_count
 from gateway.run_shutdown_agent_cleanup import GatewayAgentCleanupMixin, halfway_to
 from gateway.run_shutdown_home_notice import (
@@ -1182,7 +1182,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                 )
         notified: set[tuple[str, str, Optional[str]]] = set()
         from gateway.response_filters import lifecycle_notice_muted
-        from gateway.warning_notifications import effective_user_config
+        from gateway.warning_notifications import effective_user_config, present_notification
         delivered: set[tuple[str, str, Optional[str]]] = set()  # the subset that really got the notice
         # Record the loop before sending active-chat notices: a running task in a home chat must not
         # bypass the same restart-loop cap that applies to the home broadcast (#60438).
@@ -1195,6 +1195,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                 for profile, platform, cfg in self._served_home_channel_configs()
                 if cfg.home_channel and cfg.home_channel.chat_id
             }
+        chats: dict[tuple, list] = {}  # chat -> its notices, home broadcast last: one delivered ends the chat's list
         for session_key in self._snapshot_running_agents():
             target = await self._shutdown_notification_target(session_key)
             if target is None:
@@ -1203,8 +1204,6 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             dedup_key = _delivery_target_key(platform_str, chat_id, thread_id, profile=profile)
             if dedup_key in muted_home_targets:
                 notified.add(dedup_key)
-                continue
-            if dedup_key in notified:
                 continue
             try:
                 platform = Platform(platform_str)
@@ -1237,28 +1236,27 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             # Automatic interrupt diagnostic, resolved under the session's own profile scope (same
             # shape as the stall watcher). The requester's own chat on an in-chat /restart is the
             # requested outcome of that command and is never suppressed.
-            async def _send_active(adapter=adapter, chat_id=chat_id, platform_str=platform_str,
-                                   metadata=metadata, dedup_key=dedup_key, profile=profile):
-                if await self._send_shutdown_notice(
-                    adapter, chat_id, self._shutdown_notice_text(active=True, profile=profile),
-                    "active chat", platform_str, metadata=metadata
-                ):
-                    notified.add(dedup_key)
-                    delivered.add(dedup_key)
-            from gateway.warning_notifications import present_notification
-            async with scope:
-                # Page-channel policy belongs to this profile too. An in-chat /restart
-                # answer remains exempt; latch suppression so the home pass cannot re-target it.
-                if restart_key != dedup_key and lifecycle_notice_muted(platform, chat_id, effective_user_config()):
-                    logger.info("Shutdown notice not posted to page channel %s:%s", platform_str, chat_id)
-                    notified.add(dedup_key)
-                    continue
-                presented = await present_notification(_send_active, platform=platform, diagnostic=restart_key != dedup_key,
-                                                       chat_id=chat_id, thread_id=thread_id,
-                                                       parent_id=getattr(source, "parent_chat_id", None))
-            if not presented:
-                notified.add(dedup_key)  # suppressed: latch so the home-channel pass does not re-target it
-        await self._notify_home_channels_of_shutdown(notified, delivered, skip_reason=home_skip_reason)
+            async def _notice(scope=scope, adapter=adapter, platform=platform, platform_str=platform_str, chat_id=chat_id,
+                              thread_id=thread_id, metadata=metadata, dedup_key=dedup_key, profile=profile, source=source):
+                async def _send_active():
+                    if await self._send_shutdown_notice(
+                        adapter, chat_id, self._shutdown_notice_text(active=True, profile=profile),
+                        "active chat", platform_str, metadata=metadata
+                    ):
+                        notified.add(dedup_key)
+                        delivered.add(dedup_key)
+                async with scope:
+                    # Page-channel policy belongs to this profile too. An in-chat /restart
+                    # answer remains exempt; latch suppression so the home notice cannot re-target it.
+                    if restart_key != dedup_key and lifecycle_notice_muted(platform, chat_id, effective_user_config()):
+                        logger.info("Shutdown notice not posted to page channel %s:%s", platform_str, chat_id)
+                        notified.add(dedup_key)
+                    elif not await present_notification(
+                            _send_active, platform=platform, diagnostic=restart_key != dedup_key, chat_id=chat_id,
+                            thread_id=thread_id, parent_id=getattr(source, "parent_chat_id", None)):
+                        notified.add(dedup_key)  # suppressed: latch so the home notice does not re-target it
+            chats.setdefault(dedup_key, []).append(_notice)
+        await self._send_shutdown_notices(chats, notified, delivered, home_skip_reason=home_skip_reason)
 
     # Agent finalization / resource cleanup
     def _should_emit_long_running_notification(
@@ -1707,6 +1705,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
         if callable(stop_watchdog):
             await stop_watchdog()
         await self._cancel_secondary_profile_reconnect_tasks()
+        logger.info("Shutdown phase: ingress closed at +%.2fs", ctx.elapsed())
         # Notify all chats with active agents BEFORE draining — adapters are still connected here.
         await self._notify_active_sessions_of_shutdown()
         # Settle now, not only at exit: a process killed mid-drain (supervisor deadline) has already
@@ -1930,12 +1929,12 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             with _log_suppressed(logging.DEBUG, "Stuck-turn snapshot failed: %s"):
                 ctx.stuck_strikes.update(await self.async_session_store.turn_strikes(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                     crash_turn_max_age(), keys=list(ctx.interrupted_keys)))
-        # Mark resume_pending BEFORE interrupting so the next message auto-resumes (stuck sessions
-        # still escalate via .restart_failure_counts). CURRENT _running_agents, not the drain snapshot.
-        # interrupted=True: a self-initiated restart becomes restart_consumed_interrupted (auto-surfaces
-        # on boot) instead of restart_consumed (silent).
+        # Mark resume_pending BEFORE interrupting so the next message auto-resumes (stuck sessions still escalate via
+        # .restart_failure_counts). CURRENT _running_agents, not the drain snapshot. interrupted=True: a self-initiated
+        # restart becomes restart_consumed_interrupted (auto-surfaces on boot), not restart_consumed (silent).
         await GatewayRunner._mark_running_sessions_resume_pending(self, "mark_resume_pending", interrupted=True)
         reason = GatewayRunner._shutdown_interrupt_reason(self)
+        note_drain_stops(self)  # after the marks' awaits: a turn that ended meanwhile was not cut
         self._interrupt_running_agents(reason)
         interrupt_grace_timeout = GatewayRunner._post_interrupt_grace_timeout(self)
         loop = asyncio.get_running_loop()

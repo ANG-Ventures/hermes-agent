@@ -29,7 +29,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms._shared import (
     apply_yaml_bridge as _apply_yaml_bridge, env_is_connected as _env_is_connected,
     extra_or_secret as _extra_or_secret, get_scoped_secret as _get_scoped_secret,
-    send_error
+    merge_undelivered, request_never_left, send_error
 )
 
 logger = logging.getLogger(__name__)
@@ -68,9 +68,14 @@ def _channel_id_set(raw: Any) -> set:
     return {str(c).strip() for c in items if str(c).strip()}
 
 
+class _NoAnswer(dict):
+    """The empty answer of ``_api`` when the request may have been carried out."""
+
+
 def _post_result(data: dict[str, Any], error: str) -> SendResult:
     if not data or "id" not in data:
-        return SendResult(success=False, error=error)
+        lost = isinstance(data, _NoAnswer)
+        return SendResult(success=False, error=error, raw_response={"delivery_uncertain": True} if lost else None)
     return SendResult(success=True, message_id=data["id"])
 
 
@@ -194,7 +199,7 @@ class MattermostAdapter(BasePlatformAdapter):
             if is_post:
                 self._last_post_error = str(exc)
             logger.error("MM API %s %s network error: %s", method, path, exc)
-            return {}
+            return {} if request_never_left(exc) else _NoAnswer()
 
     async def _api_get(self, path: str) -> dict[str, Any]:
         return await self._api("GET", path)
@@ -451,6 +456,7 @@ class MattermostAdapter(BasePlatformAdapter):
         if not images:
             return SendResult(success=False, error="no images to send")
         chunks = [images[i:i + 5] for i in range(0, len(images), 5)]  # Mattermost post file_ids cap
+        undelivered: dict[str, str] = {}  # as the base method reports it
         delivered = linked = False  # linked: a refused image's URL went out as text (no second notice)
         for chunk_idx, chunk in enumerate(chunks):
             if human_delay > 0 and chunk_idx > 0:
@@ -470,6 +476,8 @@ class MattermostAdapter(BasePlatformAdapter):
                         caption_parts.append(alt_text)
                     if loaded is not None and (fid := await self._upload_file(chat_id, *loaded)):
                         file_ids.append(fid)
+                    else:
+                        undelivered[image_url] = "Image file not found" if loaded is None else "File upload failed"
                 if not file_ids:
                     continue
                 logger.info("Mattermost: sending %d image(s) as single post (chunk %d/%d)",
@@ -481,13 +489,16 @@ class MattermostAdapter(BasePlatformAdapter):
                     logger.warning("Mattermost: multi-image post failed, falling back")
                     fallback = await super().send_multiple_images(chat_id, retry, metadata, human_delay=human_delay)
                     delivered, linked = delivered or fallback.success, linked or fallback.link_fallback
+                    merge_undelivered(undelivered, retry, fallback)
             except Exception as e:
                 logger.warning("Mattermost: multi-image send failed (chunk %d/%d), falling back: %s",
                                chunk_idx + 1, len(chunks), e, exc_info=True)
                 fallback = await super().send_multiple_images(chat_id, retry, metadata, human_delay=human_delay)
                 delivered, linked = delivered or fallback.success, linked or fallback.link_fallback
+                merge_undelivered(undelivered, retry, fallback)
         return SendResult(success=delivered, error=None if delivered else "all images failed to send",
-                          link_fallback=linked and not delivered)
+                          link_fallback=linked and not delivered,
+                          raw_response={"undelivered_images": undelivered} if undelivered else None)
 
     # --- WebSocket ---
 

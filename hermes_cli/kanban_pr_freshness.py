@@ -290,6 +290,7 @@ def spawn_evaluate(repo: str, number: int, sha: str, task_id: str) -> Optional[s
 
 
 ArmFn = Callable[..., Optional[str]]   # (repo, number, sha, task_id) -> log path
+DueFn = Callable[[str, str], bool]   # ("o/r#n", head) -> this handback's results are about that PR
 ReadyFn = Callable[[str, int], Optional[int]]   # (repo, number) -> ace_gate.py rc, None = not run
 
 
@@ -336,6 +337,17 @@ def _owns_draft(ref, pr: dict, task_id: str) -> bool:
     from hermes_cli.kanban_open_pr import branch_names_card
     head_ref = str(((pr.get("head") or {}).get("ref")) or "")
     return branch_names_card(head_ref, task_id) and ref.repo.casefold() in worker_draft_repos()
+
+
+def _intent_due(ref, pr: Optional[dict], task_id: str, entry: dict, due: Optional[DueFn]) -> bool:
+    """Whether this handback writes its Intent block into ``ref``: an OWN PR for which ``due(key, head)`` (None:
+    always) holds."""
+    if not isinstance(pr, dict) or not _owns_draft(ref, pr, task_id):
+        return False
+    if due is not None and not due(f"{ref.repo}#{ref.number}", str((pr.get("head") or {}).get("sha") or "")):
+        entry["intent"] = "kept: this handback's results are not about this PR"
+        return False
+    return True
 
 
 def _operator_hold(record, pr: dict) -> str:
@@ -405,11 +417,16 @@ def _unread_refuses(ref, key: str, armable_keys) -> bool:
     return armable_keys is None or key.lower() in armable_keys
 
 
+def _hold_keys(hold_plan, drafts: list, held: dict) -> list:
+    return hold_plan(drafts, held) if hold_plan is not None and drafts else []
+
+
 def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
           behind_max: int = STALE_BEHIND_MAX,
           armable=None, draft_ok: bool = False, ready: Optional[ReadyFn] = None,
           flipped: Optional[dict] = None, evaluate: Optional[ArmFn] = None,
-          event_land: Optional[bool] = None, intent=None, proof=None) -> dict:
+          event_land: Optional[bool] = None, intent=None, intent_due: Optional[DueFn] = None, proof=None,
+          hold_plan=None) -> dict:
     """Apply (a)/(b)/(c) to OPEN PR ``refs``. Raises :class:`DraftPrError`.
 
     ``armable`` is the set of ``"o/r#n"`` keys this card actually handed off
@@ -434,11 +451,15 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
     ``intent`` (t_deee5435): ``(repo, number) -> status`` from :func:`kanban_pr_intent.applier`. It writes the
     card's Intent block into each OWN PR body (:func:`_owns_draft`, draft or not) after every refusal check and
     BEFORE the ready flip, so Prism starts on a body that carries the card's ask. Its status lands in
-    ``entry["intent"]``; it never raises or refuses.
+    ``entry["intent"]``; it never raises or refuses. A PR for which ``intent_due``
+    (:func:`kanban_pr_intent.due_prs`) is False keeps the block it has.
 
     ``proof`` (t_3e0a8bd2): ``(repo, number, head) -> status`` from :func:`kanban_pr_proof.applier`. Called for each
     OWN non-draft PR (handed off, or head branch names this card) after the ready flip and before (b), with the head
     read here; status in ``entry["proof"]``. It never raises or refuses.
+
+    ``hold_plan`` (t_c5548498): ``(drafts, held) -> keys`` from :func:`kanban_draft_merge_hold.plan`, asked under
+    ``draft_ok`` before the first write; it may raise :class:`DraftPrError`. Its keys land in ``report["hold_keys"]``.
     """
     report: dict = {"prs": {}, "checked_at": int(time.time())}
     # Never update-branch or arm a third-party PR (t_06dccfe3): the caller
@@ -476,7 +497,7 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
         pr = _lookup_pr(gh, ref)   # t_5c6c67c5: one retry before failing open
         entry: dict = {}
         report["prs"][key] = entry
-        if intent is not None and isinstance(pr, dict) and _owns_draft(ref, pr, task_id):
+        if intent is not None and _intent_due(ref, pr, task_id, entry, intent_due):
             intent_targets.append((ref, entry))
         if not isinstance(pr, dict):
             if not draft_ok and _unread_refuses(ref, key, armable_keys):
@@ -520,6 +541,7 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
         foreign = [k for k in drafts if k not in own]
         if foreign or not own:
             raise DraftPrError(task_id, drafts)
+    report["hold_keys"] = _hold_keys(hold_plan, drafts if draft_ok else [], report.get("draft_held") or {})
     # Every refusal is above: a refused handoff writes no PR body. The flip is below, so the body is
     # written while the PR is still a draft and Prism never reviews it without the Intent block.
     for ref, entry in intent_targets:

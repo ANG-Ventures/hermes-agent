@@ -28,8 +28,8 @@ async def accept_person_input(authority, actor, request, *, stops, kept):
         return
     generation = execution['execution_generation']
     try:
-        if not interrupt_managed(authority, actor, ref, generation):
-            await authority.interrupt(actor, ref, generation)
+        if not interrupt_managed(authority, actor, ref, generation, cause='superseded'):
+            await authority.interrupt(actor, ref, generation, cause='superseded')
     except AuthorityRefusal as exc:
         if exc.reason != 'stale_generation':
             raise

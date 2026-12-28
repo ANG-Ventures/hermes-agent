@@ -362,6 +362,10 @@ What they do:
   tick never starts one. With no gateway up, agent jobs are skipped with a logged reason
   (`hermes cron list` shows it) and fire on the next tick after `hermes gateway start`; their
   schedule is not advanced or penalised. `no_agent` script jobs still run from a bare tick.
+  `--named-rows-only` is for a second scheduler on another computer of a fleet, beside the main
+  one: it runs only the jobs whose `runs_on` names that computer and leaves every other job
+  untouched. It is refused (exit 2, nothing runs) on a computer that
+  `config/fleet-hosts.json` does not list.
 
 **Name-based lookup.** The mutating verbs (`pause`, `resume`, `run`, `cancel`, `remove`, `edit`) plus the agent's `cronjob_manage` tool now accept a job **name** (case-insensitive) in place of the hex ID. The agent and CLI both prefer an exact ID match if one exists; ambiguous name matches (multiple jobs sharing the same name) are refused with the full list of candidate IDs so you can pick one explicitly. Names are not unique, so this guard is load-bearing — it prevents silently mutating the wrong job when two share a name.
 
@@ -710,6 +714,7 @@ be read, the ping is delivered rather than swallowed.
 hermes cron incidents                 # list incidents (newest activity first)
 hermes cron incidents --state alerted # filter: detected | alerted | resolved | closed
 hermes cron incidents ack <id>        # acknowledge — silence this signature for good
+hermes cron incidents close-removed   # dry run: open incidents of jobs that no longer exist (--apply resolves them)
 ```
 
 Acknowledging an incident silences the failure ping for that exact signature
@@ -723,10 +728,11 @@ list reflects current health rather than every failure the job ever had. If
 the job later fails with the *same* error, the resolved incident re-opens as
 `detected` and you are alerted again. Acknowledged (`closed`) incidents are
 the exception: a success leaves them alone, and a repeat stays silent.
+Removing a job also marks its open incidents `resolved`.
 
 Incident lifecycle: `detected` (failure recorded) → `alerted` (at least one
 failure ping reached delivery; `alerted_at` is the latest one and starts the
-reminder cooldown) → `resolved` (the job ran OK afterwards; re-opens on a
+reminder cooldown) → `resolved` (the job ran OK afterwards or was removed; re-opens on a
 repeat) or `closed` (acknowledged; terminal for that signature). Stored error
 text is secret-redacted and truncated before it is written.
 
@@ -885,6 +891,7 @@ a reply from the CLI or TUI keeps the run read-only.
 
 - `bot-chat` (bare) targets the job's own agent.
 - `bot-chat:<profile>` targets another agent **on the same machine**. Names are validated against `hermes profile list` when the job is created; agents on other gateways or machines can never be targeted, so same-named agents across machines are unambiguous.
+- The message carries the job's own `prompt` ahead of the output, so limits you set there ("never send an email") also hold for the bot's turn. Text passed for a single run (`cronjob(action='run', prompt=...)`) is carried with it. A prompt still stored on a script-only (`no_agent`) job is not, because the job never runs it.
 - Each delivery costs the target bot one full agent turn — mind the schedule frequency.
 - Composes with other targets (`bot-chat,telegram`) but is never included in `all`.
 - If the canonical chat is open in a mailbox-capable Desktop/TUI backend, delivery is **durably queued immediately**, whether the bot is idle or busy. Only that live owner runs the incoming turn; cron does not start a competing CLI writer. An agent that has no Bot Chat yet gets one created on first delivery. If the target agent's gateway is not running, or refuses the delivery for its own state (draining for a restart or update, compression busy, a full queue), nothing was handed over: the output is parked under its receipt ID in `cron/bot_chat_pending/` and a later tick hands it to the gateway once (parked outputs go oldest first). The run shows `delivery_queued` meanwhile. Cron never starts its own Bot Chat turn. A refusal about the delivery itself (for example a permission error) is recorded `delivery_failed` with the reason and is not retried.
@@ -1412,6 +1419,16 @@ one-shots keep their 120-second grace: a reminder missed by more than
 that is dropped. A one-shot with `--catch-up on` instead fires once, late, when the scheduler is
 back. `--catch-up on` also beats `--grace-minutes`: the grace sets when a run counts as missed,
 and the job still runs once for it.
+
+**Host-wide holds.** A host can hold new agents back in two ways, and recurring agent jobs treat them differently
+(script jobs and one-shots are never held):
+
+- The agent pause, a file somebody sets (`state/studio-agent-pause.json`), always holds them.
+- The agent start line, a load rule for new Kanban workers, does not hold them unless you set
+  `studio_agent_pause.hold_cron_jobs: true` (default: `false`).
+
+A job whose id or exact name is in `studio_agent_pause.exempt_cron_jobs` runs during either hold. While a due job is
+held, the log and `hermes cron list` name the reason.
 
 **Missed runs are visible.** Every slot the scheduler passes over is booked as one `missed ×N`
 row in the execution ledger: `missed ×3 (skipped, catch-up off; next run …)` for a skip, and

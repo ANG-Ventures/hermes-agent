@@ -11,6 +11,7 @@ import re
 
 logger = logging.getLogger(__name__)
 
+from agent import execution
 from gateway.outbound.targets import (
     _HOME_CHANNEL_ENV_OVERRIDES, resolve_send_target, unknown_platform_error,
 )
@@ -20,6 +21,7 @@ from gateway.outbound.senders import (
     _optional_sender_kwargs, _plugin_standalone_sender, _registry_standalone_send, _resolve_slack_user_target,
     _sanitize_error_text, _send_matrix_via_adapter)
 from gateway.platforms.docker_media_paths import stage_docker_media
+from gateway.relay.holder_switch import connects_elsewhere, send_only
 from tools.context import run_async
 from tools.registry import tool_error
 from hermes_cli.profile_env import load_env_file
@@ -84,7 +86,7 @@ def _check_send_message():
     reply with more than the ~200-char first-line truncation the kanban
     notifier applies.
     """
-    if os.environ.get("HERMES_KANBAN_TASK") and _is_dispatcher_owned_worker_process():
+    if execution.current().owns_card and _is_dispatcher_owned_worker_process():
         return True
     from gateway.session_context import get_session_env
     platform = get_session_env("HERMES_SESSION_PLATFORM", "")
@@ -437,8 +439,9 @@ def _handle_send(args):
     # turns those cases red.
     # thread_id is part of the DESTINATION: on Discord the thread is the literal
     # REST target, so an attested parent must not vouch for an arbitrary thread.
-    _relay_denial = _authorize_relay_target(platform_name, chat_id, thread_id,
-                                            native_token=getattr(pconfig, "token", None))
+    # A holder is no shared connector: it is this bot alone, whose token goes where it went before the switch.
+    _relay_denial = None if connects_elsewhere(pconfig) else _authorize_relay_target(
+        platform_name, chat_id, thread_id, native_token=getattr(pconfig, "token", None))
     if _relay_denial:
         return tool_error(_relay_denial)
 
@@ -505,7 +508,7 @@ def _resolve_platform_config(platform_name, config):
         return None, None, None, err
     pconfig = config.platforms.get(platform)
     if not pconfig or not pconfig.enabled:
-        pconfig = _send_only_pconfig(entry, pconfig)
+        pconfig = send_only(pconfig) or _send_only_pconfig(entry, pconfig)
     if pconfig is None:
         return None, None, None, _not_configured_error(platform_name, platform, entry)
     return platform, pconfig, entry, None

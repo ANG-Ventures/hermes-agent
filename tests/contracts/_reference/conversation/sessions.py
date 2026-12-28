@@ -544,7 +544,7 @@ class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, Se
         for stored in transcript.rows if transcript is not None else ():
             metadata = stored.message.display_metadata or {}
             if stored.visibility is RowVisibility.ACTIVE and stored.message.role == "user" and metadata.get(_QUEUED_PROMPT_KEY) == 1:
-                # Deactivated like ``deactivate_message``: the counters still include the row.
+                # Unlike ``deactivate_message``, the counters still include the row.
                 stored.visibility = RowVisibility.REWOUND
                 transcript.counter_skew_messages += 1
                 transcript.counter_skew_tool_calls += len(stored.message.tool_calls)

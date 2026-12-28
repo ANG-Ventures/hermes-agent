@@ -321,14 +321,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "restart_loop_window_secs": 300,
         # How many consecutive boot auto-resumes of the SAME session may be
         # scheduled before the gateway stops resuming it and clears the marker.
-        # The other two knobs above bound a session that keeps KILLING the
-        # gateway; this one bounds a session that merely keeps being replayed —
-        # on 2026-09-20 one dead Discord session replayed its full ~450k-char
-        # history across ten overnight boots (~4.5M tokens) because nothing
-        # counted resumes per session across boots. Forward progress on a
-        # resumed turn resets the counter, so only fruitless resumes accumulate.
+        # The two knobs above bound a session that keeps KILLING the gateway; this
+        # one bounds a session that merely keeps being replayed. Forward progress
+        # on a resumed turn resets the counter.
         # Clamped to [0, 100]; 0 disables the cap.
         "auto_resume_max_attempts": 3,
+        # How many times resume_interrupted_turns: always continues ONE turn that is
+        # cut again before it completes a tool call; then prompt. Clamped to [1, 100].
+        "auto_resume_max_attempts_per_turn": 3,
         # Clear resume_pending flags that remain stale for at least one day
         # (or six auto-continue freshness windows). The routing entry and
         # transcript remain available; only the dead recovery marker clears.
@@ -337,11 +337,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # "prompt" preserves the transcript and asks before continuing (safe
         # default). "auto" continues once when the persisted tail is mechanically
         # safe; ambiguous/mutating tails still fail closed to prompt. "always"
-        # continues once even past an incomplete/unclassified tool call at the
-        # tail (operator policy: an interrupted sibling turn resumes unattended);
-        # the structural guards (messaging surfaces only, stable rowid, once-ever
-        # per turn, finished-work skip) still apply. Read once at gateway
-        # startup, so changing it takes effect after a gateway restart.
+        # continues even past an incomplete/unclassified tool call at the tail
+        # (operator policy: an interrupted sibling turn resumes unattended), up to
+        # auto_resume_max_attempts_per_turn times without progress; the structural
+        # guards (messaging surfaces only, stable rowid, finished-work skip) still
+        # apply. Read once at startup: a change takes effect after a gateway restart.
         "resume_interrupted_turns": "prompt",
         # Stored reasoning is replayed to every provider that can read it by default. This flag
         # only adds the must-echo " " pad on reasoning-less tool-call turns, which DeepSeek,
@@ -557,6 +557,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_local_for_private_urls": True,
         "refuse_identity_sites": True,  # refuse sites browser_route.py marks refuse-builtin (tools/browser_identity_route.py)
         "cdp_url": "",  # persistent CDP endpoint for attaching to an existing Chromium/Chrome
+        "named_browsers": {},  # {name: "http://127.0.0.1:<port>"} a chat picks from by name (browser/named.py)
         # Consent to browse with the user's REAL logins locally: runs on a Hermes-managed SNAPSHOT
         # of the ACTIVE default-Chromium profile (Local State -> profile.last_used; cookies, logins,
         # prefs copied and re-synced per fresh session) driven by Hermes' packaged Chromium. The
@@ -582,9 +583,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # is the legacy override that bypasses that denylist entirely.
         "allow_unsafe_evaluate": False,
         "restrict_evaluate": False,
-        # CDP supervisor: dialog + frame detection over a persistent WebSocket; active only with a
-        # CDP-capable backend (Browserbase, or local Chrome via /browser connect). See
-        # apps/docs/content/en/developer-guide/browser-supervisor.md.
+        # CDP supervisor: dialog + frame detection over a persistent WebSocket, with a CDP-capable
+        # backend only. See apps/docs/content/en/developer-guide/browser-supervisor.md.
         "dialog_policy": "must_respond",  # must_respond | auto_dismiss | auto_accept
         "dialog_timeout_s": 300,  # safety auto-dismiss after N seconds under must_respond
         # Also read by upstream's `camofox` catalog plugin.
@@ -810,10 +810,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Absolute server compaction trigger (input tokens). None follows the local trigger with a
         # safety margin; explicit values only clamp downward so the server goes first.
         "codex_responses_compact_threshold": None,
-        # in_place: compaction rewrites the message list and system prompt WITHOUT rotating the
-        # session id (no parent_session_id chain, no `name #N` renumbering), avoiding the session-rotation
-        # bug cluster. Pre-compaction turns are soft-archived under the same id (active=0, compacted=1) —
-        # still session_search-able. False = legacy rotating-compaction path.
+        # in_place: compaction rewrites the message list and system prompt on the SAME session id; older
+        # turns are soft-archived under it (active=0, compacted=1), still session_search-able. False
+        # (a new session id per compaction) is refused on this fork: cards, wakes and processes would
+        # hold a dead session id. One ERROR per profile and process, then compaction runs in place.
         "in_place": True,
         # Per-model threshold overrides: keys substring-match the model name (longest wins), values
         # replace the global `threshold`, e.g. {"glm-5.2": 0.40}. Prefix a key with "<provider>:" to
@@ -1250,9 +1250,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "compute_host_heartbeat_secs": 15,
         "compute_host_respawn_max": 3,
         # Token/cost analytics surfaces are hidden by default: the numbers are a local LOWER-BOUND
-        # estimate, not billing — only successful main-agent responses with a response.usage count;
-        # auxiliary calls, retries, fallbacks and cache writes are missed, so the total can be
-        # 10x-100x under the provider bill.
+        # estimate, not billing — only successful responses with a response.usage count; retries, failed
+        # attempts and cache writes are missed, so the total can be far under the provider bill.
         "show_token_analytics": False,
         # IPs / bounded CIDRs of reverse proxies trusted to supply X-Forwarded-Proto/-For. Loopback
         # always trusted; wildcards and /0 rejected (spoofing guard).
@@ -1644,6 +1643,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # A kanban-eligible unit whose card cannot spawn: "detached" runs it as a detached child process
         # (survives a restart; never a gateway thread). "in_process" is the kill switch (t_49e02567).
         "background_kanban_fallback": "detached",
+        "unit_store": "home",  # a kanban unit's session store; "own" = a file per unit, which the gateway imports when it ends
         # Where a delegate_task child's terminal/file/execute_code commands run (tools/delegate_pool_placement.py):
         #   "off"     - on this host; a task's placement="pool" is not honoured (kill switch).
         #   "opt_in"  - on this host, unless the task says placement="pool": a fleet pool host leased from the
@@ -1652,9 +1652,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         #               the call is refused without the reason (t_4b6e6c7a).
         # No host can be leased: "opt_in" runs the child here and the reply's first line says so; "default" never
         # does, waits pool_wait_seconds, then fails. A finished child's workspace stays on its host workspace_retention_days (>= 1).
-        "pool_placement": "off",
-        "pool_wait_seconds": 600, "workspace_retention_days": 3,
-        "surface_child_process_notifications": False,
+        "pool_placement": "off", "pool_wait_seconds": 600, "workspace_retention_days": 3,
+        "surface_child_process_notifications": False, "storage_retry": False,
         "resumable_ttl_hours": 48, "max_resumable": 32, "auto_resume": False, "auto_resume_deadline_minutes": 360,
     },
     # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of
@@ -1898,8 +1897,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "dm_role_auth_guild": "",
         # discord / discord_admin tools: allowed actions (comma string or YAML list; empty = all,
         # subject to bot intents; unknown names dropped with a warning): list_guilds, server_info,
-        # list_channels, channel_info, list_roles, member_info, search_members, fetch_messages,
-        # list_pins, pin_message, unpin_message, create_thread, add_role, remove_role.
+        # list_channels, channel_info, list_roles, member_info, search_members, fetch_messages, list_pins,
+        # pin_message, unpin_message, create_thread, archive_thread, add_role, remove_role.
         "server_actions": "",
         # DEPRECATED no-op (uploads are always cached; messaging auth is the gate). Kept so existing
         # configs don't error. Env: DISCORD_ALLOW_ANY_ATTACHMENT.
@@ -2154,9 +2153,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "consumers": {"gateway": "", "serve": ""},
     },
 
-    # Studio agent pause (hermes_cli/studio_agent_pause.py): ids or exact names of recurring agent cron jobs that still
-    # run while the pause is on.
-    "studio_agent_pause": {"exempt_cron_jobs": []},
+    # hermes_cli/studio_agent_pause.py, for recurring agent cron jobs. exempt_cron_jobs: ids or exact names that run during
+    # a hold. hold_cron_jobs: the agent start line holds them too (the agent pause always does).
+    "studio_agent_pause": {"exempt_cron_jobs": [], "hold_cron_jobs": False},
 
     "cron": {
         "catch_up_missed": True,  # False skips recurring misses beyond the local grace window.
@@ -2289,6 +2288,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # <kanban.workspaces_root>/.templates; refresh keeps a template in every root.
         "templates_roots": [],
     },
+    # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
+    # prs, reviews, run_workers, workspaces: the board owner's (root) config.yaml. off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does.
+    # delegation_units, executions, turn_facts, cron_occurrences: each profile's own; executions is read once per process (a change waits for a restart).
+    "records": {"prs": "off", "reviews": "off", "run_workers": "off", "workspaces": "off", "conversations": "off", "card_homes": "off", "delegation_units": "off", "executions": "off", "turn_facts": "off", "cron_occurrences": "off"},  # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
@@ -2296,6 +2299,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Auto-subscribe the originating gateway/TUI session to completion + block events when
         # kanban_create is called from a session with a persistent delivery channel. Disable for
         # profiles that prefer explicit kanban_notify-subscribe calls per task.
+        # Undated Apollo todos: remind the oldest quiet cards first.
+        "apollo_idle_wake": True,
+        "apollo_idle_wake_per_tick": 3,
+        "apollo_idle_wake_per_day": 12,
         "workspaces_root": None,
         "workspaces_root_require_mount": False,
         "studio_pin_requires_reason": "notice",
@@ -2344,19 +2351,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Implicit pre-spawn probe per claude relay FAMILY (used when
         # provider_health_probes has no explicit entry). claude-apr / -bpr are
         # held while their OWN relay reports fewer than
-        # provider_health_min_eligible eligible seats; pinned claude-apx-N /
-        # -bpx-N (one sub box each) are held only when that sub ("local" for
-        # N=0, else "sub-vps-N") is listed exhausted/capped_quota by the apx->apr
-        # / bpx->bpr relay. Unreachable/malformed probe fails OPEN. A partial
-        # map overrides only the named family; "" disables that family.
+        # provider_health_min_eligible eligible seats; a pin to one
+        # subscription seat (claude-apx-N, -bpx-N, -alx-N, ...) is held only when
+        # that sub ("local" for N=0, else "sub-vps-N") is listed exhausted /
+        # capped_quota by its relay (a-family -> apr, others -> bpr).
+        # Unreachable/malformed probe fails OPEN. A partial map overrides only
+        # the named family; "" disables that family.
         "pool_health_urls": {
             "claude-apr": "http://127.0.0.1:18810/health",
             "claude-bpr": "http://127.0.0.1:18811/health",
         },
-        # Pinned claude-apx-N / -bpx-N lanes not listed by any relay are judged
-        # on their own sub box: GET <usage-registry bridge_route_base_url>/health
-        # and hold while a usage_limits window (five_hour / seven_day) reports
-        # "rejected" and has not reset. Unreachable/unregistered fails OPEN.
+        # A pinned sub its relay does not list is judged on its own box: GET <usage-registry
+        # bridge_route_base_url>/health and hold while a usage_limits window (five_hour /
+        # seven_day) reports "rejected" and has not reset. Unreachable/unregistered fails OPEN.
         "pool_box_health": True,
         # Per-pool circuit: this many rate_limited run closes on ONE pool within
         # 10 min hold that pool's spawns for 10 min (one #logs line per trip).
@@ -2390,8 +2397,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "worker_cpu_priority": "normal",
         # Loop of a card with no `loop:` line: "studio" = this host, "host" = its pool host if green (kanban_loop_host.py).
         "worker_loop_default": "studio",
-        # With "host": running host loops (one small stub here each) of a board that may skip the `studio_load` line.
-        "worker_loop_max_stubs": 40,
+        # With "host": minutes from a host's refusal of a card's loop to a loop here.
+        "loop_host_fallback_minutes": 10,
         # Process bounds for worker trees (t_368e9873). A scratch bench that re-spawned itself 18,818 times on
         # 2026-10-01 filled the uid's process table (10,340 / 10,666) and every fork on the host failed.
         # worker_nproc_limit: RLIMIT_NPROC for the worker tree. It counts the whole uid, so "auto" (75% of the inherited
@@ -2409,10 +2416,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
         # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
         "orchestrator_profile": "",
-        # The "Orchestrator mode" block of the worker prompt goes only to a card that decomposes: assigned to
-        # orchestrator_profile, loading skill kanban-orchestrator, or saying decompose / decomposition in its
-        # title or body. Read from the root config at spawn. false = every worker gets the block.
-        "orchestrator_guidance_gate": True,
+        # Both from the root config, at spawn. The "Orchestrator mode" block of the worker prompt goes only to a card that decomposes:
+        # assigned to orchestrator_profile, loading skill kanban-orchestrator, or saying decompose / decomposition; false = to every
+        # worker. closed_loadout: the card line `loadout: closed` gives a cut-down start (kanban_worker_loadout.py); false = ignored.
+        "orchestrator_guidance_gate": True, "closed_loadout": True,
         # Assignee when the orchestrator can't match one to an installed profile; "" = default
         # profile. A task never ends up with assignee=None.
         "default_assignee": "",
@@ -2522,8 +2529,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
                       # from card PROSE (CARD_NEEDS / studio_needs, the legacy body list, a capability sniffed from
                       # the body or inferred from a skill NAMED in the body) never holds a card on the Studio; it
                       # is recorded as the placement event's `advisory` plus one card comment, and the card starts
-                      # on a pool host. A `requires:` line, an attached skill or a structural fact still holds it.
-                      # false = the hold before t_c82eded0 (kill switch).
+                      # on a pool host; a CARD_NEEDS word only prefers the pool hosts that have what it names. A
+                      # `requires:` line, an attached skill or a structural fact still holds it. false = the old hold.
                       "prose_pins_advisory": True,
                       # capability_block_excludes_host (t_ab345afe; ROOT config, read per tick): when a card's
                       # last run blocked kind=capability on pool host H, its next unpinned placement skips H (by
@@ -2628,10 +2635,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # `kanban show` under "Withheld notifications".
             "actionable_only": True,
         },
-        # True: a completion whose handoff says it did not land ("NOT
-        # DEPLOYED", "STOP finding", outcome=partial, ...) goes to review
-        # (human:apollo) instead of done. See kanban_negative_handoff.py.
-        "negative_handoff_review": False,
         # True: a worker's completion of a running card with no receipt (no
         # PR, survivor, attachment or structured metadata beyond bookkeeping)
         # is refused with reason code no_receipt (t_e21aa11c). Lint the board:
@@ -2693,10 +2696,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Minutes an unclaimed review card may sit before it is reported
         # stale. Non-positive/invalid values fall back to 30.
         "review_stale_minutes": 30,
-        # Cross-session card mutation guard: "refuse" (default) blocks
-        # mutating a card homed in another session; "warn" lets it proceed
-        # with one stderr line. Any other value means "refuse".
+        # Mutating another session's card: "refuse" (also any unknown value), or "warn": allowed, one stderr line.
         "home_guard": "refuse",
+        # Claude Code, Codex, ... on the board (``hermes_tools_mcp_server --kanban-only``); False stops them.
+        "external_sessions": True,
         # create / edit --body refuse a body whose Done/close line waits on a green main CI run or train
         # (hermes_cli/kanban_close_on_main.py, t_8236e5d7). "off" = the kill switch.
         "main_green_close": "refuse",
@@ -3046,7 +3049,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # PHASE=liveness_starved_giveup.
         "liveness_starvation_load_factor": 2.0,
         "liveness_starvation_max_hold_s": 900.0,
-        "write_sessions_json": True,
+        "write_sessions_json": False,
         # One gateway for every profile on this host: the DEFAULT profile's gateway also connects
         # each named profile's bots (their own .env / config.yaml, per-profile secret scope) and
         # stamps the profile into session keys. This is the ONLY supported topology — there is no
@@ -3904,7 +3907,7 @@ OPTIONAL_ENV_VARS = OptionalEnvVars({
         "Supermemory API key", "https://supermemory.ai", tools=["supermemory_search"]),
     # ── Mem0 ──
     "MEM0_API_KEY": _tool("Mem0 Platform API key for semantic persistent memory", "Mem0 API key",
-        "https://app.mem0.ai", tools=["mem0_search"]),
+        "https://app.mem0.ai", tools=["memory_search"]),
     # ── OpenViking ──
     "OPENVIKING_API_KEY": _tool("OpenViking API key (leave blank for local dev mode)",
         "OpenViking API key", tools=["viking_search"]),

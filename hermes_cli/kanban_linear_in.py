@@ -39,12 +39,14 @@ from __future__ import annotations
 import re
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Optional, Protocol
+from typing import Any, Optional, Protocol
 
 from hermes_cli.kanban_linear_rebuild import board_sync_lock   # the one per-board sync lock (S3)
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_intake as intake
+from hermes_cli import kanban_linear_mask as km
+from hermes_cli.kanban_backend_setting import LIVE_PANEL_KEY
 
 _DDL = (
     "CREATE TABLE IF NOT EXISTS linear_in_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
@@ -58,6 +60,7 @@ _DDL = (
     "CREATE TRIGGER IF NOT EXISTS linear_in_comments_gc AFTER DELETE ON tasks BEGIN"
     " DELETE FROM linear_in_comments WHERE task_id = OLD.id; END",
 )
+RELATIONS = "relations"   # a field of linear_in_watermarks: the revision kanban_linear_relations read an issue's relations at
 _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
@@ -119,6 +122,9 @@ class RemoteIssue:
     native_record: bool = False     # already bound by an OUT record: never fall back to generic intake
     status_request: Optional[str] = None
     observed_status: Optional[str] = None
+    # t_5ec46d74, only on a ``person_edits`` board (None: any other): kanban_linear_person.CommentChanges of this read.
+    comment_changes: Any = None
+    comments_only: bool = False     # a further part of the card's comments (t_aa79af1e): it has no field of the card
 
 
 @dataclass(frozen=True)
@@ -126,6 +132,7 @@ class Page:
     issues: tuple
     next_cursor: Optional[str]
     has_more: bool = False
+    seen: tuple = ()   # (issue id, updatedAt) of every issue on the page, one not in ``issues`` included
 
 
 class Transport(Protocol):
@@ -145,6 +152,23 @@ class PollReport:
     rejected: list = field(default_factory=list)         # (task_id or issue_id, reason)
     out_of_scope: list = field(default_factory=list)     # (task_id or issue_id, workspace_id, team_id): untouched
     comments: list = field(default_factory=list)         # (task_id, comment_id, local comment id)
+
+
+def goes_by_text(conn, enrollment: dict) -> bool:
+    """t_3fe03113: whether a poll asks :func:`text_moved` on this board: it has live panels, or had them. A panel sent
+    before the key was removed may hide a person's edit that no poll has read yet."""
+    return bool(enrollment.get(LIVE_PANEL_KEY)) or (conn is not None and cap.linear_panels_written(conn))
+
+
+def text_moved(conn, card: str, title: Optional[str], body: Optional[str], local_body: Optional[str]) -> bool:
+    """t_3fe03113, asked only where :func:`goes_by_text`, since this app is often the last editor there: ``title`` and
+    ``body``, as a poll would import them, are not the texts last confirmed on both sides, so a person changed them. Exact,
+    like the send path's collision check (``kanban_linear_out._person_edits``). None: not asked."""
+    from hermes_cli import kanban_linear_out as lo
+    if title is None:
+        return False
+    live = lo._text_values({"title": title, "body": body}, local_body, remote=True)
+    return any(lo.confirmed_guard(conn, card, f) not in (None, lo.text_hash(v)) for f, v in live.items())
 
 
 def board_path(conn) -> str:
@@ -233,13 +257,34 @@ def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:
     return True
 
 
-def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport) -> None:
+def _judged(conn, transport: Any, it: RemoteIssue, task, given: dict, why: str, report: PollReport,
+            barred: bool = False) -> dict:
+    """On a ``person_edits`` board, for an edit that :func:`_apply_text` cannot take: ``kanban_linear_person.judge`` holds the
+    card (nothing is taken: {}), or says what of ``given`` goes into it."""
+    if _pending(conn, task.id):
+        raise _Pending()
+    from hermes_cli import kanban_linear_person as person
+    take = person.inbound(conn, transport, it, barred)
+    if take is None or barred:
+        report.rejected.append((task.id, why))
+        return {}
+    return {f: take.get(f, v) for f, v in given.items() if f in take or f == "priority"}
+
+
+def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport, transport: Any = None) -> None:
     given = {k: v for k, v in (("title", it.title), ("body", it.description), ("priority", it.priority))
              if v is not None and it.updated_at > _watermark(conn, iid, k)}
     if not given:
         return
     from hermes_cli import kanban_linear_out as lo
-    if "body" in given and lo.origin_in_linear(given["body"], task.body):
+    merges = getattr(transport, "person_edits", False)
+    origin = "body" in given and lo.origin_in_linear(given["body"], task.body)
+    restored = None if origin else km.imported(conn, task.id, given, task.body)
+    if merges and restored is None:
+        restored = _judged(conn, transport, it, task, given, lo.ORIGIN_LINE if origin else km.CHANGED, report)
+        if not restored:
+            return
+    elif origin:
         # H1: a Linear description led by ``origin:`` is an unsupported record: never imported, the card is held
         # (unless an agent release already chose the local text, which the next flush sends over it)
         with kb.write_txn(conn):
@@ -249,6 +294,14 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
                 lo.hold_rejected_text(conn, task.id, lo.ORIGIN_LINE)
         report.rejected.append((task.id, lo.ORIGIN_LINE))
         return
+    if restored is None:   # t_1e895c38: what the mark hides cannot be put back: nothing is imported
+        with kb.write_txn(conn):
+            if _pending(conn, task.id):
+                raise _Pending()
+            lo.hold_rejected_text(conn, task.id, km.CHANGED)
+        report.rejected.append((task.id, km.CHANGED))
+        return
+    given = restored
     # Native priority on the local bucket can still be a move from the bound provider baseline. Schedule a
     # metadata refresh inside the same guarded transaction even if capture sees no changed card fields.
     changes = {k: v for k, v in given.items() if getattr(task, k) != v or (it.native_record and k == "priority")}
@@ -262,7 +315,10 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
             ok, rev = _guarded(conn, task.id, iid, given, it.updated_at,
                                lambda: kb.edit_task(conn, task.id, **changes), metadata_only=metadata_only)
     except ValueError as exc:  # a local rule refused the person's text: report, consume (any other error propagates)
-        report.rejected.append((task.id, f"edit_refused:{type(exc).__name__}"))
+        if merges:
+            _judged(conn, transport, it, task, given, f"edit_refused:{type(exc).__name__}", report, barred=True)
+        else:
+            report.rejected.append((task.id, f"edit_refused:{type(exc).__name__}"))
         _advance(conn, task.id, iid, given, it.updated_at)
         return
     if not ok or rev is None:
@@ -316,6 +372,9 @@ def _apply_comments(conn, enr: InEnrollment, it: RemoteIssue, tid: str, report: 
             report.comments.append((tid, c.comment_id, _add_comment(conn, enr, tid, c)))
         except ValueError as exc:
             report.rejected.append((tid, f"comment_refused:{type(exc).__name__}"))
+    if it.comment_changes is not None:
+        from hermes_cli import kanban_linear_person as person
+        person.note_changes(conn, enr, it, tid, report)
 
 
 def _intake(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: PollReport) -> None:
@@ -438,7 +497,34 @@ def _verified_human(enr: InEnrollment, it: RemoteIssue, iid: str) -> Optional[st
     return None
 
 
-def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -> bool:
+def _apply_seen(conn, it: RemoteIssue, task) -> None:
+    """What a read of the issue says besides its fields, also of a pending or held card."""
+    from hermes_cli import kanban_linear_out as lo
+    if it.observed_status and lo.included(conn, task.id):
+        if it.status_request:
+            lo.status_request(conn, task.id, task.status, it.status_request)
+        elif it.native_record and lo.status_hold(conn, task.id):
+            # back on the state the card was taken in with, which is not the local one: reconcile cannot see that
+            with kb.write_txn(conn):
+                lo.drop_status_hold(conn, task.id)
+    if it.comment_changes is not None:
+        from hermes_cli import kanban_linear_person as person
+        person.put_back(conn, task.id, it.comment_changes.ours)
+
+
+def _apply_card(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport, transport: Any) -> None:
+    """The delivered fields and comments of a bound card. :class:`_Pending` when a local edit is still on its way out;
+    an issue that only carries comments has nothing that edit could lose."""
+    if not it.comments_only:
+        if _pending(conn, task.id):
+            raise _Pending()
+        from hermes_cli.kanban_linear_out import included
+        if included(conn, task.id):   # P2: an excluded card's fields are the local ones (its edits never go out)
+            _apply_text(conn, enr, it, iid, task, report, transport)
+    _apply_comments(conn, enr, it, task.id, report)   # a person's comment is imported on any card
+
+
+def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport, transport: Any = None) -> bool:
     """Handle one delivered issue. True = skipped because its card is pending (retry on a later poll)."""
     if it.workspace_id != enr.intake.workspace_id or it.team_id != enr.intake.team_id:
         # Prism 6a521e0306a0: scope first, before any lookup or write; a mapped card stays untouched
@@ -459,9 +545,14 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
             # Bound native records return before _apply_text. Persist the same refusal
             # before workflow reconciliation can retire a previous status-only hold.
             from hermes_cli import kanban_linear_out as lo
-            reason = lo.ORIGIN_LINE if it.hold == lo.ORIGIN_LINE_EGRESS else "native_text_rejected"
-            with kb.write_txn(conn):
-                lo.hold_rejected_text(conn, task.id, reason)
+            if getattr(transport, "person_edits", False):
+                if not _pending(conn, task.id):   # else its flush judges it
+                    from hermes_cli import kanban_linear_person as person
+                    person.inbound(conn, transport, it)
+            else:
+                reason = lo.ORIGIN_LINE if it.hold == lo.ORIGIN_LINE_EGRESS else "native_text_rejected"
+                with kb.write_txn(conn):
+                    lo.hold_rejected_text(conn, task.id, reason)
             report.intake_held.append((iid, it.hold, task.id))
             return True
         if enr.intake_creators is not None and not enr.intake_scope_hold and it.creator in enr.intake_creators:
@@ -489,23 +580,9 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
             return False
         _intake(conn, enr, it, iid, report)
         return False
-    if it.observed_status:
-        from hermes_cli import kanban_linear_out as lo
-        if lo.included(conn, task.id):
-            if it.status_request:
-                lo.status_request(conn, task.id, task.status, it.status_request)
-            elif it.native_record and lo.status_hold(conn, task.id):
-                # back on the state the card was taken in with, which is not the local one: reconcile cannot see that
-                with kb.write_txn(conn):
-                    lo.drop_status_hold(conn, task.id)
-
+    _apply_seen(conn, it, task)
     try:
-        if _pending(conn, task.id):
-            raise _Pending()
-        from hermes_cli.kanban_linear_out import included
-        if included(conn, task.id):   # P2: an excluded card's fields are the local ones (its edits never go out)
-            _apply_text(conn, enr, it, iid, task, report)
-        _apply_comments(conn, enr, it, task.id, report)   # a person's comment is imported on any card
+        _apply_card(conn, enr, it, iid, task, report, transport)
     except _Pending:
         if task.id not in report.skipped_pending:
             report.skipped_pending.append(task.id)
@@ -525,7 +602,7 @@ def _run(conn, enrollment: InEnrollment, transport: Transport, rebuild: bool) ->
         page = transport.list_issues(cursor)
         for it in page.issues:
             try:
-                held = _apply_issue(conn, enrollment, it, report) or held
+                held = _apply_issue(conn, enrollment, it, report, transport) or held
             except sqlite3.Error:
                 raise          # the board itself failed: stop, the page replays
             except ValueError as exc:   # a local rule refused this card: report it, keep going
@@ -535,11 +612,14 @@ def _run(conn, enrollment: InEnrollment, transport: Transport, rebuild: bool) ->
                 held = True
         report.pages += 1
         cursor = page.next_cursor
-        if not held:
-            with kb.write_txn(conn):
+        with kb.write_txn(conn):
+            # t_51c4e13b: with the cursor step, or a later page that fails would lose that relations are to be read
+            conn.executemany("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND updated_at < ? AND field = ?",
+                             [(iid, at, RELATIONS) for iid, at in page.seen])
+            if not held:
                 conn.execute("UPDATE linear_in_state SET cursor = ? WHERE singleton = 1 AND cursor IS NOT ?",
                              (cursor, cursor))
-            report.cursor = cursor
+                report.cursor = cursor
         if not page.has_more:
             break
     return report
@@ -549,8 +629,11 @@ def poll(conn, enrollment: InEnrollment, transport: Transport) -> PollReport:
     """Under the board sync lock, read pages from the stored cursor; apply each issue; advance the cursor per page.
 
     Once a page had a pending card, the stored cursor stays before that page, so a later poll re-reads it."""
+    from hermes_cli import kanban_linear_person as person
     with board_sync_lock(board_path(conn)):
-        return _run(conn, enrollment, transport, rebuild=False)
+        report = _run(conn, enrollment, transport, rebuild=False)
+        person.take_corrected(conn, transport)
+        return report
 
 
 def rebuild(conn, enrollment: InEnrollment, transport: Transport) -> PollReport:

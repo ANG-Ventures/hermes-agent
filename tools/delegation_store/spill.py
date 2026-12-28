@@ -16,7 +16,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from tools.delegation_store.sidecars import SIDECAR_ID_UNSAFE, read_offloaded_record
+from tools.delegation_store.sidecars import SIDECAR_ID_UNSAFE
+from tools.delegation_store.records import RegistryError
+from tools.delegation_store.units import Rules, full_record, lost_unit, mode
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -96,7 +98,7 @@ def refusal(registry: dict[str, Any], path: Path, spilled: dict[str, Any]) -> st
         return "unknown_record"
     if (record.get("attempt") or {}).get("attempt_id") != spilled["attempt_id"]:
         return "superseded"
-    terminal = (read_offloaded_record(path, record) or record).get("terminal") or {}
+    terminal = (full_record(path, record) or record).get("terminal") or {}
     return None if terminal.get("result") == spilled["result"] else f"already_{record.get('state')}"
 
 
@@ -116,6 +118,14 @@ def set_aside(spill: Path, reason: str) -> None:
         logger.error("async_delegation_result_unclaimed_move_failed reason=%s path=%s", reason, spill, exc_info=True)
         return
     logger.error("async_delegation_result_unclaimed reason=%s path=%s", reason, target)
+
+
+def remove(spill: Path) -> None:
+    """Delete a file whose result the registry holds. Never raises: the write is done, and its caller must deliver it."""
+    try:
+        spill.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("async_delegation_spill_not_removed path=%s", spill, exc_info=True)
 
 
 def prune_unclaimed(registry: Path) -> None:
@@ -138,6 +148,23 @@ def _keep(spill: Path, content: dict[str, Any]) -> bool:
     return True
 
 
+def remember_record(registry: Path, spill: Path, spilled: dict[str, Any], read: Callable[[], dict[str, Any]],
+                    rules: Rules) -> bool | None:
+    """Put the rows' record of a unit the JSON file lost into its spill file, so the result can be delivered whichever
+    store is kept. ``read``: the JSON file's registry. None when there is no such record; else ``spilled`` has it now, and
+    False means that the file on disk could not take it: only the database has the record then.
+
+    With the switch ``off`` the rows are not asked: nobody writes them, so they may still call a unit running that was
+    cancelled or delivered since. Raises ``UnitsUnavailable`` or ``TimeoutError`` while the database cannot tell."""
+    if mode(registry) == "off":
+        return None
+    lost = lost_unit(registry, spilled["delegation_id"], read(), rules)
+    if lost is None:
+        return None
+    spilled["lost_unit"] = lost
+    return _keep(spill, spilled)
+
+
 def _taken_by_drain(spill: Path, registry: Path) -> bool:
     """Wait up to ``HANDOFF_SECONDS`` for a live gateway's drain to deliver ``spill`` (or set it aside)."""
     try:
@@ -156,16 +183,24 @@ def _taken_by_drain(spill: Path, registry: Path) -> bool:
 
 def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, Any], *,
                    lock_timeout: float, budget: float, prepare: Callable[[], Any],
-                   hand_to_drain_of: Path | None = None) -> T | None:
+                   on_refusal: Callable[[], Any], hand_to_drain_of: Path | None = None) -> T | None:
     """``write(timeout)``, retried on a lock timeout until ``budget`` seconds are spent.
 
     ``content`` (the redacted result) is in ``spill`` before anything here waits (``prepare`` may, too) and until
     the write lands; a refused write (None) leaves it there for the drain. Raises ``ResultSpilled`` when the lock
     never came free, or at once when the registry itself cannot be read or written. ``budget`` 0: one attempt,
-    no spill, for a caller that comes back. ``hand_to_drain_of`` (the registry): a live gateway's drain gets the
-    file first; None once it took it, and this process never touches the lock."""
+    no spill, for a caller that comes back. ``on_refusal`` runs whenever the file stays behind: what it needs from the
+    registry is put there now, before somebody repairs the registry by moving it away. ``hand_to_drain_of`` (the
+    registry): a live gateway's drain gets the file first; None once it took it, and this process never touches the lock."""
     attempt_id, deadline = content["attempt_id"], time.monotonic() + budget
     timeout, kept = lock_timeout, False
+
+    def left_behind() -> None:
+        try:
+            on_refusal()
+        except (OSError, RegistryError):  # the drain tries again, and says so while it fails (``held.report``)
+            logger.debug("no record for %s", spill, exc_info=True)
+
     try:
         if budget > 0:
             _writers.add(attempt_id)
@@ -177,7 +212,9 @@ def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, 
             try:
                 out = write(timeout)
                 if out is not None:
-                    spill.unlink(missing_ok=True)
+                    remove(spill)
+                elif kept:
+                    left_behind()
                 return out
             except (OSError, RuntimeError) as exc:
                 remaining = deadline - time.monotonic()
@@ -185,6 +222,7 @@ def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, 
                 if budget <= 0 or remaining <= 0 or not isinstance(exc, TimeoutError):
                     if not kept:
                         raise
+                    left_behind()
                     raise ResultSpilled(f"result of {attempt_id} kept in {spill}: {exc}") from exc
                 logger.warning("async_delegation_terminal_retry attempt_id=%s remaining_s=%.0f: %s",
                                attempt_id, remaining, exc)

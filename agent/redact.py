@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import posixpath
 import re
 import shlex
 import threading
@@ -21,15 +22,15 @@ from urllib.parse import unquote_plus
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
 from agent.redact_approval_display import sanitize_command_for_display  # re-exported: callers import it from agent.redact
-from agent.redact_command_segments import _command_segments
+from agent.redact_command_segments import _command_segments, ssh_remote_command
 from agent.redact_connstr import _CONNSTR_GATE, _CONNSTR_SECRET_KEY_RE, _KV_CONNSTR_GATE_RE, _KV_SEMICOLON_FIELD_RE, _redact_kv_connection_strings
 from agent.redact_control_split import mask_control_split_tokens, mask_prefix_matches
 from agent.redact_db_url import _DSN_PW_PLACEHOLDER_RE, _is_userinfo_placeholder, redact_db_url_query_passwords
 from agent.redact_discord import _redact_discord_tokens
-from agent.redaction.field_dumps import _YAML_CFG_NAMES, redact_labelled_fields
+from agent.redaction.field_dumps import _YAML_ASSIGN_RE, _YAML_CFG_NAMES, _YAML_FILE_ASSIGN_RE, redact_labelled_fields
 from agent.redact_credential_stores import (
     _LINE_NUMBER_GUTTER, _SECRET_CFG_NAMES, aws_credential_process_keys, outside_spans,
-    may_have_assignment_key, redact_credential_store_lines,
+    outside_url_lines, may_have_assignment_key, redact_credential_store_lines,
 )
 from agent.redact_headers import (
     _COOKIE_HEADER_JSON_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE, _SECRET_HEADER_JSON_RE,
@@ -42,7 +43,7 @@ from agent.redact_partial_keys import (
     _PGP_PRIVATE_KEY_BEGIN_RE, _PGP_PRIVATE_KEY_END_RE, _PRIVATE_KEY_BEGIN_RE, _PRIVATE_KEY_CUT_RE,
     _PRIVATE_KEY_END_RE, _redact_partial_private_keys, _sub_armor_blocks,
 )
-from agent.redact_hermes_home import _is_under_hermes_home
+from agent.redact_hermes_home import _is_under_hermes_home, is_hermes_secret_name
 from agent.redact_pattern_shape import _pattern_structure
 from agent.redact_secret_lists import (
     is_credential_list_key, is_everyday_list_key, is_plain_words, redact_secret_lists,
@@ -398,18 +399,8 @@ _CFG_ANCHORED_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
-# YAML / colon config: bare-key quoted scalars cannot match _JSON_FIELD_RE.
-# Match escaped double quotes, doubled single quotes, or an unquoted token.
-# An unterminated quote masks to end-of-line; no branch crosses LF or CRLF.
-# NOTE(perf): possessive where the successor is disjoint; the leading class
-# stays backtrackable (see _CFG_DOTTED_RE).
-_YAML_ASSIGN_RE = re.compile(
-    rf"(^[ \t]*+{_LINE_NUMBER_GUTTER}[A-Za-z0-9_.\-]*{_YAML_CFG_NAMES}[A-Za-z0-9_.\-]*+)(:[ \t]*+)"
-    r"(\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:''|[^'\r\n])*'|['\"][^\r\n]*|[^\s&]++)",
-    re.IGNORECASE | re.MULTILINE,
-)
-
 _YAML_CFG_WORD_RE = re.compile(_YAML_CFG_NAMES, re.IGNORECASE)
+_URL_VALUE_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s\\]*")  # a backslash may escape whitespace
 
 # Word-boundary validation for the key patterns above: their classes allow
 # arbitrary affixes (``client_secret``, ``s3.secret-key``), which also matched
@@ -1765,10 +1756,11 @@ def _redact_json_affixed_key_escaped(m: "re.Match[str]", mask) -> str:
     return f'{m.group(1)}: {m.group(2)}"{mask(m.group(4))}{m.group(2)}"'
 
 
-def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
+def _redact_assignments(text: str, *, mask_nonreusable: bool = False, secret_file: bool = False) -> str:
     """ENV / config / JSON / YAML assignment passes (skipped for code files). Passes
     that would match ``token=``/``key=`` URL params skip ``://`` text (web-URL query
-    params are intentionally passed through, see redact_sensitive_text).
+    params are intentionally passed through, see redact_sensitive_text); of a ``secret_file``
+    they skip only the lines with a URL.
 
     ``mask_nonreusable`` masks the assignments with the ``«redacted:…»`` sentinel that
     ``file_read=True`` already uses for prefix-matched credentials. Without it an agent
@@ -1780,16 +1772,12 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
                                    lambda key, quote, item: _redact_list_item(key, quote, item, mask))
     if "=" in text and may_have_assignment_key(text):
         text = redact_cookie_assignments(text, mask)
-        if "://" not in text and _CFG_SECRET_WORD_RE.search(text):  # before the ENV passes: their ``\S+``
-            text = redact_spaced_cfg_assignments(text, mask)        # value stops at a quoted value's space
+        if _CFG_SECRET_WORD_RE.search(text):  # before the ENV passes: their ``\S+`` value stops at a quoted value's space
+            text = outside_url_lines(text, secret_file, lambda t: redact_spaced_cfg_assignments(t, mask))
         _redact_env = _env_assignment_sub(mask)
         text = _ENV_ASSIGN_RE.sub(_redact_env, text)
-        if "://" not in text:  # lowercase names would match URL params
-            # Skip URLs — the query string may contain ``token=``/``key=`` params that are intentionally
-            # passed through (see note near the bottom of this function; _redact_strict_url_credentials
-            # handles the opt-in case). The uppercase regex above is all-caps-only, so it never matches URL
-            # params; the lowercase one would (issue #77484).
-            text = _ENV_ASSIGN_LOWER_RE.sub(_redact_env, text)
+        # The uppercase regex above never matches URL params; the lowercase one would (issue #77484).
+        text = outside_url_lines(text, secret_file, lambda t: _ENV_ASSIGN_LOWER_RE.sub(_redact_env, t))
         # The keyword pre-gate is exact and matters: _CFG_DOTTED_RE backtracks
         # quadratically on long unbroken [A-Za-z0-9_.\-] runs.
         # Lowercase/dotted config keys (issue #16413). Skip URLs entirely — web-URL query params are
@@ -1799,10 +1787,9 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
         # because _CFG_DOTTED_RE backtracks quadratically on long unbroken [A-Za-z0-9_.\-] runs (e.g.
         # base64/hex blobs in compaction payloads); the linear keyword scan prevents that pathological path
         # on secret-free text.
-        if "://" not in text and _CFG_SECRET_WORD_RE.search(text):
-            text = _CFG_DOTTED_RE.sub(_redact_env, text)
-            text = _CFG_ANCHORED_RE.sub(_redact_env, text)
-            text = redact_spaced_cfg_assignments(text, mask)
+        if _CFG_SECRET_WORD_RE.search(text):
+            text = outside_url_lines(text, secret_file, lambda t: redact_spaced_cfg_assignments(
+                _CFG_ANCHORED_RE.sub(_redact_env, _CFG_DOTTED_RE.sub(_redact_env, t)), mask))
 
     if ":" in text and '"' in text:
         for pattern in (_SECRET_HEADER_JSON_RE, _COOKIE_HEADER_JSON_RE):
@@ -1830,11 +1817,13 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
 
     # YAML after JSON; unwrap scalars before the shared assignment gate so
     # quoted programmatic env lookups retain the same exemption as bare ones.
-    if ":" in text and "://" not in text:
+    if ":" in text and (secret_file or "://" not in text):
         def _redact_yaml(m):
             key, sep, value = m.groups()
             quote = value[0] if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0] else ""
             inner = value[1:-1] if quote else value
+            if _URL_VALUE_RE.fullmatch(inner):  # ``token_url: https://...``; its credentials are the URL passes' work
+                return m.group(0)
             # An empty or docs-placeholder scalar (``""``, ``"<your key>"``, ``"${API_KEY}"``) is not
             # a credential; masking it hides what the config expects, as _redact_db already rules.
             # A bare ``<token>`` / ``{{ secrets.KEY }}`` is read to the line end (the scalar stops at a
@@ -1845,10 +1834,15 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
             if (quote and not inner) or named and (_DSN_PW_PLACEHOLDER_RE.fullmatch(rest)
                                                    or rest[:2] == "{{" and rest[-2:] == "}}"):  # Helm/Jinja
                 return m.group(0)
-            if not _should_redact_assignment(key, inner, check_keyword=True):
+            # Secret file: ``inner`` is the whole scalar. An earlier pass may have masked only one word of it.
+            partly = secret_file and _key_has_secret_keyword(key) and (
+                _REDACTION_MARKER_RE.search(inner) and not _REDACTION_MARKER_RE.fullmatch(inner))
+            token = re.split(r"[\s&]", inner.lstrip(), maxsplit=1)[0] if secret_file else inner
+            if not partly and not any(_should_redact_assignment(key, v, check_keyword=True) for v in (inner, token)):
                 return m.group(0)
-            return f"{key}{sep}{quote}{mask(inner)}{quote}"
-        text = _YAML_ASSIGN_RE.sub(_redact_yaml, text)
+            whole = partly or secret_file and len(inner.split()) > 1  # no head/tail of a passphrase
+            return f"{key}{sep}{quote}{mask('' if whole else inner)}{quote}"
+        text = (_YAML_FILE_ASSIGN_RE if secret_file else _YAML_ASSIGN_RE).sub(_redact_yaml, text)
     return text
 
 
@@ -2438,7 +2432,8 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
         text = _redact_credential_store_lines(text, mask_nonreusable=file_read)
         aws_command_lines = aws_credential_process_keys(text)
     if not code_file:
-        text = outside_spans(text, aws_command_lines, lambda t: _redact_assignments(t, mask_nonreusable=file_read))
+        text = outside_spans(text, aws_command_lines, lambda t: _redact_assignments(
+            t, mask_nonreusable=file_read, secret_file=secret_file))
 
     # Flags and connection-string keys carry a credential in command text, so they are not
     # gated on code_file: the shape (``--password=`` / ``;AccountKey=``) is unambiguous, and
@@ -2535,9 +2530,7 @@ def redact_derived_text(text: object) -> str:
 
 # Commands whose stdout is an env-var dump: terminal redaction runs the
 # ENV-assignment pass (code_file=False) for these so opaque tokens with no vendor
-# prefix are masked; everything else uses code_file=True (``MAX_TOKENS=100``).
-# Commands whose stdout is an environment-variable dump (KEY=value lines), NOT source code.
-# ``MY_SERVICE_TOKEN=abc123randomstring``) are still masked. For all other commands, code_file=True is used
+# prefix are masked; everything else uses code_file=True
 # to avoid mangling legitimate source/config dumps (``MAX_TOKENS=100``, ``"apiKey": "x"`` fixtures,
 # ``postgresql://{user}`` f-string templates). See issue #43025.
 _ENV_DUMP_COMMANDS = frozenset({"env", "printenv", "set", "export", "declare"})
@@ -2570,8 +2563,8 @@ _HOME_PREFIXES = ("$HOME/", "${HOME}/")
 def _is_secret_file_arg(arg: str) -> bool:
     """``.env``-style, shell rc or credential-store basename (``.netrc``, ``.pgpass``, ...)
     anywhere; ``credentials`` / ``config`` only under ``.aws`` (the bare names are too generic), and
-    ``config.yaml`` only under a ``.hermes`` directory, ``$HERMES_HOME``, or the resolved
-    Hermes home (never arbitrary YAML). The resolved-home arm is what covers native Windows,
+    ``config.yaml`` / ``mem0.json`` / ``auth.json`` only under a ``.hermes`` directory, ``$HERMES_HOME``,
+    or the resolved Hermes home (never arbitrary YAML or JSON). The resolved-home arm is what covers native Windows,
     where the home directory is ``%LOCALAPPDATA%\\hermes`` and carries no ``.hermes`` segment."""
     path = arg.strip("\"'").replace("\\", "/")
     hermes_home = False
@@ -2586,27 +2579,28 @@ def _is_secret_file_arg(arg: str) -> bool:
             break
     if "$" in path:
         return False
-    parts = [part.lower() for part in path.split("/") if part]
+    # Normalised: ``~/.hermes/../project/auth.json`` is not under ``.hermes``.
+    parts = [part.lower() for part in posixpath.normpath(path).split("/") if part]
     if not parts:
         return False
     if parts[-1] in _ENV_FILE_BASENAMES or parts[-1] in _SHELL_RC_BASENAMES:
         return True
     if parts[-1] in HOME_CREDENTIAL_FILES or parts[-2:] in ([".aws", "credentials"], [".aws", "config"]):
         return True
-    # ``config.yaml`` plus the ``config.yaml.good.<stamp>`` / ``.corrupt.<stamp>`` copies Hermes
-    # writes under ``backups/config/`` — same contents, same secrets.
-    if parts[-1] != "config.yaml" and not parts[-1].startswith(("config.yaml.good.", "config.yaml.corrupt.")):
+    if not is_hermes_secret_name(parts[-1]):
         return False
     return hermes_home or ".hermes" in parts[:-1] or _is_under_hermes_home(path)
 
 
 def _command_reads_secret_file(command: str | None) -> bool:
     """True if ``command`` reads a secret-bearing file (see ``_is_secret_file_arg``) to
-    stdout. Defense-in-depth, not a boundary: indirect reads (``sudo cat .env``, ``$(cat
-    .env)``, unresolved variable paths) are not detected, matching ``is_env_dump_command``."""
+    stdout, locally or over one ``ssh``. Defense-in-depth, not a boundary: indirect reads (``sudo cat
+    .env``, ``$(cat .env)``, a relative path after ``cd``, unresolved variable paths) are not detected, matching ``is_env_dump_command``."""
     if not command or not isinstance(command, str):
         return False
-    for seg in _command_segments(command):
+    segments = _command_segments(command)
+    segments += [remote for seg in segments for remote in _command_segments(ssh_remote_command(seg))]
+    for seg in segments:
         tokens = seg.split()  # not shlex: it mangles Windows paths (``C:\Users\...\.env``)
         if not tokens:
             continue
