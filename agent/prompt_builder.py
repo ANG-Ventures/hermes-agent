@@ -1276,9 +1276,9 @@ def _manifest_file_version(path: str, st: os.stat_result, known: dict, seen: dic
 
 
 @skills_refresh.once_per_pass
-def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
-    """File-signature manifest of every SKILL.md and DESCRIPTION.md."""
-    manifest: dict[str, list[int]] = {}
+def _build_skills_manifest(skills_dir: Path) -> skills_refresh.SkillsManifest:
+    """File-signature manifest of every SKILL.md and DESCRIPTION.md (and, beside it, the loose Markdown)."""
+    manifest = skills_refresh.SkillsManifest()
     skills_dir_str = str(skills_dir)
     prefix_len = len(os.path.join(skills_dir_str, ""))
     with _MANIFEST_DIGESTS_LOCK:
@@ -1287,11 +1287,11 @@ def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
     for root, dirs, files in skill_folders.walk(skills_dir_str):
         has_skill_md = "SKILL.md" in files
         dirs[:] = [d for d in dirs if d not in EXCLUDED_SKILL_DIRS and not (has_skill_md and d in SKILL_SUPPORT_DIRS)]
-        for filename in ("SKILL.md", "DESCRIPTION.md"):
-            path = os.path.join(root, filename)
+        if not has_skill_md or root == skills_dir_str:
+            manifest.markdown += [os.path.join(root, n) for n in (*files, *dirs) if n.lower().endswith(".md")]
+        for path in (os.path.join(root, name) for name in ("SKILL.md", "DESCRIPTION.md") if name in files):
             try:
-                if filename in files:
-                    manifest[path[prefix_len:]] = _manifest_file_version(path, os.stat(path), known, seen)
+                manifest[path[prefix_len:]] = _manifest_file_version(path, os.stat(path), known, seen)
             except OSError:
                 pass
     with _MANIFEST_DIGESTS_LOCK:  # only files that still exist: no growth across deletes; no entry for an empty root

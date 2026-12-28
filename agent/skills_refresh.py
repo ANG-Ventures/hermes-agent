@@ -6,7 +6,8 @@ A turn needs two of them: the skills index the session would build now
 call hands the GIL to another thread, so a walk of 0.02 s alone took over 10 s in front of the
 reply. A turn therefore only :func:`read`\\ s the newest kept answer; one background thread works
 all of them out again ``REFRESH_SECONDS`` after the end of its last full pass, and at once after an in-process skill write
-(:func:`expire`). Within one pass every skill folder is walked once, whoever asks (:data:`WALKED`).
+(:func:`expire`). The same pass fills the skill name table (``tools.skill_name_index``) that ``skill_view``
+looks names up in; it is dropped, not kept, by a write. Within one pass every skill folder is walked once, whoever asks (:data:`WALKED`).
 ``skills.background_refresh: false`` turns the background work off for a profile: each turn then
 works both answers out itself.
 """
@@ -30,10 +31,24 @@ logger = logging.getLogger(__name__)
 REFRESH_SECONDS = 30.0
 KEPT_MAX = 64
 
+# Key kind of the name tables. A write in this process drops them at once; other answers stay readable meanwhile.
+NAMES = "names"
+
 _T = TypeVar("_T")
 
 # Folder manifests already walked in the running pass; None outside one (every walk is then real).
 WALKED: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("skills_refresh_walked", default=None)
+
+
+class SkillsManifest(dict):
+    """``{relative path: file version}`` of a root's SKILL.md and DESCRIPTION.md files, plus what the same
+    walk saw of the root's other Markdown outside skill packages (legacy flat ``<name>.md`` skills)."""
+
+    __slots__ = ("markdown",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.markdown: list[str] = []
 
 
 class _Kept:
@@ -113,9 +128,10 @@ def once_per_pass(walk: Callable[[Path], _T]) -> Callable[[Path], _T]:
         done = WALKED.get()
         if done is None:
             return walk(folder)
-        if str(folder) not in done:
-            done[str(folder)] = walk(folder)
-        return done[str(folder)]
+        key = (walk, str(folder))
+        if key not in done:
+            done[key] = walk(folder)
+        return done[key]
 
     return walked
 
@@ -123,16 +139,26 @@ def once_per_pass(walk: Callable[[Path], _T]) -> Callable[[Path], _T]:
 def expire() -> None:
     """Skill files changed in this process: start the next pass now instead of at its time."""
     global _next_pass
+    drop_names()
     with _lock:
         _next_pass = 0.0
     _wake.set()
+
+
+def drop_names() -> None:
+    """Forget the name tables: until a pass that starts after this, every lookup by name walks the folders."""
+    with _lock:
+        for key, item in _kept.items():
+            if key[0] == NAMES:
+                item.value, item.started = None, time.monotonic()  # a pass already running must not put it back
 
 
 def refresh(*, everything: bool = True) -> None:
     """One pass on the calling thread: every kept answer, or only the missing ones."""
     with _pass_lock:
         with _lock:
-            # The prompt index first ("index" < "search"): it is cheap, a search index rebuild takes seconds.
+            # The prompt index and the name tables first ("index" < "names" < "search"): they are cheap, a
+            # search index rebuild takes seconds.
             items = [(key, item, *item.asked) for key, item in sorted(_kept.items(), key=lambda kept: kept[0][0])
                      if everything or item.value is None]
         started, walked = time.monotonic(), {}

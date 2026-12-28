@@ -426,13 +426,22 @@ def _locked_guard(name: str, action: str) -> Optional[dict[str, Any]]:
 
 def _background_review_preflight(action: str, name: str) -> Optional[dict[str, Any]]:
     """Guards that run on the bare action/name before any handler, for the single-op AND the
-    batch path: the content lock (every mutating action), then the
+    batch path. A refusal that rests on the skill name table is asked again of the full walk: the
+    table may still name a skill that another process has since replaced."""
+    from tools import skill_manager_tool as _smt  # health: allow PLC0415 -- existing cycle: skill_manager_tool imports this module
+    refusal = _preflight_refusal(_smt, action, name)
+    if refusal is not None and _smt._drop_table_guess():
+        refusal = _preflight_refusal(_smt, action, name)
+    return refusal
+
+
+def _preflight_refusal(_smt, action: str, name: str) -> Optional[dict[str, Any]]:
+    """The content lock (every mutating action), then the
     ownership delete guard or the fork's manifest / shared-scope write guard."""
     if (locked := _locked_guard(name, action)) is not None:
         return locked
     if action not in {"edit", "patch", "delete", "write_file", "remove_file"}:
         return None
-    from tools import skill_manager_tool as _smt
     existing = _smt._find_skill(name)
     if not existing:
         return None

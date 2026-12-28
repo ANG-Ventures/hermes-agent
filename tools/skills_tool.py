@@ -29,9 +29,9 @@ from agent.skill_utils import (
 from tools.skills_tool_setup import (
     SkillReadinessStatus, _build_setup_note, _capture_required_environment_variables,
     _get_required_environment_variables, _is_env_var_persisted, _is_remote_env_backend)
-from agent import skill_utils
+from agent import skill_utils, skills_refresh
 from utils.files import file_signature, mtime_is_racy
-from tools import skills_tool_plugin
+from tools import skill_name_index, skills_tool_plugin
 from tools.skills_tool_plugin import (
     MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, _INJECTION_PATTERNS, _fail, _json,
     _mark_background_review_read, _preprocess_skill, _read_skill_text, _safe_frontmatter,
@@ -62,6 +62,7 @@ def clear_skills_cache() -> None:
         _PARSE_MEMO_GEN += 1
         _PARSE_MEMO.clear()
         _DECLARED_NAMES.clear()
+    skills_refresh.drop_names()
 
 
 def _walk_dir_tree_signature(
@@ -341,11 +342,15 @@ _DECLARED_NAMES: dict = {}
 _DECLARED_NAMES_MAX = 16_384
 
 
-def _declared_skill_name(skill_md: Path):
+def _declared_skill_name(skill_md: Path, *, unchanged: tuple | None = None):
     """``_safe_frontmatter(skill_md).get("name")``, read again only when the file changed. A file whose timestamps
-    are within a clock tick of now, or any file on Windows (ctime is not a change time there), is always read."""
+    are within a clock tick of now, or any file on Windows (ctime is not a change time there), is always read.
+    *unchanged*: the ``file_signature`` a walk has just taken of it, which saves the stat here."""
     path = str(skill_md)
     gen = _PARSE_MEMO_GEN
+    if (unchanged is not None and (held := _DECLARED_NAMES.get(path)) is not None and held[0][1:] == unchanged
+            and all(a is b for a, b in zip(held[1], _parsers_in_effect()))):
+        return held[2]
     try:
         st = os.stat(path)  # before the read: a write in between then costs a re-read, never a stale name
         signature = (st.st_dev, *file_signature(st))
@@ -783,12 +788,30 @@ def _iter_legacy_flat_md(search_root: Path, filename: str):
             stack.append(entry.path)
 
 
-def _collect_skill_candidates(name, local_category_name, all_dirs):
+def _walk_matches(search_dir: Path, name: str):
+    """Every SKILL.md under *search_dir* whose directory or declared name is *name*, and every ``<name>.md``."""
+    # Frontmatter `name:` too: skills_list() exposes it, so skill_view(name) must accept it.
+    skill_mds = (md for md in skill_utils.iter_skill_index_files(search_dir, "SKILL.md")
+                 if md.parent.name == name or _declared_skill_name(md) == name)
+    return skill_mds, _iter_legacy_flat_md(search_dir, f"{name}.md")
+
+
+def _find_skill_candidates(name, local_category_name, all_dirs):
+    """:func:`_collect_skill_candidates` from the name table when it can answer, else from the full walk."""
+    table = skill_name_index.table_for(name, all_dirs)
+    if table is not None:
+        candidates = _collect_skill_candidates(name, local_category_name, all_dirs, table.matches)
+        if table.confirms(name, candidates):
+            return candidates
+    return _collect_skill_candidates(name, local_category_name, all_dirs)
+
+
+def _collect_skill_candidates(name, local_category_name, all_dirs, matches=_walk_matches):
     """ALL (skill_dir, skill_md) candidates across every dir and lookup strategy (direct path,
     recursive by dir / frontmatter name, legacy flat <name>.md), deduped by resolved path.
     Every copy is returned so the caller resolves them via ``agent.skill_utils.pick_skill_candidate``
-    (cross-tier precedence; a same-tier tie of different skills is refused, never guessed)."""
-    from agent.skill_utils import iter_skill_index_files
+    (cross-tier precedence; a same-tier tie of different skills is refused, never guessed).
+    *matches* looks one dir up by name."""
     candidates: list[tuple[Optional[Path], Path]] = []
     seen_md: set = set()
 
@@ -811,15 +834,12 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
     for search_dir in all_dirs:
         for direct in filter(None, (name, local_category_name)):  # "p:x" with no plugin p → "p/x"
             _record_direct(search_dir / direct, search_dir)
-        # Recursive by directory name plus frontmatter `name:` — skills_list()
-        # exposes the frontmatter name, so skill_view(name) must accept it too.
-        for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
-            if (found_skill_md.parent.name == name
-                    or _declared_skill_name(found_skill_md) == name):
-                _record(found_skill_md.parent, found_skill_md)
+        skill_mds, flat_mds = matches(search_dir, name)
+        for found_skill_md in skill_mds:
+            _record(found_skill_md.parent, found_skill_md)
         # Legacy flat <name>.md anywhere under the dir. Markdown owned by an ancestor
         # directory skill loads through file_path and must not shadow a real skill.
-        for found_md in _iter_legacy_flat_md(search_dir, f"{name}.md"):
+        for found_md in flat_mds:
             if _is_legacy_flat_candidate(found_md, search_dir):
                 _record(None, found_md)
     return candidates
@@ -980,7 +1000,7 @@ def locate_skill(name: str, local_category_name: Optional[str], roots, *,
     if not all_dirs:
         return _fail(
             "Skills directory does not exist yet. It will be created on first install."), None, None
-    candidates = _collect_skill_candidates(name, local_category_name, all_dirs)
+    candidates = _find_skill_candidates(name, local_category_name, all_dirs)
     tier_of = {d: t for t, d in roots}
     if len(candidates) > 1:
         owned = [(c, _owning_search_dir(c[1], all_dirs)) for c in candidates]
@@ -1037,9 +1057,9 @@ def _log_security_warnings(name: str, skill_md: Path, content: str, all_dirs, ac
     and/or when common prompt-injection patterns appear. The check is on the RESOLVED path:
     every candidate is built as ``<search_dir>/...`` so a lexical test can never fire, and a
     SKILL.md symlinked to a file outside every root is exactly what this guards against."""
-    trusted_dirs = [active_skills_dir.resolve()]
-    with suppress(Exception):
-        trusted_dirs.extend(d.resolve() for d in all_dirs)
+    # The dir that exposes the file first: it nearly always holds it, and resolving every dir is ~10 file calls each.
+    owner = _owning_search_dir(skill_md, all_dirs)
+    trusted_dirs = (d.resolve() for d in (*([owner] if owner else ()), active_skills_dir, *all_dirs))
     warnings = []
     if not _under_any(skill_md, trusted_dirs):
         warnings.append(f"skill file is outside the trusted skills directory (~/.hermes/skills/): {skill_md}")

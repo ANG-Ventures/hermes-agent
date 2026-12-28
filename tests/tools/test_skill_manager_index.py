@@ -3,7 +3,8 @@
 The gateway profile showed ``_iter_skill_dirs`` (a full rglob over ~1.7k SKILL.md) at ~10% of GIL
 samples because one skill_manage call resolved the same name up to four times. The memo lets ONE
 public call reuse its own first discovery of a name; it is emptied after the handler runs and
-never outlives the call. Every discovery is main's full walk: there is no cross-call cache.
+never outlives the call. The answer a write relies on is always main's full walk, taken under the
+skill's lock; only the preflight before the lock may read the name table (test_skill_name_index.py).
 """
 
 import json
@@ -108,8 +109,8 @@ _OPS = [
 ]
 
 
-def count_discoveries(home, arm):
-    """Discoveries (full walks) per public operation. ``main`` binds main's ``_find_skill`` (no
+def count_walks(home, arm):
+    """Full walks of the skills folder per public operation. ``main`` binds main's ``_find_skill`` (no
     memo) into the same dispatcher, so the two arms differ only by the memo."""
     from tests.tools import review171_legacy_lookup as legacy
     local = home / "skills"
@@ -117,11 +118,11 @@ def count_discoveries(home, arm):
         _mk(local, f"c/s{i}")
     counts = {}
     with _public_env(home, local), ExitStack() as stack:
+        stack.enter_context(patch.object(smt, "table_for", return_value=None))  # no name table yet
+        spy = stack.enter_context(patch.object(smt, "_iter_skill_dirs", wraps=smt._iter_skill_dirs))
         if arm == "main":
-            spy = stack.enter_context(patch.object(smt, "_find_skill", side_effect=types.FunctionType(
+            stack.enter_context(patch.object(smt, "_find_skill", side_effect=types.FunctionType(
                 legacy._find_skill.__code__, smt.__dict__)))
-        else:
-            spy = stack.enter_context(patch.object(smt, "_discover_skill", wraps=smt._discover_skill))
         for label, kw, ok in _OPS:
             before = spy.call_count
             out = _call(**kw)
@@ -130,16 +131,15 @@ def count_discoveries(home, arm):
     return counts
 
 
-def test_discoveries_per_public_call_head_vs_main(tmp_path):
-    head = count_discoveries(tmp_path / "head", "head")
-    main = count_discoveries(tmp_path / "main", "main")
-    print(f"\ndiscoveries per call: main={main} head={head}")
-    assert all(head[k] <= main[k] for k in head), (head, main)
-    # A successful single-name mutation: the preflight's discovery (before the lock), one under
-    # the lock shared by the ledger pre-capture and the handler, one after the handler.
-    assert head["patch hit"] == head["write_file"] == 3
-    assert head["patch miss"] == 2
-    assert head["patch hit"] < main["patch hit"]
+def test_walks_per_public_call_head_vs_main(tmp_path):
+    head = count_walks(tmp_path / "head", "head")
+    main = count_walks(tmp_path / "main", "main")
+    print(f"\nwalks per call: main={main} head={head}")
+    # Without a name table: the preflight's walk (before the lock), and the one under the lock that the
+    # target lock, the ledger and the handler share. Only a delete has to look again afterwards.
+    assert head == {"patch hit": 2, "patch miss": 2, "create": 1, "delete": 3, "write_file": 2,
+                    "batch of 3 patches": 2}
+    assert all(head[k] < main[k] for k in head), (head, main)
 
 
 def test_mutation_inside_call_clears_whole_memo(tmp_path):
