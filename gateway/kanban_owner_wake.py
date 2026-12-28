@@ -65,6 +65,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from gateway import kanban_hold_wake as _hold
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
 
@@ -780,6 +781,7 @@ class WakeState:
         # at or below it are history (588 in 7 d, 177 never answered) and never wake; the lifecycle cursor is untouched.
         self.comment_floor: dict[str, int] = {}
         self.moves_woken: dict[str, float] = {}  # t_acf9069c: "board|event" of a delivered home_moved wake -> when
+        self.holds_woken: dict[str, dict] = {}  # t_9d1c4129: "board|task" -> its last delivered hold wake
         self._persisted: Optional[str] = None
         self._load()
 
@@ -796,6 +798,7 @@ class WakeState:
             self.comment_wake = {str(k): float(v) for k, v in (raw.get("comment_wake") or {}).items()}
             self.comment_floor = {str(k): int(v) for k, v in (raw.get("comment_floor") or {}).items()}
             self.moves_woken = {str(k): float(v) for k, v in (raw.get("moves_woken") or {}).items()}
+            self.holds_woken = dict(raw.get("holds_woken") or {})
             self._persisted = self._serialize()
 
     def _serialize(self) -> str:
@@ -803,7 +806,7 @@ class WakeState:
         return json.dumps({"cursors": self.cursors, "pending": self.pending,
                            "last_wake": self.last_wake, "red_seen": self.red_seen,
                            "comment_wake": self.comment_wake, "comment_floor": self.comment_floor,
-                           "moves_woken": self.moves_woken},
+                           "moves_woken": self.moves_woken, "holds_woken": self.holds_woken},
                           sort_keys=True)
 
     def write_owner_wake_state(self, now: float) -> None:
@@ -812,6 +815,7 @@ class WakeState:
         _ns.note_red_seen(self.red_seen, (), now)
         self.comment_wake = {k: v for k, v in self.comment_wake.items() if now - v < COMMENT_DEBOUNCE_SECONDS * 6}
         self.moves_woken = {k: v for k, v in self.moves_woken.items() if now - v < HOME_MOVED_SEEN_SECONDS}
+        self.holds_woken = _hold.fresh(self.holds_woken, now)
         snapshot = self._serialize()
         if snapshot == self._persisted:
             return
@@ -1210,22 +1214,24 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
 
 
 def read_card(kb: Any, board: str, task_id: str) -> Optional[dict]:
-    """Current ``{session_id, body, title, status}`` of a card, or None if it is gone.
+    """Current ``{session_id, body, title, status, assignee, subs}`` of a card, or None if it is gone. ``subs``:
+    its notify subscriptions.
 
     Read at DELIVERY time: a held event must follow a re-homed card and honour a
     ``wake: off`` added after it was queued (Prism P1s)."""
+    from hermes_cli import kanban_db_notify as kbn
+
     conn = kb.connect_readonly(board=board)
     conn.row_factory = sqlite3.Row
     try:
-        from hermes_cli import kanban_db_notify
-
-        row = conn.execute("SELECT session_id, body, title, status FROM tasks WHERE id = ?",
+        row = conn.execute("SELECT session_id, body, title, status, assignee FROM tasks WHERE id = ?",
                            (task_id,)).fetchone()
-        if row and kanban_db_notify.homes_mode() == "on":
-            return {**dict(row), **kanban_db_notify.inherited_home(conn, task_id)}
+        if row is None:
+            return None
+        home = kbn.inherited_home(conn, task_id) if kbn.homes_mode() == "on" else {}
+        return {**dict(row), "subs": kbn.list_notify_subs(conn, task_id), **home}
     finally:
         conn.close()
-    return dict(row) if row else None
 
 
 def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]],
@@ -1255,6 +1261,50 @@ def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[
     row = read_row(sid)
     key = str((row or {}).get("session_key") or "").strip()
     return store.lookup_by_session_key(key) if key else None
+
+
+def subscription_entry(runner: Any, sub: dict) -> Any:
+    """The live session the notifier's own wake of ``sub`` goes to (same source, same session key), or None."""
+    from gateway.config import Platform
+    from gateway.kanban_watchers_notifier import _adapter_for_subscription
+
+    profile = sub.get("notifier_profile") or None
+    try:
+        plat = Platform(str(sub.get("platform") or "").lower())
+    except ValueError:
+        return None
+    adapter = _adapter_for_subscription(runner, plat, sub, profile)
+    if adapter is None:
+        return None
+    source, _identity = runner._build_wake_source(plat, adapter, sub, profile=profile)  # noqa: SLF001
+    return runner.session_store.lookup_by_session_key(runner._session_key_for_source(source))  # noqa: SLF001
+
+
+def resolve_card_owner(kb: Any, runner: Any, card: dict, current: dict,
+                       read_row: Callable[[str], Optional[dict]]):
+    """:func:`resolve_owner`, and for a needs_input block of an ``operator:<name>`` card the live session of the
+    chat that is subscribed to be woken (t_9d1c4129). Such a card has no session of its own, so when the contention
+    gate sent the subscription's wake as a notify, the block reached nobody (t_b8cc2b1e, 2026-12-28 11:37, 2 h 20).
+    A human-owned card is left out: the notifier defers that wake itself (``kanban_wake_defer``)."""
+    from types import SimpleNamespace
+
+    from gateway import kanban_wake_defer as _defer
+
+    entry = resolve_owner(getattr(runner, "session_store", None), card["home_sid"], read_row,
+                          None if card.get("recipient") else current.get("home_conversation_id"))
+    if entry is not None or not kb.is_operator_home(card["home_sid"]) \
+            or _defer.human_owner(SimpleNamespace(assignee=current.get("assignee")), ()):
+        return entry
+    asks = [i for i in card["items"] if i.get("trigger") == TRIGGER_NEEDS_INPUT]
+    if not asks:
+        return None
+    subs = [s for s in current.get("subs") or [] if s.get("delivery_mode") in ("notify+wake", "wake")]
+    for sub in sorted(subs, key=lambda s: int(s.get("created_at") or 0), reverse=True):   # the newest first
+        entry = subscription_entry(runner, sub)
+        if entry is not None:
+            card["items"] = asks   # the other events of such a card stay lines, as before
+            return entry
+    return None
 
 
 def is_chat_origin(entry: Any) -> bool:
@@ -1491,7 +1541,6 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     from gateway import kanban_boomerang_wake as _ah
 
     auto_on = _ah.enabled()
-    store = getattr(runner, "session_store", None)
     by_session: dict[str, tuple[Any, list[tuple[str, dict]]]] = {}
     for key, card in list(state.pending.items()):
         # Expire ITEMS by their own age, never a fresh event with an old card.
@@ -1532,9 +1581,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         card["home_sid"] = card.get("recipient") or str(current.get("session_id") or "")
         card["title"] = current.get("title") or card.get("title") or ""
         try:
-            entry = await asyncio.to_thread(resolve_owner, store, card["home_sid"],
-                                            _hr.read_session_row,
-                                            None if card.get("recipient") else current.get("home_conversation_id"))
+            entry = await asyncio.to_thread(resolve_card_owner, kb, runner, card, current, _hr.read_session_row)
         except _hr.SessionLookupError as exc:
             logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)
             continue
@@ -1624,6 +1671,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         for key, card in cards:
             state.pending.pop(key, None)
             state.last_wake[key] = now
+            _hold.note_delivered(state.holds_woken, f"{card['board']}|{card['task_id']}", card["items"],
+                                 session_key, now)
             for i in card.get("items") or []:
                 _ns.note_red_seen(state.red_seen, i.get("red_keys") or (), now)
                 if i.get("trigger") == TRIGGER_HOME_MOVED:

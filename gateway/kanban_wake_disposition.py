@@ -43,6 +43,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, NamedTuple, Optional
 
+from gateway.kanban_hold_wake import WAKE_SOURCE as _OPERATOR_HOLD_WAKE
 from hermes_cli.kanban_studio_load_wake import WAKE_SOURCE as _STUDIO_LOAD_WAKE
 
 AUTO, SURFACE, NONE = "auto", "surface", "none"
@@ -174,6 +175,9 @@ _TABLE: tuple = (
     # refusing starts; the owner-wake puts every card due for one session in one turn.
     _Row(4, "studio_load_hold", lambda c: c.kind == "mechanical_wake"
          and c.payload.get("source") == _STUDIO_LOAD_WAKE, SURFACE),
+    # t_9d1c4129: an operator hold on the card's PR. Only the operator can end it, so no child reads it first.
+    _Row(4, "operator_read_hold", lambda c: c.kind == "mechanical_wake"
+         and c.payload.get("source") == _OPERATOR_HOLD_WAKE, SURFACE),
     # t_6a70430e: a producer's card-owned mechanical wake (a detached job's failure/handoff, an obligation
     # routine wake), emitted as a ``mechanical_wake`` card event instead of a direct socket turn. The child
     # reads it and acknowledges (receipt + one comment, any open status) or surfaces it.

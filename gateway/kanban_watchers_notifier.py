@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional
 
 from agent.i18n import t
 
+from gateway import kanban_hold_wake as _hold
 from gateway.kanban_notify_failures import format_timed_out_notice, is_capped_error
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
@@ -664,6 +665,10 @@ class _WakeNoise:
         if why:
             self.noise[ev.id] = why
             return
+        if self.s5 and _hold.answered_by_hold_wake(self.conn, self.sub["task_id"], self.ask["home_sid"],
+                                                   self.ask.get("hold_woken"), ev.kind, ev.payload, time.time()):
+            self.noise[ev.id] = _hold.REASON
+            return
         # t_26ebe71a: a gave_up / stuck run on a card approved at its head with a land in flight is the lander's,
         # not news.
         if self.s5 and ev.kind in _ow.STUCK_KINDS and getattr(self.task, "status", None) in ("review", "running"):
@@ -1001,6 +1006,7 @@ class _Collector:
             "self_ids": self_ids,
             "receiver": sub.get("notifier_profile") or self.notifier_profile,
             "red_seen": _ow.runner_state(self.runner).red_seen if _actionable_only(sub, platform, cfg) else {},
+            "hold_woken": self._hold_woken(slug, sub),
             "auto": auto,
         }
         extra = {"home": _kw.format_home_line(home_sid, home_row), "home_res": home_res, "self_event_ids": self_ids}
@@ -1086,9 +1092,34 @@ class _Collector:
             self._put_back(row["board"], row["sub"], row["cursor"], row["old_cursor"], row["events"])
             return None
 
-    @staticmethod
-    def _delivery(row: dict, extra: dict, facts: dict) -> dict:
+    def _hold_woken(self, slug: str, sub: dict) -> Optional[dict]:
+        """The card's delivered hold wake, when it went to the session this subscription wakes (t_9d1c4129)."""
+        from gateway import kanban_owner_wake as _ow
+        woken = _ow.runner_state(self.runner).holds_woken.get(f"{slug}|{sub['task_id']}")
+        if not woken:
+            return None
+        entry = _ow.subscription_entry(self.runner, sub)
+        return woken if entry is not None and entry.session_key == woken.get("session_key") else None
+
+    def _carry_hold_repeats(self, row: dict, noise: dict) -> None:
+        """t_9d1c4129: a block withheld because the hold's wake already asked for it is not the owner-wake's to send
+        either. With no receipt on the card it is not withheld at all."""
+        from gateway import kanban_notify_suppress as _ns
+        from gateway import kanban_owner_wake as _ow
+        sub = row["sub"]
+        for ev in row["events"]:
+            if noise.get(ev.id) != _hold.REASON:
+                continue
+            if not _ns.record_suppressed(row["board"], sub["task_id"], ev, _hold.REASON, "notifier-wake"):
+                del noise[ev.id]
+                continue
+            _ow.mark_carried(self.runner, row["board"], sub["task_id"], [ev.id], sub.get("platform"),
+                             sub.get("chat_id"), sub.get("thread_id"), who=(sub.get("user_id"), sub.get("user_id_alt")),
+                             profile=sub.get("notifier_profile"))
+
+    def _delivery(self, row: dict, extra: dict, facts: dict) -> dict:
         auto = facts["auto"]
+        self._carry_hold_repeats(row, facts["wake_noise"])
         return {**row, **extra, **{key: facts[key] for key in (*_EVENT_KEYED_FACTS, "home_echo_ids")},
                 **({"auto": auto} if auto else {})}
 
