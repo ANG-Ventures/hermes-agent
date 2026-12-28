@@ -83,22 +83,26 @@ class SessionRecoverySourceError(SessionRecoveryError):
 
 @dataclass(frozen=True, slots=True)
 class SessionFileMove:
-    """What ``heat_session`` or ``fold_session`` did: ``heated``, ``folded``, or ``busy`` (a fold that found another connection writing the file and changed nothing). ``rows`` is the message rows copied into the file, or changed in the home store."""
+    """What ``heat_session`` or ``fold_session`` did: ``heated``, ``folded``, or ``busy`` (a fold that found another connection writing the file and changed nothing). ``rows`` is the message rows copied into the file, or changed in the home store; ``longest_hold_s`` the longest one write transaction of a fold held the home store."""
 
     session_id: str
     status: Literal["heated", "folded", "busy"]
     rows: int
     seconds: float
+    longest_hold_s: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
 class SessionFileRelease:
-    """What ``release_session_file`` left a session with: the message ``rows`` the store holds for it, the highest of their ids, and the ``version`` of the lost file the store had been brought up to (None when no position row said). Whatever the file was given after that version is lost."""
+    """What ``release_session_file`` left a session with: the message ``rows`` the store holds for it, the highest of their ids, and the ``version`` of the lost file the store had been brought up to (None when no position row said). Whatever the file was given after that version is lost. For a file that is there and can be read, what it holds: its ``file_rows``, and how many message ids are ``only_in_file`` and ``only_in_store`` (each None when the file is gone or unreadable)."""
 
     session_id: str
     rows: int
     last_id: Optional[int]
     version: Optional[int]
+    file_rows: Optional[int] = None
+    only_in_file: Optional[int] = None
+    only_in_store: Optional[int] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,15 +443,20 @@ class ProfileRepairAdmin(Protocol):
 
     def fold_session(self, session_id: str, *, offline: bool = False,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
-        """Check a session's file back into the store. ``busy`` when the file is being written. ``offline`` reads the file without marking it, for a home whose processes are stopped. ``SessionFileRefused``: ``state`` (the registry does not name this file as the session's), ``home_written`` (the store holds a message of the session written after the heat; nothing is deleted), ``differs`` (the store and the file did not compare equal); in each the session stays in its file. ``SessionFileMissing``: the file is not there, and is not made again. ``SessionFileDamaged``: the file cannot be read; the session keeps what the store holds and the file is kept in the trash. ``on_step``: ``fold:1`` to ``fold:4``."""
+        """Check a session's file back into the store, in write transactions of a bounded number of message rows each, the registry's last. ``busy`` when the file is being written: the fold holds the file's write lock throughout, ``offline`` too. ``offline`` does not mark the file, for a home whose processes are stopped. ``SessionFileRefused``: ``state`` (the registry does not name this file as the session's), ``home_written`` (the store holds a message of the session written after the heat, which only a store that lost its guard triggers can; nothing is changed), ``differs`` (the store and the file did not compare equal, or an id of the file is another session's in the store); in each the session stays in its file and ``release_session_file(discard_file=True)`` is the way out. ``SessionFileMissing``: the file is not there, and is not made again. ``SessionFileDamaged``: the file cannot be read; the session keeps what the store holds and the file is kept in the trash. ``on_step``: ``fold:1`` to ``fold:4``."""
         ...
 
-    def release_session_file(self, session_id: str, *, dry_run: bool = False) -> SessionFileRelease:
-        """Give a session whose file is gone, or holds 0 bytes, back to the store, with what the store holds: the one way out of ``SessionFileMissing`` and of an ``empty`` file (which goes to the trash). With ``dry_run`` nothing changes and the answer is what a release would leave, so a caller can say what is lost before it is. ``SessionFileRefused``: ``state`` (the registry does not say ``file``), ``present`` (the file is there and holds data: fold it), ``unknown`` (whether the file is there could not be told)."""
+    def release_session_file(self, session_id: str, *, dry_run: bool = False,
+                             discard_file: bool = False) -> SessionFileRelease:
+        """Give a session whose file is gone, or holds 0 bytes, back to the store, with what the store holds: the one way out of ``SessionFileMissing`` and of an ``empty`` file (which goes to the trash). With ``discard_file`` also a session whose file is there: the one way out of a fold that refuses; the file is kept in the trash as ``.released`` and never swept. With ``dry_run`` nothing changes and the answer is what a release would leave and what each side holds, so a caller can say what is lost before it is. ``SessionFileRefused``: ``state`` (the registry does not say ``file``), ``present`` (the file is there and holds data: fold it), ``unknown`` (whether the file is there could not be told, or its directory is on another volume than the file was made on)."""
         ...
 
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
-        """Rename into the trash each session file no registry row names (ten minutes after a fold, 24 hours otherwise) and delete what has been in the trash for 24 hours: ``trashed`` and ``deleted``."""
+        """Rename into the trash each session file no registry row names (ten minutes after a fold, 24 hours otherwise) and delete what has been in the trash for 24 hours (a damaged or released file is kept): ``trashed`` and ``deleted``. ``session_retention.run_auto_prune_and_vacuum`` is its one caller."""
+        ...
+
+    def remove_session_files(self, session_ids: Iterable[str]) -> int:
+        """Move into the trash the file of each of these sessions, which were deleted: the file a fold left behind and the file a deleted session was in both hold its transcript. Only a file no registry row names; how many were moved. The sweep deletes them 24 hours later. ``session_retention.after_sessions_removed`` calls it after every delete and prune."""
         ...
 
     def import_moved_session(self, payload: Mapping[str, Any], *, profile_name: str,

@@ -41,6 +41,7 @@ from storage_user_copy import reserve_release_notice
 from . import _registry
 from ._holder import StoreHolder
 from ._schema_ddl import add_session_file_home, has_session_file_home
+from .conversation._store.retirement import FILE_STORES
 
 logger = logging.getLogger("hermes_state")
 
@@ -281,6 +282,8 @@ class SQLiteBackend:
                 except BaseException:
                     _registry.release_or_close(fresh)
                     raise
+            if self._session_files:
+                FILE_STORES.add(fresh)
         with self._lock:
             current = self._holders.get(key)
             closed = self._closed

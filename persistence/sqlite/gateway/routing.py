@@ -26,7 +26,8 @@ from .._last_active import (
 )
 from ..conversation._store.core import _session_row_dict
 from ..conversation._store.local import owned_lineage_ids
-from ..conversation._store.sessions import _own_profile_name
+from ..conversation._store.retirement import FILE_STORES, _in_files
+from ..conversation._store.sessions import _collect_delegate_child_ids, _own_profile_name
 from ..conversation.sessions import session_record
 from ._local_lineage import hand_off_conversations, moved_receipts
 from ._route_validation import (
@@ -323,9 +324,13 @@ class SQLiteRoutingRepository:
         # A fresh local reset tip is its conversation's current target, not a never-active chat:
         # the conversation holds the earlier segments' history and the owner's queued work.
         with translated():
-            with self._store.holder()._read_ctx() as conn:
+            with (holder := self._store.holder())._read_ctx() as conn:
                 ids = {str(row.session_id) for row in candidates
                        if owned_lineage_ids(conn, str(row.session_id)) == [str(row.session_id)]}
+                if holder in FILE_STORES:
+                    # The rows of a session in a file of its own are not here to look empty, and the delete takes a
+                    # candidate's delegate children with it: one of those in a file keeps its parent too.
+                    ids -= {sid for sid in ids if _in_files(conn, [sid, *_collect_delegate_child_ids(conn, [sid])])}
             if not ids:
                 return NeverActivePrune(0, 0, 0, (), ())
             # The delete retires the deleted rows' routing entries inside its own transaction, so count

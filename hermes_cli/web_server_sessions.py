@@ -133,7 +133,7 @@ def _mutate_offline_store(profile, actor, params):
     from fastapi import HTTPException
     from gateway.session_ingress_media import native_inputs_root
     from persistence.authority.runtime import HistoryActor, ImportControl, parse_mutation
-    from session_retention import emit_session_deleted
+    from session_retention import session_gone
     from session_rules.imports import validate_import_payload
     from gateway.session_persistence import owner_rule
     from session_rules.legacy_local import login_label
@@ -172,8 +172,7 @@ def _mutate_offline_store(profile, actor, params):
                 expected_generation=params.get('expected_generation'), history=history,
                 media_root=str(native_inputs_root()) if params['operation'] == 'delete' else None, owner=owner_rule())
             if outcome.gone is not None:
-                emit_session_deleted(store.scope.profile_dir, outcome.gone.session_ids,
-                                     reason=outcome.gone.reason, primary=params['session_id'])
+                session_gone(store, outcome.gone, primary=params['session_id'])
             return outcome.result
         finally:
             store.close()

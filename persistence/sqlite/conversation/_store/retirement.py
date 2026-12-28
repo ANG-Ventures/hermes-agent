@@ -2,7 +2,9 @@
 
 
 import json
+import logging
 import time
+import weakref
 from persistence.core.errors import AuthorityRefusal
 from persistence.conversation.sessions import PROVIDER_OUTAGE_PREFIX
 from persistence.sqlite._state.keys import admission_fingerprint, prefix_range
@@ -11,6 +13,10 @@ from persistence.sqlite.authority._queue_hold import QUEUE_HOLD_PREFIX
 
 
 RETIRED_PREFIX = 'gateway.retired_session.v1.'
+logger = logging.getLogger("hermes_state")
+#: The holders of the stores opened under ``sqlite-sessions``, which have the home-file pieces: a delete on one gives
+#: up a session's own file first (``files=holder in FILE_STORES``). On any other store no statement is run for them.
+FILE_STORES: weakref.WeakSet = weakref.WeakSet()
 
 
 VIEWER_CLOSE_PREFIX = 'gateway.viewer_close.v1:'
@@ -98,7 +104,7 @@ _LIVE_LEDGER_SQL = """SELECT 1 FROM session_admissions WHERE target_session_id=?
     UNION ALL SELECT 1 FROM worker_executions WHERE session_id=? AND status IN ('registered','running','unknown') LIMIT 1"""
 
 
-def retire_sessions(conn, session_ids, *, expiring=(), media_root):
+def retire_sessions(conn, session_ids, *, expiring=(), media_root, files=False):
     """The complete deletion fence for ids that are being deleted in this transaction.
 
     Terminal receipts alone are not enough: without the ``RETIRED_PREFIX`` marker an exact
@@ -106,14 +112,33 @@ def retire_sessions(conn, session_ids, *, expiring=(), media_root):
     accounting/constructor backfill recreates the deleted row, and the same request is then
     admitted a second time against it. Every delete path (canonical mutate, legacy
     ``delete_session*``, prunes and sweeps) must publish the whole fence, so it lives here once.
-    The marker of an id in *expiring* (a housekeeping sweep's) ages out at the retry horizon."""
+    The marker of an id in *expiring* (a housekeeping sweep's) ages out at the retry horizon. *files*: the store
+    has session files (``FILE_STORES``), so each id gives up its own first."""
     from persistence.sqlite.conversation._store.media import retire_spillover
+    if files:
+        _give_up_files(conn, session_ids)
     retire_spillover(conn, session_ids)  # before the caller's DELETEs take the pointers away
     retire_terminal_receipts(conn, session_ids, media_root=media_root)
     retire_mutation_receipts(conn, session_ids)
     retire_routes(conn, session_ids, expiring=expiring)
     from persistence.sqlite.conversation._store.local import retire_local_receipts
     retire_local_receipts(conn, session_ids)
+
+
+def _in_files(conn, session_ids):
+    """Those of *session_ids* whose turn data is in a file of their own (``sqlite-sessions``)."""
+    return [row[0] for row in conn.execute(
+        "SELECT id FROM sessions WHERE file_state IS NOT NULL AND id IN (SELECT value FROM json_each(?))",
+        (json.dumps(list(session_ids)),))]
+
+
+def _give_up_files(conn, session_ids):
+    """A session that is being deleted gives up its own file FIRST, in the deleting transaction: the store then
+    takes the deletes of its rows (the guard triggers refuse them for a session in a file), and nothing names the
+    file, which ``after_sessions_removed`` moves to the trash after the commit."""
+    for session_id in _in_files(conn, session_ids):
+        conn.execute("UPDATE sessions SET file_state = NULL WHERE id = ?", (session_id,))
+        conn.execute("DELETE FROM session_file_positions WHERE session_id = ?", (session_id,))
 
 
 _MUTATION_TRANSCRIPT_FIELDS = ('target_message', 'summary', 'title')
@@ -177,7 +202,7 @@ def _derived_api_sessions(conn, session_ids):
         (json.dumps(list(session_ids)),))}
 
 
-def retire_prunable(conn, session_ids, *, media_root, filter_quiet=None):
+def retire_prunable(conn, session_ids, *, media_root, filter_quiet=None, files=False):
     """Sweep variant of :func:`retire_sessions`: fence the idle sessions and return only those ids.
     A session with live or unknown work is skipped, so one busy row cannot abort a whole
     prune/empty-session sweep (explicit deletes still refuse with ``session_busy``). A local
@@ -191,6 +216,12 @@ def retire_prunable(conn, session_ids, *, media_root, filter_quiet=None):
     first unfenced id, so an aged-out marker would send the next turn back to the swept generation.
     A Bot Chat's mailbox receipts also outlive the horizon. A caller-named API id is not derived:
     its marker ages out, so the caller can use that id again, as for any other swept session."""
+    # A sweep is not the owner's delete: a session in a file of its own is left out, never given up, and counted.
+    if files and (in_files := set(_in_files(conn, session_ids))):
+        session_ids = [sid for sid in session_ids if sid not in in_files]
+        logger.warning("%d session(s) were left out of this sweep: their rows are in a file of their own, and a sweep "
+                       "does not delete what it cannot read; `hermes sessions fold --all` checks them back in (%s)",
+                       len(in_files), ", ".join(sorted(in_files)[:20]))
     swept, (conversations, derived) = set(session_ids), _local_conversations(conn)
 
     def removable(sid):
@@ -209,7 +240,7 @@ def retire_prunable(conn, session_ids, *, media_root, filter_quiet=None):
                 break
             quiet = whole_ok
     derived |= _derived_api_sessions(conn, quiet)
-    retire_sessions(conn, quiet, expiring=[sid for sid in quiet if sid not in derived], media_root=media_root)
+    retire_sessions(conn, quiet, expiring=[sid for sid in quiet if sid not in derived], media_root=media_root)  # none is in a file
     return quiet
 
 

@@ -19,7 +19,7 @@ from persistence.core.admin import SessionRecoveryError, SessionRecoverySafetyEr
 
 from .._holder import StoreHolder
 from . import session_blocks
-from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION, add_session_file_home, has_session_file_home
+from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION, SESSION_FILE_HOME_TABLES, add_session_file_home
 from ..conversation._store.rules import EPOCH_MAX, EPOCH_MIN
 from ..gateway._delivery_ledger import _ensure_obligations_table
 from ..gateway._routes import apply_telegram_topic_migration
@@ -34,7 +34,9 @@ _CANONICAL_TABLES = (
 _TOPIC_TABLES = ("telegram_dm_topic_mode", "telegram_dm_topic_bindings")
 # Copied and counted when the source has them; a store older than the table is complete without it. The message-id
 # blocks handed to session files: a recovered store without them would hand the same range out a second time.
-_OPTIONAL_TABLES = ("session_id_blocks",)
+# And what the store holds of each session file (which file, how far it was copied): without it a recovered store put
+# back beside the files could neither fold nor release their sessions.
+_OPTIONAL_TABLES = ("session_id_blocks", "session_file_positions")
 
 
 # state.db tables created lazily by a gateway module (the base schema never creates them on a fresh
@@ -208,6 +210,14 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> list[str]:
     return [str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table}")')]
 
 
+def _has_session_files(conn: sqlite3.Connection) -> bool:
+    """Whether the source has ANY piece of ``sqlite-sessions``: the registry column is read whatever else a damaged
+    store lost, so a session in a file of its own is never copied as one the store holds whole."""
+    return "file_state" in _table_columns(conn, "sessions") or conn.execute(
+        f"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ({', '.join('?' * len(SESSION_FILE_HOME_TABLES))})",
+        SESSION_FILE_HOME_TABLES).fetchone() is not None
+
+
 def _count_rows(conn: sqlite3.Connection, table: str) -> int:
     return int(conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
 
@@ -365,7 +375,8 @@ def _fresh_destination(output: Path, *, topic_tables: bool = False, session_file
         if topic_tables:
             apply_telegram_topic_migration(destination_db)
         if session_files:
-            destination_db._execute_write(add_session_file_home)
+            # Without the guard triggers: the rows of a session in a file are copied in below, then they are added.
+            destination_db._execute_write(lambda conn: add_session_file_home(conn, guards=False))
     conn = _connect(output)
     conn.execute("PRAGMA foreign_keys=OFF")
     return conn
@@ -1265,7 +1276,7 @@ def _recover_session_database_output(
         try:
             destination_conn = _fresh_destination(
                 output, topic_tables=any(inspection["tables"][table].get("available") for table in _TOPIC_TABLES),
-                session_files=has_session_file_home(source_conn),
+                session_files=_has_session_files(source_conn),
             )
             copy_report: dict[str, dict[str, Any]] = {}
             for table in (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES, *_OPTIONAL_TABLES):
@@ -1279,10 +1290,12 @@ def _recover_session_database_output(
                     progress_cb=progress_cb, source_rows=inspection["tables"][table].get("rows"),
                 )
             orphan_cleanup = _cleanup_partial_orphans(destination_conn) if allow_partial else None
-            if copy_report["session_id_blocks"]["status"] != "missing":
+            # Before the guards: its timestamp repair rewrites rows, those of a session in a file among them.
+            derived_metadata = _finalize_derived_metadata(destination_conn)
+            if "file_state" in _table_columns(destination_conn, "sessions"):
                 with _immediate_transaction(destination_conn):
                     session_blocks.keep_counter_above(destination_conn)
-            derived_metadata = _finalize_derived_metadata(destination_conn)
+                    add_session_file_home(destination_conn)
         finally:
             source_conn.close()
             if destination_conn is not None:

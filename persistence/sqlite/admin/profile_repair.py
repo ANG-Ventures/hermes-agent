@@ -327,7 +327,7 @@ class SQLiteProfileRepairAdmin(AdminFile):
             return None
 
         def _read(conn):
-            row = _session_row_payload(conn, session_id)
+            row = _session_row_payload(conn, session_id, with_rows=True)
             if row is None:
                 return None
             messages = [dict(r) for r in conn.execute(
@@ -406,13 +406,18 @@ class SQLiteProfileRepairAdmin(AdminFile):
     def fold_session(self, session_id: str, *, offline: bool = False,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
         self._require_writable("fold_session")
-        return session_move.fold(self, session_id, offline=offline, on_step=on_step or (lambda step: None))
+        with translated():  # a failure of the session's file is the contract's error too, not a raw sqlite3 one
+            return session_move.fold(self, session_id, offline=offline, on_step=on_step or (lambda step: None))
 
-    def release_session_file(self, session_id: str, *, dry_run: bool = False) -> SessionFileRelease:
-        return session_move.release(self, session_id, dry_run=dry_run)
+    def release_session_file(self, session_id: str, *, dry_run: bool = False,
+                             discard_file: bool = False) -> SessionFileRelease:
+        return session_move.release(self, session_id, dry_run=dry_run, discard_file=discard_file)
 
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
         return session_move.sweep(self, now=now)
+
+    def remove_session_files(self, session_ids: Iterable[str]) -> int:
+        return 0 if self._absent() else session_move.trash_removed(self, session_ids)
 
     def import_moved_session(
         self, payload: Mapping[str, Any], *, profile_name: str, replace: bool = False,
@@ -471,7 +476,8 @@ class SQLiteProfileRepairAdmin(AdminFile):
         behind are detached (the same FK rule as a session delete); topic bindings on the row
         cascade with it. Fires ``on_session_delete`` (``reason="profile_repair"``) after the commit."""
         def _do(conn) -> bool:
-            if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
+            # Read again here: the session may have gone to a file of its own since it was exported.
+            if _session_row_payload(conn, session_id, with_rows=True) is None:
                 return False
             orphaned_child_ids, affected_root_ids = _collect_orphan_effective_last_active_targets(
                 conn, [session_id])

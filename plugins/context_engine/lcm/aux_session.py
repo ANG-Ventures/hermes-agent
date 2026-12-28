@@ -17,6 +17,7 @@ from __future__ import annotations
 import inspect
 import logging
 import sqlite3
+import sys
 import threading
 import weakref
 from pathlib import Path
@@ -24,7 +25,34 @@ from typing import Any, Dict
 
 from .sqlite_util import connect_read
 
+try:
+    from gateway.session_context import get_session_env
+    from hermes_cli.plugin_session import in_delegated_child
+except ImportError:  # an older host, or none: only the frame walk below can tell who is calling
+    in_delegated_child = None
+
 logger = logging.getLogger(__name__)
+
+
+# --- Who is calling, from the host -----------------------------------------
+#
+# The host says that a delegate child runs this code (``agent.execution``, read through the published plugin API) and
+# under which session id, also after a compression gave the child a new one. It names no agent object, so the frame
+# walks below stay. They give the generation token (it belongs to an agent object) and a background review: that one
+# runs under the kind of the turn it reviews, so "not a delegate child" proves nothing.
+_FRAME_LIMIT = 32
+
+
+def _delegate_child() -> "str | None":
+    """Session id of the delegate child that runs this code, ``None`` outside one."""
+    if in_delegated_child is None or not in_delegated_child():
+        return None
+    return get_session_env("HERMES_SESSION_ID")
+
+
+def _frame_limit(child: "str | None") -> int:
+    """How far to look for the calling agent: all the way when the host says it is a child."""
+    return _FRAME_LIMIT if child is None else sys.maxsize
 
 
 # --- Explicit subagent lineage (WS5.7) --------------------------------------
@@ -81,12 +109,34 @@ def explicit_subagent_lineage(session_id: str) -> Dict[str, str]:
         return dict(record) if record else {}
 
 
+# Every live engine that knows its agent. A hook of a delegate child can reach another agent's engine, and the child may
+# run under another profile than its transcript: only the child's own agent always names its parent.
+_HOSTED_ENGINES_LOCK = threading.Lock()
+_HOSTED_ENGINES: "weakref.WeakSet[AuxiliarySessionMixin]" = weakref.WeakSet()
+
+
+def _off_stack_child_parent(child: str) -> str:
+    """Parent session of a delegate child whose agent is on another thread, ``""`` when no live agent has that id."""
+    with _HOSTED_ENGINES_LOCK:
+        engines = list(_HOSTED_ENGINES)
+    for engine in engines:
+        try:
+            owner = engine._engine_host.owner()
+        except ReferenceError:  # its agent is gone
+            continue
+        if owner.session_id == child:
+            return owner.parent_session_id or ""
+    return ""
+
+
 class AuxiliarySessionMixin:
     _engine_host: Any = None
 
     def bind_host(self, host: Any) -> None:
         """Keep the ``EngineHost`` of the agent this engine serves (``central_grep`` asks it)."""
         self._engine_host = host
+        with _HOSTED_ENGINES_LOCK:
+            _HOSTED_ENGINES.add(self)
 
     def _thread_context_auxiliary_stack(self) -> list[str]:
         stack = getattr(self._thread_context, "auxiliary_session_stack", None)
@@ -565,10 +615,11 @@ class AuxiliarySessionMixin:
         *,
         refresh_retired: bool = False,
     ) -> int:
+        limit = _frame_limit(_delegate_child())
         frame = inspect.currentframe()
         try:
             frame = frame.f_back if frame is not None else None
-            for _ in range(32):
+            for _ in range(limit):
                 if frame is None:
                     return 0
                 caller_self = frame.f_locals.get("self")
@@ -606,12 +657,13 @@ class AuxiliarySessionMixin:
             )
             if explicit_parent:
                 return explicit_parent
+        child = _delegate_child()
         frame = inspect.currentframe()
         try:
             frame = frame.f_back if frame is not None else None
-            for _ in range(32):
+            for _ in range(_frame_limit(child)):
                 if frame is None:
-                    return ""
+                    break
                 caller_self = frame.f_locals.get("self")
                 if require_auxiliary_frame and not self._caller_is_auxiliary_agent_frame(caller_self):
                     frame = frame.f_back
@@ -625,6 +677,9 @@ class AuxiliarySessionMixin:
                 frame = frame.f_back
         finally:
             del frame
+        # No such agent on this thread's stack.
+        if child and (not target_session_id or child == target_session_id):
+            return _off_stack_child_parent(child)
         return ""
 
     def _in_process_auxiliary_session_id_from_stack(self) -> str:
@@ -632,28 +687,36 @@ class AuxiliarySessionMixin:
         lineage_ids = self._known_auxiliary_lineage_session_ids()
         if not active_ids and not lineage_ids and not self._session_id:
             return ""
+
+        def is_known(session_id: str, parent_id: str) -> bool:
+            return bool(session_id and parent_id) and (
+                session_id in active_ids
+                or session_id in lineage_ids
+                or parent_id == self._session_id
+                or parent_id in lineage_ids
+            )
+
+        child = _delegate_child()
         frame = inspect.currentframe()
         try:
             frame = frame.f_back if frame is not None else None
-            for _ in range(32):
+            for _ in range(_frame_limit(child)):
                 if frame is None:
-                    return ""
+                    break
                 caller_self = frame.f_locals.get("self")
                 if not self._caller_is_auxiliary_agent_frame(caller_self):
                     frame = frame.f_back
                     continue
                 session_id = str(getattr(caller_self, "session_id", "") or "")
                 parent_id = str(getattr(caller_self, "_parent_session_id", "") or "")
-                if session_id and parent_id and (
-                    session_id in active_ids
-                    or session_id in lineage_ids
-                    or parent_id == self._session_id
-                    or parent_id in lineage_ids
-                ):
+                if is_known(session_id, parent_id):
                     return session_id
                 frame = frame.f_back
         finally:
             del frame
+        # No such agent on this thread's stack.
+        if child and (child in active_ids or child in lineage_ids or is_known(child, _off_stack_child_parent(child))):
+            return child
         return ""
 
     def _is_live_auxiliary_child_session(

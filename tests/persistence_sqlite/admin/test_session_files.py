@@ -16,13 +16,16 @@ import pytest
 
 from persistence.core.admin import SESSION_ID_BLOCK
 from persistence.core.errors import NotFound, SessionFileDamaged, SessionFileMissing, SessionFileRefused
-from persistence.sqlite._schema_ddl import SCHEMA_SQL, add_session_file_home, has_session_file_home
+from persistence.sqlite._schema_ddl import (
+    SCHEMA_SQL, SESSION_FILE_GUARD, TURN_OWNED_COLUMNS, add_session_file_home, has_session_file_home,
+)
 from persistence.sqlite.admin import session_file
 from tests.fixtures.storage_seed import seed_messages, seed_session, seed_usage
 from tests.persistence_sqlite.conftest import store_for
 
 TURN = ({"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}, {"role": "user", "content": "more"})
-FIXTURES = {1: "session_file_v1.sql"}  # a file as each version's release made it; the next version adds one line
+# A file as each version's release made it; the next version adds one line.
+FIXTURES = {1: "session_file_v1.sql", 2: "session_file_v2.sql"}
 
 
 def _home(scope) -> Path:
@@ -69,7 +72,7 @@ def _files(scope) -> list[str]:
 def _pool(admin, scope, cap=session_file.OPEN_FILES_CAP):
     from persistence.sqlite.admin import session_move
 
-    return session_file.SessionFilePool(_home(scope), lambda sid: session_move.state_of(admin, sid), cap)
+    return session_file.SessionFilePool(_home(scope), lambda sid: session_move.generation_of(admin, sid), cap)
 
 
 # ── the schema ──
@@ -81,8 +84,8 @@ def test_every_sessions_column_is_turn_owned_or_control_owned():
         conn.executescript(SCHEMA_SQL)
         add_session_file_home(conn)  # the registry column is the home file's own, added only where session files are
         columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
-    assert not session_file.TURN_OWNED_COLUMNS & session_file.CONTROL_OWNED_COLUMNS
-    assert session_file.TURN_OWNED_COLUMNS | session_file.CONTROL_OWNED_COLUMNS == columns
+    assert not TURN_OWNED_COLUMNS & session_file.CONTROL_OWNED_COLUMNS
+    assert TURN_OWNED_COLUMNS | session_file.CONTROL_OWNED_COLUMNS == columns
 
 
 def test_a_session_file_holds_its_tables_five_message_indexes_and_no_full_text(backend, scope_a):
@@ -244,7 +247,7 @@ def test_a_fold_that_finds_the_file_being_written_changes_nothing(backend, scope
 
 def test_a_fold_whose_two_sides_differ_stops_and_leaves_the_session_in_its_file(backend, scope_a, caplog):
     """The home file holds another session's row under an id of this session's block, so the file's row cannot come
-    home: the fold stops, the registry still names the file, and the mark is cleared."""
+    home: the fold stops before it writes it, the registry still names the file, and the mark is cleared."""
     admin = _seeded(backend, scope_a, "one", "two")
     admin.heat_session("one")
     path = session_file.path_for(_home(scope_a), "one")
@@ -257,7 +260,7 @@ def test_a_fold_whose_two_sides_differ_stops_and_leaves_the_session_in_its_file(
         conn.commit()
     with caplog.at_level(logging.ERROR, logger="hermes_state"), pytest.raises(SessionFileRefused) as refused:
         admin.fold_session("one")
-    assert refused.value.reason == "differs" and "messages" in str(refused.value)
+    assert refused.value.reason == "differs" and f"message {SESSION_ID_BLOCK}" in str(refused.value)
     assert len([record for record in caplog.records if "fold of session one stopped" in record.getMessage()]) == 1
     assert _registry(scope_a, "one")[0] == "file"
     with closing(sqlite3.connect(path)) as conn:
@@ -266,10 +269,14 @@ def test_a_fold_whose_two_sides_differ_stops_and_leaves_the_session_in_its_file(
 
 
 def test_a_fold_refuses_to_delete_a_message_written_to_the_home_file_after_the_heat(backend, scope_a, caplog):
-    """No turn is routed to a session file yet, so a turn on a heated session lands in ``state.db``: the fold stops
-    instead of deleting it (Prism f22488055840)."""
+    """A store that lost its guard triggers takes a turn on a heated session: the fold stops instead of deleting its
+    row (Prism f22488055840). With the triggers the row is refused when it is written (``test_session_file_guards``)."""
     admin = _seeded(backend, scope_a, "one")
     admin.heat_session("one")
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE name LIKE ?", (f"{SESSION_FILE_GUARD}%",)).fetchall():
+            conn.execute(f"DROP TRIGGER {name}")
+        conn.commit()
     seed_messages(backend.open(scope_a), "one", {"role": "user", "content": "written at home"})
     admin.take_session_id_block("one")  # a later block does not move the line: it is the file's own block
     with closing(sqlite3.connect(session_file.path_for(_home(scope_a), "one"))) as conn:
@@ -419,8 +426,8 @@ def test_a_refused_heat_leaves_the_file_another_heat_registered(backend, scope_a
             os.replace(theirs, path)  # another inode at the path
             with closing(sqlite3.connect(store_for(scope_a))) as conn:
                 conn.execute("UPDATE sessions SET file_state = 'file' WHERE id = 'one'")
-                conn.execute("INSERT INTO session_file_positions VALUES ('one', ?, ?, 1, NULL)",
-                             (path.stat().st_dev, path.stat().st_ino))
+                conn.execute("INSERT INTO session_file_positions (session_id, device, inode, version, mark, generation) VALUES ('one', ?, ?, 1, NULL, ?)",
+                             (path.stat().st_dev, path.stat().st_ino, SESSION_ID_BLOCK))
                 conn.commit()
 
     with pytest.raises(SessionFileRefused) as refused:
@@ -430,7 +437,7 @@ def test_a_refused_heat_leaves_the_file_another_heat_registered(backend, scope_a
     assert admin.fold_session("one").status == "folded"
 
 
-def test_an_offline_fold_reads_the_file_and_does_not_mark_it(backend, scope_a):
+def test_an_offline_fold_does_not_mark_the_file(backend, scope_a):
     admin = _seeded(backend, scope_a, "one")
     before = _digests(scope_a)
     admin.heat_session("one")

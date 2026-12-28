@@ -23330,7 +23330,7 @@ def _kanban_worker_skill_available(hermes_home: Optional[str]) -> bool:
         return False
 
 
-def _card_skills_refused(conn, task_id, assignee, result, *, dry_run) -> bool:
+def _card_skills_refused(conn, task_id, assignee, result, *, dry_run, confirm=None) -> bool:
     """Block a card whose ``skills`` would crash the assignee's worker.
 
     The worker resolves ``--skills`` against its own profile home. Its
@@ -23347,6 +23347,7 @@ def _card_skills_refused(conn, task_id, assignee, result, *, dry_run) -> bool:
     before any run is claimed; a card whose worker would run degraded is
     dispatched and gets ONE dispatcher comment naming what it runs without
     (the worker's own warning only reaches its log). Fails open on any error.
+    ``confirm``: see ``ReadyTurns.settle``; False leaves the card alone.
     """
     task = get_task(conn, task_id)
     if task is None or not task.skills or not assignee:
@@ -23397,22 +23398,21 @@ def _card_skills_refused(conn, task_id, assignee, result, *, dry_run) -> bool:
         _log.warning("PHASE=kanban_skill_degraded task=%s assignee=%s missing=%s loaded=%s",
                      task_id, assignee, ",".join(missing), ",".join(loaded))
         already_logged = conn.execute(
-            "SELECT 1 FROM task_comments WHERE task_id = ? AND body = ? LIMIT 1",
-            (task_id, reason),
-        ).fetchone()
+            "SELECT 1 FROM task_comments WHERE task_id = ? AND body = ? LIMIT 1", (task_id, reason)).fetchone()
         if not already_logged:
             with write_txn(conn):
                 add_comment(conn, task_id, "dispatcher", reason)
                 _append_event(conn, task_id, "skill_degraded",
-                              {"assignee": assignee, "missing": missing,
-                               "loaded": loaded})
+                              {"assignee": assignee, "missing": missing, "loaded": loaded})
         return False
+    if confirm is not None and not confirm():
+        return True
     result.skill_refused.append((task_id, missing))
     if dry_run:
         return True
     _log.warning("PHASE=kanban_skill_refused task=%s assignee=%s missing=%s",
                  task_id, assignee, ",".join(missing))
-    if block_task(conn, task_id, reason=reason, kind="capability"):
+    if block_task(conn, task_id, reason=reason, kind="capability", require_unclaimed_ready=confirm is not None):
         with write_txn(conn):
             _append_event(conn, task_id, "skill_refused",
                           {"assignee": assignee, "missing": missing})
