@@ -11,26 +11,27 @@ from typing import Optional
 #: The brief says where it runs. Its subject is the child, or a clause starts there, so "the gateway will run on the
 #: Studio" and "do not run pytest on the Studio" do not count.
 _RUNS_ON_STUDIO = re.compile(
-    r"(?:(?:^|[.;:!?(\"'\n])\s*|\bplease\s+|\b(?:you|it|this|(?:this|the) (?:task|job|child|brief|work))\s+)"
-    r"(?:please\s+)?(?:must\s+|should\s+|will\s+)?"
+    r"(?:(?:^|[.;:!?(\"'\n])\s*|\bplease\s+|\b(?:you|it|this|(?:this|the) (?:task|job|child|brief|work)|"
+    r"(?:your|all)\s+(?:(?:terminal|shell)\s+)?(?:commands?|terminal|shell|tools|work))\s+)"
+    r"(?:must\s+|should\s+|will\s+)?"
     r"((?:(?:run|work|execute)s?|(?:are\s+)?(?:running|working)|are)\s+(?:only\s+|directly\s+|locally\s+)?"
     r"on\s+(?:the\s+|this\s+)?[*_`]*(?:Mac\s+)?Studio\b)", re.I)
 
 #: A path a pool host can read, not the far side of ``host:/mnt/...``.
 _POOL_PATH = r"(?<![\w:/])(?<!:['\"])/mnt/"
-_ARROW = r"->|=>|→|\s=\s"
-#: The gap stays in one sentence. Before the mapping word it has no "to": "copy A to the share mounted at /mnt/B" is a
-#: copy, and the child still needs A.
-_GAP = r"(?:(?!\.\s)[^\n]){0,120}?"
-_GAP_NOT_TO = r"(?:(?!\.\s|\b(?:in)?to\b)[^\n]){0,120}?"
+_ARROW = r"(?:->|=>|→|\s=\s)"
+#: What may stand between the two sides of a mapping: marks and one bracketed note, no words. So a mapping covers only the
+#: two paths it joins; a mount named elsewhere in the sentence, as in "copy A, the share is mounted at /mnt/B", does not.
+_JOIN = r"[^\w/\n(]{0,6}(?:\([^()\n]{0,80}\)[^\w/\n]{0,6})?"
 #: ``A -> /mnt/B``, ``A ; pool host: /mnt/B``, ``A is mounted at /mnt/B``.
 _MAPPED_AFTER = re.compile(
-    rf"{_GAP_NOT_TO}(?:{_ARROW}|\bpool(?:\s+(?:host|path|side))?[*_`]*\s*:|\b(?:mounted|mapped|maps|visible)\b)"
-    rf"{_GAP}{_POOL_PATH}", re.I)
+    rf"{_JOIN}(?:{_ARROW}|\(?pool(?:\s+(?:host|path|side))?[*_`]*\s*:|"
+    rf"\(?(?:(?:which\s+)?(?:is|are)\s+)?(?:mounted|mapped|visible)\b[^/\n.,;]{{0,60}}\s(?:at|as|to|under)\s)"
+    rf"[^\w/\n]{{0,6}}{_POOL_PATH}", re.I)
 #: ``/mnt/B = A``, ``/mnt/B (Studio: A)``, and a fallback: ``/mnt/B (if that mount is missing: ... A)``.
 _MAPPED_BEFORE = re.compile(
-    rf"{_POOL_PATH}{_GAP}(?:{_ARROW}|<-|←|\bstudio(?:\s+(?:host|path|side))?[*_`]*\s*:|\bif (?:that|the|this) mount\b)"
-    rf"{_GAP}$", re.I)
+    rf"{_POOL_PATH}[^\s'\"`),;]*{_JOIN}(?:{_ARROW}|<-|←|\(?studio(?:\s+(?:host|path|side))?[*_`]*\s*:|"
+    rf"\(?if (?:that|the|this) mount\b[^/\n]{{0,80}})[^\w/\n]{{0,6}}$", re.I)
 
 
 def needs_this_host(goal: object, context: object, home: str, on_studio: bool) -> Optional[str]:
