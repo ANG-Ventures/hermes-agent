@@ -1005,3 +1005,112 @@ def test_prompt_restore_keeps_a_job_created_before_the_publish(home):
     assert cj.get_job(created[0]) is not None
     on_disk = {j["id"] for j in json.loads((home / "cron" / "jobs.json").read_text())["jobs"]}
     assert created[0] in on_disk
+
+
+# --- the definition records (D5 C1.4) ---------------------------------------------------------
+
+@pytest.fixture
+def records_home(home, monkeypatch):
+    from cron import jobs as cj
+    from cron import runtime_state as rs
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    monkeypatch.setattr(rs, "overrides_mode", lambda: "only")
+    return home, cj, rs
+
+
+def _store_bytes(cron_dir):
+    from cron import runtime_state as rs
+
+    with rs.connect(cron_dir) as con:
+        return ([con.execute(f"SELECT * FROM {t}").fetchall() for t in ("job_runtime", "mirror_state", *rs._RECORD_TABLES)],
+                {p.name: p.read_bytes() for p in cron_dir.glob("*.json")})
+
+
+@pytest.mark.parametrize("leg", ["capture", "capture_definitions"])
+def test_a_capture_writes_nothing_into_the_store_it_copies(records_home, tmp_path, monkeypatch, leg):
+    """A backup of another profile ran that store's mirror flush, in the mode of the process that copies."""
+    from cron import store_pair
+
+    home, cj, rs = records_home
+    jid = _job(cj, "a", 1)
+    cj.pause_job(jid)
+    monkeypatch.setattr(rs, "overrides_mode", lambda: "0")
+    rs.write_rows(home / "cron", {jid: {"last_status": "newer"}})  # the mirror is behind
+    monkeypatch.setenv("HERMES_CRON_MIRROR_INTERVAL_S", "0")
+    before = _store_bytes(home / "cron")
+    getattr(store_pair, leg)(home, tmp_path / "snap")
+    assert _store_bytes(home / "cron") == before
+
+
+def test_a_paused_copy_holds_the_effective_jobs_all_paused(records_home, tmp_path, monkeypatch):
+    """304602b6dc02"""
+    from cron import store_pair
+    from hermes_cli.backup_keep_host.policy import pause_staged_pair
+
+    home, cj, rs = records_home
+    with monkeypatch.context() as m:
+        m.setattr(rs, "overrides_mode", lambda: "0")
+        a = _job(cj, "a", 1)
+    b = _job(cj, "b", 1)  # only in the database
+    cj.update_job(a, {"model": "m2", "provider": "p2", "prompt": "v2"})
+    (home / "cron" / "retired.json").write_text(json.dumps([{"id": "gone", "retired_at": "2026-12-25T10:00:00Z"}]))
+    want = {j["id"]: (j["prompt"], j["model"]) for j in cj.load_jobs()}
+    assert set(want) == {a, b}
+    stage = tmp_path / "stage"
+    store_pair.capture(home, stage / "cron")
+    doc = json.loads((stage / "cron" / "jobs.json").read_text())
+    doc["jobs"][0]["model"] = "from a PR"  # the override still wins, and its mark stays out of the copy
+    doc["jobs"].append({**cj.get_job(a), "id": "gone", "name": "gone"})  # an older file still lists it
+    (stage / "cron" / "jobs.json").write_text(json.dumps(doc))
+    names = []
+    assert pause_staged_pair(stage, names) == ["jobs.json"] and sorted(names) == ["a", "b"]
+    copied = json.loads((stage / "cron" / "jobs.json").read_text())["jobs"]
+    assert {j["id"]: (j["prompt"], j["model"]) for j in copied} == want
+    assert not any(j["enabled"] or rs.STALE_KEY in j for j in copied) and not (stage / "cron" / "runtime_state.db").exists()
+
+
+@pytest.mark.parametrize("leg", ["export", "capture_fold", "paused_copy"])
+def test_a_portable_copy_that_would_lose_a_kept_definition_refuses(records_home, tmp_path, monkeypatch, leg):
+    from cron import store_pair
+    from hermes_cli.backup_keep_host.policy import pause_staged_pair
+
+    _, cj, _rs = records_home
+    profiles, pdir = _profile(tmp_path, monkeypatch)
+    with cj.use_cron_store(pdir):
+        _job(cj, "stays", 1)
+        gone = _job(cj, "gone", 1)
+        cj.remove_job(gone)
+    before, out = _store_bytes(pdir / "cron"), tmp_path / "out"
+    with pytest.raises(ValueError, match=gone):
+        if leg == "export":
+            profiles.export_profile("p", str(out / "export.tar.gz"))
+        elif leg == "capture_fold":
+            store_pair.capture(pdir, out, fold=True)
+        else:
+            store_pair.capture(pdir, out / "cron")
+            pause_staged_pair(out, [])
+    if leg != "paused_copy":
+        assert not out.exists() or not list(out.iterdir())
+    assert _store_bytes(pdir / "cron") == before
+
+
+def test_a_profile_export_ships_no_retirement_and_no_clearance(records_home, tmp_path, monkeypatch):
+    """c19b23111b64: neither the records nor a retired.json someone edited ``cleared_at`` into."""
+    _, cj, _rs = records_home
+    profiles, pdir = _profile(tmp_path, monkeypatch)
+    at = "2026-12-25T10:00:00Z"
+    with cj.use_cron_store(pdir):
+        back = _job(cj, "back", 1)
+        listed = pdir / "cron" / "retired.json"
+        listed.write_text(json.dumps([{"id": back, "retired_at": at}, {"id": "gone", "retired_at": at, "cleared_at": at}]))
+        assert cj.load_jobs() == []
+        cj.clear_retired_job(back, by="ace", why="needed")
+        kept = listed.read_bytes()
+        out = profiles.export_profile("p", str(tmp_path / "export.tar.gz"))
+        assert listed.read_bytes() == kept, "only the staged copy is touched"
+    with tarfile.open(out) as tf:
+        members = {Path(m.name).name: m for m in tf.getmembers() if "/cron/" in m.name}
+        jobs = json.loads(tf.extractfile(members["jobs.json"]).read())["jobs"]
+    assert [j["id"] for j in jobs] == [back]
+    assert "retired.json" not in members and "runtime_state.db" not in members

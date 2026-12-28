@@ -1,4 +1,5 @@
 """Read-side contract for the cron definition records."""
+import contextlib
 import json
 
 import pytest
@@ -63,8 +64,8 @@ def test_retirement_filters_reader_not_staged_export(store):
         conn.execute("INSERT INTO job_retired(job_id, at) VALUES (?, '1')", (J,))
         conn.execute("INSERT INTO job_retired(job_id, at, cleared_at) VALUES (?, '1', '2')", (K,))
         assert rs.effective_jobs([_definition(J), _definition(K)], rs.read_records(conn)) == ([_definition(K)], True)
-    assert not rs.fold_staged_copy(store.parent)
-    assert rs.db_path(store.parent).exists()
+    assert rs.fold_staged_copy(store.parent)
+    assert json.loads(store.read_text())["jobs"] == [_definition(K)]
 
 
 def test_local_key_must_match_definition(store):
@@ -977,11 +978,11 @@ def test_local_prevents_database_retirement(live, staged):
         conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, ?, '1')",
                      (K, json.dumps(_definition(K))))
     if staged:
-        assert not rs.fold_staged_copy(live.parent)
+        assert rs.fold_staged_copy(live.parent) and set(_file(live)) == {J, K}
     else:
         with pytest.raises(cj.RuntimeRetireRefused):
             cj.export_runtime_to_json(retire=True)
-    assert rs.db_path(live.parent).exists()
+        assert rs.db_path(live.parent).exists()
 
 
 @pytest.mark.parametrize("edit", [False, True])
@@ -1548,3 +1549,165 @@ def test_mode_0_repairs_a_damaged_file_and_then_folds(live, monkeypatch, definit
         assert {j["id"]: j["enabled"] for j in cj.load_jobs()} == {J: False, K: True}
     assert {jid: j["enabled"] for jid, j in _file(live).items()} == {J: False, K: True}
     assert not _table(live, "job_override") and [r[0] for r in _table(live, "job_local")] == ["gone"]
+
+
+# --- export: refuse or carry the records (D5 C1.4) ---
+
+def _finished(live, monkeypatch):
+    """The scheduler's own cleanup of a one-shot that ran."""
+    done = _definition(K, schedule={"kind": "once"}, repeat={"times": 1, "completed": 1}, enabled=False,
+                       state="completed", last_run_at="2020-01-01T00:00:00Z")
+    _write(live, _definition(J), done)
+    cj.get_due_jobs()
+    assert _table(live, "job_retired")[0][3] == "finished"
+
+
+_unshown = lambda live, monkeypatch: cj.pause_job(J)  # noqa: E731
+_unreadable = lambda live, monkeypatch: _tear_pause(live)  # noqa: E731
+
+
+def _removed(live, monkeypatch):
+    _write(live, _definition(J), _definition(K))
+    _mode(monkeypatch, "both")
+    cj.pause_job(J)
+    cj.remove_job(K)
+
+
+def _cleared(live, monkeypatch):
+    _removed(live, monkeypatch)
+    cj.clear_retired_job(K, by="ace", why="w")
+
+
+def _orphan_override(live, monkeypatch):
+    _write(live, _definition(J), _definition(K))
+    _mode(monkeypatch, "both")
+    cj.pause_job(K)
+    _write(live, _definition(J))
+    live.with_name("jobs.runtime.json").unlink(missing_ok=True)
+
+
+def _other_local_text(live, monkeypatch):
+    _mode(monkeypatch, "both")
+    cj.save_jobs([_definition(J), _definition(K)])
+    _write(live, _definition(J), _definition(K, prompt="from the PR"))
+
+
+@pytest.mark.parametrize("make,retire,drop_orphans", [
+    (_unshown, False, False), (_unshown, True, False), (_unshown, True, True),
+    (_unreadable, False, False), (_unreadable, True, True),
+    (_removed, True, False), (_cleared, True, False), (_orphan_override, True, False),
+    (_other_local_text, True, False), (_other_local_text, True, True)])
+def test_refused_export_changes_nothing(live, monkeypatch, make, retire, drop_orphans):
+    cj.mark_job_run(J, True)
+    make(live, monkeypatch)
+    before = _snapshot(live)
+    assert before[1] and any(before[2])
+    monkeypatch.setattr(cj, "_mirror_after_section", lambda: None)  # what the export itself writes
+    with pytest.raises(cj.RuntimeRetireRefused):
+        cj.export_runtime_to_json(retire=retire, drop_orphans=drop_orphans)
+    assert _snapshot(live) == before
+
+
+@pytest.mark.parametrize("make", [_removed, _orphan_override, _unreadable])
+def test_refused_staged_fold_changes_nothing(live, monkeypatch, make):
+    make(live, monkeypatch)
+    before = _snapshot(live)
+    with pytest.raises(rs.RetiredJobsNotPortable, match=K) if make is _removed else contextlib.nullcontext():
+        assert not rs.fold_staged_copy(live.parent)
+    assert _snapshot(live) == before
+
+
+@pytest.mark.parametrize("mode", ["only", "both", "0"])
+@pytest.mark.parametrize("staged", [True, False])
+def test_finished_retirement_never_blocks_an_export(live, monkeypatch, mode, staged):
+    """225eaa0039e5: every one-shot the scheduler cleans up leaves one. The export takes the job out of a
+    jobs.json that still lists it, or it would run again once the database that hides it is gone."""
+    _finished(live, monkeypatch)
+    _mode(monkeypatch, mode)
+    cj.load_jobs()
+    assert set(_file(live)) == ({J, K} if mode == "only" else {J})
+    if staged:
+        assert rs.fold_staged_copy(live.parent)
+    else:
+        cj.export_runtime_to_json(retire=False)
+        assert [j["id"] for j in cj.load_jobs()] == [J] and _table(live, "job_retired")
+        cj.export_runtime_to_json(retire=True)
+    assert set(_file(live)) == {J} and not rs.db_path(live.parent).exists()
+    _mode(monkeypatch, "0")
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+
+
+def test_export_carries_what_the_file_shows_and_drops_its_records(live, monkeypatch):
+    _mode(monkeypatch, "both")
+    made = cj.create_job(prompt="x", schedule="every 5m", name="m", provider="prov-a", model="model-a")["id"]
+    cj.update_job(made, {"prompt": "y"})
+    cj.pause_job(made, reason="hold")
+    cj.mark_job_run(J, True)
+    want = {j["id"]: j for j in cj.load_jobs()}
+    assert _table(live, "job_local") and _table(live, "job_override")
+    cj.export_runtime_to_json(retire=True)
+    assert not rs.db_path(live.parent).exists()
+    _mode(monkeypatch, "0")
+    got = {j["id"]: j for j in cj.load_jobs()}
+    assert got == {jid: {k: v for k, v in j.items() if k != rs.STALE_KEY} for jid, j in want.items()}
+    assert got[made]["prompt"] == "y" and got[made]["enabled"] is False and got[J]["last_run_at"]
+
+
+@pytest.mark.parametrize("change", ["override", "local", "retired"])
+def test_record_changed_during_the_export_is_kept(live, monkeypatch, change):
+    """0dc0dab89345: another process with a degraded lock and CRON_DEGRADED_LOCK_WRITES=proceed."""
+    _mode(monkeypatch, "both")
+    cj.save_jobs([_definition(J), _definition(K)])
+    cj.pause_job(J)
+    cj.resume_job(J)
+    real = cj._retire_runtime_rows
+
+    def sibling_first(conn, folded):
+        sql, args = {
+            "override": ("UPDATE job_override SET value_json=?", ['{"enabled": false, "state": "paused"}']),
+            "local": ("UPDATE job_local SET definition_json=?", [json.dumps(_definition(K, prompt="sibling"))]),
+            "retired": ("INSERT INTO job_retired(job_id, at) VALUES (?, '1')", [J])}[change]
+        conn.execute(sql, args)
+        return real(conn, folded)
+    monkeypatch.setattr(cj, "_retire_runtime_rows", sibling_first)
+    with pytest.raises(cj.RuntimeRetireRefused, match="changed while exporting"):
+        cj.export_runtime_to_json(retire=True)
+    if change == "local":
+        assert json.loads(_table(live, "job_local")[0][1])["prompt"] == "sibling"
+    else:
+        cj._defs_cache.clear()
+        assert not (cj.get_job(J) or {}).get("enabled")
+
+
+@pytest.mark.parametrize("cleared", [False, True])
+def test_discarded_retirements_do_not_come_back(live, monkeypatch, cleared):
+    """83bf41b6b8de"""
+    _write(live, _definition(J), _definition(K))
+    _mode(monkeypatch, "both")
+    _retire(live, (K, "2026-12-25T10:00:00Z"))
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+    if cleared:
+        cj.clear_retired_job(K, by="ace", why="w")
+    cj.export_runtime_to_json(retire=True, drop_orphans=True)
+    _mode(monkeypatch, "0")
+    assert {j["id"] for j in cj.load_jobs()} == ({J, K} if cleared else {J})
+    assert not _table(live, "job_retired")
+
+
+@pytest.mark.parametrize("make", [_unshown, _removed, _cleared, _finished, _unreadable])
+def test_json_kill_switch_with_records_keeps_every_job_as_it_was(live, monkeypatch, make):
+    make(live, monkeypatch)
+    cj.mark_job_run(J, True)
+    want = {j["id"]: (j["enabled"], j.get("last_run_at")) for j in cj.load_jobs()}
+    _mode(monkeypatch, "0")
+    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
+    for _ in range(3):
+        assert {j["id"]: (j["enabled"], j.get("last_run_at")) for j in cj.load_jobs()} == want
+    if make is _unshown:
+        assert not rs.db_path(live.parent).exists(), "folded, then retired"
+    if make is _removed:  # its retirement stays, and still hides an older copy
+        _write(live, *_file(live).values(), _definition(K))
+        assert set(want) == {j["id"] for j in cj.load_jobs()} == {J}
+    if make in (_removed, _cleared):  # an edit in json mode is not undone by a record left behind
+        cj.resume_job(J)
+        assert cj.get_job(J)["enabled"] is True

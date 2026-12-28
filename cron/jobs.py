@@ -1847,17 +1847,19 @@ def load_jobs() -> list[dict[str, Any]]:
             with _jobs_lock():
                 return load_jobs()
         if _destructive_ok():
-            export_runtime_to_json(keep_orphans=True)
-            if _runtime_db_path().exists():
-                # Only rows with no definition are left (kept, never dropped silently): remember
-                # the db's identity so later loads do not re-fold it, and say so once.
-                _note_kill_switch_orphans_only()
-                _warn_json_mode_with_runtime_db()
-            return load_jobs()  # re-read the folded file
+            with contextlib.suppress(RuntimeRecordsUnshown):  # applied below, as in sqlite mode
+                export_runtime_to_json(keep_orphans=True)
+                if _runtime_db_path().exists():
+                    # Only rows with no definition and retirements are left (never dropped silently):
+                    # remember the db's identity so later loads do not re-fold it, and say so once.
+                    _note_kill_switch_orphans_only()
+                    _warn_json_mode_with_runtime_db()
+                return load_jobs()  # re-read the folded file
+        else:
+            _warn_degraded_fold_once()
         # R1: the fold retires rows, which a degraded lock forbids, so the database stays. R3:
         # json mode is in effect only once the fold has happened; until then this store is read
         # (and written, see _split_store) exactly as in sqlite mode.
-        _warn_degraded_fold_once()
         split = True
     file_jobs, read_stamp = jobs, pre_read_stamp
     if split:
@@ -2526,11 +2528,6 @@ def clear_retired_job(job_id: str, *, by: str, why: str) -> list[str]:
         return cleared
 
 
-def _refuse_export_of_records(conn) -> None:
-    if _rs.has_records(conn):
-        raise RuntimeRetireRefused("cannot export cron definition records")
-
-
 def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Optional[Collection[str]],
                        finished: bool) -> None:
     """``both``/``only`` save (caller holds ``_jobs_lock``): what changed since the load goes to the
@@ -3127,7 +3124,18 @@ def _mirror_after_section() -> None:
         _jobs_lock_state.mirror_flushing = False
 
 
-def _write_definitions_file(defs: list[dict[str, Any]], *,
+@contextlib.contextmanager
+def _no_mirror_flush():
+    """No mirror flush when a ``_jobs_lock`` section inside this block exits."""
+    prior = getattr(_jobs_lock_state, "mirror_flushing", False)
+    _jobs_lock_state.mirror_flushing = True
+    try:
+        yield
+    finally:
+        _jobs_lock_state.mirror_flushing = prior
+
+
+def _write_definitions_file(defs: list[dict[str, Any]], *, removed_ids: Collection[str] = (),
                             authoritative_rows: Optional[dict[str, dict[str, Any]]] = None) -> None:
     """Atomic temp+rename of *defs* as jobs.json. Used by the migration and the export only.
     Prism d925dce7cb01: the caller holds the lock, but a sibling whose lock acquisition timed out
@@ -3141,7 +3149,7 @@ def _write_definitions_file(defs: list[dict[str, Any]], *,
     tmp_path = None
     try:
         for attempt in range(_SAVE_JOBS_MERGE_ATTEMPTS + 1):
-            defs = _merge_unexpected_disk_jobs(defs)
+            defs = _merge_unexpected_disk_jobs(defs, removed_ids=removed_ids)
             if authoritative_rows:
                 # Prism 7b52062e31e5: the shrink-merge reconciles DEFINITIONS against a concurrent
                 # file; runtime comes from the rows, never from a file the merge saw. Re-overlay so
@@ -3152,7 +3160,7 @@ def _write_definitions_file(defs: list[dict[str, Any]], *,
             tmp_path = _stage_jobs_payload(jobs_file, defs)
             # Verify-after-stage, as _save_jobs_unlocked does: a sibling landing during
             # serialization forces another merge round.
-            if attempt < _SAVE_JOBS_MERGE_ATTEMPTS and _unmerged_disk_jobs(defs, None):
+            if attempt < _SAVE_JOBS_MERGE_ATTEMPTS and _unmerged_disk_jobs(defs, removed_ids):
                 _unlink_quiet(tmp_path)
                 tmp_path = None
                 continue
@@ -3189,9 +3197,62 @@ class RuntimeOrphansRefused(RuntimeRetireRefused):
     def __init__(self, ids: list[str]):
         self.ids = ids
         super().__init__(
-            f"{len(ids)} runtime row(s) have no definition in jobs.json ({', '.join(ids)}); "
+            f"{len(ids)} runtime row(s) or override(s) have no definition in jobs.json ({', '.join(ids)}); "
             f"refusing to retire {_rs.DB_NAME} (rows kept). Re-add the definitions, or pass "
             "--drop-orphans to discard them")
+
+
+class RuntimeRecordsUnshown(RuntimeRetireRefused):
+    """``runtime-export`` refused: jobs.json does not show every record of the database."""
+
+    def __init__(self, unreadable: Collection[str]):
+        super().__init__(
+            f"{_rs.DB_NAME} holds changes made through the cron API that jobs.json does not show; refusing to "
+            "export (nothing written). " + (
+                f"Records of job(s) {', '.join(sorted(unreadable))} cannot be read: repair them first" if unreadable
+                else "A load with the records switched off writes them there; export after that"))
+
+
+def _export_snapshot(conn) -> tuple:
+    """``(records, records as stored, rows, ids of unreadable rows, row texts)``, one snapshot: what is parsed AND
+    what retire compares. The unreadable rows are counted (Prism 61ba1c33f294): a row that is not a JSON
+    object has no record to fold into, and dropping the database would delete it unread."""
+    conn.execute("BEGIN")
+    out = (_rs.read_records(conn, isolate=True), _rs.record_rows(conn), *_rs._rows_and_unreadable(conn),
+           _rs.row_texts(conn))
+    conn.execute("COMMIT")
+    return out
+
+
+def _refuse_export_over_records(jobs: list[Any], records: _rs.Records, stored: dict[str, list[tuple]], *, retire: bool,
+                                drop_orphans: bool, keep_orphans: bool) -> Collection[str]:
+    """Raise, before the export writes anything, when jobs.json (*jobs*) does not show the *records* or *retire*
+    would lose one. Returns the finished one-shots jobs.json must no longer list once the database that hides
+    them is gone; they never stop an export."""
+    finished = set() if keep_orphans else records.standing - records.removed  # the kill switch's load takes them out
+    listed = [j for j in jobs if not (isinstance(j, dict) and str(j.get("id")) in finished)]
+    unreadable = records.unreadable | {jid for jid, _ in records.torn}
+    if unreadable or _rs.effective_jobs(listed, records)[1] or (retire and _local_text_differs(listed, records)):
+        raise RuntimeRecordsUnshown(unreadable)
+    removals = [row for row in stored["job_retired"] if row[3] != "finished"]
+    if removals and retire and not (drop_orphans or keep_orphans):
+        raise RuntimeRetireRefused(
+            f"{_rs.DB_NAME} holds {len(removals)} retirement(s) of removed jobs, cleared ones included "
+            f"({', '.join(sorted({row[0] for row in removals}))}); refusing to retire it (nothing written). Pass "
+            "--drop-orphans to discard them")
+    return finished if retire else ()
+
+
+def _local_text_differs(jobs: list[Any], records: _rs.Records) -> bool:
+    """Whether a local definition says something else than jobs.json. The file wins; the mode ``0`` load that
+    drops the local one journals it first (``_show_records``), an export does not."""
+    for job in jobs:
+        jid = str(job.get("id")) if isinstance(job, dict) else ""
+        if jid in records.local:
+            local = _rs._apply_overrides(records.local[jid], records.overrides.get(jid, {}))[0]
+            if {k: v for k, v in local.items() if k != _rs.STALE_KEY} != _rs.strip_runtime(job):
+                return True
+    return False
 
 
 def _retire_runtime_rows(conn, folded: dict[str, str]) -> list[str]:
@@ -3219,7 +3280,11 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
     retires every row that HAS a definition and keeps only the orphan rows in the database.
     *retire* on a degraded jobs lock refuses on EVERY path, *keep_orphans* included (ruling R1;
     load_jobs checks ``_destructive_ok()`` before it calls here). Returns the number of jobs that
-    had a row."""
+    had a row.
+
+    Definition records (``_refuse_export_over_records``): refuses while jobs.json does not show them. *retire*
+    drops those it shows, and refuses over a removed job's retirement unless *drop_orphans* discards it
+    or *keep_orphans* keeps it."""
     with _jobs_lock():
         jobs_file = _current_cron_store().jobs_file
         cron_dir = _current_cron_store().cron_dir
@@ -3248,29 +3313,28 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             _record_load_baseline(jobs)
         _guard_against_test_write_to_live_store(jobs_file)
         _recover_pending_now()  # a generation the file names is part of the rows to export
-        # Count what we could NOT read (Prism 61ba1c33f294): a row that is not a JSON object has
-        # no record to fold into, and dropping the database would delete it unread.
         with _rs.connect(cron_dir) as conn:
-            conn.execute("BEGIN")  # one snapshot: the parsed rows AND the texts retire compares
-            _refuse_export_of_records(conn)
-            rows, unreadable = _rs._rows_and_unreadable(conn)
-            texts = _rs.row_texts(conn)
-            conn.execute("COMMIT")
+            records, stored, rows, unreadable, texts = _export_snapshot(conn)
+        gone = _refuse_export_over_records(jobs, records, stored, retire=retire, drop_orphans=drop_orphans,
+                                           keep_orphans=keep_orphans)
+        jobs = [j for j in jobs if not (isinstance(j, dict) and str(j.get("id")) in gone)]
+        rows = {jid: row for jid, row in rows.items() if jid not in records.standing}
         if unreadable and retire and not keep_orphans:
             raise RuntimeError(
                 f"{len(unreadable)} runtime row(s) in {_rs.DB_NAME} are not readable JSON objects "
                 f"({', '.join(unreadable)}); refusing to retire it (nothing written, rows kept)")
         file_ids = {str(j.get("id")) for j in jobs if isinstance(j, dict)}
-        orphans = sorted(jid for jid in rows if jid not in file_ids)
+        orphans = sorted((rows.keys() | records.overrides.keys()) - records.standing - file_ids)
         if orphans:
             if retire and not (drop_orphans or keep_orphans):
                 raise RuntimeOrphansRefused(orphans)
-            logger.warning("cron runtime-state: %d runtime row(s) have no definition in jobs.json"
+            logger.warning("cron runtime-state: %d runtime row(s) or override(s) have no definition in jobs.json"
                            " (%s); %s", len(orphans), ", ".join(orphans),
                            "dropped with the database" if retire and drop_orphans
                            else "kept in the database")
         # keep_orphans (kill switch, must not raise): unreadable rows are kept like orphans.
-        kept = ([] if drop_orphans else orphans) + unreadable
+        kept = ([] if drop_orphans else orphans) + unreadable + (sorted(records.standing) if keep_orphans else [])
+        stays = bool(kept or (keep_orphans and stored["job_retired"]))
         if unreadable:
             logger.error("cron runtime-state: %d unreadable runtime row(s) kept in %s: %s",
                          len(unreadable), _rs.DB_NAME, ", ".join(unreadable))
@@ -3286,24 +3350,25 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             # Only reachable without retire (retire refused above). The jobs list may predate a
             # sibling's write (the read is outside any cross-process lock): never publish it.
             raise RuntimeExportNotWritten(merged)
-        if applied or not kept:
-            _write_definitions_file(merged, authoritative_rows=rows)
+        if applied or gone or not stays:
+            _write_definitions_file(merged, authoritative_rows=rows, removed_ids=gone)
         changed: list[str] = []
         if retire and _destructive_ok():  # compare-and-delete the folded rows only
             with _runtime_txn() as conn:
-                changed = _retire_runtime_rows(
-                    conn, {j: texts[j] for j in rows if j not in kept and j in texts})
+                changed = _retire_runtime_rows(conn, {j: text for j, text in texts.items() if j not in kept})
+                changed += _rs.delete_records_if_unchanged(
+                    conn, stored, file_ids - records.standing if keep_orphans else None)
         if retire and changed:
             # A sibling wrote these rows after our snapshot: jobs.json carries the older value,
             # so the database (still the source of truth for them) is kept.
-            msg = (f"{len(changed)} runtime row(s) changed while exporting "
+            msg = (f"{len(changed)} runtime row(s) or record(s) changed while exporting "
                    f"({', '.join(changed)}); {_rs.DB_NAME} kept (those rows are newer than "
                    "jobs.json). Re-run the export")
             if keep_orphans:
                 logger.warning("cron runtime-state: %s", msg)
                 return applied
             raise RuntimeRetireRefused(msg)
-        if retire and kept:
+        if retire and stays:
             logger.warning("cron runtime-state: exported runtime fields of %d job(s) back into "
                            "jobs.json; %s kept for %d row(s)", applied, _rs.DB_NAME,
                            len(kept))
@@ -3323,10 +3388,11 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             # and, under R4, a contended one refuses before writing. The txn only gives the check
             # a consistent read.
             with _runtime_txn() as conn:
-                _refuse_export_of_records(conn)
-                left = [r[0] for r in conn.execute("SELECT job_id FROM job_runtime").fetchall()]
+                left = [r[0] for r in conn.execute(
+                    "SELECT job_id FROM job_runtime UNION SELECT job_id FROM job_override"
+                    " UNION SELECT job_id FROM job_local UNION SELECT job_id FROM job_retired").fetchall()]
             if left:
-                msg = (f"{len(left)} runtime row(s) appeared while exporting "
+                msg = (f"{len(left)} runtime row(s) or record(s) appeared while exporting "
                        f"({', '.join(left)}); {_rs.DB_NAME} kept (not folded into jobs.json). "
                        "Re-run the export")
                 if keep_orphans:

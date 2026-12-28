@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 JOBS_NAME = "jobs.json"
 DB_NAME = _rs.DB_NAME
+RETIRED_NAME = _rs.RETIRED_NAME
 CRON_DIR = "cron"
 JOBS_REL = f"{CRON_DIR}/{JOBS_NAME}"
 DB_REL = f"{CRON_DIR}/{DB_NAME}"
@@ -54,6 +55,10 @@ _DB_SIDECARS = ("-wal", "-shm", "-journal")
 # Keys of a jobs.json payload that describe a specific database (pending generation id, mirror
 # seq/epoch). A json-only restore drops them: the database they describe is not restored with it.
 _DB_BOUND_KEYS = ("runtime_gen", _rs.MIRROR_SEQ_KEY, _rs.MIRROR_EPOCH_KEY)
+
+
+_KEPT_HINT = ("clear those retirements (cron.jobs.clear_retired_job), or discard them for good with `hermes "
+              "cron runtime-export --to-json --retire --drop-orphans`")
 
 
 class PairRefused(ValueError):
@@ -78,13 +83,15 @@ def pair_home(parts: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
 
 
 @contextlib.contextmanager
-def lock(home: Path) -> Iterator[None]:
+def lock(home: Path, *, read_only: bool = False) -> Iterator[None]:
     """Hold *home*'s cron jobs lock (cross-process flock + in-process RLock), routed to *home*'s
     store. Refuses (``CronLockDegraded``, nothing done) when the cross-process lock could not be
-    taken (ruling R4): the holder may be mid-write across the two files."""
-    from cron.jobs import CronLockDegraded, _jobs_lock, _write_refused_by_r4, use_cron_store
+    taken (ruling R4): the holder may be mid-write across the two files. *read_only* (a capture):
+    leaving the section does not flush *home*'s mirror, so a copy writes nothing into its source."""
+    from cron.jobs import CronLockDegraded, _jobs_lock, _no_mirror_flush, _write_refused_by_r4, use_cron_store
 
-    with use_cron_store(home), _jobs_lock():
+    quiet = _no_mirror_flush() if read_only else contextlib.nullcontext()
+    with use_cron_store(home), quiet, _jobs_lock():
         if _write_refused_by_r4():
             raise CronLockDegraded(
                 f"the cron jobs lock is degraded (another process holds "
@@ -179,7 +186,7 @@ def capture(home: Path, dest: Path, *, fold: bool = False,
     live = home / CRON_DIR
     if dest.is_dir():
         _discard(dest)  # a staging dir: never leave a pair member from another moment in it
-    with lock(home):
+    with lock(home, read_only=True):
         read_from = _dir_identity(live)
         jobs_src, db_src = live / JOBS_NAME, live / DB_NAME
         # The backup walkers never follow a link; the pair path must not reopen one (Prism
@@ -206,7 +213,12 @@ def capture(home: Path, dest: Path, *, fold: bool = False,
     if identity is not None:
         identity.append(read_from)
     if fold and DB_NAME in written:
-        if not _rs.fold_staged_copy(dest):
+        try:
+            folded = _rs.fold_staged_copy(dest)
+        except _rs.RetiredJobsNotPortable as exc:
+            _discard(dest)
+            raise PairRefused(f"{db_src}: {exc}; nothing captured: {_KEPT_HINT}") from exc
+        if not folded:
             _discard(dest)
             raise PairRefused(f"{db_src} cannot be folded in full into {jobs_src} (a row with "
                               "no definition, or an unreadable row); the database would ship "
@@ -223,7 +235,7 @@ def capture_definitions(home: Path, dest: Path) -> bool:
     home, dest = Path(home), Path(dest)
     if dest.is_dir():
         _discard(dest)
-    with lock(home):
+    with lock(home, read_only=True):
         jobs_src = home / CRON_DIR / JOBS_NAME
         if not _regular_member(jobs_src):
             return False
@@ -457,18 +469,26 @@ def remove(home: Path) -> None:
 def scrub(staged_root: Path, *, what: str = "export") -> None:
     """Export rule (the secret scrubber skips binaries): every staged ``cron/`` dir with a
     ``runtime_state.db`` is folded into its jobs.json (``PairRefused`` when it cannot be folded in
-    full), then every ``runtime_state.db*`` left anywhere in the tree is removed. Symlinks are
+    full), then every ``runtime_state.db*`` left anywhere in the tree is removed. An export also
+    drops each store's ``retired.json``: a retirement does not follow a job. Symlinks are
     never followed (a link is removed, not its target). Only call on a STAGED copy."""
     staged_root = Path(staged_root)
     for dirpath, dirnames, filenames in os.walk(staged_root, followlinks=False):
         here = Path(dirpath)
         if here.name == CRON_DIR and DB_NAME in filenames and not (here / DB_NAME).is_symlink():
-            if not _rs.fold_staged_copy(here):
+            try:
+                folded = _rs.fold_staged_copy(here)
+            except _rs.RetiredJobsNotPortable as exc:
+                raise PairRefused(f"refusing {what}: {here.relative_to(staged_root)}: {exc}; {_KEPT_HINT}") from exc
+            if not folded:
                 raise PairRefused(
                     f"refusing {what}: {here.relative_to(staged_root)} has a {DB_NAME} that "
                     "cannot be folded in full into readable jobs.json definitions (the database "
                     "would ship unscrubbed); repair cron/jobs.json or run `hermes cron "
                     "runtime-export --to-json --retire` first")
+        if what == "export" and pair_home((*here.relative_to(staged_root).parts, JOBS_NAME)) is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(here / RETIRED_NAME)
         for name in filenames + [d for d in dirnames if (here / d).is_symlink()]:
             if name.startswith(DB_NAME):
                 with contextlib.suppress(FileNotFoundError):
