@@ -248,7 +248,7 @@ On `backend: hindsight` (`hindsight_backend.py`):
     cannot be done the whole call is refused and nothing is sent. **Limit:** when the store then refuses or is down, that save is
     gone and the stored copy is not; the reply says both. Only the delete of a whole document removes a captured turn; a forget,
     or the delete of one fact, waits for the turn to be sent.
-  - The hourly cap counts what was changed, once the answer is there, with one ledger line per id. **Limit:** calls that run at
+  - The hourly cap counts what was changed (a save dropped here too), once the answer is there, with one ledger line per id. **Limit:** calls that run at
     the same time can go over it by their number, and an `unconfirmed` one is not counted: it is a rail, not an invariant.
   - A cancelled call is looked at once, right before the request. After that the store decides, and the reply says what it did.
   - **Limit:** no forget, delete or restore is held during a maintenance window or replayed after it: it is refused, run it again.

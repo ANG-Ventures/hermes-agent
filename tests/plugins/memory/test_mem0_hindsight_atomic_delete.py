@@ -374,3 +374,16 @@ def test_nothing_comes_between_the_look_and_the_request(stores, make, monkeypatc
     _on(monkeypatch, hs, lambda body, real: (events.append(body["action"]), real())[1])
     assert _call(p, "memory_delete", memory_id="d")["deleted"] == 1
     assert events == ["inspect", "look", "erase", "ledger"]
+
+
+def test_an_unconfirmed_change_stays_unconfirmed_in_the_ledger_when_a_save_was_dropped(stores, make, monkeypatch, quick):
+    _, hs, home = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    hs.retain({"document_id": "d", "content": OLD})
+    assert p._get_capture_pipeline().enqueue_conclude("d", {"text": NEW})
+    _on(monkeypatch, hs, lambda body, real: (None, {}) if body["action"] in ("hide", "erase") else real())
+    out = _call(p, "memory_delete", memory_id="d")
+    assert "waited on this machine is dropped" in out["error"] and "Not confirmed" in out["error"]
+    line, = _ledger(home)
+    assert (line["outcome"], line["queued_save_dropped"], line["rows"]) == ("unconfirmed", True, 0)
+    assert p._velocity_count("delete") == 0

@@ -631,7 +631,9 @@ class HindsightClient(_DirectRestMem0Client):
     @staticmethod
     def _note(provider, row, success) -> None:
         """One ledger line, once the outcome is known. ``ok`` and ``partial`` (only the save here went) count against the hourly cap."""
-        outcome = "ok" if row["outcome"] == success else "partial" if "queued_save_dropped" in row else row["outcome"]
+        outcome = "ok" if row["outcome"] == success else row["outcome"]
+        if "queued_save_dropped" in row and outcome in ("fail", "skipped", "not_found", "kept_live"):
+            outcome = "partial"
         try:
             provider._ledger_append({**row, "rows": int(outcome in ("ok", "partial")), "outcome": outcome})
         except OSError as e:
