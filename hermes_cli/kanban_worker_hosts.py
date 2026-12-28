@@ -24,6 +24,7 @@ import shlex
 import subprocess
 from typing import Callable, Dict, List, Mapping, MutableMapping, Optional, Tuple
 
+from hermes_cli import kanban_workspaces as _kws
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_worker_pool import PLACED_EVENT, PoolHost, _ssh_argv, identity_args, worker_guarded  # noqa: F401
 from hermes_cli.kanban_workspace_policy import WorkspaceUnavailable
@@ -720,8 +721,18 @@ def carry_path_safe(path: Optional[str]) -> bool:
 
 
 def carried_host(conn, task_id: str, workspace_path: Optional[str]) -> Optional[str]:
-    """The pool host holding this card's carried workspace, or None. The newest carry event counts, and only while
-    the card still points at that workspace (an operator who re-pointed it has moved it on)."""
+    """The pool host holding this card's carried workspace, or None. Records that cannot be read name a host no pool
+    has, so the card waits (``kanban_workspaces.read``)."""
+    if workspace_path is None:
+        return None
+    path = workspace_path
+    return _kws.read(conn, task_id, "carried_host", old=lambda: carried_host_by_event(conn, task_id, path),
+                     new=lambda: _kws.carried_to(conn, task_id, path), unreadable=_kws.UNREADABLE_HOST)
+
+
+def carried_host_by_event(conn, task_id: str, workspace_path: Optional[str]) -> Optional[str]:
+    """The newest carry event counts, and only while the card still points at that workspace (an operator who
+    re-pointed it has moved it on)."""
     row = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind=? ORDER BY id DESC LIMIT 1",
                        (task_id, CARRIED_EVENT)).fetchone()
     if row is None:
@@ -740,11 +751,13 @@ def carried_host(conn, task_id: str, workspace_path: Optional[str]) -> Optional[
 
 
 def carried_ids(conn, task_ids) -> set:
-    """The subset of ``task_ids`` with any carry event (one query; :func:`carried_host` decides custody)."""
+    """The ``task_ids`` that may have been carried (one query; :func:`carried_host` decides custody)."""
     ids = [t for t in task_ids if t]
     if not ids:
         return set()
     marks = ",".join("?" * len(ids))
+    if _kws.record_switch.mode(_kws.NAME) == "on":
+        return set(ids)   # an event that is gone must not hide a row
     return {r[0] for r in conn.execute(f"SELECT DISTINCT task_id FROM task_events WHERE kind=? AND task_id IN ({marks})",
                                        (CARRIED_EVENT, *ids))}
 
@@ -758,6 +771,12 @@ def carry_path_shared(conn, task_id: str, workspace_path: Optional[str]) -> bool
     if conn.execute("SELECT 1 FROM tasks WHERE id<>? AND workspace_path=? LIMIT 1",
                     (task_id, workspace_path)).fetchone():
         return True
+    path = workspace_path
+    return _kws.read(conn, task_id, "carry_path_shared", old=lambda: carried_by_another_event(conn, task_id, path),
+                     new=lambda: _kws.carried_by_another(conn, task_id, path), unreadable=True)
+
+
+def carried_by_another_event(conn, task_id: str, workspace_path: str) -> bool:
     needle = json.dumps(workspace_path)
     for (payload,) in conn.execute("SELECT payload FROM task_events WHERE kind=? AND task_id<>? AND instr(payload, ?) > 0",
                                    (CARRIED_EVENT, task_id, needle)):

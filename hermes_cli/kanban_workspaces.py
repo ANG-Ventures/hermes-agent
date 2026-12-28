@@ -1,0 +1,490 @@
+"""``workspaces``: one row per card directory on one host (ontology D3, slice D3-05; switch ``records.workspaces``).
+
+:func:`place`, :func:`move`, :func:`set_state` and :func:`current` are the store. The board's writers call the moments
+below them, each before it changes the board: :func:`placed`, :func:`carrying`, :func:`carried`, :func:`dropped`,
+:func:`transferred`, :func:`held`. The readers of custody (``kanban_worker_hosts.carried_host`` and its neighbours) ask
+through :func:`read`.
+
+* A row says where files should be. Only a probe proves that they are there: no row allows a delete.
+* A row is carried when its ``source_id`` row is on another host.
+* ``holder_run_id`` is the last run that worked in the directory. None: no run is known to have.
+* A card with a row of its own has all of them: the first writer that meets a card without one first writes what the
+  events say (:func:`replay`, :func:`_seed`). Time spent in ``off`` breaks that, so run ``backfill`` after it.
+* No row means "none recorded": a card from before the switch, or a board rebuilt from Linear (rows are local to one
+  machine). The readers then use the events, which are still written.
+* A table that cannot be read holds the workspace: every reader gives the answer that keeps the files.
+
+``python -m hermes_cli.kanban_workspaces backfill|compare [--board SLUG]`` works on the open cards.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import logging
+import secrets
+import sqlite3
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterator, Optional
+
+from hermes_cli import kanban_records as rec
+from hermes_cli import record_switch
+
+NAME = "workspaces"
+STUDIO = "studio"
+NOT_RECORDED: Any = object()
+UNREADABLE_HOST = "workspace-record-unreadable"   # no pool host has this name: a card bound to it waits
+_HERE = "state NOT IN ('moved','gone')"
+_CARRIED = "source_id IN (SELECT s.id FROM workspaces s WHERE s.host <> workspaces.host)"
+_BROKEN_CHAIN = "its --continues chain names no transfer"
+_SAID_MAX = 4096
+
+_log = logging.getLogger(__name__)
+_SAID: dict[tuple, str] = {}   # (board file, key, field) -> what was last logged: the readers run on every tick
+
+
+@dataclass(frozen=True)
+class Workspace:
+    id: str
+    owner_task_id: str
+    host: str
+    path: str
+    kind: str
+    state: str
+    holder_run_id: Optional[int]
+    source_id: Optional[str]
+    created_at: int
+    updated_at: int
+
+
+# --- store ----------------------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def _txn(conn: sqlite3.Connection) -> Iterator[None]:
+    from hermes_cli.kanban_db_connect import write_txn
+
+    with write_txn(conn, allow_nested=True):
+        yield
+
+
+def _key(path: str) -> str:
+    """The spelling ``resolve_workspace`` persists."""
+    return str(Path(path).expanduser())
+
+
+def _select(conn: sqlite3.Connection, tail: str, args: tuple) -> list[Workspace]:
+    try:
+        cur = conn.execute(f"SELECT * FROM workspaces {tail}", args)
+        names = [c[0] for c in cur.description]
+        return [Workspace(**dict(zip(names, row))) for row in cur]
+    except sqlite3.Error as exc:
+        raise rec.RecordsUnreadable(f"kanban records: {NAME}: {exc}") from exc
+
+
+def _insert(conn: sqlite3.Connection, **row: Any) -> str:
+    now = int(time.time())
+    row = {"id": "ws_" + secrets.token_hex(6), **row, "created_at": now, "updated_at": now}
+    conn.execute(f"INSERT INTO workspaces ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+    return row["id"]
+
+
+def _at(conn: sqlite3.Connection, host: str, path: str) -> Optional[Workspace]:
+    return next(iter(_select(conn, f"WHERE host = ? AND path = ? AND {_HERE}", (host.lower(), _key(path)))), None)
+
+
+def place(conn: sqlite3.Connection, *, task_id: str, host: str, path: str, kind: str,
+          run_id: Optional[int] = None) -> str:
+    """The id of the directory at ``host:path``. A second card placed in a shared directory gets the same row, and the
+    first card stays its owner. ``run_id`` makes it live and names the holder."""
+    with _txn(conn):
+        have = _at(conn, host, path)
+        if have is None:
+            return _insert(conn, owner_task_id=task_id, host=host.lower(), path=_key(path), kind=kind,
+                           state="placeholder" if run_id is None else "live", holder_run_id=run_id)
+        if run_id is not None:
+            set_state(conn, have.id, "live", holder_run_id=run_id)
+        return have.id
+
+
+def move(conn: sqlite3.Connection, workspace_id: str, *, host: str, path: str) -> str:
+    """The files are now at ``host:path``: a new row, and the old one becomes ``moved``. One of two callers that move
+    the same workspace gets ``LookupError``; ``sqlite3.IntegrityError`` when another workspace is already there."""
+    return _move(conn, workspace_id, host=host, path=path)
+
+
+def _move(conn: sqlite3.Connection, workspace_id: str, *, host: str, path: str, owner: Optional[str] = None,
+          run_id: Optional[int] = None) -> str:
+    with _txn(conn):
+        if not set_state(conn, workspace_id, "moved"):   # the compare-and-set: only a present row can move
+            raise LookupError(f"no present workspace {workspace_id}")
+        old = _select(conn, "WHERE id = ?", (workspace_id,))[0]
+        return _insert(conn, owner_task_id=owner or old.owner_task_id, host=host.lower(), path=_key(path),
+                       kind=old.kind, state="live", holder_run_id=run_id or old.holder_run_id, source_id=workspace_id)
+
+
+def set_state(conn: sqlite3.Connection, workspace_id: str, state: str, *, holder_run_id: Optional[int] = None) -> bool:
+    """False: no present row (one that is ``moved`` or ``gone`` stays so). Without ``holder_run_id`` the last holder
+    is kept."""
+    return conn.execute(f"UPDATE workspaces SET state = ?, holder_run_id = COALESCE(?, holder_run_id), updated_at = ? "
+                        f"WHERE id = ? AND {_HERE}",
+                        (state, holder_run_id, int(time.time()), workspace_id)).rowcount == 1
+
+
+def _chain(conn: sqlite3.Connection, task_id: str) -> list[tuple[str, Optional[str]]]:
+    """``(card, workspace_path)`` of the card, then along ``workspace_of`` to the card that owns the directory."""
+    out: list[tuple[str, Optional[str]]] = []
+    nxt: Optional[str] = task_id
+    while nxt and nxt not in [t for t, _ in out]:
+        row = conn.execute("SELECT workspace_of, workspace_path FROM tasks WHERE id = ?", (nxt,)).fetchone()
+        if row is None:
+            break
+        out.append((nxt, row[1]))
+        nxt = row[0]
+    return out
+
+
+def current(conn: sqlite3.Connection, task_id: str) -> Optional[Workspace]:
+    """The directory the card works in, its own or the one it borrows by ``tasks.workspace_of``. Where its path has a
+    row on more than one host: the host of its last run, else the newest holder."""
+    chain = _chain(conn, task_id)
+    path = next((p for _, p in chain if p), None)
+    if path is None:
+        return None
+    from hermes_cli.kanban_placement_reasons import RUN_HOST_SQL
+
+    last = conn.execute(f"SELECT LOWER({RUN_HOST_SQL}) FROM task_runs r WHERE r.task_id = ? AND {RUN_HOST_SQL} "
+                        "IS NOT NULL ORDER BY r.id DESC LIMIT 1", (task_id,)).fetchone()
+    cards = [t for t, _ in chain]
+    found = _select(conn, f"WHERE path = ? AND {_HERE} ORDER BY host IS ? DESC, "
+                          f"owner_task_id IN ({', '.join('?' * len(cards))}) DESC, "
+                          "COALESCE(holder_run_id, 0) DESC, rowid DESC LIMIT 1",
+                    (_key(path), last[0] if last else None, *cards))
+    return found[0] if found else None
+
+
+def _own(conn: sqlite3.Connection, task_id: str) -> list[Workspace]:
+    return _select(conn, "WHERE owner_task_id = ? ORDER BY rowid", (task_id,))
+
+
+# --- what the events say --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Replay:
+    """Where a card's files are, from the board as it is without this table."""
+    task_id: str
+    path: Optional[str]
+    kind: str
+    studio_run: Optional[int]    # a run that worked at ``path`` on the Studio
+    pool: Optional[str]          # ``tasks.origin_host``
+    pool_run: Optional[int]
+    carried: Optional[str]
+    unplaced: str                # why no row can be written; "" = one can
+
+
+def replay(conn: sqlite3.Connection, task_id: str) -> Replay:
+    from hermes_cli import kanban_continuation as kcont
+    from hermes_cli.kanban_worker_hosts import carried_host_by_event
+
+    row = conn.execute("SELECT workspace_path, workspace_kind, origin_host FROM tasks WHERE id = ?",
+                       (task_id,)).fetchone() or (None, None, None)
+    path, kind, origin = row[0], row[1] or "scratch", (row[2] or "").lower()
+    pool = origin if origin and origin != STUDIO else None
+    studio_run = kcont.studio_run_by_event(conn, task_id)
+    carried = carried_host_by_event(conn, task_id, path)
+    pool_run = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND LOWER(host) = ?",
+                            (task_id, pool)).fetchone()[0]
+    why = ""
+    if not path:
+        why = "no workspace path"
+    elif studio_run == kcont.UNPLACED_CHAIN:
+        why = _BROKEN_CHAIN
+    elif not (studio_run or pool or carried):
+        why = "no run and no origin host at this path"
+    return Replay(task_id, path, kind, studio_run or None, pool, pool_run, carried, why)
+
+
+def _seed(conn: sqlite3.Connection, seen: Replay) -> bool:
+    """Write the rows of a card that has none. False: it cannot be placed."""
+    if seen.unplaced or not seen.path:
+        return False
+    at = {"task_id": seen.task_id, "path": seen.path, "kind": seen.kind}
+    if seen.studio_run or seen.carried:
+        place(conn, host=STUDIO, run_id=seen.studio_run, **at)
+    if seen.carried:
+        _carry(conn, seen.task_id, seen.carried, seen.path, seen.kind, None)
+    if seen.pool:
+        place(conn, host=seen.pool, run_id=seen.pool_run, **at)
+    return True
+
+
+def _carry(conn: sqlite3.Connection, owner: str, host: str, path: str, kind: str, run_id: Optional[int]) -> None:
+    there = _at(conn, host, path)
+    if there is not None and _carried_to(conn, owner, path) == there.host:
+        set_state(conn, there.id, "live", holder_run_id=run_id)
+        return
+    source = place(conn, task_id=owner, host=STUDIO, path=path, kind=kind)
+    if there is not None:   # an earlier run left a directory there: the carry was merged over it
+        set_state(conn, there.id, "moved")
+    _move(conn, source, host=host, path=path, owner=owner, run_id=run_id)
+
+
+# --- the writers' moments -------------------------------------------------------------------------
+
+def _record(conn: sqlite3.Connection, task_id: str, rows: Callable[[str], object]) -> None:
+    """Run ``rows(owner)`` under the switch, once the owner of the card's directory has the rows the events give it.
+    Called before the board changes: the events are read now, and in ``shadow`` the rows follow the commit."""
+    if record_switch.mode(NAME) == "off":
+        return
+
+    def before() -> Replay:
+        chain = _chain(conn, task_id)
+        owner = chain[-1][0] if chain and chain[-1][1] == chain[0][1] else task_id   # an owner that moved on: not its
+        return replay(conn, owner)
+    seen = rec.prepare(NAME, before)
+    if seen is None:
+        return
+
+    def write() -> None:
+        if not _own(conn, seen.task_id) and not _seed(conn, seen) and seen.unplaced == _BROKEN_CHAIN:
+            return   # a row would say that no run worked here on the Studio; the events cannot rule that out
+        rows(seen.task_id)
+    rec.write(conn, NAME, write)
+
+
+def _where(conn: sqlite3.Connection, task_id: str) -> tuple[Optional[str], str]:
+    row = conn.execute("SELECT workspace_path, workspace_kind FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return (row[0], row[1] or "scratch") if row else (None, "scratch")
+
+
+def placed(conn: sqlite3.Connection, task_id: str, run_id: int, host: Optional[str]) -> None:
+    """A run is about to start in the card's directory on ``host`` (None: the Studio)."""
+    path, kind = _where(conn, task_id)
+    if path:
+        _record(conn, task_id, lambda owner: place(conn, task_id=owner, host=host or STUDIO, path=path, kind=kind,
+                                                   run_id=run_id))
+
+
+def carrying(conn: sqlite3.Connection, task_id: str, path: str, *, ended: bool = False) -> None:
+    """The Studio's copy is being copied to a pool host; ``ended``: that copy was given up."""
+    kind = _where(conn, task_id)[1]
+
+    def rows(owner: str) -> None:
+        source = _at(conn, STUDIO, path)
+        if ended:
+            if source is not None and source.state == "carrying":
+                set_state(conn, source.id, "live" if source.holder_run_id else "placeholder")
+            return
+        set_state(conn, place(conn, task_id=owner, host=STUDIO, path=path, kind=kind), "carrying")
+    _record(conn, task_id, rows)
+
+
+def carried(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], host: str, path: str) -> None:
+    """The copy on ``host`` is the card's workspace from now on."""
+    kind = _where(conn, task_id)[1]
+    _record(conn, task_id, lambda owner: _carry(conn, owner, host, path, kind, run_id))
+
+
+def dropped(conn: sqlite3.Connection, task_id: str, host: str, fresh: Optional[str]) -> None:
+    """The card starts again in ``fresh``; its files stay behind, on ``host``, and keep their row."""
+    path, kind = _where(conn, task_id)
+    if not path or not fresh:
+        return
+
+    def rows(owner: str) -> None:
+        place(conn, task_id=owner, host=host, path=path, kind=kind)
+        for w in _own(conn, task_id):
+            if w.path == _key(path):
+                set_state(conn, w.id, "held")
+        place(conn, task_id=task_id, host=STUDIO, path=fresh, kind=kind)
+    _record(conn, task_id, rows)
+
+
+def transferred(conn: sqlite3.Connection, parent_id: str, child_id: str, fresh: str) -> None:
+    """``child_id`` takes over the directory of ``parent_id``, which starts again in ``fresh``."""
+    path, kind = _where(conn, parent_id)
+
+    def rows(_owner: str) -> None:
+        for w in _own(conn, parent_id):
+            if path and w.path == _key(path) and w.state not in ("moved", "gone"):
+                _move(conn, w.id, host=w.host, path=w.path, owner=child_id)
+        place(conn, task_id=parent_id, host=STUDIO, path=fresh, kind=kind)
+    _record(conn, parent_id, rows)
+
+
+def held(conn: sqlite3.Connection, task_id: str) -> None:
+    """A delete of the card's directory was refused."""
+    path, kind = _where(conn, task_id)
+    if not path:
+        return
+    last = conn.execute("SELECT host FROM task_runs WHERE task_id = ? AND host IS NOT NULL ORDER BY id DESC LIMIT 1",
+                        (task_id,)).fetchone()
+
+    def rows(owner: str) -> None:
+        now = current(conn, task_id)
+        set_state(conn, now.id if now else place(conn, task_id=owner, host=last[0] if last else STUDIO, path=path,
+                                                 kind=kind), "held")
+    _record(conn, task_id, rows)
+
+
+# --- read -----------------------------------------------------------------------------------------
+
+def _carried_to(conn: sqlite3.Connection, task_id: str, path: str) -> Optional[str]:
+    found = _select(conn, f"WHERE owner_task_id = ? AND path = ? AND {_HERE} AND {_CARRIED} "
+                          "ORDER BY rowid DESC LIMIT 1", (task_id, _key(path)))
+    return found[0].host if found else None
+
+
+def carried_to(conn: sqlite3.Connection, task_id: str, path: str) -> Any:
+    """The pool host the card's directory at ``path`` was carried to, None, or :data:`NOT_RECORDED`."""
+    return _carried_to(conn, task_id, path) or (None if _own(conn, task_id) else NOT_RECORDED)
+
+
+def carried_by_another(conn: sqlite3.Connection, task_id: str, path: str) -> Any:
+    """True when another card carried the directory at ``path``, whatever became of it since; else
+    :data:`NOT_RECORDED`, because a closed card may have no row."""
+    others = _select(conn, f"WHERE path = ? AND owner_task_id <> ? AND {_CARRIED} LIMIT 1", (_key(path), task_id))
+    return True if others else NOT_RECORDED
+
+
+def ran_on_studio(conn: sqlite3.Connection, task_id: str) -> Any:
+    """Whether a run is known to have worked in the card's current directory on the Studio."""
+    path = _where(conn, task_id)[0]
+    if path and _select(conn, "WHERE host = ? AND path = ? AND holder_run_id IS NOT NULL LIMIT 1", (STUDIO, _key(path))):
+        return True
+    return False if _own(conn, task_id) else NOT_RECORDED
+
+
+def _say(conn: sqlite3.Connection, key: str, field: str, text: str) -> None:
+    from hermes_cli.kanban_db_connect import _main_db_file
+
+    at = (_main_db_file(conn), key, field)
+    if _SAID.get(at) != text:
+        if len(_SAID) >= _SAID_MAX:
+            _SAID.clear()
+        _SAID[at] = text
+        _log.warning("%s", text)
+
+
+def read(conn: sqlite3.Connection, task_id: str, field: str, *, old: Callable[[], Any], new: Callable[[], Any],
+         unreadable: Any) -> Any:
+    """``old()``, today's answer, or in ``on`` the rows' answer ``new()`` where there is one. ``unreadable`` is the
+    answer that keeps the files, for when the table cannot be read. ``shadow`` compares, after the caller's commit."""
+    mode = record_switch.mode(NAME)
+    if mode == "on":
+        try:
+            found = new()
+        except rec.RecordsUnreadable as exc:
+            _say(conn, task_id, field, f"kanban records: {NAME} of {task_id} unreadable, its workspace is held ({exc})")
+            return unreadable
+        return old() if found is NOT_RECORDED else found
+    answer = old()
+    if mode == "shadow":
+        from hermes_cli.kanban_db_connect import on_commit
+
+        def compare() -> None:
+            try:
+                found = new()
+            except rec.RecordsUnreadable as exc:
+                _say(conn, "", "", f"kanban records: {NAME} not compared ({exc})")
+                return
+            if found is not NOT_RECORDED and found != answer:
+                _say(conn, task_id, field, f"record_mismatch name={NAME} key={task_id} field={field} "
+                                           f"old={answer!r} new={found!r}")
+        on_commit(conn, compare)
+    return answer
+
+
+# --- backfill and compare -------------------------------------------------------------------------
+
+def differences(conn: sqlite3.Connection, task_id: str) -> list[tuple[str, Any, Any]]:
+    """``(reader, the events' answer, the rows' answer)`` of every reader that would answer differently in ``on``."""
+    from hermes_cli import kanban_continuation as kcont
+    from hermes_cli import kanban_db_workspace as kbw
+    from hermes_cli import kanban_worker_hosts as kwh
+
+    path = _where(conn, task_id)[0]
+    pairs = [("bind_host", kbw.bind_host_by_event(conn, task_id), kbw.bind_host_by_run(conn, task_id))]
+    if path:
+        pairs += [("carried_host", kwh.carried_host_by_event(conn, task_id, path), carried_to(conn, task_id, path)),
+                  ("carry_path_shared", kwh.carried_by_another_event(conn, task_id, path),
+                   carried_by_another(conn, task_id, path)),
+                  ("ran_on_studio", kcont.studio_run_by_event(conn, task_id) is not None,
+                   ran_on_studio(conn, task_id))]
+    return [p for p in pairs if p[2] is not NOT_RECORDED and p[1] != p[2]]
+
+
+def _cards(conn: sqlite3.Connection) -> list[str]:
+    """The open cards, and closed ones that have rows: one of those can be opened again."""
+    return [r[0] for r in conn.execute(
+        "SELECT id FROM tasks WHERE status NOT IN ('done','archived') "
+        "UNION SELECT owner_task_id FROM workspaces ORDER BY 1")]
+
+
+def backfill(conn: sqlite3.Connection, *, apply: bool) -> dict[str, list[str]]:
+    """Give each open card without rows the rows its events describe, and replace rows that disagree with them (left by
+    a time in ``off``). Safe to repeat. One short transaction per card."""
+    out: dict[str, list[str]] = {"written": [], "replaced": [], "kept": [], "unplaced": []}
+    for task_id in _cards(conn):
+        with _txn(conn) if apply else contextlib.nullcontext():
+            seen, own = replay(conn, task_id), _own(conn, task_id)
+            stale = [d for d in differences(conn, task_id) if d[0] in ("carried_host", "ran_on_studio")] if own else []
+            if own and not stale:
+                out["kept"].append(task_id)
+                continue
+            line = (f"{task_id} path={seen.path} studio_run={seen.studio_run} pool={seen.pool} carried={seen.carried}"
+                    + (f" why={seen.unplaced}" if seen.unplaced else "") + (f" stale={stale}" if stale else ""))
+            if apply and stale:
+                conn.execute("DELETE FROM workspaces WHERE owner_task_id = ?", (task_id,))
+            if apply:
+                _seed(conn, seen)
+            out["unplaced" if seen.unplaced else "replaced" if stale else "written"].append(line)
+    return out
+
+
+def _hosts_disagree(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """The card's two host fields, when they differ, with the row that settles it."""
+    origin, last = conn.execute(
+        "SELECT LOWER(origin_host), (SELECT LOWER(host) FROM task_runs WHERE task_id = t.id AND host IS NOT NULL "
+        "ORDER BY id DESC LIMIT 1) FROM tasks t WHERE id = ?", (task_id,)).fetchone() or (None, None)
+    if last is None or origin == (None if last == STUDIO else last):
+        return None
+    now = current(conn, task_id)
+    return f"{task_id} origin_host={origin} last_run_host={last} row={f'{now.host}:{now.path}' if now else None}"
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    from hermes_cli import kanban_db as kb
+
+    p = argparse.ArgumentParser(prog="python -m hermes_cli.kanban_workspaces")
+    p.add_argument("verb", choices=("backfill", "compare"))
+    p.add_argument("--board", default=None)
+    p.add_argument("--apply", action="store_true", help="backfill: write the rows (without it: print them)")
+    args = p.parse_args(argv)
+    if args.apply and record_switch.mode(NAME) == "off":
+        print(f"records.{NAME} is off: set it to 'shadow' first, or what happens after the backfill is not recorded",
+              file=sys.stderr)
+        return 2
+    with contextlib.closing(kb.connect(board=args.board, readonly=not args.apply)) as conn:
+        if args.verb == "backfill":
+            done = backfill(conn, apply=args.apply)
+            for kind in ("written", "replaced", "unplaced"):
+                for line in done[kind]:
+                    print(f"{kind}: {line}")
+            print(("" if args.apply else "dry run: ") + " ".join(f"{k}={len(v)}" for k, v in done.items()))
+            return 0
+        cards = _cards(conn)
+        found = [(t, *d) for t in cards for d in differences(conn, t)]
+        for task_id, field, old, new in found:
+            print(f"differs: {task_id} {field} old={old!r} new={new!r}")
+        split = [line for t in cards if (line := _hosts_disagree(conn, t))]
+        for line in split:
+            print(f"hosts disagree: {line}")
+        bare = sum(not _own(conn, t) for t in cards)
+        print(f"cards={len(cards)} without_a_row={bare} differences={len(found)} hosts_disagree={len(split)}")
+        return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

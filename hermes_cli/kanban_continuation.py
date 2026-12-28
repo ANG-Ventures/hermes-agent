@@ -9,7 +9,10 @@ import json
 import time
 from typing import Optional
 
+from hermes_cli import kanban_workspaces as _kws
+
 STUDIO = "studio"
+UNPLACED_CHAIN = 0   # no run has this id
 MODES = frozenset({"off", "warn", "enforce"})
 
 
@@ -63,6 +66,7 @@ def record_placement(conn, task_id: str, run_id: int, host: Optional[str]) -> bo
         ).fetchone()
         if row is None:
             return False
+        _kws.placed(conn, task_id, run_id, host)
         conn.execute("UPDATE task_runs SET host=? WHERE id=?", (host or STUDIO, run_id))
         if host:
             conn.execute("UPDATE tasks SET origin_host=? WHERE id=?", (host, task_id))
@@ -236,7 +240,14 @@ def remote_run_host(conn, task_id: str) -> Optional[str]:
 
 
 def _ran_on_studio_at_current_path(conn, task_id: str) -> bool:
-    """True when any card that held the current path ran on the Studio while holding it.
+    """True when any card that held the current path ran on the Studio while holding it, or when that cannot be read."""
+    return _kws.read(conn, task_id, "ran_on_studio", old=lambda: studio_run_by_event(conn, task_id) is not None,
+                     new=lambda: _kws.ran_on_studio(conn, task_id), unreadable=True)
+
+
+def studio_run_by_event(conn, task_id: str) -> Optional[int]:
+    """The newest run on the Studio of a card that held the current path while it ran, None when there is none,
+    :data:`UNPLACED_CHAIN` when the chain cannot be placed.
 
     The path is held from the card's latest ``origin_dropped`` or outgoing
     ``workspace_transferred`` (both leave the card on a fresh path) to now,
@@ -258,7 +269,7 @@ def _ran_on_studio_at_current_path(conn, task_id: str) -> bool:
             (card, upper[0] if upper else 2**62),
         ).fetchone()
         for run_id, started in conn.execute(
-            "SELECT id, COALESCE(started_at, 0) FROM task_runs WHERE task_id=? AND LOWER(host)=?",
+            "SELECT id, COALESCE(started_at, 0) FROM task_runs WHERE task_id=? AND LOWER(host)=? ORDER BY id DESC",
             (card, STUDIO),
         ).fetchall():
             first = conn.execute(
@@ -267,9 +278,9 @@ def _ran_on_studio_at_current_path(conn, task_id: str) -> bool:
             after = lower is None or (first > lower[0] if first is not None else started >= lower[1])
             before = upper is None or (first < upper[0] if first is not None else started <= upper[1])
             if after and before:
-                return True
+                return run_id
         if lower is not None:
-            return False  # the path began at that drop/transfer; earlier holders used another dir
+            return None  # the path began at that drop/transfer; earlier holders used another dir
         cont = conn.execute(
             "SELECT payload FROM task_events WHERE task_id=? AND kind='continues' ORDER BY id DESC LIMIT 1",
             (card,),
@@ -279,16 +290,16 @@ def _ran_on_studio_at_current_path(conn, task_id: str) -> bool:
         except (TypeError, ValueError, AttributeError):
             parent = None
         if not parent:
-            return False
+            return None
         upper = conn.execute(
             "SELECT id, created_at FROM task_events WHERE task_id=? AND kind='workspace_transferred'"
             " AND json_extract(payload, '$.to')=? ORDER BY id DESC LIMIT 1",
             (parent, card),
         ).fetchone()
         if upper is None:
-            return True  # a chain we cannot place: keep the refusal
+            return UNPLACED_CHAIN  # keep the refusal
         card = parent
-    return False
+    return None
 
 
 def restore_remote_placeholder(conn, task) -> Optional[str]:
@@ -357,6 +368,8 @@ def transfer_workspace(conn, parent_id: str, child_id: str) -> None:
         raise ValueError(f"cannot transfer live workspace from {parent_id}")
     if not parent["workspace_path"]:
         raise ValueError(f"{parent_id} has no workspace to transfer")
+    source_fresh = _fresh_path(parent["workspace_path"], f"after-{child_id}")
+    _kws.transferred(conn, parent_id, child_id, source_fresh)
     conn.execute(
         "UPDATE tasks SET workspace_path=?,workspace_kind=?,branch_name=?,origin_host=? WHERE id=?",
         (parent["workspace_path"], parent["workspace_kind"], parent["branch_name"], parent["origin_host"], child_id),
@@ -364,7 +377,6 @@ def transfer_workspace(conn, parent_id: str, child_id: str) -> None:
     # The source keeps running (it may be ready/blocked/review), so it gets a
     # fresh path, no branch and no origin: it can never re-resolve to the
     # directory it just gave away, nor wait on state it no longer owns.
-    source_fresh = _fresh_path(parent["workspace_path"], f"after-{child_id}")
     _materialize_fresh(conn, source_fresh)
     conn.execute("UPDATE tasks SET workspace_path=?,branch_name=NULL,origin_host=NULL WHERE id=?",
                  (source_fresh, parent_id))
@@ -464,6 +476,7 @@ def drop_origin(conn, task_id: str, *, actor: str, files: list) -> bool:
         fresh = _fresh_path(path, f"fresh-{int(time.time())}") if path else None
         if fresh:
             _materialize_fresh(conn, fresh)
+        _kws.dropped(conn, task_id, host, fresh)
         conn.execute('UPDATE tasks SET origin_host=NULL,workspace_path=? WHERE id=?', (fresh, task_id))
         kb._append_event(conn, task_id, 'origin_dropped', {'by': actor, 'host': host})
         kb.add_comment(conn, task_id, actor, f'origin {host} dropped; next run uses {fresh}; '

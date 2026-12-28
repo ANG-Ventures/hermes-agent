@@ -1,0 +1,338 @@
+"""``workspaces`` (ontology D3, slice D3-05): which host holds a card's directory, as a row and not as an event replay."""
+from __future__ import annotations
+
+import sqlite3
+import threading
+
+import pytest
+
+from tests.hermes_cli import kanban_records_board as rec
+from tests.hermes_cli import test_kanban_linear_transport as wire
+from hermes_cli import kanban_carry_background as kcb
+from hermes_cli import kanban_continuation as kcont
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_capture as cap
+from hermes_cli import kanban_db_workspace as kbw
+from hermes_cli import kanban_linear_in as lin
+from hermes_cli import kanban_linear_intake as intake
+from hermes_cli import kanban_linear_out as lo
+from hermes_cli import kanban_records as kr
+from hermes_cli import kanban_survivor as ks
+from hermes_cli import kanban_worker_hosts as kwh
+from hermes_cli import kanban_workspaces as kws
+
+POOL, OTHER = "pool-a", "pool-b"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    home = rec.isolate(tmp_path, monkeypatch)
+    kws._SAID.clear()
+    kb.init_db()
+    return home
+
+
+@pytest.fixture
+def conn(home):
+    with kb.connect_closing() as c:
+        yield c
+
+
+def _card(conn, tmp_path, name="alpha"):
+    tid = kb.create_task(conn, title=f"{name} card", body="synthetic fixture note", assignee="worker")
+    path = str(tmp_path / name)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (path, tid))
+    return tid, path
+
+
+def _run(conn, tid, host):
+    """One run on ``host`` (None: the Studio), from its claim to its end, with the events a real one leaves."""
+    assert kb.claim_task(conn, tid)
+    run_id = kb.get_task(conn, tid).current_run_id
+    assert kcont.record_placement(conn, tid, run_id, host)
+    with kb.write_txn(conn):
+        if host:
+            kb._append_event(conn, tid, "worker_allocated", {"host": host}, run_id=run_id)
+        kb._append_event(conn, tid, "spawned", {"pid": 1}, run_id=run_id)
+        kb._end_run(conn, tid, status="blocked", outcome="blocked")
+        conn.execute("UPDATE tasks SET status = 'ready', claim_lock = NULL, claim_expires = NULL WHERE id = ?", (tid,))
+    return run_id
+
+
+def _carry(conn, tid, path, host=POOL):
+    with kb.write_txn(conn):
+        kws.carried(conn, tid, None, host, path)
+        kb._append_event(conn, tid, kwh.CARRIED_EVENT, {"host": host, "workspace": path, "path": path})
+
+
+def _rows(conn, tid):
+    return [(w.host, w.path, w.state) for w in kws._own(conn, tid)]
+
+
+def _mismatches(caplog):
+    return [r.getMessage() for r in caplog.records if "record_mismatch" in r.getMessage()]
+
+
+def _forget(conn, *kinds):
+    with kb.write_txn(conn):
+        conn.execute(f"DELETE FROM task_events WHERE kind IN ({', '.join('?' * len(kinds))})", kinds)
+
+
+# --- custody without the events -------------------------------------------------------------------
+
+def test_custody_is_answered_after_the_carry_event_is_gone(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    tid, path = _card(conn, tmp_path)
+    _run(conn, tid, None)
+    _carry(conn, tid, path)
+    _run(conn, tid, POOL)
+    other, _ = _card(conn, tmp_path, "beta")
+    _forget(conn, kwh.CARRIED_EVENT, "worker_allocated")
+    assert tid in kwh.carried_ids(conn, [tid])
+    assert kwh.carried_host(conn, tid, path) == POOL
+    assert kwh.carried_host(conn, tid, "/somewhere/else") is None
+    assert kwh.carry_path_shared(conn, other, path)
+    assert kbw.bind_host(conn, tid) == POOL
+    rec.switch(home, workspaces="off")
+    assert kwh.carried_host(conn, tid, path) is None and kbw.bind_host(conn, tid) is None   # today's fault
+
+
+def test_a_drop_and_a_transfer_are_answered_after_their_events_are_gone(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    dropped, path = _card(conn, tmp_path)
+    _run(conn, dropped, None)
+    _run(conn, dropped, POOL)
+    assert kcont.remote_run_host(conn, dropped) is None   # real work is at this path on the Studio
+    assert kcont.drop_origin(conn, dropped, actor="op", files=[])
+    _run(conn, dropped, POOL)
+    parent, given = _card(conn, tmp_path, "beta")
+    _run(conn, parent, None)
+    child = kb.create_task(conn, title="child", assignee="worker", continues=parent)
+    _forget(conn, "origin_dropped", "workspace_transferred", "continues")
+    assert kcont.remote_run_host(conn, dropped) == POOL
+    assert kcont._ran_on_studio_at_current_path(conn, child)
+    assert not kcont._ran_on_studio_at_current_path(conn, parent)
+    assert (POOL, path, "held") in _rows(conn, dropped)   # the files left behind keep their row
+    now = kws.current(conn, child)
+    assert (now.owner_task_id, now.host, now.path) == (child, "studio", given)
+
+
+# --- the store ------------------------------------------------------------------------------------
+
+def test_two_moves_of_one_workspace_have_one_winner(conn, tmp_path):
+    tid, path = _card(conn, tmp_path)
+    ws = kws.place(conn, task_id=tid, host="studio", path=path, kind="scratch")
+    both_read, results = threading.Barrier(2), []
+
+    def mover(host):
+        with kb.connect_closing() as c:
+            assert kws.current(c, tid).id == ws
+            both_read.wait()
+            try:
+                results.append(kws.move(c, ws, host=host, path=path))
+            except LookupError:
+                results.append(None)
+    threads = [threading.Thread(target=mover, args=(h,)) for h in (POOL, OTHER)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    (won,) = [r for r in results if r]
+    assert len(results) == 2 and kws.current(conn, tid).id == won
+    assert conn.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 2
+    assert not kws.set_state(conn, ws, "live")   # a moved row does not come back
+
+
+def test_a_move_onto_an_occupied_place_changes_nothing(conn, tmp_path):
+    tid, path = _card(conn, tmp_path)
+    ws = kws.place(conn, task_id=tid, host="studio", path=path, kind="scratch")
+    kws.place(conn, task_id="t_x", host=POOL, path=path, kind="scratch")
+    with pytest.raises(sqlite3.IntegrityError):
+        kws.move(conn, ws, host=POOL, path=path)
+    assert _rows(conn, tid) == [("studio", path, "placeholder")]
+
+
+def test_two_cards_in_one_directory_share_the_first_card_s_row(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    first, path = _card(conn, tmp_path)
+    second, _ = _card(conn, tmp_path)
+    _run(conn, first, POOL)
+    run_id = _run(conn, second, POOL)
+    a, b = kws.current(conn, first), kws.current(conn, second)
+    assert a == b and a.owner_task_id == first and a.holder_run_id == run_id
+    reader = kb.create_task(conn, title="reader", assignee="worker")
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET workspace_of = ? WHERE id = ?", (first, reader))
+    assert kws.current(conn, reader) == a
+
+
+# --- the switch -----------------------------------------------------------------------------------
+
+def _story(conn, tmp_path):
+    tid, path = _card(conn, tmp_path)
+    _run(conn, tid, None)
+    with kb.write_txn(conn):
+        kcb.record(conn, tid, kcb.STARTED_EVENT, {"path": path})
+        kb._append_event(conn, tid, kcb.STARTED_EVENT, {"host": POOL, "path": path})
+    _carry(conn, tid, path)
+    _run(conn, tid, POOL)
+    ks._hold(conn, tid, "kept")
+    kwh.carried_host(conn, tid, path), kbw.bind_host(conn, tid), kwh.carry_path_shared(conn, tid, path)
+    kcont.remote_run_host(conn, tid)
+    kcont.drop_origin(conn, tid, actor="op", files=[])
+    fresh = kb.get_task(conn, tid).workspace_path
+    kwh.carried_host(conn, tid, fresh), kcont._ran_on_studio_at_current_path(conn, tid)
+    child = kb.create_task(conn, title="child", assignee="worker", continues=tid)
+    kcont._ran_on_studio_at_current_path(conn, child)
+    return tid
+
+
+def test_off_writes_no_row_and_reads_none(home, conn, tmp_path):
+    rec.switch(home, workspaces="off")
+    conn.execute("DROP TABLE workspaces")   # any use of it would raise
+    _story(conn, tmp_path)
+
+
+def test_a_shadow_carry_and_drop_agree_with_the_events(home, conn, tmp_path, caplog):
+    rec.switch(home, workspaces="shadow")
+    tid = _story(conn, tmp_path)
+    assert _rows(conn, tid) and _mismatches(caplog) == [] and "failed in shadow" not in caplog.text
+
+
+def test_shadow_answers_from_the_events_and_says_once_that_a_row_differs(home, conn, tmp_path, caplog):
+    rec.switch(home, workspaces="shadow")
+    tid, path = _card(conn, tmp_path)
+    _carry(conn, tid, path)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE workspaces SET host = ? WHERE host = ?", (OTHER, POOL))
+    assert [kwh.carried_host(conn, tid, path) for _ in range(3)] == [POOL] * 3
+    assert _mismatches(caplog) == [f"record_mismatch name=workspaces key={tid} field=carried_host "
+                                   f"old='{POOL}' new='{OTHER}'"]
+
+
+def test_a_failed_row_costs_shadow_nothing_and_fails_the_write_in_on(home, conn, tmp_path, monkeypatch, caplog):
+    def boom(*a, **kw):
+        raise sqlite3.OperationalError("boom")
+    monkeypatch.setattr(kws, "_insert", boom)
+    rec.switch(home, workspaces="shadow")
+    tid, _ = _card(conn, tmp_path)
+    _run(conn, tid, POOL)
+    assert "failed in shadow" in caplog.text and kb.get_task(conn, tid)
+    rec.switch(home, workspaces="on")
+    tid, _ = _card(conn, tmp_path, "beta")
+    assert kb.claim_task(conn, tid)
+    run_id = kb.get_task(conn, tid).current_run_id
+    with pytest.raises(sqlite3.OperationalError):
+        kcont.record_placement(conn, tid, run_id, POOL)
+    assert conn.execute("SELECT host FROM task_runs WHERE id = ?", (run_id,)).fetchone()[0] is None
+
+
+def test_an_unreadable_table_holds_the_workspace(home, conn, tmp_path):
+    tid, path = _card(conn, tmp_path)
+    _run(conn, tid, POOL)
+    rec.switch(home, workspaces="on")
+    conn.execute("DROP TABLE workspaces")
+    assert kwh.carried_host(conn, tid, path) == kws.UNREADABLE_HOST
+    assert kwh.carry_path_shared(conn, tid, path)
+    assert kcont.remote_run_host(conn, tid) is None   # the stranded refusal stays; no fresh placeholder
+    with pytest.raises(kr.RecordsUnreadable):
+        kws.current(conn, tid)
+
+
+def test_a_run_that_no_worker_started_in_binds_nothing(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    tid, _ = _card(conn, tmp_path)
+    run_id = _run(conn, tid, POOL)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_runs SET no_worker_class = 'door' WHERE id = ?", (run_id,))
+    assert kbw.bind_host(conn, tid) is None
+
+
+# --- cards from before the switch -----------------------------------------------------------------
+
+def test_backfill_writes_open_cards_once_and_lists_what_it_cannot_place(home, conn, tmp_path):
+    carried, path = _card(conn, tmp_path)
+    _run(conn, carried, None)
+    _carry(conn, carried, path)
+    _run(conn, carried, POOL)
+    lost, _ = _card(conn, tmp_path, "beta")
+    with kb.write_txn(conn):
+        kb._append_event(conn, lost, "continues", {"parent": "t_gone"})
+    done, _ = _card(conn, tmp_path, "gamma")
+    _run(conn, done, POOL)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (done,))
+    rec.switch(home, workspaces="shadow")
+    dry = kws.backfill(conn, apply=False)
+    assert conn.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 0
+    assert kws.backfill(conn, apply=True) == dry
+    assert [len(dry[k]) for k in ("written", "replaced", "unplaced")] == [1, 0, 1]
+    assert lost in dry["unplaced"][0] and _rows(conn, lost) == _rows(conn, done) == []
+    assert _rows(conn, carried) == [("studio", path, "moved"), (POOL, path, "live")]
+    assert kws.differences(conn, carried) == []
+    again = kws.backfill(conn, apply=True)
+    assert again["kept"] == [carried] and not again["written"]
+
+
+def test_a_card_first_met_by_a_writer_keeps_its_history(home, conn, tmp_path):
+    tid, path = _card(conn, tmp_path)
+    _run(conn, tid, None)
+    _carry(conn, tid, path)
+    rec.switch(home, workspaces="on")
+    _run(conn, tid, POOL)
+    assert kws.carried_to(conn, tid, path) == POOL and kws.ran_on_studio(conn, tid) is True
+
+
+def test_a_card_with_a_broken_chain_gets_no_row_that_hides_the_studio(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    tid, _ = _card(conn, tmp_path)
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "continues", {"parent": "t_gone"})
+    _run(conn, tid, POOL)
+    assert _rows(conn, tid) == [] and kcont.remote_run_host(conn, tid) is None
+
+
+def test_backfill_replaces_rows_that_went_stale_in_off(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    tid, path = _card(conn, tmp_path)
+    _run(conn, tid, None)
+    rec.switch(home, workspaces="off")
+    _carry(conn, tid, path)
+    rec.switch(home, workspaces="on")
+    assert kwh.carried_host(conn, tid, path) is None   # why the backfill is run after a time in off
+    assert len(kws.backfill(conn, apply=True)["replaced"]) == 1
+    assert kwh.carried_host(conn, tid, path) == POOL
+
+
+def test_the_command_refuses_to_backfill_in_off(home, conn, capsys):
+    assert kws.main(["backfill", "--apply"]) == 2
+    assert kws.main(["backfill"]) == 0 and kws.main(["compare"]) == 0
+    assert "dry run:" in capsys.readouterr().out
+
+
+def test_a_board_rebuilt_from_linear_has_none_recorded(home, tmp_path, monkeypatch):
+    rec.switch(home, workspaces="on")
+    monkeypatch.setattr(wire.lt, "READ_DELAYS", (0.0,))
+    fake = wire.FakeLinear()
+
+    def board(name):
+        kb.init_db(home / name)
+        conn = kb.connect(home / name)
+        transport = wire._transport(conn, fake)
+        e = cap.enrollment(conn)
+        return conn, transport, lin.InEnrollment(e.namespace, e.enrollment_id,
+                                                 intake.Enrollment(wire.NS, wire.ORG, wire.TEAM))
+    a, transport, _enr = board("a.db")
+    tid, path = _card(a, tmp_path)
+    _run(a, tid, POOL)
+    assert _rows(a, tid) == [(POOL, path, "live")]
+    lo.flush(a, tid, transport)
+    fake.person_edit(wire._rid(a, "card", tid))
+    b, transport, enr = board("b.db")
+    lin.rebuild(b, enr, transport)
+    (card,) = kb.list_tasks(b, include_archived=True)
+    assert "alpha card" in card.title and b.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 0
+    assert kws.current(b, card.id) is None and kws.carried_to(b, card.id, path) is kws.NOT_RECORDED
+    a.close()
+    b.close()

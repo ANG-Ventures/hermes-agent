@@ -78,6 +78,10 @@
   "hermes_cli/kanban_run_workers.py": {
    "reason": "the SQLite store: run_workers",
    "approved": "t_97531bff"
+  },
+  "hermes_cli/kanban_workspaces.py": {
+   "reason": "the SQLite store: workspaces",
+   "approved": "t_954cce35"
   }
  },
  "sites": {
