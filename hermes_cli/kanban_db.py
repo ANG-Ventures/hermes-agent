@@ -22906,16 +22906,15 @@ def count_running_by_placement(boards) -> dict[str, tuple[int, dict[str, int]]]:
     """ONE pass per board: ``slug -> (running_total, running_remote_by_host)``.
 
     Both numbers come from the same connection, so they cannot disagree on
-    which boards were read (KWLB PRD 5.2.4, RC-7). A board that fails to open or query is ABSENT (0 to both
-    counts). Each DB file is counted once, one the sweep left out (:func:`refused_boards`) too: it loads this host.
-    That one is opened read-only: a count must not turn its lost DB into an empty board.
+    which boards were read (KWLB PRD 5.2.4, RC-7). A board that fails to open or query counts as UNKNOWN. Each DB
+    file is counted once, a :func:`refused_boards` one too, read-only: a count never initializes its lost DB.
     """
     from hermes_cli import kanban_worker_pool as _kwp
 
     out: dict[str, tuple[int, dict[str, int]]] = {}
     seen: set[str] = set()
-    refused = {m["slug"]: m for m in refused_boards() if Path(m["db_path"]).exists()}
-    for meta in enumerating_each([*boards, *refused.values()]):
+    refused = [m for m in refused_boards() if Path(m["db_path"]).exists()]
+    for meta in enumerating_each([*boards, *refused]):
         slug = (meta.get("slug") if isinstance(meta, dict) else None) or DEFAULT_BOARD
         if _kdb.is_delegations_board(slug):
             continue  # K4: background units never hold kanban capacity
@@ -22925,13 +22924,14 @@ def count_running_by_placement(boards) -> dict[str, tuple[int, dict[str, int]]]:
                 path = str(kanban_db_path(slug).expanduser().resolve())
                 if path in seen:
                     continue
-                conn = connect(board=slug, readonly=slug in refused)
+                conn = connect(board=slug, readonly=meta in refused)
             # ONE read snapshot: a run that starts or ends between the two
             # queries cannot land in one count and not the other.
             conn.execute("BEGIN")
             try:
-                total = _count_running_strict(conn)
-                remote = _kwp.running_by_host(conn)
+                gone = lapsed_dead_claims(conn) if meta in refused else frozenset()
+                total = _count_running_strict(conn) - len(gone)
+                remote = _kwp.running_by_host(conn, skip=gone)
             finally:
                 conn.execute("ROLLBACK")
         except Exception:
@@ -23040,8 +23040,7 @@ def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
     path is in ``skip_paths``, or was already counted, are skipped.
     """
     try:
-        refused = {m["slug"]: m for m in refused_boards()}
-        boards = [*list_boards(include_archived=False, skip_refused=True), *refused.values()]
+        boards = [*list_boards(include_archived=False, skip_refused=True), *(refused := refused_boards())]
     except Exception:
         return 0, 0
     seen = set(skip_paths)
@@ -23054,9 +23053,8 @@ def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
         if _kdb.is_delegations_board(slug):
             continue  # K4: background units never hold kanban capacity
         try:
-            # Enumerating every board on disk, not addressing the named one.
-            # The extent also covers the ``connect(board=slug)`` below, which
-            # re-resolves the path internally.
+            # Enumerating every board on disk, not addressing the named one. The extent
+            # also covers the ``connect(board=slug)`` below, which re-resolves the path.
             with enumerating_boards():
                 path = kanban_db_path(board=slug).expanduser()
                 resolved = str(path.resolve())
@@ -23065,9 +23063,9 @@ def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
                 seen.add(resolved)
                 if not path.exists():
                     continue
-                other = connect(board=slug, readonly=slug in refused)  # a count never initializes a lost DB
+                other = connect(board=slug, readonly=meta in refused)  # a count never initializes a lost DB
             try:
-                total += _count_running_strict(other)
+                total += _count_running_strict(other) - (len(lapsed_dead_claims(other)) if meta in refused else 0)
                 readable += 1
             finally:
                 try:
@@ -24663,9 +24661,8 @@ from hermes_cli.kanban_db_board_registry import (
     board_archived, board_for_conn,
     board_named_by_pin,
     board_of_task,
-    pinned_board,
-    pinned_board_error,
-    raw_db_pin, refused_boards,
+    pinned_board, pinned_board_error,
+    raw_db_pin, refused_boards, lapsed_dead_claims,
 )
 from hermes_cli.kanban_db_notify import (
     NOTIFY_SUB_OWNER_LIVE_SECONDS,

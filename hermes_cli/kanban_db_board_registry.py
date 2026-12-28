@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -126,6 +127,22 @@ def refused_boards() -> list[dict]:
         except KanbanBoardUnreadable:
             out.append(_kb.read_board_metadata(slug))
     return out
+
+
+def lapsed_dead_claims(conn: sqlite3.Connection) -> frozenset[str]:
+    """Running cards whose claim ran out and whose worker is not alive on this host: what ``release_stale_claims``
+    would reclaim. No dispatcher tick reclaims on a refused board, so the host counts leave these out there, or a
+    dead worker would hold a slot until the flag is repaired. Reads only."""
+    from hermes_cli.kanban_terminal_pending import NOT_EXTENDED_LEASE_SQL
+
+    _kb = _facade()
+    rows = conn.execute(
+        "SELECT id, claim_lock, worker_pid FROM tasks WHERE status = 'running' AND claim_expires < ? "
+        f"AND {NOT_EXTENDED_LEASE_SQL}", (int(time.time()),)).fetchall()
+    return frozenset(
+        r["id"] for r in rows
+        if not ((r["claim_lock"] or "").startswith(_kb._host_prefix()) and r["worker_pid"]
+                and _kb._recorded_worker_alive(conn, r["id"], r["worker_pid"])))
 
 
 def searched_boards(keep: Optional[str] = None) -> tuple[list[tuple[str, Path]], int, list[Path]]:

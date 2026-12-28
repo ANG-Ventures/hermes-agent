@@ -422,6 +422,35 @@ def test_a_worker_on_a_board_with_a_bad_flag_still_fills_the_host_cap(home, valu
     assert running_split(kb.count_running_by_placement(kb.sweep_boards()))[0] == 1
 
 
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("lapsed, alive, held", [(True, False, 0), (True, True, 1), (False, False, 1)])
+def test_a_dead_worker_on_a_refused_board_frees_its_host_slot(home, monkeypatch, lapsed, alive, held, remote):
+    """No tick reclaims on a board with a bad flag. Mutation: count every running row there -> one dead worker blocks
+    the healthy boards until the flag is repaired; skip by lease alone -> a live worker past its lease is missed."""
+    kb.init_db()
+    kb.create_board("odd")
+    with kbc.connect_closing(board="odd") as conn:
+        tid = _card("odd")
+        assert kb.claim_task(conn, tid) is not None
+        conn.execute("UPDATE tasks SET worker_pid = 4242, claim_expires = ? WHERE id = ?",
+                     (int(time.time()) + (-60 if lapsed else 600), tid))
+        if remote:
+            conn.execute("UPDATE task_runs SET host = 'pool-1' WHERE task_id = ?", (tid,))
+        conn.commit()
+    monkeypatch.setattr(kb, "_recorded_worker_alive", lambda *a, **k: alive)
+    _set_flag("odd", 0)
+    assert kbd.count_running_tasks_other_boards() == held
+    split = running_split(kb.count_running_by_placement(kb.sweep_boards()))
+    assert split == ((0, {"pool-1": 1} if held else {}) if remote else (held, {}))
+
+    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda name: True)
+    spawned: list[str] = []
+    tid = _card("default")
+    with kbc.connect_closing() as conn:
+        kbd.dispatch_once(conn, spawn_fn=lambda t, *a, **k: spawned.append(t.id) or 4243, max_in_progress=1)
+    assert spawned == ([] if held else [tid])
+
+
 def test_counting_never_initializes_the_lost_db_of_a_board_with_a_bad_flag(home):
     """Mutation: either count opens ``odd`` writable -> its zero-byte DB becomes a valid empty board, and once the
     flag is repaired a lookup no longer says the DB is lost."""
