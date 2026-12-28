@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import secrets
 import time
 
@@ -11,6 +12,29 @@ from persistence.gateway.turn_facts import TurnFacts
 from .._backend import SQLiteStore, register_repository, translated
 from ..authority._queue_hold import add_held, held_requests
 from ..conversation._store.terminal import ADMISSION_PREFIX
+
+
+logger = logging.getLogger("hermes_state")
+
+#: Fact writes this process gave up on (``best_effort``); the first is logged as a warning.
+write_failures = 0
+
+
+def best_effort(conn, what, write):
+    """``write()`` inside the caller's transaction. A failure undoes only itself (savepoint): the message or the turn it
+    describes matters more. When SQLite already ended the whole transaction (a full disk), the rollback raises and the
+    caller's write fails as it would without facts."""
+    global write_failures
+    conn.execute("SAVEPOINT turn_facts")
+    try:
+        write()
+    except Exception as exc:  # health: allow BLE001 -- a turn never fails for its record
+        conn.execute("ROLLBACK TO turn_facts")
+        write_failures += 1
+        logger.log(logging.WARNING if write_failures == 1 else logging.DEBUG,
+                   "Turn facts not written (%s): %r; %d since this process started, later ones log at debug",
+                   what, exc, write_failures, exc_info=write_failures == 1)
+    conn.execute("RELEASE turn_facts")
 
 
 def initialize(conn):
@@ -38,7 +62,8 @@ def note_admission(conn, *, admission_id, author_kind, wake_kind=None, coalesce_
 
 def begin(conn, *, session_id, head_admission_id, owner_epoch, generation, cause, resume_of=None):
     turn_id = 'trn_' + secrets.token_hex(8)
-    conn.execute("""INSERT INTO turn_facts(turn_id, session_id, head_admission_id, owner_epoch, generation,
+    # REPLACE: a deleted conversation created again under its old id counts its generations from the start.
+    conn.execute("""INSERT OR REPLACE INTO turn_facts(turn_id, session_id, head_admission_id, owner_epoch, generation,
                     cause, resume_of, attempt, started_at) VALUES (?,?,?,?,?,?,?,
                     COALESCE((SELECT attempt+1 FROM turn_facts WHERE turn_id=?),1),?)""",
                  (turn_id, session_id, head_admission_id, owner_epoch, generation, cause, resume_of, resume_of, time.time()))
@@ -47,6 +72,19 @@ def begin(conn, *, session_id, head_admission_id, owner_epoch, generation, cause
 
 def discard(conn, *, turn_id):
     return conn.execute('DELETE FROM turn_facts WHERE turn_id=? AND ended_at IS NULL', (turn_id,)).rowcount == 1
+
+
+def open_turn(conn, row):
+    """The unfinished turn of *row*'s execution, or None. By session and generation, not by epoch: a surviving worker's
+    execution moves to the next owner's epoch, its record keeps the one that claimed it."""
+    found = conn.execute('SELECT turn_id FROM turn_facts WHERE session_id=? AND generation=? AND ended_at IS NULL '
+                         'ORDER BY owner_epoch DESC LIMIT 1', (row['target_session_id'], row['generation'])).fetchone()
+    return found and found[0]
+
+
+def end_turn(conn, *, turn_id, user_row, reply_row):
+    return conn.execute('UPDATE turn_facts SET user_row=?, reply_row=?, ended_at=? WHERE turn_id=? AND ended_at IS NULL',
+                        (user_row, reply_row, time.time(), turn_id)).rowcount == 1
 
 
 def prune(conn, cutoff):
@@ -129,17 +167,17 @@ class SQLiteTurnFacts:
             (cause, restart_id, turn_id)).rowcount == 1)
 
     def finish(self, *, turn_id, user_row, reply_row):
-        return self._write(lambda conn: conn.execute(
-            'UPDATE turn_facts SET user_row=?, reply_row=?, ended_at=? WHERE turn_id=? AND ended_at IS NULL',
-            (user_row, reply_row, time.time(), turn_id)).rowcount == 1)
+        return self._write(lambda conn: end_turn(conn, turn_id=turn_id, user_row=user_row, reply_row=reply_row))
 
     def get(self, turn_id):
         rows = self._read('SELECT * FROM turn_facts WHERE turn_id=?', (turn_id,))
         return TurnFacts(**dict(rows[0])) if rows else None
 
     def cut(self, *, before_epoch):
-        rows = self._read('SELECT * FROM turn_facts WHERE ended_at IS NULL AND owner_epoch < ? ORDER BY started_at, turn_id',
-                          (before_epoch,))
+        rows = self._read("""SELECT * FROM turn_facts t WHERE ended_at IS NULL AND owner_epoch < ? AND NOT EXISTS (
+                             SELECT 1 FROM session_admissions a WHERE a.admission_id=t.head_admission_id
+                             AND a.status='started' AND a.owner_epoch >= ?) ORDER BY started_at, turn_id""",
+                          (before_epoch, before_epoch))
         return [TurnFacts(**dict(row)) for row in rows]
 
 

@@ -9,7 +9,9 @@ on       yes                  the rows
 ======== ==================== =============================================
 
 Read from the board owner's ``config.yaml`` (``kanban_home()``) only, as written: a board is shared by every profile,
-so two profiles must never write one board under different modes.
+so two profiles must never write one board under different modes. A record in ``PROFILE_NAMES`` is the exception: its
+tables are in each profile's own ``state.db``, so its switch is read from that profile's ``config.yaml`` (``mode``'s
+``home``) and one profile can go first.
 
 An absent, unreadable or unknown value is ``off``. A YAML boolean is not a mode: write ``'on'`` quoted, because YAML
 1.1 reads a bare ``on``, ``yes`` and ``true`` as the same value. Re-read when the file changes: no restart needed.
@@ -28,7 +30,11 @@ MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 # and adds the default row in config_defaults.py. A slice with a new record adds its name here.
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
          "waits", "attrs", "actors", "landing",                                 # D2
-         "run_workers")                                                         # D3
+         "run_workers",                                                         # D3
+         "turn_facts")                                                          # G1
+#: Kept in a profile's ``state.db``, not on the board. ``turn_facts``: ``shadow`` records turns and leaves the queue's
+#: order alone; ``on`` also stores who wrote each input, which puts people before wakes.
+PROFILE_NAMES = ("turn_facts",)
 
 _log = logging.getLogger(__name__)
 _OFF: Mapping[str, Mode] = {name: "off" for name in NAMES}
@@ -84,7 +90,8 @@ def modes() -> Mapping[str, Mode]:
     return _read(kb.kanban_home() / "config.yaml")
 
 
-def mode(name: str) -> Mode:
-    if name not in NAMES:
-        raise KeyError(f"unknown record switch {name!r}")
-    return modes()[name]
+def mode(name: str, home: Path | None = None) -> Mode:
+    """*home*: the profile directory whose switch it is, for a name in ``PROFILE_NAMES`` and only for one."""
+    if name not in NAMES or (home is not None) != (name in PROFILE_NAMES):
+        raise KeyError(f"unknown record switch {name!r}" if name not in NAMES else f"wrong scope for record switch {name!r}")
+    return modes()[name] if home is None else _read(Path(home) / "config.yaml")[name]

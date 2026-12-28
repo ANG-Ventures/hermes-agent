@@ -27,6 +27,7 @@ from persistence.authority.admissions import (
     before_admission,
     budget_depth,
     check_facts,
+    is_tail,
     raise_gate,
 )
 from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX, ADMISSION_WAKE_MAX, ADMITTED_REQUEST_CONFLICT, admission_fingerprint
@@ -174,9 +175,7 @@ class AdmitMixin:
         if fold is not None:
             # The folded completion must still be the queued tail on this target, but for the skipped ticks.
             row = authority["admissions"].get(fold.admission_id)
-            if (row is None or row["target_session_id"] != session_id or row["status"] != "queued"
-                    or any(other["admission_id"] not in fold.skip_ids for other in rows.session_rows(authority, session_id)
-                           if other["status"] == "queued" and other["seq"] > row["seq"])):
+            if row is None or not is_tail(turn_facts.queued_rows(self._tables(), authority, session_id), fold.admission_id, fold.skip_ids):
                 raise rows.stale("admission", fold.admission_id)
             row.update(status="terminal", outcome="cancelled", payload=folded_payload(copy.deepcopy(row["payload"])))
 
