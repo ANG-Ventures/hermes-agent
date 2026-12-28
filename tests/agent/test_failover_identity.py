@@ -71,6 +71,7 @@ def _cache_agent(
         ephemeral_system_prompt=None,
         _use_prompt_caching=use_caching,
         _use_native_cache_layout=native,
+        _fork_cut_row=None,
         _cache_ttl=cache_ttl,
         provider=provider,
         model=model,

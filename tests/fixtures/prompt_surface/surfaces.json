@@ -5,7 +5,7 @@
       "stable": 1836,
       "volatile": 1246
     },
-    "tool_tokens": 16849,
+    "tool_tokens": 16851,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -31,8 +31,8 @@
       "execute_code",
       "gateway_restart",
       "manage_connections",
-      "mem0_remember",
       "memory",
+      "memory_remember",
       "patch",
       "read_file",
       "search_files",
@@ -57,7 +57,7 @@
       "stable": 1225,
       "volatile": 1246
     },
-    "tool_tokens": 16849,
+    "tool_tokens": 16851,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -83,8 +83,8 @@
       "execute_code",
       "gateway_restart",
       "manage_connections",
-      "mem0_remember",
       "memory",
+      "memory_remember",
       "patch",
       "read_file",
       "search_files",
@@ -109,7 +109,7 @@
       "stable": 1646,
       "volatile": 1245
     },
-    "tool_tokens": 16849,
+    "tool_tokens": 16851,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -135,8 +135,8 @@
       "execute_code",
       "gateway_restart",
       "manage_connections",
-      "mem0_remember",
       "memory",
+      "memory_remember",
       "patch",
       "read_file",
       "search_files",
@@ -161,7 +161,7 @@
       "stable": 2420,
       "volatile": 1243
     },
-    "tool_tokens": 16929,
+    "tool_tokens": 16931,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -187,8 +187,8 @@
       "execute_code",
       "gateway_restart",
       "manage_connections",
-      "mem0_remember",
       "memory",
+      "memory_remember",
       "patch",
       "read_file",
       "search_files",
@@ -213,7 +213,7 @@
       "stable": 1225,
       "volatile": 1246
     },
-    "tool_tokens": 16849,
+    "tool_tokens": 16851,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -239,8 +239,8 @@
       "execute_code",
       "gateway_restart",
       "manage_connections",
-      "mem0_remember",
       "memory",
+      "memory_remember",
       "patch",
       "read_file",
       "search_files",
@@ -265,7 +265,7 @@
       "stable": 1018,
       "volatile": 1247
     },
-    "tool_tokens": 17329,
+    "tool_tokens": 17332,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -291,8 +291,8 @@
       "execute_code",
       "gateway_restart",
       "manage_connections",
-      "mem0_remember",
       "memory",
+      "memory_remember",
       "patch",
       "read_file",
       "search_files",
@@ -318,7 +318,7 @@
       "stable": 1532,
       "volatile": 1247
     },
-    "tool_tokens": 17512,
+    "tool_tokens": 17515,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -344,8 +344,8 @@
       "execute_code",
       "gateway_restart",
       "manage_connections",
-      "mem0_remember",
       "memory",
+      "memory_remember",
       "patch",
       "react_to_message",
       "read_file",
@@ -371,7 +371,7 @@
       "stable": 1244,
       "volatile": 1247
     },
-    "tool_tokens": 17329,
+    "tool_tokens": 17332,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -397,8 +397,8 @@
       "execute_code",
       "gateway_restart",
       "manage_connections",
-      "mem0_remember",
       "memory",
+      "memory_remember",
       "patch",
       "read_file",
       "search_files",
@@ -424,7 +424,7 @@
       "stable": 1330,
       "volatile": 1248
     },
-    "tool_tokens": 17329,
+    "tool_tokens": 17332,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -450,8 +450,8 @@
       "execute_code",
       "gateway_restart",
       "manage_connections",
-      "mem0_remember",
       "memory",
+      "memory_remember",
       "patch",
       "read_file",
       "search_files",

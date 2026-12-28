@@ -306,37 +306,39 @@ class Scanner:
         # A module with no board signal in its text can only reach a board through a wrapper
         # found later; it is parsed when a wrapper's name appears in it (parsing is the cost).
         pending = {rel for rel, t in texts.items() if not _SIGNAL.search(t)}
-        units, fixed = [], []  # units: (module, qual, node, nodes, text kinds, call names)
-        start = len(units)
-        for rel in rels:
-            if rel not in pending:
-                fixed += self._load(rel, texts[rel], units)
+        # rel -> (sites fixed by its text, [(qual, kinds, opens a board, call names)]). No syntax tree is kept (all of
+        # them were 1 GiB): a file is parsed again in the rare round that finds a wrapper it calls.
+        found: dict = {}
         derived: set = set()
-        per_unit: dict = {}
-        todo = range(start, len(units))
+        todo = [rel for rel in rels if rel not in pending]
         while True:
-            for i in todo:
-                m, qual, node, nodes, kinds, _calls = units[i]
-                k = Counter(kinds)
-                per_unit[i] = (k, self._scan_scope(m, qual, node, nodes, k, derived))
-            wrappers = {units[i][1].rsplit(".", 1)[-1] for i, (_, out) in per_unit.items() if out}
-            new = wrappers - derived
+            for rel in todo:
+                found[rel] = self._file(rel, texts[rel], derived)
+            new = {qual.rsplit(".", 1)[-1] for _, units in found.values() for qual, _, opens, _ in units if opens} - derived
             if not new:
                 break
             derived |= new
             word = re.compile(r"\b(?:" + "|".join(map(re.escape, sorted(new))) + r")\b")
-            first_new = len(units)
-            for rel in sorted(r for r in pending if word.search(texts[r])):
-                pending.discard(rel)
-                fixed += self._load(rel, texts[rel], units)
-            todo = [i for i, u in enumerate(units) if i >= first_new or u[5] & new]
+            todo = [rel for rel in rels if (word.search(texts[rel]) if rel in pending
+                                            else any(calls & new for *_, calls in found[rel][1]))]
+            pending.difference_update(todo)
         result: dict = {}
-        for site, kinds in fixed + [(f"{units[i][0].rel}::{units[i][1]}", k) for i, (k, _) in per_unit.items()]:
+        for site, kinds in [f for fixed, _ in found.values() for f in fixed] + \
+                [(f"{rel}::{qual}", k) for rel, (_, units) in found.items() for qual, k, *_ in units]:
             if kinds:  # same-named scopes in one file (conditional defs) share one site
                 result.setdefault(site, Counter()).update(kinds)
         return result
 
     # -- per module --------------------------------------------------------------------------
+    def _file(self, rel: str, text: str, derived: set) -> tuple:
+        units: list = []
+        fixed = self._load(rel, text, units)
+        out = []
+        for m, qual, node, nodes, kinds, calls in units:
+            opens = self._scan_scope(m, qual, node, nodes, kinds, derived)
+            out.append((qual, kinds, opens, calls))
+        return fixed, out
+
     def _load(self, rel: str, text: str, units: list) -> list:
         try:
             with warnings.catch_warnings():

@@ -1,6 +1,6 @@
 """Which sentences say the owner ruled something, and which of them name their source.
 
-The text matcher of hermes-home's ``scripts/lints/ruling-citation-lint.py`` at 02ce4f8d320e, which checks kanban cards,
+The text matcher of hermes-home's ``scripts/lints/ruling-citation-lint.py`` at b985c05e5547, which checks kanban cards,
 without that file's board, git and command-line parts. Change a pattern there first, then here: a card and a memory must
 judge the same sentence alike. One difference: a card may cite a mem0 id, a memory may not, because a memory does not
 prove another one. ``tests/plugins/memory/test_mem0_owner_rule.py`` holds its self-test cases.
@@ -24,11 +24,11 @@ _ACE = _name("ace")
 # "if it is wrong, the owner says stop" name who decides, not something he said.
 _OWNER = _name(r"the\s+owner")
 _DATE = r"\d{4}-\d{2}-\d{2}"
-# "Ace's standing worker-lane policy": up to two words before the noun; not "it is Ace's to rule".
-_ADJ = r"(?:(?!(?:to|in)\s)[\w-]+\s+){0,2}"
+# "Ace's standing worker-lane policy": up to two words before the first noun; not "it is Ace's to rule".
+_ADJ = r"\s+(?:(?!(?:to|in)\s)[\w-]+\s+){0,2}?"
 CLAIM_RE = re.compile(
     r"(?:"
-    + _ACE + r"(?:'s|’s)[*_]{0,3}\s+" + _ADJ + r"(?:call|ruling|decision|words|rule|policy)\b"
+    + _ACE + r"(?:'s|’s)[*_]{0,3}" + _ADJ + r"(?:call|ruling|decision|words|rule|policy)\b"
     + r"|" + _ACE + r"\s+(?:has\s+)?(?:said|says|told|ruled|rules|decided|decides|wants|wanted|approved|instructed|ruling)\b"
     + r"|" + _OWNER + r"(?:'s|’s)[*_]{0,3}\s+(?:ruling|words|rule)\b"
     + r"|" + _OWNER + r"\s+(?:has\s+)?(?:said|told|ruled|decided|wants|wanted|approved|instructed|ruling)\b"
@@ -108,7 +108,7 @@ _CONDITIONAL_RE = re.compile(r"\b(?:if|unless|whether|should|ask|asks|asked)\s+$
 # Temporal words are a condition only before a present/future claim (`when Ace wants it`); before a past-tense one
 # they report what happened (`When Ace said ship it, we released`) and the claim needs its citation (Prism aa6894a817f1).
 _TEMPORAL_RE = re.compile(r"\b(?:until|once|when|whenever)\s+$", re.IGNORECASE)
-# A ruling that is still to come: `needs the owner's ruling`, `waiting for the owner's words`.
+# A ruling that is still to come: `needs the owner's ruling`, `waiting for Ace's final decision`.
 _PENDING_RE = re.compile(r"\b(?:needs?|awaits?|awaiting|pending|without|(?:wait|waits|waiting|ask|asks|asked)\s+for)\s+$", re.IGNORECASE)
 # `once Ace has approved it`: still to come, unlike `when Ace said`.
 _PERFECT_PENDING_RE = re.compile(r"\b(?:until|once|when|whenever|after|before)\s+$", re.IGNORECASE)
@@ -126,7 +126,7 @@ def _is_mention(line: str, m, prev: str = "") -> bool:
         return True
     if _PERFECT_PENDING_RE.search(head) and re.search(r"\shas\s", m.group(0), re.IGNORECASE):
         return True
-    if _PENDING_RE.search(head) and m.group(0).lstrip("*_").lower().startswith("the"):
+    if _PENDING_RE.search(head) and re.match(r"[*_]*(?:the\b|ace[*_]*['’]s)", m.group(0), re.IGNORECASE):
         return True
     return bool(_TEMPORAL_RE.search(head)) and not _PAST_RE.search(m.group(0))
 

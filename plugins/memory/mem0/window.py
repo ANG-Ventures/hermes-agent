@@ -3,7 +3,7 @@
 PRD-studio-cutover v4, I2 (b)(c), RC1-3. Two host-wide flag files, same JSON shape
 ``{"started_at", "expires_at", "reason"}``:
 
-  <root>/state/mem0-window.flag             mem0_conclude refuses AND journals the fact
+  <root>/state/mem0-window.flag             memory_conclude refuses AND journals the fact
   <root>/state/mem0-capture-drain.pause     the capture drain makes no attempts (rows stay pending)
 
 ``<root>`` is the Hermes ROOT (``~/.hermes``), not the profile home: the window is per HOST, so

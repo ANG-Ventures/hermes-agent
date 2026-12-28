@@ -468,7 +468,7 @@ def test_every_subscription_pin_is_held_like_bpx_when_its_seat_is_out_of_quota(h
 
 
 @pytest.mark.parametrize("on_card", [True, False])
-def test_card_pinned_to_a_spent_seat_waits_instead_of_taking_the_profile_fallback(home, apr, bpr, on_card):
+def test_card_pinned_to_a_spent_seat_waits_instead_of_taking_the_profile_fallback(home, apr, bpr, on_card, monkeypatch):
     """The card named the seat, so it waits like a claude-bpx-3 card; a profile default still falls back."""
     _lane_table(home)
     apr.exhausted = ["sub-vps-3"]
@@ -477,10 +477,14 @@ def test_card_pinned_to_a_spent_seat_waits_instead_of_taking_the_profile_fallbac
     config = home / "profiles" / "fb" / "config.yaml"
     config.write_text(json.dumps({**json.loads(config.read_text()), "fallback_providers": [
         {"provider": "claude-bpr", "model": "m"}]}))
+    registry = home / "usage-registry.json"  # a card may pin only a seat this file lists as enabled
+    registry.write_text(json.dumps({"subs": [{"key": "sub-vps-3", "enabled": True}]}))
+    monkeypatch.setattr(ph, "_usage_registry_path", lambda: registry)
     with kb.connect_closing() as conn:
         # A model alone on the card pins no seat.
         tid = kb.create_task(conn, title="x", assignee="fb", model_override="m",
-                             provider_override="claude-alx-3" if on_card else None)
+                             provider_override="claude-alx-3" if on_card else None,
+                             pin_sub_reason="this test names the seat" if on_card else None)
         seen: list = []
         res = kbd.dispatch_once(conn, spawn_fn=_spawner(seen))
         assert seen == ([] if on_card else [tid])

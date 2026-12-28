@@ -190,7 +190,7 @@ def test_read_file_registers_background_review_read_mark(tmp_path):
 
 def test_tool_reminder_is_memory_skill_only_when_flag_off():
     """Flag OFF: the reminder keeps the original 'only memory and skill tools'
-    restriction (mem0_remember is denied at dispatch and must not be advertised)."""
+    restriction (memory_remember is denied at dispatch and must not be advertised)."""
     import run_agent
     from hermes_cli import plugins as _plugins
     import hermes_cli.config as _cfgmod
@@ -224,7 +224,7 @@ def test_tool_reminder_is_memory_skill_only_when_flag_off():
 
     msg = captured.get("user_message", "")
     assert "only call memory and skill" in msg.lower()
-    assert "mem0_remember" not in msg
+    assert "memory_remember" not in msg
 def test_read_file_outside_review_does_not_mark(tmp_path):
     """Foreground reads must not populate the review-fork read set."""
     from tools.builtin.files.tool import read_file_tool

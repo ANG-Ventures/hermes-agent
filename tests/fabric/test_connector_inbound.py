@@ -267,6 +267,65 @@ async def test_a_message_to_another_bot_than_the_configured_one_is_not_kept(adap
 
 
 @pytest.mark.asyncio
+async def test_a_message_the_gateway_fails_five_times_goes_to_the_dead_letter_file_with_one_page(
+        adapter, tmp_path, monkeypatch, caplog):
+    """The 16:3x ruling, point 2, at the holder process: the message and the error of each try are one JSON line
+    in a file only its owner reads, the page names the chat and the file and goes out once, and the message waits
+    for nobody any more."""
+    import hermes_constants
+    from fabric.connector.holder import dead_letter_path
+    from fabric.connector.ownership import MAX_OFFERS
+
+    pager, pages = tmp_path / "root" / "scripts" / "lib" / "episode_pager.py", tmp_path / "pages.jsonl"
+    pager.parent.mkdir(parents=True)
+    pager.write_text("import json, sys\nwith open(%r, 'a') as out:\n    out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                     % str(pages))
+    monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: tmp_path / "root")
+    buffer = Buffer(path=tmp_path / "holder-999.db")
+    wrapped = adapter()
+    wrapped.disconnect = AsyncMock()
+
+    async def connect_and_dispatch():
+        await wrapped._dispatch_incoming_message(message(DMChannel(11)))
+        return True
+    wrapped.connect = connect_and_dispatch
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    running = asyncio.ensure_future(DiscordHolder(wrapped, HolderSettings(url, "999", HOST), SECRET, buffer).run())
+    try:
+        await async_wait_until(buffer.chats, what="the message")
+        async with aiohttp.ClientSession() as http:
+            ws = await http.ws_connect(f"{url}/relay",
+                                       headers={"Authorization": f"Bearer {make_upgrade_token(HOST, SECRET)}"})
+            await ws.send_str(json.dumps({"type": "hello", "platform": "discord", "botId": "999"}) + "\n")
+            offered = None
+            while offered is None:
+                for frame in map(json.loads, filter(str.strip, (await ws.receive_str()).split("\n"))):
+                    offered = frame["bufferId"] if frame["type"] == "inbound" else offered
+            for offer in range(MAX_OFFERS):
+                await ws.send_str(json.dumps({"type": "inbound_failed", "bufferId": offered,
+                                              "error": f"OperationalError: try {offer}"}) + "\n")
+            dead = dead_letter_path(buffer.path, "999")
+            await async_wait_until(dead.exists, what="the dead-letter line")
+            await async_wait_until(pages.exists, timeout=30, what="the page")
+            await async_wait_until(lambda: not buffer.chats(), what="the message waits no more")
+            await ws.close()
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+    line, = map(json.loads, dead.read_text().splitlines())
+    assert (line["buffer_id"], line["event"]["text"], line["chat"][2]) == (offered, "synthetic text", "11")
+    assert [one["error"] for one in line["tries"]] == [f"OperationalError: try {offer}" for offer in range(MAX_OFFERS)]
+    assert dead.stat().st_mode & 0o777 == 0o600
+    page, = map(json.loads, pages.read_text().splitlines())
+    said = page[page.index("--text") + 1]
+    assert page[0] == "page" and page[page.index("--key") + 1] == f"dead-999-{offered}"
+    assert "chat 11" in said and str(dead) in said and "synthetic text" not in said
+    assert [record.levelname for record in caplog.records if str(dead) in record.getMessage()] == ["ERROR"]
+
+
+@pytest.mark.asyncio
 async def test_an_auto_threaded_message_is_keyed_on_its_new_thread(adapter):
     native, wrapped = adapter(auto_thread=True), adapter(auto_thread=True)
     native_keys, taken = record_keys(native), connect(wrapped)

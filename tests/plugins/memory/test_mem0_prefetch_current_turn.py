@@ -307,11 +307,11 @@ def test_mem0_search_tool_caps_the_query(monkeypatch, tmp_path):
     c = _Client()
     monkeypatch.setattr(p, "_get_client", lambda: c)
     msg = "a" * 3000 + "b" * 3000
-    json.loads(p.handle_tool_call("mem0_search", {"query": msg}))
+    json.loads(p.handle_tool_call("memory_search", {"query": msg}))
     assert [len(k["query"]) for k in c.calls] == [4000]
     assert c.calls[0]["query"] == "a" * 2000 + "b" * 2000
     c.calls.clear()
-    p.handle_tool_call("mem0_search", {"query": "short query"})
+    p.handle_tool_call("memory_search", {"query": "short query"})
     assert c.calls[0]["query"] == "short query"
 
 
@@ -406,7 +406,7 @@ def test_prefetch_query_chars_leaves_the_search_tool_and_short_messages_alone(mo
     c = _Client()
     monkeypatch.setattr(p, "_get_client", lambda: c)
     _turn(p, "which vlan is the nas on")
-    p.handle_tool_call("mem0_search", {"query": "which vlan is the nas on, and which one is the printer on"})
+    p.handle_tool_call("memory_search", {"query": "which vlan is the nas on, and which one is the printer on"})
     assert [k["query"] for k in c.calls] == ["which vlan is the nas on",
                                              "which vlan is the nas on, and which one is the printer on"]
 

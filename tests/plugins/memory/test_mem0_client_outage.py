@@ -132,7 +132,7 @@ def _provider(monkeypatch, host):
 
 
 def _search(p, q="where is the NAS"):
-    return json.loads(p.handle_tool_call("mem0_search", {"query": q}))
+    return json.loads(p.handle_tool_call("memory_search", {"query": q}))
 
 
 # ---- breaker ---------------------------------------------------------------------------------
@@ -199,7 +199,7 @@ def test_down_store_tool_text_says_down_not_empty(home, monkeypatch):
     first = _search(p)
     assert "DOWN" in first["error"] and "NOT an empty result" in first["error"]
     assert "No relevant memories" not in json.dumps(first)
-    prof = json.loads(p.handle_tool_call("mem0_profile", {}))
+    prof = json.loads(p.handle_tool_call("memory_profile", {}))
     assert "DOWN" in prof["error"] and "No memories stored" not in json.dumps(prof)
     for _ in range(mem0_mod._BREAKER_THRESHOLD):
         _search(p)

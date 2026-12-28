@@ -831,6 +831,9 @@ class GatewayConfig:
     loaded_from_home: bool = field(default=False, compare=False, repr=False)
     # Runtime-only: config.yaml could not be read, so platforms that only it enables are missing here.
     yaml_unreadable: bool = field(default=False, compare=False, repr=False)
+    # Runtime-only: ``(holder, was read)`` of ``platforms.discord.connection`` as this load's own read of
+    # config.yaml gave it (``gateway.relay.holder_switch.loaded_holder``); None when no load built this config.
+    discord_holder: Any = field(default=None, compare=False, repr=False)
 
     # Scalar fields serialized verbatim by ``to_dict`` (in output order).
     _SCALAR_DICT_FIELDS = (
@@ -1059,8 +1062,11 @@ def _load_gateway_config_layers(_home: Path, gw_data: dict, strict: bool) -> Gat
     layered = copy.deepcopy(gw_data)
     yaml_unreadable = False
 
+    yaml_read: Optional[dict] = None
+
     def overlay() -> dict:
-        config_loader.load_yaml_layer(_home, layered)
+        nonlocal yaml_read
+        yaml_read = config_loader.load_yaml_layer(_home, layered)
         return layered
 
     def legacy_only() -> dict:
@@ -1069,8 +1075,11 @@ def _load_gateway_config_layers(_home: Path, gw_data: dict, strict: bool) -> Gat
         abort_yaml_env_refresh()
         return gw_data
 
+    from gateway.relay import holder_switch
+    asked = holder_switch.asked(_home)
     config = GatewayConfig.from_dict(config_loader.with_yaml_fallback(_home, overlay, legacy_only, strict=strict))
     config.yaml_unreadable = yaml_unreadable
+    config.discord_holder = holder_switch.loaded_holder(_home, None if yaml_unreadable else yaml_read, asked)
     _apply_env_overrides(config)
     _validate_gateway_config(config)
     return config

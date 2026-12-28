@@ -1,6 +1,6 @@
 """A gbrain page under a private slug prefix is listed only in the chats that own it (t_89413267).
 
-Drives the real initialize(), queue_prefetch()/prefetch() and mem0_search; only gbrain's HTTP answer is faked.
+Drives the real initialize(), queue_prefetch()/prefetch() and memory_search; only gbrain's HTTP answer is faked.
 """
 import json
 import logging
@@ -68,7 +68,7 @@ def _next_turn_block(p):
 
 
 def _docs(p):
-    return [d["file"] for d in json.loads(p.handle_tool_call("mem0_search", {"query": QUERY})).get("docs", [])]
+    return [d["file"] for d in json.loads(p.handle_tool_call("memory_search", {"query": QUERY})).get("docs", [])]
 
 
 @pytest.mark.parametrize("current_turn", [True, False])

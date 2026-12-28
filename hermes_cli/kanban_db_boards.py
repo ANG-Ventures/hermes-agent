@@ -53,15 +53,7 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
     :func:`enumerating_boards`. Without that it trips the pin-contradiction
     refusal and breaks the "never raises" contract above — which matters most
     exactly where it is least expected: this function IS the discovery
-    fallback for every board sweep in the fleet::
-
-        try:
-            boards = _kb.list_boards(include_archived=False)
-        except Exception:
-            boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
-
-    (``gateway/kanban_watchers.py`` x4, ``tui_gateway/server.py``,
-    ``plugins/kanban/dashboard/plugin_api.py``). That branch runs when
+    fallback for every board sweep in the fleet (:func:`sweep_boards`). That branch runs when
     ``list_boards()`` itself failed — i.e. already degraded — and it is
     evaluated BEFORE ``enumerating_each()`` can stamp anything, so neither the
     extent nor the value-provenance mark reached it.
@@ -147,7 +139,7 @@ def retarget_project_owner(old: str, new: str) -> list[str]:
     rename`` moved that agent's ``projects.db`` with it). Only ``project_profile`` changes; returns
     the slugs rewritten."""
     changed = []
-    for meta in list_boards(include_archived=True):
+    for meta in [*list_boards(include_archived=True, skip_refused=True), *_kb.refused_boards()]:
         if meta.get("project_profile") == old:
             write_board_metadata(meta["slug"], project_profile=new)
             changed.append(meta["slug"])
@@ -174,14 +166,42 @@ def create_board(
     return meta
 
 
-def list_boards(*, include_archived: bool = True) -> list[dict]:
+def warn_phantom_board(d: Path) -> None:
+    """Warn once per process per dir: ``list_boards()`` runs on every watcher/dispatcher tick (~5 s), and an
+    unchanged phantom repeating forever buried real errors in the gateway log."""
+    if str(d) in _kb._PHANTOM_BOARD_WARNED:
+        return
+    _kb._PHANTOM_BOARD_WARNED.add(str(d))
+    _kb._log.warning(
+        "kanban: ignoring phantom board dir %s (kanban.db with 0 "
+        "tasks and no board.json). If this slug was renamed, add "
+        "it to %s; otherwise remove the directory.",
+        d, _kb.board_aliases_path(),
+    )
+
+
+_BAD_ARCHIVED_LOGGED: set[str] = set()
+
+
+def sweep_boards() -> list[dict]:
+    """The live boards a background sweep (dispatch, notify, wake, count) works on. Never raises: one bad
+    ``board.json`` costs only its own board, and a listing that fails outright leaves the default board."""
+    try:
+        return _kb.list_boards(include_archived=False, skip_refused=True)
+    except Exception:  # health: allow BLE001 -- a sweep goes on with the default board, as each did on its own
+        return [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+
+
+def list_boards(*, include_archived: bool = True, skip_refused: bool = False) -> list[dict]:
     """Enumerate all boards that exist on disk.
 
     Always includes ``default`` (even when the ``boards/default/``
     metadata dir doesn't exist, because its DB is at the legacy path).
     Other boards are discovered by scanning ``boards/`` for subdirectories
     that hold a board (:func:`_dir_holds_board`). An archived board is listed from its
-    tombstone ``board.json`` unless ``include_archived=False``.
+    tombstone ``board.json`` unless ``include_archived=False``. A ``board.json`` whose
+    ``archived`` is not true or false raises (:func:`kanban_db.board_archived`);
+    ``skip_refused`` leaves that board out instead, with one error log line per process.
 
     Returns a list of metadata dicts, sorted with ``default`` first and
     the rest alphabetically.
@@ -223,21 +243,20 @@ def list_boards(*, include_archived: bool = True) -> list[dict]:
                 # skips it only when it is genuinely empty; a dir with real cards is
                 # someone's data and must stay visible even if board.json was lost.
                 if not _dir_holds_board(child):
-                    # Warn once per process per dir: list_boards() runs on every
-                    # watcher/dispatcher tick (~5 s), and an unchanged phantom
-                    # repeating forever buried real errors in the gateway log.
-                    if (child / "kanban.db").exists() and str(child) not in _kb._PHANTOM_BOARD_WARNED:
-                        _kb._PHANTOM_BOARD_WARNED.add(str(child))
-                        _kb._log.warning(
-                            "kanban: ignoring phantom board dir %s (kanban.db with 0 "
-                            "tasks and no board.json). If this slug was renamed, add "
-                            "it to %s; otherwise remove the directory.",
-                            child,
-                            _kb.board_aliases_path(),
-                        )
+                    if (child / "kanban.db").exists():
+                        warn_phantom_board(child)
                     continue
                 meta = read_board_metadata(normed)
-                if meta.get("archived") and not include_archived:
+                try:
+                    archived = _kb.board_archived(normed, meta)
+                except _kb.KanbanBoardUnreadable as exc:
+                    if not skip_refused:
+                        raise
+                    if str(exc) not in _BAD_ARCHIVED_LOGGED:
+                        _BAD_ARCHIVED_LOGGED.add(str(exc))
+                        _kb._log.error("%s Until then sweeps leave it out, unless HERMES_KANBAN_DB pins its database.", exc)
+                    continue
+                if archived and not include_archived:
                     continue
                 entries.append(meta)
                 seen.add(normed)
@@ -276,7 +295,7 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
     _kb._assert_live_board_tree_write_allowed(d)
     if not d.exists():
         raise ValueError(f"board {normed!r} does not exist")
-    if archive and read_board_metadata(normed).get("archived") and not (d / "kanban.db").exists():
+    if archive and _kb.board_archived(normed, read_board_metadata(normed)) and not (d / "kanban.db").exists():
         # Only the tombstone is left: archiving it again would file an empty archive.
         raise ValueError(f"board {normed!r} is already archived")
 

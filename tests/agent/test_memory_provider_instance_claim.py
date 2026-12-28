@@ -362,11 +362,11 @@ def test_two_profiles_each_get_a_working_mem0_provider(homes, monkeypatch, mux, 
     assert alpha is not None and beta is not None
     (pa,), (pb,) = alpha.providers, beta.providers
     assert pa.name == pb.name == "mem0" and pa is not pb
-    assert alpha.has_tool("mem0_search") and beta.has_tool("mem0_search")
+    assert alpha.has_tool("memory_search") and beta.has_tool("memory_search")
     for name, manager in (("alpha", alpha), ("beta", beta)):
         home = next(h for h in homes if h.name == name)
         with _ProfileTurn(home):
-            result = json.loads(manager.handle_tool_call("mem0_search", {"query": "needle"}))
+            result = json.loads(manager.handle_tool_call("memory_search", {"query": "needle"}))
         assert result["count"] == 1, result
         assert result["results"][0]["memory"] == f"fact from mem0-{name}.test"
     searches = [c for c in calls if c[1] == "/search"]

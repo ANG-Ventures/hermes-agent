@@ -3609,7 +3609,7 @@
     ]
   },
   {
-    "feature": "Background review writes durable facts to mem0 (mem0_remember, opt-in)",
+    "feature": "Background review writes durable facts to the fleet memory store (memory_remember, opt-in)",
     "tests": [
       "tests/agent/test_background_review_mem0_remember.py"
     ],
@@ -7517,11 +7517,11 @@
     ]
   },
   {
-    "feature": "Core tool bundle carries the fork's tools: skill_search, kanban_attachment_read, mem0_remember, session_model, browser_lease_release",
+    "feature": "Core tool bundle carries the fork's tools: skill_search, kanban_attachment_read, memory_remember, session_model, browser_lease_release",
     "tests": [
       "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[skill_search]",
       "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[kanban_attachment_read]",
-      "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[mem0_remember]",
+      "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[memory_remember]",
       "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[session_model]",
       "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[browser_lease_release]",
       "tests/fork_canaries/test_fork_canary_core_bundle.py::test_every_full_platform_bundle_resolves_every_fork_name",

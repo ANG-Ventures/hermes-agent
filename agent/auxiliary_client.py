@@ -146,7 +146,7 @@ from agent.auxiliary_unavailable import (
     AuxiliaryClientUnavailable, clear_nous_credential_failure, missing_provider_credentials_message,
     nous_credential_failure_detail, record_nous_credential_failure)
 from hermes_constants import OPENROUTER_BASE_URL, hermes_home_key
-from utils import base_url_host_matches, base_url_hostname, base_url_origin, base_url_path, env_float, is_truthy_value, normalize_proxy_env_vars
+from utils import base_url_host_matches, base_url_hostname, base_url_origin, base_url_path, env_float, is_truthy_value
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +177,11 @@ _WARNED_KEEPALIVE_IMPORT_SKEW = False
 
 def _openai_http_client_kwargs(base_url: Optional[str], *, async_mode: bool = False) -> dict[str, Any]:
     """Inject keepalive httpx client with env-only proxy (not macOS system proxy)."""
+    if lane := gemini_elr_lane(base_url):
+        from agent.fork_ext.relay_headers import anote_aux_http_response, note_aux_http_response
+        return {"http_client": loopback_openai_http_client(
+            lane, base_url, async_mode=async_mode, verify=_resolve_aux_verify(base_url),
+            event_hooks={"response": [anote_aux_http_response if async_mode else note_aux_http_response]})}
     try:
         from agent.process_bootstrap import build_keepalive_http_client
         # S7 D1 (t_ebbae2c8 / t_d5f71d8e): the aux route id is recorded from what the WIRE saw
@@ -1012,6 +1017,8 @@ def _fast_model_from_catalog(provider_id: str) -> str:
         base_url = base_url.rstrip("/")
         if not base_url:
             return ""
+        if gemini_elr_lane(base_url, provider_id):
+            return ""  # a fixed model list: no catalog request carries the caller key
         base_url = base_url.removesuffix("/v1")
         # Nous-only args must match the pickers' or the seeded cache loses sale chrome and
         # policy-catalog expiry.
@@ -1264,6 +1271,8 @@ from agent.portal_tags import nous_portal_tags as _nous_portal_tags
 from agent.fork_ext.relay_headers import (  # S7 D1 aux route id
     aux_route_headers as _aux_route_headers,
     aux_route_scope as _aux_route_scope,
+    gemini_elr_lane,
+    loopback_openai_http_client,
 )
 
 
@@ -3179,40 +3188,7 @@ def _current_custom_base_url() -> str:
     return custom_base or ""
 
 
-def _validate_proxy_env_urls() -> None:
-    """Fail fast on malformed proxy env URLs (a shell typo like ``:6153export`` otherwise surfaces as a cryptic httpx ``Invalid port``)."""
-    from urllib.parse import urlparse
-    normalize_proxy_env_vars()
-    for key in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
-        value = str(os.environ.get(key) or "").strip()
-        if not value:
-            continue
-        try:
-            parsed = urlparse(value)
-            if parsed.scheme:
-                _ = parsed.port          # raises ValueError for e.g. '6153export'
-        except ValueError as exc:
-            raise RuntimeError(
-                f"Malformed proxy environment variable {key}={value!r}. "
-                "Fix or unset your proxy settings and try again."
-            ) from exc
-
-
-def _validate_base_url(base_url: str) -> None:
-    """Reject obviously broken custom endpoint URLs before they reach httpx."""
-    from urllib.parse import urlparse
-    candidate = str(base_url or "").strip()
-    if not candidate or candidate.startswith("acp://"):
-        return
-    try:
-        parsed = urlparse(candidate)
-        if parsed.scheme in {"http", "https"}:
-            _ = parsed.port              # raises ValueError for malformed ports
-    except ValueError as exc:
-        raise RuntimeError(
-            f"Malformed custom endpoint URL: {candidate!r}. "
-            "Run `hermes setup` or `hermes model` and enter a valid http(s) base URL."
-        ) from exc
+from agent.auxiliary_url_validation import _validate_base_url, _validate_proxy_env_urls  # noqa: E402,F401 -- call sites and tests read them here
 
 
 def _try_custom_endpoint() -> tuple[Optional[Any], Optional[str]]:
@@ -5629,6 +5605,7 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
     if not custom_base:
         logger.warning("resolve_provider_client: named custom provider %r has no base_url", provider)
         return None, None
+    gemini_elr_lane(custom_base, provider)
     from hermes_cli.config import normalize_extra_headers
     entry_headers, entry_name = normalize_extra_headers(custom_entry.get("extra_headers")), str(custom_entry.get("name") or provider)
     final_model = _normalize_resolved_model(
@@ -5752,6 +5729,7 @@ def _resolve_api_key_branch(req: _ResolveRequest, pconfig: Any, resolve_creds: C
     # Explicit base_url override: a fallback_model/custom_providers entry pointing a built-in name elsewhere.
     if req.explicit_base_url and provider != "actual":
         base_url = _to_openai_base_url(req.explicit_base_url.strip().rstrip("/"))
+    gemini_elr_lane(base_url, provider)
     final_model = _normalize_resolved_model(req.model or _get_aux_model_for_provider(provider), provider)
     # Consulted before the built-in OpenAI ladder so a registered native transport wins (#112384).
     profile_client = _api_key_profile_supplied_client(provider, api_key=api_key, base_url=base_url)

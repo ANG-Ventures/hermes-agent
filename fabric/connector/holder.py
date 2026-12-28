@@ -12,14 +12,24 @@ forward of the same port. In that home it keeps ``connector/holder-<bot_id>.db``
 After a restart it sends what the gateway had not taken, and reads each recent channel's history for what was sent
 while it was down, by the adapter's own restart sweep (``Taken`` is the transcript that sweep asks). It does the same
 after a lost Discord connection. What was sent before the holder's very first start was the gateway's to answer.
+
+A message the gateway said five times it could not take (``ChatOwnership``, ``MAX_OFFERS``) goes to
+``connector/holder-<bot_id>.dead.jsonl``, mode 0600: one JSON line with the event and the error of each try. The
+holder pages once for it (``scripts/lib/episode_pager.py`` of the install, when there is one; the same text is logged
+at ERROR either way), naming the chat and the file, and offers it no more. Nobody has read it, and nothing says it was.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import secrets
+import sys
+import time
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping
@@ -27,7 +37,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from fabric.connector.buffer import Buffer
+from fabric.connector.buffer import Buffer, Entry
 from fabric.connector.core.media import MediaShelf
 from fabric.connector.core.server import ConnectorServer
 from fabric.connector.discord.inbound import DiscordInbound, InboundEvent, discord_descriptor
@@ -104,7 +114,11 @@ class DiscordHolder:
         out = DiscordOutbound(adapter, self.server)
         # No session host shows a grant yet, so no key is known and every chat is the gateway's.
         self.ownership = ChatOwnership(self.server, {}, out.handle, say=self._say, coordinator_up=_always,
-                                       home=holder.gateway_id, buffer=buffer)
+                                       home=holder.gateway_id, buffer=buffer,
+                                       # A buffer in memory has no file to write beside: it sets nothing down.
+                                       dead_letter=partial(self._set_down, dead_letter_path(buffer.path, holder.bot_id))
+                                       if buffer.path is not None else None)
+        self._pages: set[asyncio.Task[None]] = set()
         self._sink = out.answering(self.ownership.take)
         DiscordInbound(adapter, self.server.share_file, self._take)
         adapter.set_session_store(Taken(buffer))
@@ -151,6 +165,25 @@ class DiscordHolder:
         if not result.success:
             logger.error("holder: not said in chat %s: %s", source["chat_id"], result.error)
 
+    def _set_down(self, path: Path, entry: Entry) -> None:
+        """Write *entry*, which the gateway could not take ``MAX_OFFERS`` times, to the dead-letter file *path* and
+        page once for it. Raises OSError when the line is not written: the entry then stays in the buffer."""
+        line = json.dumps({"at": time.time(), "buffer_id": entry.buffer_id, "chat": entry.chat,
+                           "tries": entry.tries, "event": entry.event})
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600), "a", encoding="utf-8") as out:
+            out.write(line + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+        last = entry.tries[-1]["error"] if entry.tries else ""
+        text = (f"Discord holder, bot {self._holder.bot_id}: a message in chat {entry.chat[2]} failed "
+                f"{len(entry.tries)} times at gateway {self._holder.gateway_id} and is set down. Nobody read it. "
+                f"It is the line with buffer_id {entry.buffer_id} in {path}; the chat's later messages go on. "
+                f"Last error: {last[:200]}")
+        logger.error("holder: %s", text)
+        page = asyncio.ensure_future(_page(f"dead-{self._holder.bot_id}-{entry.buffer_id}", text))
+        self._pages.add(page)
+        page.add_done_callback(self._pages.discard)
+
     async def _status(self, _request: web.Request) -> web.Response:
         """For the operator on this computer: is Discord connected, is the gateway, and what waits for it."""
         client = self._adapter._client
@@ -159,6 +192,33 @@ class DiscordHolder:
             "gateway_id": self._holder.gateway_id,
             "gateway_connected": self.server.link_for(self._holder.gateway_id) is not None,
             "held": len(self._buffer.unacked(self._buffer.chats()))})
+
+
+async def _page(key: str, text: str) -> None:
+    """One page for *key* through the install's episode pager, which sends a key once. No pager here (a holder's
+    computer may have none): the ERROR line above is all there is."""
+    from hermes_constants import get_default_hermes_root
+
+    script = get_default_hermes_root() / "scripts" / "lib" / "episode_pager.py"
+    if not script.is_file():
+        logger.error("holder: not paged, no %s on this computer", script)
+        return
+    try:
+        pager = await asyncio.create_subprocess_exec(
+            sys.executable, str(script), "page", "--producer", "discord-holder", "--key", key, "--via", "fleet-alert",
+            "--subsystem", "discord-holder", "--remind-h", "inf", "--text", text,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        code = await asyncio.wait_for(pager.wait(), 60)
+    except (OSError, asyncio.TimeoutError) as failed:
+        logger.error("holder: not paged for %s: %r", key, failed)
+        return
+    if code:
+        logger.error("holder: not paged for %s: the pager exited %d", key, code)
+
+
+def dead_letter_path(buffer_file: Path, bot_id: str) -> Path:
+    """Where the holder writes what it stops offering: beside the buffer's file."""
+    return buffer_file.with_name(f"holder-{bot_id}.dead.jsonl")
 
 
 async def _always() -> bool:

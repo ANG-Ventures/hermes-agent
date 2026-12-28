@@ -23,6 +23,7 @@ from agent.persistent_reasoning import strip_for_child as _strip_persistent
 from agent.prompt_cache_scope import conversation_id, resolve_prompt_cache_scope_safe
 from agent.skill_utils import LARGE_SKILL_MD_BYTES
 from agent.thread_scoped_output import thread_scoped_silence
+from session_rules.recovery import RENAMED_MEMORY_TOOLS
 
 logger = logging.getLogger(__name__)
 
@@ -589,7 +590,7 @@ _MEMORY_REVIEW_PROMPT = (
 _MEMORY_REVIEW_MEM0_CLAUSE = (
     "\n\nLong-term memory: a DURABLE fact about the user or their environment (a preference, a "
     "standing decision or correction, an account/device/topology pointer, a long-lived plan or "
-    "constraint) goes to mem0 via the mem0_remember tool, one fact per call. MEMORY.md and USER.md "
+    "constraint) goes to the fleet memory store via the memory_remember tool, one fact per call. MEMORY.md and USER.md "
     "hold short pointers only: add a pointer there only when a future session needs it before it "
     "could search. Any replace/remove you make there is a PROPOSAL for a human, not an edit. Never "
     "save work-narration, status, speculation, one-off requests or anything stale within a week; "
@@ -846,7 +847,7 @@ def _collect_review_call_details(review_messages: list[dict]) -> tuple[set, dict
     """Map review-agent tool_call ids -> parsed call arguments for notify tools. Result JSON only
     says "Entry added"; the call arguments carry action, target and content previews. Restricting
     to notify tools keeps helper tools from surfacing as memory work just because they succeeded."""
-    notify_tools = {"memory", "skill_manage", "mem0_remember"}
+    notify_tools = {"memory", "skill_manage", "memory_remember"}
     all_tool_call_ids: set = set()
     call_details: dict = {}
     for msg in review_messages or []:
@@ -959,10 +960,10 @@ def summarize_background_review_actions(
         # ``success``/``_change``.
         if not isinstance(data, dict):
             continue
-        if (call_details.get(tcid) or {}).get("tool") == "mem0_remember":
+        if (call_details.get(tcid) or {}).get("tool") == "memory_remember":
             # Own result contract ({"result", "verdict"}), no "success" key.
             if str(data.get("verdict", "")).startswith("stored"):
-                actions.append("Long-term memory (mem0) updated")
+                actions.append("Long-term memory updated")
             continue
         if not data.get("success"):
             continue
@@ -1428,9 +1429,13 @@ def _track_review_fork(agent: Any, review_agent: Any, *, register: bool) -> None
                     agent._active_children.remove(review_agent)
 
 
+def _resident_tool_names(agent: Any) -> set:
+    return {(t.get("function") or {}).get("name") for t in getattr(agent, "tools", None) or []}
+
+
 def _mem0_remember_resident(agent: Any) -> bool:
-    """mem0_remember is in the agent's tools[] (its check_fn admits it only when the knob is on)."""
-    return "mem0_remember" in {(t.get("function") or {}).get("name") for t in getattr(agent, "tools", None) or []}
+    """memory_remember is in the agent's tools[] (its check_fn admits it only when the knob is on)."""
+    return "memory_remember" in _resident_tool_names(agent)
 
 
 def _review_tool_whitelist(
@@ -1449,10 +1454,10 @@ def _review_tool_whitelist(
     # starved the loop (read_file also registers the read with the read-before-write guard).
     # Write tools stay denied — autonomous maintenance goes through skill_manage's validation.
     whitelist |= {"read_file", "search_files"}
-    # mem0_remember (opt-in, memory.background_review_mem0_write): admitted only on a memory-reviewing
+    # memory_remember (opt-in, memory.background_review_mem0_write): admitted only on a memory-reviewing
     # pass, and only when its check_fn put it in the inherited tools[] (else the model cannot see it).
     if "memory" in whitelist and _mem0_remember_resident(review_agent):
-        whitelist.add("mem0_remember")
+        whitelist.add("memory_remember")
     # ``extra_tools`` admits named parent tools (e.g. a human-gated proposal tool). The whitelist
     # can only admit, never advertise: a listed tool must already exist in the inherited schema.
     # Read-only file tools are whitelisted too (#61521, #39996): the model naturally reaches for
@@ -1474,7 +1479,10 @@ def _review_tool_whitelist(
     try:
         extra_raw = _background_review_task_config(task_cfg).get("extra_tools", [])
         if isinstance(extra_raw, list):
-            configured_extra_tools = {name.strip() for name in extra_raw if isinstance(name, str) and name.strip()}
+            names = {name.strip() for name in extra_raw if isinstance(name, str) and name.strip()}
+            resident = _resident_tool_names(review_agent)
+            # An old memory tool name means the renamed tool, unless a live tool still carries that name.
+            configured_extra_tools = {n if n in resident else RENAMED_MEMORY_TOOLS.get(n, n) for n in names}
     except Exception:
         logger.debug("background_review extra_tools parse failed", exc_info=True)
     return whitelist | configured_extra_tools, configured_extra_tools
@@ -1726,11 +1734,11 @@ def _run_review_fork(
     # tell the model that memory is available, or it will burn iterations on denied calls.
     memory_phrase_deny = " and memory for notes (add only)" if "memory" in review_whitelist else ""
     memory_phrase_prompt = "memory and skill " if "memory" in review_whitelist else "skill "
-    if "mem0_remember" in review_whitelist:
-        memory_phrase_deny += ", mem0_remember for durable facts"
-        memory_phrase_prompt = "memory, mem0_remember and skill "
+    if "memory_remember" in review_whitelist:
+        memory_phrase_deny += ", memory_remember for durable facts"
+        memory_phrase_prompt = "memory, memory_remember and skill "
     if skip_skills:
-        memory_phrase_prompt = "memory and mem0_remember " if "mem0_remember" in review_whitelist else "memory "
+        memory_phrase_prompt = "memory and memory_remember " if "memory_remember" in review_whitelist else "memory "
     set_thread_tool_whitelist(
         review_whitelist,
         deny_msg_fmt=(

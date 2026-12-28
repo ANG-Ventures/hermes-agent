@@ -46,3 +46,18 @@ def test_rename_repoints_boards_owned_by_the_agent(profile_env, tmp_path):
         conn.close()
     assert task.project_id == pid
     assert task.workspace_kind == "worktree"
+
+
+def test_a_bad_archived_flag_does_not_stop_the_owner_rewrite(profile_env):
+    """The agent has already moved: every board it owns must follow, the one with the bad flag too."""
+    import json
+
+    from hermes_cli.profile_identity import _migrate_kanban_board_owners
+
+    for slug in ("grant", "odd"):
+        kb.create_board(slug, project_id="p1", project_profile="research")
+    path = kb.board_metadata_path("odd")
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "archived": "false"}), encoding="utf-8")
+    assert _migrate_kanban_board_owners("research", "lab") is True
+    assert [kb.read_board_metadata(s)["project_profile"] for s in ("grant", "odd")] == ["lab", "lab"]
+    assert json.loads(path.read_text(encoding="utf-8"))["archived"] == "false"
