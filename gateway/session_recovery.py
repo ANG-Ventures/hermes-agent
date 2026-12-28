@@ -457,6 +457,7 @@ class SessionRecoveryMixin(SessionStoreHost):
                     migrated.platform = source.platform
                     migrated.chat_type = source.chat_type
                     self._entries[session_key] = migrated
+                    self._conversation_moved(session_key, [(legacy_key, migrated)])  # ty: ignore[missing-attribute]
                     save = self._routing_save_locked(session_key)
         if migrated is not None and save is not None:
             self._persist_routing_data(*save)

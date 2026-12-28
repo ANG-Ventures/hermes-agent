@@ -92,7 +92,10 @@ def test_after_a_resume_elsewhere_both_chats_run_the_session():
     first = _upsert(session="s1")
     second = _upsert(_source("C2"), key="k2", session="s1")
     assert store.get(first).current_session_id == store.get(second).current_session_id == "s1"
-    assert store.of_session("s1") == second, "a session leads to the last chat that ran it"
+    with pytest.raises(store.ConversationConflict):
+        store.of_session("s1")  # both run it: neither is picked
+    _upsert(session="s2")
+    assert store.of_session("s1") == second, "the chat that still runs it"
 
 
 def test_profile_rename_keeps_the_id_of_a_conversation_without_a_key():
@@ -125,9 +128,10 @@ def test_a_keyless_move_never_makes_two_chats_of_one_session():
 def test_a_local_chat_keeps_its_id_after_a_gateway_chat_resumes_its_session():
     local = _cli("s1")
     gateway = _upsert(session="s1")
-    assert store.of_session("s1") == gateway
+    assert gateway != local
     assert _cli("s1") == local
-    assert store.of_session("s1") == local, "a session leads to the last chat that ran it"
+    with pytest.raises(store.ConversationConflict):
+        store.of_session("s1")  # both run it: neither is picked
     assert _upsert(session="s1") == gateway
 
 
