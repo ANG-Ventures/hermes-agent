@@ -193,3 +193,32 @@ def test_one_turn_settles_both(rig):
     rig.tick()
     assert len(rig.adapter.handled) == 1
     assert rig.states() == [("delivered",), ("delivered",)]
+
+def test_saved_helper_claim_handles_wake(rig, monkeypatch):
+    from gateway import kanban_boomerang_wake as helper
+    monkeypatch.setattr(helper, "state_path", lambda: rig.home / "helper.json")
+    batch = collect(rig)
+    event, = batch["events"]
+    key = helper.claim_key(batch["board"], rig.tid, event.id)
+    assert helper.BoomerangWakeState().claim(key, {"task_id": rig.tid, "state": "handled"})
+    rig.tick()
+    assert rig.states() == [("handled",)] and not rig.adapter.handled
+
+
+def test_deferred_drop(rig):
+    rig.tick(paused=True)
+    rig.sql("UPDATE tasks SET status='done'")
+    assert asyncio.run(defer.tick(rig.runner())) == 0
+    assert rig.states() == [("dropped",)] and not rig.adapter.handled
+
+
+def test_coordinator_recovery(rig):
+    import json
+    collect(rig)
+    item, = notifier.home_pending(["default"], True)
+    assert not item["news"]
+    batch, = json.loads(json.dumps(notifier.home_claim([
+        {"board": item["board"], **notifier._sub_key(item["sub"]), "how": {"stamp": notifier._stamp()}}
+    ])))
+    assert batch["wake"]["recipient"] == rig.cid
+    assert batch["wake"]["replay"] == [batch["events"][0]["id"]]
