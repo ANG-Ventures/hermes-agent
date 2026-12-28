@@ -1,6 +1,7 @@
 """``hermes sessions prepare | heat | fold | release``: a session's own SQLite file, by hand (``sqlite-sessions``).
 
-No turn makes or uses a session file yet. These four commands are the only way one comes to be and goes away:
+No turn makes or uses a session file yet. These four commands are the only way one comes to be and goes away
+(``prepare`` and ``heat`` need the provider; ``fold`` and ``release``, the ways back, run under any):
 ``prepare`` makes the directories once, ``heat`` moves a session out of ``state.db`` into its file, ``fold`` checks it
 back in, and ``release`` gives a session whose file is gone or empty back to ``state.db`` with what ``state.db`` holds,
 saying what is lost before it does; with ``--discard-file`` also one whose file is there and will not fold. Each
@@ -15,6 +16,9 @@ if TYPE_CHECKING:
     from persistence.core.admin import SessionFileMove
 
 PROVIDER = "sqlite-sessions"
+#: The two ways back to state.db, which a profile needs most after its provider was set back with a session still
+#: in its file: they run under any provider.
+_ANY_PROVIDER = frozenset({"fold", "release"})
 
 
 def _line(session_id: str, rows: object, seconds: float, result: str) -> None:
@@ -103,7 +107,7 @@ def cmd_session_files(args) -> int:
     from persistence_assembly import open_profile_repair, persistence_provider, profile_scope
 
     scope = profile_scope()
-    if (provider := persistence_provider(scope)) != PROVIDER:
+    if args.sessions_action not in _ANY_PROVIDER and (provider := persistence_provider(scope)) != PROVIDER:
         print(f"✗ `hermes sessions {args.sessions_action}` needs `persistence.provider: {PROVIDER}` in this profile's "
               f"config.yaml (it is {provider}).")
         return 1

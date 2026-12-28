@@ -18,6 +18,8 @@ import pytest
 from tools import rail_preflight as rp
 from hermes_cli import kanban_worker_hosts as kwh
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):

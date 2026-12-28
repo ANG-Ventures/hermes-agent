@@ -54,10 +54,10 @@ async def prepare_compress(authority, live, payload, prepared):
     from agent.auxiliary_client import scoped_runtime_main
     from agent.context_compressor import ContextCompressor
     from agent.agent_init import _parse_config_int
+    from agent.agent_init_compression_notice import refuse_compaction_rotation
     from agent.model_metadata import estimate_request_tokens_rough
     from hermes_cli.partial_compress import (
         rejoin_compressed_head_and_tail, split_history_for_partial_compress, summarize_compress_preview)
-    from utils import is_truthy_value
     request = compress_request(payload)
     snapshot = prepared['snapshot']
     policy = restore_policy(snapshot['receipt']['policy'])
@@ -140,7 +140,7 @@ async def prepare_compress(authority, live, payload, prepared):
     # The committed boundary is announced to the engine that compressed (``on_session_start``
     # with boundary_reason="compression"), as the agent path does after its own commit.
     return dict(prepared, messages=compressed, summary=summary, post_compaction=hook, engine_owner=owner,
-                in_place=is_truthy_value(options.get('in_place'), default=True))
+                in_place=refuse_compaction_rotation(options))
 
 
 def _adopt_resident_prepared_summary(resident, compressor, session_id):

@@ -83,6 +83,7 @@ from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
 from hermes_cli.kanban_identity import audit_author, harness_made, harness_of
+from hermes_cli.kanban_run_activity import run_heartbeat_stale
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
 
@@ -582,14 +583,9 @@ def _fire_dispatch_tick_hook(
 
 # ``DEFAULT_CLAIM_TTL_SECONDS`` is re-exported from ``kanban_constants``.
 
-# If a worker's PID is still alive but its ``last_heartbeat_at`` is
-# older than this when ``release_stale_claims`` runs, treat the worker
-# as wedged and reclaim regardless of PID liveness (#29747 gap 3).
-# This catches the logic-loop case where the process is technically
-# running but not making observable progress.  ``_touch_activity``
-# bridges chunk-level liveness into ``last_heartbeat_at`` via #31752,
-# so any genuinely active worker keeps its heartbeat fresh as a side
-# effect of normal API traffic.
+# A run silent for longer than this is wedged (logic loop): ``release_stale_claims``
+# reclaims it even though its PID is alive (#29747 gap 3). ``_touch_activity`` keeps
+# any genuinely active worker's heartbeat fresh (#31752).
 DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 60 * 60
 
 # Grace added to a claim when a reclaim is deferred because the previous
@@ -2785,7 +2781,7 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     created_at    INTEGER NOT NULL,
     last_event_id INTEGER NOT NULL DEFAULT 0,
     last_ping_event_id INTEGER NOT NULL DEFAULT 0,
-    conversation_id TEXT,  -- the conversation a waking row wakes; NULL = not recorded
+    conversation_id TEXT, open_claim TEXT,  -- the conversation a waking row wakes; a claimed batch not settled (OpenClaim)
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
 
@@ -11228,6 +11224,14 @@ def _extend_run_claim(conn: sqlite3.Connection, task_id: str, expires: int) -> O
     return run_id
 
 
+def _claim_moved(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    """True when the card's run, claim, worker or heartbeat changed since ``row``
+    was read. A sweep waits up to 5 s per kill, so a later row can be minutes old."""
+    cols = ("current_run_id", "claim_lock", "worker_pid", "last_heartbeat_at")
+    fresh = conn.execute(f"SELECT {', '.join(cols)} FROM tasks WHERE id = ?", (row["id"],)).fetchone()
+    return fresh is None or any(fresh[c] != row[c] for c in cols)
+
+
 def release_stale_claims(
     conn: sqlite3.Connection, *, signal_fn=None, failure_limit: Optional[int] = None,
 ) -> int:
@@ -11241,19 +11245,12 @@ def release_stale_claims(
 
     A host-local worker that is still alive gets its claim *extended* instead
     (a slow model can sit longer than the TTL inside one tool-free call, so no
-    heartbeat) — unless ``last_heartbeat_at`` is older than
+    heartbeat) — unless the run itself has been silent (``run_heartbeat_stale``) for
     ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS`` (wedged; ``_touch_activity``
     keeps any genuinely active worker fresh). Safe to call often.
 
-    Reclaiming a live worker mid-flight produces the spawn- then-immediately-reclaim loop seen on slow
-    models that spend longer than ``DEFAULT_CLAIM_TTL_SECONDS`` inside a single tool-free LLM call (#23025):
-    no tool calls means no ``kanban_heartbeat``, even though the subprocess is healthy.
-    Backstop (#29747 gap 3): if the worker's PID is still alive but its ``last_heartbeat_at`` is stale by
-    more than ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS`` (1h), the worker has been making no observable
-    progress and we reclaim anyway — even if ``_pid_alive`` is still true. This catches the
-    wedged-in-a-logic-loop case where the process is technically running but accomplishing nothing.
-    ``_touch_activity`` (run_agent.py) bridges chunk-level liveness into ``last_heartbeat_at`` via #31752,
-    so any genuinely active worker keeps its heartbeat fresh as a side effect of normal API traffic.
+    Reclaiming a live worker mid-flight produces the spawn-then-reclaim loop seen on slow models (#23025);
+    never reclaiming one leaves a logic loop running forever (#29747 gap 3).
     ``enforce_max_runtime`` and ``detect_crashed_workers`` remain the upper bounds for genuinely wedged or
     dead workers.
     """
@@ -11262,7 +11259,8 @@ def release_stale_claims(
     host_prefix = _host_prefix()
     stale = conn.execute(
         "SELECT id, claim_lock, worker_pid, worker_started_at, claim_expires, last_heartbeat_at, "
-        "       assignee, current_run_id "
+        "       assignee, current_run_id, "
+        "       (SELECT started_at FROM task_runs WHERE id = tasks.current_run_id) AS run_started_at "
         "FROM tasks "
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
         "  AND claim_expires < ?", (now,),
@@ -11273,9 +11271,10 @@ def release_stale_claims(
             continue
         host_local = (row["claim_lock"] or "").startswith(host_prefix)
         hb = _to_epoch(row["last_heartbeat_at"])
-        # Backstop: a heartbeat older than the max-stale threshold means no
+        # Backstop: a run silent past the max-stale threshold makes no
         # observable progress — reclaim even if the PID is alive (logic loop).
-        heartbeat_stale = hb is not None and (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
+        heartbeat_stale = run_heartbeat_stale(
+            hb, _to_epoch(row["run_started_at"]), now, DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS)
         started_at = _row_get(row, "worker_started_at")
         # Identity, not bare liveness: a recycled holder must not keep
         # extending a dead worker's claim forever (t_0ae83825).
@@ -11300,11 +11299,12 @@ def release_stale_claims(
             if pending is not None and _tp.extend_claim(conn, row, now, pending):
                 continue
 
+        owner_window = _worker_owner_window(conn, row["id"], row["worker_pid"], row["current_run_id"])
+        if _claim_moved(conn, row):
+            continue    # a beat or a new run since the SELECT: the next sweep re-judges it
         termination = _terminate_reclaimed_worker(
             row["worker_pid"], row["claim_lock"], signal_fn=signal_fn, started_at=started_at,
-            owner_window=_worker_owner_window(
-                conn, row["id"], row["worker_pid"], row["current_run_id"],
-            ),
+            owner_window=owner_window,
             conn=conn, task_id=row["id"], run_id=row["current_run_id"],
         )
         # A live worker of ours must keep its claim (else a duplicate spawns beside it).

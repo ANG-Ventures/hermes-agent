@@ -35,6 +35,15 @@ def _run(capsys, action, **kwargs) -> tuple[int, list[str]]:
     return code, capsys.readouterr().out.strip().splitlines()
 
 
+def _parsed(*argv) -> argparse.Namespace:
+    """The arguments as the real ``hermes sessions`` parser reads them."""
+    from hermes_cli.subcommands.sessions import build_sessions_parser
+
+    parser = argparse.ArgumentParser()
+    build_sessions_parser(parser.add_subparsers(dest="command"), cmd_sessions=cmd_sessions)
+    return parser.parse_args(["sessions", *argv])
+
+
 def _states(home) -> dict:
     with closing(sqlite3.connect(home / "state.db")) as conn:
         return dict(conn.execute("SELECT id, file_state FROM sessions"))
@@ -48,12 +57,53 @@ def _files(home) -> list[str]:
     return sorted(path.name for path in (home / "sessions").glob("??/*.db"))
 
 
-def test_each_command_refuses_under_the_sqlite_provider(home, capsys):
+def test_prepare_and_heat_refuse_under_the_sqlite_provider(home, capsys):
     (home / "config.yaml").write_text("persistence:\n  provider: sqlite\n", encoding="utf-8")
-    for action in ("prepare", "heat", "fold", "release"):
+    for action in ("prepare", "heat"):
         code, out = _run(capsys, action, session_id="a", accept_loss=True)
         assert code == 1 and "sqlite-sessions" in out[0]
     assert not _prepared(home) and set(_states(home).values()) == {None}
+
+
+def _back_to_sqlite(home, capsys) -> None:
+    """``a`` and ``b`` heated, ``a`` given a row only its file has, then the provider set back to ``sqlite``."""
+    _run(capsys, "prepare")
+    for session_id in ("a", "b"):
+        _run(capsys, "heat", session_id=session_id)
+    with closing(sqlite3.connect(next((home / "sessions").glob("??/a.db")))) as conn:
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
+                     "VALUES ('a', 'user', 'only in the file', 9.0, 'u1')")
+        conn.commit()
+    (home / "config.yaml").write_text("persistence:\n  provider: sqlite\n", encoding="utf-8")
+
+
+def test_a_delete_and_a_prune_under_the_sqlite_provider_say_what_to_run_and_the_fold_still_works(home, capsys):
+    """Reader F8 (card t_9efd679a): with a session still in its file and the provider set back, ``fold`` refused
+    because of the provider, so there was no way back, and ``sessions delete`` ended in a traceback."""
+    with closing(sqlite3.connect(home / "state.db")) as conn:  # old enough for a prune to pick
+        conn.execute("UPDATE messages SET timestamp = 1.0")
+        conn.execute("UPDATE sessions SET started_at = 1.0, ended_at = 2.0, effective_last_active = 2.0, "
+                     "last_activity_at = 2.0, end_reason = 'done'")
+        conn.commit()
+    _back_to_sqlite(home, capsys)
+    code, out = _run(capsys, "delete", session_id="a", yes=True)
+    assert code == 1 and "hermes sessions fold --all" in out[-1] and _states(home)["a"] == "file"
+    code, out = _run(capsys, "prune", older_than=1, yes=True, force=True, dry_run=False, owner_endpoint=None)
+    assert code == 1 and "hermes sessions fold --all" in out[-1] and _states(home)["b"] == "file"
+    code, out = _run(capsys, "fold", all=True)
+    assert code == 0 and [line.split("\t")[::3] for line in out] == [["a", "folded"], ["b", "folded"]]
+    assert set(_states(home).values()) == {None}
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE content = 'only in the file'").fetchone()[0] == 1
+    assert _run(capsys, "delete", session_id="a", yes=True)[0] is None and "a" not in _states(home)
+
+
+def test_a_release_runs_under_the_sqlite_provider_too(home, capsys):
+    _back_to_sqlite(home, capsys)
+    for path in (home / "sessions").glob("??/b.db*"):
+        path.unlink()
+    code, out = _run(capsys, "release", session_id="b", accept_loss=True)
+    assert code == 0 and out[-1].split("\t")[::3] == ["b", "released"] and _states(home)["b"] is None
 
 
 def test_prepare_heat_and_fold_print_one_line_per_session(home, capsys):
@@ -176,3 +226,22 @@ def test_release_with_discard_file_says_what_each_side_holds_and_keeps_the_file(
     assert code == 0 and out[1].split("\t")[::3] == ["a", "released"] and _states(home)["a"] is None and _files(home) == []
     assert [entry.name.split(".")[0] for entry in (home / "sessions" / ".trash").iterdir()
             if entry.name.endswith(".released")] == ["a"]
+
+
+def test_the_command_line_itself_takes_discard_file_and_offline(home, capsys):
+    """The reader removed ``--discard-file`` from the parser and every test stayed green: they all built the
+    arguments by hand."""
+    for argv in (("prepare",), ("heat", "a"), ("heat", "b")):
+        assert cmd_sessions(_parsed(*argv)) == 0
+    persistence_assembly.close_all_stores()
+    with closing(sqlite3.connect(next((home / "sessions").glob("??/a.db")))) as conn:
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
+                     "VALUES ('a', 'user', 'only in the file', 9.0, 'u1')")
+        conn.commit()
+    assert cmd_sessions(_parsed("release", "a", "--discard-file")) == 1 and _states(home)["a"] == "file"
+    assert cmd_sessions(_parsed("release", "a", "--discard-file", "--accept-loss")) == 0 and _states(home)["a"] is None
+    persistence_assembly.close_all_stores()
+    assert [entry.name.split(".")[0] for entry in (home / "sessions" / ".trash").iterdir()
+            if entry.name.endswith(".released")] == ["a"]
+    assert cmd_sessions(_parsed("fold", "--all", "--offline")) == 0 and _states(home)["b"] is None
+    capsys.readouterr()

@@ -1,13 +1,38 @@
-"""Compression banner and once-per-profile Codex notices."""
+"""Compression banner, once-per-profile Codex notices and the refusal of rotating compaction."""
 
 from __future__ import annotations
 
+import logging
+import threading
 from contextlib import suppress
 from typing import Any, Optional
 
 from agent.native_compaction import is_codex_compaction_route
 from agent.oneshot_footprint import agent_is_oneshot
 from hermes_constants import get_hermes_home
+from utils import is_truthy_value
+
+# Same logger name as run_agent and agent_init.
+logger = logging.getLogger("run_agent")
+_rotation_refused_profiles: set[str] = set()
+_rotation_refused_lock = threading.Lock()
+
+
+def refuse_compaction_rotation(cfg: dict[str, Any]) -> bool:
+    """``compression.in_place`` as this fork honors it: always True. A compaction that starts a new
+    session leaves cards, wakes and processes holding a dead session id, so a false value is refused
+    with one error per profile and process (one process can serve several profiles)."""
+    if not is_truthy_value(cfg.get("in_place"), default=True):
+        from hermes_cli.profiles import get_active_profile_name
+        profile = get_active_profile_name()
+        with _rotation_refused_lock:
+            first = profile not in _rotation_refused_profiles
+            _rotation_refused_profiles.add(profile)
+        if first:
+            logger.error(
+                "compression.in_place: false in profile %r is refused: compaction would end the session and "
+                "start a new one. Compacting in place; remove the setting from config.yaml.", profile)
+    return True
 
 
 def offer_codex_native_compaction(agent: Any) -> None:

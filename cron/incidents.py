@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Collection, Dict, Iterator, List, Optional
 
 from cron import executions as _executions
+from cron.run_outcome import RunOutcome
 from hermes_constants import get_hermes_home
 from hermes_time import now as _hermes_now
 
@@ -130,7 +131,7 @@ def _redact_error(error: str) -> str:
     return text[:MAX_ERROR_CHARS]
 
 
-def _error_signature(job_id: str, error: str) -> str:
+def _error_signature(job_id: str, error: str, outcome: Optional[RunOutcome] = None) -> str:
     """Dedup key: stable for same job + same normalized error prefix. A script that printed
     FINDINGS signs on them, not on a status line above them (t_c7381202), and signs the WHOLE
     findings text: it is the script's own stable statement, so no cut decides identity. Raw output
@@ -139,9 +140,9 @@ def _error_signature(job_id: str, error: str) -> str:
     beside the findings is signed after the body (t_7597d9ad, ruling:t_7597d9ad-signature)."""
     from cron.script_findings import failure_key_parts, script_findings
 
-    body, tail = failure_key_parts(error)
+    body, tail = failure_key_parts(error, outcome)
     normalized = _normalize_error(body or "")
-    if script_findings(error) is None:
+    if script_findings(error, outcome) is None:
         normalized = _DURATION_RE.sub("#s", normalized)[:_MAX_SIGNATURE_ERROR_CHARS]
     if tail:
         normalized += f"\nstderr-tail:{tail}"
@@ -169,15 +170,16 @@ def _classify_failure_type(error: str) -> str:
 
 def upsert_incident(
     job_id: str, error: str, *, job_name: Optional[str] = None, failure_type: Optional[str] = None,
-    output_file: Optional[str] = None,
+    output_file: Optional[str] = None, outcome: Optional[RunOutcome] = None,
 ) -> tuple[str, bool]:
     """Record (or refresh) the incident for ``job_id`` + ``error``; returns ``(incident_id,
     is_new)``. An existing row for the signature refreshes
     ``last_seen_at``/``error``/``failure_type``/``output_file`` and keeps its state — a ``closed`` incident stays
     closed, while a ``resolved`` one (job recovered, then broke the same way again) re-opens as
-    ``detected`` so the operator is alerted once more. A changed error text mints a new incident."""
+    ``detected`` so the operator is alerted once more. A changed error text mints a new incident.
+    ``outcome``: how the run's script ended, when it ran one."""
     job_id = str(job_id or "")
-    sig = _error_signature(job_id, error)
+    sig = _error_signature(job_id, error, outcome)
     stored_error = _redact_error(error)
     incident_id = _incident_id(job_id, sig)
     now = _hermes_now().isoformat()

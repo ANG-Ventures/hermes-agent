@@ -579,11 +579,12 @@ async def _migrate_on_a_loop(store):
 @pytest.mark.timeout(60)
 def test_an_inline_write_takes_over_the_queued_snapshots_retired_keys(tmp_path, monkeypatch):
     """The queued snapshot is dropped, so the alias it was allowed to retire must ride on the newer write: without
-    it the uniqueness check refuses that write. The writer thread never starts, so nothing races the takeover."""
+    it the uniqueness check refuses that write. The writer thread does nothing, so nothing races the takeover."""
     store = _store_with_an_alias_in_the_mirror(tmp_path, monkeypatch)
-    monkeypatch.setattr(store, "_ensure_sessions_json_writer_locked", lambda: None)
-    asyncio.run(_migrate_on_a_loop(store))
-    assert store._sessions_json_pending is not None
+    with monkeypatch.context() as idle:
+        idle.setattr(store, "drain_sessions_json_writes", lambda timeout: True)
+        asyncio.run(_migrate_on_a_loop(store))
+    assert store._routing_file.queued
     store._entries[_CANONICAL].session_id = "newer"
     store._save_index()
     mirror = _mirror(store)
@@ -643,18 +644,20 @@ def test_mirror_stays_inline_when_state_db_did_not_commit(tmp_path, monkeypatch)
 
 
 @pytest.mark.timeout(60)
-def test_writer_thread_retires_on_shutdown(tmp_path, monkeypatch):
-    """``close_all_db_handles`` (the shutdown path) must drain and stop it."""
+def test_shutdown_lands_a_queued_write(tmp_path, monkeypatch):
+    """``close_all_db_handles`` (the shutdown path) writes what is queued, whether or not its thread ran."""
     store = _make_store(tmp_path, monkeypatch)
-    key = _seed_entries(store, keys=5)
+    _seed_entries(store, keys=5)
 
     async def main():
         store._save_index()
-        await asyncio.sleep(0)
 
-    asyncio.run(main())
-    assert store.stop_sessions_json_writer(timeout=20.0)
-    assert store._sessions_json_writer is None
+    with monkeypatch.context() as idle:
+        idle.setattr(store, "drain_sessions_json_writes", lambda timeout: True)
+        asyncio.run(main())
+    assert not (store.sessions_dir / "sessions.json").exists()
+    store.close_all_db_handles()
+    assert not store._routing_file.queued
     assert (store.sessions_dir / "sessions.json").exists()
 
 

@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import re
-from functools import partial
+import socket
+import time
+from functools import lru_cache, partial
 from pathlib import Path
 import weakref
 from typing import Any, Callable, Optional
@@ -311,12 +314,63 @@ async def _entered_as(served_profile: str, scope: Any):
 # --- The board on another computer (hermes_cli.kanban_coordinator READERS) ---
 # A gateway whose board is away keeps routing and delivering; what reads or writes the board runs on its home.
 
-SUB_OPS = frozenset({"advance_notify_cursor", "rewind_notify_cursor", "remove_notify_sub", "record_notify_ping"})
+SUB_OPS = frozenset({"advance_notify_cursor", "rewind_notify_cursor", "remove_notify_sub", "record_notify_ping",
+                     "give_up_claim"})
 
 
 def _sub_key(sub: dict) -> dict:
     return {"task_id": sub["task_id"], "platform": sub["platform"], "chat_id": sub["chat_id"],
             "thread_id": sub.get("thread_id") or ""}
+
+
+#: A claimant on another computer cannot be asked whether it lives: its claim counts as left after this long.
+# limit-reason: longer than any tick measured (minutes); a card's home moves between hosts rarely
+FOREIGN_CLAIM_S = 3600
+
+#: A batch whose delivery ends the process would be claimed again at every restart, with all others behind it.
+# limit-reason: operator ruling 2026-12-27: the third gateway that dies with a batch is the last that gets it
+MAX_CLAIMS = 3
+
+
+@lru_cache(maxsize=1)
+def _claim_host() -> str:
+    """This computer in a claim: its id in the fleet host list, whatever its hostname reads (the list has the aliases);
+    the short hostname when there is no list or it does not know the name. Read once: a process keeps its name."""
+    from gateway.slash_host import this_host
+    return this_host()
+
+
+def claimant_id() -> str:
+    """This gateway process, in a subscription's ``open_claim``."""
+    from gateway.status import get_current_boot_id
+    return f"{_claim_host()}|{get_current_boot_id()}"
+
+
+_CLAIM_NO = itertools.count(1)
+
+
+def _stamp(tries: int = 1) -> str:
+    """What a claim of this process made now says after its cursors (``kanban_db_notify.OpenClaim``)."""
+    return f"{int(time.time())}:{next(_CLAIM_NO)}:{tries}:{claimant_id()}"
+
+
+def _claimant_lives(claim: Any) -> bool:
+    """Whether the gateway process of ``claim`` still runs: on this computer the process table says so."""
+    from gateway.status import _pid_exists, is_boot_id_alive
+    host, _, boot_id = claim.claimant.partition("|")
+    if host != _claim_host():
+        return time.time() - claim.at <= FOREIGN_CLAIM_S
+    pid, _, started = boot_id.partition(":")
+    # No start time: psutil could not read it when the claim was made. The pid alone decides then.
+    return is_boot_id_alive(boot_id) if started else pid.isdigit() and _pid_exists(int(pid))
+
+
+def unwritten_settles(runner: Any) -> set:
+    """The claims (``open_claim``) of the batches this process delivered and could not settle on the board. A claim is
+    found under any key: the subscription may have moved to another chat during the delivery."""
+    if not hasattr(runner, "_kanban_unwritten_settles"):
+        runner._kanban_unwritten_settles = set()
+    return runner._kanban_unwritten_settles
 
 
 def _board_slugs_once(kb: Any):
@@ -338,16 +392,18 @@ def _board_slugs_once(kb: Any):
         yield slug
 
 
-def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> None:
-    """``kanban_db_notify.<op>`` for one subscription on its board, on the computer that has the board."""
+def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> Any:
+    """``kanban_db_notify.<op>`` for one subscription on its board, on the computer that has the board. A cursor write
+    ends the claim ``sub`` was claimed with (its ``open_claim``) and no other."""
     from hermes_cli import kanban_coordinator as kco
     from hermes_cli.kanban_db_ioerr import note_board_ioerr
     if op not in SUB_OPS:
         raise ValueError(f"{op} is not a subscription operation")
+    if op in ("advance_notify_cursor", "rewind_notify_cursor") and sub.get("open_claim"):
+        extra.setdefault("claim", sub["open_claim"])
     pointer = kco.away()
     if pointer is not None:
-        kco.at_home("notify-sub-op", pointer, board=board, op=op, sub=_sub_key(sub), **extra)
-        return
+        return kco.at_home("notify-sub-op", pointer, board=board, op=op, sub=_sub_key(sub), **extra)
     # Cursor writes are machine flow: the sub's board slug must resolve through the env pin on a
     # dispatcher-pinned box (same as the notifier tick), or advance/rewind land on a per-slug DB the
     # notifier never reads and cursors silently reset.
@@ -355,7 +411,7 @@ def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> None:
         conn = None
         try:
             conn = _kbc().connect(board=board)
-            getattr(_kbn(), op)(conn, **_sub_key(sub), **extra)
+            return getattr(_kbn(), op)(conn, **_sub_key(sub), **extra)
         except Exception as exc:
             note_board_ioerr(exc, where=f"notifier:{op}", board=board, conn=conn)
             raise
@@ -364,9 +420,14 @@ def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> None:
                 conn.close()
 
 
+def _has_news(conn: Any, sub: dict) -> bool:
+    return bool(_kbn().unseen_events_for_sub(conn, **_sub_key(sub), kinds=TERMINAL_KINDS)[1])
+
+
 def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> list[dict]:
-    """On the board's home: the subscriptions of ``profiles`` that have unseen events, as ``{board, sub}``. Nothing is
-    claimed: the asking gateway first drops those it has no adapter for. ``gc_days`` runs the stale-sub sweep."""
+    """On the board's home: the subscriptions of ``profiles`` that have unseen events (``news``) or a claim nobody
+    settled, as ``{board, sub, news}``. Nothing is claimed: the asking gateway first drops those it has no adapter for.
+    ``gc_days`` runs the stale-sub sweep."""
     from hermes_cli import kanban_db as kb
     out: list[dict] = []
     with _pin_first():
@@ -375,14 +436,15 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> lis
                 if gc_days:
                     _kbn().purge_stale_done_notify_subs(conn, max_age_days=gc_days)
                 for sub in _kbn().list_notify_subs(conn, notifier_profiles=set(profiles), include_unowned=include_unowned):
-                    if _kbn().unseen_events_for_sub(conn, **_sub_key(sub), kinds=TERMINAL_KINDS)[1]:
-                        out.append({"board": slug, "sub": sub})
+                    news = _has_news(conn, sub)
+                    if news or sub.get("open_claim"):
+                        out.append({"board": slug, "sub": sub, "news": news})
     return out
 
 
 def home_claim(items: list) -> list[dict]:
-    """On the board's home: claim each ``{board, task_id, platform, chat_id, thread_id}``'s unseen events. One row
-    per item that had any, with ``i`` its place in ``items``."""
+    """On the board's home: claim each ``{board, task_id, platform, chat_id, thread_id, how}``'s unseen events, ``how``
+    from ``_Collector._claim_how``. One row per item that had any, with ``i`` its place in ``items``."""
     from dataclasses import asdict
     from hermes_cli import kanban_db as kb
     out: list[dict] = []
@@ -393,10 +455,13 @@ def home_claim(items: list) -> list[dict]:
             if board not in conns:
                 conns[board] = stack.enter_context(contextlib.closing(_kbc().connect(board=board)))
             key = {k: item[k] for k in ("task_id", "platform", "chat_id", "thread_id")}
-            old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(conns[board], **key, kinds=TERMINAL_KINDS)
+            how = item.get("how", {})
+            old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
+                conns[board], **key, kinds=TERMINAL_KINDS, **how)
             if events:
                 task = kb.get_task(conns[board], item["task_id"])
                 out.append({"i": i, "old_cursor": old_cursor, "cursor": cursor, "events": [asdict(ev) for ev in events],
+                            "claim": _kbn().claim_text(old_cursor, cursor, how.get("stamp")),
                             "task": asdict(task) if task else None})
     return out
 
@@ -685,6 +750,9 @@ class _Collector:
         self.gc_retention_days = gc_retention_days
         self.home_cache = home_cache if home_cache is not None else _hr.HomeCache()
         self.deliveries: list[dict] = []
+        # This tick claims one batch only: one that already ended all but the last gateway it may have (_claim_how).
+        self.alone, self.alone_taken = getattr(runner, "_kanban_last_claim_due", False), False
+        runner._kanban_last_claim_due = False
         # kanban.notify_suppress (t_4c7da648), re-read per tick, per OWNING profile: a multiplexing gateway serves
         # several profiles from this one loop and each subscription's owner sets its own policy (Prism P1
         # dc5a880e1f16).
@@ -753,17 +821,18 @@ class _Collector:
             pending = at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
                               include_unowned=self.include_unowned,
                               gc_days=self.gc_retention_days if self.gc_due else 0)
-            wanted = [item for item in pending if self._routable(item["sub"])]
+            wanted = [{**item, "how": how} for item in pending if self._routable(item["sub"]) and (
+                how := self._claim_how(item["board"], item["sub"], lambda item=item: item["news"])) is not None]
             claimed = at_home("notify-claim", pointer, items=[
-                {"board": item["board"], **_sub_key(item["sub"])} for item in wanted]) if wanted else []
+                {"board": item["board"], **_sub_key(item["sub"]), "how": item["how"]} for item in wanted]) if wanted else []
         except KanbanBoardAway as exc:
             logger.debug("kanban notifier: the board's home did not answer: %s", exc)
             return self.deliveries
         if not claimed:
             return self.deliveries
         rows: list[dict[str, Any]] = [
-            {"sub": wanted[got["i"]]["sub"], "old_cursor": got["old_cursor"], "cursor": got["cursor"],
-             "board": wanted[got["i"]]["board"], "events": _readable_payloads([self.kb.Event(**ev) for ev in got["events"]]),
+            {"sub": {**wanted[got["i"]]["sub"], "open_claim": got.get("claim")},
+             "old_cursor": got["old_cursor"], "cursor": got["cursor"], "board": wanted[got["i"]]["board"], "events": _readable_payloads([self.kb.Event(**ev) for ev in got["events"]]),
              "task": self.kb.Task(**got["task"]) if got["task"] else None} for got in claimed]
         # Boomerang-wake keeps its retry counters in a file on THIS computer and its child works the card: off
         # while the board is away, so every wake surfaces (what its stop file does).
@@ -884,6 +953,68 @@ class _Collector:
         extra = {"home": _kw.format_home_line(home_sid, home_row), "home_res": home_res, "self_event_ids": self_ids}
         return extra, ask
 
+    def _claim_how(self, slug: str, sub: dict, news: Callable[[], bool]) -> Optional[dict]:
+        """How this tick claims the subscription: ``stamp`` and ``take_over`` of ``claim_unseen_events_for_sub``. None:
+        not in this tick. ``news``: whether the card has events behind the cursor.
+
+        An ``open_claim`` is a batch nobody settled: its gateway was killed, or this one could not put it back. A tick
+        collects only after it has ended every batch of the tick before, so a claim of this process is never one still
+        in delivery. The batch is claimed again by itself, and what is new after it: only its own events count its
+        tries. The last gateway that gets a batch (``MAX_CLAIMS``) delivers it in a tick of its own, whatever led to
+        the claim: when that one dies as well, it was this batch and none that was claimed beside it."""
+        raw = sub.get("open_claim")
+        if raw is None:
+            return None if self.alone else {"stamp": _stamp()}
+        claim = _kbn().OpenClaim.parse(raw)
+        if claim is None or claim.new_cursor != sub["last_event_id"]:
+            if self.alone:
+                return None
+            logger.info("kanban notifier: open claim %s of %s is not at its cursor (%s) any more; cleared",
+                        raw, sub["task_id"], sub["last_event_id"])
+            return {"stamp": _stamp(), "take_over": raw}
+        if raw in unwritten_settles(self.runner):
+            try:   # delivered, only the board did not take it
+                sub_op(slug, "advance_notify_cursor", sub, new_cursor=claim.new_cursor)
+            except Exception as exc:  # health: allow BLE001 -- the next tick tries again
+                logger.debug("kanban notifier: settled claim of %s still open: %s", sub["task_id"], exc)
+                return None
+            unwritten_settles(self.runner).discard(raw)
+            return None if self.alone else {"stamp": _stamp()}
+        tries = min(claim.tries + 1, MAX_CLAIMS)
+        if claim.claimant == claimant_id():   # not put back: no gateway died of it
+            tries = claim.tries
+        elif _claimant_lives(claim):
+            # On another computer it may be dead all the same, and here it may hang: news on the card do not wait for it.
+            elsewhere = not claim.claimant.startswith(f"{_claim_host()}|") or time.time() - claim.at > FOREIGN_CLAIM_S
+            if not elsewhere or not news():
+                return None
+        elif claim.tries >= MAX_CLAIMS:
+            self._give_up(slug, sub, claim)
+            return None
+        if tries >= MAX_CLAIMS:
+            if not self.alone or self.deliveries or self.alone_taken:
+                self.runner._kanban_last_claim_due = True   # the next tick is for one of these
+                return None
+            self.alone_taken = True
+        elif self.alone:
+            return None
+        logger.info("kanban notifier: events %d-%d of %s were claimed by %s and not settled; delivering them again "
+                    "(claim %d of %d)", claim.old_cursor + 1, claim.new_cursor, sub["task_id"], claim.claimant,
+                    tries, MAX_CLAIMS)
+        return {"stamp": _stamp(tries), "take_over": raw}
+
+    @staticmethod
+    def _give_up(slug: str, sub: dict, claim: Any) -> None:
+        """The batch every gateway died with: paged (once per batch), ended, and named in a comment on its card."""
+        from gateway.shutdown_forensics import start_page
+        fault = (f"kanban notifier: events {claim.old_cursor + 1}-{claim.new_cursor} of {sub['task_id']} (board {slug}) given "
+                f"up: {claim.tries} gateways ended while they delivered them to {sub['platform']}:{sub['chat_id']}")
+        logger.error("%s", fault)
+        key = f"{slug}:{':'.join(_sub_key(sub).values())}:{claim.old_cursor}-{claim.new_cursor}"
+        if not start_page("kanban-notifier-batch", key, f"⚠️ {fault}. The card has a comment that names them."):
+            logger.error("kanban notifier: the batch of %s that was given up was not paged", sub["task_id"])
+        sub_op(slug, "give_up_claim", sub, claim=str(claim), kinds=list(TERMINAL_KINDS))
+
     def _put_back(self, slug: str, sub: dict, cursor: int, old_cursor: int, events: list) -> None:
         """Rewind a claim nothing was delivered of."""
         try:
@@ -912,15 +1043,17 @@ class _Collector:
         """Claim one subscription's unseen events and read what the delivery decides with; None when skipped or
         nothing new."""
         from hermes_cli.kanban_db_ioerr import note_board_ioerr
-        if not self._routable(sub):
+        how = self._claim_how(slug, sub, lambda: _has_news(conn, sub)) if self._routable(sub) else None
+        if how is None:
             return None
         old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
             conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
-            thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS,
+            thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS, **how,
         )
         if not events:
             return None
         # The cursor has moved: from here a failure puts it back or delivers with less.
+        sub = {**sub, "open_claim": _kbn().claim_text(old_cursor, cursor, how["stamp"])}
         events = _readable_payloads(events)
         try:
             task = self.kb.get_task(conn, sub["task_id"])

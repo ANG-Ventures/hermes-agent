@@ -569,15 +569,17 @@ def closed_wait(only: Any, held: dict, pin: Any) -> Optional[str]:
 
 
 def _closed(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, silent: set, runs: Callable[[str], bool],
-            assignee: Optional[str], board: Optional[str], cache: dict) -> str:
-    """Why each host fit for this card's loop is not asked for it now: the first of :func:`loop_hosts`' reasons."""
+            assignee: Optional[str], board: Optional[str], cache: dict, left_out: Callable[[str], str]) -> str:
+    """Why each host fit for this card's loop is not asked for it now: the first of :func:`loop_hosts`' reasons. Then the
+    hosts the card is limited to that run no loops: they are why none is left (t_f1b1a9c8). ``left_out`` says which line
+    of the card leaves a host out."""
     from hermes_cli import kanban_db as kb, kanban_pause_hold
     names = {str(h).lower() for h in (plan.hosts if only is None else only)}
     board = kb._normalize_board_slug(board) or kb.get_current_board()
     refused = refused_by(conn, row["id"])
     checks: tuple[Callable[[str], Any], ...] = (
         lambda n: n in refused and "refused its loop",
-        lambda n: n.lower() not in names and "not a host this card can use",
+        lambda n: n.lower() not in names and left_out(n),
         lambda n: assignee not in plan.hosts[n].profiles and f"does not serve {assignee}",
         lambda n: plan.board_refusal(n, board),
         lambda n: plan.pin_host_refusal(n, skip_admission=True),
@@ -585,14 +587,18 @@ def _closed(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, silent: se
         lambda n: n in silent and "no answer to this tick's probe",
         lambda n: not runs(n) and "its provider's door does not answer there",
     )
+    fit = fit_hosts(row["body"])
     said = [f"{n}: {next((why for why in (check(n) for check in checks) if why), 'open')}"
-            for n in sorted(fit_hosts(row["body"])) if n in plan.hosts]
+            for n in sorted(fit) if n in plan.hosts]
+    if only is not None:
+        said += [f"{n}: the card can use it, but it is not ready for worker loops"
+                 for n in sorted(plan.hosts) if n.lower() in names and n not in fit]
     return "; ".join(said) or "none of them is a pool host of this board"
 
 
 def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: Any, *how: Any, route: str,
                     force_host: Optional[str], studio_loop: bool, cache: dict, conn: sqlite3.Connection,
-                    board: Optional[str]) -> Any:
+                    board: Optional[str], left_out: Callable[[str], str]) -> Any:
     """The hosts the allocator is asked for: the card's routed hosts ``only`` (None = every pool host), and once one has
     refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. The agent start line holds only a
     start whose agent loop would run on this host: while it holds, a card whose loop can go to a pool host is asked of
@@ -601,7 +607,8 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
     :func:`loop_hosts` has the relay door this card's loop calls, every host that cannot run it is left out; one that
     did not answer this tick's probe does not count (a full one does). For ``kanban admit --host any``, while :func:`start_hold` holds:
     those that ``host_loop`` passes, so that a pick is a start. With none, ``only`` as it was: a loop on this host, which
-    a hold refuses with :func:`held_reason`. A pin or an admit to one host is left alone. ``how``: assignee, fallback."""
+    a hold refuses with :func:`held_reason`. A pin or an admit to one host is left alone. ``how``: assignee, fallback.
+    ``left_out``: why a host is not in ``only``, for the wait."""
     if route != "portable" or force_host not in (None, ADMIT_ANY):
         return only
     fit = fit_hosts(row["body"])
@@ -611,7 +618,7 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
         def runs(name: str) -> bool:
             return host_loop(row, plan.hosts[name], *how)
         return [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent and runs(n)] \
-            or NoLoopHost(f"{NO_LOOP_HOST} ({_closed(conn, row, only, plan, silent, runs, how[0], board, cache)})")
+            or NoLoopHost(f"{NO_LOOP_HOST} ({_closed(conn, row, only, plan, silent, runs, how[0], board, cache, left_out)})")
     if fit and refused_by(conn, row["id"]) and overdue(conn, row["id"]) is None:
         only = loop_hosts(conn, row, only, plan, how[0], board, cache) or only
     every_door = fit.intersection(*_also_answers().values())

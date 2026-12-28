@@ -67,6 +67,26 @@ def test_stop_finish_and_cut(backend, scope_a, scope_b):
     assert facts.get(resumed).restart_id == "boot"
 
 
+def test_stop_running_names_turns_by_execution_and_keeps_the_first_cause(backend, scope_a):
+    facts = backend.open(scope_a).turn_facts
+    stopped, cut, ended = (_begin(backend.open(scope_a), generation) for generation in (1, 2, 3))
+    assert facts.stop_running(turns=[("s", 1)], cause="user_stop") == 1
+    assert facts.finish(turn_id=ended, user_row=None, reply_row=None)
+    turns = [("s", 1), ("s", 2), ("s", 3), ("s", 4), ("other", 2)]
+    assert facts.stop_running(turns=turns, cause="restart", restart_id="boot") == 1
+    assert [(row.stop_cause, row.restart_id) for row in map(facts.get, (stopped, cut, ended))] == [
+        ("user_stop", None), ("restart", "boot"), (None, None)]
+    assert facts.stop_running(turns=[], cause="restart") == 0
+
+
+def test_stop_running_stores_every_cause_or_none(backend, scope_a):
+    facts = backend.open(scope_a).turn_facts
+    first, second = (_begin(backend.open(scope_a), generation) for generation in (1, 2))
+    with pytest.raises(PersistenceError):
+        facts.stop_running(turns=[("s", 1), ("s", 2)], cause="no such cause")
+    assert [facts.get(turn).stop_cause for turn in (first, second)] == [None, None]
+
+
 def test_queue_order_and_scope(backend, scope_a):
     store = backend.open(scope_a)
     facts = store.turn_facts

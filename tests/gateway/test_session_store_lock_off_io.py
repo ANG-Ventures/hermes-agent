@@ -17,7 +17,7 @@ from gateway.session import SessionEntry, SessionSource, SessionStore
 def _make_store(tmp_path, *, loaded: bool = False) -> SessionStore:
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
-    store = SessionStore(sessions_dir, GatewayConfig())
+    store = SessionStore(sessions_dir, GatewayConfig(write_sessions_json=True))
     if loaded:
         store._loaded = store._routing_db_loaded = True
     return store

@@ -746,7 +746,7 @@ def _discovered_registry_entry(platform: Platform):
 
 # Top-level bool-ish keys read verbatim (no nested ``gateway.`` fallback) with their defaults.
 _TOPLEVEL_BOOL_DEFAULTS = {
-    "write_sessions_json": True, "always_log_local": True, "filter_silence_narration": True,
+    "write_sessions_json": False, "always_log_local": True, "filter_silence_narration": True,
     "group_sessions_per_user": True, "thread_sessions_per_user": False,
 }
 
@@ -758,11 +758,10 @@ class GatewayConfig:
     reset_triggers: list[str] = field(default_factory=lambda: ["/new", "/reset"])
     quick_commands: dict[str, Any] = field(default_factory=dict)  # slash commands that bypass the agent loop
     sessions_dir: Path = field(default_factory=lambda: get_hermes_home() / "sessions")
-    # Legacy sessions.json mirror of the routing index (primary: state.db) for external tooling / downgrades.
-    # The primary copy lives in state.db (gateway_routing table, #9006). Default True for backward
-    # compatibility with external tooling and downgrade safety; set gateway.write_sessions_json: false in
-    # config.yaml to stop producing the file.
-    write_sessions_json: bool = True
+    # Also write the routing index (state.db's gateway_routing table, #9006) to the legacy sessions.json on
+    # every full save, for external tooling or before a downgrade. Off, the file is written only when state.db
+    # refused a save, and once when old aliases retire.
+    write_sessions_json: bool = False
     always_log_local: bool = True  # Always save cron outputs to local files
     # Drop outbound "silence narration" (*(silent)*, 🔇, a bare ".") that ping-pongs in bot-to-bot
     # channels; a substrate guard that survives prompt drift.

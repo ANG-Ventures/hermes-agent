@@ -598,3 +598,82 @@ def test_a_recovery_reads_the_registry_whatever_else_the_store_lost_and_keeps_th
     assert admin.fold_session("one").status == "folded" and admin.fold_session("two").status == "folded"
     with closing(sqlite3.connect(store_for(scope_a))) as conn:
         assert conn.execute("SELECT COUNT(*) FROM messages WHERE content = 'only in the file'").fetchone()[0] == 1
+
+
+# ── step 2d (card t_9efd679a): what the reader's reverts left green ──
+
+
+def _fold_transactions(admin, scope, monkeypatch, *, slow_from: int) -> list[int]:
+    """Fold session ``one`` after its file was given 2,500 new messages; how many message rows each home
+    transaction brought. From the ``slow_from``-th on, every transaction counts as one that held the lock too long."""
+    with closing(sqlite3.connect(session_file.path_for(_home(scope), "one"))) as conn:
+        conn.executemany(INSERT, [(f"row {index}", f"p{index}") for index in range(2500)])
+        conn.commit()
+    write, counts, home = session_move._Fold.write, [], sqlite3.connect(store_for(scope))
+
+    def counted(self, step, **kwargs):
+        monkeypatch.setattr(session_move, "FOLD_HOLD_S", 0.0 if len(counts) >= slow_from else 1e9)
+        before = home.execute("SELECT COUNT(*) FROM messages WHERE session_id = 'one'").fetchone()[0]
+        try:
+            return write(self, step, **kwargs)
+        finally:
+            counts.append(home.execute("SELECT COUNT(*) FROM messages WHERE session_id = 'one'").fetchone()[0] - before)
+
+    monkeypatch.setattr(session_move._Fold, "write", counted)
+    with closing(home):
+        assert admin.fold_session("one").status == "folded"
+    return [count for count in counts if count]
+
+
+def test_a_fold_never_brings_more_than_500_message_rows_in_one_home_transaction(backend, scope_a, monkeypatch):
+    """The reader changed 500 to 5,000,000 and every test stayed green. It starts small and doubles while each
+    transaction is quick."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    assert _fold_transactions(admin, scope_a, monkeypatch, slow_from=10 ** 6) == [100, 200, 400, 500, 500, 500, 300]
+
+
+def test_a_fold_halves_its_transactions_after_one_that_held_the_lock_too_long(backend, scope_a, monkeypatch):
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    counts = _fold_transactions(admin, scope_a, monkeypatch, slow_from=3)
+    assert counts[:7] == [100, 200, 400, 500, 250, 125, 100] and set(counts[7:-1]) == {100} and sum(counts) == 2500
+
+
+def test_a_fold_stays_off_the_home_lock_after_each_transaction_for_as_long_as_it_held_it(backend, scope_a, monkeypatch):
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    with closing(sqlite3.connect(session_file.path_for(_home(scope_a), "one"))) as conn:
+        conn.executemany(INSERT, [(f"row {index}", f"p{index}") for index in range(300)])
+        conn.commit()
+    write, held, slept = session_move._Fold.write, [], []
+
+    def timed(self, step, **kwargs):
+        try:
+            return write(self, step, **kwargs)
+        finally:
+            held.append(self.longest_hold_s)
+
+    monkeypatch.setattr(session_move._Fold, "write", timed)
+    monkeypatch.setattr(session_move.time, "sleep", slept.append)
+    done = admin.fold_session("one")
+    # One pause per home transaction, none of them longer than the longest hold, and that one among them.
+    assert len(slept) == len(held) >= 3 and max(slept) == done.longest_hold_s == held[-1] > 0
+
+
+def test_a_file_that_opens_and_fails_its_check_is_given_up_and_kept(backend, scope_a):
+    """The reader's revert of the call that gives the file up raised TypeError and no test saw it: every damaged
+    file a test made failed to open. This one opens, holds its session, and fails ``quick_check``."""
+    admin = _seeded(backend, scope_a, "one")
+    before = _digests(scope_a)
+    admin.heat_session("one")
+    path = session_file.path_for(_home(scope_a), "one")
+    with open(path, "r+b") as file:  # the count of free pages in the header: the file has none
+        file.seek(36)
+        file.write((5).to_bytes(4, "big"))
+    with pytest.raises(SessionFileDamaged, match="Freelist"):
+        admin.fold_session("one")
+    assert _registry(scope_a, "one") == (None, None) and _digests(scope_a) == before and _files(scope_a) == []
+    assert [name.rsplit(".", 1)[1] for name in _trash(scope_a)] == ["damaged"]
+    admin.sweep_session_files(now=time.time() + 10 * session_file.TRASH_KEEP_S)
+    assert len(_trash(scope_a)) == 1

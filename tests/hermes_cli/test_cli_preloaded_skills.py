@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 class _DummyCLI:
     def __init__(self, **kwargs):
         self.kwargs = kwargs

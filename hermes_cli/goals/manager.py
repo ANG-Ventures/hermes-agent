@@ -1627,11 +1627,9 @@ def kanban_handoff_rejection(
     # owner, so the resolver above returns None. That is the worker's lineage,
     # not an operator -- a judge error must not let its handoff through
     # (FleetReview #960). Refuse without blocking (run ownership is unproven).
-    if (
-        worker_run_id is None
-        and task_id
-        and (os.environ.get("HERMES_KANBAN_TASK") or "").strip() == task_id
-    ):
+    from hermes_cli.kanban_identity import inherited_card
+
+    if worker_run_id is None and task_id and inherited_card() == task_id:
         return f"{reason}; handoff refused (caller inherits this card's worker env; judge errors fail closed)"
     return None
 

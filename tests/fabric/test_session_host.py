@@ -1126,14 +1126,12 @@ def test_a_turn_the_lease_stopped_is_said_and_a_turn_the_user_stopped_records_no
     assert result["final_response"].endswith("ok") and "host-b did not answer" in result["final_response"]
 
 
-def test_a_channel_with_a_model_of_its_own_and_a_profile_that_rotates_session_ids_are_refused(tmp_path, monkeypatch):
-    """The operator's list, 7 and 9."""
+def test_a_channel_with_a_model_of_its_own_is_refused(tmp_path, monkeypatch):
+    """The operator's list, 7."""
     placed = Placed({"final_response": "ok"})
     _key, result = off_host(tmp_path, monkeypatch, placed, channel=SimpleNamespace(model="b", provider=""))
     assert placed.asked == [] and "channel's override" in result["final_response"]
-    _key, result = off_host(tmp_path, monkeypatch, placed, config={"compression": {"in_place": False}})
-    assert placed.asked == [] and "compression.in_place" in result["final_response"]
-    _key, result = off_host(tmp_path, monkeypatch, placed, config={"compression": {"in_place": True}})
+    _key, result = off_host(tmp_path, monkeypatch, placed)
     assert len(placed.asked) == 1 and result["final_response"] == "ok"
 
 

@@ -120,7 +120,7 @@ def test_untrusted_checkout_starts_only_allowlisted_servers_pinned_to_hermes_cod
     assert all(trusted[sid] == {} for sid in ("typescript", "svelte-language-server", "rust-analyzer"))
 
 
-def test_only_operator_workspaces_and_listed_directories_are_trusted(tmp_path, monkeypatch):
+def test_only_operator_workspaces_and_listed_directories_are_trusted(tmp_path, monkeypatch, execution_from_env):
     """The same trust decision gates the servers and the post-write shell linters that use the repo's toolchain."""
     launcher = _hermes_side_tree(tmp_path, monkeypatch)
     launch, listed = tmp_path / "launch", tmp_path / "listed" / "proj"

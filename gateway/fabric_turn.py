@@ -11,7 +11,6 @@ import logging
 from typing import Any, Optional
 
 from gateway import host_pin
-from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
 
@@ -65,9 +64,6 @@ def _refusal(config: Any) -> str:
     as the pool login on the local terminal, behind the pool host's gate and no other hook
     (``kanban_loop_stub.derive_config``): a profile that sandboxes its terminal or gates it with hooks of its own
     would run without either."""
-    if not is_truthy_value((config.get("compression") or {}).get("in_place"), default=True):
-        return ("This profile has `compression.in_place: false`: a compaction would give the chat a new session id, "
-                "which the lease on the pool computer does not cover. Nothing ran. `/host clear` runs the chat here.")
     backend = _terminal_backend(config)
     if backend != "local":
         named = f"`{backend}`" if backend != "one that cannot be read" else backend

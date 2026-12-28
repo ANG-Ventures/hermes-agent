@@ -50,6 +50,13 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     _flag(cron_list, "--all", help="Include disabled and completed jobs")
     _flag(cron_list, "--json", help="Emit raw job records as JSON instead of the human table")
 
+    cron_view = cron_subparsers.add_parser(
+        "view", help="Print every job with its run state and open occurrences, for scripts",
+        description="Read the whole cron store at once, read-only. Exit 3 with nothing on stdout: "
+                    "the store could not be read.")
+    _flag(cron_view, "--json", required=True, help="Print JSON (the only supported format)")
+    cron_view.add_argument("--job", metavar="ID", help="Only this job; an unknown ID gives an empty list")
+
     cron_create = cron_subparsers.add_parser(
         "create", aliases=["add"], help="Create a scheduled job")
     cron_create.add_argument("schedule", help="Schedule like '30m', 'every 2h', or '0 9 * * *'")

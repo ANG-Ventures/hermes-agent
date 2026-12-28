@@ -7,17 +7,18 @@ imported lazily from ``agent.conversation_loop`` (no cycle, same logger name).""
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import time
 from contextlib import suppress
 from typing import Any, Callable, List, Optional, Tuple
 
+from agent import execution
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.delegation_context import is_dispatcher_owned_worker_context
 from agent.interrupt_control import interrupt_result_fields, interrupted_during_api_call_reason
 from agent.turn_failure_copy import exit_reason_failure, stamp_failure
 from agent.context_compressor import _DB_PERSISTED_MARKER
+from session_rules.origin import stamp as stamp_origin
 from session_rules.recovery import trailing_tool_run_has_receipt
 from session_rules.turns import flatten_message_text
 from agent.message_metadata import append_message, stamp_message_timestamp
@@ -265,6 +266,9 @@ def _resolve_budget_fallback(
                 # ``_interruptible_api_call`` without ``perform_api_call``: close staging before dispatch.
                 note_model_dispatch(agent)
                 final_response = agent._handle_max_iterations(messages, api_call_count)
+                for _row in messages[_pre_summary_len:]:
+                    if _row.get("role") == "user":  # the summary request
+                        stamp_origin(_row, "continuation")
                 if len(messages) > _pre_summary_len and messages[-1].get("role") == "assistant":
                     note_model_response(agent)
             except InterruptedError:
@@ -286,7 +290,7 @@ def _resolve_budget_fallback(
     # not record ``timed_out`` against the parent's card (fork, parity card t_c348a9f0).
     _is_review_fork = getattr(agent, "_memory_write_origin", None) == "background_review"
     _kanban_task = (
-        os.environ.get("HERMES_KANBAN_TASK")
+        execution.current().task_id
         if budget_exhausted and not _is_review_fork and is_dispatcher_owned_worker_context() else None
     )
     # If running as a kanban worker, signal the dispatcher that the worker could not complete (rather than

@@ -26,7 +26,7 @@ from typing import Iterable
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
-from hermes_cli import kanban_loop_host as _klh, kanban_orphan_scan
+from hermes_cli import kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
@@ -5242,57 +5242,39 @@ def _tick_routes(result, ready_rows, row_route: dict, row_rules: dict, planned: 
         result.routes.append(entry)
 
 
-def _portable_only(conn, row, assignee, plan, caps, cap_only, wt_port) -> tuple:
-    """``(only, job)`` for a portable row: the pool hosts it may land on (None = any)
-    and its placement job. Shared by the ready loop and ``kanban admit`` (t_32e8796a)."""
-    _job = None
-    from hermes_cli import kanban_worker_pool as _kwp_take
+def _host_limits(row, assignee, plan, caps, cap_only, wt_port) -> tuple:
+    """``(limits, skills, targets)`` of a portable row (``kanban_host_limits.card_limits``)."""
     try:
         _skills = json.loads(row["skills"] or "[]") or []
     except (TypeError, ValueError, IndexError, KeyError):
         _skills = []
     _skills = tuple(s for s in _skills if isinstance(s, str))
     _targets = _manifest_targets(_skills, assignee) if _skills else {}
-    _only = _kwp_take.reach_allowed_hosts(
-        body=row["body"], skills=_skills, pool=plan.config, targets=_targets)
+    return _khl.card_limits(row["body"], _skills, _targets, plan, caps, cap_only, wt_port,
+                            prose=_prose_on(plan, caps)), _skills, _targets
+
+
+def _portable_only(conn, row, assignee, plan, caps, cap_only, wt_port) -> tuple:
+    """``(only, job)`` for a portable row: the pool hosts it may land on (None = any)
+    and its placement job. Shared by the ready loop and ``kanban admit`` (t_32e8796a)."""
+    from hermes_cli import kanban_worker_pool as _kwp_take
+    _job = None
+    _limits, _skills, _targets = _host_limits(row, assignee, plan, caps, cap_only, wt_port)
     if getattr(getattr(plan, "signal", None), "placement_table", None) is not None:
         from hermes_cli import kanban_headroom as _kh_job
         _job = _kh_job.job_for_row(conn, row, affinity_targets=_targets)
-    # A body naming Studio-only resources lands only on a host
-    # whose caps cover them (t_aea826a9); never widen ``_only``. A host the
-    # probe could not reach covers nothing this tick (t_8c6e92c4).
-    _need_hosts = _kwp_take.needs_allowed_hosts(
-        row["body"], plan.config,
-        honor_declared=caps is not None and not caps.legacy_body,
-        prose_advisory=_prose_on(plan, caps), absent=_kwp_take.absent_hosts(plan))
-    if _need_hosts is not None:
-        _only = _need_hosts if _only is None else tuple(
-            h for h in _only if h.lower() in {n.lower() for n in _need_hosts})
-    if cap_only:
-        # Hosts advertising the card's capability (t_90887924),
-        # intersected with the reach proof when both apply.
-        _only = tuple(cap_only) if _only is None else \
-            tuple(h for h in _only if h in cap_only)
-    if wt_port is not None:
-        # A worktree card lands only where its repo's mirror is.
-        _only = wt_port[2] if _only is None else tuple(
-            h for h in _only if h.lower() in wt_port[2])
-    # ssh-shaped prose prefers the hosts that reach its aliases (t_efd1497a); soft: dropped when it would leave
-    # no host, and never applied to a card with a ``host:`` line (the pin decides).
+    _only = _khl.allowed(_limits)
+    # The card's prose is soft: never applied to a card with a ``host:`` line (the pin decides).
     if _kwp_take.card_pin(row["body"]) is None:
-        _pref = _kwp_take.prose_reach_preference(
-            body=row["body"], skills=_skills, pool=plan.config, targets=_targets)
-        if _pref:
-            _want = {h.lower() for h in _pref}
-            _narrowed = tuple(h for h in _pref) if _only is None else tuple(
-                h for h in _only if h.lower() in _want)
-            if _narrowed:
-                _only = _ProsePreferred(_narrowed, _only)
+        _narrowed = _khl.preferred(_only, _khl.preferences(row["body"], _skills, _targets, plan, caps,
+                                                           prose=_prose_on(plan, caps)))
+        if _narrowed:
+            _only = _ProsePreferred(_narrowed, _only)
     return _only, _job
 
 
 class _ProsePreferred(tuple):
-    """The prose-preferred hosts (t_efd1497a) that remember the hard set they narrowed: ``fallback`` (None =
+    """The prose-preferred hosts (t_efd1497a, t_f1b1a9c8) that remember the hard set they narrowed: ``fallback`` (None =
     any pool host). take() tries the preferred hosts first and falls back; ``kanban admit --host`` judges
     eligibility on ``fallback`` (Prism 77c519869eff)."""
 
@@ -7917,9 +7899,9 @@ def _dispatch_once_locked(
         (model, provider), capped = selection
         claimed.model_override, claimed.provider_override = model, provider
         event = {"from_provider": capped["provider"], "to_provider": provider,
-                 "to_model": model}
-        if capped.get("reason") == "pool_shed":
-            event.update({k: capped[k] for k in ("reason", "pool", "eligible", "max_priority")})
+                 "to_model": model, "reason": capped.get("reason", "unknown")}
+        if event["reason"] == "pool_shed":
+            event.update({k: capped[k] for k in ("pool", "eligible", "max_priority")})
         if capped.get("fallback_skipped"):
             event["skipped"] = capped["fallback_skipped"]
         with _kbc.write_txn(conn):
@@ -8449,12 +8431,12 @@ def _dispatch_once_locked(
                     # `kanban admit --host` is the operator's choice, like a pin, and is not narrowed.
                     _only, _job, _excluded = _kce.exclude(conn, row, _only, _job, list(spillover.hosts))
             # A prose preference is soft (Prism 77c519869eff): ``_prefer`` first, ``_only`` the hard set (all admit any asks).
-            _prefer = None
-            if isinstance(_only, _ProsePreferred):
-                _only, _prefer = _only.fallback, tuple(_only)
+            _only, _prefer = (_only.fallback, tuple(_only)) if isinstance(_only, _ProsePreferred) else (_only, None)
             _pref_kw = {"prefer": _prefer} if _prefer and not _any_host else {}
             _only = _klh.candidate_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection, conn=conn,
-                                         route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache, board=board)
+                                         route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache, board=board,
+                                         left_out=lambda n: _khl.left_out(_host_limits(
+                                             row, row_assignee, spillover, _caps, _cap_only, _worktree_ports.get(row["id"]))[0], _excluded, n))
             # FWA destination fence (Prism 71b4b90b5c73): a live fwa hold on lane kanban closes a host to NEW work
             # whatever the card's origin. A pin to it waits; a portable pick skips it.
             _held_dest = _kph.held_destinations(list(spillover.hosts), _pause_cache)
@@ -8924,7 +8906,7 @@ def _dispatch_once_locked(
                     run_id=claimed.current_run_id, route=route, arg=route_arg,
                     rule=row_rules.get(claimed.id), placed_host=placed_host, plan=spillover,
                     entry=entry, gate=tick_gate, take_refusal=_take_refusal,
-                    studio=_studio_why.get(claimed.id), advisory=_prose_adv.get(claimed.id),
+                    studio=_studio_why.get(claimed.id), advisory=_khl.placed_advisories(_prose_adv, row, placed_host, spillover, _caps),
                 ),
             )
             _lw.mark("spawn")

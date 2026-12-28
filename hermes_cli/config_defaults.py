@@ -810,10 +810,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Absolute server compaction trigger (input tokens). None follows the local trigger with a
         # safety margin; explicit values only clamp downward so the server goes first.
         "codex_responses_compact_threshold": None,
-        # in_place: compaction rewrites the message list and system prompt WITHOUT rotating the
-        # session id (no parent_session_id chain, no `name #N` renumbering), avoiding the session-rotation
-        # bug cluster. Pre-compaction turns are soft-archived under the same id (active=0, compacted=1) —
-        # still session_search-able. False = legacy rotating-compaction path.
+        # in_place: compaction rewrites the message list and system prompt on the SAME session id; older
+        # turns are soft-archived under it (active=0, compacted=1), still session_search-able. False
+        # (a new session id per compaction) is refused on this fork: cards, wakes and processes would
+        # hold a dead session id. One ERROR per profile and process, then compaction runs in place.
         "in_place": True,
         # Per-model threshold overrides: keys substring-match the model name (longest wins), values
         # replace the global `threshold`, e.g. {"glm-5.2": 0.40}. Prefix a key with "<provider>:" to
@@ -2529,8 +2529,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
                       # from card PROSE (CARD_NEEDS / studio_needs, the legacy body list, a capability sniffed from
                       # the body or inferred from a skill NAMED in the body) never holds a card on the Studio; it
                       # is recorded as the placement event's `advisory` plus one card comment, and the card starts
-                      # on a pool host. A `requires:` line, an attached skill or a structural fact still holds it.
-                      # false = the hold before t_c82eded0 (kill switch).
+                      # on a pool host; a CARD_NEEDS word only prefers the pool hosts that have what it names. A
+                      # `requires:` line, an attached skill or a structural fact still holds it. false = the old hold.
                       "prose_pins_advisory": True,
                       # capability_block_excludes_host (t_ab345afe; ROOT config, read per tick): when a card's
                       # last run blocked kind=capability on pool host H, its next unpinned placement skips H (by
@@ -3049,7 +3049,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # PHASE=liveness_starved_giveup.
         "liveness_starvation_load_factor": 2.0,
         "liveness_starvation_max_hold_s": 900.0,
-        "write_sessions_json": True,
+        "write_sessions_json": False,
         # One gateway for every profile on this host: the DEFAULT profile's gateway also connects
         # each named profile's bots (their own .env / config.yaml, per-profile secret scope) and
         # stamps the profile into session keys. This is the ONLY supported topology — there is no

@@ -39,7 +39,7 @@ from tests.hermes_cli.test_agent_start_line import _starts, load  # noqa: F401  
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, _plan, home  # noqa: F401  (fixtures)
 from tests.waiting import wait_until
 
-pytestmark = pytest.mark.platforms("linux", "macos")
+pytestmark = [pytest.mark.platforms("linux", "macos"), pytest.mark.usefixtures("execution_from_env")]
 
 REPO = Path(__file__).resolve().parents[2]
 _REAL_SPAWN = kbd._default_spawn        # captured before the autouse fixture replaces it
@@ -1473,7 +1473,7 @@ def test_a_refused_card_waits_for_no_host_it_may_not_use(root, monkeypatch):
 
         def asked(only, row=row, force_host=None):
             return loop_host.candidate_hosts(only, plan, lambda *a: True, row, "alpha", None, route="portable", force_host=force_host,
-                                             studio_loop=False, cache={}, conn=conn, board="default")
+                                             studio_loop=False, cache={}, conn=conn, board="default", left_out=str)
 
         assert asked(None) is None
         kb._append_event(conn, tid, stub_mod.REFUSED, {"host": "ace-ai", "commit": COMMIT, "rc": 96})

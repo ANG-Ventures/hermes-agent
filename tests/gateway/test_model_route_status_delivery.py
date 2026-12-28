@@ -7,15 +7,17 @@ from types import SimpleNamespace
 import pytest
 
 from agent.chat_completion_helpers import _emit_fallback_announce
+from agent.notice_text import NoticeKind, NoticeText
 from gateway.config import Platform
 from gateway.run import TurnRunner, _prepare_gateway_status_message
 from gateway.turn_context import TurnContext
 from run_agent import AIAgent
 
 
-ROUTE_MESSAGE = (
+ROUTE_MESSAGE = NoticeText(
     "🔄 Model fallback (sub pool capped): "
-    "claude-apr/claude-fable-5 → claude-apx-1/claude-opus-5"
+    "claude-apr/claude-fable-5 → claude-apx-1/claude-opus-5",
+    NoticeKind.ROUTE_CHANGE,
 )
 
 

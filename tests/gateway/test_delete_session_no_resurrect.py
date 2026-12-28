@@ -54,7 +54,7 @@ def home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def store(home) -> SessionStore:
-    return SessionStore(sessions_dir=home / "sessions", config=GatewayConfig())
+    return SessionStore(sessions_dir=home / "sessions", config=GatewayConfig(write_sessions_json=True))
 
 
 def _routing_rows(store: SessionStore) -> dict:

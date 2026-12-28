@@ -8,6 +8,7 @@ import sqlite3
 import threading
 
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
+from tests.gateway.fixtures.rotating_compaction import rotating_pythonpath
 from tests.gateway.test_session_mutation_compress import SummaryModel
 from tests.waiting import async_wait_until
 
@@ -42,7 +43,7 @@ def test_branch_keeps_its_launch_key_after_the_compressed_root_is_deleted(tmp_pa
         name: {'id': name, 'name': name, 'limit': {'context': 1000000, 'output': 4000}}
         for name in ('original', 'summary')}}}))
     env = child_env()
-    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
+    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=rotating_pythonpath(tmp_path, root),
                OPENAI_API_KEY='profile-key', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
 
     def db():

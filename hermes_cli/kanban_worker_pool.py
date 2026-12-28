@@ -613,14 +613,14 @@ def needs_allowed_hosts(body: Optional[str], pool, *,
     ``honor_declared`` (the capability layer enforces this tick): a body with
     an explicit ``requires:`` line is judged by that line, not by prose
     (None, t_6d9e7d90). ``prose_advisory`` (t_c82eded0,
-    ``kanban.placement.prose_pins_advisory``): a need no pool host covers is
-    advice, never a hold (None); a covering set still narrows the take.
+    ``kanban.placement.prose_pins_advisory``): a word is no requirement, so
+    it neither holds the card nor narrows its hosts (None, t_f1b1a9c8).
     ``absent`` (t_8c6e92c4, :func:`absent_hosts`): hosts this tick's probe
     could not reach cover nothing, so an away roaming host never narrows the
     take to itself while present hosts have room. A host whose fleet-roles
     state is not ``active`` (draining, drained) takes no new work and is never
     probed, so it covers nothing either (t_82dd9b0f)."""
-    if honor_declared and declares_requirements(body):
+    if prose_advisory or (honor_declared and declares_requirements(body)):
         return None
     needs = card_needs(body)
     if not needs:
@@ -630,7 +630,7 @@ def needs_allowed_hosts(body: Optional[str], pool, *,
     hosts = tuple(h.name for h in (getattr(pool, "pool_hosts", ()) or ())
                   if h.state == "active" and h.name.lower() not in gone
                   and needs <= caps.get(h.name.lower(), frozenset()))
-    return None if prose_advisory and not hosts else hosts
+    return hosts
 
 
 def absent_hosts(plan) -> frozenset:

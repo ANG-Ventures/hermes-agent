@@ -34,6 +34,7 @@ from agent.error_classifier import (
     _extract_status_code, is_read_phase_stall)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 from agent.errors import EmptyStreamError, ProviderStreamParseError
+from agent.notice_text import NoticeKind, NoticeText
 from agent.confab_notice import (
     CONFAB_NOTICE_DISPLAY_KIND,
     CONFAB_NOTICE_FIELD,
@@ -3337,7 +3338,7 @@ def _emit_fallback_announce(
         # held until the route settles (first byte / served call / turn end).
         _held = _fbc.held_banner(agent, _ckey, old_label)
         if _held is None:
-            _fbc.hold_banner(agent, msg=msg, key=_ckey, first_from=old_label,
+            _fbc.hold_banner(agent, msg=NoticeText(msg, NoticeKind.ROUTE_CHANGE), key=_ckey, first_from=old_label,
                              to_label=new_label, hops=1, label=_reason_label,
                              rider=msg.partition(" — ")[2])
         else:
@@ -3349,14 +3350,14 @@ def _emit_fallback_announce(
                      f"to {new_label} (from {_held['first_from']})")
             if _rider:
                 _cmsg += f" — {_rider}"
-            _fbc.hold_banner(agent, msg=_cmsg, key=_ckey, first_from=_held["first_from"],
+            _fbc.hold_banner(agent, msg=NoticeText(_cmsg, NoticeKind.ROUTE_CHANGE), key=_ckey, first_from=_held["first_from"],
                              to_label=new_label, hops=_hops, label=_held["label"],
                              rider=_rider)
         return
     _fbc.flush_banner(agent)   # keep chat order: a held hop posts before this line
     emit = getattr(agent, "_emit_status", None)
     if callable(emit):
-        emit(msg)
+        emit(NoticeText(msg, NoticeKind.ROUTE_CHANGE))
     else:
         # No status sink bound (throwaway/CLI-less agent) — the route DID change
         # but nobody can be told. Log at WARNING so a rebound/missing callback on
@@ -3451,18 +3452,17 @@ def format_chat_pin_notice(model, provider, pin, *, reason=None, own_fallback=Fa
     ``own_fallback``: the emitting session's primary IS the pinned route and it
     replied on its own failover route (t_40a9186f: that read "emitting session
     uses a different route"). ``fallback_label`` is the 🔄 line's head label."""
-    if not model or not pin or (
-        _model_matches_pin(model, pin) and provider == pin.get("provider")
-    ):
+    if not model or not pin or (_model_matches_pin(model, pin) and provider == pin.get("provider")):
         return None
     live = _format_model_route_label(provider, model)
     pinned = _format_model_route_label(pin.get("provider"), pin.get("model"))
     if own_fallback:
         if fallback_label:
-            return f"⚠️ replying on {live} (fallback: {fallback_label}) — pinned route {pinned}"
-        return f"⚠️ replying on {live} — on fallback from pinned {pinned}"
-    why = _fallback_reason_label(reason) if reason else None
-    return f"⚠️ replying on {live} — this chat is pinned to {pinned}; {why or 'emitting session uses a different route'}"
+            return NoticeText(f"⚠️ replying on {live} (fallback: {fallback_label}) — pinned route {pinned}",
+                              NoticeKind.ROUTE_CHANGE)
+        return NoticeText(f"⚠️ replying on {live} — on fallback from pinned {pinned}", NoticeKind.ROUTE_CHANGE)
+    why = (_fallback_reason_label(reason) if reason else None) or "emitting session uses a different route"
+    return NoticeText(f"⚠️ replying on {live} — this chat is pinned to {pinned}; {why}", NoticeKind.ROUTE_CHANGE)
 
 
 def _format_switch_announce(
@@ -3501,7 +3501,7 @@ def _format_switch_announce(
         msg += f" · effort {_old_eff or 'default'}→{_new_eff or 'default'}"
     if _window_differs:
         msg += f" · context window {old_lbl_ctx}→{new_lbl_ctx}"
-    return msg
+    return NoticeText(msg, NoticeKind.ROUTE_CHANGE)
 
 
 def rewrite_prompt_model_identity(agent, model: str, provider: str) -> None:

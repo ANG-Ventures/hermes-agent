@@ -419,6 +419,20 @@ The move copies everything while the board is in use, then stops writers, copies
 
 After the move, `<home>/kanban/coordinator.json` on the old computer names the new one. Board verbs typed there (`create`, `list`, `show`, `comment`, `attach`, `complete`, `block`, `unblock` and the like) and the kanban tools run on the new home over ssh; a `--body-file`, a `--json @file` or an attached file is sent with the call. Writes from inside a card's own run are not forwarded, nor is any call with `HERMES_KANBAN_DB` set. A process that held the old database open across the move can still write to the old copy: the move and `coordinator status` on the old home list such databases under `late_writes`, up to the moment you ask. Verbs that work on the computer they run on (`daemon`, `dispatch`, `gc`, `boards export`, `watch`, ...) are refused there with the command to run on the new home, and a writable open of the old database files is refused. A `/kanban` typed in a chat on the old computer, the gateway's notifications and wakes, and the dashboard's board pages are answered by the new home as well (one ssh call each; notifications and the dashboard's live updates arrive within about 5 seconds more). The other computer needs `hermes` on its `PATH` (or pass `--remote-cmd`), `rsync`, and the same Hermes version. Both computers must be up: this is a planned move, not a takeover of a dead one.
 
+#### Who the board's home trusts
+
+The old computer reaches the new home with plain ssh: `ssh <destination> "hermes kanban coordinator serve"` (also `serve-tool` and `serve-reader`), with the request as one JSON line on stdin. The home does not check who sent that line. Whoever can open an ssh session as the board's user on the home, or run a command as that user there, can send one, and has the rights of a shell on the home: every board, every operator verb. So the ssh key for that account is the boundary. Give the route only to a computer whose gateway and dashboard you trust as much as the home's own, and do not put that key on a pool host.
+
+What the home takes from the caller's word, because only the caller can know it:
+
+- **the caller's identity for a `hermes kanban` verb or a kanban tool**: the session id and its source, profile, tenant, cron job id and web-chat mark, the operator token if the caller's environment has one (it travels in the request and is compared on the home with the home's own token file), and whether a person typed the command. A tool call also names the caller's sessions it has checked in its own session store; the home accepts those ids without a look in its own.
+- **`chat_admin` for a `/kanban` typed in a chat**: the gateway that received the message decides whether the sender is on the platform's admin list, and the home runs board-wide verbs (`dispatch-pause`, `dispatch-resume`) on that answer.
+- **the dashboard session**: the provider, display name and user id of the login the asking dashboard verified. The home serves the request as that user (a comment is written under that name) and does not log anybody in itself.
+
+The home limits what a request can name: a tool must be one of the kanban toolset, a reader one of the named readers, a dashboard plugin file one below the home's own bundled plugins directory. It does not limit the verb: the list of forwarded verbs is applied by the calling computer, and `serve` runs any `hermes kanban` line it is sent. A home that has given the board on answers none of these.
+
+If `kanban/coordinator.json` cannot be read as a pointer, a computer does not guess that the board is here. Board calls there fail with the file's error, and its dispatcher starts no card. The dispatcher writes one error line and sends one page per fault (through `scripts/notify.py`, where the home has it; a page that was not delivered is sent again after five minutes).
+
 The dispatcher on the new home starts cards on pool hosts only. A card that must run on the computer the board first lived on (a pin to it, a profile or skill bound to it) waits there with the reason `board_home_not_studio` until the board is moved back.
 
 For a suspected database problem, `hermes kanban --board restored repair` checks integrity. This can **modify the board**: for supported index-only corruption it backs up the damaged database and rebuilds the affected indexes. It reports other corruption without repairing it.
@@ -1487,7 +1501,9 @@ Card prose alone never pins a card to the Studio
 (`kanban.placement.prose_pins_advisory`, root config, read per tick, default
 `true`). A `CARD_NEEDS` match, a body-sniffed capability or a skill named in the
 body is recorded as the `placement` event's `advisory` list plus one card comment
-starting `placement advisory:`, and the card starts on a pool host. If the work
+starting `placement advisory:`, and the card starts on a pool host. A pool host that
+has what a `CARD_NEEDS` word names is tried first, and any other host the card can use
+takes it when that one cannot. If the work
 really needs the Studio, the worker blocks with `kind=capability` and the
 dispatcher re-routes it once to `host: studio` with a `requires:` word. A
 `requires:` line, an attached skill, a `host:` pin or a structural fact still

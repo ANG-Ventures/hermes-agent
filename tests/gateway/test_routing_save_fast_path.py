@@ -35,7 +35,7 @@ def _make_store(tmp_path, monkeypatch, **config_kwargs) -> SessionStore:
     monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: tmp_path)
     return SessionStore(
         sessions_dir=tmp_path / "sessions",
-        config=GatewayConfig(**config_kwargs),
+        config=GatewayConfig(**{"write_sessions_json": True, **config_kwargs}),
     )
 
 

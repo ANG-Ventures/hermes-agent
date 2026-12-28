@@ -14,10 +14,10 @@ module level (cycle).
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from agent import execution
 from agent.message_metadata import append_message
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -150,7 +150,7 @@ def apply_stop_gates(
 
     def _continue(nudge: str, flag: str) -> StopGateVerdict:
         """Append the synthetic nudge row and hand the turn back to the loop."""
-        append_message(messages, {"role": "user", "content": nudge, flag: True})
+        append_message(messages, {"role": "user", "content": nudge, "origin": "continuation", flag: True})
         agent._session_messages = messages
         # Keep the answer only as a budget-exhaustion fallback; clear ``final_response`` so
         # the finalizer can tell this gate from error exits. Mark previewed only if the
@@ -173,7 +173,7 @@ def apply_stop_gates(
             agent, final_msg, messages, conversation_history, "late-LSP interim flush failed"
         )
         # A durable row (no scaffolding flag): it is never stripped, so no sent byte changes later.
-        append_message(messages, {"role": "user", "content": _lsp_note})
+        append_message(messages, {"role": "user", "content": _lsp_note, "origin": "continuation"})
         agent._session_messages = messages
         logger.debug("late LSP verdicts delivered before the final answer (%d)", agent._lsp_turn_end_notes)
         return StopGateVerdict(
@@ -190,7 +190,7 @@ def apply_stop_gates(
             agent, final_msg, messages, conversation_history, "finite-completion interim flush failed"
         )
         # Durable, like the late-LSP row: the completion is real conversation content.
-        append_message(messages, {"role": "user", "content": _completion_note})
+        append_message(messages, {"role": "user", "content": _completion_note, "origin": "continuation"})
         agent._session_messages = messages
         return StopGateVerdict(
             continue_turn=True, final_response=None,
@@ -240,7 +240,7 @@ def apply_stop_gates(
         logger.info(
             "kanban stop-loop nudge issued (attempt %d) task=%s",
             agent._kanban_stop_nudges,
-            os.environ.get("HERMES_KANBAN_TASK", ""),
+            execution.current().task_id or "",
         )
         agent._emit_diagnostic_status(
             "⚠️ Kanban worker tried to exit without a terminal board call "

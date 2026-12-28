@@ -312,7 +312,7 @@ def finish_text_response(
             interim_msg["_dropped_toolcall_nudge"] = True
             append_message(messages, interim_msg)
             append_message(messages, {
-                "role": "user",
+                "role": "user", "origin": "continuation",
                 "content": _tool_notice_nudge,
                 "_dropped_toolcall_nudge": True,
             })
@@ -433,7 +433,7 @@ def finish_text_response(
         append_message(messages, interim_msg)
         agent._emit_interim_assistant_message(interim_msg)
         append_message(messages, {
-            "role": "user",
+            "role": "user", "origin": "continuation",
             "content": (
                 _DEGENERATE_FINAL_NUDGE if _continuation_kind == "degenerate"
                 else _CODEX_ACK_CONTINUATION_NUDGE
@@ -500,7 +500,7 @@ def finish_text_response(
         final_msg["_dropped_toolcall_nudge"] = True
         append_message(messages, final_msg)
         append_message(messages, {
-            "role": "user",
+            "role": "user", "origin": "continuation",
             "content": _DROPPED_TOOLCALL_NUDGE_CONTENT,
             "_dropped_toolcall_nudge": True,
         })

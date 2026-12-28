@@ -2009,7 +2009,7 @@ def delete_session_if_empty(holder: StoreHolder, session_id: str, sessions_dir: 
 def delete_sessions(
     holder: StoreHolder, session_ids: list[str], sessions_dir: Optional[Path] = None,
     exclude_active_write_guards: bool = False, skipped_ids: Optional[list[str]] = None,
-    include_compression_chain: bool = False, *, media_root: str,
+    include_compression_chain: bool = False, *, media_root: str, keep_in_files: bool = False,
 ) -> tuple[int, tuple[str, ...]]:
     """Bulk delete with :meth:`delete_session` semantics per row, in ONE transaction. Unknown ids
     are skipped (UI selection can race another tab's delete). With ``exclude_active_write_guards``, rows
@@ -2022,7 +2022,7 @@ def delete_sessions(
     via :meth:`_expand_compression_lineage` — the dashboard rows carry chain-tip ids, so
     without the expansion a "deleted" conversation resurfaces as the previous chain link on
     the next list reload (#57543). The returned count still reflects the *requested* rows,
-    not the expanded chain links, so the caller's toast matches the user's selection."""
+    not the expanded chain links, so the caller's toast matches the user's selection. ``keep_in_files`` (a prune, not the owner's delete): ``retirement.roots_at_home``."""
     unique_ids = list({sid for sid in session_ids or () if isinstance(sid, str) and sid})
     if not unique_ids:
         return 0, ()
@@ -2040,11 +2040,11 @@ def delete_sessions(
             if include_compression_chain:
                 return _expand_compression_lineage(holder, conn, ids)
             return list(dict.fromkeys(x for sid in ids for x in owned_lineage_ids(conn, sid)))
+        from persistence.sqlite.conversation._store.retirement import _LIVE_LEDGER_SQL, roots_at_home
         # Expand BEFORE the guard pass so a guarded lineage member (active turn lease /
         # compression lock anywhere in it) keeps its selected root listed too.
-        expanded = expand(existing)
+        expanded = expand(existing := roots_at_home(holder, conn, existing, expand, skipped_ids, keep_in_files))
         guard_pool = [*expanded, *_collect_delegate_child_ids(conn, expanded)]
-        from persistence.sqlite.conversation._store.retirement import _LIVE_LEDGER_SQL
 
         def _guarded_or_busy(ids):  # queued/started/unknown ledger work would refuse the whole batch at retirement
             return _guarded_ids(holder, conn, ids) or any(conn.execute(_LIVE_LEDGER_SQL, (x, x)).fetchone() for x in ids)

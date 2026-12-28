@@ -10,6 +10,8 @@ import sys
 import tempfile
 import time
 
+from agent import execution
+
 
 # Exit classes stamped into the receipt. All of them route to the
 # retry-preserving ``KANBAN_RATE_LIMIT_EXIT_CODE``; they are kept distinct so
@@ -124,7 +126,7 @@ def _park_needs_input(reason: str) -> bool:
     malformed run id must not mutate the card (a stale worker could otherwise
     park a newer run). Raises on DB errors; callers own the logging.
     """
-    task_id = os.environ.get("HERMES_KANBAN_TASK")
+    task_id = execution.current().task_id
     from agent.delegation_context import owns_kanban_worker_authority
     if not task_id or not owns_kanban_worker_authority():
         return False
@@ -193,7 +195,7 @@ def block_on_safeguard_refusal(result) -> bool:
         if result.get("error_code") != SAFEGUARD_REFUSAL_MARK:
             return False
         error = str(result.get("error") or "")
-        task_id = os.environ.get("HERMES_KANBAN_TASK")
+        task_id = execution.current().task_id
         from agent.delegation_context import owns_kanban_worker_authority
         if not task_id or not owns_kanban_worker_authority():
             return False
@@ -249,12 +251,12 @@ class WorkerExit(SystemExit):
             exit_class = worker_exit_class(self.failure_reason, result.get("error", ""))
             if (
                 exit_class is not None
-                and os.environ.get("HERMES_KANBAN_TASK")
+                and execution.current().task_id
                 and owns_kanban_worker_authority()
             ):
                 code = KANBAN_RATE_LIMIT_EXIT_CODE
                 self.exit_class = exit_class
-        if code == 1 and os.environ.get("HERMES_KANBAN_TASK"):
+        if code == 1 and execution.current().task_id:
             _print_failure_traceback(result)
         super().__init__(code)
 

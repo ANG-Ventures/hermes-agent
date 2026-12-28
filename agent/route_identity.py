@@ -448,7 +448,8 @@ def _persist_note(agent: Any, s: Any, note: str) -> None:
     tail = messages[-1] if messages else None
     db = getattr(agent, "_session_db", None)
     if isinstance(tail, dict) and tail.get("role") == "tool":
-        messages.append({"role": "user", "content": note, "display_kind": ROUTE_NOTE_DISPLAY_KIND})
+        messages.append({"role": "user", "content": note, "origin": "context_note",
+                         "display_kind": ROUTE_NOTE_DISPLAY_KIND})
     elif isinstance(tail, dict) and tail.get("role") == "user":
         from agent.message_metadata import ROUTE_NOTE_PREFIX, recorded_route_note_prefix
         from agent.session_persistence import _persist_lock, durable_user_row_content, write_user_row_content

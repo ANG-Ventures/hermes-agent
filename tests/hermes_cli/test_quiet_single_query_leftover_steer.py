@@ -15,6 +15,8 @@ import pytest
 
 import cli
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 @pytest.fixture(autouse=True)
 def _plain_one_shot_env(monkeypatch):

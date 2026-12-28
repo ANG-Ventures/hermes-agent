@@ -7,6 +7,8 @@ import pytest
 
 from agent.turn_finalizer import finalize_turn
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 class _LimitAgent:
     def __init__(

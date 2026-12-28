@@ -63,7 +63,8 @@ _RETIRED_SQL = "CREATE TABLE session_file_retired (retired_at REAL NOT NULL)"
 # The message-id block the file was given when it was made: one row, written by ``create`` and never changed. It is
 # the record of which ids are the file's; nothing derives the block from the id counter. A row numbered outside it is
 # undone before its statement ends (``_BLOCK_TRIGGER_SQL``, made with the other triggers once the copied rows are in).
-_BLOCK_SQL = "CREATE TABLE session_file_block (first_id INTEGER NOT NULL)"
+# ``heat``: a random number the heat that made the file drew, written here and in the home file (``heat_of``).
+_BLOCK_SQL = "CREATE TABLE session_file_block (first_id INTEGER NOT NULL, heat INTEGER)"
 _BLOCK_FULL = "session_file_block_full"
 _BLOCK_TRIGGER_SQL = (
     "CREATE TRIGGER messages_id_block AFTER INSERT ON messages WHEN new.id NOT BETWEEN "
@@ -77,7 +78,8 @@ _BLOCK_UPDATE_TRIGGER_SQL = (
     f"(SELECT first_id FROM session_file_block) + {SESSION_ID_BLOCK - 1} "
     "BEGIN SELECT RAISE(ABORT, 'session_file_block: a message id of this file stays inside its block'); END")
 # _MIGRATIONS[n - 1] takes a file from version n to n + 1. A migration only adds.
-_MIGRATIONS: tuple[tuple[str, ...], ...] = ((_BLOCK_UPDATE_TRIGGER_SQL,),)
+_MIGRATIONS: tuple[tuple[str, ...], ...] = (
+    (_BLOCK_UPDATE_TRIGGER_SQL,), ("ALTER TABLE session_file_block ADD COLUMN heat INTEGER",))
 FILE_VERSION = len(_MIGRATIONS) + 1
 
 #: Every other column: its truth is the home file's row, whatever the session's file says.
@@ -233,9 +235,10 @@ def _check(conn: sqlite3.Connection, path: Path, session_id: str) -> int:
     return version[0]
 
 
-def create(path: Path, session_id: str, first_message_id: int) -> sqlite3.Connection:
-    """Make the file of one session and return its writer; ``messages`` numbers its rows from ``first_message_id``.
-    ``session_move.heat`` is the only caller. The file must not be there and its directory must be."""
+def create(path: Path, session_id: str, first_message_id: int, heat: int) -> sqlite3.Connection:
+    """Make the file of one session and return its writer; ``messages`` numbers its rows from ``first_message_id``
+    and ``heat`` is the number of the heat that makes it (``heat_of``). ``session_move.heat`` is the only caller.
+    The file must not be there and its directory must be."""
     _ensure_test_isolation(path)
     try:
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -249,7 +252,7 @@ def create(path: Path, session_id: str, first_message_id: int) -> sqlite3.Connec
         conn.execute("BEGIN IMMEDIATE")
         for statement in (*schema_statements()[0], _RETIRED_SQL, _BLOCK_SQL):
             conn.execute(statement)
-        conn.execute("INSERT INTO session_file_block (first_id) VALUES (?)", (first_message_id,))
+        conn.execute("INSERT INTO session_file_block (first_id, heat) VALUES (?, ?)", (first_message_id, heat))
         conn.execute("INSERT INTO schema_version (version) VALUES (?)", (FILE_VERSION,))
         conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('messages', ?)", (first_message_id - 1,))
         conn.execute("COMMIT")
@@ -301,6 +304,16 @@ def block_of(conn: sqlite3.Connection) -> int:
     were given the same block, and a copy of the file carries it: it is the file's generation, the one thing the
     registry (``session_file_positions.generation``) names a session's file by."""
     return conn.execute("SELECT first_id FROM session_file_block").fetchone()[0]
+
+
+def heat_of(conn: sqlite3.Connection) -> Optional[int]:
+    """The number of the heat that made the file: drawn at random by that heat and written once, here and in the
+    home file (``session_id_blocks.heat``, ``session_file_positions.heat``). A block does not name a heat: a
+    ``state.db`` put back from before a heat hands the same block to the next one. Every step that moves, deletes
+    or writes over a file, or brings one home, compares this number. None for a file made before it was kept."""
+    if "heat" not in {row[1] for row in conn.execute("PRAGMA table_info('session_file_block')")}:
+        return None
+    return conn.execute("SELECT heat FROM session_file_block").fetchone()[0]
 
 
 def checkpoint(conn: sqlite3.Connection) -> None:

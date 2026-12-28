@@ -514,12 +514,16 @@ def _defer_release(hold: dict, fields: dict) -> None:
 
 
 def _publish_deferred() -> None:
-    while _deferred:
-        try:
-            hold, fields = _deferred.popleft()
-        except IndexError:  # the exit drain and the watchdog raced for the last one
-            return
-        _publish_release(hold, fields)
+    """Write every deferred record. Each is taken with _publish_lock held, so an empty queue also means the record
+    another thread took is on disk: the exit drain would otherwise leave while the watchdog still has one."""
+    while True:
+        with _publish_lock:
+            try:
+                hold, fields = _deferred.popleft()
+            except IndexError:
+                return
+            _write_record(hold, **fields)
+            _append_history(hold, fields)
 
 
 def _try_lock_fd(lock_fd: int) -> bool:
