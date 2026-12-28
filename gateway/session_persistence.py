@@ -533,6 +533,8 @@ class SessionPersistenceMixin(SessionStoreHost):
     """SessionStore storage plumbing: storage interface handle resolution and routing-index load/save."""
 
     _conversations: Optional[ConversationWriter] = None  # a bare test instance has none
+    if TYPE_CHECKING:  # the store's
+        def _reject_session_key_conflict(self, conflict: Any) -> None: ...
 
     def _conversations_took(self, generation: int, key: Optional[str] = None,
                             entries: Optional[dict[str, Any]] = None) -> None:
@@ -1323,19 +1325,21 @@ class SessionPersistenceMixin(SessionStoreHost):
     def _routing_file_key(self) -> str:
         return f"gateway.sessions_json_finished.v1.{self._routing_scope()}"
 
-    def _finish_routing_file(self) -> None:
-        """Record in state.db that it holds every route of sessions.json as the file is now. Nothing rewrites
-        the file after that, so a route dropped later (an idle prune leaves no fence and ends no session)
-        stays in it, and the next start would import it back. Each version is recorded once."""
+    def _finish_routing_file(self, db_saved: bool = True) -> None:
+        """After a full save state.db took (*db_saved*), record there that it holds every route of sessions.json
+        as the file is now. Nothing rewrites the file after that, so a route dropped later (an idle prune
+        leaves no fence and ends no session) stays in it, and the next start would import it back. Each
+        version is recorded once."""
         file = self._routing_file
         store = self._routing_persistence
-        if store is None or getattr(self, "_write_sessions_json", False) or file.on_disk in (None, file.finished):
+        if (not db_saved or store is None or getattr(self, "_write_sessions_json", False)
+                or file.on_disk in (None, file.finished)):
             return
         try:
             store.state_meta.set(self._routing_file_key(), file.on_disk)
             file.finished = file.on_disk
         except Exception as exc:
-            logger.warning("gateway.session: could not record sessions.json as finished: %s", exc)
+            logger.warning("gateway.session: could not record sessions.json as finished: %s", exc, exc_info=True)
 
     def _loaded_a_finished_file(self) -> bool:
         """Whether the routing load read a version of sessions.json that state.db had already replaced."""
@@ -1346,7 +1350,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         try:
             file.finished = store.state_meta.get(self._routing_file_key())
         except Exception as exc:
-            logger.warning("gateway.session: could not read whether sessions.json is finished: %s", exc)
+            logger.warning("gateway.session: could not read whether sessions.json is finished: %s", exc, exc_info=True)
             return False
         return file.finished == file.loaded
 
@@ -1607,8 +1611,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                     mirror_written = True
             if db_due:
                 state.mark_db_sync(failed=db_failed)
-            if db_saved:
-                self._finish_routing_file()
+            self._finish_routing_file(db_saved)
             state.persisted_routing_generation = generation
             self._valid_routing_keys = set(data)
             # This rewrite supersedes fast records at or below its generation; newer ones stay for
@@ -1652,6 +1655,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         ``_PRIMARY_MIRROR_WAIT_S`` at most, and then fails. Saves come here in order, so each one replaces
         a queued one and takes over its retired keys.
         """
+        from agent.memory_provider import spawn_context_thread
         write_lock, queued = self._state.mirror_write_lock, self._routing_file.queued
         with contextlib.suppress(IndexError):
             retired_keys = queued[-1][1].union(retired_keys)
@@ -1667,8 +1671,8 @@ class SessionPersistenceMixin(SessionStoreHost):
                 raise OSError("sessions.json: an earlier write has not finished")
         queued.append((data, frozenset(retired_keys)))
         # One short-lived thread per queued save: the first to get the lock writes the newest, the rest find nothing.
-        threading.Thread(target=self.drain_sessions_json_writes, kwargs={"timeout": -1},
-                         name="sessions-json-writer", daemon=True).start()
+        spawn_context_thread(self.drain_sessions_json_writes, name="sessions-json-writer",
+                             kwargs={"timeout": -1}).start()
 
     def drain_sessions_json_writes(self, timeout: float = 10.0) -> bool:
         """Write the queued sessions.json save, if any, after the write in progress. False when that one
@@ -1686,7 +1690,8 @@ class SessionPersistenceMixin(SessionStoreHost):
             with contextlib.suppress(SessionKeyConflict):
                 self._reject_session_key_conflict(exc)
         except Exception as exc:  # only a save state.db has taken is ever queued
-            logger.warning("gateway.session: queued sessions.json save failed after state.db commit: %s", exc)
+            logger.warning("gateway.session: queued sessions.json save failed after state.db commit: %s",
+                           exc, exc_info=True)
         finally:
             write_lock.release()
         return True

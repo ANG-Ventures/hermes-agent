@@ -11,7 +11,7 @@ from gateway.session import SessionSource, SessionStore
 def test_a_route_for_an_unregistered_platform_is_written_back_on_save(tmp_path):
     from persistence_assembly import open_persistence, profile_scope
     with open_persistence(profile_scope()) as db:
-        store = SessionStore(tmp_path / "sessions", GatewayConfig())
+        store = SessionStore(tmp_path / "sessions", GatewayConfig(write_sessions_json=True))
         live = store.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="t1"))
         scope = store._routing_scope()
         saved = json.loads(json.dumps(live.to_dict()))
@@ -19,7 +19,7 @@ def test_a_route_for_an_unregistered_platform_is_written_back_on_save(tmp_path):
                      origin={"platform": "yuanbao", "chat_id": "U1", "chat_type": "dm"})
         db.routing.upsert_routing_entry("agent:main:yuanbao:dm:U1", json.dumps(saved), routing_scope=scope)
 
-        restarted = SessionStore(store.sessions_dir, GatewayConfig())
+        restarted = SessionStore(store.sessions_dir, GatewayConfig(write_sessions_json=True))
         restarted.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="t2"))  # full save
         with restarted._lock:
             restarted._save()
@@ -32,7 +32,7 @@ def test_an_older_sessions_json_copy_does_not_replace_the_held_db_route(tmp_path
     """state.db is primary: the legacy sessions.json mirror never overwrites a held unparsed row."""
     from persistence_assembly import open_persistence, profile_scope
     with open_persistence(profile_scope()) as db:
-        store = SessionStore(tmp_path / "sessions", GatewayConfig())
+        store = SessionStore(tmp_path / "sessions", GatewayConfig(write_sessions_json=True))
         live = store.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="t1"))
         scope, key = store._routing_scope(), "agent:main:yuanbao:dm:U1"
         newer = {**live.to_dict(), "session_key": key, "platform": "yuanbao", "session_id": "sid-new",
@@ -43,7 +43,7 @@ def test_an_older_sessions_json_copy_does_not_replace_the_held_db_route(tmp_path
         data[key] = {**newer, "session_id": "sid-old"}
         mirror.write_text(json.dumps(data), encoding="utf-8")
 
-        restarted = SessionStore(store.sessions_dir, GatewayConfig())
+        restarted = SessionStore(store.sessions_dir, GatewayConfig(write_sessions_json=True))
         restarted.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="t2"))
         with restarted._lock:
             restarted._save()
@@ -65,13 +65,13 @@ def test_a_held_route_s_stop_still_applies_once_its_platform_registers(tmp_path)
     index then, so /stop's suspension still starts a new session after the restart (#7536) instead of the stopped session being recovered from state.db."""
     from persistence_assembly import open_persistence, profile_scope
     with open_persistence(profile_scope()):
-        store = SessionStore(tmp_path / "sessions", GatewayConfig())
+        store = SessionStore(tmp_path / "sessions", GatewayConfig(write_sessions_json=True))
         Platform._add_pseudo_member("yuanbao")  # the previous run had the plugin
         try:
             stuck = store.get_or_create_session(_yb_source())
             assert store.suspend_session(stuck.session_key)
             _unregister("yuanbao")
-            restarted = SessionStore(store.sessions_dir, GatewayConfig())
+            restarted = SessionStore(store.sessions_dir, GatewayConfig(write_sessions_json=True))
             with restarted._lock:
                 restarted._ensure_loaded_locked()  # boot: not registered yet, the row is held
             Platform._add_pseudo_member("yuanbao")  # the profile's plugin registers
@@ -85,13 +85,13 @@ def test_a_held_route_s_crash_left_turn_resumes_once_its_platform_registers(tmp_
     that verdict when it joins, so the interrupted turn is ``resume_pending``."""
     from persistence_assembly import open_persistence, profile_scope
     with open_persistence(profile_scope()):
-        store = SessionStore(tmp_path / "sessions", GatewayConfig())
+        store = SessionStore(tmp_path / "sessions", GatewayConfig(write_sessions_json=True))
         Platform._add_pseudo_member("yuanbao")
         try:
             running = store.get_or_create_session(_yb_source())
             assert store.mark_turn_active(running.session_key)  # the previous run died mid-turn
             _unregister("yuanbao")
-            restarted = SessionStore(store.sessions_dir, GatewayConfig())
+            restarted = SessionStore(store.sessions_dir, GatewayConfig(write_sessions_json=True))
             restarted.recover_interrupted_turns()  # boot: the row is held, the verdict is not lost
             Platform._add_pseudo_member("yuanbao")
             entry = restarted.get_or_create_session(_yb_source())
@@ -102,12 +102,12 @@ def test_a_held_route_s_crash_left_turn_resumes_once_its_platform_registers(tmp_
 
 
 def _held_profile_route(tmp_path, db, key):
-    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    store = SessionStore(tmp_path / "sessions", GatewayConfig(write_sessions_json=True))
     live = store.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="t1"))
     row = {**live.to_dict(), "session_key": key, "platform": "yuanbao", "session_id": "sid-yb",
            "origin": {"platform": "yuanbao", "chat_id": "U1", "chat_type": "dm", "profile": "b"}}
     db.routing.upsert_routing_entry(key, json.dumps(row), routing_scope=store._routing_scope())
-    restarted = SessionStore(store.sessions_dir, GatewayConfig())
+    restarted = SessionStore(store.sessions_dir, GatewayConfig(write_sessions_json=True))
     with restarted._lock:
         restarted._ensure_loaded_locked()
     return restarted
@@ -141,7 +141,7 @@ def test_a_route_broken_another_way_is_not_held_and_the_mirror_copy_recovers_it(
     the valid sessions.json copy loads and the next save writes the valid one."""
     from persistence_assembly import open_persistence, profile_scope
     with open_persistence(profile_scope()) as db:
-        store = SessionStore(tmp_path / "sessions", GatewayConfig())
+        store = SessionStore(tmp_path / "sessions", GatewayConfig(write_sessions_json=True))
         live = store.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="t1"))
         scope, key = store._routing_scope(), "agent:main:telegram:dm:t9"
         valid = {**live.to_dict(), "session_key": key, "session_id": "sid-ok",
@@ -152,7 +152,7 @@ def test_a_route_broken_another_way_is_not_held_and_the_mirror_copy_recovers_it(
         data[key] = valid
         mirror.write_text(json.dumps(data), encoding="utf-8")
 
-        restarted = SessionStore(store.sessions_dir, GatewayConfig())
+        restarted = SessionStore(store.sessions_dir, GatewayConfig(write_sessions_json=True))
         with restarted._lock:
             restarted._ensure_loaded_locked()
             assert restarted._entries[key].session_id == "sid-ok"
@@ -162,7 +162,7 @@ def test_a_route_broken_another_way_is_not_held_and_the_mirror_copy_recovers_it(
 
 def _seed_held(tmp_path, db, *, turn_active=False):
     """A saved yuanbao route (as a run with the plugin wrote it), plus a live telegram one, in a fresh store."""
-    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    store = SessionStore(tmp_path / "sessions", GatewayConfig(write_sessions_json=True))
     Platform._add_pseudo_member("yuanbao")
     try:
         entry = store.get_or_create_session(_yb_source())
@@ -179,7 +179,7 @@ def test_a_fallback_full_write_keeps_the_held_route(tmp_path, monkeypatch):
     from persistence_assembly import open_persistence, profile_scope
     with open_persistence(profile_scope()) as db:
         store, key = _seed_held(tmp_path, db)
-        restarted = SessionStore(store.sessions_dir, GatewayConfig())
+        restarted = SessionStore(store.sessions_dir, GatewayConfig(write_sessions_json=True))
         live = restarted.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="t1"))
 
         def _fail(*_a, **_k):
@@ -209,7 +209,7 @@ def test_a_route_held_after_a_recovered_db_load_survives_the_next_save(tmp_path,
                 raise RuntimeError("database is locked")
             return real_load(self, *a, **k)
         monkeypatch.setattr(type(db.routing), "load_routing_entries", _first_fails)
-        restarted = SessionStore(store.sessions_dir, GatewayConfig())
+        restarted = SessionStore(store.sessions_dir, GatewayConfig(write_sessions_json=True))
         restarted.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="t2"))  # full save
         monkeypatch.setattr(type(db.routing), "load_routing_entries", real_load)
         row = db.routing.load_routing_entries(routing_scope=scope)[key]
@@ -222,7 +222,7 @@ def test_a_clean_startup_clears_a_held_route_s_turn_marker_on_disk(tmp_path):
     from persistence_assembly import open_persistence, profile_scope
     with open_persistence(profile_scope()) as db:
         store, key = _seed_held(tmp_path, db, turn_active=True)
-        restarted = SessionStore(store.sessions_dir, GatewayConfig())
+        restarted = SessionStore(store.sessions_dir, GatewayConfig(write_sessions_json=True))
         assert restarted.discard_active_turn_markers() >= 1
         row = json.loads(db.routing.load_routing_entries(routing_scope=restarted._routing_scope())[key])
         assert (row["origin"]["platform"], row["active_turn_token"]) == ("yuanbao", None)
@@ -247,7 +247,7 @@ def test_a_recovered_db_load_keeps_the_boot_s_marker_discard_on_a_held_mirror_ro
                 raise RuntimeError("database is locked")
             return real_load(self, *a, **k)
         monkeypatch.setattr(type(db.routing), "load_routing_entries", _first_fails)
-        restarted = SessionStore(store.sessions_dir, GatewayConfig())
+        restarted = SessionStore(store.sessions_dir, GatewayConfig(write_sessions_json=True))
         restarted.discard_active_turn_markers()
         monkeypatch.setattr(type(db.routing), "load_routing_entries", real_load)
         assert json.loads(db.routing.load_routing_entries(routing_scope=scope)[key])["active_turn_token"] is None
@@ -274,7 +274,7 @@ def test_a_plugin_registering_before_the_db_recovers_keeps_the_newer_db_route(tm
                 raise RuntimeError("database is locked")
             return real_load(self, *a, **k)
         monkeypatch.setattr(type(db.routing), "load_routing_entries", _first_fails)
-        restarted = SessionStore(store.sessions_dir, GatewayConfig())
+        restarted = SessionStore(store.sessions_dir, GatewayConfig(write_sessions_json=True))
         with restarted._lock:
             restarted._ensure_loaded_locked()  # DB unreadable: the mirror's older copy is held
         Platform._add_pseudo_member("yuanbao")  # the plugin registers before the DB recovers
@@ -298,7 +298,7 @@ def _durable_keys(store, db):
 def _seed_two_held(tmp_path):
     """Two saved yuanbao routes (a run with the plugin wrote them) and a live telegram one; the restarted
     store has no yuanbao plugin, so both yuanbao routes are held."""
-    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    store = SessionStore(tmp_path / "sessions", GatewayConfig(write_sessions_json=True))
     Platform._add_pseudo_member("yuanbao")
     try:
         doomed = store.get_or_create_session(_yb_source())
@@ -306,7 +306,7 @@ def _seed_two_held(tmp_path):
     finally:
         _unregister("yuanbao")
     live = store.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="t1"))
-    restarted = SessionStore(store.sessions_dir, GatewayConfig())
+    restarted = SessionStore(store.sessions_dir, GatewayConfig(write_sessions_json=True))
     with restarted._lock:
         restarted._ensure_loaded_locked()
     return restarted, doomed, kept, live
@@ -341,7 +341,7 @@ def _rewrite_held_row(store, db, key, **fields):
     scope = store._routing_scope()
     row = json.loads(db.routing.load_routing_entries(routing_scope=scope)[key])
     db.routing.upsert_routing_entry(key, json.dumps({**row, **fields}), routing_scope=scope)
-    restarted = SessionStore(store.sessions_dir, GatewayConfig())
+    restarted = SessionStore(store.sessions_dir, GatewayConfig(write_sessions_json=True))
     with restarted._lock:
         restarted._ensure_loaded_locked()
     return restarted
