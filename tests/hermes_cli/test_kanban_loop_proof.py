@@ -122,6 +122,7 @@ def test_the_timer_is_off_once_the_runs_directory_is_gone(tmp_path, monkeypatch)
     """It went off and nothing could take that back: every wait of the supervisor returned at once until its loop ended."""
     monkeypatch.setattr(loop_attach, "WATCH_SECONDS", 0)
     (tmp_path / "heard").touch()
+    os.utime(tmp_path / "heard", (0, 0))            # its times are of the boot clock
     alarm = loop_attach._Alarm()
     try:
         alarm.at(tmp_path, 0)

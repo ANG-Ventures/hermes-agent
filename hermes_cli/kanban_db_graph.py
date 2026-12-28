@@ -357,6 +357,16 @@ def newest_run_event(conn: sqlite3.Connection, run_id: int, kind: str) -> dict:
     return _kb._json_dict(row[0]) if row is not None else {}
 
 
+def fences_let_go(task_id: str, sent: str, ended: str) -> list[str]:
+    """Fences of the card's runs that the operator let its next one start beside, with no proof that they are dead
+    (``kanban_loop_host._ask_operator``). Their host still cannot prove it: untold, it refuses the start he allowed."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(readonly=True) as conn:
+        return [newest_run_event(conn, word.run_id, sent)["fence"] for word in events_of_kind(conn, task_id, ended)
+                if word.run_id is not None and (word.payload or {}).get("how") == "operator"]
+
+
 # CROSS JOIN: the runs first, then each one's events by their index. Left to choose, the planner starts from the
 # events of one kind, which is every host start of the board for each card that is asked.
 _OPEN_HOST_RUNS = (
