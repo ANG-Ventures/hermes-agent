@@ -372,11 +372,22 @@ CLAIM_MIRROR_TRIGGERS = (
 )
 
 
+def _has_claim_mirror(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_runs_claim_change'").fetchone() is not None
+
+
 def end_finished_runs(conn: sqlite3.Connection) -> None:
     """A run whose status says it finished, with no end time (a table from before ``ended_at``), gets the last time it was
-    known to run: it is history, not an open run."""
-    conn.execute("UPDATE task_runs SET ended_at = COALESCE(last_heartbeat_at, started_at) "
-                 "WHERE ended_at IS NULL AND status <> 'running'")
+    known to run: it is history, not an open run. Its end must not clear the claim of a card that still runs, so the
+    trigger goes first; ``enforce_one_open_run`` puts it back. On a board without the trigger (not migrated yet, or its
+    run table was just renumbered) a card also loses a pointer that is not to an open run of its own."""
+    if conn.execute("SELECT 1 FROM task_runs WHERE ended_at IS NULL AND status <> 'running' LIMIT 1").fetchone():
+        conn.execute("DROP TRIGGER IF EXISTS trg_runs_claim_change")
+        conn.execute("UPDATE task_runs SET ended_at = COALESCE(last_heartbeat_at, started_at) "
+                     "WHERE ended_at IS NULL AND status <> 'running'")
+    if not _has_claim_mirror(conn):
+        conn.execute("UPDATE tasks SET current_run_id = NULL WHERE current_run_id IS NOT NULL AND NOT EXISTS (SELECT 1 "
+                     "FROM task_runs r WHERE r.id = tasks.current_run_id AND r.task_id = tasks.id AND r.ended_at IS NULL)")
 
 
 def enforce_one_open_run(conn: sqlite3.Connection, closed_run: Callable[[sqlite3.Connection, int], None]) -> None:
@@ -401,7 +412,7 @@ def enforce_one_open_run(conn: sqlite3.Connection, closed_run: Callable[[sqlite3
             conn.execute("PRAGMA database_list").fetchone()[2], ", ".join(double))
     else:
         conn.execute(ONE_OPEN_RUN_INDEX)
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_runs_claim_change'").fetchone() is None:
+    if not _has_claim_mirror(conn):
         # Until now the readers acted on the card's copy: where the two differ it wins, once.
         conn.execute(f"UPDATE task_runs SET ({_CLAIM}) = (SELECT {_CLAIM} FROM tasks WHERE id = task_runs.task_id) "
                      "WHERE ended_at IS NULL AND id IN (SELECT current_run_id FROM tasks WHERE status = 'running')")

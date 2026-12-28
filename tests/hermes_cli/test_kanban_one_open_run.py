@@ -287,6 +287,40 @@ def test_a_running_card_of_a_legacy_board_points_at_its_renumbered_run(db):
         assert _claim(conn, "tasks", tid) == _claim(conn, "task_runs", run) and _claim(conn, "tasks", tid)[0] == "h:1"
 
 
+def test_renumbered_runs_do_not_swap_the_pointers_of_two_running_cards(db):
+    with kb.connect_closing() as conn:
+        a, b, idle = (kb.create_task(conn, title=t, assignee="w") for t in ("a", "b", "idle"))
+        for tid, lock, pointer in ((a, "h:a", 1), (b, "h:b", 2)):
+            conn.execute("UPDATE tasks SET status = 'running', claim_lock = ?, claim_expires = 100, current_run_id = ? "
+                         "WHERE id = ?", (lock, pointer, tid))
+        conn.execute("UPDATE tasks SET current_run_id = 1 WHERE id = ?", (idle,))
+        _legacy_runs(conn, ("2", b, "running", 10), ("1", a, "running", 20))
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        for tid in (a, b):
+            assert [kb.get_task(conn, tid).current_run_id] == _open_runs(conn, tid)
+        assert kb.get_task(conn, idle).current_run_id is None
+        before = _claim(conn, "tasks", b)
+        assert before[:2] == ("h:b", 100) and kb.heartbeat_claim(conn, a, claimer="h:a")
+        assert _claim(conn, "tasks", b) == before and _claim(conn, "tasks", a)[1] > 100
+
+
+def test_ending_a_finished_run_keeps_the_claim_of_a_card_that_still_runs(db):
+    """On a board that already has the triggers."""
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="w")
+        old = _add_run(conn, tid)
+        conn.execute("UPDATE task_runs SET status = 'blocked' WHERE id = ?", (old,))
+        conn.execute("UPDATE tasks SET status = 'running', current_run_id = NULL, claim_lock = 'h:1', claim_expires = 100, "
+                     "worker_pid = 7, worker_started_at = 'f', last_heartbeat_at = 50 WHERE id = ?", (tid,))
+        assert _objects(conn) == OBJECTS
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        (run,) = _open_runs(conn, tid)
+        assert run != old and kb.get_task(conn, tid).current_run_id == run and _objects(conn) == OBJECTS
+        assert _claim(conn, "tasks", tid) == _claim(conn, "task_runs", run) == ("h:1", 100, 7, "f", 50)
+
+
 def test_opening_a_migrated_board_again_changes_no_schema(db):
     """Any DDL makes every other process initialize the board again (t_9fc68c9f)."""
     def version():

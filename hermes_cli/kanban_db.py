@@ -10328,7 +10328,7 @@ def _spawned_owner_alive(conn, task_id, row, host_prefix):
     # lost its claim exits on its own. Both pid writers append their event in the same txn.
     spawns = conn.execute(
         "SELECT id, run_id, payload, created_at FROM task_events "
-        "WHERE task_id = ? AND id >= ? AND (kind = 'spawned' OR kind = 'worker_registered' AND payload NOT LIKE '%claim_lost%') "
+        "WHERE task_id = ? AND id >= ? AND (kind = 'spawned' OR kind = 'worker_registered' AND IFNULL(json_extract(payload, '$.claim_lost'), 0) = 0) "
         "AND (run_id = ? OR (run_id IS NULL AND (? IS NULL OR id < ?))) "
         "ORDER BY id DESC",
         (task_id, boundary_id, row["id"], next_claim, next_claim),
