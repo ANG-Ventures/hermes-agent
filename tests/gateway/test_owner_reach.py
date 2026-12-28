@@ -832,30 +832,50 @@ def test_telegram_reports_a_person_or_a_gap(seen, user, message, expected):
 
 
 @pytest.mark.asyncio
-async def test_no_link_when_the_message_may_not_hold_the_question(fleet, monkeypatch):
+async def test_the_link_is_the_chat_when_the_message_may_not_hold_the_question(fleet, monkeypatch):
     reach = fleet.start()
     monkeypatch.setattr(owner_reach, "_active", reach)
     asked = owner_reach.Asked([{"question": "Ship?", "blocking": True}])
     await asked.posted(SOURCE, SendResult(success=True, message_id="1"), exact=False)
     (q,) = reach.questions.values()
-    assert q.link == "" and not q.where.startswith("Discord")  # the door refuses "Discord" without a link
+    assert q.link == "https://discord.com/channels/9/7"
+    assert not q.where.startswith("Discord")  # the door refuses "Discord" without a link to a message
     assert "#ops" in q.where
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kinds,exact", [((True, False), False), ((False, False), True)])
-async def test_a_batch_split_over_two_messages_has_no_exact_message(monkeypatch, kinds, exact):
+@pytest.mark.parametrize("platform,chat,message,link", [
+    (Platform.TELEGRAM, "-1001234567890", "42", "https://t.me/c/1234567890/42"),
+    (Platform.TELEGRAM, "-1001234567890", None, ""),
+    (Platform.TELEGRAM, "12345", "42", ""),  # a private chat: Telegram has no web link to it
+    (Platform.TELEGRAM, "-12345", "42", ""),  # a basic group: neither
+    (Platform.MATRIX, "!r:h.io", "$e", "https://matrix.to/#/%21r%3Ah.io/%24e?via=h.io"),
+    (Platform.MATRIX, "!r", None, "https://matrix.to/#/%21r")])
+async def test_a_telegram_or_matrix_message_is_linked_where_the_platform_has_a_web_link(fleet, platform, chat, message, link):
+    reach = fleet.start()
+    reach.owner_ids = {platform.value: frozenset({"1"})}
+    source = SimpleNamespace(platform=platform, user_id="1", chat_name="Ops", chat_id=chat)
+    await reach.arm("k", "Ship?", source, since=fleet.clock(), message_id=message, asks=[], session_key="s")
+    assert (reach.questions["k"].link, reach.questions["k"].where) == (link, f"Chat Ops on {platform.value.title()}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held,blocking,exact", [
+    (None, (True, True), True),  # the adapter posts one message
+    ((0,), (True, True), False), ((0,), (True, False), True), ((1,), (True, False), False), ((0, 1), (True, True), True)])
+async def test_only_a_message_with_every_blocking_question_is_exact(monkeypatch, held, blocking, exact):
     from gateway import run_turn_runner_clarify_delivery as delivery
     got = []
 
-    async def posted(self, source, result, *, exact=True):
+    async def posted(self, source, result, *, exact=True, adapter=None):
         got.append(exact)
 
-    async def send_ask(*args, **kwargs):
-        return SendResult(success=True, message_id="2")
+    async def send_ask(_chat_id, questions, **kwargs):
+        raw = None if held is None else {"questions": [questions[i] for i in held]}
+        return SendResult(success=True, message_id="1", raw_response=raw)
 
     monkeypatch.setattr(delivery.Asked, "posted", posted)
     ctx = SimpleNamespace(_status_chat_id="7", source=SOURCE, session_key="s", _status_thread_metadata=None)
     runner = SimpleNamespace(_ctx=ctx, _status_adapter_now=lambda: SimpleNamespace(send_ask=send_ask))
-    await delivery.ask_poster(runner, None, [{"question": "Q?", "irreversible": k, "blocking": True} for k in kinds])()
+    await delivery.ask_poster(runner, None, [{"question": "Q?", "irreversible": False, "blocking": b} for b in blocking])()
     assert got == [exact]
