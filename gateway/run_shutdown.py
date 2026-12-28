@@ -1181,7 +1181,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
         notified: set[tuple[str, str, Optional[str]]] = set()
         from gateway.response_filters import lifecycle_notice_muted
         from gateway.warning_notifications import effective_user_config, present_notification
-        delivered: set[tuple[str, str, Optional[str]]] = set()  # the subset that really got the notice
+        delivered: set[tuple[str, str, Optional[str]]] = set()  # _told_chat_key of each chat that got the notice
         # Record the loop before sending active-chat notices: a running task in a home chat must not
         # bypass the same restart-loop cap that applies to the home broadcast (#60438).
         home_skip_reason = self._home_shutdown_broadcast_skip_reason()
@@ -1242,7 +1242,8 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                         "active chat", platform_str, metadata=metadata
                     ):
                         notified.add(dedup_key)
-                        delivered.add(dedup_key)
+                        delivered.add(self._told_chat_key(platform_str, chat_id, thread_id,
+                                                          bot_profile=getattr(adapter, "_owner_profile", None)))
                 async with scope:
                     # Page-channel policy belongs to this profile too. An in-chat /restart
                     # answer remains exempt; latch suppression so the home notice cannot re-target it.

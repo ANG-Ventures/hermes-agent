@@ -128,19 +128,32 @@ class GatewayHomeShutdownNoticeMixin:
                 return "restart loop (gateway.restart_loop_guard)"
         return None
 
+    def _told_chat_key(self, platform_value: str, chat_id, thread_id, *, bot_profile: Optional[str]) -> tuple:
+        """The conversation a notice landed in, so a task's notice and a configured home compare equal.
+
+        ``bot_profile`` is the profile whose bot sends (``adapter._owner_profile``), not the session's: a
+        routed DM runs under one profile and is answered by another's bot. A Telegram forum's General topic
+        arrives as thread ``1`` and is sent to without a thread, like a home configured by chat id alone.
+        """
+        from gateway.run_shutdown import _delivery_target_key
+        if platform_value == "telegram" and str(thread_id or "") in self._TELEGRAM_GENERAL_TOPIC_IDS:  # ty: ignore[unresolved-attribute]
+            thread_id = None
+        return _delivery_target_key(platform_value, chat_id, thread_id, profile=bot_profile)
+
     def _settle_active_session_notices(self, delivered: set) -> None:
         """A home chat the active-session pass told (a task was running there) is owed "online".
 
         Under a quiet drain only that home is: the others were told nothing, so they are recorded and the
-        next boot leaves them alone.
+        next boot leaves them alone. A loop-muted stop owes nothing, whatever a task's notice reached.
         """
         from gateway.run_notifications import _served_notice_target_key
-        from gateway.run_shutdown import _delivery_target_key
+        if self._home_shutdown_notice == HOME_NOTICE_MUTED:
+            return
         told, untold = [], []
         for profile, platform, cfg in self._served_home_channel_configs():  # ty: ignore[missing-attribute]
             home = cfg.home_channel
             if home and home.chat_id:
-                chat = _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
+                chat = self._told_chat_key(platform.value, home.chat_id, home.thread_id, bot_profile=profile)
                 (told if chat in delivered else untold).append(
                     _served_notice_target_key(profile, platform.value, home.chat_id, home.thread_id))
         if not told:
@@ -154,8 +167,8 @@ class GatewayHomeShutdownNoticeMixin:
     ) -> None:
         """Send the queued active-session notices and the home broadcast, all chats at once.
 
-        ``delivered`` is the subset of ``notified`` that really got an active-session notice: a home among
-        them is owed "online" like one the broadcast reaches.
+        ``delivered`` holds the chats that really got an active-session notice (``_told_chat_key``): a home
+        among them is owed "online" like one the broadcast reaches.
         """
         self._queue_home_channel_notices(chats, notified, skip_reason=home_skip_reason)
         await _send_at_once(chats, notified)

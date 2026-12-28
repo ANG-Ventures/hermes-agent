@@ -12,11 +12,11 @@ import pytest
 
 from gateway import drain_control
 from gateway import run as gateway_run
-from gateway.config import HomeChannel, Platform, PlatformConfig
+from gateway.config import GatewayConfig, HomeChannel, Platform, PlatformConfig
 from gateway.restart_notice import planned_restart_marker_path, write_planned_restart_marker
 from hermes_cli import gateway as gateway_cli
 from hermes_cli import gateway_windows
-from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_runner
+from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_runner, make_restart_source
 
 HOME_CHAT = "home-42"
 ONLINE = "Gateway online"
@@ -161,6 +161,66 @@ async def test_only_the_home_chat_that_was_told_is_owed_online(home, monkeypatch
     assert len(idle_boot.sent) == (0 if quiet else 1)
     assert len([text for text in busy_boot.sent if ONLINE in text]) == 1
     assert not planned_restart_marker_path().exists()
+
+
+def _task_from(runner, *, chat_id, chat_type, thread_id=None, profile=None, adapter=None) -> None:
+    """A running task whose session came in through *adapter* and runs under *profile*."""
+    source = make_restart_source(chat_id=chat_id, chat_type=chat_type, thread_id=thread_id)
+    source.profile = profile
+    key = f"agent:{profile or 'main'}:telegram:{chat_type}:{chat_id}"
+    agent = MagicMock()
+    agent.interrupt.side_effect = lambda *a, **k: runner._running_agents.clear()
+    runner._running_agents = {key: agent}
+    runner._session_sources[key] = source
+    if adapter is not None:
+        runner._delivery_adapter_for = lambda _source: adapter
+
+
+@pytest.mark.asyncio
+async def test_forum_home_told_in_its_general_topic_is_still_owed_online(home, monkeypatch):
+    """General arrives as thread "1"; a home configured by chat id alone is the same place."""
+    def forum_runner():
+        runner, adapter = _runner()
+        runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
+            platform=Platform.TELEGRAM, chat_id="-1001234567890", name="Forum")
+        return runner, adapter
+
+    drain_control.write_drain_request(principal="nas", suppress_notification=True)
+    runner, adapter = forum_runner()
+    _task_from(runner, chat_id="-1001234567890", chat_type="group", thread_id="1")
+    await _in_band_restart(runner, home, monkeypatch)
+    assert len(adapter.sent) == 1
+
+    booted, boot = forum_runner()
+    await booted._replay_pending_planned_restart_notification()
+    assert len([text for text in boot.sent if ONLINE in text]) == 1
+
+
+@pytest.mark.asyncio
+async def test_routed_dm_owes_online_to_the_bot_that_said_goodbye(home, monkeypatch):
+    """The default bot answers a DM routed to team_b: its DM was told, team_b's own DM was not."""
+    def two_bots():
+        runner, default_bot = _runner()
+        team_bot = RestartTestAdapter()
+        team_bot.set_owner_profile("team_b")
+        dm = HomeChannel(platform=Platform.TELEGRAM, chat_id="555", name="DM")
+        runner.config.platforms[Platform.TELEGRAM].home_channel = dm
+        runner._profile_configs = {"team_b": GatewayConfig(
+            platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="***", home_channel=dm)})}
+        runner._profile_adapters = {"team_b": {Platform.TELEGRAM: team_bot}}
+        return runner, default_bot, team_bot
+
+    drain_control.write_drain_request(principal="nas", suppress_notification=True)
+    runner, default_bot, team_bot = two_bots()
+    _task_from(runner, chat_id="555", chat_type="dm", profile="team_b", adapter=default_bot)
+    runner._resolve_profile_home_for_source = lambda _source: None
+    await _in_band_restart(runner, home, monkeypatch)
+    assert (len(default_bot.sent), len(team_bot.sent)) == (1, 0)
+
+    booted, default_boot, team_boot = two_bots()
+    await booted._replay_pending_planned_restart_notification()
+    assert [ONLINE in text for text in default_boot.sent] == [True]
+    assert team_boot.sent == []
 
 
 @pytest.mark.asyncio
