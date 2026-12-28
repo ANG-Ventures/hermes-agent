@@ -983,7 +983,7 @@ from cron.jobs import (
     clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, is_declared_findings_exit, is_deferred_exit,
     mark_job_run,
     get_job, live_fire_claim_owner, resolve_job_ref, save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
-from cron import job_args as _job_args, store_health
+from cron import job_args as _job_args, run_outcome, store_health
 from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.executions import (
     FIRER_FINISHED_STATES, _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
@@ -4159,17 +4159,16 @@ def run_job_now(job_id: str, *, verbose: bool = True, adapters=None, loop=None) 
         # same result a second time.
         job = dict(job, execution_id=create_execution(job["id"], source="direct")["id"])
     # Preserve scheduler-scoped ContextVar state, mirroring the tick passes.
-    _ctx = contextvars.copy_context()
-    return _ctx.run(
-        _process_one_job,
-        job,
-        verbose=verbose,
-        adapters=adapters,
-        loop=loop,
-        enforce_dispatch_limit=False,
-        defer_to_live_fire_claim=True,
-    )
-
+    with run_outcome.scope(job["id"], job.get("execution_id")):
+        return contextvars.copy_context().run(
+            _process_one_job,
+            job,
+            verbose=verbose,
+            adapters=adapters,
+            loop=loop,
+            enforce_dispatch_limit=False,
+            defer_to_live_fire_claim=True,
+        )
 
 
 def run_one_job(
@@ -4257,7 +4256,7 @@ def run_one_job(
             fire_owner or None, profile_home)
         _running_execution_ids[execution_token] = execution_id
     try:
-        with self_removal_delivery_scope(job["id"]):
+        with self_removal_delivery_scope(job["id"]), run_outcome.scope(job["id"], execution_id):
             return _run_with_fire_claim_heartbeat(
                 job,
                 lambda lost_ownership: _run_one_job_body(
@@ -4313,6 +4312,7 @@ def _record_fire_ownership_lost(
     from cron.unreachable_retry import is_retry_run
     job_id = job["id"]
     if fire_owner is not None and heartbeat_fire_claim(job_id, expected_owner=fire_owner):
+        run_outcome.note_shutdown_cut()
         mark_job_run(
             job_id, False, _OWNERSHIP_LOST_INTERRUPTED, expected_fire_owner=fire_owner,
             **({"ladder_rung": True} if is_retry_run(job) else {}),
@@ -4662,7 +4662,6 @@ def _deliver_crash_failure(
     return delivery_error, delivery_outcome
 
 
-
 def _install_fire_secret_scope(*, hydrate: bool = True) -> tuple[contextvars.Token, Optional[contextvars.Token]]:
     """Install the firing profile's secret scope for the span ``_run_one_job_body`` runs, delivery
     included, and return the tokens ``_reset_fire_secret_scope`` needs.
@@ -4762,6 +4761,7 @@ def _run_one_job_body(
         record the interruption, not 'ownership lost', or the marker reads it as terminal."""
         if not _consume_interrupted_flag(job["id"], execution_token):
             return False
+        run_outcome.note_shutdown_cut()
         _finish_interrupted_run(job, execution_id, delivery_error, delivered=delivered)
         return True
 

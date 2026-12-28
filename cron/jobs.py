@@ -49,7 +49,7 @@ from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron import extra_fire, jobs_error_text, store_health
+from cron import extra_fire, jobs_error_text, run_outcome, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -5891,6 +5891,7 @@ def _record_run_outcome(
     """
     job["last_run_at"] = now
     job["last_run_silent"] = bool(silent)
+    run_outcome.stamp_job(job)
     job.pop("manual_run_at", None)
     job.pop("manual_run_restore_at", None)
     # The transient manual-run context is single-fire: the run that just completed consumed it.
@@ -6121,13 +6122,12 @@ def correct_counted_run_outcome(
         job["last_status"] = "ok" if success else "error"
         job["last_error"] = None if success else persisted_error(error)
         job["error_repeat_streak"] = 0 if success else 1
+        job["failure_streak"] = 0 if success else streak + 1
+        run_outcome.stamp_job(job)
         if success:
             job.pop("preflight_alerted", None)
             job.pop("last_fire_error", None)
             job.pop(RESTART_REQUEUE_COUNT_KEY, None)
-            job["failure_streak"] = 0
-        else:
-            job["failure_streak"] = streak + 1
         save_jobs(jobs)
         return True
 
@@ -7413,13 +7413,14 @@ def _prune_job_output(job_output_dir: Path, keep: int) -> int:
     return deleted
 
 
-def save_job_output(job_id: str, output: str):
-    """Save job output to file."""
+def save_job_output(job_id: str, output: str, *, stem: Optional[str] = None):
+    """Save job output to file. A caller that may save the same report twice passes its own ``stem``, so
+    the second write replaces the first; it starts with the timestamp, which is what pruning sorts on."""
     ensure_dirs()
     job_output_dir = _job_output_dir(job_id)
     _ensure_cron_dir(job_output_dir)
     _secure_dir(job_output_dir)
-    output_file = job_output_dir / f"{_hermes_now().strftime('%Y-%m-%d_%H-%M-%S')}.md"
+    output_file = job_output_dir / f"{stem or _hermes_now().strftime('%Y-%m-%d_%H-%M-%S')}.md"
     atomic_write_text(output_file, output, tmp_prefix=".output_", mode=0o600)
     _secure_file(output_file)
     # Bound per-job output growth so long-running deploys don't fill the disk (#52383).
