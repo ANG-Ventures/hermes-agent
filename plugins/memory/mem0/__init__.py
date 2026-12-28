@@ -18,6 +18,7 @@ Or via $HERMES_HOME/mem0.json.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from contextlib import contextmanager
 import http.client
 import io
 import json
@@ -917,7 +918,6 @@ class Mem0MemoryProvider(MemoryProvider):
         self._destructive_enabled = False
         self._destructive_cfg = dict(_DEFAULT_DESTRUCTIVE)
         self._ledger_lock = threading.Lock()
-        self._mint_lock = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -3235,10 +3235,24 @@ class Mem0MemoryProvider(MemoryProvider):
         except OSError:
             pass
 
+    @contextmanager
+    def _mint_lock(self):
+        # The token file is shared by separate provider instances and processes.
+        from .capture_queue import lock_file
+        sidecar = f"{self._mint_store_path()}.lock"
+        with open(sidecar, "a+b") as lock:
+            if self._atomic_delete():
+                from . import hindsight_backend as hs
+                until = time.monotonic() + hs._DELETE_WAIT_S
+                lock_file(lock, lambda: hs.is_interrupted() or time.monotonic() >= until)
+            else:
+                lock_file(lock)
+            yield
+
     def _mint_token(self, op: str, ids, versions: Optional[dict] = None) -> str:
         import secrets
         token = secrets.token_urlsafe(32)
-        with self._mint_lock:
+        with self._mint_lock():
             store = self._load_mint_store()
             store[token] = {"set_hash": self._set_hash(op, ids, versions),
                             "issued_at": time.time(), "consumed": False}
@@ -3253,7 +3267,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if not token:
             return False, "no confirm_token supplied"
         ttl = self._destructive_cfg["token_ttl_seconds"]
-        with self._mint_lock:
+        with self._mint_lock():
             store = self._load_mint_store()
             rec = store.get(token)
             if not rec:
@@ -3348,6 +3362,8 @@ class Mem0MemoryProvider(MemoryProvider):
                      int(self._destructive_cfg["absolute_mass_floor"])) if select else None
         if got is not None:
             return [{"id": i, "version": got["versions"][i]} for i in got["ids"]], got["count"], got["total"]
+        if self._atomic_delete():
+            raise self.FilterRefused("not applied: no filter selection from the store")
         allm = self._read_scope(client)
         matches = self._resolve_filter(client, filter_arg, allm)
         return matches, sum(1 for m in matches if self._mem_id(m)), len(allm)
@@ -3871,7 +3887,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if cap_err:
             return tool_error(cap_err)
         # velocity
-        used = self._velocity_count(op)
+        used = self._velocity_count(op, strict=True) if atomic_until is not None else self._velocity_count(op)
         vcap = self._destructive_cfg["max_delete_per_hour" if op == "delete" else "max_forget_per_hour"]
         if used + len(ids) > vcap:
             return tool_error(f"{op} velocity exceeded: {used}/{vcap} in the last hour; cooldown.")

@@ -91,9 +91,13 @@ def run(provider, client, tool, args, ids, versions, until, *, linked=None, forc
     options = {k: args[k] for k in ("restore", "reason") if k in args}
     for index, mid in enumerate(ids):
         parent = (linked or {}).get(mid)
-        result = single.change_one(provider, client, tool, {"memory_id": mid, **options},
-                                   version=versions.get(mid), linked_to=parent, forced=forced,
-                                   mode="filter" if "filter" in args else "id", deadline=until)
+        try:
+            result = single.change_one(provider, client, tool, {"memory_id": mid, **options},
+                                       version=versions.get(mid), linked_to=parent, forced=forced,
+                                       mode="filter" if "filter" in args else "id", deadline=until)
+        except Exception:
+            # A later local failure cannot undo or obscure a previous receipt.
+            result = {"error": "unconfirmed, nothing more will be sent; check this memory"}
         row = {"id": mid, **({"linked_to": parent} if parent else {})}
         row.update({k: result[k] for k in ("receipt", "operation_key", "warning") if k in result})
         results.append(row)

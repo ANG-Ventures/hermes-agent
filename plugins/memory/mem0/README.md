@@ -88,7 +88,7 @@ The fleet's profiles are on the last row, `backend: hindsight`, since 2026-12-24
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
 | `hindsight_curate` | off | forget and delete through the routes of our Hindsight fork: a single fact, `delete_linked`, by filter at any size, a wait for a running write (the four bullets from "One fact of a turn" below) |
-| `hindsight_atomic_delete` | off | on `backend: hindsight`, replace the destructive tools with single-ID calls to the keyed store and typed restore (below); does not enable the tools by itself |
+| `hindsight_atomic_delete` | off | on `backend: hindsight`, run destructive tools as single-ID calls or batches over keyed changes and typed restore (below); does not enable the tools by itself |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
 
 ### Read-only profiles, and recall by tool only
@@ -166,13 +166,28 @@ On `backend: hindsight` (`hindsight_backend.py`):
 - **Ids** are Hindsight document ids. An imported row's document id is its mem0 id, so ids from before the switch work.
 - **One captured turn is one document**: forgetting or deleting it by that id takes all of the turn's facts. Forget is
   reversible.
-- **Single-ID tools** (`hindsight_atomic_delete: true`). These rules replace the legacy forget, restore, delete and
+- **Keyed tools** (`hindsight_atomic_delete: true`). These rules replace the legacy forget, restore, delete and
   maintenance behavior below. `memory_forget(memory_id, reason)` hides live facts; the reason is optional, non-sensitive
   and limited to 120 characters. `memory_delete(memory_id)` irreversibly erases the target, including archived facts.
-  Both take a document ID or one `fact:<uuid>`; `hindsight_curate` controls whether search shows fact IDs. No lists,
-  filters, linked deletes or force. A scrubbed memory or one with no live facts cannot be hidden. Nothing is removed from the capture queue.
+  Both take a document ID or one `fact:<uuid>`; `hindsight_curate` controls whether search shows fact IDs.
+  A scrubbed memory or one with no live facts cannot be hidden. Nothing is removed from the capture queue.
   A pending or in-flight local save for the document, unfinished store save or open maintenance window means **not
   applied**. No hold, replay or fallback. A new save after the last local check is a separate write, not fenced here.
+- **Several IDs.** Supply `memory_ids` (a list; a `memory_id` alongside it comes first). Duplicates run once.
+  Restore takes document IDs only. No confirmation for explicit IDs. Each ID gets a fresh inspection, attempt and
+  result. This is **not** a transaction over the whole list: the first failure or unknown result stops the call.
+  Earlier changes stand; see `results` for each receipt, unconfirmed key or skipped ID. Each change has at most
+  30 seconds within a 300-second batch deadline. Never repeat the whole list to resolve an unknown result.
+- **By filter.** Instead of IDs, pass `filter` (literal substring, 3–500 characters). One `/ext/fleet/select`
+  per call searches facts in this bank, including archived facts. The dry-run shows up to 25 fact IDs, not text.
+  It refuses a mass match (at least 90% of the bank or 200 facts); no token for zero matches. No filter restore.
+- **Linked delete.** `memory_delete(memory_id=..., delete_linked=true)` previews every ID, even when only the root
+  was found. `/ext/fleet/linked` supplies the agent's chain, oldest first. Inferred links still live at deletion
+  are kept and counted as `linked_kept`. Don't combine this with a filter. Neither selection needs `hindsight_curate`.
+- **Confirm** either preview by repeating with its single-use `confirm_token` within 300 seconds. A new selection
+  must match the operation, target, agent, IDs, roles and versions. Each write also sends the confirmed version.
+  Review/absolute limits are 25/100 deletes and 100/500 forgets or restores, counting links. `force=true` lifts only
+  the review limit. A refused execution may consume its token; preview again. Hourly limits below still apply.
 - **Receipts.** Inspection, hide, erase and receipt reads use only `/ext/fleet/memory-change`. With an older store a
   missing route refuses the call; even inspection must never reach the legacy delete handler. If an invalid Hindsight
   configuration falls back to mem0 for reads, these tools are disabled, not redirected to mem0. On either backend,

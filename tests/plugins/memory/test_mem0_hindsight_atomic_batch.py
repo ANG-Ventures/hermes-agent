@@ -197,3 +197,88 @@ def test_window_and_invalid_shapes_never_select_or_mutate(batch):
     window.write_flag(hindsight_hold.flag_path(), minutes=1, reason="test")
     assert "maintenance" in _call(p, DELETE, memory_id="new", delete_linked=True)["error"]
     assert "maintenance" in _call(p, DELETE, filter="old")["error"] and not hs.calls
+
+def test_failed_selector_never_falls_back_to_listing(batch, monkeypatch):
+    p, hs, _ = batch
+    monkeypatch.setattr(hs, "handle", lambda *args: (200, None))
+    assert "error" in _call(p, DELETE, filter="of old")
+    assert [c[1] for c in hs.calls] == [SELECT]
+
+
+def test_mid_batch_exception_preserves_receipt_and_stops(batch, monkeypatch):
+    p, hs, _ = batch
+    guard = p._window_open
+
+    def check_window():
+        if hs.receipts:
+            raise OSError("window unreadable")
+        return guard()
+
+    monkeypatch.setattr(p, "_window_open", check_window)
+    out = _call(p, DELETE, memory_ids=["old-0", "old-1", "new"])
+    assert out["deleted"] == 1 and "old-1" in out["error"] and len(writes(hs)) == 1
+    assert out["results"][0]["receipt"] == next(iter(hs.receipts.values()))
+    assert out["results"][2]["outcome"] == "skipped"
+
+
+def test_batch_deadline_stops_a_later_inspection(batch, monkeypatch):
+    from types import SimpleNamespace
+    from plugins.memory.mem0 import atomic_batch, atomic_delete
+
+    p, hs, _ = batch
+    start = atomic_batch.time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: start + (hindsight_backend._DELETE_CALL_S if hs.receipts else 0))
+    monkeypatch.setattr(atomic_batch, "time", clock)
+    monkeypatch.setattr(atomic_delete, "time", clock)
+    out = _call(p, DELETE, memory_ids=["old-0", "new"])
+    assert out["deleted"] == 1 and "stopped" in out["error"]
+    assert [b["id"] for _, _, b, *_ in hs.calls] == ["old-0", "old-0"]
+
+
+def test_confirmation_is_scoped_and_expires(batch, make):
+    p, hs, _ = batch
+    token = _call(p, FORGET, filter="of old")["confirm_token"]
+    assert "another operation" in _call(p, DELETE, filter="of old", confirm_token=token)["error"]
+    other = make("hindsight", hindsight_atomic_delete=True, agent_id="other")
+    assert "another operation" in _call(other, FORGET, filter="of old", confirm_token=token)["error"]
+    p._destructive_cfg["token_ttl_seconds"] = 0
+    assert "expired" in _call(p, FORGET, filter="of old", confirm_token=token)["error"] and not writes(hs)
+
+
+def test_confirmations_are_single_use_across_providers(batch, make, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from plugins.memory.mem0 import capture_queue
+
+    p, hs, _ = batch
+    second = make("hindsight", hindsight_atomic_delete=True)
+    token = _call(p, FORGET, filter="of old")["confirm_token"]
+    saving, release, contended = Event(), Event(), Event()
+    save, poll = p._save_mint_store, capture_queue.poll_lock
+
+    def hold(store):
+        saving.set()
+        assert release.wait(10)
+        save(store)
+
+    def observe(attempt, stop):
+        def once():
+            got = attempt()
+            if not got:
+                contended.set()
+            return got
+        poll(once, stop)
+
+    monkeypatch.setattr(p, "_save_mint_store", hold)
+    monkeypatch.setattr(capture_queue, "poll_lock", observe)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(_call, p, FORGET, filter="of old", confirm_token=token)
+        assert saving.wait(10)
+        try:
+            other = pool.submit(_call, second, FORGET, filter="of old", confirm_token=token)
+            assert contended.wait(5) and not other.done()
+        finally:
+            release.set()
+        assert first.result()["forgotten"] == 2
+        assert "token" in other.result()["error"]
+    assert len(writes(hs)) == 2

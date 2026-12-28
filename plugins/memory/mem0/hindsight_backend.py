@@ -396,7 +396,8 @@ class HindsightClient(_DirectRestMem0Client):
                                                    "operator-CLI action, not an agent tool.")
         if len(text.strip()) < _SELECT_CHARS[0] or len(text) > _SELECT_CHARS[1] or "\0" in text:
             raise Mem0MemoryProvider.FilterRefused("refused: a filter is a text of {} to {} characters.".format(*_SELECT_CHARS))
-        return self._request("POST", "/ext/fleet/select", timeout=_SELECT_TIMEOUT_S,
+        deadline = time.monotonic() + _SELECT_TIMEOUT_S if self._atomic else None
+        return self._request("POST", "/ext/fleet/select", timeout=_SELECT_TIMEOUT_S, deadline=deadline,
                              body={"bank_id": self.bank, "text": text, "limit": min(limit, _SELECT_MAX)})
 
     def get(self, memory_id):
