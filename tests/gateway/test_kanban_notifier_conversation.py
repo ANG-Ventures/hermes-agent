@@ -202,11 +202,14 @@ def test_one_turn_settles_both(rig):
 
 def test_saved_helper_claim_handles_wake(rig, monkeypatch):
     from gateway import kanban_boomerang_wake as helper
-    monkeypatch.setattr(helper, "state_path", lambda: rig.home / "helper.json")
+    monkeypatch.setattr(helper, "state_path", lambda: rig.home / "gateway" / helper.STATE_FILENAME)
     batch = collect(rig)
     event, = batch["events"]
     key = helper.claim_key(batch["board"], rig.tid, event.id)
-    assert helper.BoomerangWakeState().claim(key, {"task_id": rig.tid, "state": "handled"})
+    assert helper.BoomerangWakeState().claim(key, {
+        "key": key, "task_id": rig.tid, "event_id": event.id, "state": helper.STATE_TERMINAL,
+        "outcome": "handled", "route": {"platform": "telegram", "chat_id": "chat-1"},
+    })
     rig.tick()
     assert rig.states() == [("handled",)] and not rig.adapter.handled
 

@@ -703,7 +703,7 @@ class _RowState(BoomerangWakeState):
         self.boards = {'default'}
         self.refs = {}
         self.before = {}
-        self.held = None
+        self.held = {}
 
     def _op(self, action, board, **kwargs):
         from hermes_cli.kanban_wakes import gateway_op
@@ -714,11 +714,16 @@ class _RowState(BoomerangWakeState):
         batches = {}
         for key, detail in events.items():
             board, task, event = key.split('|')
+            claim = detail.get('claim') or {}
+            if claim.get('state') == STATE_TERMINAL and not detail['handbacks']:
+                detail['claim'] = {k: v for k, v in claim.items() if k in TERMINAL_FIELDS or k == 'route'}
             batches.setdefault(board, []).append([task, int(event), self.refs.get(key), detail])
         if importing or not self.boards.issuperset(batches):
             self.boards.update(batches)
             batches.setdefault('default', [])
-        for board in sorted(batches, key=lambda slug: slug == 'default'):
+        # Publish a new board before its first non-import claim. A crash can leave
+        # an empty board in the manifest, never a committed but invisible claim.
+        for board in sorted(batches, key=lambda slug: (slug == 'default') == importing):
             self._op('boom_write', board, changes=batches[board], boot=claimant_id(), importing=importing,
                      shadow=self.mode == 'shadow', boards=sorted(self.boards) if board == 'default' else None)
 
@@ -750,7 +755,9 @@ class _RowState(BoomerangWakeState):
         self.boards = set(first[0])
         rows = first[1]
         for board in self.boards - {'default'}:
-            rows.extend(self._op('boom_read', board)[1])
+            result = self._op('boom_read', board)
+            if result:
+                rows.extend(result[1])
         if key:
             board, task, event = key.split('|')
             found = self._op('boom_read', board, event=[task, int(event)])
@@ -787,8 +794,8 @@ class _RowState(BoomerangWakeState):
                 if child and child != (old.get('claim') or {}).get('delegation_id'):
                     item['attempts'] += 1
             if item != old:
-                if not old and self.held and not item.get('claim', {}).get('restart_redispatch'):
-                    item['held'] = self.held
+                if not old and key in self.held:
+                    item['held'] = self.held.pop(key)
                 changes[key] = item
         for key in self.before.keys() - events.keys():
             changes[key] = dict(attempts=self.before[key]['attempts'], handbacks={}, dead_letters={})
@@ -4365,10 +4372,10 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         raise ValueError(f"not an auto disposition: {disposition.verdict!r}")
     state = state or BoomerangWakeState()
     task_id = _field(task, "id")
-    if isinstance(state, _RowState):
-        state.held = held
     redispatch = key is not None
     key = key or claim_key(board, task_id, event_id)
+    if isinstance(state, _RowState) and held:
+        state.held[key] = held
     if not (redispatch and _row_mode(state)) and await asyncio.to_thread(state.has_claim, key):
         return False
     if (disposition.row == ROW_REVIEW_DEADMAN and not redispatch

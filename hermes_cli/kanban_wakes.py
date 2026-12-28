@@ -328,6 +328,8 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, boards=None, s
                     raise RuntimeError('wake handoff lost')
             else:
                 cid = _boom_recipient(conn, task, sample)
+                if not cid and pending:
+                    cid = _boom_recipient(conn, task, next(iter(pending.values())))
                 if not cid:
                     if not importing or phase != 'terminal' or pending:
                         raise RuntimeError(f'no conversation for boomerang {task}/{event}')
@@ -345,6 +347,8 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, boards=None, s
         # A notifier/owner handoff is still attempt one. Only a fresh child increments it.
         attempt = detail.pop('attempts')
         due = int(sample['claimed_at']) if status == 'deferred' else None
+        # Only reconcile may recover a helper, including while it waits for load.
+        # A normal lease timeout would allow another watcher to deliver over it.
         if not _cas(conn, wid, gen,
                     "holder='boomerang', holder_boot_id=?, state=?, attempts=max(attempts,?), "
                     "claim_expires=?, not_before=?, delegation_id=?, outcome=?, detail=?",
