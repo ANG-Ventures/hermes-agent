@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.stream_diag import TURN_TRACE, TurnTrace
 from agent.turn_context_compaction import (
     CompactionOutcome, _engine_preflight_maintenance, _idle_compaction, _run_preflight_passes,
 )
@@ -122,6 +123,18 @@ def test_automatic_caller_passes_its_trigger_label(drive, expected_label):
         drive(_agent(labels))
 
     assert labels == [expected_label]
+
+
+@pytest.mark.parametrize("drive", [_drive_idle, _drive_turn_start_threshold, _drive_engine_preflight])
+def test_a_turn_start_pass_is_timed_as_compaction(drive):
+    """``prompt_build_ms`` covers turn start, so each compaction made there names its own time."""
+    token = TURN_TRACE.set(TurnTrace())
+    try:
+        with pytest.raises(_CompressionReached):
+            drive(_agent([]))
+        assert "compaction_ms" in TURN_TRACE.get().notes
+    finally:
+        TURN_TRACE.reset(token)
 
 
 def test_preflight_reads_the_cooldown_after_a_moved_route_clears_it(monkeypatch):
