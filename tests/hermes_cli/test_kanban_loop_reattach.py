@@ -36,7 +36,7 @@ from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, _FAKE_LOOP, _ev
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa: F401
 from tests.waiting import wait_until
 
-pytestmark = [pytest.mark.platforms("linux"), _needs_sshd]      # the tests read /proc; the macOS scan is `ps`
+pytestmark = [pytest.mark.platforms("linux"), _needs_sshd, pytest.mark.usefixtures("execution_from_env")]      # the tests read /proc; the macOS scan is `ps`
 
 CUT_SECONDS = 60        # longer than ssh's own patience with a silent peer (ServerAlive 15 s x 3)
 

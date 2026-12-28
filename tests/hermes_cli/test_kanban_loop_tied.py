@@ -27,7 +27,7 @@ from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa
 from tests.waiting import wait_until
 
 card = rig.card          # fixture
-pytestmark = pytest.mark.platforms("linux")      # the host's proof reads /proc; the macOS scan is `ps`
+pytestmark = [pytest.mark.platforms("linux"), pytest.mark.usefixtures("execution_from_env")]      # the host's proof reads /proc; the macOS scan is `ps`
 
 _LIVES = """
         import time

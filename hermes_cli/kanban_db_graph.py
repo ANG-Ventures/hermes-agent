@@ -351,15 +351,26 @@ _OPEN_HOST_RUNS = (
 
 
 def open_host_runs(conn: sqlite3.Connection, sent: str, ended: str, *, card: Optional[str] = None,
-                   newest: int = 0) -> list:
+                   since: int = 0) -> list:
     """Ended runs with a ``sent`` event (their start went to a pool host) and no ``ended`` one (nothing says they are
     dead there), each with the ``sent`` payload, oldest first. Of ``card``: every run of it. Not its last one only: a
     run row added since (the operator's block or schedule, a review claim) went to no host and would hide the one
-    that may still live there. Else of the board's ``newest`` runs."""
+    that may still live there. Else of the board, from run id ``since`` on."""
     if card is not None:
         return conn.execute(_OPEN_HOST_RUNS + "r.task_id = ? ORDER BY r.id", (sent, ended, card)).fetchall()
-    return conn.execute(_OPEN_HOST_RUNS + "r.id > (SELECT COALESCE(MAX(id), 0) FROM task_runs) - ? ORDER BY r.id",
-                        (sent, ended, newest)).fetchall()
+    return conn.execute(_OPEN_HOST_RUNS + "r.id >= ? ORDER BY r.id", (sent, ended, since)).fetchall()
+
+
+def host_runs_settled_below(conn: sqlite3.Connection, sent: str, ended: str, since: int, now: int) -> int:
+    """The run id below which :func:`open_host_runs` has nothing and never will again, given that this held for
+    ``since``: the first run from there on that is open now or can still become so (it runs, or ended within the
+    hour before ``now``: a stub writes ``sent`` while its run runs, or seconds after a reclaim ended it). One past
+    the board's last run when there is none."""
+    return conn.execute(
+        "SELECT COALESCE((SELECT r.id FROM task_runs r WHERE r.id >= ? AND (r.ended_at IS NULL OR r.ended_at > ? OR ("
+        "EXISTS (SELECT 1 FROM task_events s WHERE s.run_id = r.id AND s.kind = ?) AND NOT EXISTS "
+        "(SELECT 1 FROM task_events e WHERE e.run_id = r.id AND e.kind = ?))) ORDER BY r.id LIMIT 1), "
+        "(SELECT COALESCE(MAX(id), 0) + 1 FROM task_runs))", (since, now - 3600, sent, ended)).fetchone()[0]
 
 
 class HostRunLives(RuntimeError):

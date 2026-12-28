@@ -78,7 +78,7 @@ STOP_WAIT = "loop_host_stop_unconfirmed"    # respawn-guard reason: a run of the
 UNPROVEN = "loop_host_unproven"     # on an ended run: its host answers, and cannot prove the run dead; why, and what to do
 STOP_TRY_SECONDS = 30               # one connection that asks a host to end a run and prove it is given this long
 UNREACHED_SECONDS = 16 * 60         # a host that answers nothing for this long, the stub dead as long: its loop has ended itself
-RECENT_RUNS = 5000                  # :func:`settle_stops` looks at this many newest runs: days of them
+STOP_ASKS = 8                       # connections of :func:`settle_stops` open at one time, over every board of this process
 FALLBACK_MINUTES_DEFAULT = 10
 _LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t\r]*$", re.MULTILINE)
 _GREEN = re.compile(r"^Green in every column: (.*) \(\d+ of \d+\)$", re.MULTILINE)
@@ -676,6 +676,7 @@ class _Ask:
 
 
 _asking: dict[tuple[str, int], _Ask] = {}       # (board file, run id) -> the asking of its host
+_settled_below: dict[str, int] = {}             # board file -> the run id below which every run is settled
 
 
 def term_polls(conn: Optional[sqlite3.Connection], run_id: Optional[int]) -> int:
@@ -818,12 +819,19 @@ def settle_stops(conn: sqlite3.Connection, ask: Callable[[dict, str], Optional[s
     its check failed or took too long, it has no code generation for the run's commit) is asked again every tick,
     for as long as it takes, and never given up: the run gets an :data:`UNPROVEN` event that says what the host
     answered and what an operator can do, and the card's wait quotes it. A host without the run's code generation is
-    asked under this host's own commit next, then the one before it: any generation can make the proof."""
+    asked under this host's own commit next, then the one before it: any generation can make the proof.
+
+    Every unsettled run of the board is looked at, however old; what this process remembers is only the run id
+    below which none is left. At most :data:`STOP_ASKS` connections are open at one time: after an hour that lost
+    many stubs a tick opens the free ones, for the runs asked longest ago, and the rest wait for a later tick."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_loop_stub import ENDED, NO_GENERATION, previous_commit, runtime_commit
+    from hermes_cli.kanban_db_graph import host_runs_settled_below
+    from hermes_cli.kanban_loop_stub import ENDED, NO_GENERATION, SENT, previous_commit, runtime_commit
     board = conn.execute("PRAGMA database_list").fetchone()[2]
     before = {key: _asking.pop(key) for key in [k for k in _asking if k[0] == board]}
-    for run in _unsettled(conn, newest=RECENT_RUNS):
+    _settled_below[board] = host_runs_settled_below(conn, SENT, ENDED, _settled_below.get(board, 0), int(time.time()))
+    idle = []
+    for run in _unsettled(conn, since=_settled_below[board]):
         dead_for = _stub_dead_for(conn, run)
         if dead_for is None:
             continue
@@ -844,15 +852,18 @@ def settle_stops(conn: sqlite3.Connection, ask: Callable[[dict, str], Optional[s
                 kb._append_event(conn, run["task_id"], ENDED, {**word, "by": "dispatcher"}, run_id=run["id"])
             continue
         if state.proc is None:
-            if state.absent:            # the host has no generation for the run's commit: under another one
-                commits = [c for c in dict.fromkeys((start.get("commit"), runtime_commit(), previous_commit())) if c]
-                start = {**start, "commit": commits[state.absent % len(commits)]}
-            state.proc, state.since = ask(start, run["task_id"]), time.monotonic()
-            if state.proc is None:      # no such pool host any more, or no ssh: it cannot be asked
-                _heard(conn, run, start, state, since=state.since)
+            idle.append((run, start, state))
         _asking[board, run["id"]] = state
     for state in before.values():       # its run is settled, or its stub is back
         _drop(state.proc)
+    free = max(STOP_ASKS - sum(a.proc is not None for a in _asking.values()), 0)
+    for run, start, state in sorted(idle, key=lambda waits: waits[2].since)[:free]:
+        if state.absent:                # the host has no generation for the run's commit: under another one
+            commits = [c for c in dict.fromkeys((start.get("commit"), runtime_commit(), previous_commit())) if c]
+            start = {**start, "commit": commits[state.absent % len(commits)]}
+        state.proc, state.since = ask(start, run["task_id"]), time.monotonic()
+        if state.proc is None:          # no such pool host any more, or no ssh: it cannot be asked
+            _heard(conn, run, start, state, since=state.since)
 
 
 def _heard(conn: sqlite3.Connection, run: Any, start: dict, state: _Ask, *, since: Optional[float], why: str = "",
