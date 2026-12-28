@@ -1490,6 +1490,23 @@ def cron_runtime_export(args) -> int:
     return 0
 
 
+def cron_view(job_id: Optional[str] = None) -> int:
+    """``hermes cron view --json [--job ID]``: the whole store in one read (cron/job_view.py). rc 3, and nothing
+    on stdout, when it cannot be read; a job that does not exist is an empty list."""
+    from hermes_constants import get_hermes_home
+    from cron.job_view import StoreUnavailable, view
+
+    try:
+        found = view(get_hermes_home())
+    except StoreUnavailable as exc:
+        print(f"cron store cannot be read: {exc}", file=sys.stderr)
+        return 3
+    jobs = [job for job in found.jobs if job_id is None or str(job.get("id")) == job_id]
+    # ASCII: a prompt can hold what the caller's stdout encoding cannot.
+    print(json.dumps({"v": 1, "complete": True, "orphan_rows": found.orphan_rows, "jobs": jobs}))
+    return 0
+
+
 def cron_runner(args) -> int:
     """``hermes cron runner [rearm|install|uninstall|lint]`` (cron/script_runner.py,
     hermes_cli/cron_runner_plist.py)."""
@@ -1528,6 +1545,7 @@ def cron_cancel(args) -> int:
 # Late-bound lambdas keep module-level monkeypatching working; list/status/runs return None -> 0.
 _CRON_SUBCOMMANDS = {
     "list": lambda a: cron_list(getattr(a, "all", False), as_json=getattr(a, "json", False)) or 0,
+    "view": lambda a: cron_view(getattr(a, "job", None)),
     "status": lambda a: cron_status() or 0,
     "doctor": lambda a: cron_doctor(),
     "runtime-export": lambda a: cron_runtime_export(a),
