@@ -54,7 +54,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Optional, Sequence, Tuple
+from typing import Callable, Iterator, Optional, Sequence, Tuple
 
 from hermes_cli import kanban_clone
 
@@ -1037,6 +1037,26 @@ def _log(row: dict) -> None:
     _append_jsonl(log_path(), row)
 
 
+def _priority() -> dict:
+    """``nice`` and, on macOS, whether this process runs in the background class (``taskpolicy -b``, inherited by
+    its git children): the same clone took 10.5 s at normal priority and 28.4 s in the background (t_d0295a8e)."""
+    out: dict = {"nice": os.getpriority(os.PRIO_PROCESS, 0)}
+    if sys.platform == "darwin":
+        out["background"] = os.getpriority(4, 0) == 1       # PRIO_DARWIN_PROCESS (sys/resource.h)
+    return out
+
+
+@contextlib.contextmanager
+def _step(row: dict, name: str) -> Iterator[None]:
+    """Add the block's milliseconds to ``row["steps_ms"][name]``, also when it raises."""
+    t0 = time.monotonic()
+    try:
+        yield
+    finally:
+        steps = row.setdefault("steps_ms", {})
+        steps[name] = steps.get(name, 0) + round((time.monotonic() - t0) * 1000)
+
+
 def plain_clone(url: str, dest: str, branch: Optional[str] = None, rev: Optional[str] = None,
                 quiet: bool = True, extra: Sequence[str] = ()) -> int:
     """Today's path: ``hermes kanban clone`` (+ ``checkout --detach <rev>``)."""
@@ -1061,14 +1081,16 @@ def _rm(path: Optional[Path]) -> None:
 
 def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional[str] = None,
           rev: Optional[str] = None, quiet: bool = True, s: Optional[Settings] = None,
-          served_opts: Sequence[str] = (), register_opts: Sequence[str] = ()) -> int:
+          served_opts: Sequence[str] = (), register_opts: Sequence[str] = (),
+          registered: Callable[[Path], None] = lambda dest: None) -> int:
     """Clone mode (spec 5.3/5.4): an independent clone borrowing from the mirror whose
     working files come from the template. Same exit code as the git command it replaces.
 
     *served_opts* are caller options a full template copy already satisfies (``--filter=blob:none``):
     the cached path ignores them and logs them, a plain-git fallback forwards them unchanged.
     *register_opts* (``--single-branch``, ``--no-tags``) only shape refs and remote config: the
-    registering clone gets them, and so does a plain-git fallback."""
+    registering clone gets them, and so does a plain-git fallback. *registered* runs on the destination
+    once that clone exists, before its commit is compared with the template's."""
     s = s or settings()
     dest = dest or kanban_clone.default_dest(url)
     plain_opts = [*served_opts, *register_opts]
@@ -1079,7 +1101,7 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
     dest_p = Path(dest).absolute()
     slug = repo_slug(url)
     row = {"ts": round(time.time(), 3), "caller": caller, "repo": slug, "mode": "clone", "dest": str(dest_p),
-           "cow": False, "reason": None, "T": None, "C": None, "bytes_logical": None}
+           "cow": False, "reason": None, "T": None, "C": None, "bytes_logical": None, **_priority()}
     if served_opts:
         row["opts_served"] = list(served_opts)
     if register_opts:
@@ -1092,7 +1114,10 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
         meta = read_meta(gen) if gen else None
         nbytes = (meta or {}).get("tree_bytes")
         record_fallback(caller, reason, slug, gen, dest_p, err=err, nbytes=nbytes)
-        rc = plain_clone(url, dest, branch, rev, quiet, plain_opts)
+        with _step(row, "plain_clone"):
+            rc = plain_clone(url, dest, branch, rev, quiet, plain_opts)
+            if rc == 0:
+                registered(dest_p)
         row.update(reason=reason, bytes_logical=nbytes, rc=rc, ms=round((time.monotonic() - t0) * 1000))
         if reason == "no_template" and slug:
             row["inbox"] = report_no_template(slug, caller, s)
@@ -1123,7 +1148,7 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
             return "cross_volume", None                      # before any copy (9.1)
         meta = read_meta(gen) or {}
         if time.time() - float(meta.get("refreshed_at") or 0) > s.max_lag_s:
-            with contextlib.suppress(Exception):
+            with _step(row, "refresh"), contextlib.suppress(Exception):
                 refresh(slug, url=url, lock_timeout=CREATE_LOCK_TIMEOUT_S, root=troot)
             gen = current_gen(rdir)
             if gen is None:
@@ -1131,14 +1156,18 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
         retire: Optional[str] = None
         reason: Optional[str] = None
         err: Optional[int] = None
-        with _flock(rdir / ".lock", fcntl.LOCK_SH, CREATE_LOCK_TIMEOUT_S) as got:
+        lock = _flock(rdir / ".lock", fcntl.LOCK_SH, CREATE_LOCK_TIMEOUT_S)
+        with contextlib.ExitStack() as held:
+            with _step(row, "lock"):
+                got = held.enter_context(lock)
             if not got:
                 return "lock_timeout", None
             gen = current_gen(rdir)
             if gen is None:
                 reason = "no_template"
             else:
-                reason = template_problem(gen)
+                with _step(row, "check"):
+                    reason = template_problem(gen)
                 retire = reason
                 meta = read_meta(gen) or {}
             if reason is None and meta.get("unsupported"):
@@ -1153,12 +1182,14 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
                 staging.mkdir()
                 names = sorted(n for n in os.listdir(gen) if n not in (".git", META))
                 try:
-                    _clone_entries(gen, names, staging)
+                    with _step(row, "copy"):
+                        _clone_entries(gen, names, staging)
                 except OSError as exc:
                     reason, err = "clone_errno", exc.errno
                 else:
-                    if not verify_staging(gen, staging, T, staging.with_name(staging.name + ".idx")):
-                        reason = "verify_failed"
+                    with _step(row, "verify"):
+                        if not verify_staging(gen, staging, T, staging.with_name(staging.name + ".idx")):
+                            reason = "verify_failed"
         if retire:
             with _flock(rdir / ".lock", fcntl.LOCK_EX, 2.0) as ex:
                 if ex and gen is not None and gen == current_gen(rdir):
@@ -1180,13 +1211,18 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
     # Register (step 5): an ordinary --no-checkout clone of the real remote.
     index_src = staging.with_name(staging.name + ".idx")
     try:
-        res = _git(*_clone_cmd(url, dest_p, ([f"--branch={branch}"] if branch else []) + list(register_opts)))
+        with _step(row, "mirror"):       # waits on the mirror's lock while a refresh fetches it
+            cmd = _clone_cmd(url, dest_p, ([f"--branch={branch}"] if branch else []) + list(register_opts))
+        with _step(row, "git_clone"):
+            res = _git(*cmd)
         if res.returncode != 0:
             sys.stderr.write(res.stderr.decode("utf-8", "replace"))
             _rm(staging)
             return res.returncode
         with contextlib.suppress(Exception):
             kanban_clone.arm_fleet_prepush(dest_p, url)
+        with _step(row, "refs"):
+            registered(dest_p)
         head = _git("rev-parse", "--verify", "-q", f"{rev or 'HEAD'}^{{commit}}", cwd=dest_p)
         if head.returncode != 0:
             # An unknown --rev: let plain git produce its own error from a fresh clone.
@@ -1222,10 +1258,11 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
         staging.rmdir()
         staging = None
         os.replace(index_src, dest_p / ".git" / "index")     # same filesystem: a rename, not a copy
-        _git("update-index", "-q", "--refresh", cwd=dest_p)
-        if C != T:
-            _must(_git("read-tree", "-m", "-u", T, C, cwd=dest_p), f"move {T[:10]} -> {C[:10]}")
+        with _step(row, "index"):
             _git("update-index", "-q", "--refresh", cwd=dest_p)
+            if C != T:
+                _must(_git("read-tree", "-m", "-u", T, C, cwd=dest_p), f"move {T[:10]} -> {C[:10]}")
+                _git("update-index", "-q", "--refresh", cwd=dest_p)
         if rev:
             _must(_git("update-ref", "--no-deref", "HEAD", C, cwd=dest_p), "detach HEAD")
         st = _git("status", "--porcelain=v1", "--untracked-files=all", cwd=dest_p)
@@ -1250,7 +1287,8 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
 # `hermes kanban clone` options the cache reproduces exactly: everything else (a shallow clone, a
 # filter other than blob:none, --no-checkout, --origin, ...) asks for a .git the cache does not make, so it
 # runs plain git with an ``unsupported_opts`` row.
-_KANBAN_CLONE_OK = ("--quiet",)
+# ``--no-single-branch`` asks for what git does by default (with --depth, which is not here, it runs plain git).
+_KANBAN_CLONE_OK = ("--quiet", "--no-single-branch")
 # Options that only shape the registering clone's refs and remote config (which branches and tags it
 # fetches, remote.origin.fetch / tagOpt), never the working tree: passed to that clone (t_877a0b28).
 _KANBAN_CLONE_REGISTER = ("--single-branch", "--no-tags")
@@ -1262,11 +1300,27 @@ _KANBAN_CLONE_SERVED = ("--filter=blob:none",)
 
 def kanban_clone_entry(url: str, dest: Optional[str], git_opts: Sequence[str] = (),
                        s: Optional[Settings] = None) -> int:
-    """``hermes kanban clone`` (scope ``kanban_clone``). Off or out of scope: exactly
-    ``kanban_clone.clone`` as before, no ledger row."""
+    """``hermes kanban clone`` (scope ``kanban_clone``): one branch of a fleet repo unless the caller chose
+    (``kanban_clone.one_branch_opts``). Cache off or out of scope: ``kanban_clone.clone``, no ledger row."""
     s = s or settings()
+    asked, added = list(git_opts), kanban_clone.one_branch_opts(url, git_opts)
+    git_opts = [*asked, *added]
+
+    def registered(made: Path) -> None:
+        if added:
+            try:
+                kanban_clone.finish_one_branch(made, asked)
+            except RuntimeError as exc:         # the clone itself is good; say what a later fetch will miss
+                print(f"kanban clone: {exc}", file=sys.stderr)
+
+    def plain() -> int:
+        rc = kanban_clone.clone(url, dest, git_opts)
+        if rc == 0:
+            registered(Path(dest or kanban_clone.default_dest(url)))
+        return rc
+
     if not cache_active("kanban_clone", s):
-        return kanban_clone.clone(url, dest, git_opts)
+        return plain()
     branch: Optional[str] = None
     other = []
     served = []
@@ -1285,9 +1339,9 @@ def kanban_clone_entry(url: str, dest: Optional[str], git_opts: Sequence[str] = 
         record_fallback("kanban_clone", "unsupported_opts", repo_slug(url), None, target)
         _log({"ts": round(time.time(), 3), "caller": "kanban_clone", "repo": repo_slug(url), "mode": "clone",
               "dest": str(target), "cow": False, "reason": "unsupported_opts", "opts": other})
-        return kanban_clone.clone(url, dest, git_opts)
+        return plain()
     return clone(url, dest, caller="kanban_clone", branch=branch, quiet="--quiet" in git_opts, s=s,
-                 served_opts=served, register_opts=register)
+                 served_opts=served, register_opts=register, registered=registered)
 
 
 # --------------------------------------------------------------------------- status + CLI

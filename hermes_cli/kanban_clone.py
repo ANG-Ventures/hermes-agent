@@ -11,7 +11,8 @@ The helper clones with ``git clone --reference-if-able <mirror> <url>``: the
 new checkout borrows objects from a shared bare mirror via
 ``.git/objects/info/alternates`` and only downloads what the mirror lacks. The
 git-clone options workers actually use (-q, --depth, --filter, --no-checkout,
---single-branch, --no-tags, --origin, -b, ...) are forwarded unchanged.
+--single-branch, --no-tags, --origin, -b, ...) are forwarded unchanged. The CLI
+verb fetches one branch of a fleet repo unless told otherwise (one_branch_opts).
 
 Mirrors live at ``<hermes fleet root>/mirrors/<owner>/<repo>.git`` (one per
 GitHub owner so the Kyzcreig and ANG-Ventures forks never share a remote). The
@@ -333,6 +334,41 @@ def local_source(url: str) -> Optional[Path]:
 def _source_origin(path: Path) -> str:
     res = _git("-C", str(path), "config", "--get", "remote.origin.url")
     return res.stdout.strip() if res.returncode == 0 else ""
+
+
+# Options that already say how much history or which branches to fetch.
+_BRANCH_CHOICE = ("--single-branch", "--no-single-branch", "--depth=", "--shallow-since=", "--shallow-exclude=")
+
+
+def one_branch_opts(url: str, git_opts: Sequence[str]) -> list:
+    """What ``hermes kanban clone`` adds so a fleet clone fetches one branch: every branch (1,837 on hermes-home,
+    2026-12-27) cost 3 to 5 s a clone. Empty for another repo, or when the caller chose; ``--no-single-branch``
+    asks for all of them."""
+    if parse_fleet_repo(url) is None or any(o.startswith(_BRANCH_CHOICE) for o in git_opts):
+        return []
+    return ["--single-branch", *([] if "--no-tags" in git_opts else ["--no-tags"])]
+
+
+def finish_one_branch(dest: Path, git_opts: Sequence[str]) -> None:
+    """Make a clone that got :func:`one_branch_opts` behave like a full one from here on: ``git fetch origin <b>``
+    writes ``origin/<b>`` and a fetch follows tags (unless the caller said ``--no-tags``). A clone of another branch
+    also gets the default branch, which diffs, rebases and the worktree cache's template read as ``origin/main``."""
+    def git(*args: str) -> str:
+        res = _git("-C", str(dest), *args)
+        _must(res, f"git {args[0]} in {dest}")
+        return res.stdout.strip()
+
+    remote = git("remote")
+    git("config", f"remote.{remote}.fetch", f"+refs/heads/*:refs/remotes/{remote}/*")
+    if "--no-tags" not in git_opts:
+        git("config", "--unset", f"remote.{remote}.tagOpt")
+    if any(o.startswith("--branch=") for o in git_opts):
+        head = re.search(r"^ref:\s+refs/heads/(\S+)\s+HEAD$", git("ls-remote", "--symref", remote, "HEAD"), re.MULTILINE)
+        if head:
+            git("fetch", "--quiet", "--no-tags", remote, f"+refs/heads/{head[1]}:refs/remotes/{remote}/{head[1]}")
+            git("remote", "set-head", remote, head[1])
+    print(f"kanban clone: fetched one branch; for another: git fetch {remote} <branch> (every branch: clone with "
+          "--no-single-branch)", file=sys.stderr)
 
 
 def clone(url: str, dest: Optional[str] = None, git_opts: Sequence[str] = ()) -> int:
