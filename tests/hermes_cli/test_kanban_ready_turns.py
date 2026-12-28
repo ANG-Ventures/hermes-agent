@@ -10,7 +10,11 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_ready_turns
+from hermes_cli import kanban_skill_resolve
+from hermes_cli import kanban_tick_steps
 from hermes_cli import model_policy
+from hermes_cli import model_registry
+from hermes_cli.config_backend import ConfigBackendUnavailable
 
 
 @pytest.fixture
@@ -202,3 +206,58 @@ def test_a_profile_edited_to_a_flagship_during_the_tick_starts_no_card_after_the
         in_the_gap(lambda c, t: (alpha / edited).write_text(texts[edited].format("claude-fable-5"), encoding="utf-8"))
         assert [t.id for t in _tick(conn)] == [first]
         assert kb.get_task(conn, second).status != "running"
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize("gate", ["pin", "skills"])
+def test_a_refusal_on_facts_that_moved_neither_blocks_the_card_nor_ends_its_new_run(
+        kanban_home, all_assignees_spawnable, monkeypatch, gate, claimed):
+    """The card is repaired (and perhaps started by an admit) after a blocking gate read it and before it writes."""
+    (kanban_home / "profiles" / "alpha").mkdir(parents=True)
+    column = {"pin": "model_override", "skills": "skills"}[gate]
+    where, name, verdict = {
+        "pin": (model_registry, "invalid_pin_reason", "unknown model"),
+        "skills": (kanban_skill_resolve, "unresolved_skills", ["no-such-skill"]),
+    }[gate]
+    monkeypatch.setattr(kb, "_kanban_worker_skill_available", lambda home: False)
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="A", assignee="alpha")
+        _set(column, {"pin": "no-such-model", "skills": '["no-such-skill"]'}[gate])(conn, task_id)
+
+        def refuse(*a, **k):
+            with kbc.connect() as other:
+                _set(column, None)(other, task_id)
+                if claimed:
+                    _claim(other, task_id)
+            return verdict
+
+        monkeypatch.setattr(where, name, refuse)
+        # The skills are a column the card is routed on (next tick); a repaired pin starts in its second turn.
+        starts = gate == "pin" and not claimed
+        assert [t.id for t in _tick(conn)] == ([task_id] if starts else [])
+        task = kb.get_task(conn, task_id)
+        assert task.status == ("running" if claimed or starts else "ready")
+        assert (task.current_run_id is not None) == (claimed or starts)
+
+
+def test_the_managed_scope_is_read_as_local_files_whatever_backend_holds_the_profiles(
+        kanban_home, tmp_path, monkeypatch):
+    """A remote config backend serves profile homes only, and refuses a managed directory as one."""
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    (managed / "config.yaml").write_text("model: {}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+
+    def profile_only(path):
+        if Path(path).parent == managed:
+            raise ConfigBackendUnavailable("not a profile home")
+        return (1,)
+
+    monkeypatch.setattr(kanban_tick_steps, "config_cache_version_or_none", profile_only)
+    answers = iter(["old", "new"])
+    with kanban_tick_steps.scope():
+        def ask():
+            return kanban_tick_steps.route_memo("model", kanban_home, lambda: next(answers))
+        assert [ask(), ask()] == ["old", "old"]
+        (managed / "config.yaml").write_text("model: {default: other}\n", encoding="utf-8")
+        assert ask() == "new"

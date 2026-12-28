@@ -107,13 +107,14 @@ def route_memo(kind: str, home: Union[str, Path], compute: Callable[[], Any], *k
     a model its worker will no longer start with (t_64d384ee)."""
     if not _memos():
         return compute()
-    managed = get_managed_dir()
-    stamp = tuple(None if d is None else (config_cache_version_or_none(d / "config.yaml"), _env_version(d / ".env"))
-                  for d in (Path(home), managed))
+    home, managed = Path(home), get_managed_dir()
+    # The managed scope is always local files; only a profile's config can sit in another backend.
+    stamp = (config_cache_version_or_none(home / "config.yaml"), _file_version(home / ".env"),
+             *(_file_version(managed / name) for name in ("config.yaml", ".env") if managed))
     return tick_memo((kind, str(home), stamp, *key), compute)
 
 
-def _env_version(path: Path) -> Optional[tuple]:
+def _file_version(path: Path) -> Optional[tuple]:
     try:
         return file_cache_version(path)
     except OSError:

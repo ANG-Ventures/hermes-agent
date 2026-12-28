@@ -10,6 +10,8 @@ whether what it read still stands. A card is never started on facts that moved:
 * anything else moved, or another run started on this board (an admit, a second dispatcher: the caps, the PR owner and
   the file overlap were judged without it), or this tick's budget shrank: the same card has its turn again at once, and
   that one is decided with the lock held from start to claim.
+
+A gate that blocks the card asks the same before it writes: a stale refusal must not end a run started meanwhile.
 """
 from __future__ import annotations
 
@@ -66,7 +68,7 @@ class ReadyTurns:
         return any(now[k] != v for k, v in routed.items() if k not in _OWN_WRITES)
 
     def settle(self, row: Any) -> bool:
-        """Take the lock; whether the card may start on what this turn read."""
+        """Take the lock; whether the card may start, or be blocked, on what this turn read."""
         if self._read is None:
             return True         # held since before the first read
         self._hold()

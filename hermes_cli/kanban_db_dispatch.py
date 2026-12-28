@@ -8126,13 +8126,14 @@ def _dispatch_once_locked(
             )
         return True
 
-    def invalid_pin_refused(task_id: str) -> bool:
+    def invalid_pin_refused(task_id: str, confirm: Optional[Callable[[], bool]] = None) -> bool:
         """Park a card whose stored ``model_override`` names an id its lane does not serve.
 
         The writers refuse such a pin at mint; this catches a row written by hand, or
         before the writers validated (t_d564a8dd: ``claude-sonnet-4-8`` on claude-alr,
         8 h of 404s booked as ``rate_limited``). A ``capability`` block fires the
         ``kanban_task_blocked`` hook, so the owner is woken like any handback.
+        ``confirm``: see ``ReadyTurns.settle``; False leaves the card alone.
         """
         task = _kb.get_task(conn, task_id)
         if task is None or not task.model_override:
@@ -8151,6 +8152,8 @@ def _dispatch_once_locked(
             _kb._log.info("PHASE=kanban_model_override_forced task=%s provider=%s model=%s",
                           task_id, provider, model)
             return False
+        if confirm is not None and not confirm():
+            return True
         result.auto_blocked.append(task_id)
         if dry_run:
             return True
@@ -8162,7 +8165,7 @@ def _dispatch_once_locked(
         )
         _kb._log.warning("PHASE=kanban_model_override_invalid task=%s provider=%s model=%s",
                          task_id, provider, model)
-        if _kb.block_task(conn, task_id, reason=reason, kind="capability"):
+        if _kb.block_task(conn, task_id, reason=reason, kind="capability", require_unclaimed_ready=confirm is not None):
             _kb.add_comment(conn, task_id, "dispatcher", body)
         return True
 
@@ -8326,7 +8329,7 @@ def _dispatch_once_locked(
                 continue
         if flagship_refused(row["id"], row_assignee):
             continue
-        if invalid_pin_refused(row["id"]):
+        if invalid_pin_refused(row["id"], functools.partial(ready_rows.settle, row)):
             continue
         # Respawn guard: refuse to re-spawn when useful work is already
         # in-flight/recent, or when the last failure is a deterministic
@@ -8392,7 +8395,8 @@ def _dispatch_once_locked(
                     "dispatch continues",
                     row["id"],
                 )
-        if _kb._card_skills_refused(conn, row["id"], row_assignee, result, dry_run=dry_run):
+        if _kb._card_skills_refused(conn, row["id"], row_assignee, result, dry_run=dry_run,
+                                    confirm=functools.partial(ready_rows.settle, row)):
             continue
         _ws_refused = _kb._workspace_admission_refused(conn, row["id"], result, board=board, dry_run=dry_run)
         if _ws_refused or not ready_rows.settle(row):      # settle takes the board lock, held from here to the claim

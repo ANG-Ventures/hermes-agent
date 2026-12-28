@@ -1018,7 +1018,7 @@ def _site_triggers():
         return "studio", "twin", "credential_cooldown"
 
     def card_skills(m, ctx):
-        def refused(conn, task_id, assignee, result, *, dry_run):
+        def refused(conn, task_id, assignee, result, *, dry_run, confirm):
             result.skill_refused.append((task_id, ["missing-skill"]))
             return True
         m.setattr(kb, "_card_skills_refused", refused)
@@ -1339,10 +1339,11 @@ def _site_triggers():
         "continue: profile_exists is not None and (not profile_exists(row_assignee))": profile,
         "continue: current >= _row_cap": per_profile_cap,
         "continue: flagship_refused(row['id'], row_assignee)": flagship,
-        "continue: invalid_pin_refused(row['id'])": invalid_pin,
+        "continue: invalid_pin_refused(row['id'], functools.partial(ready_rows.settle, row))": invalid_pin,
         "continue: guard_reason is not None": respawn_guard,
         "continue: deferred": provider_admission,
-        "continue: _kb._card_skills_refused(conn, row['id'], row_assignee, result, dry_run=dry_run)": card_skills,
+        "continue: _kb._card_skills_refused(conn, row['id'], row_assignee, result, dry_run=dry_run, "
+        "confirm=functools.partial(ready_rows.settle, row))": card_skills,
         "continue: _ws_refused or not ready_rows.settle(row)":
             workspace_admission,
         "continue: _forced is not None": forced_host,
