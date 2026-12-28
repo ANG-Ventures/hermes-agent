@@ -16,6 +16,7 @@ from persistence.authority.admissions import (
     AnyHead,
     ApiTargetClaim,
     CapturedResult,
+    AdmissionFacts,
     AdmissionGate,
     AdmissionHold,
     ClaimedAdmission,
@@ -41,7 +42,8 @@ if TYPE_CHECKING:
 
 __all__ = ["SQLiteAdmissionRepository"]
 
-_RECORD_FIELDS = tuple(f.name for f in fields(AdmissionRecord))
+_FACT_FIELDS = ("author_kind", "rank")  # joined by ``list`` alone
+_RECORD_FIELDS = tuple(f.name for f in fields(AdmissionRecord) if f.name not in _FACT_FIELDS)
 
 
 @overload
@@ -59,7 +61,7 @@ def _record(row: Mapping[str, Any] | None) -> AdmissionRecord | None: ...
 def _record(row: Mapping[str, Any] | None) -> AdmissionRecord | None:
     if row is None:
         return None
-    return AdmissionRecord(**{name: row[name] for name in _RECORD_FIELDS})
+    return AdmissionRecord(**{name: row[name] for name in _RECORD_FIELDS}, **{name: row.get(name) for name in _FACT_FIELDS})
 
 
 def _claimed(row: Mapping[str, Any]) -> ClaimedAdmission:
@@ -82,13 +84,15 @@ class SQLiteAdmissionRepository:
               api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None,
               hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None,
               resumes_hold: bool = False, inherits_hold_from: str | None = None,
-              hold_result: AdmissionHold | None = None) -> tuple[AdmissionRecord, bool]:
+              hold_result: AdmissionHold | None = None,
+              facts: AdmissionFacts | None = None) -> tuple[AdmissionRecord, bool]:
         with refused():
             row, created = store.admit_session_input(
                 self._store.holder(), epoch=epoch, principal_id=principal_id, session_id=session_id,
                 request_id=request_id, payload=payload, intent=intent, gate=gate, replaces=replaces,
                 supersedes=supersedes, api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold,
-                resumes_hold=resumes_hold, inherits_hold_from=inherits_hold_from, hold_result=hold_result)
+                resumes_hold=resumes_hold, inherits_hold_from=inherits_hold_from, hold_result=hold_result,
+                facts=facts)
         return _record(row), created
 
     def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None,

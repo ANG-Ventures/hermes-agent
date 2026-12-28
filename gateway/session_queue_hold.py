@@ -41,17 +41,22 @@ admission write. A refused replacement was never held: its id stays out of the v
 from dataclasses import asdict
 from functools import partial
 
+from persistence.authority.admissions import claim_order
+
 
 def next_queued(pending):
-    """Mirror the transactional claim: redirects first, otherwise keep admission order."""
+    """The row the store's claim takes next."""
     return min((row for row in pending if row['status'] == 'queued'),
                key=queue_order, default=None)
 
 
 def queue_order(row):
-    """Active rows first, then queued corrections before ordinary messages."""
-    queued = row['status'] == 'queued'
-    return queued, queued and row.get('intent') != 'redirect', row.get('seq', 0)
+    """Active rows first, then the queue in the store's ``claim_order``. A row not read by ``list`` has no
+    facts and sorts by its ``seq``."""
+    seq = row.get('seq', 0)
+    if row['status'] != 'queued':
+        return False, False, False, seq, seq
+    return True, *claim_order(intent=row.get('intent'), author_kind=row.get('author_kind'), rank=row.get('rank'), seq=seq)
 
 
 def is_held(live, request_id):
