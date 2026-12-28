@@ -313,6 +313,7 @@ def generation() -> int                                                 # for ca
   counts from the next question. `billing`, `seat`, `family`, `face` and `host` of a minted lane still wait for the restart.
 - **Headers:** a pool gets what its own row lists, whoever shares its relay. Every other name goes by the relay its request dials
   (`relay_headers`), because a pin's record says nothing about where the pin dials.
+- **Retired spellings are pins:** the table's aliases read `claude-api-proxy` and `claude-api-proxy-fN` as `claude-apx-0` and `claude-apx-N`, `claude-bridge` and `claude-bridge-fN` as `claude-bpx-0` and `claude-bpx-N`, so they get that pin's headers, body cap and fork rule; a seat receipt only from a pool relay they dial.
 - **`seat_attribution` and `seat_receipt` are two behaviours.** The first: a seat's limit is the relay's to route around, and a reply that
   lost its relay headers is a recording fault. The second: the reply names its seat in `x-pool-served-by` and the runtime records it. All eight
   pools on subscription seats have the second, four have the first. The credit relay (`claude-elr`, `claude-epr`) names a key, never a seat.

@@ -274,6 +274,7 @@
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_board_select": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_coordinator.away": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_coordinator.board_events": 1,
+    "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_coordinator.board_live": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_coordinator.board_route_class": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_db": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_db._safe_attachment_name": 1,

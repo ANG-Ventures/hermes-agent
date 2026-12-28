@@ -39,6 +39,7 @@ from tools.kanban_tools_schemas import (
 
 logger = logging.getLogger(__name__)
 klh = Module("hermes_cli.kanban_linear_holds")
+_kbn = Module("hermes_cli.kanban_db_notify")
 
 
 def _current_session_id() -> Optional[str]:
@@ -2093,7 +2094,7 @@ def resolve_notify_target_for_source(source: dict[str, Any], *,
     (t_ea40ff83, operator ruling 14:0x) both go through it, so a home's sub is exactly
     what the home session itself would write. Pure apart from config/profile/state.db reads.
 
-    ``notifier_profile`` with no ``profile`` in the source: the profile whose state.db holds
+    ``notifier_profile`` with no ``profile`` in the source: the profile that owns
     ``session_id`` (t_e861b07c), else the process's profile. An aegis turn ran
     ``hermes -p default kanban create --session <its own sid>``: the process profile read
     "default", the default gateway claimed the card's wakes and could never deliver them."""
@@ -2119,8 +2120,7 @@ def resolve_notify_target_for_source(source: dict[str, Any], *,
     message_id = _s("message_id")
     notifier_profile = _s("profile")
     if not notifier_profile and session_id:
-        from hermes_cli.kanban_db import session_owner_profile
-        notifier_profile = session_owner_profile(session_id) or ""
+        notifier_profile = _kbn.owner_profile(session_id)
     if not notifier_profile:
         from hermes_cli.profiles import current_profile_name
         notifier_profile = current_profile_name("default")
@@ -2319,7 +2319,6 @@ def subscribe_calling_session(
             target = _redirect_excluded_chat(task_id, target)
             if target is None:
                 return False
-        from hermes_cli import kanban_db_notify as _kbn
         # Inheritance and explicit subscriptions already encode the delivery policy.
         # Auto-subscribe must not turn a passive destination into an agent wake; an
         # explicit ``wake=True`` (boomerang wake implies it) does, through the same

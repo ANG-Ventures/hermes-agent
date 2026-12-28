@@ -226,6 +226,7 @@ def decompose_triage_task(
                 'status': 'todo', 'workspace_kind': child_ws_kind,
                 'workspace_path': child_ws_path, 'tenant': tenant, 'created_at': now,
                 'created_by': (author or "decomposer"), 'session_id': root_home,
+                **_kb._kbn.inherited_home(conn, task_id),
                 'boomerang_wake': 1 if child_boomerang else 0,
             })
             write_card_boomerang_wake(conn, new_id, 1 if child_boomerang else 0)

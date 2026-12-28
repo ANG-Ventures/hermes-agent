@@ -23,7 +23,6 @@ import secrets
 import threading
 from typing import Any, Mapping, Optional
 
-from agent import execution
 from agent.message_metadata import INFLIGHT_TASK_RESTATEMENT, REQUEST_IDENTITY, reply_call_id, without_request_identity
 from agent.message_sanitization import is_interrupt_close_row, provider_owns_transcript
 from agent.prompt_cache_scope import inherited_conversation_id, own_conversation_id
@@ -254,7 +253,9 @@ def _purpose(agent: Any, branch_kind: str) -> str:
         return "delegate"
     if getattr(agent, "platform", None) == "cron":
         return "cron"
-    return "kanban" if execution.current().task_id else "chat"
+    from hermes_cli.kanban_identity import inherited_card
+
+    return "kanban" if inherited_card() else "chat"  # a label: also for a script that entered no execution
 
 
 def _owner() -> Optional[str]:

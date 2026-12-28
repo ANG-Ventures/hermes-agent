@@ -199,7 +199,7 @@ def resolve_comment_provenance(
     session (see ``kanban_db.add_comment``'s validation for the write-side
     choke point).
 
-    ``run_id`` is only returned when ``HERMES_KANBAN_RUN_ID`` is scoped to
+    ``run_id`` is only returned when the run is scoped to
     ``task_id`` (same gate ``_worker_run_id`` applies to complete/block/
     heartbeat). A worker's run attests to its OWN card; stamping it on a
     cross-task comment would claim a write the run never made there.
@@ -212,9 +212,10 @@ def resolve_comment_provenance(
 
     source = os.environ if env is None else env
     run_id: Optional[int] = None
-    card = execution.current().task_id if env is None else env.get("HERMES_KANBAN_TASK")
+    # Card and run from one place: the variables may have changed since this process entered its execution.
+    now = execution.current() if env is None else None
+    card, raw = (now.task_id, now.run_id) if now else (source.get("HERMES_KANBAN_TASK"), source.get("HERMES_KANBAN_RUN_ID"))
     if card == task_id and _owns_dispatcher_run(env):
-        raw = source.get("HERMES_KANBAN_RUN_ID")
         if raw:
             try:
                 run_id = int(raw)

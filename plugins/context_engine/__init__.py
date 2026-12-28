@@ -12,9 +12,10 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 from hermes_cli.plugin_sdk import declared_engine
+from hermes_constants import get_hermes_home
 from plugins import plugin_loader as _loader
 
 if TYPE_CHECKING:
@@ -147,6 +148,23 @@ def discover_engine_cli_commands() -> list[dict]:
     except Exception as exc:  # health: allow BLE001 -- a broken engine must not take the other plugins' commands away
         logger.warning("Context engine '%s' has no commands, its cli.py failed: %s", name, exc)
         return []
+
+
+def forget_sessions(session_ids: Sequence[str]) -> None:
+    """Have the active home's configured engine drop what it stored of deleted chats.
+
+    An engine loads per agent, so a plugin hook of its own is not there in a process that only deletes. A bundled
+    engine with a store of its own therefore exposes a module-level ``forget_sessions(session_ids, hermes_home)``.
+    A user engine can register ``on_session_delete`` as a general plugin.
+    """
+    name = _loader.read_plugin_choice("context", "engine", builtin=_BUILTIN_ENGINE_NAMES).selected
+    engine_dir = find_engine_dir(name) if name else None
+    if engine_dir is None or not _is_bundled(engine_dir):
+        return
+    with _LOAD_LOCK:
+        forget = getattr(importlib.import_module(f"{__package__}.{name}"), "forget_sessions", None)
+    if forget is not None:
+        forget(session_ids, str(get_hermes_home()))
 
 
 def _register_host_token_counter(engine_dir: Path, name: str) -> None:
