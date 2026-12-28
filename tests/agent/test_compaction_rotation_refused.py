@@ -91,6 +91,7 @@ def test_each_profile_a_process_serves_is_named_once(caplog):
     assert [r.args for r in _refusals(caplog)] == [("ops",), ("home",)]
 
 
+@pytest.mark.slow_test(180, reason="8 turns and 2 compressions against a real daemon: ~30 s on gpu-box")
 def test_local_compress_on_a_live_gateway_keeps_the_session_and_logs_one_refusal(tmp_path):
     """CLI, TUI and desktop ``/compress`` is ``session.mutate``, which builds no agent and reads the setting itself."""
     root = Path(__file__).resolve().parents[2]
