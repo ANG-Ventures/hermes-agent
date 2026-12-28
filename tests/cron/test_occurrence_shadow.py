@@ -284,6 +284,51 @@ def test_an_unclaimed_run_now_uses_up_one_slot_of_two_that_are_over(home, clock,
     _quiet(caplog)
 
 
+def test_an_unclaimed_run_now_closes_its_slot_when_the_slot_has_no_row_yet(home, clock, caplog):
+    """The switch turned on after the slot, and no scan since."""
+    _switch(home, "off")
+    jid, queued = _job(), _job(name="queued")
+    clock["now"] += timedelta(minutes=30)
+    cj.trigger_job(queued)
+    clock["now"] += timedelta(minutes=31)
+    _switch(home, "shadow")
+    for job_id in (jid, queued):
+        assert cj.mark_job_run(job_id, True, defer_to_live_fire_claim=True)
+    assert sorted(_rows(home, jid)) == [("schedule", "done", "28 09:00"), ("schedule", "due", "29 09:00")]
+    assert sorted(_rows(home, queued)) == [("manual", "done", "28 08:30"), ("schedule", "due", "29 09:00")]
+    _quiet(caplog)
+
+
+@pytest.mark.parametrize("schedule, rows", [
+    (DAILY, [("manual", "done", "28 09:06"), ("schedule", "cancelled", "28 09:00"), ("schedule", "due", "29 09:00")]),
+    ("2026-12-28T09:00:00+00:00", [("schedule", "done", "28 09:00")]),  # the slot is still the one-shot's own
+])
+def test_an_unclaimed_run_now_does_not_finish_the_run_of_an_expired_claim(home, clock, caplog, schedule, rows):
+    jid = _job(schedule=schedule)
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    _claim(jid)  # and its scheduler is gone
+    clock["now"] += timedelta(seconds=cj.FIRE_CLAIM_TTL_SECONDS + 60)
+    assert cj.mark_job_run(jid, True, defer_to_live_fire_claim=True)
+    assert sorted(_rows(home, jid)) == rows
+    _quiet(caplog)
+
+
+def test_a_claim_older_than_its_row_is_not_put_on_the_slot_of_the_run_before(home, clock, caplog):
+    _switch(home, "off")
+    jid = _job()
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    clock["now"] += timedelta(days=1)
+    owner = _claim(jid)  # a provider's: no scan stamped its dispatch
+    _switch(home, "shadow")
+    assert _dispatch() == []
+    assert cj.mark_job_run(jid, True, expected_fire_owner=owner)
+    assert sorted(_rows(home)) == [("schedule", "done", "29 09:00"), ("schedule", "due", "30 09:00")]
+    _quiet(caplog)
+
+
 @pytest.mark.parametrize("early, rows", [
     (3600, [("schedule", "due", "28 09:00"), ("manual", "done", "28 08:00")]),
     (59, [("schedule", "done", "28 09:00")]),  # within the clock skew: that slot's own fire

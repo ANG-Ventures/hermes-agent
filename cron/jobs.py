@@ -3705,7 +3705,7 @@ def _occurrences_on() -> bool:
 def _note_occurrence(job_id: Any, **said: Any) -> None:
     """For the next save in this jobs-lock section: ``ended`` (state of a slot the job gives up), ``claimed`` (the
     ``next_run_at``-style value and cause a fire claim takes), ``finished`` (a run ended; its success), ``unclaimed`` (the slot
-    that run used up, when it held no fire claim: ``cron run --wait``)."""
+    that run used up and its cause, when it held no fire claim: ``cron run --wait``)."""
     notes = getattr(_jobs_lock_state, "occ_notes", None)
     if notes is not None:
         notes.setdefault(str(job_id), {}).update(said)
@@ -3793,7 +3793,7 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
             continue
         if slots.refire_owed:
             to: occurrence_store.State = "interrupted"
-        elif finished:
+        elif finished and "unclaimed" not in said:
             to, over = "done", row.id
         else:  # released before it started, or its owner died
             to = "due" if row.due_at in slots.waiting([]) else "cancelled"
@@ -3806,7 +3806,8 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
         occurrence_store.claim(conn, taken, owner=slots.owner,
                                lease_until=(now + timedelta(seconds=FIRE_CLAIM_TTL_SECONDS)).isoformat())
     ended = said.get("ended") or (("missed" if in_flight or "unclaimed" in said else "done") if finished else "cancelled")
-    alone = (_occ_instant(said["unclaimed"]) or now.isoformat()) if "unclaimed" in said else None  # until a row takes it
+    slot, cause = said.get("unclaimed") or (None, "manual")
+    alone = (_occ_instant(slot) or now.isoformat()) if "unclaimed" in said else None  # until a row takes it
     rows = occurrence_store.open_for(conn, jid)
     waiting = slots.waiting(rows)
     for row in rows:
@@ -3818,9 +3819,10 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
             else:
                 to = ended if passed else "cancelled"
             move(conn, row.id, expect=row.state, to=to)
-    if alone:  # no slot, or ahead of the job's slot: a run of its own
-        extra = occurrence_store.plan(conn, jid, now.isoformat(), "manual", schedule_key=slots.key)
-        move(conn, extra.id, expect="due", to="done")
+    if alone:  # no slot, or ahead of the job's slot: a run of its own; else its slot has no waiting row
+        extra = _occ_ensure(conn, jid, alone, cause if slot else "manual", slots.key, rerun=True)
+        assert extra is not None  # rerun=True
+        move(conn, extra, expect="due", to="done")
     for at in waiting:
         cause, retry_of = "schedule", None
         if at == slots.next_at and slots.cause != "schedule":
@@ -3857,7 +3859,11 @@ def _occ_running_slot(job: dict[str, Any]) -> tuple[Any, occurrence_store.Cause]
         return claim.get("at"), "manual"
     if (job.get("schedule") or {}).get("kind") == "once":
         return job.get("next_run_at") or claim.get("at"), "schedule"
-    return (job.get("last_dispatch") or {}).get("scheduled_at") or claim.get("at"), "schedule"
+    stamp = job.get("last_dispatch") or {}
+    dispatched, ran = _parse_aware(stamp.get("dispatched_at") or ""), _parse_aware(job.get("last_run_at") or "")
+    if dispatched and ran and ran >= dispatched:  # that dispatch has run; a provider's claim leaves no stamp
+        return claim.get("at"), "schedule"
+    return stamp.get("scheduled_at") or claim.get("at"), "schedule"
 
 
 def _occ_ensure(conn, jid: str, at: str, cause: occurrence_store.Cause, key: str, *, retry_of: Optional[str] = None,
@@ -6499,7 +6505,7 @@ def mark_job_run(
                     job_id)
                 return False
         if defer_to_live_fire_claim:
-            _note_occurrence(job_id, unclaimed=extra_fire.slot_used(job, _hermes_now(), True)[0])
+            _note_occurrence(job_id, unclaimed=extra_fire.slot_used(job, _hermes_now(), True))
         now = _hermes_now().isoformat()
         extra = extra_fire.is_extra(job)  # read before the outcome clears the claim
         held = extra_fire.held_markers(job) if extra else {}
