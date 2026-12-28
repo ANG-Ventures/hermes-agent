@@ -33,7 +33,7 @@ import os
 import re
 import sqlite3
 import time
-from typing import Any, Collection, Dict, List, Optional
+from typing import Any, Callable, Collection, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -116,18 +116,49 @@ def held_by_delete(ledger: Any, agent_id: str) -> str:
     return _DELETE + json.dumps({"ledger": str(ledger), "agent_id": agent_id})
 
 
-def append_ledger(path: Any, record: Dict[str, Any]) -> None:
+def poll_lock(attempt: Callable[[], bool], stop: Callable[[], bool]) -> None:
+    """Take a lock without blocking on its holder. At least one try, then until ``stop``."""
+    while not attempt():
+        if stop():
+            raise TimeoutError("lock wait ended")
+        time.sleep(0.02)
+
+
+def lock_file(f: Any, stop: Optional[Callable[[], bool]] = None) -> None:
+    """Exclusive lock on an open file; with ``stop`` the wait can end (TimeoutError)."""
+    if os.name == "nt":
+        import msvcrt
+
+        def take(wait: bool) -> None:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+        busy: Any = PermissionError
+    else:
+        import fcntl
+
+        def take(wait: bool) -> None:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        busy = BlockingIOError
+
+    def attempt() -> bool:
+        try:
+            take(False)
+        except busy:
+            return False
+        return True
+
+    if stop is None:
+        take(True)
+    else:
+        poll_lock(attempt, stop)
+
+
+def append_ledger(path: Any, record: Dict[str, Any], stop: Optional[Callable[[], bool]] = None) -> None:
     """Append one JSONL record to a destructive ledger (0o600) and fsync."""
     # Lock a sidecar across short writes by every writer, including the reaper.
     # Windows byte-range locks on the ledger itself would block cap readers.
     with open(str(path) + ".lock", "a+b") as lock:
-        if os.name == "nt":
-            import msvcrt
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        lock_file(lock, stop)
         _append_locked(path, record)
 
 

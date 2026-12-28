@@ -35,6 +35,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from .capture_queue import lock_file
+
 logger = logging.getLogger(__name__)
 
 WINDOW_FLAG_NAME = "mem0-window.flag"
@@ -67,20 +69,15 @@ def journal_path() -> Path:
 
 
 @contextlib.contextmanager
-def _journal_lock(path: Optional[Path] = None) -> Iterator[None]:
+def _journal_lock(path: Optional[Path] = None, stop: Optional[Callable[[], bool]] = None) -> Iterator[None]:
     """Host-wide exclusive lock serializing (flag check + journal append), flag removal and
     journal rotation, so no conclude can write into a journal being drained or land after
-    ``close()`` finished. A separate file: the journal itself is renamed away."""
+    ``close()`` finished. A separate file: the journal itself is renamed away.
+    ``stop`` ends the wait for another holder with TimeoutError; without it the wait is unbounded."""
     path = path or state_dir() / LOCK_NAME
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+b") as f:
-        if os.name == "nt":
-            import msvcrt
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        lock_file(f, stop)
         try:
             yield
         finally:

@@ -12,6 +12,7 @@ _ROUTE = "/ext/fleet/memory-change"
 _RETIRE = "/ext/fleet/retire"
 _BUSY = ("not applied: this memory is still being written", "not applied: the save queue is busy",
          "not applied: another transaction holds this memory")
+_STOPPED = "call stopped or out of time"
 
 
 def _no(why):
@@ -30,7 +31,7 @@ def _guard(provider, client, doc, until):
     if provider._is_breaker_open():
         return "store unavailable"
     if hs.is_interrupted() or time.monotonic() >= until:
-        return "call stopped or out of time"
+        return _STOPPED
     return ""
 
 
@@ -136,14 +137,21 @@ def _restore(client, doc, until):
     return {"error": "restore unconfirmed, nothing more will be sent; check the document for partial changes"}
 
 
-def _admit(provider, entry):
+def _admit(provider, entry, until):
     # Serialize count + fsync across providers/processes. Never lock across HTTP.
     budget = entry["budget"]
+
+    def stop():
+        return hs.is_interrupted() or time.monotonic() >= until
     try:
-        with window._journal_lock():
+        with window._journal_lock(stop=stop):
             if provider._velocity_count(budget, strict=True) >= provider._destructive_cfg[f"max_{budget}_per_hour"]:
                 return f"hourly {budget} limit reached"
-            provider._ledger_append({**entry, "outcome": "sent", "rows": 1})
+            if stop():  # a call that has already ended must not spend a slot
+                return _STOPPED
+            provider._ledger_append({**entry, "outcome": "sent", "rows": 1}, stop=stop)
+    except TimeoutError:
+        return _STOPPED
     except Exception:
         return "cannot read or append the destructive ledger"
     return ""
@@ -191,7 +199,7 @@ def change_one(provider, client, tool, args):
                 "generation": snap["generation"], "operation_key": entry["operation_key"]}
         if not delete:
             body["reason"] = (args.get("reason") or "superseded").replace("\n", " ")[:120]
-    if why := _admit(provider, entry):
+    if why := _admit(provider, entry, until):
         return _no(why)
     if restore:
         why = _guard(provider, client, doc, until)
@@ -205,7 +213,8 @@ def change_one(provider, client, tool, args):
     else:
         provider._record_success()
     try:
-        provider._ledger_append({**entry, "outcome": outcome, "rows": 0, **({"error": error} if error else {})})
+        provider._ledger_append({**entry, "outcome": outcome, "rows": 0, **({"error": error} if error else {})},
+                                stop=lambda: time.monotonic() >= until)
     except Exception:
         logging.getLogger(__name__).warning("Hindsight outcome not logged; sent attempt still counts")
         result["warning"] = "ledger outcome append failed; attempt counted"

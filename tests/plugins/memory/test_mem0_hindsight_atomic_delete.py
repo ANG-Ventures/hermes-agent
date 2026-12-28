@@ -3,6 +3,7 @@ import contextlib
 import json
 import os
 import stat
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.memory.mem0 import _BREAKER_THRESHOLD, atomic_delete, capture_pipeline, config_schema, hindsight_backend, hindsight_hold, window
+from plugins.memory.mem0 import _BREAKER_THRESHOLD, atomic_delete, capture_pipeline, capture_queue, config_schema
+from plugins.memory.mem0 import hindsight_backend, hindsight_hold, window
 from plugins.memory.mem0.capture_queue import CaptureQueue
 from tests.plugins.memory import test_mem0_hindsight_backend as backend
 from tests.plugins.memory.test_mem0_hindsight_backend import _call, _ledger
@@ -156,16 +158,18 @@ def test_explicit_invalid_backend_never_deletes_imported_copy(make, stores, valu
     assert _call(make(hindsight_atomic_delete=True), DELETE, memory_id="turn")["deleted"] == 1
 
 
-@pytest.mark.parametrize("value", ["treu", "", None, 1])
-def test_invalid_atomic_switch_cannot_cancel_waiting_save(make, stores, value):
-    p = make("hindsight", hindsight_atomic_delete=value)
+@pytest.mark.parametrize("key", ["hindsight_atomic_delete", "hindsight_curate"])
+@pytest.mark.parametrize("value", ["treu", "true", "false", "", None, 1, 0])
+def test_invalid_switch_cannot_cancel_waiting_save(make, stores, key, value):
+    p = make("hindsight", **{key: value})
     q = CaptureQueue(capture_pipeline.default_queue_path())
     assert q.enqueue("turn", {"text": "keep me"}, kind="conclude", target=p._get_client()._target)
-    out = _call(p, FORGET, memory_id="turn")
-    assert q.counts().get("pending") == 1, out
-    assert "error" in out and not stores[0].calls and not stores[1].calls
+    for tool, options in [(FORGET, {}), (DELETE, {}), (FORGET, {"restore": True})]:
+        out = _call(p, tool, memory_id="turn", **options)
+        assert q.counts().get("pending") == 1, out
+        assert out.get("error") == f"not applied: {key} is not true or false", out
+        assert not stores[0].calls and not stores[1].calls
     assert not {FORGET, DELETE} & {s["name"] for s in p.get_tool_schemas()}
-    key = "hindsight_atomic_delete"
     assert any(level == "error" and k == key for level, k, _ in config_schema.validate({key: value}))
 
 
@@ -249,7 +253,7 @@ def test_receipt_and_write_ahead_cap(stores, store, make, tool, verb, count):
 
 @pytest.mark.parametrize("tool,options", [(DELETE, {}), (FORGET, {}), (FORGET, {"restore": True})])
 def test_write_before_act_is_mandatory(agent, store, monkeypatch, tool, options):
-    def denied(row):
+    def denied(row, **kw):
         raise OSError("no space")
     monkeypatch.setattr(agent, "_ledger_append", denied)
     result = _call(agent, tool, memory_id="turn", **options)
@@ -261,10 +265,10 @@ def test_outcome_failure_does_not_hide_commit_or_reset_cap(make, store, monkeypa
     p = make("hindsight", hindsight_atomic_delete=True, max_delete_per_hour=1)
     append = p._ledger_append
 
-    def only_sent(row):
+    def only_sent(row, **kw):
         if row["outcome"] != "sent":
             raise OSError("no space")
-        append(row)
+        append(row, **kw)
     monkeypatch.setattr(p, "_ledger_append", only_sent)
     result = _call(p, DELETE, memory_id="turn")
     assert result["deleted"] == 1 and "warning" in result
@@ -272,11 +276,38 @@ def test_outcome_failure_does_not_hide_commit_or_reset_cap(make, store, monkeypa
     assert store.verbs().count("erase") == 1
 
 
-def test_two_providers_share_one_available_attempt(make, store, stores):
-    agents = [make("hindsight", hindsight_atomic_delete=True, max_delete_per_hour=1) for _ in range(2)]
+def test_two_providers_share_one_available_attempt(make, store, stores, monkeypatch):
+    first, second = (make("hindsight", hindsight_atomic_delete=True, max_delete_per_hour=1) for _ in range(2))
+    counted, waiting, release = threading.Event(), threading.Event(), threading.Event()
+    append, poll = first._ledger_append, capture_queue.poll_lock
+
+    def hold(row, **kw):
+        if row["outcome"] == "sent":  # counted the budget, slot not written yet
+            counted.set()
+            assert release.wait(20)
+        append(row, **kw)
+
+    def contended(attempt, stop):
+        def once():
+            got = attempt()
+            if not got:
+                waiting.set()
+            return got
+        poll(once, stop)
+
+    monkeypatch.setattr(first, "_ledger_append", hold)
+    monkeypatch.setattr(capture_queue, "poll_lock", contended)
     with ThreadPoolExecutor(2) as pool:
-        answers = list(pool.map(lambda p: _call(p, DELETE, memory_id="turn"), agents))
-    assert sum("error" in r for r in answers) == len(store.receipts) == 1
+        try:
+            one = pool.submit(_call, first, DELETE, memory_id="turn")
+            assert counted.wait(20)
+            two = pool.submit(_call, second, DELETE, memory_id="turn")
+            assert waiting.wait(20), "the second call passed admission while the first held it"
+            assert not two.done() and "erase" not in store.verbs()
+        finally:
+            release.set()
+        assert one.result()["deleted"] == 1 and "hour" in two.result()["error"]
+    assert len(store.receipts) == 1
     assert [r["outcome"] for r in _ledger(stores[2])] == ["sent", "ok"]
 
 
@@ -372,6 +403,7 @@ def clock(monkeypatch):
         now[0] += seconds
     monkeypatch.setattr(atomic_delete, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=advance))
     monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", 5)
+    return advance
 
 
 @pytest.mark.parametrize("busy", [BUSY, (409, {"reason": "queue", "detail": "not applied: the save queue is busy, run it again"})])
@@ -503,7 +535,45 @@ def test_writer_locks_only_the_sidecar(agent, store, monkeypatch):
 
 
 @pytest.mark.platforms("posix")
-def test_new_ledger_directory_sync_failure_stops_send(agent, store, monkeypatch):
+@pytest.mark.parametrize("holder", ["journal", "sidecar", "thread"])
+@pytest.mark.parametrize("stop", ["interrupt", "deadline"])
+def test_stalled_lock_holder_cannot_outlast_the_call(agent, store, stores, monkeypatch, holder, stop):
+    import fcntl
+    if stop == "deadline":
+        monkeypatch.setattr(hindsight_backend, "_DELETE_WAIT_S", 2)
+    else:
+        polled = capture_queue.poll_lock
+
+        def interrupted(attempt, stopped):
+            monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: True)
+            polled(attempt, stopped)
+        monkeypatch.setattr(capture_queue, "poll_lock", interrupted)
+    with contextlib.ExitStack() as held, ThreadPoolExecutor(1) as pool:
+        if holder == "thread":
+            agent._ledger_lock.acquire()
+            free = agent._ledger_lock.release
+        else:
+            path = window.state_dir() / window.LOCK_NAME if holder == "journal" else str(agent._ledger_path()) + ".lock"
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            f = held.enter_context(open(path, "a+b"))
+            fcntl.flock(f, fcntl.LOCK_EX)
+
+            def free():
+                fcntl.flock(f, fcntl.LOCK_UN)
+        call = pool.submit(_call, agent, DELETE, memory_id="turn")
+        try:
+            out = call.result(20)
+        finally:
+            free()  # a blocking wait would never end
+    assert "stopped" in out["error"] and store.verbs() == ["inspect"]
+    assert not agent._ledger_path().exists()
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("existing", [True, False])
+def test_ledger_directory_sync_failure_stops_send(agent, store, monkeypatch, existing):
+    if existing:
+        agent._ledger_path().touch()  # creator died before syncing the directory
     sync = os.fsync
     parent = agent._ledger_path().parent.stat()
 
@@ -519,7 +589,6 @@ def test_new_ledger_directory_sync_failure_stops_send(agent, store, monkeypatch)
 
 @pytest.mark.parametrize("stalls", [True, False])
 def test_short_ledger_write_completes_or_refuses_only_this_call(make, store, stores, monkeypatch, stalls):
-    from plugins.memory.mem0 import capture_queue
     p = make("hindsight", hindsight_atomic_delete=True, max_delete_per_hour=1)
     write = capture_queue.os.write
     torn_fd = None
@@ -554,6 +623,40 @@ def test_malformed_rows_do_not_discard_valid_attempts(make, store, caplog):
     assert "hour" in _call(p, DELETE, memory_id="turn")["error"]
     assert store.verbs().count("erase") == 2
     assert len([m for m in caplog.messages if "2 malformed" in m]) == 1
+
+
+@pytest.mark.parametrize("rows", [-1, "1", 1.0, True])
+def test_malformed_counts_cannot_change_the_budget(agent, store, caplog, rows):
+    agent._destructive_cfg["max_delete_per_hour"] = 1
+    agent._ledger_append({"op": "delete", "outcome": "ok", "rows": rows})
+    assert _call(agent, DELETE, memory_id="turn")["deleted"] == 1
+    assert "hour" in _call(agent, DELETE, memory_id="turn")["error"]
+    assert store.verbs().count("erase") == 1
+    assert len([m for m in caplog.messages if "1 malformed" in m]) == 1
+
+
+def test_deep_ledger_row_does_not_block_admission(agent, store, caplog):
+    agent._ledger_path().write_bytes(b"[" * 10000 + b"]" * 10000 + b"\n")
+    assert _call(agent, DELETE, memory_id="turn")["deleted"] == 1
+    assert any("1 malformed" in m for m in caplog.messages)
+
+
+@pytest.mark.parametrize("stop", ["interrupt", "deadline"])
+def test_stop_during_count_does_not_spend_the_slot(agent, store, monkeypatch, clock, stop):
+    count = agent._velocity_count
+
+    def delayed(*args, **kwargs):
+        n = count(*args, **kwargs)
+        if stop == "interrupt":
+            monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: True)
+        else:
+            clock(hindsight_backend._DELETE_WAIT_S)
+        return n
+
+    monkeypatch.setattr(agent, "_velocity_count", delayed)
+    out = _call(agent, DELETE, memory_id="turn")
+    assert "stopped" in out["error"] and store.verbs() == ["inspect"]
+    assert not agent._ledger_path().exists()
 
 
 def test_stop_after_inspection_cannot_send_change(agent, store, monkeypatch):

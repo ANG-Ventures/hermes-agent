@@ -433,20 +433,15 @@ def _load_config() -> dict:
     # Only an absent override authorizes env-only destructive tools. Do not
     # use exists(): it can also return False when the path is inaccessible.
     try:
-        # Python accepts non-JSON constants. Preserve read/save routing but
-        # never authorize a destructive call from such a file.
-        def nonstandard(value):
-            config["_destructive_problem"] = "the memory config cannot be read"
-            return float(value)
-
-        file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"), parse_constant=nonstandard)
+        file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"), parse_constant=config_schema.reject_constant)
         if not isinstance(file_cfg, dict):
             raise ValueError("mem0.json must be an object")
         file_cfg.pop("_destructive_problem", None)  # internal load results, never profile settings
         file_cfg.pop("_config_unreadable", None)
-        for key in ("backend", "hindsight_atomic_delete"):
-            if key in file_cfg and config_schema.invalid_route(key, file_cfg[key]):
-                config.setdefault("_destructive_problem", f"invalid {key} in the memory config")
+        for key, value in file_cfg.items():
+            if problem := config_schema.route_problem(key, value):
+                config["_destructive_problem"] = problem
+                break
         config.update({k: v for k, v in file_cfg.items() if v is not None and v != ""})
     except FileNotFoundError:
         if config_path.is_symlink():  # dangling override
@@ -3089,10 +3084,10 @@ class Mem0MemoryProvider(MemoryProvider):
         return tool_error(f"Unknown tool: {tool_name}")
 
     def _atomic_delete(self) -> bool:
-        return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_atomic_delete", False))
+        return self._backend == "hindsight" and (self._config or {}).get("hindsight_atomic_delete") is True
 
     def _curates(self) -> bool:
-        return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_curate", False))
+        return self._backend == "hindsight" and (self._config or {}).get("hindsight_curate") is True
 
     def _save_waits(self, args: dict) -> bool:
         """A forget or delete by id has something to do here though the store is down: a save of that memory waits."""
@@ -3154,16 +3149,23 @@ class Mem0MemoryProvider(MemoryProvider):
 
     # --- C4 ledger: append-only, 0o600, write-before-act ---------------------
 
-    def _ledger_append(self, record: dict) -> None:
+    def _ledger_append(self, record: dict, stop: Optional[Callable[[], bool]] = None) -> None:
         """Append one JSONL record (never mutate a prior line) and fsync.
 
         Caller appends a `pending` record (fsync'd) BEFORE the irreversible op,
         then a terminal `ok`/`fail` record after. Two rows, never a rewrite.
+        ``stop`` bounds the waits for the locks (TimeoutError), never the write itself.
         """
         record = {"ts": time.time(), "agent_id": self._agent_id, **record}
-        from .capture_queue import append_ledger
-        with self._ledger_lock:
-            append_ledger(self._ledger_path(), record)
+        from .capture_queue import append_ledger, poll_lock
+        if stop is None:
+            self._ledger_lock.acquire()
+        else:
+            poll_lock(lambda: self._ledger_lock.acquire(blocking=False), stop)
+        try:
+            append_ledger(self._ledger_path(), record, stop)
+        finally:
+            self._ledger_lock.release()
 
     def _velocity_count(self, op: str, *, strict=False) -> int:
         """Count sent attempts (legacy: completed rows) in the trailing hour from the
@@ -3187,10 +3189,13 @@ class Mem0MemoryProvider(MemoryProvider):
                         rec = json.loads(line.decode("utf-8-sig"))
                         if not isinstance(rec, dict):
                             raise ValueError("expected a ledger record")
+                        rows = rec.get("rows", 1)
+                        if type(rows) is not int or rows < 0:
+                            raise ValueError("invalid ledger count")
                         if (rec.get("budget", rec.get("op")) == op and rec.get("outcome") in ("sent", "ok", "partial")
                                 and rec.get("agent_id") == self._agent_id and float(rec.get("ts", 0)) >= cutoff):
-                            n += int(rec.get("rows", 1))
-                    except (ValueError, TypeError, OverflowError):
+                            n += rows
+                    except (ValueError, TypeError, OverflowError, RecursionError):
                         malformed += 1
         except OSError:
             if strict:

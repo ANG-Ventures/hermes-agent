@@ -177,8 +177,8 @@ On `backend: hindsight` (`hindsight_backend.py`):
   missing route refuses the call; even inspection must never reach the legacy delete handler. If an invalid Hindsight
   configuration falls back to mem0 for reads, these tools are disabled, not redirected to mem0. On either backend,
   an unreadable or malformed `mem0.json` disables forget, restore and delete even with the environment override.
-  This includes non-JSON constants, an invalid explicit backend and an invalid atomic switch. Use JSON booleans
-  or the strings `true`/`false`, `yes`/`no`, `on`/`off`, `1`/`0`. Omission means off; null or blank is not off.
+  This includes non-JSON constants and an invalid explicit backend. `hindsight_atomic_delete` and `hindsight_curate`
+  accept only JSON booleans. Omission means off; strings (even `"false"`), numbers and null disable destructive calls.
   Search and save retain their usual fallback. Repair the file and start a new session.
   Hide and erase inspect once. Only an explicit Busy can repeat the same key and generation. After a lost
   answer only receipt reads are sent, within the same 30 seconds. If unconfirmed, do not repeat the mutation: check
@@ -187,7 +187,9 @@ On `backend: hindsight` (`hindsight_backend.py`):
   That route commits fact by fact without a key or receipt. On an unconfirmed restore check for partial changes.
 - **Hourly caps count attempts sent**, not successes: 50 deletes and 200 forgets (including restores) by default per
   agent. Before sending a change, the client must append and sync one `sent` row to `mem0-destructive-ledger.jsonl`.
-  Failure stops the call. Malformed old rows are skipped with a warning; valid attempts still count.
+  Failure stops the call. Waits for the journal and ledger locks end with the call's 30 seconds or its cancellation, and
+  a call that ended while waiting spends no slot. Malformed old rows (including a row count that is not a non-negative
+  integer) are skipped with a warning; valid attempts still count.
   Busy retries and the second, outcome row do not count again. A crash or stop after that
   append can consume a slot even if no request arrived. No stored text or reason goes in either row.
 - **Enable in order.** First deploy the store with keyed receipts **and** the metadata scrub exclusion in typed restore.

@@ -82,7 +82,7 @@ def target(config: Dict[str, Any], user_id: str) -> str:
 
 def curates(config: Dict[str, Any]) -> bool:
     """mem0.json ``hindsight_curate`` (default off): needs an app with POST /ext/fleet/memory-delete."""
-    return Mem0MemoryProvider._truthy(config.get("hindsight_curate", False))
+    return config.get("hindsight_curate") is True
 
 
 class Closed(RuntimeError):
