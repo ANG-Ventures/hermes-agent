@@ -247,7 +247,7 @@ def test_non_affinity_endpoint_carries_none(live_relays, provider, url):
     assert not [k for k in _ALL if k in h], f"{provider} @ {url}: {h}"
     kw = {"extra_headers": {_LANE_SRC: "stale"}}
     cch.stamp_correlation_headers(agent, kw)
-    if not rh._LANE_SRC_PROVIDER_RE.fullmatch(provider):
+    if not rh.stamps_lane_src(provider):
         assert _LANE_SRC not in kw["extra_headers"]
 
 
@@ -300,7 +300,7 @@ def test_switch_off_relay_to_chat_completions_drops_headers(live_relays, provide
     assert not [k for k in _ALL if k in kw["extra_headers"]], kw
     kw = {"extra_headers": {_LANE_SRC: "stale"}}
     cch.stamp_correlation_headers(agent, kw)
-    if not rh._LANE_SRC_PROVIDER_RE.fullmatch(provider):  # apx-N stamps its own (pre-existing)
+    if not rh.stamps_lane_src(provider):  # apx-N stamps its own (pre-existing)
         assert _LANE_SRC not in kw["extra_headers"]
 
 
@@ -383,7 +383,7 @@ def test_d_and_btui_rule_never_reaches_a_direct_box_or_vendor(dl_relays, provide
     eh = _openai_wire(agent)
     assert _LANE not in eh and _SESSION not in eh, f"{provider} @ {url}: {eh}"
     # apx-N keeps the lane-src the S7 per-attempt stamp already gave it; nothing else does.
-    assert (_LANE_SRC in eh) == bool(rh._LANE_SRC_PROVIDER_RE.fullmatch(provider)), eh
+    assert (_LANE_SRC in eh) == bool(rh.stamps_lane_src(provider)), eh
 
 
 def test_bpr_and_direct_bpx_keep_todays_headers(dl_relays):

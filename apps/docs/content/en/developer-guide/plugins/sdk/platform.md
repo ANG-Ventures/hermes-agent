@@ -98,10 +98,10 @@ CardAdapter.read_intake(read: Callable[..., None], *args: Any) -> None
 
 ### CardAdapter.note_inbound [#card-adapter-note-inbound]
 
-Call where all input of the platform passes, before any filter, merge or queue. Never raises.
+Call where all input of the platform passes, before any filter, merge or queue. `idle`: how many seconds ago it was, for input that the platform repeats at a connect. Never raises.
 
 ```python
-CardAdapter.note_inbound(user_id: Any, kind: str) -> None
+CardAdapter.note_inbound(user_id: Any, kind: str, idle: float = 0.0) -> None
 ```
 
 ### CardAdapter.note_intake_gap [#card-adapter-note-intake-gap]
@@ -468,10 +468,10 @@ PluginAdapter.read_intake(read: Callable[..., None], *args: Any) -> None
 
 ### PluginAdapter.note_inbound [#plugin-adapter-note-inbound]
 
-Call where all input of the platform passes, before any filter, merge or queue. Never raises.
+Call where all input of the platform passes, before any filter, merge or queue. `idle`: how many seconds ago it was, for input that the platform repeats at a connect. Never raises.
 
 ```python
-PluginAdapter.note_inbound(user_id: Any, kind: str) -> None
+PluginAdapter.note_inbound(user_id: Any, kind: str, idle: float = 0.0) -> None
 ```
 
 ### PluginAdapter.note_intake_gap [#plugin-adapter-note-intake-gap]

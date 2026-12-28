@@ -22,6 +22,9 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.fork_ext.relay_headers import fork_seat_lane, takes_fork_pin
+from agent.lane_facts import pool_capabilities
+
 logger = logging.getLogger("tools.delegate_tool")
 
 # D-16: fork and branch are one mode. The only inheritance route (t_cbd87e59).
@@ -180,11 +183,9 @@ def retry_fork_on_next_seat(agent: Any, cause: Any) -> bool:
     PARENT's ``x-hermes-session``: the pool serves it on the seat it would serve the parent's next request
     (and the parent's next request reads the prefix the fork writes there). Same model and lane; a second
     refusal or any other cause ends the fork as before. Returns True when the retry is armed."""
-    from agent.fork_ext.relay_headers import _POOL_AFFINITY_PROVIDERS
-
     parent_sid = getattr(agent, "_fork_parent_session_id", None)
     if (cause not in _PIN_CAUSES or getattr(agent, "_fork_pin_retried", False)
-            or str(getattr(agent, "provider", "") or "").strip().lower() not in _POOL_AFFINITY_PROVIDERS
+            or "session_affinity" not in pool_capabilities(getattr(agent, "provider", ""))
             or not isinstance(parent_sid, str) or not parent_sid):
         return False
     agent._fork_pin_retried = cause   # truthy: the one retry is spent; its failure refuses with this cause
@@ -211,9 +212,8 @@ def raise_if_fork_pin_refused(agent: Any, error: Any) -> bool:
     if (getattr(agent, "_inherit_mode", None) != "fork" or not getattr(agent, "_fork_pin_armed", False)
             or not getattr(agent, "_fork_pin_sent", False)):   # sent = this attempt carried the first-call pin
         return False
-    from agent.fork_ext.relay_headers import _POOL_AFFINITY_PROVIDERS, _POOL_LANE_PROVIDERS, fork_seat_lane
     elr = fork_seat_lane(getattr(agent, "provider", None)) == "elr"
-    if (getattr(agent, "provider", None) not in _POOL_AFFINITY_PROVIDERS | _POOL_LANE_PROVIDERS and not elr) \
+    if (not takes_fork_pin(getattr(agent, "provider", None)) and not elr) \
             or getattr(error, "status_code", None) != 503:
         return False
     from agent.error_classifier import pin_refusal_reason

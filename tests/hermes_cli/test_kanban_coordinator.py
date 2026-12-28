@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from agent import execution
 from hermes_cli import kanban_coordinator as kco
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
@@ -399,6 +400,7 @@ def test_a_relative_or_linked_path_is_judged_by_the_home_it_lies_in(hosts, tmp_p
 
 
 @needs_rsync
+@pytest.mark.usefixtures("execution_from_env")
 def test_a_forwarded_call_keeps_the_callers_input_identity_and_limits(hosts, monkeypatch):
     import tools.kanban_tools  # registers the toolset
     from tools.registry import registry
@@ -477,7 +479,10 @@ def test_the_receiver_drops_its_own_identity(monkeypatch):
     for name in (*kco.FORWARDED_ENV, "HERMES_KANBAN_TASK"):
         monkeypatch.setenv(name, "the receiver's")
     monkeypatch.setattr(kco, "vouched_sessions", frozenset())
+    monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())     # as it started
+    assert kanban_identity.inherited_card() == "the receiver's"
     kco._as_caller({"env": {"HERMES_PROFILE": "alpha", "PATH": "/not/taken"}})
+    assert (kanban_identity.inherited_card(), execution.current().kind, execution.current().session_id) == (None, "cli", "")
     assert {n: os.environ.get(n) for n in kco.FORWARDED_ENV if os.environ.get(n)} == {"HERMES_PROFILE": "alpha"}
     assert "HERMES_KANBAN_TASK" not in os.environ and os.environ["PATH"] != "/not/taken"
 

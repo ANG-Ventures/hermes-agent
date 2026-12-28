@@ -262,6 +262,15 @@ records:
 
 `"shadow"` writes these rows and changes nothing else. `"on"` also stores who wrote each queued message, and that changes the queue: a person's message runs before waiting automation, and a session holds at most 8 waiting automation messages. A row that fails to write never stops a message or a reply.
 
+`records.cron_occurrences` is per profile too. It keeps one row for each run a cron job owes, in that profile's `cron/runtime_state.db`: when it was due, why, and whether it is waiting, claimed, done or missed:
+
+```yaml
+records:
+  cron_occurrences: "off"
+```
+
+`"shadow"` writes these rows next to the job's own fields and logs `record_mismatch name=cron_occurrences` once for each job and field where the two disagree. The job's fields still decide what runs and when, and a row that fails to write is logged and never stops, delays or repeats a run. `"on"` does the same as `"shadow"` for now. A change takes effect without a restart.
+
 `records.executions` is separate: each profile's own `config.yaml` sets it. It chooses how Hermes decides whether the running code is a card's worker or something that worker started:
 
 ```yaml

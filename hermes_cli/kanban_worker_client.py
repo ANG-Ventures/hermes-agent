@@ -161,6 +161,10 @@ def _register_worker(params, board_db) -> bool:
 
 
 def main():
+    from agent.delegation_context import claim_kanban_worker_authority
+    from agent.execution import enter_process_from_env
+    claim_kanban_worker_authority()
+    enter_process_from_env()  # before _submit() drops the card's variables: this process stays that card's worker
     # The dead-worker sweep books this process's exit from the trailer in its log (it never
     # reaps us), so every exit path writes it — the same contract as a quiet one-shot worker.
     from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER

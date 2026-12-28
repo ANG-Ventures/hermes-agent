@@ -22,6 +22,7 @@ import sys
 import time
 from pathlib import Path
 
+from agent import execution
 from persistence.core.answering import awaited_task, to_thread
 from persistence.core.errors import AuthorityRefusal
 
@@ -227,7 +228,7 @@ def _inventory_cache_key(authority, policy, agent, cwd):
         registry._generation,
         check_fn_cache_epoch(),
         _config_file_fingerprint(getattr(authority, 'profile_id', None)),
-        (os.environ.get('HERMES_KANBAN_TASK') or '') != '',
+        execution.current().task_id is not None,
         _mcp_runtime_signature(),
     )
 

@@ -259,25 +259,39 @@ _DIALS = {
 }
 
 
-def _agent(name, **extra):
+def _on_relay(name):
+    """Where the pin factory sends a box pin since t_7aee352b: its pool's relay, not the seat's own box."""
+    return _RELAY.get(_FACTS[name]["pool"]) if _FACTS[name]["family"] in "ab" else None
+
+
+def _agent(name, dials=None, **extra):
     """An agent on lane ``name``, as its primary, dialing what the registry says."""
-    url = _DIALS.get(name, "")
+    url = dials or _DIALS.get(name, "")
     wire = "anthropic_messages" if url.endswith("/anthropic") else "chat_completions"
     return SimpleNamespace(provider=name, model="claude-opus-5-5", base_url=url, api_mode=wire, session_id="sid",
                            platform="cli", _primary_runtime={"provider": name, "model": "claude-opus-5-5",
                                                              "base_url": url}, **extra)
 
 
-def _headers_sent(name):
+def _headers_sent(name, dials=None):
     from agent.fork_ext import relay_headers as rh
 
-    agent, kwargs = _agent(name), {}
+    agent, kwargs = _agent(name, dials), {}
     kwargs["extra_headers"] = dict(rh._pool_affinity_headers(agent))
     rh.merge_pool_capability_headers(agent, kwargs)
     rh.stamp_call_id(agent, kwargs)
     rh.stamp_correlation_headers(agent, kwargs)
     rh.stamp_bridge_lane(agent, kwargs)
     return sorted(kwargs["extra_headers"])
+
+
+def _headers_on_relay(name, *, bridge_lane):
+    """``agent.bridge_background_lane`` on or off, for a pin that dials its pool's relay."""
+    from agent.fork_ext import relay_headers as rh
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(rh, "_bridge_lane_enabled", lambda: bridge_lane)
+        return _headers_sent(name, _on_relay(name))
 
 
 def _first_request_pin(name):
@@ -290,7 +304,7 @@ def _first_request_pin(name):
 def _aux_route_offered(name):
     from agent.fork_ext import relay_headers as rh
 
-    return bool(rh._AUX_ROUTE_PROVIDER_RE.fullmatch(name) or rh.direct_pinned_face(name, _DIALS.get(name)))
+    return bool(rh.takes_aux_route_id(name) or rh.direct_pinned_face(name, _DIALS.get(name)))
 
 
 def _eligibility_session_key(name):
@@ -365,10 +379,12 @@ def _checks():
         "fallback_policy.relay_conn_without_evidence": _conn_failure_unproven,
         "fallback_events.quota_seat_on_relay": _quota_seat_on_relay,
         "fallback_wiring.eligibility_session_key": _eligibility_session_key,
-        "chat_completion_helpers.POOLED_PROVIDERS": lambda n: n in cch._POOLED_PROVIDERS,
+        "chat_completion_helpers.POOLED_PROVIDERS": lambda n: "seat_attribution" in cch.pool_capabilities(n),
         "chat_completion_helpers.served_by_seat": lambda n: _served_by(n, "sub-vps-7"),
         "chat_completion_helpers.served_by_credit_key": lambda n: _served_by(n, "credit:sub-vps-7"),
         "relay_headers.headers_sent": _headers_sent,
+        "relay_headers.headers_on_relay[bridge_background_lane on]": lambda n: _headers_on_relay(n, bridge_lane=True),
+        "relay_headers.headers_on_relay[bridge_background_lane off]": lambda n: _headers_on_relay(n, bridge_lane=False),
         "relay_headers.first_request_pin": _first_request_pin,
         "relay_headers.fork_seat_lane": rh.fork_seat_lane,
         "relay_headers.pooled_capability_face": rh.pooled_capability_face,
@@ -377,7 +393,7 @@ def _checks():
         "relay_headers.aux_route_offered": _aux_route_offered,
         "relay_headers.receipt_relay_class": lambda n: rh.receipt_relay_class(n, _DIALS.get(n)),
         "request_body_budget.CLAUDE_ANTHROPIC_RELAY_RE":
-            lambda n: bool(rbb._CLAUDE_ANTHROPIC_RELAY_RE.fullmatch(n)),
+            lambda n: "anthropic_body_cap" in rbb.lane_capabilities(n),
         "usage_pricing.is_notional_anthropic_provider": up.is_notional_anthropic_provider,
         "usage_pricing.custom_lane": lambda n: up._resolve_notional_custom_lane(f"custom:{n}"),
         "model_policy.is_sub_pin_route": lambda n: mp.is_sub_pin_route(None, n),

@@ -1994,7 +1994,8 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         The initial (full-state) sync also seeds the DM cache and dispatches so the OlmMachine sees
         to-device key shares queued while offline. The restart checkpoint advances only past
         batches whose events were all handed off."""
-        self.read_intake(self.note_sync, sync_data)
+        # Without ``since`` the answer is a snapshot too: the loop's first one after a failed initial sync.
+        self.read_intake(self.note_sync, sync_data, initial or self._needs_initial_sync or since is None)
         initial, self._needs_initial_sync = initial or self._needs_initial_sync, False
         self._last_sync_ts = time.time()
         rooms_join = sync_data.get("rooms", {}).get("join", {})

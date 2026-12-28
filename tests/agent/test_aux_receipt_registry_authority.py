@@ -1,6 +1,6 @@
 """t_0f6922db: aux route receipts on claude-alr, and direct pinned-face correlation.
 
-* claude-alr aux calls were never offered the harness id (``_AUX_ROUTE_PROVIDER_RE``), so
+* claude-alr aux calls were never offered the harness id (``takes_aux_route_id``), so
   ``_AuxRoute.id_for`` dropped the relay's OWN ``x-pool-route-id`` (4692 rows, route NULL).
   Fix: a relay-minted id wins for a provider we did not offer to, but only when the request
   went to the relay origin that provider's REGISTRY entry dials (never by name). The outgoing
@@ -22,6 +22,7 @@ import pytest
 
 from agent import auxiliary_client as ac
 from agent import chat_completion_helpers as cch
+from agent import lane_facts
 from agent.fork_ext import relay_headers as rh
 
 RELAY_RID = "0123456789abcdef0123456789abcdef"
@@ -68,7 +69,7 @@ def env(monkeypatch):
     rogue, rogue_url, rogue_seen = _server(FORGED_RID, "sub-vps-9")
     box, box_url, box_seen = _server()   # a direct seat box: no relay headers
     registry = {name: relay_url + "/anthropic" for name in
-                rh._POOL_AFFINITY_PROVIDERS | rh._POOL_CAPABILITY_PROVIDERS | rh._POOL_LANE_PROVIDERS}
+                lane_facts.WITHOUT_A_TABLE}
     registry.update({
         "claude-alx-3": relay_url + "/anthropic",     # relay pin (x-hermes-pin-sub)
         "claude-dtlx-4": relay_url + "/v1",
