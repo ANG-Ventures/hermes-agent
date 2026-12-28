@@ -42,6 +42,7 @@ from hermes_cli.home_data_layout import (
     SECRET_CACHE_FILES, external_lands_on_proxy_token, is_proxy_token_path, profile_root_entry)
 from hermes_cli.sizefmt import format_bytes as _format_size
 
+from hermes_cli.backup_board_pair import archives_last, half_pair, refuse_archive_alone
 from hermes_cli.backup_restore import (
     ExternalPlan, external_restore_roots, left_out_record, print_left_out,
     _count_cron_jobs,
@@ -52,7 +53,7 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file, _snapshot_epochs_restorable, seal_session_unit, is_session_file, quick_snapshot_entries,
+    _contained, _is_store_file, _snapshot_epochs_restorable, seal_session_unit, is_session_file, quick_snapshot_entries,
     restore_session_files, session_files_restorable,
     _print_replaced_data_warnings,
     _restore_auth_json,
@@ -721,7 +722,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
         # No walk may follow a junction.
         dirnames[:] = prune_backup_staging(
             Path(dirpath), [name for name in kept if not _is_link_path(Path(dirpath) / name)])
-        for fname in filenames:
+        for fname in archives_last(filenames):
             rel = rel_dir / fname
             fpath = hermes_root / rel
             # zipfile.write() follows file symlinks, so skip links before any archive write can
@@ -1558,8 +1559,8 @@ def _import_members_exclusive(
     ``kanban_shrunk`` is the same for a Kanban board with fewer tasks or events (#137157).
     """
     errors = []
-    restored = 0
-    restored_external = 0
+    published: set[Path] = set()
+    restored = restored_external = 0
     skipped_runtime: list[str] = []
     db_shrunk: _ShrunkDbs = []
     kanban_shrunk: _ShrunkDbs = []
@@ -1571,7 +1572,7 @@ def _import_members_exclusive(
     new_file_mode = _default_new_file_mode()
     live_here = set(unchecked_records) | _records_of_live_profiles(members, prefix, hermes_root)  # pre-flight's stay skipped
 
-    for member in members:
+    for member in archives_last(members):
         # ``_external/`` provider state restores home-relative (e.g. ~/.honcho/config.json), NOT under HERMES_HOME.
         if member.startswith(_EXTERNAL_PREFIX):
             if not member[len(_EXTERNAL_PREFIX):]:
@@ -1621,6 +1622,7 @@ def _import_members_exclusive(
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.suffix == ".db":
+                refuse_archive_alone(target, published)
                 # Count before the write: afterwards the rows this import
                 # drops are gone and there is nothing left to compare.
                 before = _count_session_rows(target)
@@ -1632,6 +1634,7 @@ def _import_members_exclusive(
                     db_shrunk.append((rel, before, after))
                 if kanban_before and after and (after[0] < kanban_before[0] or after[1] < kanban_before[1]):
                     kanban_shrunk.append((rel, kanban_before, after))
+                published.add(target)
             elif keep_host is None or not keep_host.publish(zf, member, parts, target, new_file_mode):
                 _extract_member_atomically(zf, member, target, new_file_mode)
             if keep_host is not None:
@@ -2058,7 +2061,7 @@ def _create_quick_snapshot_locked(
             # Walk the directory and record each file individually in the
             # manifest so restore can treat them uniformly.  Empty dirs are
             # skipped (nothing to snapshot).
-            for sub in src.rglob("*"):
+            for sub in archives_last(src.rglob("*")):
                 if not sub.is_file():
                     continue
                 sub_rel = sub.relative_to(home).as_posix()
@@ -2207,15 +2210,6 @@ def list_quick_snapshots(
     return results
 
 
-def _contained(path: Path, root: Path) -> bool:
-    """True when *path* resolves (links followed) inside *root*."""
-    try:
-        path.resolve().relative_to(root.resolve())
-    except ValueError:
-        return False
-    return True
-
-
 def _snapshot_cron_db_failed(meta: Any) -> bool:
     """True when the snapshot's runtime db was present but NOT captured (failed or skipped), as
     opposed to a json-only snapshot taken before #2287 (Prism 72fe227c70de)."""
@@ -2319,7 +2313,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
         if not (_snapshot_epochs_restorable(files, _entry_paths) and session_files_restorable(meta, _entry_paths, home)):
             return False
 
-        restored = 0
+        restored, boards = 0, set()
         auth_restore_failed = state_restored = False
         if _CRON_JOBS_REL in files or _CRON_RUNTIME_REL in files:
             # I4 (t_82c613d9): the pair is restored as ONE unit under the cron store lock. A snapshot
@@ -2339,7 +2333,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                                                    root=snap_dir))
             except (store_pair.PairRefused, OSError, RuntimeError) as exc:
                 logger.error("Failed to restore the cron store pair from %s: %s", snapshot_id, exc)
-        for rel in files:
+        for rel in archives_last(files):
             if rel in (_CRON_JOBS_REL, _CRON_RUNTIME_REL) or is_session_file(rel):
                 continue  # session files: after state.db, below
             entry = _entry_paths(rel)
@@ -2355,9 +2349,12 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                     auth_restore_failed = True
                 continue
 
+            if half_pair(rel, src, dst, boards):
+                continue
             dst.parent.mkdir(parents=True, exist_ok=True)
             if _restore_snapshot_entry(rel, src, dst):
                 restored += 1
+                boards.add(dst)
                 state_restored = state_restored or rel == "state.db"
             elif rel == "auth.json":
                 auth_restore_failed = True

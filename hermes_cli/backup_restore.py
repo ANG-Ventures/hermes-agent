@@ -57,6 +57,15 @@ def _is_store_file(path: Path) -> bool:
     return path.name in _STORE_FILE_NAMES or path.resolve().name in _STORE_FILE_NAMES
 
 
+def _contained(path: Path, root: Path) -> bool:
+    """True when *path* resolves (links followed) inside *root*."""
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return True
+
+
 def _foreign_db_holder_pids(db_path: Path) -> Optional[list[int]]:
     """PIDs of OTHER processes holding *db_path* or its WAL/SHM open.
 

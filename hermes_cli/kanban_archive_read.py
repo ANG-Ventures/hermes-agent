@@ -136,11 +136,9 @@ def full_body(conn: sqlite3.Connection, task_id: str, body: str | None) -> str |
             row = arch.execute(f"SELECT CAST(body AS BLOB), stub FROM {BODIES} WHERE task_id = ?", (task_id,)).fetchone()
         finally:
             arch.close()
-        if row is not None and row[1] != body:
-            return body   # edited since by a writer that did not restore it first
         if row is None or hashlib.sha256(row[0]).hexdigest() != held[0]:
             raise ArchiveUnreadable(f"{ARCHIVE_NAME} does not hold its exact text")
-        return row[0].decode("utf-8")
+        return row[0].decode("utf-8") if row[1] == body else body   # else edited since, by a writer that did not restore it
     except (ArchiveUnreadable, sqlite3.Error) as exc:
         return f"{body}\n[archived body unreadable: {exc}]"
 

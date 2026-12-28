@@ -224,15 +224,16 @@ def _install(conn: sqlite3.Connection, columns: list[str], only: Iterable[str] =
 
 def _edited(conn: sqlite3.Connection, card: str) -> bool:
     """Has the short body been replaced since? A raw writer can do that on a board that has no trigger of this module.
-    An archive that does not answer is no yes: the restore then refuses."""
+    An archive that does not answer, or holds another body than the board says, is no yes: the restore then refuses."""
     path = Path(next(r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main")).with_name(ARCHIVE_NAME)
     try:
         with _archive(path) as arch:
-            row = arch.execute(f"SELECT stub FROM {BODIES} WHERE task_id = ?", (card,)).fetchone()
+            row = arch.execute(f"SELECT stub, CAST(body AS BLOB) FROM {BODIES} WHERE task_id = ?", (card,)).fetchone()
     except (TextArchiveRefused, sqlite3.Error):
         return False
-    return row is not None and conn.execute("SELECT 1 FROM tasks WHERE id = ? AND body IS NOT ?",
-                                            (card, row[0])).fetchone() is not None
+    return row is not None and conn.execute(
+        f"SELECT 1 FROM tasks t JOIN {TABLE} a ON a.task_id = t.id WHERE t.id = ? AND t.body IS NOT ? AND a.body_sha256 = ?",
+        (card, row[0], digest(row[1]))).fetchone() is not None
 
 
 def restore(conn: sqlite3.Connection, cards: Optional[Iterable[str]] = None) -> list[str]:
@@ -404,12 +405,44 @@ def _damaged(arch: sqlite3.Connection, before: dict[str, tuple]) -> set[str]:
             or _comments_digest(_archived_comments(arch, ids)) != comments}
 
 
+def _marked(conn: sqlite3.Connection, ids: Optional[list[str]] = None) -> dict[str, tuple]:
+    """``{card: (body_sha256, comment ids, comments_sha256)}`` as the board says it is archived; ``ids`` None: every card."""
+    if not _has(conn, TABLE):
+        return {}
+    where, params = ("", ()) if ids is None else (" WHERE task_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
+    return {r[0]: (r[1], json.loads(r[2]), r[3]) for r in conn.execute(
+        f"SELECT task_id, body_sha256, comments, comments_sha256 FROM {TABLE}{where}", params)}
+
+
+def unheld(board: Path, archive: Optional[Path]) -> int:
+    """How many cards of the board file have archived text that ``archive`` does not hold exactly."""
+    with contextlib.closing(connect_tracked(f"{board.resolve().as_uri()}?mode=ro", tracking_path=board.resolve(), uri=True)) as conn:
+        marked = _marked(conn)
+    if not marked or archive is None:
+        return len(marked)
+    try:
+        with _archive(archive) as arch:
+            return len(_damaged(arch, marked))
+    except (TextArchiveRefused, sqlite3.Error):
+        return len(marked)
+
+
+def _id_taken(conn: sqlite3.Connection, arch: sqlite3.Connection, ids: list[str]) -> set[str]:
+    """The cards of ``ids`` with a comment whose id the archive has for another one: a copy would replace the only text of
+    that one. A copy of the card's own that the board does not count on is of an interrupted run, and is replaced."""
+    if not _has(arch, "task_comments"):
+        return set()
+    rows = _dicts(conn, "SELECT * FROM task_comments WHERE task_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
+    kept, marked = {row["id"]: row for row in _archived_comments(arch, [row["id"] for row in rows])}, _marked(conn, ids)
+    return {row["task_id"] for row in rows if (old := kept.get(row["id"])) is not None and (
+        old["task_id"] != row["task_id"] or (row["id"] in marked.get(row["task_id"], (None, ()))[1]
+                                             and _comments_digest([old]) != _comments_digest([row])))}
+
+
 def _take(conn: sqlite3.Connection, arch: sqlite3.Connection, ids: list[str], stubs: dict[str, dict],
           columns: list[str], now: int) -> dict[str, int]:
     """Inside the board's write transaction: drop what the archive holds exactly, and write the restore row."""
-    before = {} if not _has(conn, TABLE) else {r[0]: (r[1], json.loads(r[2]), r[3]) for r in conn.execute(
-        f"SELECT task_id, body_sha256, comments, comments_sha256 FROM {TABLE} WHERE task_id IN (SELECT value FROM json_each(?))",
-        (json.dumps(ids),))}
+    before = _marked(conn, ids)
     damaged = _damaged(arch, before)
     comments, bodies = _read(conn, [card for card in ids if card not in damaged], stubs)
     stored = {row["id"]: row for row in _archived_comments(arch, [row["id"] for row in comments])}
@@ -457,19 +490,23 @@ def run(conn: sqlite3.Connection, *, comments_below: int, stubs: dict[str, dict]
     todo = eligible(conn, cut=cut, comments_below=comments_below)
     commented = {r[0] for r in conn.execute("SELECT DISTINCT task_id FROM task_comments")}
     todo, found = [card for card in todo if card in commented or card in stubs], len(todo)   # the rest was moved before
-    total = {"eligible": found, "cards": 0, "comments": 0, "bodies": 0, "body_bytes": 0, "skipped": 0, "damaged": 0}
+    total = {"eligible": found, "cards": 0, "comments": 0, "bodies": 0, "body_bytes": 0, "skipped": 0, "damaged": 0,
+             "id_taken": 0}
     path = Path(lo.board_path(conn)).with_name(ARCHIVE_NAME)
     with _archive(path, write=True) as arch:
         for i in range(0, len(todo), batch):
             ids = todo[i:i + batch]
             with lo.board_sync_lock(conn):   # no sync or claim decides its scope while this one does
                 _certified(conn)
+                taken = _id_taken(conn, arch, ids)
+                ids = [card for card in ids if card not in taken]
                 comments, bodies = _read(conn, ids, stubs)
                 _store(arch, columns, comments, bodies, now)
                 with kb.write_txn(conn):
                     still = eligible(conn, cut=cut, comments_below=comments_below, ids=ids)
                     done = _take(conn, arch, still, stubs, columns, now)
             total["skipped"] += len(ids) - len(still)
+            total["id_taken"] += len(taken)
             for key, n in done.items():
                 total[key] += n
     return total

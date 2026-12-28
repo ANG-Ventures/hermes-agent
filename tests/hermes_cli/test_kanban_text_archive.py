@@ -3,16 +3,19 @@ hold to ``kanban-archive.db``, and any write that needs them again puts them bac
 provider only."""
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
+import shutil
 import sqlite3
 import sys
 import time
+import zipfile
 
 import pytest
 
-from hermes_cli import kanban_archive_read as kar, kanban_db as kb, kanban_linear_checkpoint as cp
-from hermes_cli import kanban_linear_out as lo, kanban_text_archive as ta
+from hermes_cli import backup, kanban_archive_read as kar, kanban_db as kb, kanban_linear_checkpoint as cp
+from hermes_cli import kanban_linear_out as lo, kanban_text_archive as ta, kanban_transfer as kt
 from hermes_cli.kanban_status_move import _set_status_direct
 from tests.hermes_cli.test_kanban_linear_split_index import _board, _cold
 from tests.hermes_cli.test_kanban_linear_w5 import cli
@@ -414,6 +417,40 @@ def test_a_second_pass_does_not_sign_a_damaged_copy(fake):
     assert _all("SELECT body FROM task_comments WHERE task_id = ?", OLD) == [("late",)]
 
 
+@pytest.mark.parametrize("card", [LONE, OLD])
+def test_a_reused_comment_id_never_replaces_the_archived_comment(fake, card):
+    before = _text()
+    first = _all("SELECT MIN(id) FROM task_comments WHERE task_id = ?", OLD)[0][0]
+    _run()
+    cli("text-archive", "restore", LONE)
+    with _conn() as conn, kb.write_txn(conn):
+        conn.execute("INSERT INTO task_comments (id, task_id, author, body, created_at) VALUES (?, ?, 'b', 'x', ?)", (first, card, AGO))
+    got = _run()
+    assert got["id_taken"] == 1 and _all("SELECT body FROM task_comments WHERE id = ?", first) == [("x",)]
+    with _conn() as conn, kb.write_txn(conn):
+        conn.execute("DELETE FROM task_comments WHERE id = ?", (first,))
+    cli("text-archive", "restore", "--all")
+    assert _text() == before
+
+
+def test_an_older_archive_file_does_not_end_the_restore_of_a_newer_body(fake):
+    path, older = kb.kanban_db_path().with_name(kar.ARCHIVE_NAME), kb.kanban_db_path().with_name("older.db")
+    _run()
+    shutil.copy(path, older)
+    with _conn() as conn:
+        assert kb.edit_task(conn, OLD, body=BODY + "second")
+    _run(stubs={OLD: _short(BODY + "second", head="Second.")})
+    newer = path.read_bytes()
+    shutil.copy(older, path)
+    with _conn() as conn:
+        assert "[archived body unreadable:" in kb.get_task(conn, OLD).body
+    out = cli("text-archive", "restore", OLD)
+    assert out["exit"] == 2 and "exact body" in out["stderr"] and OLD in _held()
+    path.write_bytes(newer)
+    assert cli("text-archive", "restore", OLD)["exit"] == 0
+    assert _all("SELECT body FROM tasks WHERE id = ?", OLD) == [(BODY + "second",)]
+
+
 def test_a_restore_onto_a_used_comment_id_changes_nothing(fake):
     first = _all("SELECT MIN(id) FROM task_comments WHERE task_id = ?", OLD)[0][0]
     _run()
@@ -464,9 +501,77 @@ def test_a_restore_keeps_a_body_written_since(plain):
     assert _all("SELECT body FROM tasks WHERE id = ?", LONE) == [(STUBS[LONE]["stub"] + " and more",)]
 
 
-def test_a_quick_snapshot_takes_the_archive_after_its_board():
-    from hermes_cli.backup import _QUICK_STATE_FILES as files
-    assert files.index(kar.ARCHIVE_NAME) > files.index("kanban.db")
+def test_a_board_with_archived_text_is_not_exported_or_imported(plain, tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match=r"the text of 2 card\(s\).*--board default text-archive restore --all"):
+        kt.export_board("default", str(out / "a"))
+    assert not list(out.iterdir())
+    with monkeypatch.context() as m:   # an export by a runtime that did not ask
+        m.setattr(kt, "_refuse_archived_text", lambda *_a: None)
+        old = kt.export_board("default", str(out / "old"))["archive"]
+    with pytest.raises(ValueError, match="export again"):
+        kt.import_board(old, "copy")
+    assert not kb.board_exists("copy")
+    cli("text-archive", "restore", "--all")
+    kt.import_board(kt.export_board("default", str(out / "b"))["archive"], "copy")
+    with contextlib.closing(kb.connect(board="copy")) as conn:
+        assert kb.get_task(conn, OLD).body == BODY
+
+
+def _move_body(card):
+    """As the retention job does, on the plain board."""
+    stub, db = STUBS[card], kb.kanban_db_path()
+    with contextlib.closing(sqlite3.connect(db.with_name(kar.ARCHIVE_NAME))) as arch, arch:
+        arch.execute("INSERT OR REPLACE INTO task_bodies VALUES (?, ?, ?, ?, 1)", (card, BODY, stub["sha256"], stub["stub"]))
+    with contextlib.closing(sqlite3.connect(db)) as raw, raw:
+        raw.execute("UPDATE tasks SET body = ? WHERE id = ?", (stub["stub"], card))
+        raw.execute(f"INSERT INTO {ta.TABLE} VALUES (?, ?, '[]', '', 1)", (card, stub["sha256"]))
+
+
+def _whole(*cards):
+    with _conn() as conn:
+        return all(kb.get_task(conn, card).body == BODY for card in cards)
+
+
+def test_a_snapshot_without_the_board_leaves_the_archive_here(plain, tmp_path, capsys):
+    db = kb.kanban_db_path()
+    limit = db.with_name(kar.ARCHIVE_NAME).stat().st_size
+    assert db.stat().st_size > limit
+    snap = backup.create_quick_snapshot(hermes_home=tmp_path, max_file_size=limit)
+    _move_body(FRESH)
+    backup.restore_quick_snapshot(snap, hermes_home=tmp_path)
+    assert "kanban-archive.db was NOT restored: its board" in capsys.readouterr().out and _whole(OLD, LONE, FRESH)
+
+
+def test_a_snapshot_of_both_comes_back_as_a_pair_and_a_board_without_its_text_does_not(plain, tmp_path, capsys):
+    snap = backup.create_quick_snapshot(hermes_home=tmp_path)
+    files = list(json.loads((tmp_path / "state-snapshots" / snap / "manifest.json").read_text())["files"])
+    assert files.index("kanban.db") < files.index(kar.ARCHIVE_NAME)
+    _move_body(FRESH)
+    assert backup.restore_quick_snapshot(snap, hermes_home=tmp_path)
+    assert _held() == [OLD, LONE] and _whole(OLD, LONE, FRESH)
+    cli("text-archive", "restore", "--all")
+    with contextlib.closing(sqlite3.connect(tmp_path / "state-snapshots" / snap / kar.ARCHIVE_NAME)) as arch, arch:
+        arch.execute("UPDATE task_bodies SET body = 'other' WHERE task_id = ?", (OLD,))
+    capsys.readouterr()
+    backup.restore_quick_snapshot(snap, hermes_home=tmp_path)
+    said = capsys.readouterr().out
+    assert "kanban.db was NOT restored" in said and "text of 1 of its card(s)" in said
+    assert {r[2] for r in _text()[0]} == {BODY}
+
+
+@pytest.mark.parametrize("board", [True, False])
+def test_an_import_takes_the_archive_only_with_its_board(plain, tmp_path, monkeypatch, board, capsys):
+    monkeypatch.setattr(backup, "_revive_gateway_after_import", lambda _root: None)
+    zip_path = tmp_path.parent / f"{tmp_path.name}.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("config.yaml", "{}\n")
+        for name in (kar.ARCHIVE_NAME, "kanban.db") if board else (kar.ARCHIVE_NAME,):
+            zf.write(tmp_path / name, name)
+    _move_body(FRESH)
+    assert backup.run_import(argparse.Namespace(zipfile=str(zip_path), force=True)) == (None if board else 1)
+    assert ("its board was not restored with it" in capsys.readouterr().out) is not board
+    assert _whole(OLD, LONE, FRESH) and _held() == ([OLD, LONE] if board else [OLD, LONE, FRESH])
 
 
 # --- recovery -----------------------------------------------------------------------------------------------------------

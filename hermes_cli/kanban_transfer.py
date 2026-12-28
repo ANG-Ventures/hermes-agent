@@ -133,6 +133,16 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
                 (ob.claimed_s + cl, ob.unclaimed_s + un, ob.lease_expiries + int(expired), now, ob.id),
             )
 
+
+def _refuse_archived_text(db: Path, fix: str) -> None:
+    """Text moved to ``kanban-archive.db`` is in no export: a board that has any does not travel (t_881a366b)."""
+    from hermes_cli.kanban_text_archive import unheld
+
+    if cards := unheld(db, None):
+        raise ValueError(f"the text of {cards} card(s) of this board is in kanban-archive.db, which an export does not "
+                         f"carry: {fix}")
+
+
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -167,6 +177,7 @@ def export_board(
         staged.mkdir(parents=True)
 
         _snapshot_db(db_path, staged / "kanban.db")
+        _refuse_archived_text(staged / "kanban.db", f"run `hermes kanban --board {slug} text-archive restore --all` first")
         # The snapshot is a private file with no other writers, so plain
         # commit/close is enough — no need for the board DB's WAL dance.
         with contextlib.closing(sqlite3.connect(str(staged / "kanban.db"))) as snapshot:
@@ -413,6 +424,7 @@ def import_board(
         staged_db = extracted / "kanban.db"
         if not staged_db.is_file():
             raise ValueError("archive is missing kanban.db")
+        _refuse_archived_text(staged_db, "restore it on the board it came from, then export again")
         # Before the database is published under any slug (Prism 5287aa206aa9).
         kb.scrub_archive_cron_receipts(staged_db)
         source_board_id = krs.archived_board_id(staged_db)
