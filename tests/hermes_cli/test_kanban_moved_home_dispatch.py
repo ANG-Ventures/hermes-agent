@@ -45,8 +45,9 @@ def moved(first_home, monkeypatch):
     return first_home
 
 
-def _tick(conn, **kw):
-    """One tick; returns (result, [(card, the pool host it was placed on, whether its loop runs there)])."""
+def _tick(conn, states=None, **kw):
+    """One tick; returns (result, [(card, the pool host it was placed on, whether its loop runs there)]). ``states``:
+    what each origin's workspace holds (``kanban_continuation.origin_route``)."""
     spawned = []
 
     def spawn(task, workspace, *, board=None, placement=None):
@@ -56,6 +57,8 @@ def _tick(conn, **kw):
 
     plan = _plan()
     plan.default_remote = True
+    if states is not None:
+        plan.continuation_states = states
     res = kbd.dispatch_once(conn, spawn_fn=spawn, spillover=plan, reconcile_orphans=False, **{"max_spawn": 64, **kw})
     return res, spawned
 
@@ -131,6 +134,20 @@ def test_a_review_whose_loop_would_run_on_the_moved_home_holds_no_budget_for_its
         res, spawned = _tick(conn, max_spawn=1)
         assert [t for t, _host, _stub in spawned] == [hosted]
         assert res.placement_waits[review].startswith("board_home_not_studio (its agent loop would run here; ")
+
+
+def test_a_review_whose_open_origin_lost_its_files_holds_no_budget_on_the_moved_home(moved, monkeypatch):
+    """Prism 0d9c9dec0f9c. The launch sends a review whose origin's workspace is empty on as a start on this
+    computer; the reservation before it asks the same question, not the origin the card still names."""
+    monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {"placement": {"continuation": "enforce"}})
+    with kb.connect_closing() as conn:
+        review = kb.create_task(conn, title="r", assignee="alpha", body=HOSTED, priority=9)
+        _set(conn, review, status="review", origin_host="ace-ai")
+        path = conn.execute("SELECT workspace_path FROM tasks WHERE id = ?", (review,)).fetchone()[0]
+        hosted = kb.create_task(conn, title="h", assignee="alpha", body=HOSTED)
+        res, spawned = _tick(conn, {("ace-ai", path): "empty"}, max_spawn=1)    # the review outranks the card
+        assert [t for t, _host, _stub in spawned] == [hosted], res.placement_waits
+        assert res.placement_waits[review].startswith("board_home_not_studio (a review run starts on the board's home; ")
 
 
 @pytest.mark.parametrize("bound_by", ["origin", "resume pin"])

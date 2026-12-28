@@ -522,6 +522,18 @@ def local_wait(cache: dict) -> Optional[str]:
     return guest_wait("a review run starts on the board's home") or other_hold(cache)
 
 
+def origin_bound(conn: sqlite3.Connection, row: Any, plan: Any, caps: Any) -> bool:
+    """Whether the launch binds this review to its origin host: origins are enforced, and ``origin_route`` does not
+    send it on as a start on this host (its origin's workspace is empty). What the launch asks, without its writes: a
+    review that will start here is judged by :func:`local_wait` before the reservations, not by its origin's door."""
+    from hermes_cli import kanban_continuation, kanban_db_dispatch
+    config = kanban_db_dispatch._root_kanban_cfg()
+    if not row["origin_host"] or kanban_continuation.mode(config) != "enforce":
+        return False
+    return plan is None or kanban_continuation.origin_route(
+        conn, row, plan.config, config=config, states=plan.continuation_states, caps=caps, dry_run=True) is not None
+
+
 def local_full(budget: Optional[int], spawned: int) -> bool:
     """Whether the review loop ends at a row that would start here: this host's allowance for the tick is used. Not
     on a home the board moved to, where the allowance is always 0: there each such row waits with :func:`local_wait`
