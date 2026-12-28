@@ -725,7 +725,7 @@ def _decision_sites() -> set:
 
     fn = ast.parse(textwrap.dedent(inspect.getsource(kbd._dispatch_once_locked))).body[0]
     loop = next(n for n in ast.walk(fn) if isinstance(n, ast.For)
-                and ast.unparse(n.iter) == "enumerate(ready_rows)")
+                and ast.unparse(n.iter) == "_turns")
     parents = {c: p for p in ast.walk(fn) for c in ast.iter_child_nodes(p)}
 
     def owner(n):
@@ -779,6 +779,7 @@ NOT_A_CARD_REFUSAL = {
     "continue: route_first": "budget spent by EARLIER ready rows; admit routes one row",
     "rows: sorted": "orders the rows; admit has one",
     "rows: bool": "the placement-record gate snapshot",
+    "rows: ReadyTurns": "a tick's turns without the lock; admit holds it throughout, so its one row settles unasked",
     "rows: _capabilities_unplanned": "dry-run preview only",
     "rows: studio_affinity_unplanned": "dry-run preview only",
     "fail: except (TypeError, ValueError) (try: inspect.signature)": "spawn_fn signature back-compat",
@@ -1342,7 +1343,7 @@ def _site_triggers():
         "continue: guard_reason is not None": respawn_guard,
         "continue: deferred": provider_admission,
         "continue: _kb._card_skills_refused(conn, row['id'], row_assignee, result, dry_run=dry_run)": card_skills,
-        "continue: _kb._workspace_admission_refused(conn, row['id'], result, board=board, dry_run=dry_run)":
+        "continue: _ws_refused or (not _turns.settle(row))":
             workspace_admission,
         "continue: _forced is not None": forced_host,
         "continue: _start_held is not None": start_line,

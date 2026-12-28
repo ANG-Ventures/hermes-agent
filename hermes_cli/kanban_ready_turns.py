@@ -5,7 +5,7 @@ needs the lock. Booking a host slot and claiming the card do. So a turn reads :f
 :meth:`ReadyTurns.settle` takes the lock and asks whether what it read still stands. A card is never started on facts that moved:
 
 * it is no longer ready, or somebody claimed it: its turn is over;
-* a column its route was chosen from moved (body, skills, workspace, origin, priority ...): the next tick routes it again;
+* a column its route was chosen from moved (body, skills, origin, priority ...): the next tick routes it again;
 * anything else moved, or another run started on this board (an admit, a second dispatcher: the caps, the PR owner and
   the file overlap were judged without it), or this tick's budget shrank: the same card has its turn again at once, and
   that one is decided with the lock held from start to claim.
@@ -23,10 +23,15 @@ _log = logging.getLogger(__name__)
 
 _FACTS_SQL = (
     "SELECT t.*, (SELECT MAX(id) FROM task_runs) AS _board_run, "
-    # The dispatcher's own comments are what this turn itself may have written.
-    "(SELECT MAX(id) FROM task_comments WHERE task_id = t.id AND author != 'dispatcher') AS _comment "
+    # The dispatcher's own comments: this turn itself may have written them.
+    "(SELECT MAX(id) FROM task_comments WHERE task_id = t.id "
+    "AND author NOT IN ('dispatcher', 'kanban-dispatcher')) AS _comment "
     "FROM tasks t WHERE t.id = ?"
 )
+
+# Routed columns a gate of the turn itself may write: the default assignee, and a reaped or handed-over workspace it makes
+# good. They cost a second turn, which starts the card in this tick as before.
+_OWN_WRITES = frozenset({"assignee", "workspace_kind", "workspace_path", "branch_name"})
 
 
 def card_facts(conn: sqlite3.Connection, task_id: str) -> Optional[dict[str, Any]]:
@@ -66,8 +71,7 @@ class ReadyTurns:
         if now is None or now["status"] != "ready" or now["claim_lock"] is not None:
             _log.info("kanban dispatch: %s left ready while it was decided; not started", row["id"])
             return False
-        # ``assignee`` is not a route column: the default assignee is written during the turn, and the claim checks it.
-        if any(now[k] != row[k] for k in row.keys() if k != "assignee"):
+        if any(now[k] != row[k] for k in row.keys() if k not in _OWN_WRITES):
             _log.info("kanban dispatch: %s was edited after it was routed; the next tick routes it again", row["id"])
             return False
         if (now, self._budget()) != self._read:
