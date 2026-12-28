@@ -349,10 +349,11 @@ to the message before. An agent that does not open the page misses the answer. W
 
 - the turn's document block and the `docs` key of `memory_search` carry the passage gbrain matched (`text`), best hit
   first, until `text_chars` characters are spent over all hits together. A passage that does not fit ends in `[cut]`;
-  later hits stay names only;
+  later hits stay names only. With under 200 characters left a passage goes in whole or not at all;
 - with `prefetch_on_current_turn: true` the documents are searched for this turn's own message, beside the memory
   search and inside the same `prefetch_wait_s`. Not done by then: no document block, and one
-  `gbrain.turn_docs outcome=timeout` line. Nothing is searched after the turn. A message that starts like an order
+  `gbrain.turn_docs outcome=timeout` line. With a wait under 0.2 s no documents are searched. If the session id changes
+  before the turn reads them, the documents are dropped. Nothing is searched after the turn. A message that starts like an order
   ("fix ...", "send ...") still searches no documents.
 
 `private_slug_prefixes` applies first, so a hidden page gives no text either. The text goes to the model provider and stays

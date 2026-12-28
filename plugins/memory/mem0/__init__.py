@@ -2284,8 +2284,8 @@ class Mem0MemoryProvider(MemoryProvider):
                     self._log_turn_wait(handle, "ok", waited, f" late={handle.late}" if handle.late else "")
         mem0_block = f"## Mem0 Memory\n{mem0_text}" if mem0_text else ""
         if handle.docs is not None:
-            return gbrain_recall.join_blocks(
-                mem0_block, handle.docs.block(handle.deadline) if handle.query == query else "")
+            own = handle.query == query and handle.session_id and session_id == handle.session_id
+            return gbrain_recall.join_blocks(mem0_block, handle.docs.block(handle.deadline) if own else "")
         docs_block = ""
         if handle.session_id:
             with self._prefetch_lock:

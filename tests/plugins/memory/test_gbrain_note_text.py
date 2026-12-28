@@ -126,6 +126,14 @@ def test_slow_documents_never_hold_the_turn_past_its_wait(provider):
     assert waited < 5  # the gate holds 10 s; the wait is 0.6 s
 
 
+@pytest.mark.parametrize("consumer", ["s2", "", None])
+def test_note_text_stays_in_the_session_that_searched_it(provider, consumer):
+    p = provider(text_chars=3000)
+    handle = p.on_turn_start(1, KETTLE_Q, session_id="s1")
+    out = p.prefetch(KETTLE_Q, session_id=consumer, turn_handle=handle)
+    assert "a saved memory" in out and "Local Docs" not in out
+
+
 def test_an_instruction_to_act_starts_no_document_search(provider):
     p = provider(text_chars=3000)
     assert "Local Docs" not in _turn(p, "fix the tea kettle") and p.asked == []
