@@ -1302,12 +1302,14 @@ def foldable(records: Records, jobs: Iterable[Any]) -> set:
         records.overrides.keys() | records.local.keys())
 
 
-def fold_records(conn: sqlite3.Connection, ids: Iterable[str]) -> None:
-    """jobs.json now shows *ids* (``foldable``, read under the same jobs lock): drop their overrides and local
-    definitions. Retirements stay, with what a clear needs to bring the job back."""
+def fold_records(conn: sqlite3.Connection, ids: Iterable[str], records: Records) -> None:
+    """jobs.json now shows *ids* (``foldable`` of *records*, read under the same jobs lock): drop their overrides
+    and local definitions. Retirements stay, with what a clear needs to bring the job back, and so does a local
+    definition nobody could read: the file does not show it."""
     for jid in ids:
         conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
-        conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
+        if jid in records.local:
+            conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
 
 
 def has_records(conn):

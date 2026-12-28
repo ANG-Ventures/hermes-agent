@@ -2432,8 +2432,9 @@ def _mirror_definitions(ids: Collection[str]) -> dict[str, dict[str, Any]]:
 def _show_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]], records: Optional[_rs.Records],
                   stamp: Any) -> tuple[list[dict[str, Any]], Any]:
     """Write the effective *jobs* to jobs.json when *records* are due (caller holds ``_jobs_lock``); mode ``0``
-    then drops the records the file shows. A retired job leaves *file_jobs* here, so its definition is kept first.
-    Returns load_jobs' jobs and stamp. A section that may not write leaves this to the next locked load."""
+    then drops the records the file shows. A retired job leaves *file_jobs* here, so its definition is kept first
+    (a finished one-shot keeps none, see ``keep_definitions``). Returns load_jobs' jobs and stamp. A section that
+    may not write leaves this to the next locked load."""
     if records is None or not _runtime_write_allowed() or not _destructive_ok():
         return jobs, stamp
     dropped = {str(j["id"]): _rs.strip_runtime(j) for j in file_jobs if str(j.get("id")) in records.standing}
@@ -2450,7 +2451,7 @@ def _show_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]], r
                 _journal_updated({k: v for k, v in local.items() if k != _rs.STALE_KEY}, _rs.strip_runtime(job))
         with _runtime_txn() as conn:
             if _destructive_ok():
-                _rs.fold_records(conn, ids)
+                _rs.fold_records(conn, ids, records)
             _rs.mark_due(conn)
     except OSError as exc:
         store_health.note_unwritable(exc, "cron records not written to jobs.json", "load")

@@ -1202,7 +1202,20 @@ def test_fold_spares_an_unreadable_record(live, monkeypatch):
     assert [r[0] for r in _table(live, "job_override")] == [J]
     before = live.stat()
     cj.load_jobs()
-    assert live.stat() == before, "nothing left to fold: no rewrite"
+    after = live.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns), "nothing left to fold: no rewrite"
+
+
+def test_fold_keeps_a_local_definition_nobody_can_read(live, monkeypatch):
+    """fc94cd4ebee2: the readable override of the same job is folded without it."""
+    cj.pause_job(J, reason="r")
+    with rs.transaction(live.parent) as conn:
+        conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, '{bad', '1')", (J,))
+    _mode(monkeypatch, "0")
+    assert _due(live) == set() and not _file(live)[J]["enabled"] and not _table(live, "job_override")
+    assert [r[0] for r in _table(live, "job_local")] == [J]
+    assert cj.resume_job(J) and _due(live) == {J}
+    assert cj.remove_job(J) and _due(live) == set() and cj.get_job(J) is None
 
 
 @pytest.mark.parametrize("inline", [False, True])
@@ -1459,6 +1472,16 @@ def test_kill_at_the_journal_line_leaves_the_step_to_be_done_again(live, monkeyp
         assert step() is not None
     lines = [json.loads(line)["event"] for line in live.with_name("lifecycle.jsonl").read_text().splitlines()]
     assert lines == ["removed", "created"] and cj.get_job(J)
+
+
+def test_losing_local_text_with_a_lone_surrogate_is_journalled(live, monkeypatch):
+    """fa770bc3d811: without a failed write, no text is lost."""
+    cj.save_jobs([*cj.load_jobs(), _definition(K, prompt="local \ud800 é")])
+    _write(live, _definition(J), _definition(K, prompt="file"))
+    _mode(monkeypatch, "0")
+    assert cj.get_job(K)["prompt"] == "file" and not _table(live, "job_local")
+    lines = [json.loads(line) for line in live.with_name("edits.jsonl").read_text().splitlines()]
+    assert [rec["fields"]["prompt"]["from"] for rec in lines if "prompt" in rec["fields"]] == ["local \ud800 é"]
 
 
 def test_failed_journal_write_never_drops_the_file_version(live, monkeypatch):
