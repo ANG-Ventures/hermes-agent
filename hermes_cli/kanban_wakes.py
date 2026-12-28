@@ -113,10 +113,20 @@ def gateway_op(action, board=None, **args):
     pointer = coordinator.away()
     if pointer is not None:
         return coordinator.at_home("gateway-wakes", pointer, board=board, action=action, **args)
+    if action == "scan":
+        from gateway import kanban_owner_wake as owner
+        state = owner.WakeState(owner.state_path(), snapshot=args["snapshot"])
+        state.row_failures = args["failures"]
+        owner.scan(state, args["now"], owner.default_pr_health() if args["health"] else None)
+        return dict(json.loads(state._serialize()), row_failures=state.row_failures)
     if action == "pending":
         result = []
         for meta in kb.enumerating_each(kb.sweep_boards()):
+            if not kb.kanban_db_path(meta["slug"]).exists():
+                continue
             with db.connect_closing(board=meta["slug"], readonly=True) as conn:
+                if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owed_wakes'").fetchone():
+                    continue
                 for detail, in conn.execute(
                     "SELECT detail FROM owed_wakes WHERE state IN ('deferred','claimed') AND detail IS NOT NULL"
                 ):
@@ -159,7 +169,8 @@ def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=())
         return None
     held = {}
     for row in rows:
-        if not claim(conn, row.id, holder="owner_wake" if action == "owner" else "notifier", boot_id=boot_id, expected_gen=row.gen, lease_s=300):
+        if not claim(conn, row.id, holder="owner_wake" if action == "owner" else "notifier",
+                     boot_id=boot_id, expected_gen=row.gen, lease_s=300):
             raise RuntimeError("wake claim changed")  # roll back the batch
         held[str(row.cause_event_id)] = [row.id, row.gen + 1, row.attempts + 1]
     return held
@@ -176,7 +187,7 @@ def _save_pending(conn, *, row, profile, refs):
 
 
 def _import_pending(conn, *, row, profile):
-    from hermes_cli import conversations
+    from hermes_cli import conversations, kanban_db_notify
 
     sub = row["sub"]
     task = row["task_id"]
@@ -186,7 +197,10 @@ def _import_pending(conn, *, row, profile):
     if not cid and row.get("session_key"):
         cid = conversations.of_key(row["session_key"], profile=row.get("sub_profile") or profile)
     if not cid:
-        return row  # a legacy subscription with no conversation still uses its original route
+        home = conn.execute("SELECT home_conversation_id FROM tasks WHERE id=?", (task,)).fetchone()
+        cid = kanban_db_notify._sub_conversation(sub, conversations.live(), home and home[0])
+    if not cid:
+        return row  # no unambiguous recipient: retain the legacy route rather than lose the turn
     chat = conversations.get(cid)
     if chat and chat.state == "live":
         cid = chat.conversation_id

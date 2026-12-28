@@ -129,6 +129,9 @@ class PendingWakes:
         self.rows: dict[str, dict] = {}
         # True while the in-memory rows differ from disk after a failed write;
         # :func:`tick` retries the write every poll until it lands.
+        import threading
+        self.import_lock = threading.Lock()
+        self.prepared = False
         self.unsaved = False
         self._load()
 
@@ -417,15 +420,22 @@ def read_verified_home_sid(kb: Any, board: Optional[str], owner: str,
 
 def prepare(runner: Any) -> None:
     """Import this profile's legacy mirror before either watcher can claim its events."""
-    from hermes_cli import record_switch, kanban_wakes
+    from hermes_cli import record_switch
     from gateway.kanban_owner_wake import _active_profile
 
     if record_switch.mode("owed_wakes") != "on":
+        state = getattr(runner, "_kanban_pending_wakes", None)
+        if state is not None:
+            state.prepared = False
         return
     state = _state(runner)
-    if getattr(state, "prepared", False):
-        return
-    profile = _active_profile(runner)
+    with state.import_lock:
+        if not state.prepared:
+            _import(state, _active_profile(runner))
+
+
+def _import(state, profile):
+    from hermes_cli import kanban_wakes
     for key, row in list(state.rows.items()):
         if not row.get("wake_refs"):
             state.rows[key] = kanban_wakes.gateway_op("import", row["board"], row=row, profile=profile)
@@ -449,16 +459,24 @@ async def record(runner: Any, **fields: Any) -> dict:
     state = _state(runner)
     key = row_key(fields.get("board"), fields["sub"])
     previous = state.rows.get(key)
+    refs = fields.get("wake_refs")
+    if refs:
+        fields["wake_refs"] = [[w, gen + 1, n] for w, gen, n in refs]
     row = state.add(**fields)
     try:
         from hermes_cli import kanban_wakes, record_switch
         from gateway.kanban_owner_wake import _active_profile
 
-        refs = fields.get("wake_refs")
-        if refs and record_switch.mode("owed_wakes") != "off":
+        if refs:
             await asyncio.to_thread(kanban_wakes.gateway_op, "defer", row["board"], row=row,
-                                    profile=_active_profile(runner), refs=[[w, gen - 1, n] for w, gen, n in refs])
-        await asyncio.to_thread(state.write)
+                                    profile=_active_profile(runner), refs=refs)
+        try:
+            await asyncio.to_thread(state.write)
+        except OSError:
+            if not refs or record_switch.mode("owed_wakes") != "on":
+                raise
+            # Already durable on the board. Keep it in the tick and retry the mirror.
+            state.unsaved = True
     except Exception:
         if previous is None:
             state.rows.pop(key, None)
@@ -494,7 +512,11 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     from gateway.kanban_watchers_notifier import claimant_id
 
     on = record_switch.mode("owed_wakes") == "on"
-    await asyncio.to_thread(prepare, runner)
+    try:
+        await asyncio.to_thread(prepare, runner)
+    except Exception as exc:
+        logger.warning("kanban deferred import unavailable (%s); retrying", exc)
+        return 0
     state = _state(runner)
     if not state.rows and not state.unsaved:
         return 0

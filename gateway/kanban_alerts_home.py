@@ -44,18 +44,23 @@ def is_alerts_entry(entry: Any) -> bool:
 
 
 def live_alerts_home(store: Any, home_sid: Optional[str],
-                     read_row: Callable[[str], Optional[dict]]) -> Optional[Any]:
+                     read_row: Callable[[str], Optional[dict]], *, board=None, task_id=None) -> Optional[Any]:
     """The card home's live session-store entry when its chat is #alerts, else None.
 
     Blocking (may read state.db); worker thread only. An unreadable state.db is None: the
     event keeps today's route rather than being held."""
-    if not enabled() or not home_sid:
+    if not enabled() or not (home_sid or task_id):
         return None
     from gateway import kanban_home_route as _hr
     from gateway import kanban_owner_wake as _ow
 
     try:
-        entry = _ow.resolve_owner(store, str(home_sid), read_row)
+        cid = None
+        if task_id:
+            from hermes_cli import kanban_wakes
+            card = kanban_wakes.gateway_op("card", board, task_id=task_id)
+            cid = (card or {}).get("home_conversation_id")
+        entry = _ow.resolve_owner(store, str(home_sid or ""), read_row, conversation_id=cid)
     except _hr.SessionLookupError as exc:
         logger.debug("kanban alerts-home: home %s unreadable (%s); today's route", home_sid, exc)
         return None

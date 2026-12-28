@@ -2436,6 +2436,8 @@ class GatewayKanbanWatchersMixin:
                         _alerts_entry = await asyncio.to_thread(
                             _alh.live_alerts_home, getattr(self, "session_store", None),
                             _alerts_home_sid, _hr.read_session_row,
+                            **({"board": board_slug, "task_id": sub["task_id"]}
+                               if recorded and platform_str == "discord" else {}),
                         )
                         if _alerts_entry is not None:
                             _alerts_ids = {
@@ -3091,15 +3093,16 @@ class GatewayKanbanWatchersMixin:
                         def _mark_red_carried() -> None:
                             # t_b1d26df7: only after a DELIVERED wake; the owner-wake
                             # then drops its separate red_handback turn for these ids.
-                            if _red_ids and not recorded:
+                            if _red_ids:
                                 from gateway import kanban_owner_wake as _owner_wake_mod
 
-                                _owner_wake_mod.mark_carried(
-                                    self, board_slug, sub["task_id"], _red_ids,
-                                    sub.get("platform"), sub.get("chat_id"), sub.get("thread_id"),
-                                    who=(sub.get("user_id"), sub.get("user_id_alt")),
-                                    profile=sub.get("notifier_profile"),
-                                )
+                                if not recorded:
+                                    _owner_wake_mod.mark_carried(
+                                        self, board_slug, sub["task_id"], _red_ids,
+                                        sub.get("platform"), sub.get("chat_id"), sub.get("thread_id"),
+                                        who=(sub.get("user_id"), sub.get("user_id_alt")),
+                                        profile=sub.get("notifier_profile"),
+                                    )
                                 # S5: this (card, PR, head, red-set) has now woken its owner.
                                 _seen = _owner_wake_mod.runner_state(self).red_seen
                                 for _rid in _red_ids:
@@ -3231,7 +3234,7 @@ class GatewayKanbanWatchersMixin:
                             try:
                                 await _defer.record(
                                     self, board=board_slug, sub=sub,
-                                    wake_refs=[[wid, gen + 1, attempt] for wid, gen, attempt in d.get("held", {}).values()],
+                                    wake_refs=list(d.get("held", {}).values()),
                                     sub_profile=sub_profile or None,
                                     cursor=int(d["cursor"]), kinds=_wake_kinds,
                                     text=_synth, reason=str(wake_downgrade),

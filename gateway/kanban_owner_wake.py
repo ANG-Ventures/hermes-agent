@@ -768,7 +768,7 @@ def gated_ready_children(kb: Any, conn: Any, task_id: str) -> list[dict]:
 class WakeState:
     """Board cursors + held events + last-wake times, persisted as JSON."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, snapshot=None) -> None:
         self.path = path
         self.cursors: dict[str, int] = {}
         self.pending: dict[str, dict] = {}   # "board|task" -> card dict
@@ -781,13 +781,19 @@ class WakeState:
         self.comment_floor: dict[str, int] = {}
         self.moves_woken: dict[str, float] = {}  # t_acf9069c: "board|event" of a delivered home_moved wake -> when
         self._persisted: Optional[str] = None
-        self._load()
+        if snapshot is None:
+            self._load()
+        else:
+            self._restore(json.loads(snapshot))
 
     def _load(self) -> None:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return
+        self._restore(raw)
+
+    def _restore(self, raw):
         if isinstance(raw, dict):
             self.cursors = {str(k): int(v) for k, v in (raw.get("cursors") or {}).items()}
             self.pending = dict(raw.get("pending") or {})
@@ -1476,13 +1482,27 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         state = runner_state(runner)
     if pr_health is None and use_default_pr_health:
         pr_health = default_pr_health()
-    from hermes_cli import record_switch, kanban_wakes
+    from hermes_cli import conversations, record_switch, kanban_wakes
     from gateway import kanban_wake_defer
 
     mode = record_switch.mode("owed_wakes")
     if mode == "on":
-        await asyncio.to_thread(kanban_wake_defer.prepare, runner)
-    await asyncio.to_thread(scan, state, now, pr_health)
+        try:
+            await asyncio.to_thread(kanban_wake_defer.prepare, runner)
+        except Exception as exc:
+            logger.warning("kanban owner-wake: pending import unavailable (%s); retrying", exc)
+            return 0
+    from hermes_cli import kanban_coordinator
+    pointer = await asyncio.to_thread(kanban_coordinator.away) if mode == "on" else None
+    if pointer:
+        snapshot = await asyncio.to_thread(kanban_coordinator.at_home, "gateway-wakes", pointer,
+                                            action="scan", now=now, health=pr_health is not None,
+                                            snapshot=state._serialize(), failures=state.row_failures)
+        state._restore(snapshot)
+        state.row_failures = snapshot["row_failures"]
+        state._persisted = None
+    else:
+        await asyncio.to_thread(scan, state, now, pr_health)
     # Checkpoint queued inputs before dispatch when storage is available, but
     # don't withhold an owner wake if the checkpoint fails.
     if state.pending:
@@ -1496,7 +1516,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     for key, card in list(state.pending.items()):
         # Expire ITEMS by their own age, never a fresh event with an old card.
         fresh = [i for i in card.get("items") or []
-                 if now - float(i.get("queued_at", now)) <= PENDING_MAX_AGE_SECONDS]
+                 if mode == "on" or now - float(i.get("queued_at", now)) <= PENDING_MAX_AGE_SECONDS]
         if len(fresh) != len(card.get("items") or []):
             logger.warning("kanban owner-wake: dropping %d event(s) of %s held > %ds",
                            len(card["items"]) - len(fresh), key, PENDING_MAX_AGE_SECONDS)
@@ -1538,12 +1558,14 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             entry = await asyncio.to_thread(resolve_owner, store, card["home_sid"],
                                             _hr.read_session_row, conversation_id=(
                                                 None if card.get("recipient") else current.get("home_conversation_id")))
-        except _hr.SessionLookupError as exc:
+        except (_hr.SessionLookupError, conversations.ConversationStoreUnavailable) as exc:
             logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)
             continue
         # The operator gate applies to the OWNER's profile: one multiplexing
         # gateway serves several profiles from one store (Prism P1).
         owner_profile = owner_profile_of(runner, entry)
+        if entry is None and current.get("home_conversation_id") and not card.get("recipient"):
+            continue  # the live store may still be loading after a gateway restart
         if entry is None or not is_chat_origin(entry) or owner_profile not in profiles:
             why = ("no live session-store entry for home " + repr(card["home_sid"]) if entry is None
                    else "home is not a chat origin" if not is_chat_origin(entry)
@@ -1601,10 +1623,6 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                 items = await asyncio.to_thread(terminal_pending_items, kb, card, items, current.get("status"))
         # Boomerang v2 P3b (spec §5.5), AFTER the suppressor: a boomerang-wake item is a
         # child's, not a turn; one the notifier already claimed is skipped here.
-        if items:
-            before = items
-            items = await _ah.owner_wake_filter(runner, card, items, entry, dispatch_on=auto_on)
-            _log_needs_input_cut(key, before, items, "a boomerang-wake claim owns it")
         if not items:
             state.pending.pop(key, None)
             continue
@@ -1628,6 +1646,20 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             elif len(held or {}) != len(items):
                 logger.warning("record_mismatch name=owed_wakes key=%s owner claim differs", key)
             refs = list((held or {}).values())
+        if items:
+            before = items
+            items = await _ah.owner_wake_filter(runner, card, items, entry, dispatch_on=auto_on)
+            _log_needs_input_cut(key, before, items, "a boomerang-wake claim owns it")
+            if refs:
+                keep = {str(i["event_id"]) for i in items}
+                handled = [ref for eid, ref in held.items() if eid not in keep]
+                if handled:
+                    await asyncio.to_thread(kanban_wakes.gateway_op, "finish", card["board"],
+                                            refs=handled, state="handled")
+                    refs = [ref for eid, ref in held.items() if eid in keep]
+            if not items:
+                state.pending.pop(key, None)
+                continue
         card = dict(card, items=items, wake_refs=refs)
         by_session.setdefault(entry.session_key, (entry, []))[1].append((key, card))
 
