@@ -228,8 +228,15 @@ PERSON_EDITS_KEY = "person_edits"
 
 def person_edits(entry: Any) -> bool:
     """t_5ec46d74: what a person does in Linear is merged by field, their priority wins, a held card says so on its issue,
-    and edited or deleted comments are followed or put back (``kanban_linear_person``). Off: as before the key."""
-    return _switch(entry, PERSON_EDITS_KEY)
+    and edited or deleted comments are followed or put back (``kanban_linear_person``). Off: as before the key. Not on a
+    board with masked texts or the split index (t_9ff7880c): what a person changes beside a mark, or while our split
+    receipt is open, cannot always be told apart from our own text."""
+    on = _switch(entry, PERSON_EDITS_KEY)
+    for key, value in ((MASKED_TEXTS_KEY, True), (ENROLLMENT_PROFILE_KEY, SPLIT_ENROLLMENT)):
+        if on and entry.get(key) == value:
+            raise ValueError(f"{PERSON_EDITS_KEY}_not_with:{key}: a board with {key}: {str(value).lower()} cannot have "
+                             f"{PERSON_EDITS_KEY}; remove {PERSON_EDITS_KEY} from its entry")
+    return on
 
 
 PARTS_KEY = "comment_parts"
