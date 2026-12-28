@@ -39,15 +39,25 @@ def relay_passthrough_event(transport, forward, event):
         yield
 
 
+class RelayLinkDown(AuthorityRefusal):
+    """``permission_denied`` because *transport* has no link, or none ready for *platform*, to ask who the connector
+    is. It says nothing of the sender, also when the link is back by the time the refusal is looked at."""
+
+    def __init__(self, transport, platform):
+        super().__init__('permission_denied', field='relay_link', detail='no link ready')
+        self.transport, self.platform = transport, platform
+
+
 def _relay_connector(adapter, source):
     from gateway.relay.ws_transport import WebSocketRelayTransport
     transport = getattr(adapter, '_transport', None)
     if (not isinstance(transport, WebSocketRelayTransport)
             or not transport._gateway_id or not transport._upgrade_secret
-            or transport.auth_revoked or transport._closing or transport._ws is None
-            or transport.descriptor_for_platform(source.platform.value) is None
+            or transport.auth_revoked or transport._closing
             or transport._bot_id_for(source.platform.value) is None):
         raise AuthorityRefusal('permission_denied')
+    if not transport.is_platform_ready(source.platform.value):
+        raise RelayLinkDown(transport, source.platform.value)
     identity = json.dumps([transport._url, transport._gateway_id, transport._identities],
                           sort_keys=True, separators=(',', ':'))
     connector = hmac.new(transport._upgrade_secret.encode(), identity.encode(), hashlib.sha256).hexdigest()
@@ -246,35 +256,26 @@ RELAY_LINK_WAIT_S = 30.0
 
 
 async def relay_link_ready(runner, provenance):
-    """For a row that came through the relay: wait for its link when that is down; True when it waited. The row
+    """For a row that came through the relay: wait for its link when that is down. The row
     was stored and acknowledged, so the connector never gives it again; ``_relay_connector`` refuses
     (``permission_denied``) with no link to ask, and a turn that was due between two links never ran."""
     if not isinstance(provenance, dict) or 'relay' not in provenance:
-        return False
+        return
     from gateway.config import Platform
     registries = {None: runner.adapters, **getattr(runner, '_profile_adapters', {})}
     transport = getattr(registries.get(provenance.get('transport_profile'), {}).get(Platform.RELAY), '_transport', None)
     platform = provenance.get('platform')
-    if not hasattr(transport, 'wait_platform_ready') or transport.is_platform_ready(platform):
-        return False
-    await transport.wait_platform_ready(platform, RELAY_LINK_WAIT_S)
-    return True
+    if hasattr(transport, 'wait_platform_ready') and not transport.is_platform_ready(platform):
+        await transport.wait_platform_ready(platform, RELAY_LINK_WAIT_S)
 
 
 async def claim_when_linked(authority, ref, live):
-    """``authority._claim_next``. A queued head refused ``permission_denied`` while its relay link was down is
-    asked once more when the link is back: the wait is outside the claim's locks."""
+    """``authority._claim_next``. A queued head refused because its relay link was down is asked once more when the
+    link is back: the wait is outside the claim's locks."""
     try:
         return await authority._claim_next(ref, live)
-    except AuthorityRefusal as exc:
-        if exc.reason != 'permission_denied':
-            raise
-        from gateway.session_persistence import authority_persistence
-        rows = await authority_persistence(authority).aio.admissions.list(session_id=ref.session_id)
-        head = next((row for row in rows if row.status == 'queued'), None)
-        provenance = (head.payload.get('native_text_v1') or {}).get('provenance') if head is not None else None
-        if not await relay_link_ready(authority.runner, provenance):
-            raise
+    except RelayLinkDown as down:
+        await down.transport.wait_platform_ready(down.platform, RELAY_LINK_WAIT_S)
     return await authority._claim_next(ref, live)
 
 

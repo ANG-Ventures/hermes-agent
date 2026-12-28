@@ -27,6 +27,7 @@ written, the holder pages once that the file is full, and the message stays held
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -43,6 +44,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
+from agent.deadline import kill_process_tree
 from fabric.connector.buffer import Buffer, Entry
 from fabric.connector.core.media import MediaShelf
 from fabric.connector.core.server import ConnectorServer
@@ -58,6 +60,8 @@ STATUS_PATH = "/fabric/holder"
 DEAD_LETTER_MAX_BYTES = 32 * 1024 * 1024
 #: How long the pages wait after one the pager did not take.
 PAGE_AGAIN_S = 60.0
+#: How long one run of the pager may take. One that takes longer is ended.
+PAGER_TIMEOUT_S = 60.0
 #: Ends a line that a write cut short left with no end. With it the line is not JSON, whatever was written of it.
 _CUT_SHORT = b" (cut short)\n"
 _DISCORD_EPOCH_MS = 1_420_070_400_000
@@ -130,7 +134,8 @@ class DiscordHolder:
         out = DiscordOutbound(adapter, self.server)
         # A buffer in memory has no file to write beside: it sets nothing down.
         self._dead = dead_letter_path(buffer.path, holder.bot_id) if buffer.path is not None else None
-        self._to_page, self._full_paged, self._full_page = asyncio.Event(), False, None
+        self._to_page, self._full_paged = asyncio.Event(), False
+        self._full_page: asyncio.Task[None] | None = None
         self._to_page.set()  # what the holder before this one wrote and did not page for
         if self._dead is not None:
             forget_set_down(buffer, self._dead)
@@ -157,10 +162,14 @@ class DiscordHolder:
                         self._holder.gateway_id, self._holder.url)
             raise HolderFailed(await self._failed)
         finally:
-            if pages is not None:
-                pages.cancel()
-            await self._adapter.disconnect()
-            await self.server.stop()
+            try:
+                await self._adapter.disconnect()
+                await self.server.stop()
+            finally:
+                paging = [task for task in (pages, self._full_page) if task is not None]
+                for task in paging:
+                    task.cancel()
+                await asyncio.gather(*paging, return_exceptions=True)  # each ends the pager it runs
 
     def _on_fatal_error(self, adapter: Any) -> None:
         if not self._failed.done():
@@ -208,8 +217,8 @@ class DiscordHolder:
                 if not self._full_paged:  # once: every later failed offer of every such message comes here
                     self._full_paged = True
                     logger.error("holder: %s", text)
-                    # Kept from the collector until it is done.
-                    self._full_page = asyncio.ensure_future(_page(f"dead-full-{self._holder.bot_id}", text))
+                    if self._full_page is None or self._full_page.done():
+                        self._full_page = asyncio.ensure_future(_page_until_taken(f"dead-full-{self._holder.bot_id}", text))
                 raise DeadLetterFull(f"{path} is full")
             out.write(line)
             out.flush()
@@ -258,24 +267,37 @@ class DiscordHolder:
             "held": len(self._buffer.unacked(self._buffer.chats()))})
 
 
+async def _page_until_taken(key: str, text: str) -> None:
+    while not await _page(key, text):
+        await asyncio.sleep(PAGE_AGAIN_S)
+
+
 async def _page(key: str, text: str) -> bool:
     """One page for *key* through the install's episode pager, which sends a key once. False when the pager did
-    not take it. No pager here (a holder's computer may have none): the ERROR line of the caller is all there is."""
+    not take it. No pager here (a holder's computer may have none): the ERROR line of the caller is all there is.
+    The pager and what it started are gone when this returns or is cancelled: the next try runs alone."""
     from hermes_constants import get_default_hermes_root
 
     script = get_default_hermes_root() / "scripts" / "lib" / "episode_pager.py"
     if not script.is_file():
         logger.error("holder: not paged, no %s on this computer", script)
         return True
+    pager = None
     try:
         pager = await asyncio.create_subprocess_exec(
             sys.executable, str(script), "page", "--producer", "discord-holder", "--key", key, "--via", "fleet-alert",
             "--subsystem", "discord-holder", "--remind-h", "inf", "--text", text,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-        code = await asyncio.wait_for(pager.wait(), 60)
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True)  # detached-spawn: ok — awaited; a timeout or a cancel ends its group below
+        code = await asyncio.wait_for(pager.wait(), PAGER_TIMEOUT_S)
     except (OSError, asyncio.TimeoutError) as failed:
         logger.error("holder: not paged for %s: %r", key, failed)
         return False
+    finally:
+        if pager is not None and pager.returncode is None:
+            kill_process_tree(pager.pid)
+            with contextlib.suppress(asyncio.TimeoutError):  # killed: what is left is the kernel's to end
+                await asyncio.wait_for(pager.wait(), 10)
     if code:
         logger.error("holder: not paged for %s: the pager exited %d", key, code)
     return not code

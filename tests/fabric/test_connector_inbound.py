@@ -7,6 +7,7 @@ gave each. Only ids and kinds were read, and the ids were replaced, so no text o
 import asyncio
 import contextlib
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import aiohttp
+import psutil
 import pytest
 import pytest_asyncio
 from websockets.exceptions import ConnectionClosedError
@@ -408,6 +410,141 @@ async def test_a_full_dead_letter_file_takes_no_line_and_the_message_stays_held(
         assert (len(dead.read_text().splitlines()), buffer.chats()) == (1, set())
     full, set_down = [page[page.index("--key") + 1] for page in map(json.loads, pages.read_text().splitlines())]
     assert (full, set_down.startswith("dead-999-")) == ("dead-full-999", True)
+
+
+@pytest.mark.asyncio
+async def test_a_full_file_page_the_pager_did_not_take_goes_out_again(
+        adapter, tmp_path, pages, later, monkeypatch, caplog):
+    """Prism 45155e9e233d: the pager exits 3 on the first page that the file is full. No later failed offer paged
+    again, so nobody was told while the messages stayed held. It is tried until the pager takes it, by one task
+    however many offers find the file full meanwhile, and then no more."""
+    from fabric.connector import holder
+
+    monkeypatch.setattr(holder, "DEAD_LETTER_MAX_BYTES", 100)
+    monkeypatch.setattr(holder, "PAGE_AGAIN_S", 0.2)
+    script, runs = tmp_path / "root" / "scripts" / "lib" / "episode_pager.py", tmp_path / "runs"
+    works = script.read_text()
+    script.write_text(f"import sys\nwith open({str(runs)!r}, 'a') as out:\n    out.write('x')\nsys.exit(3)\n")
+    async with holder_running(adapter(), Buffer(path=tmp_path / "holder-999.db"), "synthetic text", "another") as url:
+        await fails_for_ten_minutes(url, later, "synthetic text", taken=["another"])
+        await async_wait_until(runs.exists, timeout=30, what="the page the pager does not take")
+        await gateway_link(url, 1, fail=["synthetic text"])
+        script.write_text(works)
+        await async_wait_until(pages.exists, timeout=20, what="the page")
+        await gateway_link(url, 1, fail=["synthetic text"])
+        monkeypatch.setattr(holder, "DEAD_LETTER_MAX_BYTES", 1 << 20)    # the operator moved the file away
+        await gateway_link(url, 1, fail=["synthetic text"])
+        await async_wait_until(lambda: len(pages.read_text().splitlines()) >= 2, timeout=30, what="the line's own page")
+    full, set_down = [page[page.index("--key") + 1] for page in map(json.loads, pages.read_text().splitlines())]
+    assert (full, set_down.startswith("dead-999-")) == ("dead-full-999", True)
+    assert sum("is full" in record.getMessage() and record.levelname == "ERROR" and "holder: Discord holder" in
+               record.getMessage() for record in caplog.records) == 1
+
+
+@pytest.mark.asyncio
+async def test_one_page_at_a_time_says_that_the_file_is_full(adapter, tmp_path, monkeypatch):
+    """A line was written while that page waits for the pager, and the file is full again: no second one beside it.
+    Once it went out, a file that is full anew is paged for."""
+    from fabric.connector import holder
+
+    calls, taken = [], asyncio.Event()
+
+    async def page(key, _text):
+        calls.append(key)
+        await taken.wait()
+        return True
+    monkeypatch.setattr(holder, "_page", page)
+    buffer = Buffer(path=tmp_path / "holder-999.db")
+    entry = buffer.add(("discord", "agent:main:discord:dm:11", "11"), {"text": "synthetic"})
+    made = DiscordHolder(adapter(), HolderSettings("http://127.0.0.1:1", "999", HOST), SECRET, buffer)
+
+    async def full():
+        monkeypatch.setattr(holder, "DEAD_LETTER_MAX_BYTES", 10)
+        with pytest.raises(holder.DeadLetterFull):
+            made._set_down(tmp_path / "dead.jsonl", entry)
+        await asyncio.sleep(0)
+
+    def room():
+        monkeypatch.setattr(holder, "DEAD_LETTER_MAX_BYTES", 1 << 20)
+        made._set_down(tmp_path / "dead.jsonl", entry)
+    await full()
+    room()
+    await full()
+    assert calls == ["dead-full-999"]
+    taken.set()
+    await made._full_page
+    room()
+    await full()
+    assert calls == ["dead-full-999"] * 2
+
+
+@pytest.fixture
+def hung_pager(pages, tmp_path):
+    """The install's pager starts a sender and neither ends. Returns what reads the pids of all that were started."""
+    script, started = tmp_path / "root" / "scripts" / "lib" / "episode_pager.py", tmp_path / "started"
+    script.write_text(
+        "import os, subprocess, sys, time\n"
+        "sender = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        f"with open({str(started)!r}, 'a') as out:\n    out.write(f'{{os.getpid()}} {{sender.pid}}\\n')\n"
+        "time.sleep(120)\n")
+
+    def pids():
+        return [[int(pid) for pid in line.split()] for line in started.read_text().splitlines()] if started.exists() else []
+    yield pids
+    for pid in sum(pids(), []):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, 9)
+
+
+def runs(pid):
+    """Whether process *pid* is there and has not ended (a sender whose pager is gone is reaped by init)."""
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
+async def ended(pids):
+    """*pids* were killed: a sender, which is not the holder's own child, may take a moment to be gone."""
+    await async_wait_until(lambda: not any(map(runs, pids)), timeout=10, what=f"the end of {pids}")
+
+
+@pytest.mark.asyncio
+async def test_a_pager_that_hangs_is_ended_before_the_next_and_with_the_holder(
+        adapter, tmp_path, hung_pager, monkeypatch):
+    """Prism 77d19a4e40bf: a pager given up on ran on, and the next try started another beside it. It is ended, with
+    the sender it started, before the page is tried again; the one that runs when the holder stops ends with it."""
+    from fabric.connector import holder
+    from fabric.connector.holder import dead_letter_path
+
+    monkeypatch.setattr(holder, "PAGER_TIMEOUT_S", 2.0, raising=False)
+    monkeypatch.setattr(holder, "PAGE_AGAIN_S", 0.1)
+    buffer = Buffer(path=tmp_path / "holder-999.db")
+    dead = dead_letter_path(buffer.path, "999")
+    dead.write_text(json.dumps({"at": 1.0, "buffer_id": "1", "chat": ["discord", "agent:main:discord:dm:11", "11"],
+                                "tries": [{"at": 1.0, "error": "RuntimeError: no"}], "event": {"text": "x"}}) + "\n")
+    async with holder_running(adapter(), buffer):
+        await async_wait_until(lambda: len(hung_pager()) == 2, timeout=30, what="the second try")
+        first, second = hung_pager()
+        assert (runs(first[0]), runs(second[0])) == (False, True)
+        await ended(first)
+    assert not runs(second[0])
+    await ended(second)
+    assert not Path(f"{dead}.paged").exists()                      # not paged for: the next holder tries again
+
+
+@pytest.mark.asyncio
+async def test_a_holder_that_stops_ends_the_page_that_the_file_is_full(adapter, tmp_path, hung_pager, later, monkeypatch):
+    from fabric.connector import holder
+
+    monkeypatch.setattr(holder, "DEAD_LETTER_MAX_BYTES", 100)
+    async with holder_running(adapter(), Buffer(path=tmp_path / "holder-999.db"), "synthetic text", "another") as url:
+        await fails_for_ten_minutes(url, later, "synthetic text", taken=["another"])
+        await async_wait_until(hung_pager, timeout=30, what="the pager")
+        (started,) = hung_pager()
+        assert [runs(pid) for pid in started] == [True] * 2
+    assert not runs(started[0])
+    await ended(started)
 
 
 @pytest.mark.asyncio
