@@ -60,7 +60,10 @@ class TxnClock:
 
     @contextlib.contextmanager
     def step(self, name: str, sql: str = "") -> Iterator[None]:
-        """Book this block to ``name``, and the pause before it to the statement it followed."""
+        """Book this block to ``name``, and the pause before it to the statement it followed. A Ctrl-C that arrived
+        inside a statement is raised after it, or before the next one when it arrived while rows were fetched."""
+        if not sql.startswith("ROLLBACK"):
+            self._lift.raise_caught()
         start = time.monotonic()
         if start - self._last_end > self._gap:
             self._gap, self._gap_after = start - self._last_end, self._last_sql
@@ -71,6 +74,7 @@ class TxnClock:
             self._last_sql = sql or name
             self._spent[name] += self._last_end - start
             self._lift.check()
+            self._lift.raise_caught()
 
     def released(self) -> None:
         """COMMIT has returned: the write lock is free. What runs on the connection from here is not part of the hold."""
@@ -107,9 +111,6 @@ class TxnClock:
                    Path(frame.f_code.co_filename).stem, frame.f_code.co_name, os.getpid(),
                    self._detail(hold_s, now - free) if self._begun else " (gave up waiting)",
                    self._lift.applied, " lift_ended_early=1" if self._lift.ended_early else "")
-
-    def raise_if_interrupted(self, exc: Exception) -> None:
-        self._lift.raise_if_interrupted(exc)
 
     def _detail(self, hold_s: float, after_s: float) -> str:
         if self._conn is None:

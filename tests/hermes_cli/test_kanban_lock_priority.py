@@ -1,4 +1,5 @@
 """A Utility-tier worker is not paused while it holds the board's write lock (t_6ed5ec48)."""
+import contextlib
 import ctypes
 import json
 import logging
@@ -7,6 +8,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -42,7 +44,7 @@ def lifts(conn, monkeypatch):
         def check(self):
             pass
 
-        def raise_if_interrupted(self, exc):
+        def raise_caught(self):
             pass
 
         def end(self):
@@ -83,7 +85,7 @@ def test_the_lift_ends_when_the_lock_is_not_granted(conn, lifts, monkeypatch):
 @pytest.mark.platforms("not macos")
 def test_nothing_is_touched_off_macos():
     assert klp._darwin() is None
-    lift = klp.Lift()
+    lift = klp.Lift(None)
     lift.check()
     lift.end()
 
@@ -147,15 +149,37 @@ def test_a_long_statement_ends_the_lift_while_it_runs(conn, kernel, monkeypatch)
     assert seen == [2, 1]
 
 
-def test_an_interrupt_while_the_write_is_set_up_ends_the_lift(conn, kernel, monkeypatch):
+@pytest.mark.parametrize("where", ["right after the policy call", "after BEGIN"])
+def test_an_interrupt_while_the_write_is_set_up_ends_the_lift(conn, kernel, monkeypatch, where):
+    def policy_set(*args):
+        _Kernel.thread_policy_set(kernel, *args)
+        if kernel.policy == 2:
+            raise KeyboardInterrupt
+
     def interrupted(_conn):
+        assert kernel.policy == 2
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(kbc, "_post_commit_open", interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        with kbc.write_txn(conn):
-            pass
+    with monkeypatch.context() as patch:
+        if where == "after BEGIN":
+            patch.setattr(kbc, "_post_commit_open", interrupted)
+        else:
+            patch.setattr(kernel, "thread_policy_set", policy_set)
+        with pytest.raises(KeyboardInterrupt):
+            with kbc.write_txn(conn):
+                pass
     assert kernel.policy == 1
+    conn.rollback()
+    with kbc.write_txn(conn):       # the next write has its own lift, and ends it
+        assert kernel.policy == 2
+    assert kernel.policy == 1
+
+
+def test_a_connection_that_cannot_check_the_limit_is_not_lifted(kernel, tmp_path):
+    plain = sqlite3.connect(tmp_path / "plain.db", isolation_level=None)
+    with kbc.write_txn(plain):
+        assert kernel.policy == 1
+    plain.close()
 
 
 def test_a_write_on_another_board_keeps_to_the_outer_limit_and_leaves_the_lift_to_it(conn, kernel, monkeypatch):
@@ -183,20 +207,64 @@ def test_the_progress_handler_is_gone_after_the_write(conn, kernel, monkeypatch)
     assert calls == []
 
 
-@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs an interval timer")
-def test_ctrl_c_in_a_long_statement_is_still_a_keyboard_interrupt(conn, kernel):
+@pytest.fixture
+def ctrl_c_soon():
+    if not hasattr(signal, "setitimer"):
+        pytest.skip("needs an interval timer")
+
     def pressed(*_):
         raise KeyboardInterrupt
 
     before = signal.signal(signal.SIGALRM, pressed)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            with kbc.write_txn(conn):
-                signal.setitimer(signal.ITIMER_REAL, 0.05)
-                conn.execute(LONG.replace("300000", "30000000")).fetchall()
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, before)
+    yield lambda: signal.setitimer(signal.ITIMER_REAL, 0.05)
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, before)
+
+
+LONGER = LONG.replace("300000", "5000000")
+
+
+def test_ctrl_c_in_a_long_statement_reaches_the_caller_and_nothing_is_written(conn, kernel, ctrl_c_soon):
+    with pytest.raises(KeyboardInterrupt):
+        with kbc.write_txn(conn):
+            conn.execute("INSERT INTO t VALUES (1)")
+            ctrl_c_soon()
+            with contextlib.suppress(sqlite3.Error):        # best-effort SQL must not swallow it
+                conn.execute(f"INSERT INTO t {LONGER}")
+            conn.execute("INSERT INTO t VALUES (2)")
+    assert kernel.policy == 1
+    conn.rollback()
+    assert conn.execute("SELECT count(*) FROM t").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("then", ["another statement", "the end of the write", "an error"])
+def test_ctrl_c_while_rows_are_fetched_stops_the_write(conn, kernel, ctrl_c_soon, then):
+    with pytest.raises(KeyboardInterrupt):
+        with kbc.write_txn(conn):
+            conn.execute("INSERT INTO t VALUES (1)")
+            rows = conn.execute(f"SELECT 0 UNION ALL SELECT * FROM ({LONGER})")
+            ctrl_c_soon()
+            assert len(rows.fetchall()) == 2
+            if then == "another statement":
+                conn.execute("INSERT INTO t VALUES (2)")
+            elif then == "an error":
+                raise KeyError
+    assert kernel.policy == 1
+    assert conn.in_transaction == (then != "an error")
+    # Not even the next statement ran: with an older SQLite it can be the COMMIT.
+    assert conn.execute("SELECT count(*) FROM t").fetchone() == (0 if then == "an error" else 1,)
+    conn.rollback()
+    assert conn.execute("SELECT count(*) FROM t").fetchone() == (0,)
+
+
+def test_a_statement_that_another_thread_cancels_is_not_a_ctrl_c(conn, kernel):
+    cancel = threading.Timer(0.05, conn.interrupt)
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        with kbc.write_txn(conn):
+            assert kernel.policy == 2
+            cancel.start()
+            conn.execute(LONGER).fetchall()
+    cancel.join()
     assert kernel.policy == 1 and not conn.in_transaction
 
 
@@ -233,6 +301,16 @@ with kbc.write_txn(a):
         b.execute("INSERT INTO t VALUES (1)")
     out["held, after a write on another board"] = now()
 out["committed"] = now()
+opened = kbc._post_commit_open
+def interrupted(_conn): raise KeyboardInterrupt
+kbc._post_commit_open = interrupted
+try:
+    with kbc.write_txn(a): pass
+except KeyboardInterrupt: a.rollback()
+kbc._post_commit_open = opened
+out["after an interrupt during setup"] = now()
+with kbc.write_txn(a):
+    out["held, in the write after that"] = now()
 with kbc.write_txn(a):
     end = time.thread_time() + klp.MAX_CPU_S * 1.2
     while time.thread_time() < end: pass
@@ -258,6 +336,7 @@ def test_a_utility_process_is_lifted_only_while_it_holds_the_lock(tmp_path):
     utility, lifted = (1, klp.UTILITY_CEILING), (2, klp.UTILITY_CEILING)
     assert _states(tmp_path, kb.WORKER_DARWIN_TASKPOLICY, "-c", "utility", home=tmp_path) == {
         "before": utility, "held": lifted, "held, after a write on another board": lifted, "committed": utility,
+        "after an interrupt during setup": utility, "held, in the write after that": lifted,
         "held, over the CPU limit": utility, "inside a long statement": utility}
 
 

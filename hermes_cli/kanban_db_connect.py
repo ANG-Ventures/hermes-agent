@@ -2307,7 +2307,6 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
                 conn.execute("ROLLBACK")
             clock.ended()
             _post_commit_drop(conn)
-            clock.raise_if_interrupted(exc)
             name_refusal(conn, exc)
             raise
         else:

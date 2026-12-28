@@ -24,7 +24,7 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import NamedTuple, Optional
+from typing import Iterator, NamedTuple, Optional
 
 from hermes_constants import get_default_hermes_root
 
@@ -85,11 +85,12 @@ class Lift:
     """One lift of the calling thread, from ``start`` to ``end``. A thread that is not held at the Utility ceiling is
     left alone, and so is every thread off macOS. A write on one board inside a write on another shares the outer
     write's lift: it checks that one's CPU limit and does not end it. ``conn`` is the connection that writes; its
-    progress handler is ours until ``end``."""
+    progress handler is ours until ``end``. Without one nothing could check the CPU limit, so there is no lift."""
 
-    def __init__(self, conn: Optional[sqlite3.Connection] = None) -> None:
+    def __init__(self, conn: Optional[sqlite3.Connection]) -> None:
         self._thread, self._cpu, self._conn, self._over = 0, 0.0, conn, False
         self._owner: Optional[Lift] = None
+        self._caught: Optional[BaseException] = None
 
     @property
     def applied(self) -> bool:
@@ -101,7 +102,7 @@ class Lift:
 
     def start(self) -> None:
         darwin = _darwin()
-        if darwin is None:
+        if darwin is None or self._conn is None:
             return
         self._owner = getattr(_running, "lift", None)
         if self._owner is None:
@@ -114,8 +115,29 @@ class Lift:
                 self._restore()
                 self._owner = None
                 return
-        if self._conn is not None:
-            self._conn.set_progress_handler(self.check, PROGRESS_STEPS)
+        handler = self._handler()
+        next(handler)       # to its first yield, inside the try
+        self._conn.set_progress_handler(handler.__next__, PROGRESS_STEPS)
+
+    def _handler(self) -> Iterator[int]:
+        """SQLite's progress handler. A signal such as Ctrl-C can be handled while it runs. sqlite3 would drop the
+        exception and interrupt the statement, and an interrupted INSERT, UPDATE or DELETE rolls the whole write back.
+        So it is kept for ``raise_caught`` and the statement runs on, as it does without a handler.
+
+        A generator, because it resumes inside the ``try``: a function takes the signal before it gets to one."""
+        while True:
+            try:
+                yield 0
+                self.check()
+            except GeneratorExit:
+                raise
+            except BaseException as exc:  # health: allow BLE001 -- not swallowed: raise_caught raises it again
+                self._caught = exc
+
+    def raise_caught(self) -> None:
+        exc, self._caught = self._caught, None
+        if exc is not None:
+            raise exc
 
     def check(self) -> None:
         owner = self._owner
@@ -129,12 +151,6 @@ class Lift:
         conn, self._conn = self._conn, None
         if conn is not None and self.applied:
             conn.set_progress_handler(None, 0)
-
-    def raise_if_interrupted(self, exc: Exception) -> None:
-        """A signal that arrives in a long statement is now handled inside the progress handler. When its Python handler
-        raises there, sqlite3 drops that exception and fails the statement as interrupted: raise it again."""
-        if self.applied and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
-            raise KeyboardInterrupt from exc
 
     def _restore(self) -> None:
         darwin = _darwin()
