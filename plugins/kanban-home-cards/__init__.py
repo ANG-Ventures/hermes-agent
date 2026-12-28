@@ -13,7 +13,7 @@ Invariants (spec plans/2026-09-24_session-start-home-cards.md §5):
 
 - I1 once per (process, session): ``_SEEN`` is marked BEFORE any DB work, so a
   failed/slow query never retries mid-session.
-- I2 home-only: the only card query filters ``session_id IN home_ids(...)``.
+- I2 home-only: the only card query uses the guard’s home filter.
 - I3 hard cap: <= ``MAX_CARDS`` lines, each <= ``MAX_LINE`` chars, block <=
   ``MAX_CHARS`` incl. header + overflow; truncation by whole lines only.
 - I5 fail-open: the turn waits at most ``BUDGET_S``; never raises.  A
@@ -210,14 +210,14 @@ def render(cards: Sequence[Mapping[str, Any]]) -> Optional[str]:
 
 
 # ── indexed read (I2, I5, I8) ───────────────────────────────────────────────
-def query_cards(ids: Sequence[str]) -> list[dict]:
+def query_cards(ids: Sequence[str], *, caller: Optional[str] = None) -> list[dict]:
     """Open cards homed at ``ids``: ONE read of the cross-board home index
     (:mod:`hermes_cli.kanban_home_index`), maintained on the kanban write
     path.  Never opens a board database.  Raises
     ``kanban_home_index.IndexUnavailable`` when the index cannot answer."""
     from hermes_cli import kanban_home_index
 
-    return kanban_home_index.open_cards(ids, timeout_s=INDEX_BUSY_S)
+    return kanban_home_index.open_cards(ids, caller=caller, timeout_s=INDEX_BUSY_S)
 
 
 # ── gates (I1, I6, R3) ──────────────────────────────────────────────────────
@@ -416,7 +416,7 @@ def _read_cards(session_id: str, ids: Optional[Sequence[str]],
         home = tuple(sorted({session_id, *([parent_session_id] if parent_session_id else []),
                              *known}))
     try:
-        return source, ("cards", query_cards(home))
+        return source, ("cards", query_cards(home, caller=session_id))
     except kanban_home_index.IndexUnavailable as exc:
         return source, ("no-index", str(exc))
 

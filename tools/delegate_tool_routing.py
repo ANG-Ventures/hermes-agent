@@ -110,7 +110,7 @@ def persist_task_route(child, creds, routing_cfg, *, source):
     return route, {"source": "provider", "provider": route["provider"]}
 
 
-def _shown_endpoint(url, missing):
+def shown_endpoint(url, missing="(no endpoint)"):
     """Scheme, host and path only: the error is stored, and any query value may be a credential."""
     if not url:
         return missing
@@ -118,7 +118,7 @@ def _shown_endpoint(url, missing):
 
 
 def _endpoint_mismatch(route, current, source):
-    was, now = _shown_endpoint(route.get("base_url"), "(no endpoint)"), _shown_endpoint(current, "(unset)")
+    was, now = shown_endpoint(route.get("base_url")), shown_endpoint(current, "(unset)")
     return ValueError(
         "boomerang routing-unavailable: selected endpoint credentials could not be resolved: "
         f"the unit was dispatched on {was}, but {source} is now {now}"

@@ -6,6 +6,7 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional
+from tools.delegate_tool_routing import shown_endpoint
 from utils import base_url_hostname, is_truthy_value, same_base_url_origin
 from hermes_cli.config import resolve_turn_limit
 from hermes_cli.fallback_config import is_auto_chain, remodel_chain_for_child, scoped_fallback_chain
@@ -392,14 +393,15 @@ def _resolve_child_credential_pool(
             if not effective_base_url or _pool_serves_endpoint(parent_pool, effective_provider, effective_base_url):
                 return parent_pool
             logger.debug("Parent %s pool has no entry for child endpoint %s; not sharing it",
-                         effective_provider, effective_base_url)
+                         effective_provider, shown_endpoint(effective_base_url))
         pool = _loaded_pool(effective_provider)
         if pool is not None and effective_base_url and not _pool_serves_endpoint(pool, effective_provider, effective_base_url):
             return None  # child keeps its fixed credential
         return pool
     except Exception as exc:
         if effective_provider == "custom":
-            logger.debug("Could not resolve custom credential pool for child endpoint '%s': %s", effective_base_url, exc)
+            logger.debug("Could not resolve custom credential pool for child endpoint '%s': %s",
+                         shown_endpoint(effective_base_url), exc)
         else:
             logger.debug("Could not load credential pool for child provider '%s': %s", effective_provider, exc)
     return None
@@ -483,7 +485,7 @@ def _direct_endpoint_credentials(v: dict, explicit_request_overrides, parent_bas
             if _lane_key:
                 provider = _lane_key
         except Exception as exc:
-            logger.debug("Could not resolve custom provider lane for '%s': %s", v["base_url"], exc)
+            logger.debug("Could not resolve custom provider lane for '%s': %s", shown_endpoint(v["base_url"]), exc)
 
     # Preserve the configured provider's request personality on an explicit endpoint.
     request_overrides = None
@@ -520,7 +522,7 @@ def _direct_endpoint_credentials(v: dict, explicit_request_overrides, parent_bas
                                                target_model=v["model"] or parent_model)
             api_key = runtime.get("api_key") or ""
         except Exception as exc:
-            raise ValueError(f"Cannot resolve a key for delegation.base_url ({v['base_url']}): {exc}. "
+            raise ValueError(f"Cannot resolve a key for delegation.base_url ({shown_endpoint(v['base_url'])}): {exc}. "
                              f"Set delegation.api_key for this endpoint.") from exc
     return _credential_bundle(
         v["model"], provider, v["base_url"], api_key, api_mode,
@@ -570,7 +572,7 @@ def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_
 
     api_key = runtime.get("api_key", "")
     if not api_key:
-        endpoint_hint = f", or set delegation.api_key for {explicit_base_url}" if explicit_base_url else ""
+        endpoint_hint = f", or set delegation.api_key for {shown_endpoint(explicit_base_url)}" if explicit_base_url else ""
         raise ValueError(
             f"Delegation provider '{configured_provider}' resolved but has no API key. "
             f"Set the appropriate environment variable or run 'hermes auth'{endpoint_hint}."
@@ -611,9 +613,11 @@ def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_
 def _apply_primary_endpoint(named: dict, values: dict) -> None:
     """Check the primary's URL and apply its wire override only if it actually won."""
     if not _resolver_kept_endpoint(named, values["base_url"]):
+        asked, got = shown_endpoint(values["base_url"]), shown_endpoint(named["base_url"])
+        differs = " with another query string or credentials" if asked == got else ""
         raise ValueError(
             f"Delegation provider '{values['provider']}' does not accept delegation.base_url "
-            f"({values['base_url']}); it resolved to {named['base_url']}. Remove delegation.base_url, "
+            f"({asked}); it resolved to {got}{differs}. Remove delegation.base_url, "
             f"or set delegation.api_key for a direct endpoint."
         )
     if values.get("api_mode"):

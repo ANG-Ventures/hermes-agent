@@ -829,6 +829,9 @@ def is_home_session(conn: sqlite3.Connection, task_id: str, session: Optional[st
     home = row[0] if row is not None else None
     if not home or not session:
         return False
+    typed = kb.typed_home_match(conn, task_id, [session])
+    if typed is not None:
+        return typed
     if kb.is_operator_home(home):
         return True
     return session in kb.home_ids(home)
