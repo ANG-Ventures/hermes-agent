@@ -1,0 +1,4 @@
+name: gemini-elr
+kind: model-provider
+version: 0.1.0
+description: Explicit Google Gemini API-credit provider

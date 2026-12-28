@@ -17,10 +17,13 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from typing import Any, Optional
 
+from agent.memory_manager_tools import resolve_memory_tool_alias
 from agent.subagents.effect_fence import refusal as fenced_refusal
 from approval.tool_policy import tool_policy_block
 from hermes_cli import middleware
-from session_rules.recovery import LEGACY_TOOL_ALIASES as _LEGACY_TOOL_ALIASES, normalize_tool_call_entries
+from session_rules.recovery import (
+    LEGACY_TOOL_ALIASES as _LEGACY_TOOL_ALIASES, RENAMED_MEMORY_TOOLS, normalize_tool_call_entries,
+)
 from tools import context as tool_context, schemas
 from tools.arg_coercion import coerce_tool_args
 from tools.connectors.effects import ApprovalSnapshot, approvals_checked, enforced
@@ -552,6 +555,8 @@ def _handle_function_call(
         function_args = {}
     trace = list(tool_request_middleware_trace or [])
     function_name = _LEGACY_TOOL_ALIASES.get(function_name, function_name)
+    if function_name in RENAMED_MEMORY_TOOLS:
+        function_name = resolve_memory_tool_alias(function_name, registry.get_all_tool_names()) or function_name
     ids = CallIds(task_id, session_id, tool_call_id, turn_id, api_request_id, conversation_id)
     start = time.monotonic()
     if refusal := tool_context.hosted_tool_refusal(function_name):

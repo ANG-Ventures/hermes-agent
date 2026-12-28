@@ -95,7 +95,7 @@ def test_profile_home_shares_the_host_flag(home, monkeypatch):
 
 def test_conclude_refused_and_journaled_under_flag(home, posts):
     data = window.write_flag(window.window_flag_path(), minutes=30, reason="cutover")
-    out = json.loads(_provider().handle_tool_call("mem0_conclude", {"conclusion": "Ace likes tea"}))
+    out = json.loads(_provider().handle_tool_call("memory_conclude", {"conclusion": "Ace likes tea"}))
     # journaled = kept; replay is the sole writeback, so the agent is told NOT to re-issue
     assert set(out) == {"result"}
     assert data["expires_at"] in out["result"] and "Do not re-issue" in out["result"]
@@ -112,8 +112,8 @@ def test_conclude_ignores_expired_flag(home, posts, caplog):
     _write_raw_flag(window.window_flag_path(), "2020-01-01T00:00:00Z")
     p = _provider()
     with caplog.at_level("WARNING"):
-        a = json.loads(p.handle_tool_call("mem0_conclude", {"conclusion": "one"}))
-        b = json.loads(p.handle_tool_call("mem0_conclude", {"conclusion": "two"}))
+        a = json.loads(p.handle_tool_call("memory_conclude", {"conclusion": "one"}))
+        b = json.loads(p.handle_tool_call("memory_conclude", {"conclusion": "two"}))
     assert a == b == {"result": "Fact stored."}
     assert len(posts) == 2
     assert not window.journal_path().exists()
@@ -121,7 +121,7 @@ def test_conclude_ignores_expired_flag(home, posts, caplog):
 
 
 def test_conclude_without_flag_unchanged(home, posts):
-    out = json.loads(_provider().handle_tool_call("mem0_conclude", {"conclusion": "x"}))
+    out = json.loads(_provider().handle_tool_call("memory_conclude", {"conclusion": "x"}))
     assert out == {"result": "Fact stored."}
     assert len(posts) == 1
 
@@ -131,7 +131,7 @@ def test_replay_bypasses_flag_and_drains_atomically(home, posts):
     window.write_flag(window.window_flag_path(), minutes=30, reason="cutover")
     p = _provider()
     for t in ("fact A", "fact B"):
-        p.handle_tool_call("mem0_conclude", {"conclusion": t})
+        p.handle_tool_call("memory_conclude", {"conclusion": t})
     assert posts == []
 
     seen_during = []
@@ -380,7 +380,7 @@ def test_close_cannot_finish_ahead_of_an_already_refused_conclude(home, monkeypa
 def test_conclude_after_close_stores_directly_without_journal(home, posts):
     window.write_flag(window.window_flag_path(), minutes=30, reason="t")
     window.close(lambda e: None)
-    out = json.loads(_provider().handle_tool_call("mem0_conclude", {"conclusion": "after"}))
+    out = json.loads(_provider().handle_tool_call("memory_conclude", {"conclusion": "after"}))
     assert out == {"result": "Fact stored."}
     assert len(posts) == 1 and not window.journal_path().exists()
 

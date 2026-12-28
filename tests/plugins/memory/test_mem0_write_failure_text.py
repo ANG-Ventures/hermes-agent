@@ -11,21 +11,21 @@ import pytest
 from plugins.memory.mem0 import _BREAKER_THRESHOLD
 from tests.plugins.memory.test_mem0_hindsight_backend import _call, make, stores  # noqa: F401
 
-READS = {"mem0_profile", "mem0_search"}
+READS = {"memory_profile", "memory_search"}
 # case -> (tool, what the agent asks for)
 WRITES = {
-    "conclude": ("mem0_conclude", {"conclusion": "the UPS is a PR3000"}),
-    "remember": ("mem0_remember", {"fact": "the UPS is a PR3000"}),
-    "supersede": ("mem0_remember", {"fact": "the NAS is at .20", "supersedes": "the NAS is at .10"}),
-    "forget": ("mem0_forget", {"memory_id": "live", "reason": "moved"}),
-    "restore": ("mem0_forget", {"memory_id": "gone", "restore": True}),
-    "delete": ("mem0_delete", {"memory_id": "live"}),
+    "conclude": ("memory_conclude", {"conclusion": "the UPS is a PR3000"}),
+    "remember": ("memory_remember", {"fact": "the UPS is a PR3000"}),
+    "supersede": ("memory_remember", {"fact": "the NAS is at .20", "supersedes": "the NAS is at .10"}),
+    "forget": ("memory_forget", {"memory_id": "live", "reason": "moved"}),
+    "restore": ("memory_forget", {"memory_id": "gone", "restore": True}),
+    "delete": ("memory_delete", {"memory_id": "live"}),
 }
 
 
 def _use(p, tool, args):
-    # mem0_remember is dispatched by tools/mem0_remember_tool.py, straight to the provider.
-    return p.remember(**args) if tool == "mem0_remember" else _call(p, tool, **args)
+    # memory_remember is dispatched by tools/mem0_remember_tool.py, straight to the provider.
+    return p.remember(**args) if tool == "memory_remember" else _call(p, tool, **args)
 
 
 def _seed(mem0):
@@ -41,7 +41,7 @@ def test_every_tool_that_writes_is_covered_here(make):  # noqa: F811
     from tools import mem0_remember_tool  # noqa: F401
     from tools.registry import registry
     names = {s["name"] for s in make().get_tool_schemas()}
-    names |= {n for n in registry.get_all_tool_names() if n.startswith("mem0_")}
+    names |= {n for n in registry.get_all_tool_names() if n.startswith("memory_")}
     assert names - READS == {tool for tool, _ in WRITES.values()}
 
 
@@ -68,9 +68,9 @@ def test_a_write_that_cannot_be_queued_says_so(stores, make, monkeypatch):  # no
     mem0, _, _ = stores
     p = make()
     mem0.fail_status = 503
-    assert _call(p, "mem0_conclude", conclusion="x")["queued"] is True  # kept and sent later: as before
+    assert _call(p, "memory_conclude", conclusion="x")["queued"] is True  # kept and sent later: as before
     monkeypatch.setattr(p, "_get_capture_pipeline", lambda: None)
-    assert "was NOT applied" in _call(p, "mem0_conclude", conclusion="x")["error"]
+    assert "was NOT applied" in _call(p, "memory_conclude", conclusion="x")["error"]
 
 
 def test_an_answer_that_leaves_it_open_is_not_called_unapplied(stores, make):  # noqa: F811
@@ -78,6 +78,6 @@ def test_an_answer_that_leaves_it_open_is_not_called_unapplied(stores, make):  #
     _seed(mem0)
     p = make()
     mem0.fail_status = 504
-    assert "may NOT have been applied" in _call(p, "mem0_forget", memory_id="live")["error"]
+    assert "may NOT have been applied" in _call(p, "memory_forget", memory_id="live")["error"]
     mem0.fail_status = 403
-    assert "rejected" in _call(p, "mem0_forget", memory_id="live")["error"]
+    assert "rejected" in _call(p, "memory_forget", memory_id="live")["error"]

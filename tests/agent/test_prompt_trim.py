@@ -38,6 +38,10 @@ TOOLS = ("terminal", "skills_list", "skill_view", "skill_manage", "skill_search"
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # Not this checkout: its live `git status` is in the prompt, and one that times out makes two builds differ.
+    empty = tmp_path / "cwd"
+    empty.mkdir()
+    monkeypatch.chdir(empty)
     pb.clear_skills_system_prompt_cache(clear_snapshot=True)
     (tmp_path / "SOUL.md").write_text(SOUL, encoding="utf-8")
     skill = tmp_path / "skills" / "devops" / "docker-ops" / "SKILL.md"

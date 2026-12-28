@@ -60,7 +60,7 @@ CREATE INDEX IF NOT EXISTS idx_cq_lease ON capture_queue(status, leased_until);
 _VALID_STATUS = ("pending", "inflight", "done", "dead")
 
 # Row kinds. 'turn' = a per-turn auto-capture (server-side extraction behind the certified gate).
-# 'conclude' = a foreground mem0_conclude whose POST failed at the connection level; it lands
+# 'conclude' = a foreground memory_conclude whose POST failed at the connection level; it lands
 # verbatim (infer=false), never through extraction.
 KIND_TURN = "turn"
 KIND_CONCLUDE = "conclude"
@@ -90,7 +90,7 @@ def idem_key(session_id: str, turn_ordinal: int, user: str, assistant: str, host
 
 
 def conclude_idem_key(user_id: str, agent_id: str, text: str, host: str = "") -> str:
-    """Key for a queued mem0_conclude: the same fact re-issued while the store is down maps to one
+    """Key for a queued memory_conclude: the same fact re-issued while the store is down maps to one
     row. Whitespace-collapsed, case kept (paths/hostnames are case-sensitive). The target host is
     part of the key: the queue file is shared by every profile on the machine, and two profiles
     pointed at different mem0 hosts concluding the same fact are two writes, not one."""

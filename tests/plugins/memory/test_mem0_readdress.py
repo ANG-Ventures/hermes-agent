@@ -32,11 +32,11 @@ def held(stores, make):  # noqa: F811
     mem0, hs, home = stores
     p = make(pin_user_id=True)
     mem0.stop()
-    assert _call(p, "mem0_conclude", conclusion="the NAS is at .10")["queued"] is True
+    assert _call(p, "memory_conclude", conclusion="the NAS is at .10")["queued"] is True
     p.sync_turn("my DNS is AdGuard", "noted", session_id="s")
     window.write_flag(window.window_flag_path(), minutes=5, reason="write flip")
     for text in ("the UPS is a PR3000", "the NAS is at .10"):  # the second is also in the queue
-        assert "journaled" in _call(p, "mem0_conclude", conclusion=text)["result"]
+        assert "journaled" in _call(p, "memory_conclude", conclusion=text)["result"]
     p.shutdown()
     return mem0, hs, home
 

@@ -53,7 +53,10 @@ def _board_slug_arg(args: argparse.Namespace, cmd: str, *, must_exist: bool) -> 
 
 
 def _cmd_boards_list(args: argparse.Namespace) -> int:
-    boards = kb.list_boards(include_archived=bool(getattr(args, "all", False)))
+    try:
+        boards = kb.list_boards(include_archived=bool(getattr(args, "all", False)))
+    except ValueError as exc:   # a board.json whose archived flag is not true or false
+        return _err(str(exc), 2)
     current = _scoped_board(args)
     # Enumeration: the enrich loop asks every board on disk for its counts; scoping
     # the loop body keeps any future per-board call added here covered by construction.
@@ -70,7 +73,7 @@ def _cmd_boards_list(args: argparse.Namespace) -> int:
     print(f"{'':2s}  {'SLUG':24s}  {'NAME':28s}  COUNTS")
     for b in boards:
         marker = "●" if b["is_current"] else " "
-        name = (b.get("name") or "") + (" [archived]" if b.get("archived") else "")
+        name = (b.get("name") or "") + (" [archived]" if b.get("archived") is True else "")
         print(f"{marker:2s}  {b['slug']:24s}  {name:28s}  {_fmt_counts(b['counts'] or {}, '(empty)')}")
     if current:
         print(f"\nThis call is scoped to: "

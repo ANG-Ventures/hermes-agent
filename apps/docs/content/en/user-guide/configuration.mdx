@@ -256,6 +256,21 @@ records:
 
 `"shadow"` writes these rows and changes nothing else. `"on"` also stores who wrote each queued message, and that changes the queue: a person's message runs before waiting automation, and a session holds at most 8 waiting automation messages. A row that fails to write never stops a message or a reply.
 
+`records.executions` is separate: each profile's own `config.yaml` sets it. It chooses how Hermes decides whether the running code is a card's worker or something that worker started:
+
+```yaml
+records:
+  executions: "off"
+```
+
+| Value | Effect |
+|---|---|
+| `"off"` | Environment variables and context flags decide (default) |
+| `"shadow"` | The same, and `record_mismatch name=executions` is logged where the typed value would answer differently |
+| `"on"` | The typed value decides |
+
+A process reads `records.executions` once per profile, so a change takes effect at the next process start: restart the gateway after changing it.
+
 ## Environment Variable Substitution
 
 You can reference environment variables in `config.yaml` using `${VAR_NAME}` syntax:

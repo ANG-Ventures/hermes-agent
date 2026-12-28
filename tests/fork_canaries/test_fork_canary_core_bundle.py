@@ -1,7 +1,7 @@
 """Fork canary: the five fork-only names in the shared core tool bundle (audit item CORE).
 
 ``toolsets._HERMES_CORE_TOOLS`` is one upstream list that every ``hermes-*`` platform bundle copies. The
-fork adds five names to it: ``skill_search``, ``kanban_attachment_read``, ``mem0_remember``,
+fork adds five names to it: ``skill_search``, ``kanban_attachment_read``, ``memory_remember``,
 ``session_model`` and ``browser_lease_release``. A merge that takes upstream's list drops them with no
 error: the tool modules still import and register, ``resolve_toolset`` still answers, the model just
 never sees the tool.
@@ -14,7 +14,7 @@ import pytest
 
 from tools.toolsets import TOOLSETS, resolve_toolset
 
-FORK_CORE_TOOLS = ("skill_search", "kanban_attachment_read", "mem0_remember", "session_model",
+FORK_CORE_TOOLS = ("skill_search", "kanban_attachment_read", "memory_remember", "session_model",
                    "browser_lease_release")
 
 # Every bundle that carries the whole core list. hermes-acp, hermes-api-server and hermes-webhook

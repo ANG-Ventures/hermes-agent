@@ -70,9 +70,11 @@ WORKER_ORDER_OFF_REL = Path("state") / "worker-loop-resources.off"
 DEMAND_REL = Path("var") / "placement" / "demand"
 DEFAULT_MAX_AGE_S = 120.0
 # t_2a7a47d6: door units whose id starts with one of these are NOT interchangeable with their workload's other units
-# (a main-train step run in the ci door, scripts/lib/main_train_door.py): /demand/authorize starts no LATER
-# equal-urgency unit of the workload while one waits (bounded by door_hold_max_s). Every other unit stays interchangeable.
-ORDERED_UNIT_PREFIXES = ("main-train-",)
+# (a main-train step run in the ci door, scripts/lib/main_train_door.py; t_ff7c47a5: one docker-VM of the build lane,
+# fleet-ops-scripts ci-runners/prism-docker-vm, which needs far more room than a runner): /demand/authorize starts no
+# LATER equal-urgency unit of the workload while one waits (bounded by door_hold_max_s). Every other unit stays
+# interchangeable.
+ORDERED_UNIT_PREFIXES = ("main-train-", "dockervm-")
 _SAID: set = set()
 
 

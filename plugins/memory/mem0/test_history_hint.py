@@ -1,4 +1,4 @@
-"""Unit tests for the mem0_search identifier detector plus lcm_grep hint (t_1d8d5081).
+"""Unit tests for the memory_search identifier detector plus lcm_grep hint (t_1d8d5081).
 
 No store or network is touched. Run from the repo root:
   python -m pytest plugins/memory/mem0/test_history_hint.py -q -o addopts=""
@@ -122,7 +122,7 @@ ROWS = [{"memory": "m", "score": 0.9}]
 @pytest.mark.parametrize("rows", [ROWS, []])
 def test_hint_present_with_switch_on(rows):
     reply = json.loads(_provider(True, rows).handle_tool_call(
-        "mem0_search", {"query": "what happened on PR #1320"}))
+        "memory_search", {"query": "what happened on PR #1320"}))
     assert "1320" in reply["history_hint"] and "lcm_grep" in reply["history_hint"]
     if rows:
         assert reply["results"][0]["memory"] == "m" and reply["count"] == 1
@@ -134,7 +134,7 @@ def test_hint_present_with_switch_on(rows):
 @pytest.mark.parametrize("rows", [ROWS, []])
 def test_no_hint_without_identifier(rows):
     reply = json.loads(_provider(True, rows).handle_tool_call(
-        "mem0_search", {"query": "where did we decide the local dns split"}))
+        "memory_search", {"query": "where did we decide the local dns split"}))
     assert "history_hint" not in reply
 
 
@@ -143,9 +143,9 @@ def test_no_hint_without_identifier(rows):
 def test_switch_off_byte_identical_to_main(rows, q):
     # Switch off = the switch-on reply minus history_hint, byte for byte (docs leg off).
     # Derived from the live reply so a new result field does not make this stale.
-    on = json.loads(_provider(True, rows).handle_tool_call("mem0_search", {"query": q}))
+    on = json.loads(_provider(True, rows).handle_tool_call("memory_search", {"query": q}))
     on.pop("history_hint", None)
-    assert _provider(False, rows).handle_tool_call("mem0_search", {"query": q}) == json.dumps(on)
+    assert _provider(False, rows).handle_tool_call("memory_search", {"query": q}) == json.dumps(on)
 
 
 def test_initialize_reads_block(monkeypatch, tmp_path):
