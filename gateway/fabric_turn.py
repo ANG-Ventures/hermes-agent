@@ -149,6 +149,8 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     if result.get("left_silent"):
         reply = (f"({result['left_silent']} did not answer when this chat left it: its last messages may be missing "
                  f"from what {result['host']} read.)\n\n" + reply)
+    if result.get("owed_line"):
+        reply = f"{result['owed_line']}\n\n{reply}"
     # The conversation's rows are on the host and in the central copy; these two are this gateway's own record. What
     # the far agent said of the turn (failed, not completed) stays with it: a failure's text is not a normal answer,
     # and a turn the provider refused is not written here as a message the model is sent again.

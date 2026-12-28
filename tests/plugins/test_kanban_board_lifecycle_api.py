@@ -8,6 +8,7 @@ these assert the response shape as well as the on-disk outcome.
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -124,3 +125,23 @@ def test_blank_board_query_is_omitted_not_default(client, tmp_path):
         assert not [t for t in kb.list_tasks(conn) if t.title == "stray"]
     (tmp_path / ".hermes" / "config.yaml").write_text("kanban:\n  bare_verb: default\n", encoding="utf-8")
     assert client.get("/api/plugins/kanban/board?board=%20").status_code == 200
+
+
+def test_archived_flag_that_is_not_a_bool_is_refused_by_name(client):
+    client.post("/api/plugins/kanban/boards", json={"slug": "widget", "name": "Widget"})
+    path = kb.board_metadata_path("widget")
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "archived": "false"}), encoding="utf-8")
+
+    for url in ("/api/plugins/kanban/boards", "/api/plugins/kanban/board?board=widget"):
+        r = client.get(url)
+        assert r.status_code == 400, r.text
+        assert 'board widget is unreadable (its board.json has "archived": "false")' in r.json()["detail"]
+
+
+@pytest.mark.parametrize("value,live", [(False, True), (True, False), ("false", False), (0, False)])
+def test_event_stream_opens_only_on_a_board_that_is_not_archived(client, value, live):
+    client.post("/api/plugins/kanban/boards", json={"slug": "widget"})
+    path = kb.board_metadata_path("widget")
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "archived": value}), encoding="utf-8")
+    plugin = sys.modules["hermes_kanban_plugin_lifecycle_test"]
+    assert plugin._ws_board_live("widget") == ("widget" if live else None)

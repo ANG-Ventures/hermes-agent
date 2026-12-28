@@ -4103,10 +4103,7 @@ class GatewayKanbanWatchersMixin:
             when users create a new board mid-run: no restart required,
             the next tick picks it up automatically.
             """
-            try:
-                boards = _kb.list_boards(include_archived=False)
-            except Exception:
-                boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+            boards = _kb.sweep_boards()
             # Tick-series cost (spec v0.3 §3.6 / I-7): the WHOLE tick, build()
             # through the end of the board loop, on this thread's CPU clock.
             _t_cpu0, _t_wall0 = time.thread_time(), time.perf_counter()
@@ -4311,10 +4308,7 @@ class GatewayKanbanWatchersMixin:
             # fire a false "dispatcher stuck" warning that never clears. Shares
             # the exact gate the dispatcher uses so the two can't drift.
             _review_probe = _kbd.review_dispatch_enabled()
-            try:
-                boards = _kb.list_boards(include_archived=False)
-            except Exception:
-                boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+            boards = _kb.sweep_boards()
             for b in _kb.enumerating_each(boards):
                 slug = b.get("slug") or _kb.DEFAULT_BOARD
                 conn = None
@@ -4372,10 +4366,7 @@ class GatewayKanbanWatchersMixin:
                     "kanban auto-decompose: import failed (%s); skipping", exc,
                 )
                 return 0
-            try:
-                boards = _kb.list_boards(include_archived=False)
-            except Exception:
-                boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+            boards = _kb.sweep_boards()
             attempted = 0
             successes = 0
             # Enumeration: sweeps every board on disk looking for triage cards.

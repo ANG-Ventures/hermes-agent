@@ -75,7 +75,7 @@
         "existing": false
       },
       {
-        "id": "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[mem0_remember]",
+        "id": "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[memory_remember]",
         "existing": false
       },
       {

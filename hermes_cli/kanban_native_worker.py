@@ -234,8 +234,10 @@ class _Heartbeat(threading.Thread):
 
 def run() -> int:
     from agent.delegation_context import claim_kanban_worker_authority
+    from agent.execution import enter_process_from_env
 
     claim_kanban_worker_authority()
+    enter_process_from_env()
     task_id = os.environ.get("HERMES_KANBAN_TASK") or ""
     workspace = os.environ.get("HERMES_KANBAN_WORKSPACE") or ""
     if not task_id:
