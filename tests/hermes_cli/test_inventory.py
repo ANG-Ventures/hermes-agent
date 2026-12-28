@@ -21,12 +21,16 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
 
 from hermes_cli.inventory import (
     ConfigContext,
     build_models_payload,
     load_picker_context,
 )
+
+pytestmark = pytest.mark.usefixtures("lane_names")
 
 
 # ─── load_picker_context ───────────────────────────────────────────────

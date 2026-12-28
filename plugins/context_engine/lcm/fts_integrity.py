@@ -41,7 +41,7 @@ from .fts_index import (
     _fts_needs_rebuild_structural,
     quote_sql_identifier,
 )
-from .sqlite_util import connect_read, guard_connection
+from .sqlite_util import connect_read, guard_connection, says_nothing_about_the_data
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +122,8 @@ def _check_a_copy(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> dic
     except sqlite3.OperationalError as exc:
         if _is_disk_full(str(exc)):
             raise NoSpace(exc) from exc
+        if says_nothing_about_the_data(exc):
+            return {"status": "unchecked", "detail": str(exc)}
         raise
     if result["status"] == "unchecked" and _is_disk_full(result["detail"]):
         raise NoSpace(result["detail"])
@@ -157,10 +159,10 @@ def repair_apply_lines(label: str, result: dict[str, Any]) -> list[str]:
 
 def _run_check(private: sqlite3.Connection, spec: ExternalContentFtsSpec) -> dict[str, str]:
     """The check itself. Takes the write lock of *private*'s file; no other thread may be using that connection."""
-    if _fts_needs_rebuild_structural(private, spec) or _fts_count_parity_mismatch(private, spec):
-        return {"status": "fail", "detail": "structural repair needed"}
     table = quote_sql_identifier(spec.table_name)
     try:
+        if _fts_needs_rebuild_structural(private, spec) or _fts_count_parity_mismatch(private, spec):
+            return {"status": "fail", "detail": "structural repair needed"}
         private.execute("BEGIN IMMEDIATE")
         private.execute(f"INSERT INTO {table}({table}, rank) VALUES('integrity-check', 1)")
     except sqlite3.DatabaseError as exc:

@@ -11,6 +11,7 @@ from gateway import session_queue_hold
 from gateway.config import Platform
 from gateway.session_completion_notes import _NOTED_PRODUCERS, _producer
 from gateway.session_operator import check_local_input, is_viewer_input
+from persistence.authority.admissions import claim_order, overtaken
 from persistence.core.errors import AuthorityRefusal
 from session_rules.automation import automation_descriptor
 
@@ -77,7 +78,7 @@ async def _validate(authority, ref, live, row):
 
 async def ready_batch(authority, ref, live, pending):
     """Preflight every follower. A refusal is the follower's, never the head's."""
-    queued = [r for r in pending if r['status'] == 'queued']
+    queued = sorted((r for r in pending if r['status'] == 'queued'), key=session_queue_hold.queue_order)
     # The priority head may be anywhere in sequence order. It runs alone, never with the waiting FIFO.
     if any(row.get('intent') == 'redirect' for row in queued):
         return []
@@ -88,6 +89,8 @@ async def ready_batch(authority, ref, live, pending):
     for row in queued:
         kind = _kind(live, row)
         if not kind or session_queue_hold.is_held(live, row['request_id']):
+            break
+        if overtaken(row.get('author_kind'), row.get('seq', 0), [(r.get('author_kind'), r.get('seq', 0)) for r in batch]):
             break
         name, key = kind
         if name not in keys and keys:
@@ -172,7 +175,9 @@ async def unknown_group(store, ref, admission_id, generation):
     requested = next((r for r in members if r.admission_id == admission_id), None)
     if requested is None:
         return []  # leave the original verb to refuse the stale id/generation
-    return [r for r in members if r.owner_epoch == requested.owner_epoch]
+    # In claim order: callers read the first member as the head the claim named.
+    return sorted((r for r in members if r.owner_epoch == requested.owner_epoch), key=lambda r: claim_order(
+        intent=r.intent, author_kind=r.author_kind, rank=r.rank, seq=r.seq))
 
 
 def _refresh_resumes(authority, store, ref, rows):

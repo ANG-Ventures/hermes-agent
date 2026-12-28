@@ -34,6 +34,7 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from agent.memory_provider import MemoryProvider, is_trivial_prompt, spawn_context_thread
+from agent.redact import register_credential_redaction_value
 from agent.secret_scope import UnscopedSecretError, get_secret
 from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
@@ -1059,7 +1060,6 @@ class Mem0MemoryProvider(MemoryProvider):
                            _url_origin(self._host), _url_origin(file_host))
             return None
         self._admin_api_key = new_key
-        from agent.redact import register_credential_redaction_value
         register_credential_redaction_value("mem0.admin_api_key", new_key)
         return new_key
 
@@ -1483,7 +1483,6 @@ class Mem0MemoryProvider(MemoryProvider):
             # ``cat mem0.json`` / ``docker inspect`` / read_file result and it lands verbatim in
             # state.db and blackbox (t_9627c5fd). Register the exact value for this profile, in the
             # non-evictable credential slot: vault fills must not push it out after init.
-            from agent.redact import register_credential_redaction_value
             register_credential_redaction_value("mem0.admin_api_key", self._admin_api_key)
         self._ca_bundle = str(self._config.get("ca_bundle", "") or "").strip()
         self._pin_user_id = self._truthy(self._config.get("pin_user_id", False))
@@ -1528,7 +1527,6 @@ class Mem0MemoryProvider(MemoryProvider):
         if problem:
             logger.error("mem0: configured backend ignored, staying on mem0: %s", problem)
         if self._recall_backend == "hindsight":
-            from agent.redact import register_credential_redaction_value
             from . import hindsight_backend
             if hs_key := str(self._config.get("hindsight_api_key") or "").strip():
                 register_credential_redaction_value("mem0.hindsight_api_key", hs_key)

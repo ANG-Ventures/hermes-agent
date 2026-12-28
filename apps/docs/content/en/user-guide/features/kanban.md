@@ -1230,6 +1230,7 @@ Config knobs (all under `kanban:` in `~/.hermes/config.yaml`):
 | `auto_decompose_per_tick` | `3` | Cap on decompositions per dispatcher tick. Excess defers to the next tick. |
 | `orchestrator_profile` | `""` | Agent assigned to the root/orchestration task after decomposition. Empty = the root task keeps its own assignee, else the active default agent. |
 | `orchestrator_guidance_gate` | `true` | Only a card that decomposes work gets the "Orchestrator mode" block in its worker prompt: one assigned to `orchestrator_profile`, one that loads the `kanban-orchestrator` skill, or one that says decompose in its title or body. `kanban.orchestrator_guidance_gate: false` gives it to every worker. |
+| `closed_loadout` | `true` | Whether the card body line `loadout: closed` works. A card with that line starts its worker cut down, for a job that needs only the card and one repository (a PR review, a fix with a failing test): the `kanban-worker-closed` skill replaces `kanban-worker`, and only the `file`, `terminal`, `code_execution` and board tools stay, so the skills index, memory (`MEMORY.md`, `USER.md` and the memory provider), `skills.auto_load`, web and browser tools are not in the prompt. SOUL.md, the task protocol, the card's own `skills`, hooks and command approval do not change. A card without the line is not affected. `false` ignores the line. It is also ignored, with a warning in the dispatcher log, when the worker could not load `kanban-worker-closed`: the profile lacks or disables it, or the card's loop runs on a pool host and the skill is not in a shared skill directory the hosts mirror. Limits: install `kanban-worker-closed` next to `kanban-worker`, once, and for the worker's operating system. A copy limited to another system, or two copies, is not detected and the worker exits at start; in a profile without `kanban-worker`, a card whose own `skills` are all missing is blocked, not started. Set `kanban.closed_loadout` in the root `config.yaml`; read at every spawn. |
 | `default_assignee` | `""` | Where a child task lands when the LLM picks an unknown agent. Empty = fall back to the root task's assignee, else the active default. |
 | `auto_subscribe_on_create` | `true` | When `kanban_create` runs inside a persistent gateway/TUI session, terminal events resume that originating agent with a synthetic status turn. Set to `false` for passive completion or to require explicit `kanban_notify-subscribe` calls. Independent of `auto_decompose`. |
 | `cli_auto_subscribe` | `false` | Same auto-subscribe, but for `hermes kanban create` run on the CLI. Off by default because scripts and cron jobs also drive the CLI. When on, only a create carrying a full gateway session identity (`HERMES_SESSION_PLATFORM` + `HERMES_SESSION_CHAT_ID`, which the gateway exports into terminal subprocesses) subscribes; a bare CLI/cron/script create stays silent either way. |
@@ -1292,6 +1293,52 @@ surfaces, failures, blocked/review/human rows, `operator:` homes, and any row
 that has already failed once. Turns for different sessions are never combined.
 Off switch: create `<HERMES_HOME>/state/boomerang-coalesce.disabled` and every
 completion gets its own immediate turn again.
+
+#### Board-wake children
+
+At most `delegation.boomerang.wake_child.max_concurrent` (default `10`) of these
+children run at once in one gateway. Further wakes wait and start in arrival
+order. A waiting wake is a persisted claim: a gateway restart puts it back in its
+place without spending the wake's one restart retry, before any new wake gets a
+slot, and its 45-minute limit starts when its child starts.
+
+When a waiting wake's turn comes, the emergency stop
+(`<HERMES_HOME>/state/boomerang-wake.disabled`), the card and its home session are
+read again. With the stop present, or when a child may no longer handle the card
+(for example it gained a `spend` tag), no child runs and the original wake goes to
+the session that is the card's home now. A wake whose card was closed or deleted
+meanwhile, or whose review was answered, ends with outcome `dropped` and leaves one
+comment on the card that says why. A job's report (`mechanical_wake`) is not dropped
+then: it goes to the home session. A comment, an edit or a new home does not void the
+child's verdict; a new run, send-back or status change does.
+
+Every child asks the emergency stop once more right before it starts, also a wake
+that did not wait, a second child after an interrupt or a model fallback, and a
+rerun after a restart. A child stopped there does not run, and the wake goes to the
+card's home.
+
+A delivery to a chat that does not answer within 300 seconds gives up the wake's
+slot, stays owed and is retried.
+
+The waiting wakes are in `<HERMES_HOME>/gateway/kanban_boomerang_wake.json`. When that
+file is damaged, the gateway keeps it beside the original as
+`kanban_boomerang_wake.damaged-<date>.json`, logs an error, pages once and goes on
+with an empty queue. The wakes in the kept file are not run.
+
+A waiting wake is merged into a newer wake for the same card and the same live
+home session when both ask for the same kind of read, or when the card has changed status
+since the older one arrived. The newer wake takes the older one's place in line
+and carries its text; the older claim closes with outcome `merged` and names the
+newer one in `merged_into`. Wakes a job reports (`mechanical_wake`) are never
+merged, and a wake whose child has started is never merged.
+
+`hermes gateway status` shows how many children run, how many wakes wait and how
+long the oldest has waited. The gateway log has one `queued` line per wake that
+waits and one `starts after N s in the queue` line when it starts.
+
+Off switch: `max_concurrent: 0` starts every wake at once. The setting is read at
+every wake, with no restart. Questions between sessions
+(`delegation.boomerang.ask_session`) do not count towards the cap.
 
 | Key | Default | Description |
 | --- | --- | --- |

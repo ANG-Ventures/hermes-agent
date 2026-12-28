@@ -28,7 +28,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from tools.context import is_interrupted
 
-from . import _FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only
+from . import (_FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only,
+               register_credential_redaction_value)
 from .capture_pipeline import default_queue_path
 from .capture_queue import KIND_CONCLUDE, conclude_idem_key, end_delete_hold, held_by_delete
 
@@ -210,7 +211,6 @@ class HindsightClient(_DirectRestMem0Client):
                 return ""
         except Exception:   # not there, or half written: the 401 stands, and the next one reads again
             return ""
-        from agent.redact import register_credential_redaction_value
         register_credential_redaction_value("mem0.hindsight_api_key", key)
         return key
 

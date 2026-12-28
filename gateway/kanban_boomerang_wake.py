@@ -33,6 +33,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+from gateway import kanban_wake_queue as wake_queue
 from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
 from utils.jsonl import read_keyed_jsonl
 
@@ -97,6 +98,7 @@ TERMINAL_FIELDS = frozenset({
     "key", "task_id", "board", "event_id", "kind", "row", "state", "outcome", "reason", "action", "status",
     "card_status", "claimed_at", "finished_at", "delegation_id", "resurfaced", "resurface_delivered",
     "blocked_budget_exhausted", "restart_redispatch", "redispatched_as", "tried_action",
+    "merged_into",        # t_af5e0309: the newer wake that took this one over while both were queued
     "interrupt_reason",   # t_cc0f520a: why the first child was interrupted before its one re-run
 })
 #: Kill switch for the backoff, dead-letter and claim pruning (present = pre-t_827d5940 behaviour).
@@ -151,17 +153,8 @@ class BoomerangWakeState:
 
     def _read(self) -> dict:
         """The hot file with the archived terminal claims merged under ``claims`` (hot wins on a key)."""
-        self._disk_sha = None
         archived = self._read_archive()
-        try:
-            blob = self.path.read_bytes()
-            raw = json.loads(blob.decode("utf-8-sig"))
-        except (OSError, ValueError):
-            raw, blob = None, None
-        if blob is not None:
-            self._disk_sha = hashlib.sha256(blob).hexdigest()
-        if not isinstance(raw, dict):
-            raw = {}
+        raw, self._disk_sha = wake_queue.read_state(self.path)
         if archived:
             hot = raw.get("claims")
             raw["claims"] = {**archived, **(hot if isinstance(hot, dict) else {})}
@@ -1136,14 +1129,7 @@ def collect_candidates(kb: Any, conn: Any, board: str, task: Any, events: list, 
     for ev in events:
         if ev.id in skip:
             continue
-        payload = ev.payload
-        if ev.kind == "review_requested":
-            payload = review_payload(kb, conn, task_id, _field(task, "result"), ev.payload, ev.run_id,
-                                     pr_health, memo)
-            payload["human_reviewer"] = human_reviewer(ev.payload, task)
-            payload["operator_read"] = operator_read(task)
-            payload["park_return"] = park_return(ev.payload, task)
-        disp = classify_event(ev.kind, payload, task, retries)
+        disp = wake_queue.classify_now(kb, conn, task, ev, retries, pr_health, memo)
         if disp.verdict == "auto":
             out[ev.id] = disp
     return out
@@ -2919,7 +2905,7 @@ async def post_line(runner: Any, entry: dict, text: str) -> bool:
         if adapter is None:
             raise RuntimeError("no adapter")
         meta = {"thread_id": route["thread_id"]} if route.get("thread_id") else {}
-        res = await adapter.send(route.get("chat_id"), text, metadata=meta)
+        res = await wake_queue.bounded(adapter.send(route.get("chat_id"), text, metadata=meta))
         if getattr(res, "success", None) is not True:
             err = str(getattr(res, "error", None) or res)
             failure["permanent"] = _permanent_send_error(err, getattr(res, "error_kind", None))
@@ -3170,8 +3156,8 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None, *,
                 "fork_died": bool(e.get("fork_died")),   # t_525de3f0 exception, kept at release
                 "items": [{"kind": e.get("kind"), "trigger": "boomerang_wake_resurface",
                            "event_ts": e.get("event_ts")}]})
-        ok = await _ow.deliver_turn(runner, home, text if text is not None else str(entry.get("wake_text") or ""),
-                                    cards)
+        ok = await wake_queue.bounded(_ow.deliver_turn(
+            runner, home, text if text is not None else str(entry.get("wake_text") or ""), cards))
         if ok is not True:   # no admission receipt (busy queue at cap, no handler): not delivered
             logger.warning("kanban boomerang-wake: turn for %s not admitted by the adapter", entry.get("task_id"))
             failure["error"] = "turn not admitted"
@@ -3695,7 +3681,10 @@ async def _run_child_watched(runner: Any, entry: dict, state: BoomerangWakeState
     watcher = asyncio.ensure_future(_note_child_session(entry, state, runner))
     try:
         return await asyncio.get_running_loop().run_in_executor(
-            _CHILD_THREADS, contextvars.copy_context().run, run_child, parent, goal or build_goal(entry), mode)
+            _CHILD_THREADS, contextvars.copy_context().run, wake_queue.unless_stopped, entry, state, run_child,
+            parent, goal or build_goal(entry), mode)
+    except wake_queue.WakeStopped:
+        return await wake_queue.stopped(runner, entry, state, retry=goal is not None)
     finally:
         watcher.cancel()
 
@@ -3964,12 +3953,6 @@ def _wake_route(entry: dict, parent: Any, routing: Any = None) -> Optional[dict]
     return out or None
 
 
-def _same_effort(effort: str, parent: Any) -> bool:
-    from hermes_constants import parse_reasoning_effort
-
-    return parse_reasoning_effort(effort) == getattr(parent, "reasoning_config", None)
-
-
 class _FallBackGate:
     """Called on the child's thread before an overridden wake reruns on the parent (t_54bbaca0):
     False while the gateway stops or once the claim is cancelled (budget), so no second child
@@ -3987,6 +3970,7 @@ class _FallBackGate:
         into the home's text instead)."""
         if self.stopping():
             return False
+        wake_queue.refuse_if_stopped(self.state)   # the parent's model would be a second child
         note = "; ".join(filter(None, (self.unusable, line)))
         try:
             live = self.state.update_claim(self.key, unless_state=(STATE_CANCELLED, STATE_TERMINAL),
@@ -4022,6 +4006,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             await _fail(runner, live, "blocked assessment budget exhausted; owner assessment required", state)
         return
     route, extra, busy_s = None, {}, None
+    from gateway.kanban_wake_child_route import same_effort
     from tools.delegate_tool_fork import LiveParentForkRefused
 
     try:
@@ -4039,7 +4024,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         # the parent (live or not).
         if route and route.get("effort"):   # t_54bbaca0: an effort override keeps the parent's model and lane
             extra["wake_effort_applied"] = route["effort"]   # t_d3b04ec1: not the card's raw ``wake_effort``
-            if mode == "fork" and not _same_effort(route["effort"], parent):
+            if mode == "fork" and not same_effort(route["effort"], parent):
                 # A changed effort changes the request fingerprint, so it cannot be a fork.
                 mode = MODE_FRESH
         if route and route.get("model"):   # t_54bbaca0: a model override runs fresh on its own model
@@ -4181,13 +4166,15 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
 
 async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: int, kind: str, event_ts: Any,
                    disposition: Any, wake_text: str, home_sid: Optional[str], route: dict, path: str,
-                   state: Optional[BoomerangWakeState] = None, key: Optional[str] = None) -> bool:
+                   state: Optional[BoomerangWakeState] = None, key: Optional[str] = None,
+                   queued_at: Optional[float] = None) -> bool:
     """Claim ``(board, task, event)`` and start its child.
 
     True: accepted, the caller withholds the wake and may advance its cursor. False: another
     path already owns the event, the caller does nothing. Raises when the dispatch itself
     fails; the caller then posts the warning line and surfaces the wake (INV-6).
-    ``key`` overrides the claim key (the restart redispatch, which already spent the retry)."""
+    ``key`` overrides the claim key (the restart redispatch, which already spent the retry),
+    ``queued_at`` its place in the wake queue."""
     if disposition.verdict != "auto":   # explicit equality ONLY (pass-3 RC-B)
         raise ValueError(f"not an auto disposition: {disposition.verdict!r}")
     state = state or BoomerangWakeState()
@@ -4242,6 +4229,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         "child_session": None, "subagent_id": None, "state": STATE_CLAIMED,
         "claimed_at": _time.time(), "max_minutes": MAX_MINUTES, "resurfaced": False,
     }
+    entry.update(await wake_queue.claim_fields(runner, entry, redispatch, queued_at))
     if redispatch:
         entry["restart_redispatch"] = True
     if not await asyncio.to_thread(state.claim, key, entry):
@@ -4254,7 +4242,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
             "expected_artifacts": [], "max_minutes": MAX_MINUTES, "pgrep_pattern": None})
         if disposition.row == "crash_first_occurrence" and not redispatch:
             await asyncio.to_thread(state.bump_retry, task_id)   # D-13: one automatic retry
-        _INFLIGHT[key] = asyncio.ensure_future(run_entry(runner, entry, state))
+        _INFLIGHT[key] = asyncio.ensure_future(wake_queue.run_queued(runner, entry, state, run_entry))
         logger.info("kanban notifier: boomerang-wake %s disposition=auto row=%s path=%s delegation=%s",
                     task_id, disposition.row, path, entry["delegation_id"])
     except Exception:
@@ -4434,6 +4422,7 @@ async def _cancel_then_resurface(runner: Any, entry: dict, state: BoomerangWakeS
             await asyncio.sleep(0.2)
         if _alive(entry["key"]):
             await asyncio.to_thread(state.update_claim, entry["key"], cancel_timeout=True)
+            wake_queue.QUEUE.leave(entry["key"])   # a child that never exits must not hold its slot for good
         logger.info("kanban boomerang-wake: cancelled child of %s (signal=%s)", entry["task_id"], sent)
     finally:
         await _lost(runner, entry, "timeout", state)
@@ -4480,7 +4469,7 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
     if not state.path.exists():
         return 0
     try:   # the one retry loop for undelivered handbacks (paced: t_827d5940 backoff)
-        await deliver_handbacks(runner, state, paced=True)
+        await wake_queue.drain(runner, state)
     except Exception as exc:
         logger.warning("kanban boomerang-wake: handback drain failed: %s", exc)
     if _gateway_stopping(runner):
@@ -4489,7 +4478,8 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
     await _maybe_prune_claims(state, now)
     handled = 0
     claims = await asyncio.to_thread(state.claims)
-    for key, entry in claims.items():
+    # A restart keeps the queue's order, a merged wake's inherited place included.
+    for key, entry in sorted(claims.items(), key=lambda kv: float(kv[1].get("queued_at") or _claimed_at(kv[1]))):
         st = entry.get("state")
         if st not in OPEN_STATES or entry.get("resurfaced"):
             continue
@@ -4505,13 +4495,18 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
         if _alive(key):
             if st == STATE_CANCELLED:
                 continue   # a cancel is already in flight
-            budget = float(entry.get("max_minutes") or MAX_MINUTES) * 60
-            if now - float(entry.get("claimed_at") or now) <= budget:
+            if not wake_queue.over_budget(entry, now, MAX_MINUTES, unclaimed=now):
                 continue
             await asyncio.to_thread(state.update_claim, key, state=STATE_CANCELLED)
             _INFLIGHT[key + "#cancel"] = asyncio.ensure_future(
                 _cancel_then_resurface(runner, dict(entry, state=STATE_CANCELLED), state, cancel_wait_s))
             handled += 1
+            continue
+        if wake_queue.never_started(entry):
+            live = await wake_queue.unstarted_claim(state, key)   # the same claim, back in line: no retry is spent
+            if live and not _alive(key):
+                _INFLIGHT[key] = asyncio.ensure_future(wake_queue.run_queued(runner, live, state, run_entry))
+                handled += 1
             continue
         if st == STATE_EXECUTING and await asyncio.to_thread(
                 board_has_receipt, entry.get("board"), entry["task_id"], entry["delegation_id"]):
@@ -4649,8 +4644,7 @@ def _restart_refusal(entry: dict, state: BoomerangWakeState, now: float) -> Opti
     ran out. Reads ``restart_spent`` only: ``retries`` (crash/blocked) is a separate budget."""
     from gateway.kanban_wake_disposition import MAX_AUTO_RETRIES
 
-    budget = float(entry.get("max_minutes") or MAX_MINUTES) * 60
-    if entry.get("state") == STATE_CANCELLED or now - float(entry.get("claimed_at") or 0) > budget:
+    if entry.get("state") == STATE_CANCELLED or wake_queue.over_budget(entry, now, MAX_MINUTES, unclaimed=0.0):
         return "budget expired"
     if state.restart_spent(entry["task_id"]) >= MAX_AUTO_RETRIES:
         return "retry spent"
@@ -4687,7 +4681,7 @@ async def _restart_redispatch_or_lost(runner: Any, entry: dict, state: Boomerang
                        disposition=Disposition(AUTO, entry.get("mode") or "fork", 0, str(entry.get("row") or "")),
                        wake_text=str(entry.get("wake_text") or ""), home_sid=entry.get("home_sid"),
                        route=entry.get("route") or {}, path=f"{entry.get('path') or 'reconcile'}+restart",
-                       state=state)
+                       state=state, queued_at=entry.get("queued_at"))
     except Exception as exc:
         logger.warning("kanban boomerang-wake: %s redispatch after restart failed: %s", entry["task_id"], exc)
         await _lost(runner, entry, "gateway restart, redispatch failed", state)

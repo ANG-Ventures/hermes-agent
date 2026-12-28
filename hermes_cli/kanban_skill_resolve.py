@@ -33,7 +33,7 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 _log = logging.getLogger(__name__)
 
@@ -59,12 +59,12 @@ def _expandvars_as_worker(value: str, home: Path) -> str:
     return _VAR_RE.sub(_sub, value)
 
 
-def _read_external_dirs(home: Path) -> list[Path]:
+def _read_external_dirs(home: Path, keep: Callable[[str], bool] = bool) -> list[Path]:
     """``skills.external_dirs`` of ``<home>/config.yaml``, expanded like the CLI.
 
     Same expansion as ``agent.skill_utils.get_external_skills_dirs``: ``~`` and
     ``${VAR}``, relative entries resolved against the home, missing dirs
-    dropped. Returns ``[]`` when there is no readable config.
+    dropped, and any entry that, as written, ``keep`` refuses. Returns ``[]`` when there is no readable config.
     """
     from hermes_cli.config_backend import config_exists
 
@@ -89,7 +89,7 @@ def _read_external_dirs(home: Path) -> list[Path]:
     out: list[Path] = []
     for entry in raw:
         entry = str(entry or "").strip()
-        if not entry:
+        if not entry or not keep(entry):
             continue
         p = Path(os.path.expanduser(_expandvars_as_worker(entry, home)))
         if not p.is_absolute():
@@ -113,6 +113,12 @@ def profile_skill_dirs(home: Path) -> list[Path]:
         if ext not in dirs:
             dirs.append(ext)
     return dirs
+
+
+def host_loop_skill_dirs(home: Path) -> list[Path]:
+    """This side's copy of the roots a worker of ``home`` searches when its agent loop runs on a pool host."""
+    from hermes_cli.kanban_loop_stub import mirrored_skill_dir
+    return _read_external_dirs(home, mirrored_skill_dir)
 
 
 def _judgeable(name: str) -> bool:

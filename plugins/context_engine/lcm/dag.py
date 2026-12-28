@@ -26,6 +26,7 @@ from .db_bootstrap import (
     add_column_if_missing,
     configure_connection,
     ensure_external_content_fts,
+    integrity_flagged,
     refuse_schema_version_too_new,
     run_versioned_migrations,
 )
@@ -644,7 +645,11 @@ class SummaryDAG:
         # query with no term left after it. A raw natural-language question is
         # NOT one of those: it sanitizes to a term form the index answers, so it
         # stays on the FTS path (F31 §3).
-        if requires_like_fallback(query, safe_query):
+        # A flagged index can miss summaries without an error (same rule as MessageStore.search).
+        with self._db_lock:
+            assert self._conn is not None
+            flagged = integrity_flagged(self._conn, build_nodes_fts_spec())
+        if flagged or requires_like_fallback(query, safe_query):
             return self._search_like(query, session_id=session_id, limit=limit, sort=sort, source=source)
 
         order_by = _build_search_order_by(sort, "COALESCE(n.latest_at, n.created_at)")

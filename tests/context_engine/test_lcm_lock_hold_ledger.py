@@ -130,8 +130,11 @@ def _two_threads_one_connection(db: Path):
     """Thread B writes on the connection just before thread A's INSERT, which fails, reaches SQLite; then B commits."""
 
     class Paused(sqlite3.Connection):
+        paused = False
+
         def execute(self, sql, *args):
-            if "no_such_column" in sql:
+            if "no_such_column" in sql and not self.paused:  # the guard tries it twice, the schema may be an old one
+                self.paused = True
                 insert = super().execute
                 other = threading.Thread(target=lambda: insert("INSERT INTO metadata VALUES ('B')"))
                 other.start()

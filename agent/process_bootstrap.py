@@ -306,8 +306,9 @@ def close_shared_transports() -> int:
 
 def build_keepalive_http_client(
     base_url: str = "", *, async_mode: bool = False, verify: Any = True, event_hooks: Optional[dict] = None,
+    direct: bool = False,
 ) -> Optional[Any]:
-    """httpx client for OpenAI SDK calls with env-only proxy policy (None on failure).
+    """httpx client for OpenAI SDK calls with env-only proxy policy, or no proxy when ``direct`` (None on failure).
 
     Explicit no-proxy mounts disable httpx's ``trust_env`` path so macOS system
     proxies (which omit the ExceptionsList) are never applied. ``keepalive_expiry``
@@ -327,7 +328,7 @@ def build_keepalive_http_client(
     """
     try:
         import httpx
-        proxy = _get_proxy_for_base_url(base_url)
+        proxy = None if direct else _get_proxy_for_base_url(base_url)
         expiry = _keepalive_expiry(base_url, proxy)
         limits = httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=expiry)
         timeout = httpx.Timeout(connect=15.0, read=None, write=15.0, pool=10.0)  # read=None for SSE streaming
@@ -357,7 +358,8 @@ def build_keepalive_http_client(
             if async_mode:
                 mounts = {"http://": _build_direct(), "https://": _build_direct()}
             else:
-                key = _shared_transport_key(base_url, verify, proxy)
+                # A ``direct`` client's pool is its own set: its owner pins those sockets to loopback.
+                key = (*_shared_transport_key(base_url, verify, proxy), direct)
                 view_cls = _shared_transport_cls()
                 mounts = {
                     f"{scheme}://": view_cls(_get_shared_transport((scheme, *key), _build_direct))

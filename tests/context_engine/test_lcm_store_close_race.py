@@ -476,6 +476,7 @@ _FUNCTION_LOCAL_CONNECTIONS = {
     ("fts_integrity.py", "_open_clone"): "the reader closes before return; the clone belongs to one index check",
     ("fts_integrity.py", "check_for_repair"): "one index check, closed before return",
     ("lifecycle_state.py", "get_fragmentation_stats"): "read-only state.db probe, closed in finally",
+    ("maintenance.py", "_copy_committed"): "backup source, closed before return",
     ("maintenance.py", "backup_database"): "backup destination, closed before return",
     ("maintenance.py", "rotate_backup_database"): "backup destination, closed before return",
     ("sqlite_util.py", "connect_read"): "read-connection factory; each caller is checked here itself",

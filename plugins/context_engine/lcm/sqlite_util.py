@@ -35,6 +35,18 @@ def _is_sqlite_locked_error(exc: BaseException) -> bool:
     return False
 
 
+_NOTHING_ABOUT_THE_DATA = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_PROTOCOL,
+                                     sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_FULL})
+
+
+def says_nothing_about_the_data(exc: BaseException) -> bool:
+    """A lock, an interrupt, a full disk or a closed connection stopped the statement: no evidence of damage."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF in _NOTHING_ABOUT_THE_DATA
+    return isinstance(exc, StoreClosed) or _is_sqlite_locked_error(exc)
+
+
 def _sqlite_busy_timeout_ms(conn: sqlite3.Connection) -> int:
     row = conn.execute("PRAGMA busy_timeout").fetchone()
     return int(row[0]) if row and row[0] is not None else 0
@@ -107,6 +119,7 @@ class StoreClosed(sqlite3.Error):
 
 
 _LEDGERED_CALLS = frozenset({"execute", "executemany", "executescript", "commit", "rollback"})
+_MAYBE_AN_OLD_SCHEMA = re.compile(r"no such (?:table|column)|has no column named")
 _COMMIT = re.compile(r"\s*(?:COMMIT|END)\b", re.I)
 _WRITE = re.compile(
     r"\s*(?:(?P<begin>BEGIN\s+(?:IMMEDIATE|EXCLUSIVE))\b"
@@ -262,17 +275,27 @@ class GuardedConnection:
             raise StoreClosed("LCM sqlite connection is closed")
         return self._raw
 
+    def _run(self, raw: sqlite3.Connection, name: str, args: tuple, kwargs: dict):
+        if name not in _LEDGERED_CALLS:
+            return getattr(raw, name)(*args, **kwargs)
+        with _no_half_open_transaction(raw):
+            if self._ledger is not None:
+                return self._ledger.run(raw, name, args, kwargs)
+            return getattr(raw, name)(*args, **kwargs)
+
     def _call(self, name: str, *args, **kwargs):
         with self._guard_lock:
             raw = self._live()
-            if name in _LEDGERED_CALLS:
-                with _no_half_open_transaction(raw):
-                    if self._ledger is not None:
-                        result = self._ledger.run(raw, name, args, kwargs)
-                    else:
-                        result = getattr(raw, name)(*args, **kwargs)
-            else:
-                result = getattr(raw, name)(*args, **kwargs)
+            try:
+                result = self._run(raw, name, args, kwargs)
+            except sqlite3.OperationalError as exc:
+                if name != "execute" or not _MAYBE_AN_OLD_SCHEMA.search(str(exc)):
+                    raise
+                # Another connection may have changed the schema, as an index rebuild does. SQLite notices that
+                # when a statement starts to run, but this one failed before, on a trigger or table that is gone.
+                # Any read that runs loads the schema anew; the failed statement has changed nothing.
+                raw.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                result = self._run(raw, name, args, kwargs)
             return GuardedCursor(result, self) if isinstance(result, sqlite3.Cursor) else result
 
     def __getattr__(self, name: str):
