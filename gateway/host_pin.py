@@ -26,7 +26,8 @@ import logging
 import os
 import stat
 import time
-from collections.abc import Iterator
+import uuid
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional
@@ -66,8 +67,9 @@ MIRRORED_DIR = "fabric-mirrored"
 #: ``PLACED_FILE`` as it was found when it could not be read: moved aside, and the placed file starts empty.
 PLACED_DAMAGED = PLACED_FILE + ".damaged"
 #: In the profile home: a file per session (named as its marker) with one line per message that was written into
-#: the gateway's transcript while the chat was on a pool computer: that computer's name, "" when it is not known.
-#: The computer never sees such a message, so the chat's next reply says so (``fabric.session.stub``).
+#: the gateway's transcript while the chat was on a pool computer: the entry's own id, a tab, and that computer's
+#: name ("" when it is not known). The computer never sees such a message, so the chat's next reply says so. A
+#: line leaves the file in one way: acknowledged by its id (``said_unseen``; the ledger of ``fabric.session.stub``).
 UNSEEN_DIR = "fabric-unseen"
 #: The lock of a placed profile's home between a message written into a transcript outside a turn (any process)
 #: and the gateway's last look before it sends a turn to a pool computer.
@@ -125,26 +127,31 @@ def note_unseen(home: Path, session_id: str, host: str) -> None:
     path = _unseen_file(home, session_id)
     path.parent.mkdir(mode=0o700, exist_ok=True)
     with open(path, "a", encoding="utf-8") as held:
-        held.write(host + "\n")
+        held.write(f"{uuid.uuid4().hex}\t{host}\n")
 
 
-def unseen(home: Path, session_id: str) -> list[str]:
-    """The computers ``note_unseen`` noted for the session and no reply has said, one per message, oldest first.
-    Raises ``OSError`` when that cannot be read (nothing there is [])."""
+def unseen(home: Path, session_id: str) -> list[tuple[str, str]]:
+    """(entry id, computer) of each message ``note_unseen`` noted for the session and no delivered message has
+    said, oldest first. Raises ``OSError`` when that cannot be read (nothing there is [])."""
     try:
-        return _unseen_file(home, session_id).read_text(encoding="utf-8-sig").splitlines()
+        lines = _unseen_file(home, session_id).read_text(encoding="utf-8-sig").splitlines()
     except FileNotFoundError:
         return []
+    return [(entry, host) for entry, _tab, host in (line.partition("\t") for line in lines)]
 
 
-def said_unseen(home: Path, session_id: str, count: int) -> None:
-    """A reply said the first *count* of ``unseen``: they are owed no more. One noted since stays."""
+def said_unseen(home: Path, session_id: str, ids: Collection[str]) -> None:
+    """Acknowledged: a message that said the entries *ids* of ``unseen`` was delivered, and they are owed no
+    more. One noted since stays; ids that are not there are none, so twice is as once."""
     with mirror_lock(home):
-        left = unseen(home, session_id)[count:]
+        held = unseen(home, session_id)
+        left = [(entry, host) for entry, host in held if entry not in ids]
         path = _unseen_file(home, session_id)
+        if left == held:
+            return
         if left:
             fresh = path.with_name(path.name + ".new")
-            fresh.write_text("".join(name + "\n" for name in left), encoding="utf-8")
+            fresh.write_text("".join(f"{entry}\t{host}\n" for entry, host in left), encoding="utf-8")
             os.replace(fresh, path)
         else:
             path.unlink(missing_ok=True)

@@ -66,7 +66,9 @@ def test_a_computer_the_chat_returns_to_says_which_of_its_own_messages_the_conve
         assert back["final_response"] and "host-a held messages of this chat" in back.get("owed_line", "")
         assert "the code word is BANANA" not in a.rows()
         again = await stack.say("host-a", "and now?")
-        assert again.get("owed_line", "") == "" and stub.left_silent(stack.home, SID) == []     # said once
+        # Said once. host-a's own line was in no reply of host-a: when host-b never replied it is still owed.
+        assert again.get("owed_line", "") == ""
+        assert stub.left_silent(stack.home, SID) == ([] if b_replies else ["host-a"])
     go(tmp_path, monkeypatch, steps)
 
 
@@ -137,7 +139,7 @@ def test_the_message_that_takes_the_chat_to_the_gateway_carries_an_owed_line(tmp
         assert stub.left_silent(stack.home, SID) == ["host-a"]
         assert await stack.say("", "m4") is None                                # nothing is refused: it runs here
         assert stub.was_placed(stack.home)[SID] == stub.RAN_HERE
-        assert stub.to_say(stack.home, SID, "") == ["host-a"]                   # and is owed until it was delivered
+        assert [owed.what for owed in stub.to_say(stack.home, SID, "")] == ["host-a"]   # owed until delivered
     go(tmp_path, monkeypatch, steps)
 
 
@@ -398,7 +400,7 @@ def test_a_delivery_whose_marker_cannot_be_written_is_not_mirrored_and_says_so(t
             patched.setattr(type(stack.home), "touch", full)
             with caplog.at_level("WARNING", logger="gateway.mirror"):
                 assert mirror.mirror_to_session(
-                    "discord", "123", "your flight is at 07:40", role="user", session_id=SID) is False
+                    "discord", "123", "your flight is at 07:40", role="user", session_id=SID) is mirror.Mirror.NOT_WRITTEN
             patched.setattr(mirror, "_find_session_id", lambda *found, **more: SID)
             assert send._mirror_sent_message("discord", "123", "your flight is at 07:40", None) is False
         assert "marker could not be written" in caplog.text
@@ -418,7 +420,7 @@ def test_a_marker_whose_delivery_is_not_written_still_ends_the_new_chat(tmp_path
             raise RuntimeError("database is locked")
         monkeypatch.setattr(mirror, "_append_to_sqlite", broken)
         assert mirror.mirror_to_session(
-            "discord", "123", "your flight is at 07:40", role="user", session_id=SID) is False
+            "discord", "123", "your flight is at 07:40", role="user", session_id=SID) is mirror.Mirror.NOT_WRITTEN
         assert host_pin.was_mirrored(stack.home, SID) is True
         assert _transcript(store) == []
         assert stack.hosts.gateway_only(stack.home, SID, False) is True
@@ -511,7 +513,7 @@ def test_a_delivery_is_in_the_transcript_whenever_its_marker_is(tmp_path, monkey
         store = _new_chat_with_a_placed_file(stack, monkeypatch)
         (stack.home / host_pin.MIRRORED_DIR).write_text("")                     # a file where the folder goes
         assert mirror.mirror_to_session(
-            "discord", "123", "your flight is at 07:40", role="user", session_id=SID) is False
+            "discord", "123", "your flight is at 07:40", role="user", session_id=SID) is mirror.Mirror.NOT_WRITTEN
         assert _transcript(store) == []
         (stack.home / host_pin.MIRRORED_DIR).unlink()
         assert host_pin.was_mirrored(stack.home, SID) is False

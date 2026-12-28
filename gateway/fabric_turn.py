@@ -93,9 +93,10 @@ def owed_text(owed: list, host: str = "") -> str:
 
 
 async def _say_owed(runner: Any, source: Any, home: Any, session_id: str, still_current: Any, host: str = "") -> None:
-    """Send the chat what it is owed, and only when that message was delivered is it owed no more. A turn that
-    was stopped or superseded says nothing, and neither does a chat with no adapter to send through: the line
-    stays for the next reply. Nothing here holds the turn's reply back: the hand-over's files were read before
+    """Send the chat what it is owed, and only when that message was delivered where a person reads it is it
+    owed no more: what this message held is acknowledged by its ids. A turn that was stopped or superseded says
+    nothing, and neither does a chat with no adapter to send through or one whose send shows nobody the text
+    (``send_shows_text``): the line stays for the next reply. Nothing here holds the turn's reply back: the hand-over's files were read before
     the turn ran (``SessionHosts.run``), and one that cannot be read or written now is logged and paged, with
     the line still owed."""
     from fabric.session import stub
@@ -105,7 +106,9 @@ async def _say_owed(runner: Any, source: Any, home: Any, session_id: str, still_
         _notes_failed(home, session_id, "read", error)
         return
     adapter = runner._delivery_adapter_for(source) if owed and still_current() else None
-    if adapter is None:
+    # ``send_shows_text = False`` is an adapter's own word that its send puts the text before nobody
+    # (``LocalSessionAdapter``: viewers read the event stream). Its success acknowledges nothing.
+    if adapter is None or not getattr(adapter, "send_shows_text", True):
         return
     from gateway.run import _interim_metadata
     try:
@@ -116,7 +119,7 @@ async def _say_owed(runner: Any, source: Any, home: Any, session_id: str, still_
         return
     if getattr(sent, "success", False):
         try:
-            await asyncio.to_thread(stub.said, home, session_id, owed, host)
+            await asyncio.to_thread(stub.said, home, session_id, owed)
         except OSError as error:    # the owner has the line; it is said again rather than the reply withheld
             _notes_failed(home, session_id, "recorded as said", error)
     else:

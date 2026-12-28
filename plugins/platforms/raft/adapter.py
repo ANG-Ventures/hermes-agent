@@ -411,6 +411,8 @@ class RaftAdapter(BasePlatformAdapter):
             # the TERM to the leader alone left in its group.
             release_process_group_once_empty(proc.pid, proc=proc, timeout=0)
 
+    send_shows_text = False     # ``send`` is a no-op
+
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None) -> SendResult:
         logger.debug("[raft] adapter send is a no-op; agent delivers via raft CLI")

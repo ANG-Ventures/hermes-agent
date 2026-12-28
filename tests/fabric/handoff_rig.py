@@ -56,7 +56,7 @@ class Stack(Rig):
         result = await self.hosts.run(self.config, self.store, self.key, home=self.home, profile="default",
                                       session_id=session_id, message=text, chat=CHAT, pin=pin, wait_s=0.0, **more)
         if delivered and result is not None and result.get("owed") and result["final_response"]:
-            stub.said(self.home, session_id, result["owed"], result["host"])
+            stub.said(self.home, session_id, result["owed"])
         return result
 
     def close(self):

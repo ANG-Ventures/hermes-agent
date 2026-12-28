@@ -341,12 +341,14 @@ class Runner:
 
     #: What the chat's adapter answers to a send (None: the chat has no adapter), and what it was sent.
     delivers = None
+    #: Whether that adapter's send puts the text where a person reads it (``send_shows_text``).
+    shows = True
 
     def _delivery_adapter_for(self, _source):
         async def send(chat_id, text, **_more):
             self.__dict__.setdefault("sent", []).append((chat_id, text))
             return SimpleNamespace(success=self.delivers, error=None)
-        return SimpleNamespace(send=send) if self.delivers is not None else None
+        return SimpleNamespace(send=send, send_shows_text=self.shows) if self.delivers is not None else None
 
     @staticmethod
     def _thread_metadata_for_source(_source):
@@ -583,12 +585,14 @@ def test_the_computer_a_chat_returns_to_does_not_say_that_its_own_messages_may_b
         monkeypatch.setattr(host_pin, "admit", no_grant)
         with pytest.raises(host_pin.PinnedHostUnavailable):
             await move()
-        assert stub.was_placed(tmp_path, stub.SILENT_FILE)[SID] == "host-a" and hosts.where(SID) == "host-a"
+        assert stub.left_silent(tmp_path, SID) == ["host-a"] and hosts.where(SID) == "host-a"
         back = asyncio.ensure_future(pinned(tmp_path, monkeypatch, hosts, "host-a", there)())     # `/host host-a`
         await async_wait_until(lambda: there.sent)
         hosts._turns[there.sent[0]["turn"]]["reply"] = "from host-a"
         hosts._done({"turn": there.sent[0]["turn"], "result": {}})
-        assert (await back)["left_silent"] == "" and SID not in stub.was_placed(tmp_path, stub.SILENT_FILE)
+        # Not said by host-a, and not taken out by its reply either: a read deletes nothing. It is owed until a
+        # reply of another computer carried it, or host-a says the chat left it with every row copied.
+        assert (await back)["left_silent"] == "" and stub.left_silent(tmp_path, SID) == ["host-a"]
     asyncio.run(run())
 
 
@@ -625,8 +629,8 @@ def test_a_second_silent_leave_does_not_take_the_first_ones_line_away(tmp_path, 
         hosts._done({"turn": there.sent[1]["turn"], "result": {}})
         said = await again
         assert said["left_silent"] == "host-a" and stub.left_silent(tmp_path, SID) == ["host-a", "host-b"]
-        stub.said(tmp_path, SID, said["owed"], "host-b")            # the reply that carried it was delivered
-        assert stub.left_silent(tmp_path, SID) == []
+        stub.said(tmp_path, SID, said["owed"])            # the reply that carried it was delivered
+        assert stub.left_silent(tmp_path, SID) == ["host-b"]        # what that reply did not carry stays owed
     asyncio.run(run())
 
 
@@ -1006,7 +1010,7 @@ def test_the_word_that_messages_may_be_missing_is_owed_until_a_reply_carried_it(
         again._done({"turn": there.sent[1]["turn"], "result": {}})
         said = await second
         assert said["left_silent"] == "host-a"
-        stub.said(tmp_path, SID, said["owed"], "host-b")            # the reply that carried it was delivered
+        stub.said(tmp_path, SID, said["owed"])            # the reply that carried it was delivered
 
         third = asyncio.ensure_future(pinned(tmp_path, monkeypatch, again, "host-b", there)())
         await async_wait_until(lambda: len(there.sent) == 3)

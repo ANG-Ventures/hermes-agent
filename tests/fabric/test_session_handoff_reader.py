@@ -6,9 +6,12 @@ where the gateway's own send decides. F1 to F13 are the reader's numbers. The mo
 import asyncio
 import contextlib
 import errno
+import json
 import os
 import sqlite3
+import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,6 +34,10 @@ FLIGHT = "your flight is at 07:40"
 def deliver(text=FLIGHT):
     """A cron delivery into the chat (``send_message`` and a webhook take the same call)."""
     return mirror.mirror_to_session("discord", "123", text, role="user", session_id=SID)
+
+
+def whats(owed):
+    return [entry.what for entry in owed]
 
 
 def sent_turns(computer):
@@ -84,7 +91,7 @@ def test_a_delivery_while_a_first_turn_waits_for_its_grant_is_history(tmp_path, 
         did = while_the_grant_is_waited_for(monkeypatch, deliver)
         with pytest.raises(stub.HostUnavailable, match="before it was pinned"):
             await stack.say("host-a", "when is my flight?", grew=lambda: bool(_transcript(store)), **turn)
-        assert did == [True] and _transcript(store) == [FLIGHT]                 # delivered, and the gateway's
+        assert did == [mirror.Mirror.MIRRORED] and _transcript(store) == [FLIGHT]                 # delivered, and the gateway's
         assert sent_turns(a) == [] and stack.hosts.where(SID, stack.home) is None
         assert stub.was_placed(stack.home).get(SID) is None                     # it has history: not new any more
     go(tmp_path, monkeypatch, steps)
@@ -111,7 +118,7 @@ def test_a_delivery_while_a_placed_chats_turn_waits_for_its_grant_is_said(tmp_pa
         pin, named = await move(stack)
         did = while_the_grant_is_waited_for(monkeypatch, deliver)
         answered = await stack.say(pin, "when is my flight?")
-        assert did == [False] and _transcript(store) == [FLIGHT]
+        assert did == [mirror.Mirror.WRITTEN] and _transcript(store) == [FLIGHT]
         assert answered["final_response"] and FLIGHT not in str(stack.computers[pin].procs[-1].reads)
         assert f"1 message was delivered into this chat while it ran on {named}" in answered["owed_line"]
     go(tmp_path, monkeypatch, steps)
@@ -122,7 +129,7 @@ def test_a_first_pinned_message_counts_the_transcript_again(tmp_path, monkeypatc
     a look: every later message was placed without the delivery."""
     async def steps(stack):
         store = a_chat_with_no_placed_file(stack, monkeypatch)
-        assert deliver() is True
+        assert deliver() is mirror.Mirror.MIRRORED
         assert stack.hosts.gateway_only(stack.home, SID, False, lambda: bool(_transcript(store))) is True
         assert stub.was_placed(stack.home).get(SID) is None
     go(tmp_path, monkeypatch, steps)
@@ -145,7 +152,7 @@ def test_a_delivery_that_overlaps_the_profiles_first_placement_finds_it_afterwar
             append(*found)
         loop = asyncio.get_running_loop()
         monkeypatch.setattr(mirror, "_append_to_sqlite", after_the_chat_was_placed)
-        assert await asyncio.to_thread(deliver) is False
+        assert await asyncio.to_thread(deliver) is mirror.Mirror.WRITTEN
         assert placed[0]["final_response"] and host_pin.was_mirrored(stack.home, SID) is True
         assert "delivered into this chat while it ran on host-a" in (await stack.say("host-a", "m2"))["owed_line"]
     go(tmp_path, monkeypatch, steps)
@@ -213,7 +220,7 @@ def test_a_delivery_into_a_chat_on_a_pool_computer_is_not_mirrored_and_the_next_
         a = Computer(stack, "host-a")
         await stack.say("host-a", "m1", has_history=False)
         with caplog.at_level("WARNING", logger="gateway.mirror"):
-            assert deliver() is False and deliver("gate B12") is False
+            assert deliver() is mirror.Mirror.WRITTEN and deliver("gate B12") is mirror.Mirror.WRITTEN
         assert "does not have this message" in caplog.text
         assert _transcript(store) == [FLIGHT, "gate B12"]                       # the gateway's record keeps them
         undelivered = await stack.say("host-a", "when is my flight?", delivered=False)
@@ -233,8 +240,8 @@ def test_a_delivery_noted_while_a_reply_was_on_its_way_stays_owed(tmp_path):
     told = stub.to_say(tmp_path, SID, "host-a")
     with host_pin.writing_outside_a_turn(tmp_path, SID):
         pass
-    stub.said(tmp_path, SID, told, "host-a")
-    assert stub.to_say(tmp_path, SID, "host-a") == [stub.UNSEEN + "host-a"]
+    stub.said(tmp_path, SID, told)
+    assert whats(stub.to_say(tmp_path, SID, "host-a")) == [stub.UNSEEN + "host-a"]
 
 
 # ---- F4, F1(a): a line is owed until the message that carried it was delivered
@@ -325,7 +332,7 @@ def test_the_message_that_takes_the_chat_to_the_gateway_runs_and_carries_the_lin
         config = None if switch != "off" else {}
         stopped, stop = the_gateway(stack, monkeypatch, config, current=lambda: False)
         assert await stop("", "m4") is None and stopped.sent == []              # it runs here; nothing was said
-        assert stub.to_say(stack.home, SID, "") == ["host-a"]
+        assert whats(stub.to_say(stack.home, SID, "")) == ["host-a"]
         runner, message = the_gateway(stack, monkeypatch, config)
         assert await message("", "m5") is None
         assert runner.sent == [("123", "(host-a did not answer when this chat left it: its last messages may be "
@@ -458,7 +465,7 @@ def test_a_place_that_cannot_be_written_leaves_the_chat_where_it_was(tmp_path, m
 
 def _lands_between_a_read_and_its_write(monkeypatch, does):
     """*does* starts on another thread right after the first read of the owed lines, as a hold's thread can."""
-    read, others = stub.left_silent, []
+    read, others = stub._ledger, []
 
     def between(home, session_id):
         found = read(home, session_id)
@@ -467,7 +474,7 @@ def _lands_between_a_read_and_its_write(monkeypatch, does):
             others[0].start()
             others[0].join(1.0)     # with the lock it waits for the write; without, it finishes here
         return found
-    monkeypatch.setattr(stub, "left_silent", between)
+    monkeypatch.setattr(stub, "_ledger", between)
     return others
 
 
@@ -746,4 +753,234 @@ def test_a_prepared_store_that_lost_a_trigger_keeps_its_rows_at_the_pull(tmp_pat
         with pytest.raises(SessionCopyIncomplete):
             with pull.open_profile_repair(pull.profile_scope(home=a.home), read_only=True).session_copy_reader(()):
                 pass
+    go(tmp_path, monkeypatch, steps)
+
+
+# ---- the owed-notice ledger (the operator's rulings of 12-27 23:26 and 23:32 on Prism's round at 6e303887)
+
+
+def _watch_the_ledger(monkeypatch, home):
+    """Every change of the two files of the ledger (``SILENT_FILE``, the chat's ``UNSEEN_DIR`` file), as it
+    reaches the disk: (the function of ``stub`` or ``host_pin`` that made it, ids added, ids taken out)."""
+    import pathlib
+    seen, mine = [], (stub.__file__, host_pin.__file__)
+
+    def ids():
+        found = set()
+        with contextlib.suppress(OSError, ValueError):
+            for entries in json.loads((home / stub.SILENT_FILE).read_text()).values():
+                found |= set(entries)
+        with contextlib.suppress(OSError):
+            for path in (home / host_pin.UNSEEN_DIR).iterdir():
+                if not path.name.endswith(".new"):
+                    found |= {line.partition("\t")[0] for line in path.read_text().splitlines()}
+        return found
+
+    def of_the_ledger(*paths):
+        return any(str(path) == str(home / stub.SILENT_FILE) or (home / host_pin.UNSEEN_DIR) in pathlib.Path(path).parents
+                   for path in paths)
+
+    def watched(call):
+        def changed(*args, **more):
+            if not of_the_ledger(*(arg for arg in args[:2] if isinstance(arg, (str, os.PathLike)))):
+                return call(*args, **more)
+            before, frame, names = ids(), sys._getframe(1), []
+            while frame is not None:
+                if frame.f_code.co_filename in mine:
+                    names.append(frame.f_code.co_name)
+                frame = frame.f_back
+            try:
+                return call(*args, **more)
+            finally:
+                after = ids()
+                if after != before:
+                    seen.append((names, after - before, before - after))
+        return changed
+    monkeypatch.setattr(pathlib.Path, "replace", watched(pathlib.Path.replace))
+    monkeypatch.setattr(pathlib.Path, "unlink", watched(pathlib.Path.unlink))
+    monkeypatch.setattr(os, "replace", watched(os.replace))
+    opened = open
+
+    def appended(path, mode="r", *args, **more):    # ``note_unseen`` appends: the entry is on the disk at close
+        held = opened(path, mode, *args, **more)
+        if "a" in mode and of_the_ledger(path):
+            before, close = ids(), held.close
+
+            def closed():
+                close()
+                seen.append((["note_unseen"], ids() - before, before - ids()))
+            held.close = closed
+        return held
+    monkeypatch.setattr(host_pin, "open", appended, raising=False)
+    return seen
+
+
+def test_an_entry_leaves_the_ledger_only_acknowledged_by_its_id_or_withdrawn_by_its_computer(tmp_path, monkeypatch):
+    """The ledger's rule. Every writer of the two files is run on the real stack and named here; an entry is
+    taken out by ``said`` (acknowledged: its id was in a delivered message) or by ``_owes_nothing`` (withdrawn:
+    its computer said the chat left with every row copied), and by nothing else. One writer replaces the whole
+    file: the one for a file that cannot be read."""
+    async def steps(stack):
+        seen = _watch_the_ledger(monkeypatch, stack.home)
+        told, real_said = [], stub.said
+
+        def said(home, session_id, entries):
+            told.append({entry.id for entry in entries})
+            return real_said(home, session_id, entries)
+        monkeypatch.setattr(stub, "said", said)
+        a, b, _there = await moved_without_the_last_messages(stack, b_replies=False)       # a silent leave: _owe
+        assert stub.to_say(stack.home, SID, "host-a") == []         # a read, of the one computer owed a line
+        a_chat_with_no_placed_file(stack, monkeypatch)              # the gateway's own transcript of the chat
+        assert deliver() is mirror.Mirror.WRITTEN                                          # note_unseen
+        b.copy_now()
+        a.up = True
+        a.copy_now()
+        b.procs[-1].silent = False
+        await stack.say("host-a", "back", delivered=False)                                 # _replaced: _owe; to_say
+        assert stub.to_say(stack.home, SID, "host-a") and stub.to_say(stack.home, SID, "")  # reads
+        await stack.say("host-a", "again")                                                 # delivered: said
+        a.copy_now()
+        await stack.say("host-b", "moved")                          # host-a says it left, every row copied; said
+        (stack.home / stub.SILENT_FILE).write_text("{cut sho")
+        await stack.say("host-b", "lost")                                                  # _owed_after_loss; said
+        b.copy_now()
+        assert await stack.say("", "here") is None                                         # _here
+        # Who wrote: ``note_placed`` for an entry added (``_owe``) or taken out (``_strike``), the writer of a
+        # file that could not be read, and the two of the chat's unseen file.
+        assert {names[0] for names, _added, _gone in seen} == {
+            "note_placed", "_owed_after_loss", "note_unseen", "said_unseen"}
+        assert {names[1] for names, _added, _gone in seen if names[0] == "note_placed"} == {"_owe", "_strike"}
+        removals = [(names, gone) for names, _added, gone in seen if gone]
+        acknowledged = [gone for names, gone in removals if "said" in names]
+        withdrawn = [gone for names, gone in removals if "_owes_nothing" in names]
+        assert acknowledged and withdrawn and len(acknowledged) + len(withdrawn) == len(removals), removals
+        assert all(any(gone <= ids for ids in told) for gone in acknowledged)   # by the ids its notice held
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_late_acknowledgement_takes_only_what_its_notice_held(tmp_path):
+    """Prism 7b973e8aade8. Two runs read the same owed delivery; the newer one acknowledged it, a second
+    delivery was noted, and the older run's acknowledgement then counted one line off the file: the second
+    delivery's, which no notice had held."""
+    (tmp_path / host_pin.PLACED_FILE).write_text('{"%s": "host-a"}' % SID)
+    with host_pin.writing_outside_a_turn(tmp_path, SID):
+        pass
+    first, second = stub.to_say(tmp_path, SID, "host-a"), stub.to_say(tmp_path, SID, "host-a")
+    stub.said(tmp_path, SID, second)
+    with host_pin.writing_outside_a_turn(tmp_path, SID):
+        pass
+    later = stub.to_say(tmp_path, SID, "host-a")
+    stub.said(tmp_path, SID, first)                                 # the same snapshot again: harmless
+    assert stub.to_say(tmp_path, SID, "host-a") == later and len(later) == 1 and later[0] not in first
+
+
+def test_an_acknowledgement_takes_no_name_the_notice_did_not_hold(tmp_path):
+    """The 23:32 ruling: ``said`` took the replying computer's own name out beside what the notice held. The
+    notice never holds that name, and a line owed of it since is another entry."""
+    stub._owe(tmp_path, SID, "host-a")
+    stub._owe(tmp_path, SID, "host-b")
+    told = stub.to_say(tmp_path, SID, "host-b")
+    assert whats(told) == ["host-a"]
+    stub._owe(tmp_path, SID, "host-a")                              # host-a was left silently once more
+    stub.said(tmp_path, SID, told)
+    assert stub.left_silent(tmp_path, SID) == ["host-b", "host-a"]
+
+
+def test_reading_what_a_reply_says_takes_nothing_out(tmp_path):
+    """Prism e9003841cd0c. ``to_say`` deleted the entry when the only computer owed a line was the one asked
+    for, also when that computer's pull then failed: nobody had been told, and no later reply said it."""
+    stub._owe(tmp_path, SID, "host-a")
+    assert stub.to_say(tmp_path, SID, "host-a") == []
+    assert stub.left_silent(tmp_path, SID) == ["host-a"]
+    assert whats(stub.to_say(tmp_path, SID, "host-c")) == ["host-a"]
+
+
+def test_a_failed_return_to_the_computer_a_line_names_keeps_the_line(tmp_path, monkeypatch):
+    """Prism e9003841cd0c on the stack: the chat left host-a silently, host-b never replied and handed over,
+    and the turn back on host-a failed at its pull. The line was deleted there, unsaid."""
+    async def steps(stack):
+        a, b, _there = await moved_without_the_last_messages(stack, b_replies=False)
+        b.copy_now()
+        a.up = True
+
+        def fails(*_found, **_more):
+            raise SessionCopyIncomplete("the copy is behind")
+        monkeypatch.setattr(pull, "pull_session", fails)
+        back = await stack.say("host-a", "m4")
+        assert back["failed"] and stub.left_silent(stack.home, SID) == ["host-a"]
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_send_that_shows_nobody_the_line_does_not_acknowledge_it(tmp_path, monkeypatch):
+    """Prism 6bdd893f7def. ``LocalSessionAdapter.send`` publishes nothing and answers success: in a local
+    session every owed line was taken as said with nobody told. The adapter declares it, and the line stays
+    owed until a surface that shows it delivers it."""
+    from gateway.session_local import LocalSessionAdapter
+    assert LocalSessionAdapter.send_shows_text is False
+
+    async def steps(stack):
+        await owed_a_line_on_host_b(stack)
+        runner, message = the_gateway(stack, monkeypatch)
+        runner.shows = False
+        assert (await message("host-b", "m4"))["final_response"] == "host-b answers: m4"
+        assert runner.sent == [] and stub.left_silent(stack.home, SID) == ["host-a"]
+        runner.shows = True
+        await message("host-b", "m5")
+        assert "host-a did not answer" in runner.sent[0][1] and stub.left_silent(stack.home, SID) == []
+    go(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("chat", ["new", "pinned before its first message"])
+def test_an_owed_lines_file_that_cannot_be_opened_does_not_hold_a_chat_that_was_never_placed(
+        tmp_path, monkeypatch, chat):
+    """Prism 64692bbc96c5. The read before a pinned turn was made for every chat: a folder where the owed-lines
+    file goes refused the first message of every new pinned chat of the profile, which is owed nothing."""
+    async def steps(stack):
+        a = Computer(stack, "host-a")
+        (stack.home / stub.SILENT_FILE).mkdir()
+        if chat != "new":
+            assert stack.hosts.gateway_only(stack.home, SID, False) is False
+            assert stub.was_placed(stack.home)[SID] == stub.FRESH
+        assert (await stack.say("host-a", "m1", has_history=False))["final_response"] == "host-a answers: m1"
+        assert [turn["message"] for turn in sent_turns(a)] == ["m1"]
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_turn_stopped_while_its_place_was_written_is_not_sent(tmp_path, monkeypatch):
+    """Prism c2c19e4966a8. The last look at the run was before the place is written, which can wait for a
+    delivery that holds the profile's lock. A stop in that wait (the run is no longer current; the wait itself is
+    not cancelled) was not seen, and the computer was sent the turn of a message the owner had stopped."""
+    async def steps(stack):
+        a = Computer(stack, "host-a")
+        await stack.say("host-a", "m1", has_history=False)
+        b, stopped, write = Computer(stack, "host-b"), [], stack.hosts._write_place
+        a.copy_now()
+
+        async def written_then_stopped(*found):
+            await write(*found)
+            stopped.append(1)
+        stack.hosts._write_place = written_then_stopped
+        with pytest.raises(host_pin.PinWaitCancelled):
+            await stack.say("host-b", "m2", cancelled=lambda: bool(stopped))
+        assert sent_turns(b) == [] and stack.hosts.where(SID) is None
+        assert stub.was_placed(stack.home)[SID] == stub.LEFT                    # put back: host-b was sent nothing
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_cron_brief_seeded_into_a_chat_on_a_pool_computer_is_written_once(tmp_path, monkeypatch):
+    """Prism 95995c9845a6. "Not mirrored" (the chat is on a pool computer) read as "not written" to the cron
+    seed, so the plain mirror ran too: two transcript rows and two owed lines for one delivery."""
+    from cron import scheduler_delivery
+
+    async def steps(stack):
+        Computer(stack, "host-a")
+        await stack.say("host-a", "m1", has_history=False)
+        store = a_chat_with_no_placed_file(stack, monkeypatch)
+        monkeypatch.setattr(mirror, "_find_session_id", lambda *_a, **_k: SID)
+        job = {"id": "j1", "name": "brief"}
+        seeded = scheduler_delivery._seed_cron_channel_session(
+            job, SimpleNamespace(), "discord", "123", FLIGHT, is_dm=True, user_id=None)
+        assert seeded is True                                       # written: the plain mirror does not run
+        scheduler_delivery._maybe_mirror_cron_delivery(job, "discord", "123", FLIGHT, enabled=not seeded)
+        assert len(_transcript(store)) == 1 and len(host_pin.unseen(stack.home, SID)) == 1
     go(tmp_path, monkeypatch, steps)
