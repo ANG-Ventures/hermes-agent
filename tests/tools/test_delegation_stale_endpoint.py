@@ -10,12 +10,14 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from agent.completion_notices.rendering import format_process_notification
+from agent.subagents.config import _resolve_delegation_credentials
 from tests.integration.test_boomerang_parent_routing_http import endpoints
-from tools.delegate_tool_routing import recover_route_parent
+from tools.delegate_tool_routing import persist_task_route, recover_route_parent
 
 DRIVER = Path(__file__).parent / "fixtures" / "delegation_unit_stale_endpoint.py"
 STALE = "http://127.0.0.1:1/unrouted-lane"
@@ -58,3 +60,25 @@ def test_a_moved_delegation_base_url_is_named_without_its_credentials(now, shown
         recover_route_parent(None, route, credential_ref={"source": "delegation_config"}, delegation_cfg={"base_url": now})
     assert "http://selected/v1" in str(error.value) and f"delegation.base_url is now {shown}" in str(error.value)
     assert "hunter2" not in str(error.value)
+
+
+@pytest.mark.parametrize("provider", ["auto", "custom"])
+def test_an_endpoint_no_provider_name_chose_stays_pinned(provider, monkeypatch):
+    """``auto`` on a LAN ``model.base_url`` resolves under the label ``openrouter``; asking that label again would
+    send the task to openrouter.ai. Bare ``custom`` names no endpoint either."""
+    lan = "http://192.168.1.25:11434/v1"
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    config = Path(os.environ["HERMES_HOME"], "config.yaml")
+    config.write_text(f"model:\n  provider: {provider}\n  default: m\n  base_url: {lan}\n  api_key: lan-key\n")
+    cfg = {"provider": provider, "model": "m"}
+    creds = _resolve_delegation_credentials(cfg, None)
+    assert creds["base_url"] == lan
+    child = SimpleNamespace(_boomerang_parent_route={
+        "source": "parent", "fallback_chain": [], "request_overrides": {},
+        **{key: creds[key] for key in ("model", "provider", "base_url", "api_mode")}})
+    route, ref = persist_task_route(child, creds, cfg, source="delegation-default")
+    assert route["base_url"] == lan
+    if provider == "custom":
+        config.write_text(config.read_text().replace(".25:", ".26:"))
+    with pytest.raises(ValueError, match=f"dispatched on {lan}"):
+        recover_route_parent(None, route, credential_ref=ref)

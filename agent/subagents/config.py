@@ -527,6 +527,14 @@ def _direct_endpoint_credentials(v: dict, explicit_request_overrides, parent_bas
         _merge_request_overrides(request_overrides, explicit_request_overrides),
     )
 
+def _name_owns_endpoint(asked: str, resolved: Optional[str]) -> bool:
+    """Whether a durable record may drop the endpoint and ask the provider's name again. ``auto`` and bare ``custom``
+    take it from ``model.base_url``, and ``auto`` can label a LAN server ``openrouter``: that name asked again answers
+    openrouter.ai."""
+    name = asked.strip().lower()
+    return name not in ("auto", _RUNTIME_PROVIDER_CUSTOM) and name == (resolved or "").strip().lower()
+
+
 def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_base_url: Optional[str] = None) -> dict:
     """``delegation.provider`` branch: full bundle via the runtime provider system. ``explicit_base_url`` is handed
     to the resolver the way the main agent hands it ``model.base_url``: the provider keeps its own key on it."""
@@ -579,9 +587,9 @@ def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_
         runtime.get("base_url"), api_key, runtime.get("api_mode"),
         _merge_request_overrides(runtime.get("request_overrides"), explicit_request_overrides) or {},
         command=pinned_command, args=list(runtime.get("args") or []),
-        # The provider's NAME gave this endpoint, no configured URL did: a durable record re-resolves it by name.
-        endpoint_by_name=not (v.get("base_url") if backup else explicit_base_url),
     )
+    named["endpoint_by_name"] = (not (v.get("base_url") if backup else explicit_base_url)
+                                 and _name_owns_endpoint(configured_provider, named["provider"]))
 
     if explicit_base_url and not backup:
         _apply_primary_endpoint(named, v)
