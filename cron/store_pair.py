@@ -488,10 +488,12 @@ def _refuse_unsettled_retired_file(cron_dir: Path, *, dropped: bool) -> None:
                 raise PairRefused(f"{RETIRED_NAME} lists job(s) {', '.join(sorted(held))}, which only a clear in "
                                   f"{DB_NAME} keeps running; take those entries out of {RETIRED_NAME} first")
             return
-        defined = {str(j.get("id")) for j in cj._peek_jobs_unlocked() or [] if isinstance(j, dict)} | set(records.local)
-        if lost := defined & {e["id"] for e in cj._new_retirements(records)} - records.standing:
-            raise PairRefused(f"{RETIRED_NAME} retires job(s) {', '.join(sorted(lost))}, which are still defined "
-                              f"here; load the store once (`hermes cron list`), then {_KEPT_HINT}")
+        lost, listed = {e["id"] for e in cj._new_retirements(records)} - records.standing, cj._peek_jobs_unlocked()
+        if listed is not None:  # None: a shape only a load can read (an id-keyed map), so any of them may be defined
+            lost &= {str(j.get("id")) for j in listed if isinstance(j, dict)} | set(records.local)
+        if lost:
+            raise PairRefused(f"{RETIRED_NAME} retires job(s) {', '.join(sorted(lost))}, which are or may be still "
+                              f"defined here; load the store once (`hermes cron list`), then {_KEPT_HINT}")
 
 
 def scrub(staged_root: Path, *, what: str = "export") -> None:

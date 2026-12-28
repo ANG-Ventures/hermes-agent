@@ -1117,8 +1117,8 @@ def test_a_profile_export_ships_no_retirement_and_no_clearance(records_home, tmp
 
 
 @pytest.mark.parametrize("mode", ["only", "both", "0"])
-@pytest.mark.parametrize("database", [True, False])
-def test_an_export_refuses_an_entry_no_load_has_recorded(records_home, tmp_path, monkeypatch, mode, database):
+@pytest.mark.parametrize("database,id_map", [(True, False), (False, False), (False, True)])
+def test_an_export_refuses_an_entry_no_load_has_recorded(records_home, tmp_path, monkeypatch, mode, database, id_map):
     """6a26076408a6: the archive had the job and not the entry that retires it. Mode ``0`` runs the job."""
     _, cj, rs = records_home
     profiles, pdir = _profile(tmp_path, monkeypatch)
@@ -1127,6 +1127,9 @@ def test_an_export_refuses_an_entry_no_load_has_recorded(records_home, tmp_path,
         jid = _job(cj, "listed", 1)
     if not database:
         rs.drop_database(pdir / "cron")
+    if id_map:  # ffcdc0fabd69: load_jobs reads this shape too
+        jobs_json = pdir / "cron" / "jobs.json"
+        jobs_json.write_text(json.dumps({"jobs": {j.pop("id"): j for j in json.loads(jobs_json.read_text())["jobs"]}}))
     (pdir / "cron" / "retired.json").write_text(json.dumps([{"id": jid, "retired_at": "2036-12-25T10:00:00Z"}]))
     monkeypatch.setattr(rs, "overrides_mode", lambda: mode)
     before, out = {p.name: p.read_bytes() for p in (pdir / "cron").glob("*.json")}, tmp_path / "export.tar.gz"
@@ -1134,7 +1137,8 @@ def test_an_export_refuses_an_entry_no_load_has_recorded(records_home, tmp_path,
         profiles.export_profile("p", str(out))
         with tarfile.open(out) as tf:
             member = next(m for m in tf.getmembers() if m.name.endswith("cron/jobs.json"))
-            assert [j["id"] for j in json.loads(tf.extractfile(member).read())["jobs"]] == [jid]
+            jobs = json.loads(tf.extractfile(member).read())["jobs"]
+            assert (list(jobs) if id_map else [j["id"] for j in jobs]) == [jid]
         return
     with pytest.raises(ValueError, match=f"retires job.*{jid}"):
         profiles.export_profile("p", str(out))

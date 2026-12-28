@@ -1729,12 +1729,42 @@ def test_json_kill_switch_without_a_file_shows_the_local_jobs(live, monkeypatch)
     assert {j["id"]: j["enabled"] for j in cj.load_jobs()} == {J: False, K: True}
 
 
+@pytest.mark.parametrize("mode", ["both", "only"])
+def test_json_kill_switch_records_a_new_retirement_before_the_fold(live, monkeypatch, mode):
+    """6ab9486c51a4: the fold dropped the database, and json mode never reads retired.json."""
+    _mode(monkeypatch, mode)
+    _write(live, _definition(J), _definition(K))
+    cj.mark_job_run(K, True)
+    _retire(live, (K, "2036-12-25T10:00:00Z"))
+    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
+    for _ in range(3):
+        assert [j["id"] for j in cj.load_jobs()] == [J]
+    assert set(_file(live)) == {J} and _table(live, "job_retired")
+
+
+@pytest.mark.parametrize("mode", ["both", "only"])
+def test_json_kill_switch_folds_in_a_record_mode(live, monkeypatch, mode):
+    """7b4ff7475cee: the switch left ``only`` set, and every load raised."""
+    cj.save_jobs([*cj.load_jobs(), _definition(K)])
+    cj.pause_job(J, reason="hold")
+    assert set(_file(live)) == {J}
+    _mode(monkeypatch, mode)
+    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
+    for _ in range(3):
+        assert {j["id"]: j["enabled"] for j in cj.load_jobs()} == {J: False, K: True}
+    assert {jid: j["enabled"] for jid, j in _file(live).items()} == {J: False, K: True}
+    assert not rs.db_path(live.parent).exists(), "folded, then retired"
+    cj.resume_job(J)
+    assert cj.get_job(J)["enabled"] is True
+
+
+@pytest.mark.parametrize("mode", ["0", "both", "only"])
 @pytest.mark.parametrize("make", [_unshown, _removed, _cleared, _finished, _unreadable])
-def test_json_kill_switch_with_records_keeps_every_job_as_it_was(live, monkeypatch, make):
+def test_json_kill_switch_with_records_keeps_every_job_as_it_was(live, monkeypatch, make, mode):
     make(live, monkeypatch)
     cj.mark_job_run(J, True)
     want = {j["id"]: (j["enabled"], j.get("last_run_at")) for j in cj.load_jobs()}
-    _mode(monkeypatch, "0")
+    _mode(monkeypatch, mode)
     monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
     for _ in range(3):
         assert {j["id"]: (j["enabled"], j.get("last_run_at")) for j in cj.load_jobs()} == want

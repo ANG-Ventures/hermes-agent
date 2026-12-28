@@ -1848,7 +1848,9 @@ def load_jobs() -> list[dict[str, Any]]:
                 return load_jobs()
         if not _destructive_ok():
             _warn_degraded_fold_once()
-        elif not missing:  # else only the records define a job here: shown below first, as in sqlite mode
+        # Else only the records define a job here, or a retired.json entry has no record yet and the folded store
+        # would run its job: shown or recorded below first, as in sqlite mode.
+        elif not missing and (_record_mode() == "0" or not _new_retirements(_stored_records(_record_mode()))):
             with contextlib.suppress(RuntimeRecordsUnshown):  # likewise
                 export_runtime_to_json(keep_orphans=True)
                 # A database still there has only rows with no definition and retirements left (never
@@ -2039,6 +2041,8 @@ def _record_mode() -> str:
     mode = _rs.overrides_mode()
     if mode == "0" or not _split_store():
         return "0"
+    if mode == "only" and not _rs.enabled():
+        return "both"  # the kill switch folds only what jobs.json shows, and ``only`` never writes it there
     if mode == "only" and not _rs.definitions_only():
         raise RuntimeError("only mode requires HERMES_CRON_DEFINITIONS_ONLY=1")
     return mode
