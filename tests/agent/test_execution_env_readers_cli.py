@@ -606,10 +606,15 @@ def test_no_listed_file_reads_the_task_variable(rig, reader):
 @pytest.mark.parametrize("guard", [_trusts_the_launch_dir, _asap_refused_at_once, _judge_fault_refuses_the_handoff],
                          ids=lambda guard: guard.__name__.strip("_"))
 def test_a_guard_refuses_a_process_that_entered_no_execution(rig, guard):
-    """``hermes-acp``, or a script that imports our modules, under a worker: its variables still refuse it."""
+    """``hermes-acp``, or a script that imports our modules, under a worker: its variables still refuse it, also in a
+    cron job it starts."""
     rig.mp.setenv(_TASK, rig.card.id)
     assert ex.current().kind == "unknown"
-    assert guard(rig) == _ANSWERS[guard][_PLACES.index("nested")]
+    refused = _ANSWERS[guard][_PLACES.index("nested")]
+    assert guard(rig) == refused
+    with dc.non_dispatcher_owned_context():
+        assert ex.current().kind == "cron_job"
+        assert guard(rig) == refused
 
 
 def test_a_described_environment_is_still_read(card):

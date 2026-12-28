@@ -36,8 +36,8 @@ def inherited_card() -> Optional[str]:
     """The card this process runs under, for a guard that refuses on it. A process no entry point of ours described
     (``hermes-acp``, a script that imports our modules) is described from its variables here, so it is refused too.
     Never a grant: only ``owns_card`` is one."""
-    asker = execution.current()
-    return (execution.from_process_env() if asker.kind == "unknown" else asker).task_id
+    undescribed = any(asker.kind == "unknown" for asker in execution.lineage())  # a job started in one names no card
+    return (execution.from_process_env() if undescribed else execution.current()).task_id
 
 
 def harness_of(session_id: Optional[str]) -> Optional[str]:
