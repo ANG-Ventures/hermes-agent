@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import contextlib
 import json
+import sqlite3
 import sys
 from time import perf_counter
 
 import pytest
+from hypothesis import given, strategies as st
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_linear_transport as lt
 from tests.hermes_cli.test_kanban_linear_real_board import APPROVED, MUTATING, _board, _counts, _ops
@@ -622,3 +625,28 @@ def test_old_remote_link_to_excluded_parent_is_neither_echoed_nor_erased(tmp_pat
     assert _sent_links(fake) == before
     assert any(v["input"].get("title") == "charlie card" for op, v in fake.requests[n:] if op == "IssueUpdate")
     assert [c["body"] for c in fake.comments.values()] == ["charlie delta"]
+
+
+_CARD = st.integers(0, 7)
+
+
+@given(status=st.lists(st.sampled_from(["ready", "done"]), min_size=8, max_size=8), out=st.sets(_CARD),
+       links=st.dictionaries(st.tuples(_CARD, _CARD), st.sampled_from([None, "blocks", "after-merge", "derived-from"])),
+       flushed=st.lists(_CARD, min_size=1, max_size=3))
+def test_a_claims_flush_takes_in_what_the_whole_refresh_would_of_its_cards(status, out, links, flushed):
+    """t_a7f3c5ae: without reading the board. The other cards wait for linear-sync, and nothing more comes in."""
+    with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT)")
+        conn.execute("CREATE TABLE task_links (parent_id TEXT, child_id TEXT, kind TEXT)")
+        conn.execute("CREATE TABLE kanban_linear_out_excluded (card TEXT PRIMARY KEY)")
+        conn.executemany("INSERT INTO tasks VALUES (?, ?)", [(str(i), value) for i, value in enumerate(status)])
+        conn.executemany("INSERT INTO task_links VALUES (?, ?, ?)", [(str(p), str(c), kind) for (p, c), kind in links.items()])
+        conn.executemany("INSERT INTO kanban_linear_out_excluded VALUES (?)", [(str(i),) for i in out])
+        whole = cap.linear_excluded_cards(conn)
+        cap.refresh_linear_exclusions(conn, [str(i) for i in flushed])
+        left = {card for card, in conn.execute("SELECT card FROM kanban_linear_out_excluded")}
+    near = {str(i) for i in flushed} | {str(c) for (p, c) in links if p in flushed}
+    parents = {(str(c), str(p)) for (p, c), kind in links.items() if kind != "derived-from"}
+    while more := {p for c, p in parents if c in near - whole} - near:   # the required parents of what is in
+        near |= more
+    assert whole <= left and left & near == whole & near

@@ -420,10 +420,10 @@ def board_path(conn: sqlite3.Connection) -> str:
     raise LinearOutRefused("linear_no_board_file", "the board connection has no named main file to lock")
 
 
-def board_sync_lock(conn: sqlite3.Connection):
+def board_sync_lock(conn: sqlite3.Connection, *, yields: bool = False):
     """S3: the one exclusive per-board lock (kanban_linear_rebuild); every send, poll, rebuild and unenrol holds it."""
     from hermes_cli.kanban_linear_rebuild import board_sync_lock as lock
-    return lock(board_path(conn))
+    return lock(board_path(conn), yields=yields)
 
 
 def _owner_row(conn: sqlite3.Connection) -> Optional[tuple[str, str]]:
@@ -1108,9 +1108,10 @@ def _snapshot(conn: sqlite3.Connection, enr: cap.Enrollment, kind: str, key: str
             conn.execute("COMMIT")
 
 
-def _flush_start(conn: sqlite3.Connection, enrollment_id: Optional[str]) -> Optional[cap.Enrollment]:
+def _flush_start(conn: sqlite3.Connection, enrollment_id: Optional[str],
+                 cards: Optional[list] = None) -> Optional[cap.Enrollment]:
     """Under the sync lock: the live enrollment (None: not the one the transport was built for), with reopened or
-    newly linked cards taken back in first (P2)."""
+    newly linked cards taken back in first (P2); ``cards``: only what a flush of those may write."""
     enr = cap.enrollment(conn)
     if enr is None:
         raise cap.CaptureUnsupported("board is not enrolled for capture")
@@ -1118,7 +1119,7 @@ def _flush_start(conn: sqlite3.Connection, enrollment_id: Optional[str]) -> Opti
         return None
     if _has_excluded(conn) and conn.execute("SELECT 1 FROM kanban_linear_out_excluded LIMIT 1").fetchone():
         with _txn(conn):   # P2: a reopened or newly linked card is in from now on, before anything is decided
-            cap.refresh_linear_exclusions(conn)
+            cap.refresh_linear_exclusions(conn, cards)
     return enr
 
 
@@ -1224,7 +1225,7 @@ def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments
     sent = done = 0
     skipped = ""
     with board_sync_lock(conn):
-        enr = _flush_start(conn, enrollment_id)
+        enr = _flush_start(conn, enrollment_id, [card])
         if enr is None:
             return Outcome(PENDING, "enrollment_changed")
         if _conflicted(conn, card):
@@ -1265,7 +1266,7 @@ def _begin_cards(conn: sqlite3.Connection, transport: Any, cards: list, todo: di
 
 
 def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, comments: Any = None,
-                enrollment_id: Optional[str] = None, recertify: bool = False) -> dict[str, Outcome]:
+                enrollment_id: Optional[str] = None, yields: bool = False) -> dict[str, Outcome]:
     """B1: :func:`flush` for many cards at O(revisions / batch) requests, the sync lock held for each batch. The cards'
     unconfirmed keys, each card's oldest first, are taken through :func:`_next` (the same local decision) into
     batches of ``transport.batch_size()``. Per batch: ONE read of all of them (``transport.prefetch``); per revision, in
@@ -1279,8 +1280,8 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
     :data:`NEW_COMMENTS_PER_RUN` comments of a card are created; those, or a limit Linear names, end the card's comments
     for this run and nothing else of it (PENDING :data:`COMMENTS_WAIT`: later runs go on with them). Asked before each
     batch, ``transport.quota_hold`` ends the run for every card not done yet (PENDING :data:`PACED`).
-    ``{card: Outcome}``; a transport without ``send_batch`` is flushed card by card. ``recertify``: no sync follows
-    that would publish the checkpoint again (``kanban_linear_checkpoint.recertify``)."""
+    ``{card: Outcome}``; a transport without ``send_batch`` is flushed card by card. ``yields``: a claim's or a verb's
+    flush: it costs what its cards cost, whatever the size of the board, and lets linear-sync go first."""
     cards = list(dict.fromkeys(cards))
     if not hasattr(transport, "send_batch"):
         return {c: flush(conn, c, transport, comments=comments, enrollment_id=enrollment_id) for c in cards}
@@ -1303,8 +1304,8 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
     while first or todo:
         # Both held per batch, not for the whole run: a claim's flush gets in between, and a credential an agent reads
         # and writes on a card while a long run is under way is known to the batch that would send it.
-        with board_sync_lock(conn), sr.one_store_reading():
-            enr = _flush_start(conn, enrollment_id)
+        with board_sync_lock(conn, yields=yields), sr.one_store_reading():
+            enr = _flush_start(conn, enrollment_id, cards if yields else None)
             if enr is None:
                 for card in [*todo] if not first else cards:
                     stop(card, PENDING, "enrollment_changed")
@@ -1355,10 +1356,8 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
                                                    if key not in tally[card][3]]
             for card in [c for c in todo if not todo[c]]:   # after the read-back: a link it shares is settled
                 stop(card, *_settled(conn, card, tally[card][2], tally[card][5] <= 0, tally[card][6]))
-    from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_person as person
+    from hermes_cli import kanban_linear_person as person
     person.announce(conn, transport)
-    if recertify:
-        cp.recertify(conn, transport)
     return out
 
 
@@ -1830,7 +1829,7 @@ def _flush_bounded(path: str, gate: Gate, cards: Any, limit: Optional[int] = Non
             # the real transport works on the board's OUT tables: bound to THIS connection, only when there is work
             bind = getattr(gate.transport, "bind", None)
             transport: Any = bind(conn) if bind else gate.transport
-            outs = flush_cards(conn, todo, transport, enrollment_id=gate.enrollment_id, recertify=True)   # B1: in batches
+            outs = flush_cards(conn, todo, transport, enrollment_id=gate.enrollment_id, yields=True)   # B1: in batches
             for card in todo:
                 out = outs[card]
                 if out.status != CONFIRMED:
