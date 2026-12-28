@@ -41,6 +41,7 @@ from agent.fork_ext.compaction_ext import (
 )
 from agent import compression_lock_attestation
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
+from agent.compaction_stats import _LCM_SUMMARY_TAG
 from agent.confab_notice import is_metadata_only_tool_notice
 from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import (CompactionProgressText, automatic_compaction_status_message, record_last_compaction_size,
@@ -68,10 +69,13 @@ from agent.memory_provider import PRE_COMPRESS_CHECKPOINT_API_VERSION
 from agent.notice_text import NoticeKind, NoticeText
 from storage_user_copy import error_type_name
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_request_tokens_rough
+from agent.session_persistence import origin_parts, origin_parts_without, record_origin_parts, settle_origin_spans
 from agent.session_activity import ActivityProvenance, compaction_persists_session_activity, normalize_activity_provenance
 from agent.usage_anchor import set_usage_anchor
 from process_identity import holder_namespace_token
+from session_rules.origin import ORIGIN_SPANS, stamp as stamp_origin
 from session_rules.session_ids import new_session_id as mint_session_id
+from session_rules.turns import ABSORBED_MESSAGE_UIDS, MERGED_TURN_PREFIX
 from agent.conversation_compression_watermark import held_archive_watermark, held_history_predates_commit
 from agent.conversation_compression_store import (
     _active_watermark, _capture_authoritative_cooldown_under_lease, _parent_deliberately_ended, _read_conversation,
@@ -2392,6 +2396,7 @@ def _merge_anchor_into_user_message(target: dict, anchor: dict) -> None:
     and synthetic flags are cleared."""
     anchor_content = anchor.get("content")
     target_content = target.get("content")
+    parts = None
     if isinstance(anchor_content, list) or isinstance(target_content, list):
 
         def _parts(content: Any) -> list:
@@ -2399,6 +2404,7 @@ def _merge_anchor_into_user_message(target: dict, anchor: dict) -> None:
 
         _replace_message_content(target, _parts(anchor_content) + _parts(target_content))
     else:
+        parts = [*(origin_parts(anchor) or ()), *(origin_parts(target) or ())]
         merged = f"{anchor_content or ''}\n\n{target_content or ''}".strip()
         _replace_message_content(target, merged)
     for flag in _SYNTHETIC_USER_FLAGS:
@@ -2408,6 +2414,7 @@ def _merge_anchor_into_user_message(target: dict, anchor: dict) -> None:
     from session_rules.turns import record_absorbed_message
 
     record_absorbed_message(target, anchor, dropped_leads=True)
+    record_origin_parts(target, parts)
 
 
 CompressedUserTurnOutcome = Literal[
@@ -2473,9 +2480,12 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
             continue
         steer_text = _extract_steer_text_from_message(message)
         if steer_text:
-            return _insert_real_user_anchor(compressed, {"role": "user", "content": steer_text})
+            return _insert_real_user_anchor(compressed, {"role": "user", "content": steer_text, "origin": "steer"})
     from agent.conversation_compression_reply_anchor import _continuation_marker_outcome
-    return _continuation_marker_outcome(original_messages, compressed)
+    outcome = _continuation_marker_outcome(original_messages, compressed)
+    if outcome == "placeholder_appended":
+        stamp_origin(compressed[-1], "continuation")
+    return outcome
 
 
 def _messages_match_scoped_identity(left: Any, right: Any) -> bool:
@@ -3240,6 +3250,16 @@ def _run_summary_dispatch(
     return compressed
 
 
+def _stamp_engine_summaries(compressed: list) -> None:
+    """The summary rows a context engine marks as its own (``_lcm_summary``), by that mark. A marked row other text
+    was joined to since is left alone: its spans, or the wording check, say who wrote what."""
+    for row in compressed:
+        if (isinstance(row, dict) and row.get("role") == "user" and row.get(_LCM_SUMMARY_TAG) is True
+                and not row.get(ABSORBED_MESSAGE_UIDS) and MERGED_TURN_PREFIX not in row
+                and ORIGIN_SPANS not in (row.get("display_metadata") or {})):
+            stamp_origin(row, "summary")
+
+
 def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
     """Strip stale todo snapshots from ``compressed`` and fold the live one in (in place)."""
     todo_snapshot = agent._todo_store.format_for_injection()
@@ -3270,7 +3290,10 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
                     agent._repair_message_sequence(compressed)
             else:
                 strip_stale_todo_snapshot_from_merge_prefix(_todo_message)
+                _todo_parts = origin_parts_without(_todo_message, _todo_stripped, "context_note")
                 _replace_message_content(_todo_message, _todo_stripped)
+                if _todo_parts is not None:
+                    record_origin_parts(_todo_message, _todo_parts)
                 # No longer todo-only scaffolding; other synthetic flags stay authoritative and
                 # _is_real_user_message() recomputes provenance from content + flags.
                 _todo_message.pop("_todo_snapshot_synthetic", None)
@@ -3303,7 +3326,9 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
             _probe["content"] = _stripped
             if _is_real_user_message(_probe):
                 _snapshot_text = f"\n\n{todo_snapshot}" if isinstance(_stripped, str) and _stripped else todo_snapshot
+                _tail_parts = origin_parts_without(_tail, _stripped, "context_note")
                 _replace_message_content(_tail, _append_text_to_content(_stripped, _snapshot_text))
+                record_origin_parts(_tail, _tail_parts and [*_tail_parts, ("context_note", None, todo_snapshot)])
                 merged = True
             elif (
                 _stripped != _tail.get("content") and not _message_text({"role": "user", "content": _stripped}).strip()
@@ -3311,10 +3336,12 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
                 # The tail was nothing but an earlier snapshot row —
                 # refresh it in place instead of stacking a duplicate.
                 _replace_message_content(_tail, todo_snapshot)
+                record_origin_parts(_tail, [("context_note", None, todo_snapshot)])
                 _tail["_todo_snapshot_synthetic"] = True
                 merged = True
         if not merged:
-            compressed.append({"role": "user", "content": todo_snapshot, "_todo_snapshot_synthetic": True})
+            compressed.append({
+                "role": "user", "content": todo_snapshot, "origin": "context_note", "_todo_snapshot_synthetic": True})
 
 
 def _wire_view(messages: Optional[list]) -> list:
@@ -5050,8 +5077,12 @@ def compress_context(
                 "Compression: engine folded away the just-delivered assistant reply; reinserted it into the "
                 "active set (session=%s).", agent.session_id or "none",
             )
+        _stamp_engine_summaries(compressed)
         _fold_todo_snapshot(agent, compressed)
         compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
+        for _row in compressed:
+            if isinstance(_row, dict):
+                settle_origin_spans(_row)
         from agent.turn_context import carry_turn_sidecar_into_compacted
         carry_turn_sidecar_into_compacted(agent, compressed)
         new_system_prompt = _rebuild_system_prompt_at_boundary(

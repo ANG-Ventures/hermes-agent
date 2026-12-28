@@ -65,6 +65,7 @@ from agent.custom_entry_pool import live_entry_name
 from agent.redact import redact_derived_text, redact_sensitive_text, redact_signing_material
 from session_rules import turns as _turns, voice_transcripts as _voice_transcripts
 from session_rules.checkpoints import newest_checkpoint_carrier, without_checkpoints
+from session_rules.origin import ORIGIN_SPANS, stamp as stamp_origin
 from session_rules.turns import carry_summary_into_replay_sidecars, drop_stale_api_content
 from persistence.core.errors import PersistenceError
 from persistence.workers.vocabulary import PROACTIVE_PRUNE_COLD_CREDIT_MODEL_CONFIG_KEY, PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY
@@ -4793,7 +4794,10 @@ Write only the summary body. Do not include any preamble or prefix."""
 
         last_visible_role = _last_template_visible_role(compressed)
         from agent.message_metadata import MESSAGE_UID, mark_inflight_restatement, typed_ask_fields
+        from agent.session_persistence import common_origin, origin_parts, record_origin_parts
         from session_rules.turns import message_uid_or_none, record_absorbed_message
+        # Whoever wrote the request wrote its restatement; on a carrier that is what follows the summary.
+        asked_by = common_origin([part for part in origin_parts(inflight) or () if part[0] != "summary"])
         if self._has_merged_inflight_replay(inflight):
             # Never copy a summary carrier (its metadata marks it synthetic): a plain user row, keeping only the ask stamp.
             replay = {"role": "user", "content": task_text, "display_metadata": typed_ask_fields(inflight)}
@@ -4809,6 +4813,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             # Plain text: rebuild from the header-stripped task text so a
             # task surviving several compactions never stacks headers.
             replay["content"] = _INFLIGHT_TASK_REPLAY_HEADER + "\n" + task_text
+            record_origin_parts(replay, [(asked_by, None, replay["content"])])
         else:
             # Multimodal parts: keep them, prepend the header text part.
             replay["content"] = _append_text_to_content(
@@ -4856,6 +4861,8 @@ Write only the summary body. Do not include any preamble or prefix."""
                 _last_template_visible_role(compressed[: compressed.index(carrier)]) != "user"
             ):
                 carrier["role"] = "user"
+                if not carrier.get(_COMPACTION_TAIL_MARKER):  # only the summary, no kept row in it
+                    stamp_origin(carrier, "summary")
                 last_visible_role = _last_template_visible_role(compressed)
 
         if last_visible_role == "user":
@@ -4868,10 +4875,14 @@ Write only the summary body. Do not include any preamble or prefix."""
             # (used by _ensure_compressed_has_user_turn) see intent as present
             # instead of inserting a second copy of the same request.
             restated = "\n\n" + _INFLIGHT_TASK_REPLAY_HEADER + "\n" + task_text
+            carrier_parts = origin_parts(carrier)
             carrier["content"] = _append_text_to_content(carrier.get("content"), restated)
             carry_summary_into_replay_sidecars(carrier, suffix=restated)
             # The carrier absorbed a durable user turn: record its uid (merge witness).
             record_absorbed_message(carrier, inflight)
+            if carrier.get("role") == "user":
+                record_origin_parts(carrier, carrier_parts and [
+                    *carrier_parts, (asked_by, message_uid_or_none(inflight), restated.removeprefix("\n\n"))])
             # And its platform id: a rotated session holds only this row, and restart redelivery asks that
             # session whether the message was taken (has_platform_message_id); without it the turn runs twice.
             if inflight.get("platform_message_id") and not carrier.get("platform_message_id"):
@@ -5194,6 +5205,15 @@ Write only the summary body. Do not include any preamble or prefix."""
 
     _COMPRESSION_NOTE = "[Note: Some earlier conversation turns have been compacted into a handoff summary to preserve context space. The current session state may still reflect earlier work, so build on that summary and state rather than re-doing work. Your persistent memory (MEMORY.md, USER.md) remains fully authoritative regardless of compaction.]"
 
+    def _without_handoff(self, msg: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """``_strip_context_summary_handoff_message``; a joined row that loses its summary keeps who wrote the rest."""
+        from agent.session_persistence import origin_parts_without, record_origin_parts
+
+        stripped = self._strip_context_summary_handoff_message(msg)
+        if stripped is not None and ORIGIN_SPANS in (msg.get("display_metadata") or {}) and stripped["content"] != msg["content"]:
+            record_origin_parts(stripped, origin_parts_without(msg, stripped["content"], "summary"))
+        return stripped
+
     def _assemble_head(self, messages: list[dict[str, Any]], compress_start: int) -> list[dict[str, Any]]:
         """Protected head with the compaction note on the system prompt and stale handoffs stripped."""
         compressed = []
@@ -5206,7 +5226,7 @@ Write only the summary body. Do not include any preamble or prefix."""
                 if self._COMPRESSION_NOTE not in _content_text_for_contains(existing):
                     sep = "\n\n" if isinstance(existing, str) and existing else ""
                     msg["content"] = _append_text_to_content(existing, sep + self._COMPRESSION_NOTE)
-            stripped = self._strip_context_summary_handoff_message(msg)
+            stripped = self._without_handoff(msg)
             if stripped is not None:
                 compressed.append(stripped)
         return compressed
@@ -5256,7 +5276,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         for i in range(max(compress_end, tail_start), len(messages)):
             if i in summary_indices and i >= tail_start:
                 continue  # already folded into _previous_summary; don't re-emit
-            stripped = self._strip_context_summary_handoff_message(_fresh_compaction_message_copy(messages[i]))
+            stripped = self._without_handoff(_fresh_compaction_message_copy(messages[i]))
             if stripped is not None:
                 if strip_thinking and stripped.get("role") == "assistant":
                     stripped = strip_thinking_at_boundary(stripped)
@@ -5303,12 +5323,16 @@ Write only the summary body. Do not include any preamble or prefix."""
         self, msg: dict[str, Any], summary: str, summary_role: str, force_user_leading: bool,
     ) -> None:
         """Fold the summary into a carried tail row (in place) when no standalone role alternates."""
-        old_content = msg.get("content", "")
+        from agent.session_persistence import origin_parts, record_origin_parts
+
+        old_content, old_parts, parts = msg.get("content", ""), origin_parts(msg), None
         if force_user_leading and summary_role == "user":
             # Anthropic/Bedrock: summary must lead the first visible message; the real request
             # follows the end marker.
             prefix, suffix = summary + "\n\n" + _SUMMARY_END_MARKER + "\n\n", ""
             msg["content"] = _append_text_to_content(old_content, prefix, prepend=True)  # sidecar-exempt: carried below
+            if old_parts is not None:
+                parts = [("summary", None, prefix.removesuffix("\n\n")), *old_parts]
         else:
             # Old tail content is kept as delimited reference BEFORE the summary; the end marker goes last.
             prefix = _MERGED_PRIOR_CONTEXT_HEADER + "\n"
@@ -5316,6 +5340,8 @@ Write only the summary body. Do not include any preamble or prefix."""
             msg["content"] = _append_text_to_content(
                 _append_text_to_content(old_content, suffix, prepend=False), prefix, prepend=True,  # sidecar-exempt: carry_summary_into_replay_sidecars below
             )
+        if msg.get("role") == "user":  # the other layout wraps the old text in a header: no parts, no origin
+            record_origin_parts(msg, parts)
         # Frontends use this to detect a summary-prefixed message.
         msg[COMPRESSED_SUMMARY_METADATA_KEY], msg[COMPRESSED_SUMMARY_HAS_USER_TURN_KEY] = True, bool(self._summary_has_user_turn)
         # The converters replay native sidecars instead of content: carry the added text into them.
@@ -5329,7 +5355,10 @@ Write only the summary body. Do not include any preamble or prefix."""
         # Sanitize before replay: a trailing user row would strip pending tool calls (#79278).
         compressed = self._sanitize_tool_pairs(compressed)
         spared = _pending_tool_round(compressed) if spare_pending_images else range(0)
-        inflight = self._task_for_restatement(messages, self._find_inflight_user_task(messages))
+        task = self._find_inflight_user_task(messages)
+        inflight = self._task_for_restatement(messages, task)
+        if inflight is not None and inflight is not task:
+            stamp_origin(inflight, "continuation")  # the stand-in for a pinned brief
         compressed = self._reappend_inflight_user_task(compressed, inflight)
         self.compression_count += 1
         # Replace image parts in all compressed messages before the newest image-bearing user turn with a
@@ -5509,6 +5538,7 @@ Write only the summary body. Do not include any preamble or prefix."""
                               and not isinstance(ts := m.get("timestamp"), bool) and isinstance(ts, (int, float)) and ts > 0), default=None)
             compressed.append({"role": summary_role, "content": summary + "\n\n" + _SUMMARY_END_MARKER,
                                COMPRESSED_SUMMARY_METADATA_KEY: True, COMPRESSED_SUMMARY_HAS_USER_TURN_KEY: bool(self._summary_has_user_turn),
+                               **({"origin": "summary"} if summary_role == "user" else {}),
                                **({"timestamp": summary_ts} if summary_ts is not None else {})})
             stamp_data_use(compressed[-1], sorted(data_use_requirement(summarized)))
         merge_target_idx = first_tail_visible_idx if force_user_leading and first_tail_visible_idx is not None else 0

@@ -314,6 +314,7 @@ def finish_text_response(
             append_message(messages, {
                 "role": "user",
                 "content": _tool_notice_nudge,
+                "origin": "continuation",
                 "_dropped_toolcall_nudge": True,
             })
             agent._session_messages = messages
@@ -438,6 +439,7 @@ def finish_text_response(
                 _DEGENERATE_FINAL_NUDGE if _continuation_kind == "degenerate"
                 else _CODEX_ACK_CONTINUATION_NUDGE
             ),
+            "origin": "continuation",
         })
         agent._session_messages = messages
         # An acknowledgment is non-final: its text must not suppress iteration-limit
@@ -502,6 +504,7 @@ def finish_text_response(
         append_message(messages, {
             "role": "user",
             "content": _DROPPED_TOOLCALL_NUDGE_CONTENT,
+            "origin": "continuation",
             "_dropped_toolcall_nudge": True,
         })
         agent._session_messages = messages

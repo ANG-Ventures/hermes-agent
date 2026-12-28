@@ -411,7 +411,9 @@ def repair_message_sequence_with_cursor(agent, messages: list[dict]) -> int:
     flush_cursor = getattr(agent, "_last_flushed_db_idx", None)
     flushed_ids = {id(m) for m in messages[:flush_cursor]} if isinstance(flush_cursor, int) and flush_cursor > 0 else None
     stamped_ids = {id(m) for m in messages if isinstance(m, dict) and m.get(_DB_PERSISTED_MARKER)}
-    repairs = repair_message_sequence(agent, messages)
+    from agent.session_persistence import repair_message_sequence_with_origins
+
+    repairs = repair_message_sequence_with_origins(agent, messages)
     if repairs > 0:
         # A stamped survivor that lost its marker was mutated in place by a merge/prune pass; the
         # bounded flush scan would skip past it inside the identity-matched prefix, so force a
