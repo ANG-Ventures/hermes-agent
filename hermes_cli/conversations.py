@@ -583,7 +583,8 @@ def live(profile: Optional[str] = None) -> list[Conversation]:
             (profile, profile))]
 
 
-def of_session(session_id: str, *, profile: Optional[str] = None) -> Optional[str]:
+def of_session(session_id: str, *, profile: Optional[str] = None,
+               session_key: Optional[str] = None) -> Optional[str]:
     """The id of the conversation *session_id* belongs to, or None.
 
     After a /resume elsewhere two chats have run one session: the one that still runs it is the answer. When
@@ -594,8 +595,9 @@ def of_session(session_id: str, *, profile: Optional[str] = None) -> Optional[st
         rows = conn.execute(
             "SELECT s.profile, c.conversation_id, c.current_session_id = s.session_id AS runs "
             "FROM conversation_sessions s JOIN conversations c USING (conversation_id) "
-            "WHERE s.session_id = ? AND (? IS NULL OR s.profile = ?) ORDER BY c.conversation_id",
-            (session_id, profile, profile)).fetchall()
+            "WHERE s.session_id = ? AND (? IS NULL OR s.profile = ?) "
+            "AND (? IS NULL OR c.session_key = ?) ORDER BY c.conversation_id",
+            (session_id, profile, profile, session_key, session_key)).fetchall()
     found = list(dict.fromkeys(row["conversation_id"] for row in rows))  # after a merge one can be listed twice
     if len({row["profile"] for row in rows}) == 1:
         found = [row["conversation_id"] for row in rows if row["runs"]] or found

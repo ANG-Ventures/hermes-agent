@@ -522,26 +522,8 @@ def get_board(
         # clock ticks from this, not the task's first-ever start.
         run_start_map = kanban_db.current_run_started_ats(conn, [t.id for t in tasks])
         recorded = {}
-        matches = set()
         if kbn.homes_mode() == "on":
-            from hermes_cli import conversations
-
-            clause, params = viewer_filter
-            chats = {}
-            for tid, cid, mine in conn.execute(
-                f"SELECT id, home_conversation_id, {clause} FROM tasks WHERE id IN ({kbr._placeholders(card_ids)})",
-                [*params, *card_ids],
-            ):
-                if mine:
-                    matches.add(tid)
-                if cid:
-                    if cid not in chats:
-                        try:
-                            chats[cid] = conversations.get(cid)
-                        except conversations.ConversationStoreUnavailable:
-                            chats[cid] = None
-                    chat = chats[cid]
-                    recorded[tid] = (chat.platform, chat.chat_id) if chat else None
+            recorded, matches = kbr.recorded_homes(conn, card_ids, viewer_filter)
         else:
             matches = {t.id for t in tasks if t.session_id and t.session_id in viewer_home}
         origins = _session_channel_origins({t.session_id for t in tasks if t.session_id and t.id not in recorded})

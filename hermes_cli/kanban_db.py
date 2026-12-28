@@ -4421,6 +4421,18 @@ def home_ids(session_id: Optional[str], *, db_path: Any = None) -> frozenset[str
     return home_lineage(session_id, db_path=db_path)[0]
 
 
+def _caller_conversation(sid: str) -> Optional[str]:
+    # One transcript can be current in two chats. Only the bound route can
+    # distinguish them; never borrow another gateway turn's environment.
+    from gateway.session_context import bound_session_key
+    from hermes_cli import conversations
+
+    key = bound_session_key()
+    if not key and not _process_is_gateway() and _ambient_session_env("HERMES_SESSION_ID") == sid:
+        key = _ambient_session_env("HERMES_SESSION_KEY")
+    return conversations.of_session(sid, session_key=key or None)
+
+
 def conversation_ids(session_ids: Iterable[str]) -> Optional[frozenset[str]]:
     """None means legacy comparison. An ambiguous or unknown caller owns no typed chat."""
     from hermes_cli import conversations
@@ -4431,7 +4443,7 @@ def conversation_ids(session_ids: Iterable[str]) -> Optional[frozenset[str]]:
     try:
         for sid in session_ids:
             try:
-                cid = conversations.of_session(sid)
+                cid = _caller_conversation(sid)
             except conversations.ConversationConflict:
                 continue
             if cid and cid not in ids:
@@ -7526,7 +7538,15 @@ def list_tasks(
         if not sids:
             query += " AND 0"
         else:
-            clause, values = home_filter(sids)
+            callers = None
+            if len(sids) > 1 and _kbn.homes_mode() == "on":
+                # list --home supplies a cached lineage, not a set of actors.
+                from hermes_cli.kanban import _caller_session_id
+
+                caller = _caller_session_id()
+                if caller in sids:
+                    callers = [caller]
+            clause, values = home_filter(sids, callers=callers)
             query += f" AND {clause}"
             params.extend(values)
     if not include_archived and status != "archived":
@@ -9674,6 +9694,16 @@ def _append_event(
         ).fetchone()[0]
     payload = _kes.stamp(conn, task_id, kind, payload, landing=_status_after)  # resulting status, same txn (t_52958ca7)
     actor_profile, actor_session_id = _event_actor()
+    if kind == "commented" and actor_session_id and _kbn.homes_mode() == "on":
+        # A later /resume must not change which chat wrote this comment.
+        from hermes_cli import conversations
+
+        try:
+            cid = _caller_conversation(actor_session_id)
+        except (conversations.ConversationConflict, conversations.ConversationStoreUnavailable):
+            cid = None
+        if cid:
+            payload = {**(payload or {}), "actor_conversation_id": cid}
     boot = _boot_evidence() if kind in _BOOT_EVIDENCE_KINDS else None
     if kind == "review_requested":
         review_exit_id = conn.execute(

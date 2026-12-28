@@ -1175,7 +1175,21 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
         status = p.get("status")
         if status not in PARKED_STATUSES or machine_comment(p.get("author"), item["actor_sid"]):
             return None
-        if item["actor_sid"] == str(r["home_sid"] or ""):
+        from hermes_cli import kanban_db_notify
+
+        if kanban_db_notify.homes_mode() == "on":
+            from hermes_cli import conversations
+
+            home = kanban_db_notify.inherited_home(conn, r["task_id"]).get("home_conversation_id")
+            if home:
+                try:
+                    actor = p.get("actor_conversation_id") or conversations.of_session(item["actor_sid"])
+                except conversations.ConversationConflict:
+                    actor = None
+                if actor and actor in conversations.ids_for(home):
+                    return None
+                item["foreign_chat"] = True
+        if not item.get("foreign_chat") and item["actor_sid"] == str(r["home_sid"] or ""):
             return None   # the owner's own comment
         item.update(trigger=TRIGGER_FOREIGN_COMMENT, status=status,
                     reason=comment_text(conn, r["task_id"], p.get("comment_id")))
@@ -1539,7 +1553,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         # the last blocker, so protected triggers skip the own-session cut too.
         items = [i for i in card["items"]
                  if i.get("trigger") in _ns.NEVER_SUPPRESS_TRIGGERS
-                 or not (i.get("actor_sid") and i["actor_sid"] in own)]
+                 or i.get("foreign_chat") or not (i.get("actor_sid") and i["actor_sid"] in own)]
         _log_needs_input_cut(key, card["items"], items, "made by the owner session itself")
         # t_b087ccd7: one comment wake per card per debounce window, by comment time, counted only after the
         # owner's own comments are cut so one cannot reserve the window (Prism d393bbec54a2).

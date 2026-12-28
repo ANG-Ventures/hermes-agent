@@ -4,6 +4,8 @@ import pytest
 from gateway import kanban_home_route, kanban_owner_wake
 from hermes_cli import conversations, kanban_db as kb, kanban_home_index as index
 from tests.gateway.test_conversation_writer import _discord, _open, _settled
+from tests.gateway.test_kanban_owner_wake import env as wake_env
+from tests.hermes_cli.test_kanban_home_lineage import lineage
 from tests.hermes_cli import kanban_records_board as rec
 from tests.hermes_cli.test_kanban_card_home_columns import card, home, home_of, stored
 
@@ -91,3 +93,71 @@ def test_on_ignores_body_identity_and_keeps_operator_gate(home):
         with kb.mutation_actor(session_ids=["s"], profile="reader"):
             with pytest.raises(kb.ForeignSessionMutationError):
                 kb.check_home_session(conn, tid, "block")
+
+
+def test_live_resume_uses_bound_route(home):
+    from gateway.session_context import scoped_session_key
+    from tests.hermes_cli.test_kanban_card_home_columns import chat, key
+
+    rec.switch(home, conversations="on", card_homes="on")
+    chat("A", "shared")
+    with kb.connect_closing() as conn:
+        tid = card(conn, "shared")
+        chat("B", "shared")
+        with kb.mutation_actor(session_ids=["shared"], profile="reader"):
+            with scoped_session_key(key("A")):
+                assert kb.check_home_session(conn, tid, "block") is None
+            with scoped_session_key(key("B")), pytest.raises(kb.ForeignSessionMutationError):
+                kb.check_home_session(conn, tid, "block")
+            with pytest.raises(kb.ForeignSessionMutationError):
+                kb.check_home_session(conn, tid, "block")
+
+
+def test_list_home_does_not_expand_resumed_parent(lineage, monkeypatch):
+    import json
+    from hermes_cli import kanban
+    from tests.hermes_cli.test_kanban_card_home_columns import chat
+    from tests.hermes_cli.test_kanban_home_lineage import A, B
+
+    rec.switch(lineage, conversations="on", card_homes="on")
+    chat("111", A)
+    with kb.connect_closing() as conn:
+        mine = card(conn, A)
+        chat("111", B)
+        assert A in kb.home_ids(B)
+        chat("222", A)
+        foreign = card(conn, A)
+        assert home_of(conn, mine)[1] != home_of(conn, foreign)[1]
+    monkeypatch.setenv("HERMES_SESSION_ID", B)
+    ids = {t["id"] for t in json.loads(kanban.run_slash("--board default list --home --json"))}
+    assert mine in ids and foreign not in ids
+
+
+def test_resumed_comment_reaches_original_chat(wake_env):
+    import asyncio
+    from hermes_constants import get_hermes_home
+    from tests.gateway.test_kanban_owner_wake import _card, _comment, _comment_state, _one_turn, _parked
+    from tests.hermes_cli.test_kanban_card_home_columns import chat
+
+    rec.switch(get_hermes_home(), conversations="on", card_homes="on")
+    owner = wake_env["owner"]
+    old = "previous"
+    conversations.upsert(owner.origin, profile="default", session_key=owner.session_key, session_id=old)
+    tid = _card(wake_env, session=old)
+    conversations.upsert(owner.origin, profile="default", session_key=owner.session_key, session_id=owner.session_id)
+    chat("B", old)
+    _parked(tid)
+    _comment(wake_env, tid, "foreign note", session=old)
+    # Both chats now run the same transcript. The saved comment must still
+    # be attributed to B, and A's own comment must not wake it.
+    from gateway.session_context import scoped_session_key
+
+    conversations.upsert(owner.origin, profile="default", session_key=owner.session_key, session_id=old)
+    with scoped_session_key(owner.session_key):
+        _comment(wake_env, tid, "owner note", session=old)
+    conversations.upsert(owner.origin, profile="default", session_key=owner.session_key, session_id=owner.session_id)
+    chat("B", "another")
+    state = _comment_state(wake_env)
+    assert asyncio.run(kanban_owner_wake.tick(wake_env["runner"], now=1000.0, state=state)) == 1
+    text = _one_turn(wake_env, wake_env["adapter"].handled)
+    assert "foreign note" in text and "owner note" not in text
