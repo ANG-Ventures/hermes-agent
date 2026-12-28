@@ -20,7 +20,8 @@ from gateway.kanban_wake_defer import owner_acted
 WAKE_SOURCE = "operator-read-hold"
 WOKEN_SECONDS = 86400
 REASON = "operator-hold-already-woken"
-_NEED_RE = re.compile(r"^\s*need\s*:(?P<ask>.*)$", re.I | re.M)
+# One ask: the line and its wrapped lines, up to a blank line or the next "Label:" line.
+_NEED_RE = re.compile(r"^[^\w\n]*need\s*:(.*(?:\n(?!\s*$|[^\w\n]*\w[\w ]*:).*)*)", re.I | re.M)
 _HOLD_RE = re.compile(r"\bhold\b", re.I)
 
 
@@ -44,13 +45,13 @@ def fresh(woken: dict, now: float) -> dict:
 
 
 def asks_for(reason: Any, pr: str) -> bool:
-    """The block names a hold, and its whole ``Need:`` line is the approval of ``pr`` or the lift of its hold. A line
-    that asks for anything else, or names the PR only as context, is another ask."""
+    """The block names a hold, and its one ``Need:`` is only the approval of ``pr`` or the lift of its hold. A second
+    ``Need:``, one that asks for anything else, or one that names the PR only as context, is another ask."""
     text = str(reason or "")
-    need = _NEED_RE.search(text)
+    needs = _NEED_RE.findall(text)
     repo, _, number = pr.rpartition("#")
     owner, _, name = repo.rpartition("/")
-    if need is None or not owner or not _HOLD_RE.search(text):
+    if len(needs) != 1 or not owner or not _HOLD_RE.search(text):
         return False
     o, n, num = re.escape(owner), re.escape(name), re.escape(number)
     ref = rf"(?:(?:the )?pr )?(?:(?:{o}/)?{n}#{num}|(?:https://github\.com/)?{o}/{n}/pull/{num})"
@@ -59,7 +60,7 @@ def asks_for(reason: Any, pr: str) -> bool:
     approve = rf"(?:read and )?(?:approve|stamp) {ref}{at}"
     lift = rf"{hold} (?:on|of|for) {ref}{at}"
     ask = rf"(?:{approve}(?:,? or {hold}(?: on (?:it|{ref}))?)?|{lift}(?:,? or approve (?:it|{ref}){at})?)"
-    return bool(re.fullmatch(ask, " ".join(need["ask"].split()).rstrip(" ."), re.I))
+    return bool(re.fullmatch(ask, " ".join(needs[0].split()).rstrip(" ."), re.I))
 
 
 def answered_by_hold_wake(conn: sqlite3.Connection, task_id: str, home_sid: Any, woken: Optional[dict],

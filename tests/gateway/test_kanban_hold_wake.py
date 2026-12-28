@@ -116,6 +116,8 @@ def test_replay_hold_then_block_is_one_wake(env, gate, why):  # health: allow F8
     "Hold is still open.\nNeed: approve restoring the database backup before retrying ANG-Ventures/hermes-home#21505.",
     REASON.replace("Need: approve hermes-home#21505", "Need: approve Kyzcreig/hermes-home#21505"),
     REASON.replace("or lift hold 447dd5b5.", "or lift hold 447dd5b5, and pick the retention days."),
+    REASON + "\nNeed: choose 30 or 90 retention days.",
+    REASON.replace("or lift hold 447dd5b5.", "or lift hold 447dd5b5\nand pick the retention days."),
     "Need: a ruling, A or B."])
 def test_a_block_with_another_ask_still_wakes_after_a_hold_wake(env, gate, reason):  # health: allow F811 -- a pytest fixture
     tid = _operator_card()
