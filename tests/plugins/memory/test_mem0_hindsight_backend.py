@@ -593,7 +593,8 @@ def test_atomic_document_delete_never_restores(stores, make, curate, scrub):
     next(iter(hs.facts.values())).update(state="invalidated", invalidation_reason="superseded_by:x")
     p = make("hindsight", hindsight_atomic_delete=True, hindsight_curate=curate)
     if scrub:
-        p._get_client().update("d", metadata={"capture_scrubbed": True})
+        next(iter(hs.facts.values()))["metadata"]["capture_scrubbed"] = "true"
+        assert _call(p, "mem0_forget", memory_id="d")["forgotten"] == 1
     else:
         assert _call(p, "mem0_delete", memory_id="d")["deleted"] == 1
     assert not hs.docs and not hs.facts
@@ -612,8 +613,8 @@ def test_atomic_document_delete_refuses_without_route_or_with_reserved_id(stores
     assert not hs.live("d") and len(hs.facts) == 1 and not any(c[0] in ("PATCH", "DELETE") for c in hs.calls)
     # The document-only client must not let the server interpret a document id as someone else's fact.
     hs.calls.clear()
-    with pytest.raises(hindsight_backend.NotApplied):
-        p._get_client().delete("fact:" + next(iter(hs.facts)))
+    assert _call(p, "mem0_delete", memory_id="fact:" + next(iter(hs.facts)))["deleted"] == 0
+    assert "require hindsight_curate" in _call(p, "mem0_delete", filter="one")["error"]
     assert not hs.calls
 
 
@@ -1883,40 +1884,26 @@ def test_a_secret_in_an_extracted_fact_erases_the_document(stores, make, monkeyp
     assert hs.docs == {} and hs.facts == {} and p._get_capture_pipeline()._queue.counts()["done"] == 1
 
 
-@pytest.mark.parametrize("remaining", ["archive", "document"])
-def test_atomic_scrub_retry_checks_beyond_clean_live_facts(stores, make, monkeypatch, remaining):
+@pytest.mark.parametrize("source", ["archive", "document", "live"])
+@pytest.mark.parametrize("fault", ["reset", "crash", "readback"])
+def test_atomic_scrub_retry_never_readds_the_turn(stores, make, monkeypatch, source, fault):
     _, hs, _ = stores
     p = make("hindsight", hindsight_atomic_delete=True)
     p.sync_turn(f"the token is {SECRET}", "noted", session_id="s")
     pipe, real = p._get_capture_pipeline(), hs.handle
-    with monkeypatch.context() as m:
-        m.setattr(hs, "handle", lambda method, path, *a: (409, {"reason": "changed"})
-                  if path == "/ext/fleet/memory-delete" and a[0]["action"] == "scrub" else real(method, path, *a))
-        pipe._worker.drain_once()
-    assert pipe._queue.counts()["pending"] == 1
-    doc, = hs.docs
-    fact, = [f for f in hs.facts.values() if SECRET in f["text"]]
-    if remaining == "archive":
-        fact.update(state="invalidated", invalidation_reason="superseded")
-        hs.docs[doc]["content"] = "redacted"
-    else:
-        del hs.facts[fact["id"]]
-    assert hs.live(doc) and all(SECRET not in text for text in hs.live(doc))
-    _drain(make("hindsight", hindsight_atomic_delete=True)._get_capture_pipeline())
-    assert (pipe._queue.counts()["done"], len(hs.docs), len(hs.facts)) == (1, 0, 0)
-    assert sum(m == "POST" and path.endswith("/memories") for m, path, *_ in hs.calls) == 1
-    assert not any(m == "PATCH" for m, *_ in hs.calls)
-
-
-@pytest.mark.parametrize("fault", ["reset", "crash", "readback"])
-def test_atomic_scrub_retry_never_readds_the_turn(stores, make, monkeypatch, fault):
-    _, hs, _ = stores
-    p = make("hindsight", hindsight_atomic_delete=True)
-    p.sync_turn(f"the token is {SECRET}", "noted", session_id="s")
-    pipe = p._get_capture_pipeline()
-    real = hs.handle
 
     def lost(method, path, body, params):
+        if path.endswith("/memories") and method == "POST":
+            result = real(method, path, body, params)
+            doc, = hs.docs
+            fact, = [f for f in hs.facts.values() if SECRET in f["text"]]
+            if source != "document":
+                hs.docs[doc]["content"] = "redacted"
+            if source == "archive":
+                fact.update(state="invalidated", invalidation_reason="superseded")
+            elif source == "document":
+                del hs.facts[fact["id"]]
+            return result
         result = real(method, path, body, params)
         if fault != "crash" and path == "/ext/fleet/memory-delete" and body["action"] != "inspect":
             return (None, {}) if fault == "reset" else (502, {})
@@ -1931,20 +1918,14 @@ def test_atomic_scrub_retry_never_readds_the_turn(stores, make, monkeypatch, fau
             assert pipe._queue.reap(now=time.time() + 600)["requeued_env"] == 1
         else:
             pipe._worker.drain_once()
-    assert not hs.docs and pipe._queue.counts()["pending"] == 1
-    # Re-open the durable queue: no in-memory indication that a scrub happened survives.
-    if fault == "reset":
-        _drain(make("hindsight")._get_capture_pipeline())
-        assert pipe._queue.counts()["pending"] == 1 and not hs.docs
-    retry = make("hindsight", hindsight_atomic_delete=True)._get_capture_pipeline()
-    if fault == "readback":
-        with monkeypatch.context() as m:
-            m.setattr(hs, "handle", lost)
-            _drain(retry)
-            assert pipe._queue.counts()["pending"] == 1
-    _drain(retry)
+    assert not hs.docs and not hs.facts and pipe._queue.counts()["pending"] == 1
+    _drain(make("hindsight")._get_capture_pipeline())
+    assert pipe._queue.counts()["pending"] == 1
+    _drain(make("hindsight", hindsight_atomic_delete=True)._get_capture_pipeline())
     assert pipe._queue.counts()["done"] == 1 and not hs.docs
-    assert sum(method == "POST" and path.endswith("/memories") for method, path, *_ in hs.calls) == 1
+    assert sum(m == "POST" and path.endswith("/memories") for m, path, *_ in hs.calls) == 1
+    assert [b["action"] for _, path, b, *_ in hs.calls if path.endswith("memory-delete")].count("scrub") == 1
+    assert not any(m == "PATCH" for m, *_ in hs.calls)
 
 
 def test_a_forget_that_fails_says_so(stores, make):

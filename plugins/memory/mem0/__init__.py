@@ -3143,8 +3143,7 @@ class Mem0MemoryProvider(MemoryProvider):
             append_ledger(self._ledger_path(), record)
 
     def _velocity_count(self, op: str) -> int:
-        """C8d: count trailing-hour terminal `ok` records of an op-type from the
-        DURABLE ledger (not process memory — a restart can't reset the guard)."""
+        """Count keyed reservations less refusals, plus legacy successes, across restarts."""
         n = 0
         if self._window_open():
             from . import hindsight_hold

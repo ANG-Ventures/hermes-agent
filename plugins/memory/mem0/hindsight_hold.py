@@ -87,7 +87,7 @@ def held_ids(tool: str, agent_id: str) -> int:
         with contextlib.suppress(ValueError):
             e = json.loads(line)
             if (e["tool"], e["agent_id"]) == (tool, agent_id) and not e["args"].get("restore"):
-                n += len(e["args"].get("memory_ids") or [])
+                n += len(e["args"].get("memory_ids") or []) - int(bool(e.get("pending")))  # already charged in the ledger
     return n
 
 
@@ -196,6 +196,9 @@ def _provider(entry: Dict[str, Any]):
     p._pin_user_id = p._truthy(config.get("pin_user_id", False))
     p._orig_lane, p._orig_sender_id = entry.get("lane"), entry.get("sender")
     p._destructive_enabled = True  # it was when the call was held
+    for name in ("max_delete_per_hour", "max_forget_per_hour"):
+        if config.get(name) is not None:
+            p._destructive_cfg[name] = int(config[name])
     return p
 
 

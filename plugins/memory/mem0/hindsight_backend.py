@@ -349,8 +349,7 @@ class HindsightClient(_DirectRestMem0Client):
         """The two metadata lookups the plugin makes: one row per live fact, id = document id."""
         filters = dict(meta_filters or {})
         if set(filters) == {"capture_idem"}:
-            doc = filters["capture_idem"]
-            facts, _ = self._facts(document_id=doc)
+            facts, _ = self._facts(document_id=filters["capture_idem"])
         elif set(filters) == {"dedup_hash"}:
             facts, _ = self._facts(tags=f"dedup_hash:{filters['dedup_hash']}", tags_match="any_strict")
         else:
@@ -388,6 +387,8 @@ class HindsightClient(_DirectRestMem0Client):
         """``total`` facts in the bank, the ``count`` that hold ``text`` (forgotten and superseded ones too),
         and the ``ids`` of the first ``limit``: the store searches, nothing is read here. None: switched off."""
         if not self._curate:
+            if self._atomic_delete:
+                raise Mem0MemoryProvider.FilterRefused("atomic filters require hindsight_curate; use an explicit document id")
             return None
         if not text:
             raise Mem0MemoryProvider.FilterRefused("refused: this filter names every memory. Whole-store/mass deletion is an "
@@ -453,7 +454,8 @@ class HindsightClient(_DirectRestMem0Client):
         if mid.startswith(_FACT) and (not self._curate or scrub):
             raise NotApplied("not applied: a document id cannot use the fact prefix")
         snap = self._curation(mid, "inspect", scrub=scrub)
-        if not snap.get("generation") or not snap.get("document_id") or (scrub and type(snap.get("secret")) is not bool):
+        if (not snap.get("generation") or not snap.get("document_id") or type(snap.get("stored")) is not bool
+                or type(snap.get("hard")) is not bool or scrub and type(snap.get("secret")) is not bool):
             raise NotApplied("incomplete inspection")
         return snap
 
@@ -463,7 +465,7 @@ class HindsightClient(_DirectRestMem0Client):
                 or any(type(answer.get(k)) is not int or answer[k] < 0 for k in ("facts", "queued_dropped"))
                 or any(type(answer.get(k)) is not bool for k in ("stored", "erased"))):
             raise DeleteUnknown("delete outcome unknown: missing receipt")
-        return answer
+        return {**mark, **{k: answer[k] for k in ("facts", "queued_dropped", "stored", "erased")}}
 
     def lookup(self, mid, mark):
         try:
@@ -532,7 +534,7 @@ class HindsightClient(_DirectRestMem0Client):
 
             def reserve(mark, doc, held):
                 with window._journal_lock(provider._ledger_path().with_suffix(".lock")):
-                    if provider._replay_at is None and provider._velocity_count(op) >= provider._destructive_cfg[f"max_{op}_per_hour"]:
+                    if provider._velocity_count(op) >= provider._destructive_cfg[f"max_{op}_per_hour"]:
                         raise NotApplied("velocity exceeded")
                     if time.monotonic() >= deadline:
                         raise NotApplied("call ran out of time")
@@ -652,17 +654,10 @@ class HindsightClient(_DirectRestMem0Client):
                                    f"out: mem0_delete memory_id={doc}, then save it again. Without that tool, ask the operator "
                                    f"to delete memory {doc}.") from None
             # A turn sent again: what was left of it when the fact went is stored, and nothing more may be.
-        if not wait:
+        if not wait or turn and self._atomic_delete:  # atomic scrubs inspect the stored document, not a list page
             return {"results": [{"id": doc, "event": "ADD"}]}
         facts, _ = self._facts(document_id=doc)
         return {"results": [{"id": doc, "event": "ADD"} for _ in facts]}
-
-    def scrub_turn(self, doc: str) -> None:
-        """Only the capture worker: mark_scrub_only already fenced this document under its lease."""
-        if self._atomic_delete:
-            raise NotApplied("atomic scrub requires the capture lease")
-        self._delete_document(doc)
-        self._none_kept(doc)
 
     def update(self, memory_id, text=None, metadata=None, timestamp=None, **kwargs):
         """Forget, restore, or erase a scrubbed secret: the only updates the plugin makes."""
@@ -673,10 +668,12 @@ class HindsightClient(_DirectRestMem0Client):
             # Stored metadata is not proof that this caller owns a lease. A tool must take its own hold.
             if self._atomic_delete or self._is_fact(memory_id):
                 return self.delete(memory_id)
-            return self.scrub_turn(memory_id)
+            self._delete_document(memory_id)
+            self._none_kept(memory_id)
+            return {}
         # A fact id: that fact alone, and only from the state a document's facts are read in below.
         if self._atomic_delete and meta.get("forgotten") is True:
-            return self.atomic(memory_id, "hide", lambda *_: None, reason=text or "")
+            raise NotApplied("use the fenced forget tool")
         one = self._fact(memory_id) if self._is_fact(memory_id) else None
         if one is None and self._is_fact(memory_id):
             raise FactGone
@@ -743,8 +740,7 @@ class HindsightClient(_DirectRestMem0Client):
         """``version``: the one that was confirmed; the store refuses another (Changed). ``linked``: nobody named this memory, it
         was found as a replaced one; the store refuses it when it is live (KeptLive)."""
         if self._atomic_delete:
-            return self.atomic(memory_id, "erase", lambda *_: None, **Mem0MemoryProvider._terms(
-                memory_id, {memory_id: version}, {memory_id: True} if linked else {}))
+            raise NotApplied("use the fenced delete tool")
         if self._curate:
             fact = self._fact(memory_id) if self._is_fact(memory_id) else None
             if self._is_fact(memory_id) and not fact:

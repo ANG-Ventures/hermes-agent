@@ -238,25 +238,23 @@ On `backend: hindsight` (`hindsight_backend.py`):
   `hindsight_curate` also from the store's own (`queued_dropped`), where a save waits some seconds after it is acknowledged. In
   an outage the legacy path drops a waiting save as a forget does, says that a stored copy was not deleted, and counts it; not for a
   memory that `delete_linked` added or that was confirmed in one version. "not_found" means that it is in none of these places.
-  **`hindsight_atomic_delete: true`** (default off) sends document deletes and capture scrubs to the existing
-  `/ext/fleet/memory-delete` transaction. Enable the server's `HINDSIGHT_API_FLEET_CURATE` first. This works without
-  `hindsight_curate`: IDs still denote documents, not facts, and the `fact:` prefix is refused. The server deletes live
-  and archived facts together. A forget that finds `capture_scrubbed` takes the same delete hold. A failed
-  pre-read leaves a waiting save untouched. Only the drainer already owns its turn and needs no second hold.
-  A missing route fails closed. A lost reply is unknown: check before retrying, since a
-  new save can reuse a deleted document's ID. So is a delete that was acknowledged when the look at its archive fails. The
-  reply, the result of that ID and the ledger line then carry `delete_unknown`, whatever the other IDs did. Before a capture scrub deletes a turn, it marks the queued turn
-  scrub-only. A retry checks the store instead of adding or routing the turn again. Enable this on all workers
-  sharing the queue target: a worker with the setting off leaves an unfinished atomic scrub pending.
-  A scrub reconciles the document's live facts, archive and original before another delete. The live page cap
-  still fails closed; the other reads are not part of that page. Progress requires complete reads, a working
-  queue and eventual successful transport. This protects a queued write on this host, not a fresh command,
-  another host, a concurrent replacement during the scan, or a writer running beyond its own expired lease.
-  A failed terminal ledger append can leave only the pre-send `pending` record; check the store before retrying.
-  With the setting off, document-only deletes and document scrubs use
-  the legacy restore-before-delete sequence; interruption can leave forgotten facts live.
-- **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's
-  text. Only a scrub-only retry scans that text and the archive too; the store's credential scan must cover the first write.
+  **`hindsight_atomic_delete: true`** (off by default) replaces those legacy paths. Upgrade every worker sharing
+  the queue, including the window CLI, and enable the store's `HINDSIGHT_API_FLEET_CURATE` before the client.
+  Explicit document IDs work without `hindsight_curate`. Fact IDs and filters require it: never infer document
+  selection from two list pages. Restore and supersession are separate operations, not deletes.
+
+  After fencing local delivery the plugin inspects one snapshot, then sends one keyed hide or erase to
+  `/ext/fleet/memory-delete`. The store checks that generation under lock. A scrub checks live, archived and
+  original text there too. The ledger reserves one hourly slot at dispatch, even for a lost reply or no match.
+  Only a definite refusal refunds it. `queued_dropped` counts server operations; `queued_save_dropped` means
+  an actual local cancellation. SQL counts do not certify post-commit graph, vector or file maintenance.
+
+  On a lost answer the plugin asks the same route for `action: receipt` with the bank, ID and `operation_key`
+  from the pending ledger record. A missing receipt is **unknown**, not permission to repeat. A crash before
+  dispatch can leave that mark too. Reconcile before issuing another command. A scrub saves its key in the
+  leased row; it retries only lookup, never the original turn. Do not disable until pending scrubs and holds
+  are resolved. This does not fence new commands, other hosts or a writer past its own lease. Switching back
+  restores the old risk: the document-only fallback makes archived facts live before deleting them.
 - **An outage**: automatic recall injects nothing and logs one line, `mem0_search` answers "store is DOWN", saves and
   turns are queued.
 - **Recall** is `POST /ext/fleet/recall`, one result per document with up to 3 of its facts joined. `rerank_deadline_ms`
@@ -626,13 +624,10 @@ Hourly caps, bulk caps and the secret check apply when a call is held, with the 
 `close` replays in the order the calls were made, each under the profile that made it, and keeps holding new writes until
 nothing is left, so none overtakes a held one. It stops at the first row the store does not take (exit 1, window still
 open, nothing passes that row). For an outage before sending, fix the store and retry. For **delete outcome unknown**,
-`replay` and `close` stop even after restart. With `hindsight_atomic_delete`, both a delete and a forget
-(except restore) get this mark on disk before dispatch: a forget can become a hard delete. A crash even before
-send may therefore require a check. After a definite refusal only unfinished IDs survive in retry or rejection.
-Reconcile the first row of `hindsight-window-journal.jsonl.replaying`
-against the profile's destructive ledger and the store, including later saves and skipped IDs. With replay stopped,
-retain a private backup and remove only that row once every ID is resolved. Clear only its `delete_unknown` field
-instead if the entire batch is still safe to send. Keep mode 600. Check `--dry-run` before resuming.
+`replay` and `close` check the receipt for the first unresolved ID, even after a crash. They continue with
+only the unsent suffix if it committed, otherwise stop. `--dry-run` reports the barrier without asking the store.
+A definite refusal keeps only unfinished IDs. Never clear the mark without reconciling the ledger, held row
+and later saves; a new save can reuse the ID.
 A row the store refuses for good (HTTP 4xx) or that
 cannot be read goes to `hindsight-window-rejected.jsonl`, exit 1. A save keeps the date it was said. A fact from
 `mem0_remember` is skipped at the replay only when the same text is already stored; the near-duplicate skip is off,
