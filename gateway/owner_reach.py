@@ -679,10 +679,10 @@ def read_input(read: Callable, *args: Any) -> None:
 
 
 @_hook
-def saw(adapter: Any, user_id: Any, kind: str) -> None:
-    """A person did something on ``adapter``'s platform."""
+def saw(adapter: Any, user_id: Any, kind: str, idle: float = 0.0) -> None:
+    """A person did something on ``adapter``'s platform, ``idle`` seconds ago."""
     if _active is not None and _active.is_owner(adapter.platform.value, user_id):
-        _active.saw(adapter.platform.value, kind)
+        _active.saw(adapter.platform.value, kind, idle)
 
 
 @_hook
