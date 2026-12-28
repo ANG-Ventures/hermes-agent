@@ -216,13 +216,16 @@ def _warn_unexpected_home_fallback(platform_name):
     session_key is nonetheless resolvable — i.e. *something* says we're in a
     session yet no messaging origin is bound. This is the diagnostic for any
     remaining/unknown leak path. Observation-only: never alters routing, never
-    raises, logs NO message body or secrets. Silent on cron (expected home).
+    raises, logs NO message body or secrets. Silent on cron and in ``local``
+    chats (expected home).
     """
     try:
         from gateway.session_context import is_cron_session
         if is_cron_session():
             return  # cron legitimately homes; not a tripwire case
         from approval.context import get_current_session_key, _get_session_platform
+        if _get_session_platform() == "local":
+            return  # one-shot/CLI/desktop chat: no origin to lose
         session_key = get_current_session_key("") or ""
         if not session_key:
             return  # true CLI/no-session — home is correct, nothing to flag
