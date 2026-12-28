@@ -58,6 +58,7 @@ from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from agent import execution
 from hermes_cli import kanban_identity
 
 POINTER = "coordinator.json"
@@ -825,6 +826,7 @@ def _as_caller(payload: dict) -> None:
     for name in (*FORWARDED_ENV, "HERMES_PROFILE_NAME", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
         os.environ.pop(name, None)
     os.environ.update({k: env[k] for k in FORWARDED_ENV if env.get(k)})
+    execution.enter_process_from_env()  # it was entered from this computer's own variables
 
 
 def _not_forwarded(pointer: Pointer, verb: str = "", *, reads: bool) -> str:
@@ -842,7 +844,7 @@ def _not_forwarded(pointer: Pointer, verb: str = "", *, reads: bool) -> str:
         return f"{pointer.line()}; a delegate child's calls are not forwarded"
     if os.environ.get("HERMES_KANBAN_DB", "").strip():
         return f"{pointer.line()}; HERMES_KANBAN_DB names a file of this computer, so the call is not forwarded"
-    if not reads and os.environ.get("HERMES_KANBAN_TASK", "").strip():
+    if not reads and kanban_identity.inherited_card():
         # Nor can it see which card and run this process may write: without them it would allow every card.
         return f"{pointer.line()}; a write from inside a card's run is not forwarded"
     return ""

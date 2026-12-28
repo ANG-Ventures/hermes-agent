@@ -24,6 +24,7 @@ import shlex
 import subprocess
 from typing import Callable, Dict, List, Mapping, MutableMapping, Optional, Tuple
 
+from agent import execution
 from hermes_cli import kanban_workspaces as _kws
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_worker_pool import PLACED_EVENT, PoolHost, _ssh_argv, identity_args, worker_guarded  # noqa: F401
@@ -1992,21 +1993,17 @@ def reapply_failures() -> int:
 def _record_reapply_failure(count: int) -> None:
     """Write the counter onto THIS run's metadata now (survives an abrupt
     death); ``kanban_db._end_run`` carries the key through the run's close."""
-    task_id = os.environ.get("HERMES_KANBAN_TASK")
-    try:
-        run_id = int(os.environ.get("HERMES_KANBAN_RUN_ID") or "")
-    except ValueError:
-        return
-    if not task_id:
+    now = execution.current()
+    if not now.task_id or now.run_id is None:
         return
     try:
         from hermes_cli import kanban_db as kb
 
         conn = kb.connect()
         try:
-            kb.merge_run_metadata(conn, run_id, {REAPPLY_FAILED_KEY: int(count)},
+            kb.merge_run_metadata(conn, now.run_id, {REAPPLY_FAILED_KEY: int(count)},
                                   keep_max=(REAPPLY_FAILED_KEY,))
         finally:
             conn.close()
     except Exception:
-        _log.debug("could not record %s on run %s", REAPPLY_FAILED_KEY, run_id, exc_info=True)
+        _log.debug("could not record %s on run %s", REAPPLY_FAILED_KEY, now.run_id, exc_info=True)

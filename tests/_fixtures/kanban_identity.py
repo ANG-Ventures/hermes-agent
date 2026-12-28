@@ -73,3 +73,12 @@ def execution_from_env(monkeypatch) -> None:
         return entered() if execution._ENTERED.get() else execution.from_process_env()
 
     monkeypatch.setattr(execution, "current", current)
+
+
+@pytest.fixture(autouse=True)
+def isolate_process_execution(monkeypatch) -> None:
+    """Put back what this process is. A test that runs a worker's entry point enters that card for the process's
+    whole life, and the next test would run under it."""
+    from agent import execution
+
+    monkeypatch.setattr(execution, "_PROCESS", execution._PROCESS)
