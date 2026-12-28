@@ -141,6 +141,24 @@ def _memoize_openssl_bundle_reload() -> None:
 # A peer's chain is a handful of certificates and differs per host; a CA bundle is over a hundred and never changes.
 _MACOS_ANCHOR_MIN_CERTS = 16
 _MACOS_ANCHOR_SETS_MAX = 8
+# truststore versions whose ``_macos.py`` was read: every caller of the converter only hands the array on
+# to Security.framework and releases it once, so one array can serve many handshakes. Any other version
+# runs unpatched until someone reads it and adds it here.
+_MACOS_ANCHOR_CHECKED_VERSIONS = frozenset({"0.10.5"})
+# The off switch. An environment variable because truststore is installed before any config file is read.
+_MACOS_ANCHOR_MEMO_ENV = "HERMES_TLS_ANCHOR_MEMO"
+
+
+def _macos_anchor_memo_refusal(truststore: Any, macos: Any) -> str:
+    """Why the memo must not be installed on this truststore, or "" when it may."""
+    if os.environ.get(_MACOS_ANCHOR_MEMO_ENV, "").strip().lower() in {"0", "false", "no", "off"}:
+        return f"switched off by {_MACOS_ANCHOR_MEMO_ENV}"
+    version = getattr(truststore, "__version__", None)
+    if version not in _MACOS_ANCHOR_CHECKED_VERSIONS:
+        return f"truststore {version} is not a checked version ({', '.join(sorted(_MACOS_ANCHOR_CHECKED_VERSIONS))})"
+    if not callable(getattr(macos, "_der_certs_to_cf_cert_array", None)):
+        return "truststore has no _der_certs_to_cf_cert_array"
+    return ""
 
 
 def _memoize_macos_anchor_array() -> None:
@@ -151,9 +169,15 @@ def _memoize_macos_anchor_array() -> None:
     Each call releases the GIL, so in a gateway with busy threads one handshake waited for the GIL some 900
     times: 2 ms idle, over 5 s against four busy threads, on the event loop for async clients
     (``PHASE=event_loop_blocked`` in ``_der_certs_to_cf_cert_array``, 2026-12-28). The anchors handed to
-    Security.framework are the same ones; only the conversion is kept.
+    Security.framework are the same ones; only the conversion is kept. The key keeps the certificates'
+    order, so a kept array is exactly what the converter would build again, whoever asks.
+
+    Installed only on a truststore version in ``_MACOS_ANCHOR_CHECKED_VERSIONS`` that still has the
+    converter; otherwise nothing is patched and one line says why. ``HERMES_TLS_ANCHOR_MEMO=0`` in the
+    process environment switches it off the same way.
     """
     try:
+        import truststore
         from truststore import _api
 
         if getattr(_api._configure_context, "__module__", None) != "truststore._macos":
@@ -162,6 +186,10 @@ def _memoize_macos_anchor_array() -> None:
 
         from truststore import _macos
 
+        refusal = _macos_anchor_memo_refusal(truststore, _macos)
+        if refusal:
+            logger.info("truststore macOS anchor memo not installed: %s", refusal)
+            return
         original = _macos._der_certs_to_cf_cert_array
         retain = _macos.CoreFoundation.CFRetain
         retain.argtypes, retain.restype = [ctypes.c_void_p], ctypes.c_void_p
