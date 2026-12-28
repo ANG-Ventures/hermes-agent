@@ -7,17 +7,18 @@ imported lazily from ``agent.conversation_loop`` (no cycle, same logger name).""
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import time
 from contextlib import suppress
 from typing import Any, Callable, List, Optional, Tuple
 
+from agent import execution
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.delegation_context import is_dispatcher_owned_worker_context
 from agent.interrupt_control import interrupt_result_fields, interrupted_during_api_call_reason
 from agent.turn_failure_copy import exit_reason_failure, stamp_failure
 from agent.context_compressor import _DB_PERSISTED_MARKER
+from session_rules.origin import stamp as stamp_origin
 from session_rules.recovery import trailing_tool_run_has_receipt
 from session_rules.turns import flatten_message_text
 from agent.message_metadata import append_message, stamp_message_timestamp
@@ -265,6 +266,9 @@ def _resolve_budget_fallback(
                 # ``_interruptible_api_call`` without ``perform_api_call``: close staging before dispatch.
                 note_model_dispatch(agent)
                 final_response = agent._handle_max_iterations(messages, api_call_count)
+                for _row in messages[_pre_summary_len:]:
+                    if _row.get("role") == "user":  # the summary request
+                        stamp_origin(_row, "continuation")
                 if len(messages) > _pre_summary_len and messages[-1].get("role") == "assistant":
                     note_model_response(agent)
             except InterruptedError:
@@ -286,7 +290,7 @@ def _resolve_budget_fallback(
     # not record ``timed_out`` against the parent's card (fork, parity card t_c348a9f0).
     _is_review_fork = getattr(agent, "_memory_write_origin", None) == "background_review"
     _kanban_task = (
-        os.environ.get("HERMES_KANBAN_TASK")
+        execution.current().task_id
         if budget_exhausted and not _is_review_fork and is_dispatcher_owned_worker_context() else None
     )
     # If running as a kanban worker, signal the dispatcher that the worker could not complete (rather than
@@ -527,6 +531,7 @@ def _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_r
 def render_exit_explanation(agent, turn_exit_reason) -> str:
     """The turn-completion explainer text for ``turn_exit_reason`` from the agent's turn state."""
     from agent.agent_init_session import agent_interface
+    from agent.storage_busy import last_lock_wait
     from agent.turn_tool_tally import unsaved_after_run
     from persistence_assembly import store_location
     store = agent_interface(agent)
@@ -539,7 +544,7 @@ def render_exit_explanation(agent, turn_exit_reason) -> str:
         db_path=(store_location(store.scope) if store is not None
                  else getattr(getattr(agent, "_session_db", None), "db_path", None)),
         model=str(getattr(agent, "model", "") or ""),
-        tools_may_have_run=unsaved_after_run(agent),
+        tools_may_have_run=unsaved_after_run(agent), lock_wait=last_lock_wait(agent),
     )
 
 
@@ -777,10 +782,14 @@ def _settle_leftover_steer(agent, result) -> bool:
     is the exception: handing a steer back would start the turn they just stopped, so it is
     dropped (a ticketed transfer unread, so its owner's withdraw still reclaims it). Read live,
     not from the loop's ``interrupted`` snapshot: a Stop during finalizer cleanup counts too. A Stop also ends the
-    route's open provider outage. Returns whether the user's Stop was pending, read in the same step that clears it."""
+    route's open provider outage. Returns whether the user's Stop was pending, read in the same step that clears it.
+
+    A stop the loop never saw (it landed during a blocked write or this cleanup) is kept as
+    ``agent._late_interrupt``: its flags are gone when the caller decides whether to run the turn again."""
     from agent.turn_interrupt_exit import settle_turn_end
 
-    leftover, user_stop = settle_turn_end(agent)
+    leftover, user_stop, cleared = settle_turn_end(agent)
+    agent._late_interrupt = None if result.get("interrupted") else cleared
     if leftover:
         result["pending_steer"] = leftover
         from agent.voice_turn_route import note_leftover_aside
@@ -924,8 +933,11 @@ def finalize_turn(
             with _tail.step("micro_compact"):
                 _micro_compact_after_turn(agent, messages, final_response, logger, effective_task_id)
         # A closing save that fails for another reason (a full disk after a lock) must show that cause's steps.
-        explained = _turn_exit_reason == "session_persistence_failed" and bool(final_response)
-        cause = agent._last_persistence_error_cause if explained else None
+        stopped = _turn_exit_reason == "session_persistence_failed"
+        explained = stopped and bool(final_response)
+        cause = agent._last_persistence_error_cause if stopped else None
+        from agent.storage_busy import last_lock_wait
+        stopped_by = last_lock_wait(agent)
         from agent.turn_usage import flush_pending_moa_usage
         with _tail.step("persist"):
             flush_pending_moa_usage(agent)
@@ -934,6 +946,9 @@ def finalize_turn(
             # The tail close already stored the old cause's text; a reopened chat must match the reply.
             stale, final_response = final_response, render_exit_explanation(agent, _turn_exit_reason)
             _store_rewrite_on_tail(agent, messages, stale, final_response)
+        elif stopped and agent._last_persistence_error_cause == cause:
+            # This closing save may have been refused too; the turn ended on the write before it.
+            agent._last_lock_wait = stopped_by
 
     _guarded("persist_session", _persist_step)
 
@@ -1059,6 +1074,9 @@ def finalize_turn(
         )
         _cause = getattr(agent, "_last_persistence_error_cause", None)
         result["failure_reason"] = "session_persistence_failed:" + (_cause or "unknown")
+        if _cause == "locked":
+            from agent.storage_busy import count_busy_turn
+            count_busy_turn(agent)
     elif _exit_failure is not None:
         if failed:
             result["error"] = final_response or str(_turn_exit_reason)

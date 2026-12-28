@@ -481,6 +481,8 @@ def run_bounded_sync(
     worker = _Worker(_worker, f"deadline-{label}", deadline)
     try:
         worker.start()
+    except RecursionError as exc:  # a RuntimeError too, but it can hit after the launch: fn may have run
+        raise MemoryError(f"{label}: {exc}") from None
     except RuntimeError as exc:  # the OS has no room for one more thread
         raise WorkerNotStarted(f"{label}: {exc}") from None
     while not done.is_set() and not worker.ended():

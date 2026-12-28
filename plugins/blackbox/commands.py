@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional, Tuple
+from typing import Any, Optional
 
 from agent.duet_receipt import has_derived
 
 try:
-    from plugins.blackbox import card, store
+    from plugins.blackbox import card, seats, store
 except Exception:  # pragma: no cover - other blackbox modules may load later.
     card = None  # type: ignore[assignment]
+    seats = None  # type: ignore[assignment]
     store = None  # type: ignore[assignment]
 
 
 _NO_TURNS = "No turns recorded yet for this channel."
 _NOT_FOUND = "Turn not found in this channel."
+
+# Agent surfaces that run on the gateway's ``local`` route
+# (``gateway.session_policy.SURFACES`` values).
+_LOCAL_ROUTE_SURFACES = ("local", "cli", "tui", "desktop", "acp")
 
 
 def _session_value(name: str) -> str:
@@ -32,11 +37,90 @@ def _session_value(name: str) -> str:
         return ""
 
 
-def _current_channel() -> Tuple[str, str]:
+def _current_channel() -> tuple[str, str]:
     return (
         _session_value("HERMES_SESSION_PLATFORM"),
         _session_value("HERMES_SESSION_CHAT_ID"),
     )
+
+
+def _recorded_platforms(platform: str) -> tuple[str, ...]:
+    """Every platform a chat on route *platform* records its turns under.
+
+    A CLI, TUI, desktop or editor chat runs on the ``local`` route, but its turns
+    carry the agent's own surface, and one chat can change surface while keeping
+    its chat id (the Bot Chat moves from a terminal to the desktop). Every other
+    route records under its own name (t_cde7ad8a).
+    """
+    return _LOCAL_ROUTE_SURFACES if platform == "local" else (platform,)
+
+
+def _is_delegated_here(record: dict, platform: str) -> bool:
+    """Whether *record* is a ``delegate_task`` child of the current ``local`` chat.
+
+    A child records platform ``subagent`` and its parent's session key. The chat id alone
+    would also match the children of a messaging chat that shares it.
+    """
+    key = _session_value("HERMES_SESSION_KEY")
+    return (
+        platform == "local"
+        and bool(key)
+        and record.get("platform") == "subagent"
+        and record.get("parent_turn_id") == key
+    )
+
+
+def _delegated_rollup(platform: str, chat_id: str) -> dict:
+    """Rollup of a ``local`` chat's newest 50 delegated turns; empty on every other route."""
+    key = _session_value("HERMES_SESSION_KEY")
+    if platform != "local" or not key:
+        return {}
+    with store._connect() as conn:  # ty: ignore[missing-union-attribute]
+        rows = conn.execute(
+            """
+            SELECT turn_id, cost_usd, cost_receipts_json, model
+            FROM turns
+            WHERE platform = 'subagent' AND chat_id = ? AND parent_turn_id = ?
+            ORDER BY ts_end DESC
+            LIMIT 50
+            """,
+            (chat_id, key),
+        ).fetchall()
+    turns = [dict(row) for row in rows]
+    priced = [turn for turn in turns if turn["cost_usd"] is not None]
+    total = sum(turn["cost_usd"] for turn in priced)
+    return {
+        "count": len(turns),
+        "total_usd": total,
+        "subagent_count": len(turns),
+        "subagent_usd": total,
+        "derived_count": sum(has_derived(turn["cost_receipts_json"]) for turn in priced),
+        "max_turn": max(priced, key=lambda turn: turn["cost_usd"], default=None),
+        "unpriced": len(turns) - len(priced),
+        "models": [turn["model"] for turn in turns if turn["model"]],
+    }
+
+
+def _session_rollup(platform: str, chat_id: str, delegated: dict) -> dict:
+    """The chat's rollup over every surface it ran on (newest 50 turns of each) and *delegated*."""
+    # handle_cost refuses before any handler runs when the store is missing.
+    rollup = store.session_rollup  # ty: ignore[missing-union-attribute]
+    parts = [rollup(p, chat_id, limit=50) or {} for p in _recorded_platforms(platform)]
+    if delegated:
+        parts.append(delegated)
+    if len(parts) == 1:
+        return parts[0]
+    merged: dict[str, Any] = {
+        key: sum(part.get(key) or 0 for part in parts)
+        for key in ("count", "total_usd", "subagent_count", "subagent_usd", "derived_count")
+    }
+    merged["avg_usd"] = merged["total_usd"] / merged["count"] if merged["count"] else 0.0
+    merged["max_turn"] = max(
+        (part["max_turn"] for part in parts if part.get("max_turn")),
+        key=lambda turn: float(turn.get("cost_usd") or 0.0),
+        default=None,
+    )
+    return merged
 
 
 def _fmt_usd(value: Any) -> str:
@@ -72,18 +156,22 @@ def _handle_latest() -> str:
     if not platform or not chat_id:
         return _NO_TURNS
 
-    record = store.get_last_turn(platform, chat_id)
-    if not record:
+    last_turn = store.get_last_turn  # ty: ignore[missing-union-attribute]
+    records = [r for p in _recorded_platforms(platform) if (r := last_turn(p, chat_id))]
+    if not records:
         return _NO_TURNS
-    return _render_card(record)
+    return _render_card(max(records, key=lambda r: r.get("ts_end") or 0))
 
 
 def _same_channel(record: dict, platform: str, chat_id: str) -> bool:
     return (
         bool(platform)
         and bool(chat_id)
-        and str(record.get("platform") or "") == platform
         and str(record.get("chat_id") or "") == chat_id
+        and (
+            str(record.get("platform") or "") in _recorded_platforms(platform)
+            or _is_delegated_here(record, platform)
+        )
     )
 
 
@@ -130,7 +218,8 @@ def _handle_session() -> str:
     if not platform or not chat_id:
         return _NO_TURNS
 
-    rollup = store.session_rollup(platform, chat_id, limit=50) or {}
+    delegated = _delegated_rollup(platform, chat_id)
+    rollup = _session_rollup(platform, chat_id, delegated)
     count = int(rollup.get("count") or 0)
     total = _fmt_usd(rollup.get("total_usd"))
     avg = _fmt_usd(rollup.get("avg_usd"))
@@ -151,14 +240,26 @@ def _handle_session() -> str:
     # "+N unpriced" note when some subagent turns lack a cost).
     sub_count = int(rollup.get("subagent_count") or 0)
     if sub_count:
-        sub = store.subagent_rollup(platform, chat_id, limit=200) or {}
+        subagents = store.subagent_rollup  # ty: ignore[missing-union-attribute]
+        subs = [subagents(p, chat_id, limit=200) or {} for p in _recorded_platforms(platform)]
+        subs.append(delegated)
         sub_usd = _fmt_usd(rollup.get("subagent_usd"))
-        unpriced = int(sub.get("unpriced") or 0)
+        unpriced = sum(int(sub.get("unpriced") or 0) for sub in subs)
         unpriced_note = f", +{unpriced} unpriced" if unpriced else ""
-        models = sub.get("models") or []
+        models = list(dict.fromkeys(m for sub in subs for m in sub.get("models") or []))
         models_note = f" [{', '.join(models)}]" if models else ""
         line += f"\n↳ Subagents: {sub_usd} across {sub_count} turn(s){unpriced_note}{models_note}"
     return line
+
+
+def _handle_seats(parts: list[str]) -> str:
+    """Seat and outcome of each recent call in this channel, seat switches marked."""
+    platform, chat_id = _current_channel()
+    if not platform or not chat_id:
+        return _NO_TURNS
+    view = seats.view  # ty: ignore[missing-union-attribute]
+    return view(_recorded_platforms(platform), chat_id, parts[1] if len(parts) > 1 else "",
+                _session_value("HERMES_SESSION_KEY"))
 
 
 def _parse_top_n(parts: list[str]) -> int:
@@ -256,6 +357,8 @@ def handle_cost(raw_args: str) -> str:
         subcommand = parts[0].lower()
         if subcommand == "session":
             return _handle_session()
+        if subcommand == "seats":
+            return _handle_seats(parts)
         if subcommand == "top":
             return _handle_top(parts)
         if subcommand == "debug":
@@ -313,7 +416,7 @@ def register(ctx) -> None:
         "cost",
         handler=handle_cost,
         description="Show blackbox telemetry costs for this channel. "
-                    "Subcommands: <turn_id> | session | top [N] | debug | "
+                    "Subcommands: <turn_id> | session | seats [N] | top [N] | debug | "
                     "reprice [--apply] [--limit=N].",
-        args_hint="[id|session|top N|debug|reprice [--apply]]",
+        args_hint="[id|session|seats N|top N|debug|reprice [--apply]]",
     )

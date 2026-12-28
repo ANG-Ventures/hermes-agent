@@ -70,6 +70,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
+from hermes_cli._startup_fast import project_root_str
+
 try:  # POSIX only; the hold is an operator feature of POSIX hosts.
     import fcntl
 except ImportError:  # pragma: no cover - Windows
@@ -1069,7 +1071,7 @@ _process_lock = threading.Lock()
 
 def default_directory(code_root: Optional[Path] = None) -> Optional[Path]:
     """``<git-common-dir>/checkout-admission`` of the checkout this code runs from."""
-    root = Path(code_root or Path(__file__).resolve().parents[1])
+    root = Path(code_root or project_root_str())
     try:
         out = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -1491,7 +1493,7 @@ def main(argv: Optional[list] = None) -> int:
     pr.add_argument("--stale-after", type=float, default=DEFAULT_STALE_AFTER)
     pc = sub.add_parser("pin-check", help="validate a 40-hex CI-green SHA on the remote ref")
     pc.add_argument("sha")
-    pc.add_argument("--repo", default=str(Path(__file__).resolve().parents[1]))
+    pc.add_argument("--repo", default=project_root_str())
     pc.add_argument("--remote-ref", default="origin/main")
     pc.add_argument("--slug", required=True, help="GitHub owner/repo for check runs")
     args = p.parse_args(argv)

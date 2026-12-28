@@ -16,7 +16,7 @@ import os
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Optional
 
 # Profile-scoped secret reader for multiplexing support (PR #50094)
@@ -520,6 +520,22 @@ def refresh_live_gate_extra(adapter: Any, keys: Iterable[str], on_reload: Option
             return _reload_live_gate_extra(adapter, keys, version, on_reload, launch=launch)
 
 
+@contextlib.contextmanager
+def launch_bridge_reload(launch: bool):
+    """The platform reconcile's checked reload of the LAUNCH profile's own config under its bound scope
+    (*launch* False, any other home's: nothing changes). As in ``_reload_live_gate_extra``: the load
+    bridges the profile's YAML lists into the process env, and when it worked the installed launch
+    mapping takes them."""
+    token = _LAUNCH_GATE_RELOAD.set(launch)
+    try:
+        yield
+    finally:
+        _LAUNCH_GATE_RELOAD.reset(token)
+    if launch:
+        from tui_gateway.launch_profile_policy import follow_launch_bridged_env
+        follow_launch_bridged_env()
+
+
 def _reload_live_gate_extra(adapter: Any, keys: Iterable[str], version: tuple,
                             on_reload: Optional[Callable[[], None]], launch: bool = False) -> bool:
     from gateway.config import PlatformConfig, load_gateway_config
@@ -589,6 +605,34 @@ def request_never_left(exc: BaseException) -> bool:
             return True
         stack.extend(x for x in (cur.__cause__, cur.__context__) if x is not None)
     return False
+
+
+class WarnedInstead(str):
+    """The text of a warning the chat got in place of a file: the file did not arrive, and another try would warn again."""
+
+
+def warned_instead(receipt: Any, warning: str) -> Any:
+    """The receipt of ``warning``, which its sender reports as the file's: still a success, with the ``error`` that
+    tells the two apart."""
+    return replace(receipt, error=WarnedInstead(warning)) if receipt.success else receipt
+
+
+def undelivered_error(result: Any) -> Optional[str]:
+    """Why an image sent on its own is missing from the chat, for a batch's ``undelivered_images``: ``None`` when it
+    arrived or the chat was told, "" when the platform gave no answer (Relay and Telegram call that a success)."""
+    if isinstance(result.error, WarnedInstead):
+        return result.error
+    raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+    if raw.get("ambiguous") or raw.get("delivery_uncertain"):
+        return ""
+    return None if result.success or raw.get("failure_notice_sent") else str(result.error or "")
+
+
+def merge_undelivered(undelivered: dict[str, str], retried: list[tuple[str, str]], fallback: Any) -> None:
+    """Replace what a batch's ``undelivered_images`` says of the ``retried`` images by the ``fallback`` batch's answer."""
+    for url, _alt in retried:
+        undelivered.pop(url, None)
+    undelivered.update((fallback.raw_response or {}).get("undelivered_images") or {})
 
 
 # What a standalone send put in the chat, as ``delivery_state`` reads it off a result dict. Only

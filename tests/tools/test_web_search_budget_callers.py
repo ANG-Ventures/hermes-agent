@@ -12,6 +12,7 @@ import pytest
 
 import tools.web_search_budget as b
 import tools.web_tools as web_tools
+from agent import execution
 
 
 @pytest.fixture
@@ -41,6 +42,7 @@ def test_caller_is_the_tree_root_with_the_delegation_id(home, monkeypatch):
     from agent.delegation_context import delegated_child_context
     monkeypatch.setenv("HERMES_SESSION_ID", "root-sid")
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_card1234")
+    monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())  # as every entry point does at start
     assert b.caller() == who("root-sid", "", "t_card1234")
     with delegated_child_context("child-sid"):
         assert b.caller() == who("root-sid", "child-sid", "t_card1234")

@@ -227,6 +227,7 @@ def admit_api_steps(adapter, **kwargs):
 
 
 def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, declared_key, kwargs):
+    from gateway.session_results import admission_facts
     from persistence.authority.admissions import ApiTargetClaim
     store = authority_persistence(authority)
     row = store.admissions.retired_replay(epoch=authority.epoch, principal_id='api',
@@ -245,7 +246,8 @@ def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, d
     try:
         row, _created = yield lambda: store.admissions.admit(
             epoch=authority.epoch, principal_id='api', session_id=sid, request_id=request_id, payload=payload,
-            gate=authority.gate_refusal(), api_target=target)
+            gate=authority.gate_refusal(), api_target=target,
+            facts=admission_facts(store, payload, principal_id='api', request_id=request_id))
     except AuthorityRefusal as exc:
         if _has_running_loop():  # the inline ``admit_api_turn`` may run with no loop to drain on
             authority._wake_full_fifo(ref, exc)

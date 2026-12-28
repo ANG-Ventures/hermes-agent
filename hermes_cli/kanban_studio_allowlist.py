@@ -5,8 +5,8 @@ Studio, which is the orchestration machine. This module adds one rule on top of 
 (:mod:`hermes_cli.kanban_studio_capability`). That rule already makes a ``local`` route name the Studio-only capability
 that holds it (``justify``). Here, while the switch is on, that named capability must also be
 
-* on the allowlist ``kanban.placement.studio_default_deny.allow`` (the capabilities the operator has accepted as
-  truly Studio-only), or
+* on the dispatcher row’s ``lifecycle.admission.capabilities`` in ``config/fleet-hosts.json`` (until migration,
+  ``kanban.placement.studio_default_deny.allow``), or
 * covered by a live operator override for this card (``hermes kanban studio-override``),
 
 else the card WAITS: ``studio_default_deny:<capability> (<source>: <evidence>; no pool host has it)``. It is never
@@ -72,8 +72,41 @@ _STAND_IN_EVIDENCE = {NO_PLAN_CAP: "no pool plan this tick", REVIEW_CAP: "the re
                       ADMIT_CAP: "kanban admit --host studio on a card no Studio-only capability holds"}
 
 
+# Distinguish a failed lookup from an intentionally empty list without changing
+# the iterable consumed by the override gap check.
+class _InvalidAdmission(frozenset):
+    pass
+
+
+_INVALID = _InvalidAdmission()
+_logged_conflict = False
+
+
+def _dispatcher_allow(path: Path):
+    """None only for a readable dispatcher row awaiting migration."""
+    from hermes_cli.kanban_pause_hold import registry_document
+    try:
+        hosts = registry_document(path)["hosts"]
+        lifecycle, = (row["lifecycle"] for row in hosts.values()
+                      if row.get("lifecycle", {}).get("profile") == "dispatcher")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return _INVALID
+    if "admission" not in lifecycle:
+        return None
+    block = lifecycle["admission"]
+    if not isinstance(block, dict) or block.get("default") != "deny":
+        return _INVALID
+    caps = block.get("capabilities")
+    if not isinstance(caps, list) or not all(isinstance(c, str) and c.strip() for c in caps):
+        return _INVALID
+    return frozenset(c.strip().lower() for c in caps)
+
+
 def config(kcfg: Optional[Mapping]) -> tuple:
-    """``(enabled, allow)`` from the ROOT ``kanban`` section. Default ``(False, frozenset())``."""
+    """Root switch and dispatcher admission, falling back to YAML only before migration."""
+    global _logged_conflict
+    from hermes_cli.kanban_pause_hold import registry_path
+    from hermes_cli.kanban_tick_steps import tick_memo
     placement = (kcfg or {}).get("placement") if isinstance(kcfg, Mapping) else None
     sect = placement.get(KNOB) if isinstance(placement, Mapping) else None
     if not isinstance(sect, Mapping):
@@ -83,6 +116,14 @@ def config(kcfg: Optional[Mapping]) -> tuple:
         on = val.strip().lower() in ("on", "true", "yes", "1")
     else:
         on = bool(val)
+    path = registry_path()
+    policy = tick_memo(("dispatcher_admission", path), lambda: _dispatcher_allow(path))
+    if policy is not None:
+        if "allow" in sect and not _logged_conflict:
+            import logging
+            _logged_conflict = True
+            logging.getLogger(__name__).warning("studio_default_deny.allow ignored; check %s", path)
+        return on, policy
     allow = sect.get("allow") or ()
     if isinstance(allow, str):
         allow = [a for a in allow.replace(",", " ").split()]
@@ -162,29 +203,15 @@ def _live_overrides(conn, task_id: str, now: Optional[float]):
 
 
 def _spent_on_studio(conn, task_id: str, after_id: int) -> bool:
-    """True when a ``spawned`` event after ``after_id`` started ON the Studio (t_a94fafef): its run has no
-    ``worker_placed`` naming a pool host ("no worker_placed" means ran here). A spawn with no run id counts as a
-    Studio start, the old reading. A run on a pool host leaves a ``--once`` override unspent."""
+    """True when a ``spawned`` event after ``after_id`` started ON the Studio (t_a94fafef), by
+    ``kanban_worker_pool.RUN_HOST_SQL``. A spawn with no run id (or whose run row is gone) counts as a Studio
+    start, the old reading. A run on a pool host leaves a ``--once`` override unspent."""
     from hermes_cli import kanban_host_capabilities as _khc
-    from hermes_cli import kanban_placement_reasons as _pr
+    from hermes_cli.kanban_worker_pool import RUN_HOST_SQL
     studio = {_khc.STUDIO_HOST, "local", "studio"}
-    for (run_id,) in conn.execute(
-            "SELECT run_id FROM task_events WHERE task_id = ? AND kind = 'spawned' AND id > ? ORDER BY id",
-            (task_id, after_id)):
-        if run_id is None:
-            return True
-        hosts = []
-        for (raw,) in conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? "
-                                   f"AND kind IN ({_pr.kind_marks(_pr.WORKER_PLACED_EVENT)})",
-                                   (task_id, run_id, *_pr.kind_names(_pr.WORKER_PLACED_EVENT))):
-            try:
-                h = (json.loads(raw or "{}") or {}).get("host")
-            except (TypeError, ValueError, AttributeError):
-                h = None
-            hosts.append(str(h or "").strip().lower())
-        if not any(h and h not in studio for h in hosts):
-            return True
-    return False
+    return any(run_id is None or (host or "").strip().lower() in studio for run_id, host in conn.execute(
+        f"SELECT r.id, {RUN_HOST_SQL} FROM task_events e LEFT JOIN task_runs r ON r.id = e.run_id "
+        "WHERE e.task_id = ? AND e.kind = 'spawned' AND e.id > ?", (task_id, after_id)))
 
 
 def unspent_override_note(conn, task_id: str, *, now: Optional[float] = None) -> Optional[str]:
@@ -229,7 +256,10 @@ def decide(conn, row, why: Optional[Mapping], *, enabled: bool, allow, now: Opti
         return None
     if live_override(conn, row["id"], cap, now=now) is not None:
         return None
-    return wait_reason(why)
+    reason = wait_reason(why)
+    if allow is _INVALID:
+        return reason + "; check config/fleet-hosts.json dispatcher admission"
+    return reason
 
 
 def unrouted_hold(conn, row, caps, *, studio_on: bool, kcfg: Optional[Mapping], stand_in: str,

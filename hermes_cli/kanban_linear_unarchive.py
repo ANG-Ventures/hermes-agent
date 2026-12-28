@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo
+from hermes_cli.kanban_linear_request import LinearError, QuotaPaced
 
 ISSUE_ARCHIVED, ISSUE_TRASHED = "issue_archived", "issue_trashed"   # why nothing of an open card is sent or claimed
 ISSUE_ID_OPS = ("IssueUpdate", "IssueUnarchive")   # the mutations whose ``id`` is the issue they write
@@ -46,7 +47,7 @@ class RestoreArchived:
         return {"issueUnarchive": {"success": True}}, ""
 
     def _restore(self: Any, card: str, iid: str) -> str:
-        from hermes_cli.kanban_linear_transport import LinearError, TransportRefused
+        from hermes_cli.kanban_linear_transport import TransportRefused
         try:
             issue = self._issue(iid)
         except TransportRefused:
@@ -62,11 +63,15 @@ class RestoreArchived:
         why = ISSUE_ARCHIVED
         try:
             self._mutate("IssueUnarchive", {"id": iid})
+        except QuotaPaced:
+            raise   # nothing may be sent now, the read below neither: the caller names the quota and asks again later
         except LinearError as exc:
             why = f"{ISSUE_ARCHIVED}: {exc}"   # a lost reply, or another process was first: the read below decides
         pre, self._pre = self._pre, None   # the batch's copy is from before
         try:
             issue = self._read_retry(lambda: self._issue(iid), lambda i: i is not None and i.get("archivedAt") is None)
+        except QuotaPaced:
+            raise
         except (LinearError, TransportRefused):
             return why
         finally:

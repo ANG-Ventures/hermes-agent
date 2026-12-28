@@ -17,6 +17,12 @@ a parent marked ``done`` while its PR is still open (t_ccdca9ef, completed at
 until that PR merges (t_ab2499c5). Only a parent that closes with NO recorded
 fleet PR releases the edge on close (:func:`release_prless_closed_parents`).
 
+A recorded PR that was CLOSED unmerged sends the child to ``triage``, except
+when it is settled another way (t_8fdda50c): its own trusted ``CLOSED:
+SUPERSEDED-BY #N`` / ``RE-CARRIED-AS #N`` line names a MERGED PR of the same
+repo, or an operator already ran ``triage-resolve`` on the escalation for that
+PR, which waives it for that child.
+
 :func:`refuse_close_condition_deadlock` is the link-time lint: a ``blocks``
 edge whose child id appears in the parent's body is refused, naming this kind.
 """
@@ -27,7 +33,11 @@ import os
 import re
 import sqlite3
 import time
+from dataclasses import dataclass
 from typing import Callable, Optional
+
+from hermes_cli import kanban_event_status as _status
+from hermes_cli import kanban_superseded_open as _sopen
 
 QueryFn = Callable[[str, int], Optional[dict]]
 
@@ -41,6 +51,8 @@ CACHE_TTL_SECONDS = 300
 # object lives, so each row RETAINS its oracle and a hit counts only when it ``is`` the caller's: a freed
 # sandbox oracle's id reused by a new live one can never inherit its MERGED (Prism 7aaa3acdd804).
 _CACHE: dict[tuple[int, str, int], tuple[QueryFn, str, float]] = {}
+# The same-repo PR number a CLOSED PR's close line names (None: it names none), keyed and retained like _CACHE.
+_SUCCESSORS: dict[tuple[int, str, int], tuple[_sopen.ThreadFn, Optional[int], float]] = {}
 # parent id -> when its PRs were last looked up. Parents are checked oldest
 # first, so a fixed budget cannot starve the parents that sort last.
 _LAST_CHECKED: dict[str, float] = {}
@@ -155,6 +167,92 @@ def _fleet_refs(conn: sqlite3.Connection, parent_id: str) -> list:
         survivor_pr=kb._card_recorded_pr_refs(conn, parent_id)))[0]
 
 
+@dataclass(frozen=True)
+class _Verdict:
+    """One parent's recorded PRs, as read before the write txn."""
+
+    recorded: list[str]
+    closed: list[str]  # closed unmerged, no merged superseder
+    superseded: dict[str, str]  # closed PR -> the merged PR its close line names
+    settled: bool  # nothing left to wait for once every ``closed`` PR is waived
+
+
+def _merged_successor(ref, query_fn: QueryFn, now: float, budget: list) -> tuple[bool, Optional[str]]:
+    """``(known, successor)`` for a CLOSED ``ref``: the merged same-repo PR its trusted close line names, else None.
+    ``known`` is False while GitHub is unreadable or the budget is spent: the caller retries on a later tick."""
+    thread_fn = _sopen._default_thread()
+    if thread_fn is None:
+        return True, None
+    key = (id(thread_fn), ref.repo, ref.number)
+    hit = _SUCCESSORS.get(key)
+    if hit is not None and hit[0] is thread_fn and now - hit[2] < CACHE_TTL_SECONDS:
+        number = hit[1]
+    else:
+        if budget[0] <= 0:
+            return False, None
+        budget[0] -= 1
+        thread = thread_fn(ref.repo, ref.number)
+        if thread is None:
+            return False, None
+        named = _sopen.named_successor(ref, thread)
+        same_repo = named is not None and _sopen._pr_key(named[0], 0) == _sopen._pr_key(ref.repo, 0)
+        number = named[1] if named is not None and same_repo else None
+        _SUCCESSORS[key] = (thread_fn, number, now)
+    if number is None:
+        return True, None
+    successor = type(ref)(ref.repo, number)
+    state = _state(successor, query_fn, now, budget)
+    return state is not None, str(successor) if state == "MERGED" else None
+
+
+def _judge(refs: list, states: list, query_fn: QueryFn, now: float, budget: list) -> _Verdict:
+    closed: list[str] = []
+    superseded: dict[str, str] = {}
+    settled = True
+    for ref, state in zip(refs, states):
+        if state != "CLOSED":
+            settled = settled and state == "MERGED"
+            continue
+        known, successor = _merged_successor(ref, query_fn, now, budget)
+        if successor is not None:
+            superseded[str(ref)] = successor
+        elif known:
+            closed.append(str(ref))
+        else:
+            settled = False
+    return _Verdict([str(r) for r in refs], closed, superseded, settled)
+
+
+def _waived_prs(events: list, parent_id: str) -> set[str]:
+    """PRs whose ``after_merge_prerequisite_closed`` escalation a ``triage_resolved`` answered. An escalation the
+    card left another way is not a waiver, so a later triage for an unrelated reason cannot turn into one."""
+    waived: set[str] = set()
+    pending: set[str] = set()
+    for ev in events:
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        if ev.kind == "after_merge_prerequisite_closed":
+            pending = set(payload.get("prs") or ()) if payload.get("parent") == parent_id else set()
+        elif ev.kind == "triage_resolved":
+            waived |= pending
+            pending = set()
+        elif ev.kind in _status.STATUS_CHANGING_KINDS and payload.get(_status.STATUS_AFTER_KEY) != "triage":
+            pending = set()
+    return waived
+
+
+def _release_payload(parent_id: str, verdict: _Verdict) -> dict:
+    payload: dict = {"parent": parent_id, "prs": verdict.recorded}
+    why = [f"{old} closed SUPERSEDED-BY merged {new}" for old, new in verdict.superseded.items()]
+    if verdict.superseded:
+        payload["superseded"] = verdict.superseded
+    if verdict.closed:
+        payload["waived"] = verdict.closed
+        why.append(f"{', '.join(verdict.closed)} closed unmerged, waived by triage-resolve")
+    if why:
+        payload["reason"] = "; ".join(why)
+    return payload
+
+
 def release_merged_edges(
     conn: sqlite3.Connection,
     *,
@@ -163,8 +261,8 @@ def release_merged_edges(
     now: Optional[float] = None,
 ) -> list[tuple[str, str]]:
     """Rewrite every ``after-merge`` edge whose parent's recorded fleet PRs all
-    read MERGED to ``derived-from``; return the released ``(parent, child)``
-    pairs. An OPEN (draft or not) or unreadable PR keeps the gate, open
+    read MERGED (or closed and settled another way, see the module docstring)
+    to ``derived-from``; return the released ``(parent, child)`` pairs. An OPEN (draft or not) or unreadable PR keeps the gate, open
     parent or done one alike. A parent with no recorded PR is left to
     :func:`release_prless_closed_parents`. Lookups happen before the short
     write txn, which re-reads the parent's PR set and skips any parent whose
@@ -189,8 +287,7 @@ def release_merged_edges(
     prg.assert_write_allowed(query_fn)
     now = time.time() if now is None else now
     budget = [max(0, int(max_lookups))]
-    merged_prs: dict[str, list[str]] = {}
-    closed_prs: dict[str, tuple[list[str], list[str]]] = {}
+    verdicts: dict[str, _Verdict] = {}
     parents = sorted(dict.fromkeys(e["parent_id"] for e in edges),
                      key=lambda pid: (_LAST_CHECKED.get(pid, 0.0), pid))
     prefetched = _batch_reads(conn, parents, query_fn, now, budget[0])
@@ -203,23 +300,26 @@ def release_merged_edges(
         _LAST_CHECKED[parent_id] = now
         # No short-circuit: every ref is read, so the cache fills evenly.
         states = [_state(r, query_fn, now, budget, prefetched) for r in refs]
-        closed = [str(r) for r, state in zip(refs, states) if state == "CLOSED"]
-        if closed:
-            closed_prs[parent_id] = ([str(r) for r in refs], closed)
-        if all(st == "MERGED" for st in states):
-            merged_prs[parent_id] = [str(r) for r in refs]
+        verdict = _judge(refs, states, query_fn, now, budget)
+        if verdict.closed or verdict.settled:
+            verdicts[parent_id] = verdict
     released: list[tuple[str, str]] = []
-    if not merged_prs and not closed_prs:
+    if not verdicts:
         return released
     with kb.write_txn(conn):
         for edge in edges:
             parent_id, child_id = edge["parent_id"], edge["child_id"]
-            if parent_id in closed_prs:
-                recorded, closed = closed_prs[parent_id]
-                if [str(r) for r in _fleet_refs(conn, parent_id)] != recorded:
-                    continue
+            verdict = verdicts.get(parent_id)
+            # The lookups ran outside the txn: a parent that recorded a new PR,
+            # or closed/reopened since, is re-judged next tick, never released
+            # on the stale read.
+            if verdict is None or [str(r) for r in _fleet_refs(conn, parent_id)] != verdict.recorded:
+                continue
+            waived = _waived_prs(kb.list_events(conn, child_id), parent_id) if verdict.closed else set()
+            closed = [pr for pr in verdict.closed if pr not in waived]
+            if closed:
                 reason = (f"prerequisite {', '.join(closed)} closed unmerged: "
-                          "name a replacement PR or waive")
+                          "name a replacement PR or waive (triage-resolve --to todo waives it)")
                 cur = conn.execute(
                     "UPDATE tasks SET status='triage', result=? WHERE id=? "
                     "AND status IN ('todo', 'ready') AND EXISTS ("
@@ -230,12 +330,7 @@ def release_merged_edges(
                     kb._append_event(conn, child_id, "after_merge_prerequisite_closed",
                                      {"parent": parent_id, "prs": closed, "reason": reason})
                 continue
-            if parent_id not in merged_prs:
-                continue
-            # The lookups ran outside the txn: a parent that recorded a new PR,
-            # or closed/reopened since, is re-judged next tick, never released
-            # on the stale read.
-            if [str(r) for r in _fleet_refs(conn, parent_id)] != merged_prs[parent_id]:
+            if not verdict.settled:
                 continue
             cur = conn.execute(
                 "UPDATE task_links SET kind = ? WHERE parent_id = ? AND child_id = ? AND kind = ? "
@@ -245,7 +340,7 @@ def release_merged_edges(
             )
             if cur.rowcount == 1:
                 kb._append_event(conn, child_id, "after_merge_released",
-                                 {"parent": parent_id, "prs": merged_prs[parent_id]})
+                                 _release_payload(parent_id, verdict))
                 released.append((parent_id, child_id))
     return released
 

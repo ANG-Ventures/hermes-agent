@@ -731,6 +731,33 @@ model:
 
 Both approaches persist to `config.yaml`, which is the source of truth for model, provider, and base URL.
 
+### Relay lanes that only serve this machine
+
+Some provider names belong to a relay that listens on the machine Hermes runs on: `openai-elr`, `gemini-elr`, `claude-duet` and the pooled Claude lanes (`claude-apr`, `claude-alr`, `claude-bpr`, `claude-btpr`, `claude-dtlr`, `claude-elr`, `claude-epr` and their variants). Hermes sends their key and your prompts to a loopback address only: `localhost`, `127.0.0.0/8` or `::1`. If the lane's `*_BASE_URL` variable, or a `providers:` entry with the lane's name, points anywhere else, a conversation turn on that lane sends nothing and names the setting to change. A refused fallback entry is skipped. Auxiliary tasks on the OpenAI-compatible lanes (except `gemini-elr`), model lists and `hermes doctor` do not make this check yet.
+
+Host names are never looked up. A name that resolves to `127.0.0.1` is refused too, and `localhost` always means `127.0.0.1` (or `::1`), whatever your hosts file or DNS says.
+
+To reach a relay on another machine on purpose, use one of these:
+
+1. **An SSH tunnel.** The lane keeps its name and its loopback address:
+
+   ```bash
+   ssh -N -L 18811:127.0.0.1:18811 user@relay-host
+   ```
+
+2. **A provider entry under its own name.** Any name that is not one of the lanes above is dialed as written:
+
+   ```yaml
+   providers:
+     lan-relay:                              # your own name, not a lane name
+       base_url: http://192.168.1.20:18811/v1
+       key_env: LAN_RELAY_KEY
+   ```
+
+   Then pick it with `/model <model> --provider lan-relay`. The key and the prompts cross your network, unencrypted on a plain `http://` URL.
+
+Pinned lanes (`claude-apx-3`, `claude-dtlx-3`) are not limited: they dial the machine they name.
+
 ### Switching Models with `/model`
 
 :::warning[hermes model vs /model]

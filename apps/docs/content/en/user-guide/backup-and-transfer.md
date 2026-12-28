@@ -15,7 +15,7 @@ On a Webapp that Hermes Cloud itself serves, the section is called **Backup** an
 
 ## Back up
 
-**Back up** runs [`hermes backup`](../reference/cli-commands.md#hermes-backup) on the agent Settings is showing, then asks where to save the zip. The zip holds the whole Hermes home: every agent, memory, persona, skills, conversations, scheduled jobs, settings, and your keys and logins (`.env`, `auth.json`). Keep it private. To restore it, run `hermes import <zip>`.
+**Back up** runs [`hermes backup`](../reference/cli-commands.md#hermes-backup) on the agent Settings is showing, then asks where to save the zip. The zip holds the whole Hermes home: every agent, memory, persona, skills, the default agent's conversations, scheduled jobs, settings, and your keys and logins (`.env`, `auth.json`). The conversation history of named agents is left out, and the backup lists which. Keep it private. To restore it, run `hermes import <zip>`.
 
 ## Transfer to Hermes Cloud
 
@@ -69,7 +69,7 @@ It lists each agent and the name it gets, and asks before copying. In a terminal
 
 ### Replacing the whole cloud agent
 
-`hermes cloud transfer --replace` is the older transfer: it replaces the whole cloud agent with this Hermes ([`hermes import --keep-host`](../reference/cli-commands.md#--keep-host-replace-an-agent-but-keep-its-hosts-setup)), keeping the cloud agent's Nous sign-in, model and provider, Hermes Cloud tools and scheduler settings. The cloud agent backs itself up first and the command prints `hermes cloud undo --agent <agent> --archive <undo point>`. Desktop no longer offers it.
+`hermes cloud transfer --replace` is the older transfer: it replaces the whole cloud agent with this Hermes ([`hermes import --keep-host`](../reference/cli-commands.md#--keep-host-replace-an-agent-but-keep-its-hosts-setup)), keeping the cloud agent's Nous sign-in, model and provider, Hermes Cloud tools and scheduler settings. The conversations of named agents are not sent, and the command lists which before it copies (`hermes cloud transfer` without `--replace` copies agents with their chats). The cloud agent backs itself up first and the command prints `hermes cloud undo --agent <agent> --archive <undo point>`. Desktop no longer offers it.
 
 To do it by hand instead:
 ```bash

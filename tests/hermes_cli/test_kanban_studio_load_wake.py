@@ -56,13 +56,28 @@ def test_a_card_held_30_minutes_wakes_once_then_every_2_hours_through_dispatch(l
         wake, = _wakes(conn, tid)
         assert wake["source"] == slw.WAKE_SOURCE
         assert tid in wake["text"] and "31 min" in wake["text"] and "load 90" in wake["text"]
-        assert f"hermes kanban --board default admit {tid} --host" in wake["text"]
+        assert "--host" not in wake["text"] and "state/agent-start-line.off" in wake["text"]    # its loop runs here
         _age(conn, tid, 119)
         _dispatch(conn)
         assert len(_wakes(conn, tid)) == 1
         _age(conn, tid, 2)
         _dispatch(conn)
         assert len(_wakes(conn, tid)) == 2
+
+
+@pytest.mark.usefixtures("home")
+def test_admit_is_named_only_for_a_card_whose_loop_runs_on_a_pool_host(monkeypatch):
+    """t_46ec20a5: t_22df2f70 was admitted to gpu-box as the wake said, and its loop ran on the Studio."""
+    from hermes_cli import kanban_loop_host
+    asked = []
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: asked.append(host) or len(asked) == 1)
+    with kb.connect_closing() as conn:
+        stub, full = _cards(conn, 2)
+        for t in (stub, full):
+            _row(conn, t, 90)
+        assert slw.notify(conn, {stub: WHY, full: WHY}) == [stub, full]
+        assert f"hermes kanban --board default admit {stub} --host any" in _wakes(conn, stub)[0]["text"]
+        assert "--host" not in _wakes(conn, full)[0]["text"] and asked == ["portable"] * 2
 
 
 def test_a_hold_that_clears_inside_30_minutes_says_nothing(load):  # health: allow F811 -- pytest injects the imported fixture by parameter name
@@ -74,6 +89,34 @@ def test_a_hold_that_clears_inside_30_minutes_says_nothing(load):  # health: all
         load[0] = 10.0
         assert [t for t, _h in _dispatch(conn)[1]] == [tid]
         assert _wakes(conn, tid) == []
+
+
+@pytest.mark.usefixtures("home")
+def test_cards_that_come_due_together_wake_three_chats_a_tick_longest_held_first():
+    """2026-12-26 02:10: 76 held cards came due in 5 minutes and about 20 chats woke within 3 seconds."""
+    with kb.connect_closing() as conn:
+        cards = _cards(conn, 76)
+        chat = {t: f"chat-{i % 20}" for i, t in enumerate(cards)}
+        for i, t in enumerate(cards):
+            _set(conn, t, session_id=chat[t])
+            _row(conn, t, 200 - i)
+        ticks = []
+        while (woke := slw.notify(conn, dict.fromkeys(reversed(cards), WHY))):
+            ticks.append(woke)
+        assert [len({chat[t] for t in woke}) for woke in ticks] == [3] * 6 + [2]
+        assert [chat[woke[0]] for woke in ticks] == [f"chat-{n}" for n in range(0, 20, 3)]
+        assert sorted(t for woke in ticks for t in woke) == sorted(cards)       # nobody is dropped
+        assert all(len(_wakes(conn, t)) == 1 for t in cards)
+
+
+@pytest.mark.usefixtures("home")
+def test_a_card_with_no_home_session_takes_no_chats_place():
+    with kb.connect_closing() as conn:
+        cards = _cards(conn, 8)
+        for i, t in enumerate(cards):
+            _set(conn, t, session_id=None if i < 4 else f"chat-{i}")
+            _row(conn, t, 90 - i)
+        assert slw.notify(conn, dict.fromkeys(cards, WHY)) == cards[:7]
 
 
 @pytest.mark.parametrize("between", [
@@ -157,7 +200,14 @@ def test_a_flapping_row_between_other_reasons_ends_the_hold():
         assert slw.notify(conn, {tid: WHY}) == []
 
 
-@pytest.mark.usefixtures("home")
+@pytest.fixture
+def host_loops(monkeypatch):
+    """Every card's loop runs on its pool host."""
+    from hermes_cli import kanban_loop_host
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: True)
+
+
+@pytest.mark.usefixtures("home", "host_loops")
 def test_an_unassigned_card_is_skipped_and_the_text_promises_no_start():
     """Prism 1defcde46693: the start line is checked before the other gates, so it may not be the only one."""
     with kb.connect_closing() as conn:
@@ -171,12 +221,12 @@ def test_an_unassigned_card_is_skipped_and_the_text_promises_no_start():
         assert "only" not in text and "by itself" not in text
 
 
-@pytest.mark.usefixtures("home")
+@pytest.mark.usefixtures("home", "host_loops")
 def test_a_pinned_card_names_its_host_in_the_command():
     with kb.connect_closing() as conn:
         tid, = _cards(conn, 1)
         _row(conn, tid, 40, reason=WHY, code="studio_load", host="ci-box")
-        assert slw.notify(conn, {tid: WHY}, board="ops") == [tid]
+        assert slw.notify(conn, {tid: WHY}, board="ops", routed=lambda task: (True, "ci-box")) == [tid]
         assert f"hermes kanban --board ops admit {tid} --host ci-box --reason" in _wakes(conn, tid)[0]["text"]
 
 

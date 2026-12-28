@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 import re
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Callable, Iterator, Mapping, Optional
 
 from persistence import ProfileScope, StorageHealth
@@ -36,7 +39,11 @@ __all__ = [
     "open_persistence_reader",
     "open_profile_repair",
     "open_store_admin",
+    "persistence_provider",
+    "production_state_roots",
     "profile_scope",
+    "session_file_settings",
+    "state_guard_bypass",
     "storage_health",
     "store_exists",
     "store_home_key",
@@ -44,9 +51,15 @@ __all__ = [
     "store_owner_name",
     "store_schema_version",
     "transcript_write_patience_s",
+    "write_lock_ledger",
 ]
 
-_KNOWN_PROVIDERS = ("sqlite",)
+# ``sqlite-sessions`` will keep a session in use in a file of its own, for the session sources listed under
+# ``persistence.sessions.sources``. Session files are not built yet: under every list it is ``sqlite``.
+_SQLITE_PROVIDERS = ("sqlite", "sqlite-sessions")
+_KNOWN_PROVIDERS = _SQLITE_PROVIDERS
+_SESSION_SOURCES_KEY = "persistence.sessions.sources"
+_session_sources_noticed: set[str] = set()
 
 
 def store_schema_version() -> int | None:
@@ -167,9 +180,21 @@ def store_owner_name(profile_dir: Path) -> Optional[str]:
     return None
 
 
-def _provider_for_home(home: Path) -> str:
-    """The configured ``persistence.provider`` for ``home``: the process config for the current home, the target's own
-    ``config.yaml`` for another one. An absent section or file means ``sqlite``."""
+def _session_sources(section: Any, home: Path) -> tuple[str, ...]:
+    """The session sources ``persistence.sessions.sources`` lists for ``home``; none when the key is absent. Anything
+    but a list of non-empty strings raises ``ValueError`` naming the key."""
+    sessions = section.get("sessions") if isinstance(section, dict) else None
+    sources = sessions.get("sources") if isinstance(sessions, dict) else None
+    if sources is None:
+        return ()
+    if not isinstance(sources, list) or not all(isinstance(source, str) and source for source in sources):
+        raise ValueError(f"{_SESSION_SOURCES_KEY} for {home} must be a list of session source names, got {sources!r}")
+    return tuple(sources)
+
+
+def _persistence_section(home: Path) -> Any:
+    """The ``persistence`` section configured for ``home``: the process config for the current home, the target's own
+    ``config.yaml`` for another one. None when the section or the file is absent."""
     from hermes_constants import get_hermes_home, hermes_home_key
 
     section: Any = None
@@ -191,6 +216,45 @@ def _provider_for_home(home: Path) -> str:
             loaded = None
         if isinstance(loaded, dict):
             section = loaded.get("persistence")
+    return section
+
+
+@dataclass(frozen=True, slots=True)
+class SessionFileSettings:
+    """``persistence.sessions.*`` as the session files of one home read them."""
+
+    # One F_FULLFSYNC (macOS; it flushes the whole drive) from the filler after the last commit of each tick, so a
+    # power cut loses at most that tick. The owner chose ON for the Studio at switch-on (Discord
+    # 1586642831592914944); it ships off and nothing turns it on.
+    full_flush_each_tick: bool = False
+    # Session files one process holds open for writing (3 descriptors each).
+    open_files_cap: int = 64
+
+
+def session_file_settings(home: Path) -> SessionFileSettings:
+    """The one accessor of ``persistence.sessions.full_flush_each_tick`` (a boolean, default false) and
+    ``persistence.sessions.open_files_cap`` (a whole number of at least 1, default 64) for ``home``; any other value
+    raises ``ValueError`` naming the key."""
+    section = _persistence_section(home)
+    sessions = section.get("sessions") if isinstance(section, dict) else None
+    sessions = sessions if isinstance(sessions, dict) else {}
+    flush = sessions.get("full_flush_each_tick", False)
+    if not isinstance(flush, bool):
+        raise ValueError(f"persistence.sessions.full_flush_each_tick for {home} must be true or false, got {flush!r}")
+    cap = sessions.get("open_files_cap", 64)
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        raise ValueError(f"persistence.sessions.open_files_cap for {home} must be a whole number of at least 1, got {cap!r}")
+    return SessionFileSettings(full_flush_each_tick=flush, open_files_cap=cap)
+
+
+def persistence_provider(scope: ProfileScope) -> str:
+    """The storage provider configured for ``scope``'s profile (``sqlite`` or ``sqlite-sessions``)."""
+    return _provider_for_home(scope.profile_dir)
+
+
+def _provider_for_home(home: Path) -> str:
+    """The configured ``persistence.provider`` for ``home``. An absent section or file means ``sqlite``."""
+    section = _persistence_section(home)
     provider = "sqlite"
     if isinstance(section, dict) and section.get("provider"):
         provider = str(section["provider"])
@@ -198,6 +262,13 @@ def _provider_for_home(home: Path) -> str:
         raise ValueError(
             f"unknown persistence provider {provider!r} for {home} (known: {', '.join(_KNOWN_PROVIDERS)})"
         )
+    if provider == "sqlite-sessions" and _session_sources(section, home):
+        key = str(home)
+        if key not in _session_sources_noticed:  # no lock: a caller may hold _cache_lock, and a second line is harmless
+            _session_sources_noticed.add(key)
+            logging.getLogger("hermes_state").info(
+                "%s for %s is set, but session files are not built yet: every session stays in state.db",
+                _SESSION_SOURCES_KEY, home)
     return provider
 
 
@@ -205,11 +276,11 @@ def _assemble(provider: str, stores: Mapping[str, Path], *, read_only: bool = Fa
               read_patience_s: Optional[float] = None, check_drift: bool = False,
               record_init_error: bool = True) -> Any:
     """The one provider branch."""
-    if provider == "sqlite":
+    if provider in _SQLITE_PROVIDERS:
         from persistence.sqlite import SQLiteBackend
 
         return SQLiteBackend(stores, read_only=read_only, read_patience_s=read_patience_s, check_drift=check_drift,
-                             record_init_error=record_init_error)
+                             record_init_error=record_init_error, session_files=provider == "sqlite-sessions")
     raise ValueError(f"unknown persistence provider {provider!r}")
 
 
@@ -316,7 +387,7 @@ def open_long_read(db: Any, *, patience_s: Optional[float] = None) -> Iterator[A
     except (OSError, ValueError):
         yield db
         return
-    if provider != "sqlite":
+    if provider not in _SQLITE_PROVIDERS:
         yield db
         return
     from persistence.sqlite.long_read import side_reader
@@ -368,7 +439,7 @@ def open_profile_repair(scope: ProfileScope, *, read_only: bool) -> ProfileRepai
 def store_home_key(store: Any) -> Optional[str]:
     """Which profile's store *store* (a Persistence handle or SessionDB) writes, or None."""
     if isinstance(store, Persistence):
-        return store.scope.hermes_home_key
+        return store.scope.home_scope.hermes_home_key
     path = getattr(store, "db_path", None)
     if path is None:
         return None
@@ -382,12 +453,20 @@ def store_location(scope: ProfileScope) -> Optional[Path]:
     return _state_db(scope)
 
 
-def store_lock_holder(path: Path | str) -> Optional[str]:
-    """Who held the write lock when a write to the store at ``path`` last timed out (raw diagnostic: redact it
-    before showing it), or ``None``. Fork: the turn explainer names it (t_c54736c9)."""
-    from persistence.sqlite._state.lockowners import last_timeout_holder
+def production_state_roots() -> list[Path]:
+    """Fork: every root whose live stores a test process must never open; the one deny-list the state.db, kanban.db
+    and Blackbox guards share."""
+    from persistence.sqlite._holder import _production_state_roots
 
-    return last_timeout_holder(path)
+    return _production_state_roots()
+
+
+def state_guard_bypass() -> tuple[str, bool]:
+    """Fork: the env name that lifts that guard in a child process, and whether it is lifted here."""
+    from persistence.sqlite import _holder
+
+    name = _holder._STATE_DB_GUARD_BYPASS_ENV
+    return name, bool(_holder._STATE_DB_GUARD_BYPASS or os.environ.get(name))
 
 
 def storage_health(scope: ProfileScope) -> StorageHealth:
@@ -402,6 +481,14 @@ def describe_store_lock_holders(scope: ProfileScope, window_s: float) -> str:
     from persistence.sqlite._state.lockowners import describe_write_lock_holders
 
     return describe_write_lock_holders(_state_db(scope), window_s)
+
+
+def write_lock_ledger() -> ModuleType:
+    """The recorder of long write-lock holds, for a plugin's own SQLite file (LCM's ``lcm.db``): ``ensure_watchdog``,
+    ``hold_started``, ``hold_committing`` and ``hold_ended``."""
+    from persistence.sqlite._state import lockowners
+
+    return lockowners
 
 
 def store_exists(scope: ProfileScope) -> bool:

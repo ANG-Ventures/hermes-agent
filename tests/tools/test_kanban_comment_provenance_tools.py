@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 @pytest.fixture(autouse=True)
 def _reset_session_id_contextvar():

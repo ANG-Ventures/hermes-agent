@@ -42,6 +42,7 @@ def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None
     ``_tick_admitted``. ``named_rows_only``: for a second scheduler beside today's one; it runs only
     the rows whose ``runs_on`` names this computer (cron/runs_on.py)."""
     from hermes_cli.backend_retirement import retirement
+    from cron.jobs import prune_occurrences
     from cron.lanes import LANES, TickOutcome, record_lock_wait
     from hermes_cli.profiles_run_elsewhere import run_elsewhere_for_home
     from hermes_constants import get_hermes_home
@@ -69,9 +70,11 @@ def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None
             if not admitted:
                 _report(TickOutcome.REFUSED_RETIREMENT)
                 return 0
-            return _tick_admitted(
+            ran = _tick_admitted(
                 verbose, adapters, loop, sync, can_dispatch=can_dispatch, headless=headless,
                 lane=lane, report=_report, scan_report=scan_report, named_rows_only=named_rows_only)
+            prune_occurrences()  # after the dispatch, so it holds up no fire of this tick
+            return ran
     finally:
         record_lock_wait(f"tick:{lane}", time.monotonic() - started)
 
@@ -250,8 +253,10 @@ def _tick_admitted(
 
         from hermes_cli import studio_agent_pause
         _scan = _due_scan_kwargs(scan_lane, named_rows_only)
-        if scan_lane != "script" and studio_agent_pause.start_wait() is not None:
-            _scan.update(hold_recurring_agents=True, hold_exempt=studio_agent_pause.exempt_cron_jobs())
+        if scan_lane != "script" and (_hold := studio_agent_pause.cron_wait()) is not None:
+            _scan.update(hold_recurring_agents=_hold, hold_exempt=studio_agent_pause.exempt_cron_jobs())
+        if _skip := studio_agent_pause.held_cron_jobs():
+            _scan["skip_slots"] = _skip
         due_jobs = _sched.get_due_jobs(**_scan)
         report(TickOutcome.ADMITTED)
         # LOUD missed one-shot notices (fork #1087): a one-shot past its grace window is reported

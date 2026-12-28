@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -21,8 +22,10 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from tests.plugins._kanban_board_client import naming_board
 
+from hermes_cli import kanban_attachment_files as attachment_files
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_workspace as kbw
 
 
 # ---------------------------------------------------------------------------
@@ -269,6 +272,87 @@ def test_upload_sanitizes_traversal_filename(client):
 # ---------------------------------------------------------------------------
 # Shared helper — store_attachment_bytes (used by dashboard + tool + CLI)
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def other_writer(monkeypatch):
+    """Another writer takes the free name between the look and the open, once per patched name finder."""
+    taken = []
+
+    def patch(finder):
+        real = getattr(attachment_files, finder)
+
+        def racing(*args):
+            path = real(*args)
+            if not taken:
+                path.write_bytes(b"the other writer's")
+                taken.append(path)
+            return path
+        monkeypatch.setattr(attachment_files, finder, racing)
+        return taken
+    return patch
+
+
+def _stored(task_id):
+    with kbc.connect() as conn:
+        return {a.filename: Path(a.stored_path).read_bytes() for a in kb.list_attachments(conn, task_id)}
+
+
+def test_store_bytes_never_overwrites_a_name_taken_meanwhile(kanban_home, other_writer):
+    taken = other_writer("collision_free_path")
+    with kbc.connect() as conn:
+        task_id = _make_task(conn)
+        kb.store_attachment_bytes(conn, task_id, "report.txt", b"mine")
+    assert taken[0].read_bytes() == b"the other writer's"
+    assert _stored(task_id) == {"report (1).txt": b"mine"}
+
+
+def test_dashboard_upload_never_overwrites_a_name_taken_meanwhile(client, other_writer):
+    taken = other_writer("collision_free_path")
+    with kbc.connect() as conn:
+        task_id = _make_task(conn)
+    r = client.post(f"/api/plugins/kanban/tasks/{task_id}/attachments", files={"file": ("report.txt", b"mine")})
+    assert r.status_code == 200, r.text
+    assert taken[0].read_bytes() == b"the other writer's"
+    assert _stored(task_id) == {"report (1).txt": b"mine"}
+
+
+def test_completion_copy_keeps_the_file_that_took_its_name(kanban_home, other_writer):
+    taken = other_writer("unique_attachment_path")
+    with kbc.connect() as conn:
+        task_id = _make_task(conn)
+        ws = kbw.resolve_workspace(kb.get_task(conn, task_id))
+        kbw.set_workspace_path(conn, task_id, ws)
+        (ws / "chart.png").write_bytes(b"mine")
+        assert kb.complete_task(conn, task_id, result="ok", metadata={"artifacts": [str(ws / "chart.png")]})
+    assert taken[0].read_bytes() == b"the other writer's"
+    assert _stored(task_id) == {"chart_1.png": b"mine"}
+
+
+def test_dashboard_upload_keeps_the_file_of_a_row_that_was_committed(client, monkeypatch):
+    """``write_txn`` can raise after its COMMIT; without the file the committed row would download as a 404."""
+    with kbc.connect() as conn:
+        task_id = _make_task(conn)
+
+    def torn(_conn):
+        raise sqlite3.DatabaseError("torn extend")
+    with monkeypatch.context() as patched:
+        patched.setattr(kbc, "_check_file_length_invariant", torn)
+        with pytest.raises(sqlite3.DatabaseError):
+            client.post(f"/api/plugins/kanban/tasks/{task_id}/attachments", files={"file": ("report.txt", b"mine")})
+    assert _stored(task_id) == {"report.txt": b"mine"}
+
+
+def test_dashboard_upload_that_gets_no_row_leaves_no_file(client, monkeypatch):
+    with kbc.connect() as conn:
+        task_id = _make_task(conn)
+
+    def refuse(*_a, **_k):
+        raise ValueError("no row")
+    monkeypatch.setattr(kb, "add_attachment", refuse)
+    r = client.post(f"/api/plugins/kanban/tasks/{task_id}/attachments", files={"file": ("report.txt", b"mine")})
+    assert r.status_code == 400
+    assert list(kb.task_attachments_dir(task_id).iterdir()) == []
 
 
 # ---------------------------------------------------------------------------

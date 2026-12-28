@@ -208,7 +208,7 @@ class CaptureDrainWorker:
         # to disk. It NEVER touches mem0 and is fully fail-soft (a router error never fails a turn).
         self._router = router
         self._experience_lane_fn = experience_lane_fn
-        # Foreground mem0_conclude rows that hit a store outage. Without both fns this worker never
+        # Foreground memory_conclude rows that hit a store outage. Without both fns this worker never
         # leases a conclude row (they stay pending for a worker that has them).
         self._conclude_add = conclude_add_fn
         self._conclude_exists = conclude_exists_fn
@@ -584,7 +584,7 @@ class CaptureDrainWorker:
         return True
 
     def _drain_conclude(self, row) -> bool:
-        """Land one queued foreground mem0_conclude verbatim (infer=false, no gate, no extraction).
+        """Land one queued foreground memory_conclude (infer=false, no gate; Hindsight still extracts facts from it).
 
         The row exists because the store was unreachable, so nothing about the fact is in doubt:
         it never dead-letters on a connection/5xx/timeout failure (that would recreate the loss
@@ -607,14 +607,14 @@ class CaptureDrainWorker:
                 self._q.mark_retry(key, backoff_s=0.0, max_attempts=1,
                                    error=f"deterministic-reject: {str(e)[:270]}")
                 self.stats["dead"] += 1
-                self._alert(f"queued mem0_conclude {key[:12]} rejected by the store (4xx); "
+                self._alert(f"queued memory_conclude {key[:12]} rejected by the store (4xx); "
                             f"the fact was NOT stored: {e}")
                 return True
             backoff = min(self._backoff * (2 ** min(attempts - 1, 12)), self._conclude_backoff_cap_s)
             self._q.mark_scrub_retry(key, backoff_s=backoff, error=f"conclude-{stage}: {str(e)[:260]}")
             self.stats["retried"] += 1
             if attempts == self._scrub_alert_after:
-                self._alert(f"queued mem0_conclude {key[:12]} still not landed after {attempts} "
+                self._alert(f"queued memory_conclude {key[:12]} still not landed after {attempts} "
                             f"attempts (store unreachable?); auto-retry continues: {e}")
             return True
         self._q.mark_done(key)

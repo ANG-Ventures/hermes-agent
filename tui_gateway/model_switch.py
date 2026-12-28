@@ -19,6 +19,7 @@ def _snapshot_agent_model_runtime(agent) -> dict:
     """Capture the current agent model runtime for a one-turn restore."""
     from agent.route_verdicts import primary_runtime_for_restore
     return {**{k: getattr(agent, k, "") for k in _RUNTIME_KEYS},
+            "requested_provider": getattr(agent, "requested_provider", ""),
             "reasoning_config": copy.deepcopy(getattr(agent, "reasoning_config", None)),
             "primary_runtime": primary_runtime_for_restore(agent)}
 
@@ -45,6 +46,10 @@ def _restore_agent_model_runtime(agent, snapshot: dict | None) -> None:
             logger.debug("TUI one-turn model restore via primary runtime failed", exc_info=True)
     if hasattr(agent, "switch_model"):
         model, provider, api_key, base_url, api_mode = (snapshot.get(k, "") for k in _RUNTIME_KEYS)
+        if provider == "custom":  # a named entry's runtime: two entries on one URL and key differ only by name
+            from agent.custom_entry_pool import custom_runtime_name
+            if name := custom_runtime_name(provider, snapshot.get("requested_provider"), base_url):
+                provider = name if name.startswith("custom:") else f"custom:{name}"
         agent.switch_model(
             new_model=model, new_provider=provider, api_key=api_key, base_url=base_url,
             api_mode=api_mode, capabilities=snapshot.get("capabilities"))

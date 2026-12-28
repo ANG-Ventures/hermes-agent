@@ -58,12 +58,32 @@ def test_a_flagged_row_does_not_count_as_a_delivered_platform_message(store):
     assert [m.content for m in store.messages.read_conversation(SID, ConversationRequest(repair_alternation=True))] == []
 
 
+def test_a_platform_message_is_known_to_the_store_whatever_its_session(store):
+    store.sessions.create(NewSession("other", "cli"))
+    store.messages.append("other", NewMessage("user", "hi", platform_message_id="42"))
+    _user(store, "voice", platform_message_id="43", display_metadata={UNANSWERED_VOICE_NOTE_KEY: True})
+    knows = store.messages.knows_platform_message_id
+    assert [knows(id_, unless_flag=UNANSWERED_VOICE_NOTE_KEY) for id_ in ("42", "4", "43")] == [True, False, False]
+
+
+def test_a_platform_message_is_known_for_a_bot_only_by_a_session_that_names_it(store):
+    store.sessions.create(NewSession("theirs", "discord", transport_profile="work"))
+    store.messages.append("theirs", NewMessage("user", "hi", platform_message_id="42"))
+    _user(store, "no bot named", platform_message_id="43")
+    found = {(id_, bot): store.messages.knows_platform_message_id(
+        id_, unless_flag=UNANSWERED_VOICE_NOTE_KEY, transport_profile=bot) for id_ in ("42", "43") for bot in ("work", "default")}
+    assert found == {("42", "work"): True, ("42", "default"): False, ("43", "work"): False, ("43", "default"): False}
+
+
 def test_a_steered_message_is_found_by_the_id_in_its_origin_header(store):
     _user(store, f'{STEER_ORIGIN_HEADER}\n{{"message_id": "77", "chat": 1}}\n\nhello')
     _user(store, "the prompt", display_kind="steer", api_content=f'{STEER_ORIGIN_HEADER}\n{{"message_id": 78, "chat": 1}}')
     _user(store, 'quoted {"message_id": "79"}')
+    first, second = (f'{STEER_ORIGIN_HEADER}\n{{"message_id": "{mid}"}}\n\nsee {{"message_id": "82"}}' for mid in ("80", "81"))
+    _user(store, f"[Mon 2026-12-28 01:47:42 PST] {first}\n{second}")  # a leftover turn: two steers, dated
     has = store.messages.has_steered_platform_message_id
-    assert [has(SID, mid) for mid in ("77", "78", "79", "7")] == [True, True, False, False]
+    assert [has(SID, mid) for mid in ("77", "78", "80", "81")] == [True] * 4
+    assert [has(SID, mid) for mid in ("79", "7", "82")] == [False] * 3
 
 
 def test_metadata_patches_land_with_the_write_they_ride_on(store):

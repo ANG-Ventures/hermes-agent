@@ -92,6 +92,7 @@ async def _heartbeat_text(parent) -> str:
     from gateway.turn_context import TurnContext
 
     os.environ["HERMES_AGENT_NOTIFY_INTERVAL"] = "0.01"
+    os.environ["HERMES_ONLY_MODEL_ENDPOINT"] = "127.0.0.1:9"  # nothing listens there: any real model is refused
     runner = object.__new__(GatewayRunner)
     runner._running_agents, runner._restart_requested, runner._draining = {"sess": parent}, False, False
     runner._running_agents_ts, runner._session_run_generation = {}, {}

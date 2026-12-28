@@ -60,6 +60,7 @@ def child(out: Path) -> None:
     server = ThreadingHTTPServer(("127.0.0.1", 0), ProviderFixture)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base_url = f"http://127.0.0.1:{server.server_port}/v1"
+    os.environ["HERMES_ONLY_MODEL_ENDPOINT"] = f"127.0.0.1:{server.server_port}"
     cli = HermesCLI(model="fixture", provider="openai-compat", api_key="fixture", base_url=base_url)
     agent = AIAgent(model="fixture", provider="openai-compat", api_key="fixture", base_url=base_url, enabled_toolsets=[], quiet_mode=True, skip_context_files=True, skip_memory=True, save_trajectories=False)
     agent.context_compressor._config_context_length = 100_000

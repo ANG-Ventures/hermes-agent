@@ -1096,7 +1096,7 @@ async def test_cancel_does_not_release_sync_lock_under_a_live_state_write(tmp_pa
 @pytest.mark.asyncio
 async def test_skill_catalog_scan_runs_off_the_event_loop(monkeypatch):
     """A slow skill scan (#110707) must not block the gateway loop from either Discord site:
-    slash registration inside connect() (every reconnect) and /reload-skills' refresh_skill_group."""
+    the background scan each connect() starts on ready, and /reload-skills' refresh_skill_group."""
     import threading
 
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
@@ -1122,7 +1122,11 @@ async def test_skill_catalog_scan_runs_off_the_event_loop(monkeypatch):
         await task
         return [n for n, _d, _k in adapter._skill_entries] == ["x"]
 
-    assert await _scan_leaves_loop_free(adapter.connect)
+    async def _connect_and_scan():
+        assert await adapter.connect()
+        await adapter._skill_catalog_task
+
+    assert await _scan_leaves_loop_free(_connect_and_scan)
     adapter._skill_entries = []
     assert await _scan_leaves_loop_free(adapter.refresh_skill_group)
     await adapter.disconnect()
@@ -1229,7 +1233,7 @@ async def test_every_raw_frame_that_names_the_owner_is_reported(monkeypatch):
     monkeypatch.setattr(adapter, "_resolve_allowed_usernames", AsyncMock())
     monkeypatch.setattr("gateway.owner_reach.owner_ids", lambda platform: frozenset({"42"}))
     seen, gaps = [], []
-    monkeypatch.setattr("gateway.owner_reach.saw", lambda _adapter, user, kind: seen.append((str(user), kind)))
+    monkeypatch.setattr("gateway.owner_reach.saw", lambda _adapter, user, kind, idle: seen.append((str(user), kind)))
     monkeypatch.setattr("gateway.owner_reach.gap", gaps.append)
     assert await adapter.connect() is True
     assert options["enable_debug_events"] is True  # discord.py sends on_socket_raw_receive only with this

@@ -154,6 +154,22 @@ def _effective_overdue_seconds(job: Optional[dict[str, Any]], next_run_at: Any) 
     return overdue_s - spread_offset_seconds(job, next_run_at)
 
 
+def _not_fired_cause(job: Optional[dict[str, Any]]) -> str:
+    """Why an overdue job has not fired: the hold this host has on it, else the question about the scheduler. A hold
+    is the whole answer only while the ticker is known alive: with a dead one the job stays overdue after the hold.
+    *job* is a stored record or a ``/cron`` list row, which carries ``job_id``."""
+    from cron.agent_hold import hold_reason
+    from cron.jobs import get_ticker_heartbeat_age, ticker_heartbeat_writer_alive
+
+    job_id = (job.get("id") or job.get("job_id")) if job else None
+    held = hold_reason(job_id) if job_id else None
+    if not held:
+        return "is the scheduler running?"
+    if _ticker_age_is_fresh(get_ticker_heartbeat_age()) and ticker_heartbeat_writer_alive():
+        return f"held on this host: {held}"
+    return f"held on this host: {held}; and no live ticker heartbeat, is the scheduler running?"
+
+
 def _next_run_row(job: dict[str, Any]) -> tuple[str, str]:
     """``("Next run" | "Overdue", value)`` for one job.
 
@@ -166,7 +182,7 @@ def _next_run_row(job: dict[str, Any]) -> tuple[str, str]:
             or not job.get("enabled", True) or job.get("state") in {"paused", "completed"}):
         return ("Next run", stamp)
     return ("Overdue", color(f"{stamp}  ({_format_lateness(overdue_s)} ago — the job has not fired; "
-                                   "is the scheduler running?)", Colors.YELLOW))
+                                   f"{_not_fired_cause(job)})", Colors.YELLOW))
 
 
 def _dispatch_display(dispatch: dict) -> Optional[str]:
@@ -365,18 +381,30 @@ def _job_warnings(job: dict[str, Any]) -> list[str]:
     return lines
 
 
-def cron_tick(lane="all"):
+def cron_tick(lane="all", named_rows_only=False):
     """Run due jobs once and exit (external-scheduler mode: a system crontab calls this).
 
     No gateway runs here by definition, and none is started: agent jobs are skipped with a logged
     reason until the gateway is up (headless surfaces refuse rather than spawn). ``lane``: see
-    ``cron.scheduler_tick.tick``."""
+    ``cron.scheduler_tick.tick``. ``named_rows_only``: this computer's scheduler runs beside the
+    main one and takes only the jobs whose ``runs_on`` names it (cron/runs_on.py). A computer the
+    host registry does not carry cannot be named by any job, so the tick is refused (exit 2)
+    before the store or its locks are touched."""
     from cron.scheduler import CronTickYielded, tick
     from hermes_cli.observability.shared_metrics_process import begin_process
 
+    scope = {}
+    if named_rows_only:
+        from cron.runs_on import HOSTS_REL, registered_host
+
+        if registered_host() is None:
+            print(f"✗ cron tick --named-rows-only refused: this computer is not a host in {HOSTS_REL}; "
+                  "no job was run", file=sys.stderr)
+            return 2
+        scope["named_rows_only"] = True
     begin_process("cron")
     try:
-        tick(verbose=True, lane=lane, headless=True)
+        tick(verbose=True, lane=lane, headless=True, **scope)
     except CronTickYielded as exc:
         # Inert for a one-shot CLI (no boot fingerprint); report cleanly rather than traceback.
         print(color(f"✗ {exc}", Colors.YELLOW))
@@ -579,8 +607,31 @@ _INCIDENT_STATE_COLORS = {"detected": Colors.RED, "alerted": Colors.YELLOW, "res
                           "closed": Colors.DIM}
 
 
+def _close_removed_incidents(*, apply: bool) -> int:
+    """End the open incidents of jobs that no longer exist (a job removed before removal did this, or by an edit of
+    jobs.json). Counts only unless *apply*. No job at all, or one without an id, is a broken store: refused, because
+    then an incident's job may exist all the same."""
+    from cron.incidents import list_incidents, resolve_incidents_of_removed_jobs
+    from cron.jobs import load_jobs
+    existing = {str(job.get("id") or "") for job in load_jobs()}
+    if not existing or "" in existing:
+        print(color("✗ This profile's cron store lists no job, or a job without an id; nothing changed.", Colors.RED))
+        return 1
+    still_open = [inc for inc in list_incidents() if inc["state"] in {"detected", "alerted"}]
+    orphans = [inc for inc in still_open if inc["job_id"] not in existing]
+    for inc in orphans:
+        print(f"  {inc['id']}  {inc['state']:<8}  job={inc['job_id']}  last seen {inc['last_seen_at']}")
+    jobs = {inc["job_id"] for inc in orphans}
+    print(f"{len(orphans)} of {len(still_open)} open incidents belong to {len(jobs)} jobs that no longer exist.")
+    if not apply:
+        print("Dry run: nothing changed. Add --apply to mark them resolved (kept as history, not acknowledged).")
+        return 0
+    print(color(f"✓ {resolve_incidents_of_removed_jobs(jobs)} incident(s) marked resolved.", Colors.GREEN))
+    return 0
+
+
 def cron_incidents(args) -> int:
-    """List (``[--state <s>]``) or ``ack <id>`` durable cron failure incidents.
+    """List (``[--state <s>]``), ``ack <id>`` or ``close-removed`` durable cron failure incidents.
 
     Acking closes an incident so its failure ping stays silent until the error signature changes.
     """
@@ -596,6 +647,9 @@ def cron_incidents(args) -> int:
         else:
             print(color(f"Incident {incident_id} not found or already closed.", Colors.YELLOW))
         return 0
+
+    if action == "close-removed":
+        return _close_removed_incidents(apply=getattr(args, "apply", False))
 
     state = getattr(args, "state", None)
     incidents = list_incidents(state=state)
@@ -992,7 +1046,7 @@ def _print_active_jobs_summary(jobs) -> None:
             # cadence doesn't flash OVERDUE here while doctor still calls it healthy.
             print(color(f"  ⚠ Next run {earliest} is OVERDUE — passed "
                         f"{_format_lateness(overdue_by)} ago but the job has not fired "
-                        "(is the scheduler running?)", Colors.YELLOW))
+                        f"({_not_fired_cause(earliest_job)})", Colors.YELLOW))
         else:
             print(f"  Next run: {earliest}")
     # Post-downtime late fires show at status level, not just per-job in `cron list`.
@@ -1048,7 +1102,7 @@ def _next_run_overdue_issue(next_run: str, job: Optional[dict[str, Any]] = None)
     if overdue_s <= _OVERDUE_GRACE_SECONDS:
         return None
     amount = f"{overdue_s / 3600:.1f}h" if overdue_s >= 3600 else f"{overdue_s / 60:.0f}m"
-    return f"next_run_at is {amount} overdue — job is not firing (is the scheduler running?)"
+    return f"next_run_at is {amount} overdue — job is not firing ({_not_fired_cause(job)})"
 
 
 def _cron_doctor_issues_for_job(job: dict[str, Any]) -> list[str]:
@@ -1448,6 +1502,23 @@ def cron_runtime_export(args) -> int:
     return 0
 
 
+def cron_view(job_id: Optional[str] = None) -> int:
+    """``hermes cron view --json [--job ID]``: the whole store in one read (cron/job_view.py). rc 3, and nothing
+    on stdout, when it cannot be read; a job that does not exist is an empty list."""
+    from hermes_constants import get_hermes_home
+    from cron.job_view import StoreUnavailable, view
+
+    try:
+        found = view(get_hermes_home())
+    except StoreUnavailable as exc:
+        print(f"cron store cannot be read: {exc}", file=sys.stderr)
+        return 3
+    jobs = [job for job in found.jobs if job_id is None or str(job.get("id")) == job_id]
+    # ASCII: a prompt can hold what the caller's stdout encoding cannot.
+    print(json.dumps({"v": 1, "complete": True, "orphan_rows": found.orphan_rows, "jobs": jobs}))
+    return 0
+
+
 def cron_runner(args) -> int:
     """``hermes cron runner [rearm|install|uninstall|lint]`` (cron/script_runner.py,
     hermes_cli/cron_runner_plist.py)."""
@@ -1486,10 +1557,11 @@ def cron_cancel(args) -> int:
 # Late-bound lambdas keep module-level monkeypatching working; list/status/runs return None -> 0.
 _CRON_SUBCOMMANDS = {
     "list": lambda a: cron_list(getattr(a, "all", False), as_json=getattr(a, "json", False)) or 0,
+    "view": lambda a: cron_view(getattr(a, "job", None)),
     "status": lambda a: cron_status() or 0,
     "doctor": lambda a: cron_doctor(),
     "runtime-export": lambda a: cron_runtime_export(a),
-    "tick": lambda a: cron_tick(getattr(a, "lane", "all")),
+    "tick": lambda a: cron_tick(getattr(a, "lane", "all"), getattr(a, "named_rows_only", False)),
     "runner": lambda a: cron_runner(a),
     "runs": lambda a: cron_runs(getattr(a, "job_id", None), getattr(a, "limit", 20)) or 0,
     "incidents": lambda a: cron_incidents(a),

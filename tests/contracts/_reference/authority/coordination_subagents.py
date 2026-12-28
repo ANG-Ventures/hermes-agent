@@ -177,7 +177,7 @@ class SubagentRecords:
         current = self._row(subagent_id)
         return (current is None) if expected is None else (current is not None and _record(current) == expected)
 
-    def put_subagent(self, *, subagent_id: str, write: SubagentWrite, expected: Optional[SubagentRecord], limits: Optional[SubagentLimits] = None, now: Optional[float] = None) -> bool:
+    def put_subagent(self, *, subagent_id: str, write: SubagentWrite, expected: Optional[SubagentRecord], limits: Optional[SubagentLimits] = None, now: Optional[float] = None, patient: bool = False) -> bool:
         at = time.time() if now is None else now
         _stored(write.document)
         if not self._unchanged(subagent_id, expected):

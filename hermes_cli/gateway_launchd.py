@@ -220,6 +220,50 @@ def _launchd_unsupported_marker_exists() -> bool:
     return _launchd_unsupported_marker_path().exists()
 
 
+# Reload-pending record: written before a refresh unloads the job, gone once launchd holds the new definition. A refresh
+# cut in between leaves a current plist and no loaded job, which looks the same as a job somebody unloaded on purpose
+# (``gateway stop``, ``launchctl bootout``); the record is the difference.
+def _launchd_reload_pending_path() -> Path:
+    return _gw().get_hermes_home() / ".gateway-launchd-reload-pending"
+
+
+def _mark_launchd_reload_pending(helper: str | None = None) -> None:
+    """``helper``: label of the transient job that does the reload."""
+    record = {"label": _gw().get_launchd_label(), "written_at": time.time(), "helper": helper}
+    try:
+        _launchd_reload_pending_path().write_text(json.dumps(record), encoding="utf-8")
+    except OSError as exc:
+        _gw().logger.warning("launchd reload of %s is not recorded as pending: %s", record["label"], exc)
+
+
+def _clear_launchd_reload_pending() -> None:
+    with contextlib.suppress(OSError):
+        _launchd_reload_pending_path().unlink(missing_ok=True)
+
+
+def _launchd_reload_is_due() -> bool:
+    """True when an earlier refresh of this job was cut off before launchd held the new definition, and nothing has
+    loaded it since. False while the refresh's own helper is still at it."""
+    try:
+        record = json.loads(_launchd_reload_pending_path().read_text(encoding="utf-8-sig"))
+        label, written_at, helper = record["label"], float(record["written_at"]), record["helper"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if label != _gw().get_launchd_label() or not _gw().launchd_plist_is_current():
+        return False
+    # A submitted job stays registered after it exits, so only a running helper counts.
+    if helper and _gw()._launchctl_label_supervising_process(helper):
+        return False
+    pid = _gw()._launchctl_supervised_pid(label)
+    if pid is not None:
+        import psutil
+        with contextlib.suppress(psutil.Error):
+            if psutil.Process(pid).create_time() > written_at:   # loaded since, by a start or a login
+                _clear_launchd_reload_pending()
+                return False
+    return True
+
+
 def _gateway_run_command() -> list[str]:
     from hermes_cli._launchers import runtime_command
     from hermes_constants import get_default_hermes_root
@@ -584,12 +628,13 @@ def _spawn_deferred_launchd_reload(
         f"  if {listed}; then break; fi; "
         f"  echo \"[{stamp}] bootstrap not yet registered for {q_target} — retrying\" >> {q_log}; "
         f"  if [ $(date +%s) -ge $_deadline ]; then break; fi;   sleep 2; done; "
-        f"if ! {listed}; then "
+        f"if {listed}; then rm -f {shlex.quote(str(_launchd_reload_pending_path()))}; else "
         f"  echo \"[{stamp}] FAILED launchd reload for {q_target} — service NOT registered after {_reload_budget}s of retries\" >> {q_log}; "
         f"fi; "
         # Submitted jobs stay registered after the script exits; removing our own label ends the one-shot job.
         f"launchctl remove {shlex.quote(submit_label)} 2>/dev/null"
     )
+    _mark_launchd_reload_pending(submit_label)
     try:
         # `launchctl submit` rather than setsid: setsid does NOT leave the launchd coalition that bootout kills.
         # Spawn the reload helper via `launchctl submit` (a transient launchd one-shot job) instead of
@@ -643,8 +688,9 @@ def _bootout_drain_and_rebootstrap(domain, plist_path, label, old_pid, budget: f
         domain, plist_path, label, deadline=time.monotonic() + budget)
 
 
-def _rewrite_stale_launchd_plist() -> bool:
-    """Write the generated plist over a stale installed one this home owns; True when written."""
+def _rewrite_stale_launchd_plist(*, reload_follows: bool = False) -> bool:
+    """Write the generated plist over a stale installed one this home owns; True when written. ``reload_follows``: the
+    caller reloads the job next, which is recorded as pending before the write."""
     if _gw()._launchd_domain() == "system":
         _refuse_operator_daemon_write()
     plist_path = _gw().get_launchd_plist_path()
@@ -666,6 +712,8 @@ def _rewrite_stale_launchd_plist() -> bool:
         return False
 
     _gw()._prepare_service_launcher()
+    if reload_follows:
+        _mark_launchd_reload_pending()
     plist_path.write_text(new_plist, encoding="utf-8")
     return True
 
@@ -685,8 +733,8 @@ def refresh_unloaded_launchd_plist() -> bool:
 
 def refresh_launchd_plist_if_needed() -> bool:
     """Rewrite the installed plist when the generated one differs, then bootout/bootstrap so launchd
-    re-reads it immediately."""
-    if not _rewrite_stale_launchd_plist():
+    re-reads it immediately. Also finishes a reload that an earlier call was cut off in."""
+    if not _rewrite_stale_launchd_plist(reload_follows=True) and not _launchd_reload_is_due():
         return False
     plist_path = _gw().get_launchd_plist_path()
     label = _gw().get_launchd_label()
@@ -727,6 +775,7 @@ def refresh_launchd_plist_if_needed() -> bool:
             target, int(_reload_budget), _launchd_reload_log_path(),
         )
         return False
+    _clear_launchd_reload_pending()
     print("↻ Updated gateway launchd service definition to match the current Hermes install")
     return True
 
@@ -761,7 +810,9 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
             pass
 
     if plist_path.exists() and not (force or force_unit_path):
-        if _gw().launchd_plist_is_current():
+        if _gw().launchd_plist_is_current() and not (load and _launchd_reload_is_due()):
+            if not load:
+                _clear_launchd_reload_pending()   # asked to stay unloaded: the next plain install must not load it
             print(f"Service already installed at: {plist_path}")
             print("Use --force to reinstall")
             return
@@ -797,6 +848,7 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
     if not load:
         # A job left loaded but idle (a parked clean exit) keeps its old definition, and that is
         # what `hermes gateway start` would kickstart instead of loading this plist.
+        _clear_launchd_reload_pending()
         subprocess.run(
             ["launchctl", "bootout", f"{_gw()._launchd_domain()}/{label}"],
             check=False, timeout=90, **_gw()._CAPTURE_TEXT)
@@ -839,6 +891,7 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
     print()
     print("✓ Service installed and loaded!")
     _gw()._clear_launchd_unsupported_marker()
+    _clear_launchd_reload_pending()
     print()
     print("Next steps:")
     print("  hermes gateway status             # Check status")
@@ -855,6 +908,7 @@ def launchd_uninstall():
         assert_may_mutate(plist_path, "remove the gateway plist")
     except ServiceMutationRefused:
         return
+    _clear_launchd_reload_pending()
     # Captured: uninstalling an already-unloaded job is fine — don't print Boot-out failed: 3.
     subprocess.run(
         ["launchctl", "bootout", f"{_launchd_domain()}/{get_launchd_label()}"],
@@ -913,6 +967,7 @@ def _launchd_bootstrap_and_kickstart(plist_path: Path, label: str) -> bool:
     except subprocess.CalledProcessError as e:
         _gw()._launchd_degrade_or_raise(e, "launchctl")
         return False
+    _clear_launchd_reload_pending()
     return True
 
 
@@ -926,6 +981,7 @@ def launchd_stop():
     gateway_service_owner.refuse_foreign_launchd_plist("stop")
     target = f"{_launchd_domain()}/{get_launchd_label()}"
     _gw()._mark_planned_stop()
+    _clear_launchd_reload_pending()  # unloaded on purpose from here on
     # bootout unloads the definition so KeepAlive doesn't respawn; `hermes gateway start` re-bootstraps.
     try:
         # Captured: an already-unloaded job (3/113/125) is handled below, so launchctl's own

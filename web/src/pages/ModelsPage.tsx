@@ -20,9 +20,8 @@ import type {
   AuxiliaryTaskAssignment,
   MoaConfigResponse,
   MoaModelSlot,
-  ModelsAnalyticsModelEntry,
-  ModelsAnalyticsResponse,
 } from "@/lib/api";
+import type { ModelsAnalyticsModelEntry, ModelsAnalyticsResponse } from "@/lib/api-models-analytics";
 import { timeAgo, cn, themedBody } from "@/lib/utils";
 import {
   DASHBOARD_MODAL_BACKDROP,
@@ -357,6 +356,13 @@ function UseAsMenu({
 /*  ModelCard                                                           */
 /* ──────────────────────────────────────────────────────────────────── */
 
+/** A session that used the model through two providers is on both cards; without the total the cards seem to add up to more. */
+function cardSessionsLabel(entry: ModelsAnalyticsModelEntry, t: ReturnType<typeof useI18n>["t"]) {
+  return entry.model_sessions != null
+    ? `${t.models.sessions} (${entry.model_sessions} ${t.models.overAllProviders ?? "over all providers"})`
+    : t.models.sessions;
+}
+
 function ModelCard({
   entry,
   rank,
@@ -376,6 +382,7 @@ function ModelCard({
   const provider = entry.provider || modelVendor(entry.model);
   const totalTokens = entry.input_tokens + entry.output_tokens;
   const caps = entry.capabilities;
+  const sessionsLabel = cardSessionsLabel(entry, t);
 
   const isMain =
     !!main &&
@@ -448,7 +455,7 @@ function ModelCard({
                     {entry.sessions}
                   </div>
                   <div className="text-xs text-text-tertiary">
-                    {t.models.sessions}
+                    {sessionsLabel}
                   </div>
                 </div>
               )
@@ -478,7 +485,7 @@ function ModelCard({
               <div className="text-center">
                 <div className="font-mono font-semibold">{entry.sessions}</div>
                 <div className="text-xs text-text-tertiary">
-                  {t.models.sessions}
+                  {sessionsLabel}
                 </div>
               </div>
               <div className="text-center">
@@ -1154,8 +1161,8 @@ export default function ModelsPage() {
   const [error, setError] = useState<string | null>(null);
   const [saveKey, setSaveKey] = useState(0);
   // Gate the token/cost UI on `dashboard.show_token_analytics`.  See
-  // hermes_cli/config.py for the rationale: the numbers exclude auxiliary
-  // calls and retries, so they're misleading next to provider billing.
+  // hermes_cli/config.py for the rationale: the numbers exclude
+  // retries and cache writes, so they're misleading next to provider billing.
   const [showTokens, setShowTokens] = useState(false);
   const { t } = useI18n();
   const { setAfterTitle, setEnd } = usePageHeader();
@@ -1325,9 +1332,8 @@ export default function ModelsPage() {
               {!showTokens && (
                 <p className="mt-4 text-xs text-text-tertiary leading-relaxed">
                   Token & cost analytics are hidden because the local counts
-                  exclude auxiliary calls (compression, vision, web extract,
-                  …) and provider retries, so they diverge from your provider
-                  bill. Enable{" "}
+                  exclude provider retries and cache writes, so they diverge
+                  from your provider bill. Enable{" "}
                   <span className="font-mono">dashboard.show_token_analytics</span>{" "}
                   in <a href="/config" className="underline">Config</a> to
                   show the local debug estimate anyway.

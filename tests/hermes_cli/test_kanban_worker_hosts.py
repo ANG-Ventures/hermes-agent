@@ -90,7 +90,7 @@ def test_rc9_reapply_that_raises_is_counted_not_propagated(reapply_state, monkey
     assert reapply_state == [1]
 
 
-def test_rc9_counter_lands_on_the_run_metadata(tmp_path, monkeypatch):
+def test_rc9_counter_lands_on_the_run_metadata(tmp_path, monkeypatch, execution_from_env):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))

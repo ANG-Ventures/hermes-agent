@@ -111,6 +111,9 @@ gateway:
     active_ago: " · {seconds}s gelede aktief"
   approve:
     no_pending: "Geen hangende opdrag om goed te keur nie."
+    restart_other_target: "⛔ Nie goedgekeur nie: dit herbegin slegs hierdie gateway, en jou boodskap noem iets anders. Stuur net /approve om hierdie een te herbegin."
+    restart_already_used: "⛔ Nie goedgekeur nie: daardie /approve-boodskap is reeds gebruik. Een goedkeuring dek een herbegin. Stuur 'n nuwe /approve om weer te herbegin."
+    restart_unrecorded: "⛔ Nie goedgekeur nie: die goedkeuring kon nie aangeteken word nie en kan dus twee keer tel. Kontroleer die gateway se skyf en stuur dan weer /approve."
     once_singular: "✅ Opdrag goedgekeur. Die agent gaan voort..."
     once_plural: "✅ Opdragte goedgekeur ({count} opdragte). Die agent gaan voort..."
     session_singular: "✅ Opdrag goedgekeur (patroon goedgekeur vir hierdie sessie). Die agent gaan voort..."
@@ -1375,6 +1378,7 @@ platform:
         arg_name: "Watter vaardigheid om uit te voer"
         arg_args: "Opsionele argumente vir die vaardigheid"
         unknown: "Onbekende vaardigheid: `{name}`. Begin tik vir outovoltooi-voorstelle."
+        loading: "Die lys van vaardighede laai nog. Probeer `{name}` oor 'n oomblik weer."
       auto_args_description: "Argumente: {args_hint}"
       auto_description_fallback: "Voer /{name} uit"
     forum:

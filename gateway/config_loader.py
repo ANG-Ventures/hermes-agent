@@ -7,6 +7,7 @@ silently replaced by the nested one. Both overwrite whatever legacy gateway.json
 """
 
 import contextlib
+import contextvars
 import copy
 import functools
 import json
@@ -24,10 +25,19 @@ logger = logging.getLogger("gateway.config")
 T = TypeVar("T")
 
 
-def load_legacy_gateway_json(home: Path) -> Any:
-    """Legacy ``gateway.json`` base layer (config.yaml keys always win). Malformed → ``{}`` + warning."""
+def load_legacy_gateway_json(home: Path, *, strict: bool = False) -> Any:
+    """Legacy ``gateway.json`` base layer (config.yaml keys always win). Malformed → ``{}`` + warning.
+    *strict* raises when the file is there and cannot be read (a live refresh keeps its last good
+    policy rather than one without this layer); a file that reads but does not parse is ``{}`` at
+    start and on every refresh alike."""
     path = home / "gateway.json"
-    if not path.exists():
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    except OSError:
+        if strict:
+            raise
         return {}
     try:
         with open(path, "r", encoding="utf-8-sig") as f:
@@ -35,6 +45,8 @@ def load_legacy_gateway_json(home: Path) -> Any:
         logger.info("Loaded legacy %s — consider moving settings to config.yaml", path)
         return data
     except Exception as e:
+        if strict and isinstance(e, OSError):
+            raise
         logger.warning("Failed to load %s: %s", path, e)
         return {}
 
@@ -509,6 +521,36 @@ def seed_core_bridge_extra(yaml_cfg: dict, platforms_data: dict, set_env: Callab
         set_env("SIGNAL_REQUIRE_MENTION", str(signal_cfg["require_mention"]).lower())
 
 
+class ManagedConfigUnreadable(Exception):
+    """The administrator's managed config.yaml is there and cannot be read or merged. The user's
+    config.yaml is not applied without it: a setting the managed layer denies would go live."""
+
+
+#: The failure of the managed layer the loader last warned about, while it lasts.
+_managed_failure: list[str] = []
+
+
+def _managed_overlay(yaml_cfg: dict) -> dict:
+    """*yaml_cfg* under the managed layer, for the loader: never *yaml_cfg* alone when that layer cannot be read."""
+    from hermes_cli import managed_scope
+    try:
+        merged = managed_scope.apply_managed_overlay(yaml_cfg, strict=True)
+    except Exception as exc:
+        # Once for each failure: the gateway reads again, with no edit to wait for, a config it could not read.
+        if _managed_failure != [repr(exc)]:
+            logger.warning("managed scope: failed to apply config overlay", exc_info=True)
+            _managed_failure[:] = [repr(exc)]
+        why = " ".join(str(exc).split())  # a YAML error is several lines
+        raise ManagedConfigUnreadable(f"managed config.yaml cannot be read ({type(exc).__name__}: {why})") from exc
+    _managed_failure.clear()
+    return merged
+
+
+#: True during the loader's own read: ``read_yaml_layers`` then raises rather than leave out a managed layer it
+#: cannot read. Not a keyword: the loader calls ``read_yaml_layers(home)``, and stand-ins for it take no more.
+_LOADER_READ: contextvars.ContextVar[bool] = contextvars.ContextVar("_LOADER_READ", default=False)
+
+
 def read_yaml_layers(home: Path, *, strict_managed: bool = False, local_file: bool = False) -> dict:
     """User ``config.yaml`` with the managed overlay applied — the YAML the gateway loader sees.
 
@@ -541,6 +583,8 @@ def read_yaml_layers(home: Path, *, strict_managed: bool = False, local_file: bo
 
     # Managed scope: overlay administrator-pinned values (this loader bypasses
     # hermes_cli.config.load_config, so managed quick_commands / stt would otherwise be ignored).
+    if _LOADER_READ.get():
+        return _managed_overlay(yaml_cfg)
     from hermes_cli import managed_scope
     return managed_scope.apply_managed_overlay(yaml_cfg, strict=strict_managed)
 
@@ -557,6 +601,11 @@ def with_yaml_fallback(home: Path, read: Callable[[], T], fallback: Callable[[],
     except Exception as e:
         if strict:
             raise
+        if isinstance(e, ManagedConfigUnreadable):
+            # Fail closed: nothing config.yaml alone enables or grants is live without the administrator's layer.
+            logger.error("The administrator's %s; %s is not applied without it. Running on .env / gateway.json "
+                         "values only until it reads.", e, Path(home) / "config.yaml")
+            return fallback()
         logger.warning(
             "Failed to process config.yaml — falling back to .env / gateway.json values. "
             "Check %s for syntax errors. Error: %s",
@@ -606,19 +655,24 @@ def read_systemd_watchdog_setting(home: Path, *, local_file: bool = False) -> An
     return data[key] if key in data else _coerce_dict(data.get("gateway")).get(key)
 
 
-def load_yaml_layer(home: Path, gw_data: dict) -> None:
-    """Overlay YAML and retract missing bridge-owned settings only after a successful load."""
+def load_yaml_layer(home: Path, gw_data: dict) -> dict:
+    """Overlay YAML and retract missing bridge-owned settings only after a successful load. Returns the YAML read.
+    Raises :class:`ManagedConfigUnreadable` rather than overlay config.yaml without its managed layer."""
     from gateway.platforms._shared import yaml_env_refresh
 
     with yaml_env_refresh():
-        _load_yaml_layer(home, gw_data)
+        return _load_yaml_layer(home, gw_data)
 
 
-def _load_yaml_layer(home: Path, gw_data: dict) -> None:
+def _load_yaml_layer(home: Path, gw_data: dict) -> dict:
     """Overlay ``read_yaml_layers`` onto *gw_data* in place. Raises on any failure (caller warns + falls back)."""
-    yaml_cfg = read_yaml_layers(home)
+    own_read = _LOADER_READ.set(True)
+    try:
+        yaml_cfg = read_yaml_layers(home)
+    finally:
+        _LOADER_READ.reset(own_read)
     if not yaml_cfg:
-        return
+        return yaml_cfg
 
     gateway_section = yaml_cfg.get("gateway")
     bridge_toplevel_keys(yaml_cfg, gateway_section, gw_data)
@@ -653,14 +707,15 @@ def _load_yaml_layer(home: Path, gw_data: dict) -> None:
     # "Authored" is config.yaml only: a scratch merge leaves out the legacy gateway.json extra
     # already in ``platforms_data``, which stays the base layer every config.yaml key overrides.
     authored = snapshot_authored_extra(merge_platform_sections(yaml_cfg, gateway_section, {}, also=moved))
-    from hermes_cli import managed_scope
-    managed_extra = _apply_managed_extra(authored, managed_scope.apply_managed_overlay({}), platforms_data)
+    # A second read for the pins: the file may have changed since the one above.
+    managed_extra = _apply_managed_extra(authored, _managed_overlay({}), platforms_data)
     warned: set = set()  # one warning per conflicting (platform, key) across both copy sites
     bridge_platform_shared_keys(
         yaml_cfg, gateway_platforms, gw_data, platforms_data, targets, warned=warned, authored=authored)
     apply_plugin_yaml_hooks(yaml_cfg, gateway_platforms, platforms_data, registry,
                             warned=warned, authored=authored, managed_extra=managed_extra, entries=entries)
     bridge_core_env_settings(yaml_cfg, platforms_data)
+    return yaml_cfg
 
 
 @dataclass(frozen=True)

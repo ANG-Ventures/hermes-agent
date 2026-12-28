@@ -56,7 +56,8 @@ from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
 from persistence.sqlite._state.lockowners import (
     WAITER_ATTRIBUTION_S, describe_write_lock_holders, ensure_watchdog, hold_committing, hold_ended, hold_started,
-    log_write_lock_holders, log_write_lock_waiter,
+    log_write_lock_holders, log_write_lock_waiter, mutex_holder_detail, note_refused_write,
+    write_caller_name,
 )
 from persistence.sqlite._state.write import WriterMutexTimeout, read_site, write_site, writer_mutex_until
 from persistence.sqlite._state.dbfile import (
@@ -141,7 +142,7 @@ def _production_state_roots() -> list[Path]:
     """Every root whose state DB a test-context process must never open (fork).
 
     Shared by :func:`_ensure_test_isolation`, ``hermes_cli.kanban_db._production_kanban_roots``
-    and ``plugins/blackbox/store.py`` (both through ``hermes_state``) so the three guards agree on one deny-list.
+    and ``plugins/blackbox/store.py`` (both through ``persistence_assembly``) so the three guards agree on one deny-list.
     """
     roots: list[Path] = []
     real_root = _real_platform_state_root()
@@ -321,31 +322,6 @@ def _apply_token_delta(holder: "StoreHolder", session_id: str, kwargs: dict[str,
     _token_delta_applier(holder, session_id, kwargs)
 
 
-_WRITE_PLUMBING_FRAMES = frozenset({
-    "_execute_write", "_execute_transcript_write", "_write_sql", "_write_rowcount", "_attempt", "_do", "wrapped",
-})
-
-
-def _write_caller_name() -> str:
-    """Name of the store function that opened this write transaction (for the lock-holder ledger).
-    Diagnostic only: an audit hook that denies frame access (test_handle_diagnostics_unavailable_does_not_block_database)
-    must never block the write, so any failure here is "write"."""
-    frame = None
-    try:
-        frame = sys._getframe(2)
-        for _ in range(6):
-            if frame is None:
-                break
-            if frame.f_code.co_name not in _WRITE_PLUMBING_FRAMES:
-                return frame.f_code.co_name
-            frame = frame.f_back
-        return "write"
-    except Exception:  # health: allow BLE001 -- ledger attribution must not prevent the write
-        return "write"
-    finally:
-        del frame
-
-
 class ReadHolder(Protocol):
     """Read-only holder surface shared by ``StoreHolder`` and single-connection receipt views."""
 
@@ -491,7 +467,7 @@ class StoreHolder:
         self._db_file_identity: Optional[tuple] = None
         self._db_file_application_id: int = 0
         self._db_sidecar_identity: dict[str, tuple] = {}
-        self._db_replaced = self._db_wal_generation_lost = False
+        self._db_replaced = self._db_wal_generation_lost = self.moved_when_imported = False  # the last: a unit's own store
         # Durable capture of a lost WAL generation (see _capture_retired_generation): once per handle.
         self._retired_generation_capture: Optional[Path] = None
         self._retired_capture_lock = threading.Lock()
@@ -1155,10 +1131,8 @@ class StoreHolder:
         compression_deadline: Optional[float] = None  # set on the first compression-busy collision
         # One retry for SQLITE_IOERR raised by BEGIN IMMEDIATE itself (callback not run: nothing
         # replayed). Once fn has started, an IOERR leaves settlement unknown and must propagate.
-        # The callback has not run at that point, so there is no durable effect to replay and the retry is
-        # exactly-once safe (#99502's contract). Once the callback starts, an IOERR leaves the write's
-        # settlement unknown and must propagate — this helper owns non-idempotent transcript/counter
-        # mutations, not just idempotent UPSERTs.
+        # So the retry is exactly-once safe (#99502's contract): this helper owns non-idempotent
+        # transcript/counter mutations, not just idempotent UPSERTs.
         ioerr_begin_retried = False
         lock_wait_warned = False
         waiter_attributed = False  # one waiter-side holder line per write (t_7fe48f0b)
@@ -1190,11 +1164,13 @@ class StoreHolder:
                     try:
                         # Inside the rollback try: nothing between BEGIN and fn may leave the
                         # transaction open (hold_started never raises; this is the backstop).
-                        hold = hold_started(self.db_path, _write_caller_name())  # holder-side lock ledger
+                        hold = hold_started(self.db_path, write_caller_name())  # holder-side lock ledger
                         fn_started = True
                         exec_started = time.monotonic()
                         result = fn(conn)
                         hold_committing(hold)  # a long hold then says callback vs commit I/O
+                        if self.moved_when_imported and self._db_file_was_replaced():  # since the check before BEGIN
+                            self._halt_if_db_generation_changed()
                         commit_started = time.monotonic()
                         conn.commit()
                         if timings is not None:
@@ -1216,8 +1192,10 @@ class StoreHolder:
                 if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
                     _try_incremental_merge_fts(self)
                 return result
-            except WriterMutexTimeout:
+            except WriterMutexTimeout as exc:
                 # No transaction began; preserve local contention attribution and never replay it.
+                note_refused_write(exc, write_caller_name(), write_started,
+                                   mutex_holder_detail(self.db_path, exc.holder, patience_s))
                 raise
             except (SessionCompressionInProgressError, CompressionInProgress):
                 # Transient (see _COMPRESSION_BUSY_WAIT_S): a steer landing mid-compression must not abort.
@@ -1279,14 +1257,15 @@ class StoreHolder:
                         # Say what actually happened, not disk/permission damage. The holder goes to
                         # the log, not the message: classify_persistence_error() buckets by phrase and
                         # a holder's argv (a worktree named fix-corrupt-db) would flip the bucket.
-                        log_write_lock_holders(self.db_path, patience_s)
-                        raise sqlite3.OperationalError(
+                        holder = log_write_lock_holders(self.db_path, patience_s)
+                        refused = sqlite3.OperationalError(
                             f"database is locked (another Hermes process held the "
                             f"state.db write lock for over {patience_s:.0f}s — "
                             "likely a long maintenance operation such as VACUUM, "
                             "a large WAL checkpoint, or an older pre-update "
                             "process; the database itself is healthy)"
-                        ) from exc
+                        )
+                        raise note_refused_write(refused, write_caller_name(), write_started, holder) from exc
                     if (
                         _DISK_IO_ERROR_MARKER in err_msg and not fn_started and not ioerr_begin_retried
                         and self._sleep_before_write_retry(deadline, patience_s)

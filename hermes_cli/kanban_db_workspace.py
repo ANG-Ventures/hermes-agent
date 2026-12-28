@@ -267,9 +267,26 @@ def _note_retention_shadow(conn: sqlite3.Connection, parent: str, deferrers: lis
 
 def bind_host(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     """THE host a workspace bind co-locates with (spec §2.4.2): the pool host
-    of ``task_id``'s most recent run, from that run's latest ``worker_placed``
-    event; None = local (never ran, or ran on the Studio). One function, so
-    the swap to ``origin_host`` (affinity spec Phase 3) is one edit."""
+    of ``task_id``'s most recent run; None = local (never ran, or ran on the Studio)."""
+    from hermes_cli import kanban_workspaces as _kws
+    return _kws.read(conn, task_id, "bind_host", old=lambda: bind_host_by_event(conn, task_id),
+                     new=lambda: bind_host_by_run(conn, task_id), unreadable=_kws.UNREADABLE_HOST)
+
+
+def bind_host_by_run(conn: sqlite3.Connection, task_id: str):
+    """From ``task_runs.host``. A run that no worker started in names none (``RUN_HOST_SQL``); one without a host is
+    ``kanban_workspaces.NOT_RECORDED``: the events answer."""
+    from hermes_cli import kanban_workspaces as _kws
+    from hermes_cli.kanban_placement_reasons import RUN_HOST_SQL
+    row = conn.execute(f"SELECT LOWER(NULLIF({RUN_HOST_SQL}, 'studio')), r.host IS NULL AND r.no_worker_class IS NULL "
+                       "FROM task_runs r WHERE r.task_id = ? ORDER BY r.id DESC LIMIT 1", (task_id,)).fetchone()
+    if row is None:
+        return None
+    return _kws.NOT_RECORDED if row[1] else row[0]
+
+
+def bind_host_by_event(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """From the run's latest ``worker_placed`` event."""
     import json
     from hermes_cli import kanban_placement_reasons as _pr
     row = conn.execute(

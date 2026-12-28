@@ -359,6 +359,9 @@ def _unplaced_host() -> str:
 def dispatch_label(placement, studio_reason=None) -> str:
     """What delegate_task's dispatch result says about one task, before its child has started."""
     if _pause_applies():
+        from hermes_cli import studio_agent_pause as sap
+        if sap.recording() is not None:
+            return "waiting (the Studio is recording; starts when that ends)"
         if placement == PLACEMENT_STUDIO:
             return "studio (waiting: Studio paused; starts on resume)"
         return "pool (Studio paused: the child waits for a pool host)"
@@ -607,9 +610,10 @@ def _run_pager(argv: List[str]) -> None:
 
 
 def _pause_applies() -> bool:
-    """The Studio agent pause is on and an unplaced child would run its commands on this host."""
+    """The Studio agent pause is on and an unplaced child would run its commands on this host. A recording holds a child
+    whose commands run elsewhere too (a parent on a pool host): its agent loop would run here."""
     from hermes_cli import studio_agent_pause as sap
-    return sap.state() is not None and _unplaced_host() == socket.gethostname()
+    return sap.recording() is not None or (sap.state() is not None and _unplaced_host() == socket.gethostname())
 
 
 def _tell_wait(child_task_id: str, why: str, on_wait: Callable[[str, bool], None], next_report: float) -> float:
@@ -635,11 +639,13 @@ def _wait_while_paused(child_task_id: str, placement, cancelled: Callable[[], bo
     from hermes_cli import studio_agent_pause as sap
     requested, next_report = placement == PLACEMENT_POOL, 0.0
     with sap.waiting("delegate", child_task_id):
-        while sap.state() is not None:
+        while _pause_applies():
             if cancelled():
                 return None, f"{NOTE_PREFIX} cancelled while the Studio was paused.", Outcome(
                     _unplaced_host(), requested, "cancelled")
-            if placement == PLACEMENT_STUDIO:
+            if sap.recording() is not None:     # its loop would run here wherever its commands run
+                why = "waiting: the Studio is recording"
+            elif placement == PLACEMENT_STUDIO:
                 why = "waiting: Studio paused, this child runs only there"
             else:
                 got = _try_place(child_task_id, cancelled)

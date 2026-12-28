@@ -66,8 +66,8 @@ def test_two_process_writers_refuse_second_type(tmp_path, writer):
 @pytest.mark.parametrize("writer", ["upsert", "snapshot"])
 def test_stale_store_cannot_bypass_guard_or_fallback(tmp_path, backend, writer):
     db = open_persistence(profile_scope(home=tmp_path)) if backend == "sqlite" else None
-    first = SessionStore(tmp_path, GatewayConfig())
-    second = SessionStore(tmp_path, GatewayConfig())
+    first = SessionStore(tmp_path, GatewayConfig(write_sessions_json=True))
+    second = SessionStore(tmp_path, GatewayConfig(write_sessions_json=True))
     first._db = second._db = db
     first._ensure_loaded()
     second._ensure_loaded()

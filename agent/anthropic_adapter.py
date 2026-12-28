@@ -37,6 +37,7 @@ from agent.preserved_thinking import BINDING_CONTROLS_BETA, PREFIX_MISMATCH_BEHA
 from agent.tool_history_as_text import tool_history_for_request
 
 from hermes_cli.version_info import get_version_info
+from agent.only_model_endpoint import admit_model_client
 from agent.served_model import install_llm_response_hook
 
 
@@ -814,10 +815,15 @@ def _build_anthropic_client_with_bearer_hook(
     # _auth_style) belongs in x-api-key; OAuth tokens and Azure/third-party routes keep Bearer. The
     # auth header follows each mint, the OAuth identity below the first one: a key_cmd switching
     # between OAuth and a Console key mid-session needs a client rebuild.
+    from agent.fork_ext.relay_headers import refuse_redirects, require_loopback_lane
+    lane = require_loopback_lane(base_url, provider, requested_provider)
     kwargs["http_client"] = build_bearer_http_client(
         token_provider, timeout=kwargs["timeout"],
         sends_as_api_key=(lambda token: not _is_oauth_token(token)) if is_native_anthropic_host(base_url) else None,
+        **({"trust_env": False} if lane else {}),
     )
+    if lane:
+        refuse_redirects(lane, sdk, kwargs["http_client"])
     kwargs["auth_token"] = "entra-id-bearer-via-http-hook"
     betas = _common_betas_for_base_url(normalized_base_url, drop_context_1m_beta=drop_context_1m_beta)
     if anthropic_route_is_oauth(base_url, token_provider, provider=provider):
@@ -867,7 +873,7 @@ def _new_sdk_client(sdk, kwargs: dict[str, Any], headers: dict[str, str], route:
     if merged:
         kwargs["default_headers"] = merged
     client = install_llm_response_hook(sdk.Anthropic(**kwargs))
-    if "http_client" in kwargs:  # the caller's transport (Entra bearer) keeps its own redirect policy
+    if "http_client" in kwargs:  # the caller's transport (Entra bearer, loopback lane) keeps its own redirect policy
         return client
     return _refuse_cross_origin_redirects(client)
 
@@ -921,6 +927,8 @@ def build_anthropic_client(
     ``provider`` is the route's provider id, so the wire auth style agrees with
     :func:`anthropic_route_is_oauth` for the same route; with ``requested_provider`` it names the
     custom entry whose ``extra_headers`` the client sends."""
+    from agent.fork_ext.relay_headers import refuse_redirects, require_loopback_lane
+    lane = require_loopback_lane(base_url, provider, requested_provider)
     sdk = _require_sdk("the Anthropic provider")
     # A kimi-oauth access token is a 15-minute JWT. Every rebuild site (agent init, /model
     # switch, fallback activation, credential rotation, auxiliary clients) funnels through
@@ -936,6 +944,10 @@ def build_anthropic_client(
         )
     normalize_proxy_env_vars()
     normalized_base_url, kwargs = _base_client_kwargs(base_url, timeout)
+    if lane:  # direct: an environment proxy would receive the caller key and the prompt
+        import httpx
+        kwargs["http_client"] = refuse_redirects(lane, sdk, httpx.Client(
+            timeout=kwargs["timeout"], limits=sdk.DEFAULT_CONNECTION_LIMITS, trust_env=False))
     if "default_query" in kwargs:  # historical: this path also strips a stray trailing slash on Azure
         kwargs["base_url"] = normalized_base_url.rstrip("/")
     common_betas = _common_betas_for_base_url(normalized_base_url, drop_context_1m_beta=drop_context_1m_beta)
@@ -977,11 +989,11 @@ def build_anthropic_bedrock_client(region: str, timeout: float | None = None):
     # The SDK has no opt-out for its process-env bearer fallback. Construct without IAM arguments
     # and with an explicit key, then install the selected auth before publishing the client.
     # Its IAM attributes are read at signing time; changing os.environ would race other profiles.
-    client = _refuse_cross_origin_redirects(sdk.AnthropicBedrock(
+    client = _refuse_cross_origin_redirects(admit_model_client(sdk.AnthropicBedrock(
         api_key=bearer or "", aws_region=region, timeout=_client_timeout(timeout),
         max_retries=0,  # retry belongs to hermes's outer loop (honors Retry-After)
         default_headers={**_beta_header([*_common_betas(), _CONTEXT_1M_BETA]), **bedrock_guardrail_headers()},
-    ))
+    )))
     return _pin_bedrock_auth(client, {"api_key": bearer or None, **aws_kwargs}, sdk.AnthropicBedrock.copy)
 
 
@@ -1120,7 +1132,7 @@ def build_anthropic_kwargs(
     reasoning_config: Optional[dict[str, Any]], tool_choice: Optional[str] = None,
     is_oauth: bool = False, preserve_dots: bool = False, context_length: Optional[int] = None,
     base_url: str | None = None, fast_mode: bool = False, drop_context_1m_beta: bool = False,
-    preserve_thinking: bool = False, thinking_window: str = "latest",
+    preserve_thinking: bool = False, thinking_window: str = "latest", header_identity: tuple = (),
 ) -> dict[str, Any]:
     """Build kwargs for anthropic.messages.create(). ``max_tokens`` is the OUTPUT cap for one
     response; ``context_length`` is the TOTAL window (input + output). ``max_tokens=None`` uses the
@@ -1131,7 +1143,8 @@ def build_anthropic_kwargs(
     dots (DashScope: qwen3.5-plus); a third-party ``base_url`` strips thinking signatures unless
     ``preserve_thinking`` (``providers.<name>.preserve_thinking``) keeps them and adds the
     ``drop_block`` binding controls + beta; ``fast_mode`` adds ``extra_body.speed="fast"`` plus the
-    fast-mode beta on native Anthropic only."""
+    fast-mode beta on native Anthropic only. ``header_identity`` is the client's own
+    ``(provider, requested_provider, api_key)``, which names the entry whose betas are kept."""
     # tool_use/tool_result blocks without ``tools`` are a hard 400: a tools-free request sends that history as text.
     messages = tool_history_for_request(messages, tools, tool_choice)
     system, anthropic_messages = convert_messages_to_anthropic(
@@ -1208,7 +1221,7 @@ def build_anthropic_kwargs(
         betas = betas + (_OAUTH_ONLY_BETAS if is_oauth else []) + extra_betas
         # A per-request header REPLACES the client's anthropic-beta, which carried the route's
         # ``providers.<name>.extra_headers`` beta list (``_new_sdk_client``): keep those values too.
-        configured = _custom_provider_extra_headers(base_url).get("anthropic-beta")
+        configured = _custom_provider_extra_headers(base_url, *header_identity).get("anthropic-beta")
         if configured:
             betas += [b.strip() for b in str(configured).split(",") if b.strip() and b.strip() not in betas]
         kwargs["extra_headers"] = _beta_header(betas)

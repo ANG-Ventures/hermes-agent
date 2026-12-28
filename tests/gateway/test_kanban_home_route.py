@@ -574,17 +574,13 @@ def test_lookup_failure_is_not_cached_and_not_no_home(monkeypatch):
 
 
 def test_read_session_row_raises_on_db_error(monkeypatch):
-    import sys
-    import types
-
     monkeypatch.undo()  # real read_session_row, not the autouse stub
     real = hr
 
-    class Boom:
-        def __init__(self, *a, **k):
-            raise OSError("disk I/O error")
+    def boom(*a, **k):
+        raise OSError("disk I/O error")
 
-    monkeypatch.setitem(sys.modules, "hermes_state", types.SimpleNamespace(SessionDB=Boom))
+    monkeypatch.setattr("persistence_assembly.open_persistence_reader", boom)
     with pytest.raises(real.SessionLookupError):
         real.read_session_row("s")
 

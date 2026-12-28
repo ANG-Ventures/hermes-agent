@@ -9,6 +9,7 @@ here (config, provider resolution, lazy SDK importers) through ``_origin()`` at 
 """
 
 from pm import install_hint
+from pm.extras import install_command
 import asyncio
 import contextlib
 import datetime
@@ -255,7 +256,7 @@ def _select_builtin_engine(provider: str) -> tuple:
         return "neutts", None
     return provider, _error_json(
         "No TTS provider available. Enable Edge TTS with: "
-        f"{install_hint('edge-tts')} "
+        f"{install_command('edge-tts')} "
         "or run 'hermes setup tts' and choose NeuTTS for local synthesis.")
 
 
@@ -597,7 +598,7 @@ def _xai_requirements() -> bool:
         # Same ordering as _generate_xai_tts / XAIStreamer: an explicit key wins over the
         # subscription OAuth bearer (which 403s on metered /v1/tts) — never touch the OAuth
         # pool for an availability probe when a key is configured. See #87045, #113727.
-        return bool(resolve_xai_http_credentials(prefer_api_key=True).get("api_key"))
+        return bool(resolve_xai_http_credentials(prefer_api_key=True, probe=True).get("api_key"))
     except Exception:
         return False
 

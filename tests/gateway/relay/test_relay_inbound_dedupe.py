@@ -173,6 +173,33 @@ class TestWireLevelReplayDedupe:
         loop.run_until_complete(adapter._on_inbound(self._decode()))
         assert len(handled) == 1
 
+    @pytest.mark.parametrize("failing", ["_localize_inbound_media", "handle_message"])
+    @pytest.mark.parametrize("behind_a_holder", [True, False])
+    def test_a_frame_whose_handler_raised_is_handled_when_a_holder_gives_it_again(
+            self, loop, failing, behind_a_holder, monkeypatch):
+        """Prism c649a0941eb0: a frame that raised before it was accepted stays unacknowledged and is replayed.
+        Seen as a duplicate, the replay would be acknowledged, and a holder would forget a command nobody ran.
+        With any other connector the replay is dropped, as before there was a holder."""
+        from gateway.relay import inbound_admission
+        from gateway.relay.holder_switch import Holder
+        monkeypatch.setattr(inbound_admission, "discord_holder",
+                            lambda: Holder("http://127.0.0.1:1", "999", "gw") if behind_a_holder else None)
+        adapter, _ = _connected_adapter()
+        handled = []
+        self._tap(adapter, handled)
+        working = getattr(adapter, failing)
+
+        async def raises(_event):
+            raise OSError("no room for the attachment")
+
+        setattr(adapter, failing, raises)
+        with pytest.raises(OSError):
+            loop.run_until_complete(inbound_admission.on_inbound(adapter, self._decode()))
+        setattr(adapter, failing, working)
+        loop.run_until_complete(inbound_admission.on_inbound(adapter, self._decode()))
+        loop.run_until_complete(inbound_admission.on_inbound(adapter, self._decode()))  # and after that it is a duplicate
+        assert len(handled) == (1 if behind_a_holder else 0)
+
     def test_same_ids_on_different_platforms_not_conflated(self, loop):
         # Phase 1.5 multiplex: one adapter fronts several platforms. Numeric
         # chat/message ids can collide across platforms; both must dispatch.

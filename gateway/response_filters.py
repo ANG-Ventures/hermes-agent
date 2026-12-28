@@ -611,17 +611,6 @@ def lifecycle_notice_muted(platform: Any, chat_id: Any, user_config: Optional[di
     return chat_id in {str(c) for c in configured if c}
 
 
-_COMPACTION_NO_CHANGE_RE = re.compile(r"^🗜️ [^\n:]+: nothing to compact this pass")
-
-
-def is_compaction_announce(message: Any) -> bool:
-    """True for a line from ``_format_compaction_announce`` (agent/fork_ext/compaction_ext.py): the
-    "🗜️ Context compacted" head or its no-change close. Not the in-progress "Compacting" status."""
-    if not isinstance(message, str):
-        return False
-    return message.startswith("🗜️ Context compacted") or bool(_COMPACTION_NO_CHANGE_RE.match(message))
-
-
 def silence_allowed(
     display_kind: Any, reply_expected: Optional[bool] = None, *,
     allow_silence: Optional[bool] = None, agent_result: Optional[dict] = None,

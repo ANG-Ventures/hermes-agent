@@ -5,11 +5,11 @@ import contextlib
 import contextvars
 import json
 import logging
-import re
 import sys
 import threading
 import time
 from concurrent.futures import Future
+from itertools import pairwise
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 
@@ -104,11 +104,8 @@ def _pool_for_single_sub(
     from providers import get_provider_profile
     profile = get_provider_profile(provider)
     canonical = profile.name if profile else provider
-    if re.fullmatch(r"claude-bpx-\d+", canonical):
-        pool = "claude-bpr"
-    elif re.fullmatch(r"claude-apx-\d+", canonical):
-        pool = "claude-apr"
-    else:
+    pool = None if canonical != canonical.strip() else sub_pin_family_pool(canonical)
+    if pool is None or model_names_claude_route(model):
         return None
     if model is not None:
         model_vendor = _vendor_of(model, _MODEL_VENDOR_PREFIXES)
@@ -225,11 +222,13 @@ from cron.job_args import (
     _validate_context_from_refs,
     _validate_cron_base_url,
     _validate_cron_script_path)
-from cron.inbox import default_deliver as _inbox_default_deliver
-from cron.inbox import script_job_error as _inbox_script_job_error
+from cron.fork_ext.fable_refusal import admission_error as flagship_admission_error
+from cron.jobs_model_pin import job_as_stored
+from cron.inbox import default_deliver as _inbox_default_deliver, script_job_error as _inbox_script_job_error
 from cron import scheduler_preflight, scheduler_provider
 from agent.subagents.config import _get_max_async_children
 from tools.registry import registry, tool_error
+from hermes_cli.model_policy import model_names_claude_route, sub_pin_family_pool
 
 
 def _dumps(payload: dict[str, Any]) -> str:
@@ -608,19 +607,14 @@ def execute_job_for_event(
 ) -> dict[str, Any]:
     """Fire an existing cron job in response to an external event.
 
-    Public entry point for event-driven triggers (the webhook adapter's
-    ``cron_job`` routes). Resolves ``job_ref`` (ID or name) and
-    fires it through the exact same claimed-run body a manual
-    ``cronjob(action='run')`` uses, so at-most-once claiming, in-flight
-    dedupe, delivery, and ``[SILENT]`` handling stay identical across the
-    scheduler / manual / event paths.
+    Public entry point for the webhook adapter's ``cron_job`` routes. Resolves ``job_ref`` (ID or name) and
+    fires it through the same claimed-run body as a manual ``cronjob(action='run')``, so at-most-once
+    claiming, in-flight dedupe, delivery and ``[SILENT]`` handling stay identical.
 
-    ``extra_prompt`` is injected as transient per-run context (the job's
-    stored prompt is never mutated), exactly like ``action='run'`` with a
-    ``prompt`` argument.
+    ``extra_prompt`` is transient per-run context, like ``action='run'`` with a ``prompt``, but it is the
+    event's data: delivery never passes it on as instructions (cron/bot_chat_legacy.py).
 
-    Returns the ``_execute_job_now`` result shape:
-    ``{"claimed": bool, "success": bool, "error": str|None}``.
+    Returns ``{"claimed": bool, "success": bool, "error": str|None}``.
     """
     try:
         job = resolve_job_ref(job_ref)
@@ -632,7 +626,10 @@ def execute_job_for_event(
             "success": False,
             "error": f"Cron job '{job_ref}' not found.",
         }
-    return _execute_job_now(job, extra_prompt=extra_prompt)
+    claimed_job, err = _claim_for_manual_run(job["id"], "immediate run")
+    if err is not None:
+        return err
+    return _run_claimed_job(dict(claimed_job, _run_prompt_from_event=bool(extra_prompt)), extra_prompt=extra_prompt)
 
 
 def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000, *, execution_id=None) -> Optional[str]:
@@ -970,7 +967,7 @@ def _cron_minute_field_min_gap_seconds(minute: str) -> Optional[int]:
     mins = sorted(fires)
     if len(mins) == 1:
         return 3600  # fires once per hour
-    gaps = [(b - a) for a, b in zip(mins, mins[1:])]
+    gaps = [(b - a) for a, b in pairwise(mins)]
     gaps.append((mins[0] + 60) - mins[-1])  # wrap across the hour boundary
     return min(gaps) * 60
 
@@ -1090,7 +1087,7 @@ def _creation_admission_error(job: dict[str, Any]) -> Optional[str]:
     """Return a hard-block error string for a cron shape that must be refused at
     create/update time, or None if the job is admissible.
 
-    Three rules. One is about the job never being able to run at all:
+    Four rules. Two are about the job never being able to run at all (the other: a flagship-only route):
 
     * a provably cross-vendor (model, provider) pair (Rule #20b) -- every fire
       returns HTTP 400, so the job is dead on arrival. Checked before the
@@ -1111,9 +1108,9 @@ def _creation_admission_error(job: dict[str, Any]) -> Optional[str]:
     # Rule #20b runs first and unconditionally: a cross-vendor pair is broken
     # for every cadence (including 'once') and stays broken while disabled, so
     # it is refused regardless of schedule shape or enabled state.
-    vendor_error = _model_provider_vendor_error(job.get("model"), job.get("provider"))
-    if vendor_error:
-        return vendor_error
+    route_error = _model_provider_vendor_error(job.get("model"), job.get("provider")) or flagship_admission_error(job)
+    if route_error:
+        return route_error
     if not job.get("enabled", True):
         return None
     schedule = job.get("schedule") or {}
@@ -1243,12 +1240,11 @@ def _action_create(a: dict[str, Any]) -> str:
     # model/provider pair (Rule #20b, dead on arrival with HTTP 400), deliver=origin on a
     # sub-hourly recurring job (Rule #5 I1), a bare platform deliver on a recurring job (Rule #4a).
     # Preview from the same inputs create_job() will use so the gate reads the real parsed shape.
-    _admission_error = _creation_admission_error({
+    _admission_error = _creation_admission_error(job_as_stored({
         "deliver": deliver, "enabled": True, "schedule": parse_schedule(a["schedule"]),
         "origin": _origin_from_env(a["schedule"]),
-        "model": _normalize_optional_job_value(a["model"]),
-        "provider": _normalize_optional_job_value(a["provider"]),
-    })
+        "model": _normalize_optional_job_value(a["model"]), "no_agent": _no_agent,
+        "provider": _normalize_optional_job_value(a["provider"])}, {"pinned": True} if a["pinned"] else {}))
     if _admission_error:
         return tool_error(_admission_error, success=False)
 
@@ -1281,7 +1277,7 @@ def _action_create(a: dict[str, Any]) -> str:
             timezone=_normalize_optional_job_value(a["timezone"]),
             grace_minutes=a["grace_minutes"],
             jitter_seconds=a["jitter_seconds"],
-            force_model_reason=a["force_model"],
+            force_model_reason=a["force_model"], pin_sub_reason=a["pin_sub_reason"],
             pinned=bool(a["pinned"]),
             failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])),
             catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]),
@@ -1605,15 +1601,17 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
                                           _pick(updates, job, "deliver"), _pick(updates, job, "failure_deliver"))
     if inbox_error:
         return tool_error(inbox_error, success=False)
-    # Re-validate the admission gates on the EFFECTIVE job (Rules #20b, #5 I1, #4a): an update may
-    # supply only `model` or only `provider`, so the cross-vendor check must run against the merged
-    # pair, and an update that flips deliver->origin, tightens the cadence or re-enables a paused
-    # job can introduce the sub-hourly-origin shape. Refuse here, not after a failed fire.
-    _admission_error = _creation_admission_error({**job, **updates})
+    # Gates (Rules #20b, #5 I1, #4a) read the job as stored; a dropped provider still refuses another vendor's model.
+    stored = job_as_stored(job, updates)
+    dropped = "model" in updates and "provider" not in updates and not stored.get("provider")
+    _admission_error = _creation_admission_error(stored) or (
+        dropped and _model_provider_vendor_error(stored.get("model"), job.get("provider")))
     if _admission_error:
         return tool_error(_admission_error, success=False)
     if a.get("force_model") and {"model", "provider", "fallback"}.intersection(updates):
         updates["force_model_reason"] = a["force_model"]
+    if str(a["pin_sub_reason"] or "").strip():
+        updates["model_repin_reason"] = a["pin_sub_reason"].strip()
     updated = update_job(job["id"], updates)
     if not updated:
         return tool_error(f"Failed to update cron job '{job['id']}'.", success=False)
@@ -1717,6 +1715,7 @@ def cronjob(
     grace_minutes: Optional[int | str] = None,
     force_model: Optional[str] = None,
     jitter_seconds: Optional[int | str] = None,
+    pin_sub_reason: Optional[str] = None,
     *, _owner_plugin: str | None = None,
 ) -> str:
     """Unified cron job management tool."""
@@ -1801,7 +1800,7 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
             },
             "model": {
                 "type": "object",
-                "description": "Optional per-job model override, as an object {\"model\": \"<name>\", \"provider\": \"<provider>\"}. A flat model-name STRING (e.g. model=\"<name>\" with a sibling provider=\"<provider>\") is also accepted and coerced to this object. Use model='auto' to pin the job to the CREATING agent's own model (recommended for LLM crons — otherwise an unpinned job inherits the runtime primary, often Opus, at fire time). If provider is omitted (and model is not 'auto'), the current main provider is pinned at creation time so the job stays stable. Explicit flagship models require allow_flagship_reason.",
+                "description": "Optional per-job model override, as an object {\"model\": \"<name>\", \"provider\": \"<provider>\"}. A flat model-name STRING (e.g. model=\"<name>\" with a sibling provider=\"<provider>\") is also accepted and coerced to this object. Use model='auto' to pin the job to the CREATING agent's own model (recommended for LLM crons — otherwise an unpinned job inherits the runtime primary, often Opus, at fire time). If provider is omitted (and model is not 'auto'), the current main provider is pinned at creation time so the job stays stable. A cron never runs on a flagship model: from a session on one, name another model instead of 'auto'.",
                 "properties": {
                     "provider": {
                         "type": "string",
@@ -1919,9 +1918,9 @@ def _resolve_model_override(model_obj: Optional[dict[str, Any]]) -> tuple:
             provider_name = None
     # "auto" is a sentinel meaning "pin to the creating agent's model" — do NOT
     # pin the config main provider to it here; _resolve_cron_llm_model (called
-    # in the create path) resolves it against the live agent. Pinning a provider
-    # now would leave a stale provider glued to an unresolved "auto".
-    if model_name and model_name.strip().lower() == "auto":
+    # in the create path) resolves it against the live agent. Nor beside a model
+    # that names its own lane: the store resolves that pair.
+    if model_name and (model_name.lower() == "auto" or model_names_claude_route(model_name)):
         return (provider_name, model_name)
     if model_name and not provider_name:
         live_provider, _ = get_current_agent_model()
@@ -2010,7 +2009,7 @@ _HANDLER_FORWARDED_ARGS = (
     "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "skill", "skills", "reason",
     "script", "context_from", "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session",
     "paused_reason", "pinned", "timezone", "grace_minutes", "jitter_seconds", "catch_up", "wrap_response",
-    "allow_flagship_reason")
+    "allow_flagship_reason", "pin_sub_reason")  # the refusal of a one-seat route names the last one, not the schema
 
 
 def _cronjob_handler(args, **kw):

@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 import time
 import uuid
-from collections import deque
 from datetime import datetime, timedelta
 
 TEAM, OTHER_TEAM, ORG, ME, PERSON = "team-kan", "team-elsewhere", "org-synthetic", "user-app", "user-person"
@@ -44,10 +44,11 @@ class Clock:
 
     @classmethod
     def install(cls, monkeypatch) -> "Clock":
-        from hermes_cli import kanban_linear_transport as lt
+        from hermes_cli import kanban_linear_quota as lq, kanban_linear_transport as lt
         clock = cls()
         monkeypatch.setattr(FakeLinear, "clock", clock)
         monkeypatch.setitem(lt.LinearTransport.__init__.__kwdefaults__, "sleep", clock.sleep)
+        monkeypatch.setattr(lq, "now", lambda: 1_800_000_000.0 + clock())
         return clock
 
     def sync(self, cli) -> tuple:
@@ -66,6 +67,12 @@ class FakeLinear:
     many ``Issue`` reads still answer not found. ``stale``: issue id -> how many reads still return the old row."""
 
     clock = staticmethod(time.monotonic)   # of the class: a file-backed fake stores its instance as JSON
+    # Team.autoCloseParentIssues, `Boolean` in Linear's public schema: a parent whose sub-issues are all done is closed.
+    # None, a null on the wire: nobody ever set it, which is off.
+    auto_close_parents = None
+    # The request quota, as Linear documents it: one bucket that refills evenly, its state on every reply, and a refusal
+    # that says how long to wait. ``retry_after``: what the refusal says instead (None: the header is not sent).
+    hourly, refused_status, retry_after = 5000, 429, ""
 
     def __init__(self) -> None:
         self.issues: dict = {}
@@ -84,13 +91,19 @@ class FakeLinear:
         self.comment_page = 100
         self.issue_queries = []
         self.moves: dict = {}   # issue id -> its state changes as Linear's history rows (t_4ddd96ba), oldest first
+        self.team_settings: dict = {}   # auto-archive and auto-close, as the drift check reads them
         self.late_moves = 0     # how many StatusMoves reads do not show the newest one yet
+        self.relations: dict = {}   # relation id -> {"type", "issue", "related", "at"}: ``issue`` blocks ``related``
+        self.relation_log: list = []   # the related issue's history rows (t_51c4e13b), oldest first
+        self.late_relations = 0     # how many CardRelations reads do not show the newest one yet
         self.issue_comments, self.comment_rate = ISSUE_COMMENTS, COMMENT_RATE   # None: that limit is not modelled
         # What a refusal by one of the two does to its batch. True, as read live: nothing of it lands and only the first
         # refused alias is named. False: an error on that alias alone, the others apply.
         self.limit_fails_batch = True
         self.refused_comments = {"cap": 0, "rate": 0}
         self._comment_budget: dict = {}   # issue id -> [creates left, read at]
+        self.quota: list = []   # [requests left, read at]
+        self.limited = 0   # requests refused for the quota
 
     def _comment_limit(self, iid: str):
         """The refusal of one more comment on ``iid``, None when it may land. The rate is a budget that refills evenly:
@@ -118,10 +131,39 @@ class FakeLinear:
         self._tick += 1
         return f"{datetime(2026, 12, 16, 10) + timedelta(seconds=self._tick):%Y-%m-%dT%H:%M:%S}.000Z"
 
+    def left(self) -> float:
+        """Requests left in the bucket now."""
+        now = self.clock()
+        left, at = self.quota or (self.hourly, now)
+        self.quota = [min(self.hourly, left + max(0.0, now - at) * self.hourly / 3600), now]
+        return self.quota[0]
+
+    def drain(self, left: float) -> None:
+        """Others used the quota up to ``left`` requests."""
+        self.quota = [left, self.clock()]
+
     def post(self, url, body, headers, timeout):
+        taken = self.left() >= 1
+        if taken:
+            self.quota[0] -= 1
+            status, more, raw = self._answer(url, body, headers, timeout)
+        else:
+            self.limited += 1
+            self.http.append(json.loads(body)["operationName"])
+            wait = math.ceil((1 - self.quota[0]) * 3600 / self.hourly) if self.retry_after == "" else self.retry_after
+            status, more = self.refused_status, {} if wait is None else {"retry-after": str(wait)}
+            raw = json.dumps({"errors": [{"message": "Rate limit exceeded",
+                                          "extensions": {"code": "RATELIMITED"}}]}).encode()
+        return status, {"x-ratelimit-requests-limit": str(self.hourly),
+                        "x-ratelimit-requests-remaining": str(int(self.quota[0])),
+                        "x-ratelimit-complexity-remaining": "1999838", **more}, raw
+
+    def _answer(self, url, body, headers, timeout):
         req = json.loads(body)
         op, v = req["operationName"], req["variables"]
         self.http.append(op)
+        if "me" in v:   # honoured only when the query asks for it
+            assert re.search(r"comments\([^)]*filter: { user: { id: { neq: \$me } } }\)", req["query"]), req["query"]
         if op == "WriteBatch":
             return self._write_batch(req["query"], v)
         self.requests.append((op, v))
@@ -224,6 +266,17 @@ class FakeLinear:
                     for cid in v["comments"] or [] for c in [self.comments.get(cid)] if c]
         return {"issues": {"nodes": issues[:v["ni"]]}, "comments": {"nodes": comments[:v["nc"]]}}, None
 
+    def _CommentPlaces(self, v):
+        """t_5ec46d74: which of a card's comments are still somewhere; one that does not exist is simply absent."""
+        return {"comments": {"nodes": [{"id": c["id"], "archivedAt": c.get("archivedAt"), "issue": {
+            "id": c["issue"], "archivedAt": self.issues[c["issue"]].get("archivedAt")}}
+            for cid in v["comments"] for c in [self.comments.get(cid)] if c][:v["n"]]}}, None
+
+    def _PanelIssues(self, v):
+        """t_3fe03113: the live panel's read. An issue that is gone or in another team is absent, not an error."""
+        return {"issues": {"nodes": [{"id": i, "team": {"id": v["team"]}} for i in v["ids"]
+                                     if i in self.issues and self.issues[i]["team"] == v["team"]]}}, None
+
     def sent_text(self) -> str:
         return json.dumps(self.requests)
 
@@ -234,8 +287,9 @@ class FakeLinear:
     def _comments_of(self, iid: str):
         return [c for c in self.comments.values() if c["issue"] == iid]
 
-    def _comment_page(self, iid: str, after) -> dict:
-        rows = [{"id": c["id"], "body": c["body"], "user": {"id": c["user"]}} for c in self._comments_of(iid)]
+    def _comment_page(self, iid: str, after, not_by=None) -> dict:
+        rows = [{"id": c["id"], "body": c["body"], "user": {"id": c["user"]}} for c in self._comments_of(iid)
+                if not_by is None or c["user"] != not_by]
         start = int(after or 0)
         return {"nodes": rows[start:start + self.comment_page], "pageInfo": {
             "hasNextPage": start + self.comment_page < len(rows), "endCursor": str(start + self.comment_page)}}
@@ -260,13 +314,53 @@ class FakeLinear:
         return {"team": {"id": TEAM, "states": {"nodes": [{"id": f"state-{s.lower()}", "name": s}
                                                           for s in STATES]}}}, None
 
+    def _TeamSettings(self, v):
+        return {"team": {"id": TEAM, "autoCloseParentIssues": self.auto_close_parents}}, None
+
+    def _PartPointer(self, v):
+        got = {name: self.issues.get(v[name]) for name in ("here", "next")}
+        return {name: i and {"id": i["id"], "url": f"https://linear.app/synthetic/issue/{i['id']}", "team": {"id": i["team"]}}
+                for name, i in got.items()}, None if all(got.values()) else "Entity not found: Issue"
+
     def _IssueNativeObservation(self, v):
         result, error = self._Issue(v)
         node = result["issue"]
         if node is not None:
             node["state"]["id"] = self.issues[v["id"]]["state"]
-            node["inverseRelations"] = {"nodes": [], "pageInfo": {"hasNextPage": False}}
+            node["inverseRelations"] = self._inverse(v["id"])
         return result, error
+
+    def key(self, iid: str) -> str:
+        return f"KAN-{list(self.issues).index(iid) + 1}"
+
+    def _inverse(self, iid: str) -> dict:
+        def end(i):
+            node = self._node(self.issues[i])
+            return {"id": i, "identifier": self.key(i), "team": node["team"], "state": node["state"]}
+        return {"nodes": [{"id": rid, "type": r["type"], "createdAt": r["at"], "issue": end(r["issue"]), "relatedIssue": end(iid)}
+                          for rid, r in self.relations.items() if r["related"] == iid],
+                "pageInfo": {"hasNextPage": False}}
+
+    def _CardRelations(self, v):
+        rows = self.relation_log[:-1] if self.late_relations else self.relation_log
+        self.late_relations = max(0, self.late_relations - 1)
+        return {"issues": {"nodes": [
+            {"id": i, "updatedAt": self.issues[i]["updatedAt"], "team": {"id": self.issues[i]["team"]},
+             "inverseRelations": self._inverse(i),
+             "history": {"nodes": [{k: x for k, x in r.items() if k != "of"} for r in reversed(rows) if r["of"] == i][:50]}}
+            for i in v["issues"] if i in self.issues][:v["n"]]}}, None
+
+    def _relation_changed(self, blocked: str, blocker: str, code: str, who, bot=None) -> None:
+        self.relation_log.append({"of": blocked, "createdAt": self._now(), "actorId": who,
+                                  "botActor": {"id": bot} if bot else None,
+                                  "relationChanges": [{"identifier": self.key(blocker), "type": code}]})
+
+    def _IssueRelationDelete(self, v):
+        gone = self.relations.pop(v["id"], None)
+        if gone is None:
+            return {"issueRelationDelete": None}, "Entity not found: IssueRelation"
+        self._relation_changed(gone["related"], gone["issue"], "rb", ME)
+        return {"issueRelationDelete": {"success": True}}, None
 
     def _Issue(self, v):
         iid = v["id"]
@@ -290,7 +384,7 @@ class FakeLinear:
     def _Comments(self, v):
         i = self.issues[v["id"]]
         return {"issue": {"id": i["id"], "team": {"id": i["team"]},
-                          "comments": self._comment_page(v["id"], v["after"])}}, None
+                          "comments": self._comment_page(v["id"], v["after"], v.get("me"))}}, None
 
     def _Issues(self, v, archived: bool = False):
         """``archived``: the listing asked for archived issues too; Linear leaves them out otherwise."""
@@ -300,8 +394,40 @@ class FakeLinear:
         page = rows[start:start + v["first"]]
         more = start + v["first"] < len(rows)
         team = {"team": self._Team({"id": v["teamId"]})[0]["team"]} if "teamId" in v else {}   # B2: ISSUES_WITH_TEAM
-        return {**team, "issues": {"nodes": [self._node(i) for i in page],
-                                   "pageInfo": {"hasNextPage": more, "endCursor": str(start + len(page))}}}, None
+        nodes = [self._node(i) for i in page]
+        if "me" in v:
+            nodes = [{**node, "comments": self._comment_page(node["id"], None, v["me"])} for node in nodes]
+        return {**team, **self._drift(v), "issues": {"nodes": nodes,
+                                                     "pageInfo": {"hasNextPage": more, "endCursor": str(start + len(page))}}}, None
+
+    def _drift(self, v) -> dict:
+        """The sweep's part of an ``Issues`` request (kanban_linear_drift): by id, whatever team or archive holds it."""
+        if "driftIssues" not in v:
+            return {}
+        return {"driftIssues": {"nodes": [{"id": i["id"], "archivedAt": i.get("archivedAt"),
+                                           "trashed": i.get("trashed"), "team": {"id": i["team"]}}
+                                          for iid in v["driftIssues"] for i in [self.issues.get(iid)] if i]},
+                "driftComments": {"nodes": self._comment_marks(v["driftComments"])}, "driftTeam": self.team_settings}
+
+    def _comment_marks(self, ids: list) -> list:
+        return [{"id": cid, "archivedAt": self.comments[cid].get("archivedAt")} for cid in ids if cid in self.comments]
+
+    def _DriftRead(self, v):
+        nodes = [self._node(self.issues[iid]) for iid in v["issues"] if iid in self.issues]
+        return {"issues": {"nodes": nodes},
+                "comments": {"nodes": self._comment_marks(v["comments"])}}, None
+
+    def _IssuesChanged(self, v):
+        """linear-watch's one question (t_adeb35a1), newest first. ``since`` may be a duration back from Linear's now."""
+        since = v["since"]
+        if since.startswith("-PT"):
+            at = datetime(2026, 12, 16, 10) + timedelta(seconds=self._tick - 60 * int(since[3:-1]))
+            since = f"{at:%Y-%m-%dT%H:%M:%S}.000Z"
+        rows = sorted((i for i in self.issues.values() if i["team"] in v["teams"] and i["updatedAt"] >= since),
+                      key=lambda i: i["updatedAt"], reverse=True)
+        return {"issues": {"nodes": [{"id": i["id"], "updatedAt": i["updatedAt"], "team": {"id": i["team"]}}
+                                     for i in rows[:v["first"]]],
+                           "pageInfo": {"hasNextPage": len(rows) > v["first"]}}}, None
 
     def _touch(self, iid: str, who: str = ME) -> None:
         self._old[iid] = self._node(self.issues[iid])
@@ -315,9 +441,12 @@ class FakeLinear:
             return {"issueCreate": None}, LONG_TITLE
         if inp["id"] in self.issues:
             return {"issueCreate": None}, "conflict on insert of Issue"
+        parent = {"parent": inp["parentId"]} if "parentId" in inp else {}
+        if parent and self.auto_close_parents and inp["stateId"] == "state-done":
+            self.issues[inp["parentId"]]["state"] = "state-done"
         self.issues[inp["id"]] = {"id": inp["id"], "title": inp["title"], "description": inp["description"],
                                   "priority": inp["priority"], "state": inp["stateId"], "team": inp["teamId"],
-                                  "creator": ME, "attachments": {}, "history": [], "updatedAt": ""}
+                                  "creator": ME, "attachments": {}, "history": [], "updatedAt": "", **parent}
         self._touch(inp["id"])
         return {"issueCreate": {"success": True, "issue": self._stored(inp["id"])}}, None
 
@@ -326,7 +455,7 @@ class FakeLinear:
             return {"issueUpdate": None}, LONG_TITLE
         if v["input"].get("stateId", self.issues[v["id"]]["state"]) != self.issues[v["id"]]["state"]:
             self._moved(v["id"], v["input"]["stateId"], ME)
-        self.issues[v["id"]].update({k if k != "stateId" else "state": x for k, x in v["input"].items()})
+        self.issues[v["id"]].update({{"stateId": "state", "teamId": "team"}.get(k, k): x for k, x in v["input"].items()})
         self._touch(v["id"])
         return {"issueUpdate": {"success": True, "issue": self._stored(v["id"])}}, None
 
@@ -363,11 +492,19 @@ class FakeLinear:
         self.comments[inp["id"]] = {"id": inp["id"], "body": inp["body"], "issue": inp["issueId"], "user": ME}
         return {"commentCreate": {"success": True, "comment": {"id": inp["id"], "body": inp["body"]}}}, None
 
+    def _CommentUpdate(self, v):
+        if v["id"] not in self.comments:
+            return {"commentUpdate": None}, "Entity not found: Comment"
+        self.comments[v["id"]]["body"] = v["input"]["body"]
+        self.issues[self.comments[v["id"]]["issue"]]["updatedAt"] = self._now()
+        return {"commentUpdate": {"success": True}}, None
+
     def _AttachmentCreate(self, v):
         inp = v["input"]
         att = self.issues[inp["issueId"]]["attachments"]
         att[inp["url"]] = {"id": att.get(inp["url"], {}).get("id") or str(uuid.uuid4()), "url": inp["url"],
-                           "metadata": json.loads(json.dumps(inp["metadata"])), "creator": {"id": ME}}
+                           "metadata": json.loads(json.dumps(inp["metadata"])), "creator": {"id": ME},
+                           "title": inp["title"], "subtitle": inp.get("subtitle")}
         self._touch(inp["issueId"])
         return {"attachmentCreate": {"success": True}}, None
 
@@ -378,9 +515,38 @@ class FakeLinear:
         self.issues[iid].update(fields)
         self._touch(iid, who)
 
+    def person_blocks(self, blocked: str, blocker: str, *, who: str = PERSON, bot=None, kind: str = "blocks") -> str:
+        """As read live earlier (t_0b2f6fd8, option C): this moves ``updatedAt`` of the blocked issue only."""
+        rid = str(uuid.uuid4())
+        self.relations[rid] = {"type": kind, "issue": blocker, "related": blocked, "at": self._now()}
+        if kind == "blocks":
+            self._relation_changed(blocked, blocker, "ab", who, bot)
+        self.issues[blocked]["updatedAt"] = self._now()
+        return rid
+
+    def person_unblocks(self, blocked: str, blocker: str, *, who: str = PERSON) -> None:
+        """It is not known that this moves ``updatedAt``, so here it does not."""
+        self.relations = {k: r for k, r in self.relations.items() if (r["related"], r["issue"]) != (blocked, blocker)}
+        self._relation_changed(blocked, blocker, "rb", who)
+
     def person_comment(self, iid: str, cid: str, body: str) -> None:
         self.comments[cid] = {"id": cid, "body": body, "issue": iid, "user": PERSON}
         self.issues[iid]["updatedAt"] = self._now()  # a comment moves updatedAt but writes no issue history
+
+    def person_comment_edit(self, cid: str, body: str) -> None:
+        """A person edits any comment. Assumed, not measured on live Linear: this moves the issue's updatedAt."""
+        self.comments[cid]["body"] = body
+        self.issues[self.comments[cid]["issue"]]["updatedAt"] = self._now()
+
+    def person_comment_delete(self, cid: str) -> None:
+        """As :meth:`person_comment_edit`."""
+        self.issues[self.comments.pop(cid)["issue"]]["updatedAt"] = self._now()
+
+    def purge(self, iid: str) -> None:
+        """The issue is gone for good, with its comments and records."""
+        for c in self._comments_of(iid)[:]:
+            self._undo_comment(self.comments.pop(c["id"]))
+        del self.issues[iid]
 
 
 class RecoveryLinear(FakeLinear):
@@ -519,12 +685,11 @@ class RewritingLinear(FakeLinear):
 class MeteredLinear(RecoveryLinear, RewritingLinear):
     """The fake a whole-board rehearsal runs against: Markdown rewriting (:class:`RewritingLinear`) and recovery reads
     (:class:`RecoveryLinear`), plus the limits we know of, enforced on every request. ``request_cap``: the largest
-    request body measured to be accepted on the synthetic KAN team (not a limit Linear names). ``hourly``: the request
-    quota ``kanban_mirror_sender`` paces against; one past it is answered RATELIMITED. A failed alias undoes its whole
+    request body measured to be accepted on the synthetic KAN team (not a limit Linear names). A failed alias undoes its whole
     batch, as measured live. Not modelled: complexity points, reply time, read lag. Request variables are not kept: at
     16,000 comments they are gigabytes."""
 
-    request_cap, hourly = 261_457, 5000
+    request_cap, refused_status = 261_457, 400
     skipped = 0.0   # seconds a rehearsal says went by between its syncs
 
     def clock(self) -> float:
@@ -539,30 +704,24 @@ class MeteredLinear(RecoveryLinear, RewritingLinear):
         self.atomic = True
         self.requests, self.issue_queries = self._NotKept(), self._NotKept()
         self.sizes: list = []       # body bytes of every request, in order (as ``http`` keeps the operation names)
-        self.over_cap = self.limited = 0
+        self.over_cap = 0
         self.seconds = 0.0          # spent in here: a caller's wall time minus this is the client's own
-        self._sent_at: deque = deque()
         self._by_issue: dict = {}   # issue id -> its comments
 
     def post(self, url, body, headers, timeout):
         start = time.perf_counter()
         try:
             self.sizes.append(len(body))
-            while self._sent_at and self._sent_at[0] <= start - 3600:
-                self._sent_at.popleft()
-            if len(self._sent_at) >= self.hourly:
-                self.limited += 1
-                self.http.append(json.loads(body)["operationName"])
-                return 400, {}, json.dumps({"errors": [{"message": "Rate limit exceeded",
-                                                       "extensions": {"code": "RATELIMITED"}}]}).encode()
-            self._sent_at.append(start)
-            if len(body) > self.request_cap:
-                self.over_cap += 1
-                self.http.append(json.loads(body)["operationName"])
-                return 413, {}, b"{}"
             return super().post(url, body, headers, timeout)
         finally:
             self.seconds += time.perf_counter() - start
+
+    def _answer(self, url, body, headers, timeout):
+        if len(body) > self.request_cap:
+            self.over_cap += 1
+            self.http.append(json.loads(body)["operationName"])
+            return 413, {}, b"{}"
+        return super()._answer(url, body, headers, timeout)
 
     def _undo_comment(self, comment) -> None:
         if comment is not None:

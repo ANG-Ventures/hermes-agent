@@ -131,12 +131,22 @@ def _get_detached_background() -> bool:
     process and survives a gateway restart (docs/dev/delegate-detached-background.md). False = gateway threads."""
     return is_truthy_value(_load_config().get("detached_background", False))
 
+def _get_storage_retry() -> bool:
+    """delegation.storage_retry (``on`` / ``off``, default off): run a child's turn again in place when it ended on a
+    busy session database (agent/subagents/storage_retry.py). Off = the child ends on that failure."""
+    return is_truthy_value(_load_config().get("storage_retry"), default=False)
+
 def _get_background_runtime() -> str:
     """delegation.background_runtime: ``"kanban"`` runs an eligible restart-durable background unit as a
     card on the internal ``delegations`` board (docs/dev/delegate-background-on-kanban-runtime.md);
     anything else (default ``"in_process"``) keeps it a gateway thread."""
     value = str(_load_config().get("background_runtime") or "in_process").strip().lower()
     return "kanban" if value == "kanban" else "in_process"
+
+def _get_unit_store() -> str:
+    """delegation.unit_store: ``"own"`` gives a kanban unit its own session store, which the gateway
+    imports when the unit has ended (``tools/delegation_unit_store.py``); anything else (default ``"home"``) keeps the profile's shared one."""
+    return "own" if str(_load_config().get("unit_store") or "").strip().lower() == "own" else "home"
 
 def _get_kanban_launch_fallback() -> str:
     """delegation.background_kanban_fallback: where a kanban-eligible background unit runs when its card

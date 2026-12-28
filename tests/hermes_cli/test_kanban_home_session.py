@@ -78,6 +78,7 @@ def test_foreign_session_mutation_is_refused(kanban_home):
     lambda c, t: kb.archive_task(c, t),
     lambda c, t: kb.assign_task(c, t, "someone-else"),
     lambda c, t: kb.set_task_model(c, t, "some-model"),
+    lambda c, t: kb.set_schedule_wake(c, t, wake_at=2_000_000_000, actor="apollo"),
     lambda c, t: kb.set_task_session(c, t, "hijack"),
     lambda c, t: kb.triage_resolve_task(c, t, to="todo", reason="r"),
 ])
@@ -869,9 +870,6 @@ EXECUTION_LANE = {
         "change status, assignee, priority or the claim"),
     "release_stale_claims": "reaper",
     # Upstream sibling-module writers the facade-only scan never saw (2026-10-01 sync).
-    "_backfill_legacy_inflight_runs": (
-        "callers: kanban_db_connect._migrate_add_optional_columns (schema "
-        "migration at connect time); rewrites legacy run rows, no chat path"),
     "inherit_creator_origin": (
         "callers: create_task / decompose child insert, inside the creation txn; "
         "COALESCEs session_id onto the NEW card only, never re-homes an existing one"),

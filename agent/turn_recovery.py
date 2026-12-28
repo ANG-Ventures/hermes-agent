@@ -44,6 +44,7 @@ from agent.turn_failure_copy import (
     _NONRETRYABLE_LABELS, _REASON_EXTRA_LINES, CONTENT_POLICY_NEXT_STEPS, content_policy_copy, exhausted_copy, limit_reset_copy, nonretryable_copy,
     provider_label_for, site_copy, stamp_failure,
 )
+from agent.notice_text import NoticeKind, NoticeText
 from agent.route_verdicts import route_visit
 from agent.turn_interrupt_exit import end_turn_on_compression_interrupt, is_interrupt_requested, restart_after_compression
 from agent.turn_retry_state import TurnRetryState
@@ -1515,8 +1516,7 @@ def compute_error_backoff(
     """Pick the wait before the next API retry and announce it. Retry-After wins for
     rate limits and any other retryable error (capped at ``RETRY_AFTER_CAP_S``), except a
     CDN-generated error page met by an attended turn: its first one per turn retries in under a
-    second; otherwise
-    jittered backoff, replaced by the adaptive policy for 429s / Z.AI overloads. Retries are
+    second; otherwise jittered backoff, replaced by the adaptive policy for 429s / Z.AI overloads. Retries are
     buffered (replayed only if every retry fails); a long Z.AI Coding wait or a non-rate-limit
     ``Retry-After`` over ``LIVE_RETRY_WAIT_CAP_S`` is announced when it starts.
     ``capacity_wait`` (fork pool-capacity 503 policy, already bounded by ``capacity_retry_wait``)
@@ -1603,6 +1603,8 @@ def compute_error_backoff(
         _policy_note = _ZAI_POLICY_NOTES.get(_backoff_policy or "", "")
         _status = (f"⏱️ {_wait_reason}.{f' Resets in {_reset}.' if _reset else ''} Waiting {wait_time:.1f}s "
                    f"(attempt {retry_count + 1}/{max_retries}){_policy_note}...")
+        if is_rate_limited and not (_reset or _free_busy):  # chats show a line that names a reset or the free model
+            _status = NoticeText(_status, NoticeKind.RETRY)
         _announce_now = _backoff_policy == "zai_coding_overload_long"
     else:
         if _backoff_policy == "pool_capacity":
@@ -1611,7 +1613,7 @@ def compute_error_backoff(
             _status = (f"⏱️ Sub pool capped — waiting {wait_time:.1f}s for a seat before "
                        f"switching providers (attempt {retry_count + 1}/{max_retries})...")
         else:
-            _status = f"⏳ Retrying in {wait_time:.1f}s (attempt {retry_count}/{max_retries})..."
+            _status = NoticeText(f"⏳ Retrying in {wait_time:.1f}s (attempt {retry_count}/{max_retries})...", NoticeKind.RETRY)
         # A 5xx Retry-After can reach the cap; buffering it would leave the user silent for minutes.
         _announce_now = _retry_after is not None and _retry_after > LIVE_RETRY_WAIT_CAP_S
     if _announce_now:
@@ -1626,9 +1628,7 @@ def compute_error_backoff(
         _live_reason = f"{_wait_reason.lower()} — resets in {_reset},"
     else:
         _live_reason = "the free model is busy —" if _free_busy else "waiting on provider —"
-    agent._emit_diagnostic_wait(
-        f"⏳ {_live_reason} retrying in {wait_time:.0f}s (attempt {retry_count}/{max_retries})"
-    )
+    agent._emit_diagnostic_wait(f"⏳ {_live_reason} retrying in {wait_time:.0f}s (attempt {retry_count}/{max_retries})")
     logger.warning(
         "Retrying API call in %ss (attempt %s/%s) %s policy=%s error=%s",
         wait_time, retry_count, max_retries, agent._client_log_context(),

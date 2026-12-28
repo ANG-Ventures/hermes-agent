@@ -6,7 +6,7 @@ DETERMINISTIC pattern scrubber before it is accepted for the store/recall surfac
 trips a high-confidence secret pattern is DROPPED (returned as rejected), not stored.
 
 This is intentionally conservative + fail-closed: a false positive drops one durable fact (the
-deliberate `mem0_conclude` path is the belt-and-suspenders for anything auto missed); a false
+deliberate `memory_conclude` path is the belt-and-suspenders for anything auto missed); a false
 negative writes a secret into a recalled store, which is the exfiltration risk we must not take.
 
 Patterns mirror the fleet redaction set (doc-share privacy-scan + qmd_secrets lineage). Kept as

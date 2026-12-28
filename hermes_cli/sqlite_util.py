@@ -15,7 +15,14 @@ from typing import Iterator
 
 from sqlite_support import add_column_if_missing, open_db
 
-__all__ = ["add_column_if_missing", "open_db", "transaction", "write_txn"]
+__all__ = ["add_column_if_missing", "is_busy_error", "open_db", "transaction", "write_txn"]
+
+
+def is_busy_error(exc: BaseException) -> bool:
+    return isinstance(exc, sqlite3.OperationalError) and (
+        "database is locked" in str(exc).lower()
+        or "database is busy" in str(exc).lower()
+    )
 
 
 @contextlib.contextmanager

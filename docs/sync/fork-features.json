@@ -3609,7 +3609,7 @@
     ]
   },
   {
-    "feature": "Background review writes durable facts to mem0 (mem0_remember, opt-in)",
+    "feature": "Background review writes durable facts to the fleet memory store (memory_remember, opt-in)",
     "tests": [
       "tests/agent/test_background_review_mem0_remember.py"
     ],
@@ -3712,6 +3712,7 @@
       "tests/plugins/memory/test_mem0_readdress.py",
       "tests/plugins/memory/test_mem0_rerank_guard.py",
       "tests/plugins/memory/test_mem0_prefetch_current_turn.py",
+      "tests/plugins/memory/test_gbrain_note_text.py",
       "tests/plugins/memory/test_gbrain_recall_nonfinite_score.py",
       "tests/plugins/memory/test_gbrain_recall_score_scales.py",
       "tests/plugins/memory/test_mem0_capture_drain_crash_route.py",
@@ -3740,6 +3741,7 @@
       "plugins/memory/mem0/readdress.py",
       "plugins/memory/mem0/rerank_guard.py",
       "plugins/memory/mem0/temporal_parse.py",
+      "plugins/memory/mem0/turn_search.py",
       "plugins/memory/mem0/window.py"
     ],
     "why": "Upstream moved plugins/memory/mem0/__init__.py. The fork half (durable capture queue, secret scrub, recall gate, maintenance window) hangs off that file. Audit t_11272f83, id P02.",
@@ -5488,7 +5490,7 @@
       "tests/hermes_cli/test_kanban_draft_flip_gaps.py",
       "tests/hermes_cli/test_kanban_hold_precheck.py",
       "tests/hermes_cli/test_kanban_lifecycle_entries.py",
-      "tests/hermes_cli/test_kanban_negative_handoff.py",
+      "tests/hermes_cli/test_kanban_routed_artifacts.py",
       "tests/hermes_cli/test_kanban_operator_read_line.py",
       "tests/hermes_cli/test_kanban_reopen_review_provenance.py",
       "tests/hermes_cli/test_kanban_review_hold.py",
@@ -5518,7 +5520,6 @@
       "hermes_cli/kanban_human_ask.py",
       "hermes_cli/kanban_lifecycle_guards.py",
       "hermes_cli/kanban_lifecycle_repair.py",
-      "hermes_cli/kanban_negative_handoff.py",
       "hermes_cli/kanban_negative_result.py",
       "hermes_cli/kanban_operator_read.py",
       "hermes_cli/kanban_parser.py",
@@ -7518,11 +7519,11 @@
     ]
   },
   {
-    "feature": "Core tool bundle carries the fork's tools: skill_search, kanban_attachment_read, mem0_remember, session_model, browser_lease_release",
+    "feature": "Core tool bundle carries the fork's tools: skill_search, kanban_attachment_read, memory_remember, session_model, browser_lease_release",
     "tests": [
       "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[skill_search]",
       "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[kanban_attachment_read]",
-      "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[mem0_remember]",
+      "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[memory_remember]",
       "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[session_model]",
       "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[browser_lease_release]",
       "tests/fork_canaries/test_fork_canary_core_bundle.py::test_every_full_platform_bundle_resolves_every_fork_name",
@@ -9407,5 +9408,50 @@
       "gateway"
     ],
     "proposed_canary": "tests/fork_canaries/test_fork_canary_owner_inbox_note.py (RED-proven t_ba3a77a3: each of the 8 calls removed alone fails at least one case)"
+  },
+  {
+    "feature": "discord_admin archive_thread(channel_id, delay_s): the gateway archives a thread once no turn runs in it, reads it back, and pages #alerts on failure",
+    "tests": [
+      "tests/gateway/test_thread_archive.py"
+    ],
+    "paths": [
+      "gateway/thread_archive.py",
+      "gateway/run_startup.py",
+      "gateway/run_startup_*.py",
+      "gateway/run_watchers.py",
+      "gateway/run_watchers_*.py",
+      "tools/discord_tool.py"
+    ],
+    "why": "Ace 2026-12-27 (Discord 1586777015628079146): a chat must be able to close its own thread. A message reopens an archived thread, so the turn itself cannot do it, and agent sessions may not read the bot token. On a parity merge keep the action row in discord_tool and _thread_archive_watcher in _POST_RECONNECT_WATCHERS. Card t_ca7c591a.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ],
+    "proposed_canary": "tests/gateway/test_thread_archive.py"
+  },
+  {
+    "feature": "hermes_tools_mcp_server --kanban-only <harness>: the board alone, for a person's own session in Claude Code, Codex, agy, Grok, OpenCode or Pi (kanban.external_sessions)",
+    "tests": [
+      "tests/tools/test_kanban_external_session.py"
+    ],
+    "paths": [
+      "agent/transports/hermes_tools_mcp_server.py",
+      "tools/kanban_external_session.py",
+      "tools/kanban_tools.py",
+      "tools/kanban_tools_*.py",
+      "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py",
+      "apps/docs/content/en/user-guide/features/kanban-other-harnesses.md"
+    ],
+    "why": "Ace 2026-12-27 (Discord 1586717107431800963): try the software factory study's proposal 3. Upstream owns the server file, and a merge that takes it drops the flag; the config entries people installed would then serve the browser and web tools as well. A trial: remove it if no card is created or closed this way in the first month after the entries are installed. Card t_4e93b6c8.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "kanban"
+    ],
+    "proposed_canary": "tests/tools/test_kanban_external_session.py"
   }
 ]

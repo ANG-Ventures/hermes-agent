@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 import logging
 import os
 import shutil
@@ -22,7 +23,10 @@ import time
 import uuid
 from cron.env_settings import cron_env_setting
 from cron.jobs import _ensure_cron_dir
+from cron import run_outcome
 from cron import script_outcome_records as _outcome_records
+from cron.run_outcome import RunOutcome
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
@@ -544,6 +548,16 @@ def _job_for_text(job_id: Optional[str]) -> Optional[dict]:
         return None
 
 
+def _refire_allowed(job_id: Optional[str]) -> bool:
+    """Whether cron will accept the one re-fire of this run. ``mark_job_run`` has yet to count the run,
+    and never counts a manual one (``cron/extra_fire.py``)."""
+    from cron import extra_fire
+    from cron.jobs import restart_refire_refusal
+
+    job = _job_for_text(job_id)
+    return job is not None and restart_refire_refusal(job, run_counted=extra_fire.is_extra(job)) is None
+
+
 def drain_kill_followup(job: Optional[dict], *, refire: bool) -> str:
     """One sentence for a drain-killed run: whether and when the job runs again (t_fa0b5cff)."""
     if refire:
@@ -782,15 +796,44 @@ def _record_kanban_comment_receipt(
     return ok
 
 
+def _ok_and_text(runner: Callable[..., RunOutcome]) -> Callable[..., tuple[bool, str]]:
+    """The runner's callers get ``(ok, text)``; ``on_outcome`` receives the typed outcome beside it."""
+    @functools.wraps(runner)
+    def run(
+        *args, on_outcome: Optional[Callable[[RunOutcome], None]] = None, **kwargs,
+    ) -> tuple[bool, str]:
+        outcome = runner(*args, **kwargs)
+        if on_outcome is not None:
+            on_outcome(outcome)
+        return outcome.kind == "ok", run_outcome.sentence(outcome)
+    return run
+
+
+def _not_started(text: str) -> RunOutcome:
+    return RunOutcome("not_started", detail=text)
+
+
+def _cancelled(cancel_event: _CancelEventLike, execution_id: Optional[str]) -> RunOutcome:
+    """An operator's cancel, or a run stopped because its fire claim is gone. The marker is read too:
+    removing a job drops its claim as well, and that event can be seen first, without a reason."""
+    from cron.cancellation import cancel_reason, cancel_requested
+
+    text = f"Script cancelled: {cancel_reason(cancel_event)}"
+    if getattr(cancel_event, "reason", None) or cancel_requested(execution_id or ""):
+        return RunOutcome("cancelled", detail=text)
+    return RunOutcome("cut_off", cut_by="owner_lost", detail=text)
+
+
+@_ok_and_text
 def _run_job_script(
     script_path: str, workdir: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, interpreter: Optional[str] = None,
     *, timeout_seconds: Optional[int] = None, job_name: Optional[str] = None,
     job_id: Optional[str] = None, execution_id: Optional[str] = None,
-    job_env: Optional[dict] = None, kanban_comment_receipt: bool = False,
-) -> tuple[bool, str]:
-    """Execute a cron job's script and return ``(success, output)``; on failure *output* is the
-    error message for the LLM to report. Env goes through ``build_subprocess_env`` (SECURITY.md
+    job_env: Optional[dict] = None, kanban_comment_receipt: bool = False, findings_rc: Any = None,
+) -> RunOutcome:
+    """Execute a cron job's script. Callers get ``(success, output)`` (``_ok_and_text``); on failure
+    *output* is the error message for the LLM to report. Env goes through ``build_subprocess_env`` (SECURITY.md
     §2.3). ``workdir`` sets the subprocess cwd only; the Python process cwd is NEVER mutated (an
     ``os.chdir()`` would leak into concurrent gateway sessions).
 
@@ -807,18 +850,19 @@ def _run_job_script(
     (cron/job_env.py); an invalid one fails the run instead of being dropped.
     kanban_comment_receipt: the job's ``kanban_comment_receipt: true`` opt-in; with an
     execution_id, the spawned child is recorded on the attempt so its Kanban comments carry a
-    scheduler receipt (``_record_kanban_comment_receipt``).
+    scheduler receipt (``_record_kanban_comment_receipt``). findings_rc: the exit codes a no_agent
+    job declares as findings; they only grade the outcome.
     """
     from tools.context import host_feature_refusal
     if refusal := host_feature_refusal("cron_scripts", "A cron script"):
-        return False, refusal
+        return _not_started(refusal)
     path, err = _resolve_script_path(script_path)
     if path is None:
-        return False, err or "invalid script path"
+        return _not_started(err or "invalid script path")
     from cron.job_env import job_env_error
     env_err = job_env_error(job_env)
     if env_err:
-        return False, env_err
+        return _not_started(env_err)
     # Refuse to START new script work once the gateway has begun draining: the ticker could
     # otherwise dispatch a fresh long-running script a second before SIGTERM and hand the drain
     # brand-new work to wait out (fork #1307).
@@ -826,7 +870,7 @@ def _run_job_script(
         # Not a job failure: the run body records it as a skip (cron/scheduler_shutdown_skip.py).
         from cron.scheduler_shutdown_skip import note_shutdown_refused
         note_shutdown_refused(job_id)
-        return False, (
+        return _not_started(
             f"Skipped: cron scheduler is shutting down (not starting {path.name})"
         )
     # The global cap is the hard ceiling; a per-job ceiling may only LOWER it (a 15-min job
@@ -844,7 +888,7 @@ def _run_job_script(
     try:
         argv, env_overlay, err = _script_argv(path, interpreter)
         if argv is None:
-            return False, err or "invalid script command"
+            return _not_started(err or "invalid script command")
         if execution_id and job_id:
             outcome_record = _outcome_records.begin(job_id, execution_id)
             if outcome_record is not None:
@@ -945,8 +989,7 @@ def _run_job_script(
                 if cancel_event is not None and cancel_event.is_set():
                     _terminate_cron_script_tree(proc)
                     _drain_script_pipes(proc)
-                    from cron.cancellation import cancel_reason
-                    return False, f"Script cancelled: {cancel_reason(cancel_event)}"
+                    return _cancelled(cancel_event, execution_id)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     # Elapsed at the deadline, not after the kill: tree-kill (worker-spare board
@@ -965,7 +1008,8 @@ def _run_job_script(
                         job_name or path.name, timed_out_after,
                         script_timeout, path.name,
                     )
-                    return False, f"Script timed out after {script_timeout}s: {path}"
+                    return RunOutcome(
+                        "timed_out", detail=f"Script timed out after {script_timeout}s: {path}")
                 try:
                     stdout_raw, stderr_raw = proc.communicate(timeout=min(0.1, remaining))
                     break
@@ -1002,36 +1046,28 @@ def _run_job_script(
             # that outlives the kill only DEFERS the re-fire (script_runner_rearm gated rows).
             with _sched._script_procs_lock:
                 _withheld = _skew_key in _sched._refire_spent_withheld_job_ids
-            parts = [f"Script interrupted by the cron script runner's code-skew drain "
-                     f"(exit {proc.returncode}). "
-                     + drain_kill_followup(_job_for_text(job_id), refire=not _withheld)]
-            if stderr:
-                parts.append(f"stderr:\n{stderr}")
-            return False, "\n".join(parts)
-        if proc.returncode != 0:
-            parts = [f"Script exited with code {proc.returncode}"]
-            if (
-                job_id
-                and _sched.is_shutting_down()
-                and _sched._is_shutdown_kill_returncode(proc.returncode)
-            ):
-                # Killed by the gateway shutdown drain (or its backstop), not a script failure:
-                # flag it so run_one_job re-queues one fire (fork #462/#1429).
-                _killed_key = _sched._inflight_key(str(job_id))
-                with _sched._script_procs_lock:
-                    if _killed_key not in _sched._refire_withheld_job_ids:
-                        _sched._restart_killed_job_ids.add(_killed_key)
-                parts.append(
-                    "Killed by gateway shutdown mid-run; eligible for one "
-                    "re-fire after restart.")
-            if stderr:
-                parts.append(f"stderr:\n{stderr}")
-            if stdout:
-                parts.append(f"stdout:\n{stdout}")
-            return False, "\n".join(parts)
-        return True, stdout
+            return RunOutcome(
+                "cut_off", proc.returncode, "code_skew", not _withheld and _refire_allowed(job_id), stdout, stderr,
+                drain_kill_followup(_job_for_text(job_id), refire=not _withheld))
+        outcome = run_outcome.from_exit(proc.returncode, stdout, stderr, findings_rc=findings_rc)
+        if (
+            job_id
+            and _sched.is_shutting_down()
+            and _sched._is_shutdown_kill_returncode(proc.returncode)
+        ):
+            # Killed by the gateway shutdown drain (or its backstop), not a script failure:
+            # flag it so run_one_job re-queues one fire (fork #462/#1429).
+            _killed_key = _sched._inflight_key(str(job_id))
+            with _sched._script_procs_lock:
+                _refire = _killed_key not in _sched._refire_withheld_job_ids
+                if _refire:
+                    _sched._restart_killed_job_ids.add(_killed_key)
+            return replace(
+                outcome, kind="cut_off", cut_by="shutdown", refire=_refire and _refire_allowed(job_id))
+        return outcome
     except Exception as exc:
-        return False, f"Script execution failed: {exc}"
+        return RunOutcome("not_started" if proc is None else "failed",
+                          detail=f"Script execution failed: {exc}")
     finally:
         # A script that never started leaves no evidence worth keeping. Once it ran, the record
         # stays until the caller durably records the run (finish_execution discards it), so a
@@ -1065,8 +1101,11 @@ def _run_job_script_with_claim_heartbeat(
 
     # no_agent only: the script IS the job. A pre-run script feeds an agent that dies with the
     # process, so its exit status is not the job's outcome.
-    if job.get("no_agent") and job.get("execution_id"):
-        script_kwargs = {**script_kwargs, "execution_id": str(job["execution_id"])}
+    if job.get("no_agent"):
+        script_kwargs = {
+            **script_kwargs, "on_outcome": run_outcome.note, "findings_rc": job.get("findings_rc")}
+        if job.get("execution_id"):
+            script_kwargs["execution_id"] = str(job["execution_id"])
 
     def run() -> tuple[bool, str]:
         return _run_job_script(script_path, workdir=workdir, cancel_event=cancel_event,

@@ -9,6 +9,8 @@ RC-11).
 from __future__ import annotations
 
 import argparse
+import json
+import re
 import time
 from pathlib import Path
 
@@ -18,7 +20,10 @@ from hermes_cli import kanban
 from hermes_cli import kanban_board_select as kbsel
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_board_registry as reg
+from hermes_cli import kanban_db_boards
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_dispatch as kbd
+from gateway.kanban_gate_tick import running_split
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
@@ -238,13 +243,332 @@ def test_board_of_task_ambiguous_on_two_live_boards(home):
         kb.board_of_task(tid)
 
 
-def test_board_of_task_ambiguous_live_plus_archived_marks_the_archived(home):
+def test_board_of_task_skips_an_archived_board(home):
     kb.create_board("alpha")
     kb.create_board("old")
     tid = _card("alpha")
     _copy_card(tid, "alpha", "old")
+    only_old = _card("old")
     kb.write_board_metadata("old", archived=True)
-    with pytest.raises(kb.KanbanCardAmbiguous, match=r"old \(archived\)"):
+    assert kb.board_of_task(tid) == "alpha"
+    with pytest.raises(kb.KanbanCardNotFound, match="skipped 1 archived"):
+        kb.board_of_task(only_old)
+
+
+def _tombstone_with_empty_db(slug: str) -> Path:
+    """``boards rm`` leaves the tombstone; a bare ``sqlite3 <path>`` open then leaves a 0-byte file."""
+    kb.create_board(slug)
+    kb.remove_board(slug)
+    db = kb.board_dir(slug) / "kanban.db"
+    assert [p.name for p in db.parent.iterdir()] == ["board.json"]
+    db.touch()
+    return db
+
+
+def test_show_without_board_answers_beside_an_archived_leftover(home):
+    """2026-12-27: 14 such files made every verb without ``--board`` fail (t_5104273e)."""
+    kb.create_board("alpha")
+    tid = _card("alpha", title="the live card")
+    db = _tombstone_with_empty_db("old")
+    assert "the live card" in kanban.run_slash(f"show {tid}")
+    assert db.stat().st_size == 0
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o000])
+def test_zero_byte_db_of_a_live_board_refuses(home, mode):
+    """A live board's empty DB is a lost DB: its cards may be in a backup, so no verb may act as if it had none."""
+    from hermes_cli import kanban_records
+
+    kb.init_db()
+    kb.create_board("alpha")
+    tid = _card("alpha")
+    kb.create_board("lost")
+    db = kb.board_dir("lost") / "kanban.db"
+    db.unlink()
+    db.touch()
+    db.chmod(mode)
+    for card in (tid, "t_deadbeef"):
+        with pytest.raises(kb.KanbanBoardUnreadable, match="board lost is unreadable"):
+            kb.board_of_task(card)
+    assert "board lost is unreadable" in kanban.run_slash(f"comment {tid} hello")
+    with kbc.connect_closing(board="alpha") as conn:
+        assert kb.list_comments(conn, tid) == []
+    with pytest.raises(kanban_records.RecordsUnreadable, match="lost"):
+        kanban_records.read_everywhere(dict, "tasks", "", ())
+
+
+def test_records_skip_an_archived_leftover_but_not_an_empty_pin(home, monkeypatch, tmp_path):
+    from hermes_cli import kanban_records
+
+    kb.create_board("alpha")
+    _tombstone_with_empty_db("old")
+    assert "old" not in dict(kanban_records._layout())
+    pin = tmp_path / "pinned.db"
+    pin.touch()
+    _pin(monkeypatch, pin)
+    assert dict(kanban_records._layout())[kb.PINNED_SLUG] == pin
+
+
+# --- the archived flag has one reader, and it takes only true and false (t_c4c0bbbf) ------------
+
+BAD_FLAGS = ["false", "true", 0, 1, None, []]
+
+
+def _set_flag(slug: str, value) -> None:
+    path = kb.board_metadata_path(slug)
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "archived": value}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("value", BAD_FLAGS)
+def test_archived_flag_that_is_not_a_bool_refuses_at_every_reader(home, monkeypatch, value):
+    """Mutation: ``bool(...)`` back at any one of these readers -> it answers instead of refusing."""
+    from hermes_cli import kanban_records
+
+    kb.init_db()
+    kb.create_board("alpha")
+    tid = _card("alpha")
+    kb.create_board("odd")
+    _set_flag("odd", value)
+    refusal = r"board odd is unreadable .*\"archived\": " + re.escape(json.dumps(value))
+
+    with pytest.raises(kb.KanbanBoardUnreadable, match=refusal):
+        kb.board_of_task(tid)
+    with pytest.raises(kanban_records.RecordsUnreadable, match=refusal):
+        kanban_records.read_everywhere(dict, "tasks", "", ())
+    for include_archived in (True, False):
+        with pytest.raises(kb.KanbanBoardUnreadable, match=refusal):
+            kb.list_boards(include_archived=include_archived)
+
+    db = kb.board_dir("odd") / "kanban.db"
+    db.unlink()
+    with pytest.raises(kb.KanbanBoardUnreadable, match=refusal):
+        kbc.connect(board="odd")
+    with pytest.raises(kb.KanbanBoardUnreadable, match=refusal):
+        kb.remove_board("odd")
+    with kb.scoped_current_board("odd"), pytest.raises(kb.KanbanBoardUnreadable, match=refusal):
+        kbc.connect()  # the board named by the context, not by an argument
+    assert not db.exists()
+
+
+def test_missing_archived_flag_is_not_archived(home):
+    kb.create_board("alpha")
+    tid = _card("alpha")
+    path = kb.board_metadata_path("alpha")
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    del meta["archived"]
+    path.write_text(json.dumps(meta), encoding="utf-8")
+    assert kb.board_of_task(tid) == "alpha"
+    assert "alpha" in [b["slug"] for b in kb.list_boards(include_archived=False)]
+    kbc.connect(board="alpha").close()
+
+
+def test_card_on_a_second_board_with_a_string_flag_writes_nothing(home):
+    """``"false"`` was read as archived: that populated board was skipped and the comment landed on the other."""
+    kb.create_board("alpha")
+    kb.create_board("odd")
+    tid = _card("alpha")
+    _copy_card(tid, "alpha", "odd")
+    _set_flag("odd", "false")
+    before = kb.board_metadata_path("odd").read_bytes()
+    assert "board odd is unreadable" in kanban.run_slash(f"comment {tid} hello")
+    for board in ("alpha", "odd"):
+        with kbc.connect_closing(board=board) as conn:
+            assert kb.list_comments(conn, tid) == []
+    assert kb.board_metadata_path("odd").read_bytes() == before
+
+
+def test_boards_list_names_the_bad_flag(home, capsys):
+    kb.create_board("odd")
+    _set_flag("odd", "false")
+    for argv in (["boards", "list"], ["boards", "list", "--all"]):
+        assert _boards_argv(argv) == 2
+        assert 'board odd is unreadable (its board.json has "archived": "false")' in capsys.readouterr().err
+
+
+def test_a_bad_flag_costs_a_sweep_only_its_own_board(home, monkeypatch, caplog):
+    """Mutation: a sweep back on the strict ``list_boards`` -> it works on ``default`` alone, or raises."""
+    from gateway import dead_home_wake, kanban_gate_tick, kanban_watchers_common
+    from hermes_cli import kanban_board_anchor
+
+    monkeypatch.setattr(kanban_db_boards, "_BAD_ARCHIVED_LOGGED", set())
+    kb.init_db()
+    for slug in ("alpha", "odd", "zeta"):
+        kb.create_board(slug)
+    _set_flag("odd", "false")
+    live = ["default", "alpha", "zeta"]
+    with caplog.at_level("ERROR", logger=kb._log.name):
+        assert [b["slug"] for b in kb.sweep_boards()] == live
+        assert [b["slug"] for b in kanban_gate_tick.live_boards()] == live
+        assert kanban_watchers_common._board_slugs(kb) == live
+        assert [slug for slug, _ in dead_home_wake.board_stores()] == live
+        assert kb._board_db_path_ignoring_pin("zeta") in kanban_board_anchor.live_board_db_paths()
+    assert len([r for r in caplog.records if "board odd is unreadable" in r.getMessage()]) == 1
+
+
+@pytest.mark.parametrize("value", ["false", 0])
+def test_a_worker_on_a_board_with_a_bad_flag_still_fills_the_host_cap(home, value):
+    """Mutation: drop the refused boards from either count -> the worker on ``odd`` is not seen."""
+    kb.init_db()
+    kb.create_board("odd")
+    with kbc.connect_closing(board="odd") as conn:
+        assert kb.claim_task(conn, _card("odd")) is not None
+    _set_flag("odd", value)
+    assert kbd.count_running_tasks_other_boards() == 1
+    assert running_split(kb.count_running_by_placement(kb.sweep_boards()))[0] == 1
+
+    kb.create_board("bare")    # nothing can run on a board with no DB: it does not make the count unknown
+    (kb.board_dir("bare") / "kanban.db").unlink()
+    _set_flag("bare", value)
+    assert running_split(kb.count_running_by_placement(kb.sweep_boards()))[0] == 1
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("lapsed, alive, held", [(True, False, 0), (True, True, 1), (False, False, 1)])
+def test_a_dead_worker_on_a_refused_board_frees_its_host_slot(home, monkeypatch, lapsed, alive, held, remote):
+    """No tick reclaims on a board with a bad flag. Mutation: count every running row there -> one dead worker blocks
+    the healthy boards until the flag is repaired; skip by lease alone -> a live worker past its lease is missed."""
+    kb.init_db()
+    kb.create_board("odd")
+    with kbc.connect_closing(board="odd") as conn:
+        tid = _card("odd")
+        assert kb.claim_task(conn, tid) is not None
+        conn.execute("UPDATE tasks SET worker_pid = 4242, claim_expires = ? WHERE id = ?",
+                     (int(time.time()) + (-60 if lapsed else 600), tid))
+        if remote:
+            conn.execute("UPDATE task_runs SET host = 'pool-1' WHERE task_id = ?", (tid,))
+        conn.commit()
+    monkeypatch.setattr(kb, "_recorded_worker_alive", lambda *a, **k: alive)
+    _set_flag("odd", 0)
+    assert kbd.count_running_tasks_other_boards() == held
+    split = running_split(kb.count_running_by_placement(kb.sweep_boards()))
+    assert split == ((0, {"pool-1": 1} if held else {}) if remote else (held, {}))
+
+    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda name: True)
+    spawned: list[str] = []
+    tid = _card("default")
+    with kbc.connect_closing() as conn:
+        kbd.dispatch_once(conn, spawn_fn=lambda t, *a, **k: spawned.append(t.id) or 4243, max_in_progress=1)
+    assert spawned == ([] if held else [tid])
+
+
+def test_counting_never_initializes_the_lost_db_of_a_board_with_a_bad_flag(home):
+    """Mutation: either count opens ``odd`` writable -> its zero-byte DB becomes a valid empty board, and once the
+    flag is repaired a lookup no longer says the DB is lost."""
+    tid = _card("default")
+    kb.create_board("odd")
+    db = kb.board_dir("odd") / "kanban.db"
+    db.write_bytes(b"")
+    kb._INITIALIZED_PATHS.clear()
+    _set_flag("odd", "false")
+    kbd.count_running_tasks_other_boards()
+    assert db.stat().st_size == 0
+    kb.count_running_by_placement(kb.sweep_boards())
+    assert db.stat().st_size == 0
+    _set_flag("odd", False)
+    with pytest.raises(kb.KanbanBoardUnreadable, match="odd"):
+        kb.board_of_task(tid)
+
+
+@pytest.mark.parametrize("worker_board", ["default", "odd"])
+def test_a_bad_flag_does_not_hide_a_worker_from_the_identity_scan(home, worker_board):
+    """Mutation: the strict ``list_boards`` back in ``_worker_rows`` -> ``({}, False)``; ``refused_boards`` dropped
+    there -> the worker on ``odd`` is missed while the scan says it is complete."""
+    from hermes_cli.kanban_identity import _worker_rows
+
+    kb.init_db()
+    kb.create_board("odd")
+    with kbc.connect_closing(board=worker_board) as conn:
+        conn.execute("INSERT INTO task_runs (task_id, profile, status, worker_pid, worker_started_at, started_at) "
+                     "VALUES ('t_x', 'daedalus', 'running', 4242, 'boot|1', 1)")
+        conn.commit()
+    _set_flag("odd", "false")
+    assert _worker_rows([4242]) == ({4242: [("daedalus", "boot|1")]}, True)
+
+
+def test_the_flag_is_not_read_on_the_default_board(home):
+    """``default`` cannot be archived: ``true`` there never hid it, so a bad value does not stop every lookup."""
+    kb.init_db()
+    tid = _card("default")
+    kb.write_board_metadata("default", name="d")
+    for value in (True, "false"):
+        _set_flag("default", value)
+        assert kb.board_of_task(tid) == "default"
+        assert [b["slug"] for b in kb.list_boards(include_archived=False)] == ["default"]
+
+
+# --- both lookups search the same boards --------------------------------------------------------
+
+@pytest.mark.parametrize("damage", ["garbage", "truncated", "empty", "none"])
+def test_neither_lookup_opens_an_archived_board(home, damage):
+    from hermes_cli import kanban_records
+
+    kb.init_db()
+    kb.create_board("alpha")
+    tid = _card("alpha")
+    kb.create_board("old")
+    only_old = _card("old")
+    db = kb.board_dir("old") / "kanban.db"
+    if damage != "none":
+        data = db.read_bytes()
+        for sidecar in db.parent.glob("kanban.db-*"):
+            sidecar.unlink()
+        db.write_bytes({"garbage": b"not a sqlite file" * 64, "truncated": data[:5000], "empty": b""}[damage])
+
+    # Live, the damaged board stops both.
+    if damage != "none":
+        with pytest.raises(kb.KanbanBoardUnreadable, match="board old is unreadable"):
+            kb.board_of_task(tid)
+        with pytest.raises(kanban_records.RecordsUnreadable, match="old"):
+            kanban_records.read_everywhere(dict, "tasks", "", ())
+
+    kb.write_board_metadata("old", archived=True)
+    assert kb.board_of_task(tid) == "alpha"
+    rows = kanban_records.read_everywhere(dict, "tasks", "", ())
+    assert [(r["id"], r["board"]) for r in rows] == [(tid, "alpha")]
+    with pytest.raises(kb.KanbanCardNotFound):
+        kb.board_of_task(only_old)
+
+
+def test_records_still_read_the_archived_board_a_pin_names(home, monkeypatch):
+    from hermes_cli import kanban_records
+
+    kb.init_db()
+    kb.create_board("old")
+    tid = _card("old")
+    kb.write_board_metadata("old", archived=True)
+    _pin(monkeypatch, kb.board_dir("old") / "kanban.db")
+    assert [r["id"] for r in kanban_records.read_everywhere(dict, "tasks", "", ())] == [tid]
+    _set_flag("old", "false")  # the pin keeps an archived board, not an unreadable flag
+    with pytest.raises(kanban_records.RecordsUnreadable, match='board old is unreadable .*"archived": "false"'):
+        kanban_records.read_everywhere(dict, "tasks", "", ())
+
+
+def test_empty_db_without_board_json_is_a_leftover_not_a_lost_board(home, monkeypatch, caplog):
+    """Same dir as ``_dir_holds_board`` calls a stub: ignored with one warning. With cards in it, or for the
+    default board, it is searched as before."""
+    from hermes_cli import kanban_records
+
+    monkeypatch.setattr(kb, "_PHANTOM_BOARD_WARNED", set())
+    kb.init_db()
+    kb.create_board("alpha")
+    tid = _card("alpha", title="the live card")
+    ghost = kb.boards_root() / "ghost"
+    ghost.mkdir()
+    (ghost / "kanban.db").touch()
+    with caplog.at_level("WARNING", logger=kb._log.name):
+        assert "the live card" in kanban.run_slash(f"show {tid}")
+        assert kb.board_of_task(tid) == "alpha"
+        assert [r["id"] for r in kanban_records.read_everywhere(dict, "tasks", "", ())] == [tid]
+    assert len([r for r in caplog.records if str(ghost) in r.getMessage()]) == 1
+    with pytest.raises(kb.KanbanCardNotFound, match=re.escape(f"ignored {ghost}: empty kanban.db, no board.json")):
+        kb.board_of_task("t_deadbeef")
+
+    kb.board_metadata_path("alpha").unlink()  # its cards are still there: a real board
+    assert kb.board_of_task(tid) == "alpha"
+    default_db = home / "kanban.db"
+    default_db.unlink()
+    default_db.touch()
+    with pytest.raises(kb.KanbanBoardUnreadable, match="board default is unreadable"):
         kb.board_of_task(tid)
 
 

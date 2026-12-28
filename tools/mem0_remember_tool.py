@@ -1,4 +1,4 @@
-"""mem0_remember: the background-review reviewer's long-term-memory write (opt-in).
+"""memory_remember: the background-review reviewer's long-term-memory write (opt-in).
 
 Gated by ``memory.background_review_mem0_write`` (default off) AND a configured mem0 provider.
 When both hold, the tool is RESIDENT in the parent's tools[] (``_HERMES_CORE_TOOLS``), so the
@@ -7,7 +7,7 @@ it; ``agent/background_review.py`` admits it to the fork's dispatch whitelist. A
 whitelisted but absent from tools[] is invisible to the model; that was the 2026-06 bug where this
 path was dark from merge until it was reverted.
 
-Foreground turns get a refusal pointing at ``mem0_conclude``: this is the reviewer's surface.
+Foreground turns get a refusal pointing at ``memory_conclude``: this is the reviewer's surface.
 The write itself (dedup/supersede ladder + ledger) lives in the mem0 plugin
 (``Mem0MemoryProvider.remember``) and runs through a manager-free provider, because the review fork
 is built with ``skip_memory=True`` and has no memory manager.
@@ -24,10 +24,10 @@ logger = logging.getLogger(__name__)
 CONFIG_KEY = "background_review_mem0_write"
 
 REMEMBER_SCHEMA = {
-    "name": "mem0_remember",
+    "name": "memory_remember",
     "description": (
         "Background review only. Store ONE durable fact about the user or their stable environment "
-        "in long-term memory (mem0), verbatim. Durable = a preference, a standing decision or "
+        "in the fleet memory store, which returns it word for word. Durable = a preference, a standing decision or "
         "correction, an account/device/service pointer (never the secret), topology, a long-lived "
         "plan or constraint, still true next week. Never save work-narration, status, PR/commit "
         "numbers, speculation, one-off requests or transient events. One fact per call, as a "
@@ -103,13 +103,13 @@ def mem0_remember_tool(fact: str, supersedes: str = "") -> str:
     from tools.skill_provenance import is_background_review
 
     if not is_background_review():
-        return tool_error("mem0_remember is the background reviewer's tool; use mem0_conclude in a live turn.")
+        return tool_error("memory_remember is the background reviewer's tool; use memory_conclude in a live turn.")
     if not (fact or "").strip():
         return tool_error("Missing required parameter: fact")
     if not _knob_on():
-        return tool_error(f"mem0_remember is off (memory.{CONFIG_KEY} is false).")
+        return tool_error(f"memory_remember is off (memory.{CONFIG_KEY} is false).")
     if not _mem0_selected():
-        return tool_error("mem0_remember is off (memory.provider is not mem0).")
+        return tool_error("memory_remember is off (memory.provider is not mem0).")
     try:
         provider = _get_provider()
     except Exception as e:
@@ -118,7 +118,7 @@ def mem0_remember_tool(fact: str, supersedes: str = "") -> str:
 
 
 registry.register(
-    name="mem0_remember",
+    name="memory_remember",
     # "memory", not a toolset of its own: a saved platform_toolsets list (every gateway platform)
     # resolves to toolset KEYS, and no list ever carried "memory_write", so the tool was never in
     # tools[] outside the hermes-cli composite. Riding "memory" also keeps disabling memory the

@@ -31,10 +31,12 @@ copy/move/rename/open-for-write of either half outside this module and the store
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import logging
 import os
 import shutil
+import sqlite3
 import stat
 import tempfile
 from pathlib import Path
@@ -46,6 +48,7 @@ logger = logging.getLogger(__name__)
 
 JOBS_NAME = "jobs.json"
 DB_NAME = _rs.DB_NAME
+RETIRED_NAME = _rs.RETIRED_NAME
 CRON_DIR = "cron"
 JOBS_REL = f"{CRON_DIR}/{JOBS_NAME}"
 DB_REL = f"{CRON_DIR}/{DB_NAME}"
@@ -54,6 +57,10 @@ _DB_SIDECARS = ("-wal", "-shm", "-journal")
 # Keys of a jobs.json payload that describe a specific database (pending generation id, mirror
 # seq/epoch). A json-only restore drops them: the database they describe is not restored with it.
 _DB_BOUND_KEYS = ("runtime_gen", _rs.MIRROR_SEQ_KEY, _rs.MIRROR_EPOCH_KEY)
+
+
+_KEPT_HINT = ("clear those retirements (cron.jobs.clear_retired_job), or discard them for good with `hermes "
+              "cron runtime-export --to-json --retire --drop-orphans`")
 
 
 class PairRefused(ValueError):
@@ -78,13 +85,15 @@ def pair_home(parts: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
 
 
 @contextlib.contextmanager
-def lock(home: Path) -> Iterator[None]:
+def lock(home: Path, *, read_only: bool = False) -> Iterator[None]:
     """Hold *home*'s cron jobs lock (cross-process flock + in-process RLock), routed to *home*'s
     store. Refuses (``CronLockDegraded``, nothing done) when the cross-process lock could not be
-    taken (ruling R4): the holder may be mid-write across the two files."""
-    from cron.jobs import CronLockDegraded, _jobs_lock, _write_refused_by_r4, use_cron_store
+    taken (ruling R4): the holder may be mid-write across the two files. *read_only* (a capture):
+    leaving the section does not flush *home*'s mirror, so a copy writes nothing into its source."""
+    from cron.jobs import CronLockDegraded, _jobs_lock, _no_mirror_flush, _write_refused_by_r4, use_cron_store
 
-    with use_cron_store(home), _jobs_lock():
+    quiet = _no_mirror_flush() if read_only else contextlib.nullcontext()
+    with use_cron_store(home), quiet, _jobs_lock():
         if _write_refused_by_r4():
             raise CronLockDegraded(
                 f"the cron jobs lock is degraded (another process holds "
@@ -179,7 +188,7 @@ def capture(home: Path, dest: Path, *, fold: bool = False,
     live = home / CRON_DIR
     if dest.is_dir():
         _discard(dest)  # a staging dir: never leave a pair member from another moment in it
-    with lock(home):
+    with lock(home, read_only=True):
         read_from = _dir_identity(live)
         jobs_src, db_src = live / JOBS_NAME, live / DB_NAME
         # The backup walkers never follow a link; the pair path must not reopen one (Prism
@@ -206,7 +215,12 @@ def capture(home: Path, dest: Path, *, fold: bool = False,
     if identity is not None:
         identity.append(read_from)
     if fold and DB_NAME in written:
-        if not _rs.fold_staged_copy(dest):
+        try:
+            folded = _rs.fold_staged_copy(dest)
+        except _rs.RetiredJobsNotPortable as exc:
+            _discard(dest)
+            raise PairRefused(f"{db_src}: {exc}; nothing captured: {_KEPT_HINT}") from exc
+        if not folded:
             _discard(dest)
             raise PairRefused(f"{db_src} cannot be folded in full into {jobs_src} (a row with "
                               "no definition, or an unreadable row); the database would ship "
@@ -223,7 +237,7 @@ def capture_definitions(home: Path, dest: Path) -> bool:
     home, dest = Path(home), Path(dest)
     if dest.is_dir():
         _discard(dest)
-    with lock(home):
+    with lock(home, read_only=True):
         jobs_src = home / CRON_DIR / JOBS_NAME
         if not _regular_member(jobs_src):
             return False
@@ -319,6 +333,63 @@ def _discard(dest: Path) -> None:
 
 # --- restore -------------------------------------------------------------------------------
 
+def _stage_restore(cj, db_src: Path, rollback: Path, data, history):
+    kept = _rs.retirement_rows(rollback, cj._file_runtime_gen()) if rollback.exists() else {}
+    if not any(kept.values()) and not history:
+        return db_src, None
+    cleanup = None
+    stage = rollback.parent / "incoming"
+    stage.mkdir()
+    if not _copy_db(db_src, stage / DB_NAME):
+        raise PairRefused(f"could not stage {db_src}")
+    try:
+        with _rs.transaction(stage) as conn:
+            # A pending replacement in the backup must not clear a newer retirement.
+            gen = data.get("runtime_gen") if isinstance(data, dict) else None
+            for pending in dict.fromkeys([*_rs.published_gens(conn), gen if isinstance(gen, str) else None]):
+                if pending and pending in _rs.pending_gens(conn):
+                    _rs.apply_pending(conn, pending)
+            if cj._destructive_ok():
+                if any(kept.values()):
+                    _rs.put_retirement_rows(conn, kept)
+                # Bridge the interval between DB replacement and file publication. Only the
+                # new file commits removal of these temporary rows, never a snapshot row.
+                missing = {jid: row for jid, row in history.items() if _rs.read_row(conn, jid) is None}
+                if missing:
+                    cleanup = os.urandom(16).hex()
+                    _rs.upsert_rows(conn, missing)
+                    _rs.stage_pending(conn, cleanup, {}, delete_ids=missing)
+            else:
+                raise PairRefused("lost cron lock staging restore")
+    finally:
+        _rs.release_anchor(stage)
+    return stage / DB_NAME, cleanup
+
+
+def _save_missing_history(cj, live: Path) -> dict:
+    with _rs.reading(live, settle=True, file_gen=cj._file_runtime_gen()) as conn:
+        records = _rs.read_records(conn, isolate=True) if conn else _rs.Records()
+        rows = _rs._rows_of(conn) if conn else {}
+    jobs, _ = _rs.effective_jobs(cj._peek_jobs_unlocked() or [], records)
+    missing = cj._runtime_from_mirror([j for j in jobs if isinstance(j, dict)], rows)
+    if not missing:
+        return {}
+    adopted = cj._adopt_file_runtime(missing, rows)
+    return {str(j["id"]): adopted[str(j["id"])] for j in missing}
+
+
+def _restore_json(cj, jobs_file: Path, data) -> None:
+    gen = os.urandom(16).hex()
+    doc = data if isinstance(data, dict) else {"jobs": data}
+    raw = json.dumps(dict(doc, runtime_gen=gen), indent=2, ensure_ascii=False).encode()
+    with cj._gen_owner_lock(gen):
+        with cj._runtime_txn(lands=False) as conn:
+            _rs.stage_pending(conn, gen, {}, records={"json_restore": True})
+        _publish_jobs(cj, jobs_file, raw)
+        with cj._runtime_txn() as conn:
+            _rs.apply_pending(conn, gen)
+
+
 def restore(src: Path, home: Path, *, db_failed: bool = False,
             root: Optional[Path] = None) -> List[str]:
     """Restore the pair in directory *src* onto *home*'s live store as ONE unit, under the store
@@ -328,7 +399,7 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
     * ``src/runtime_state.db`` present: it replaces the live db (page-level restore, so a live
       connection sees it), rows AND pending generations; ``jobs.json`` then replaces the file.
     * no db in *src* (json-only snapshot or archive): the live rows, pending generations and
-      mirror bookkeeping are cleared, then the file replaces jobs.json; its runtime fields are
+      mirror bookkeeping and non-retired records are cleared once the file lands; its fields are
       adopted on the next load. The file's db-bound keys are dropped (they named another db).
     * no db in *src* because its capture FAILED or was skipped (``db_failed=True``, from the
       snapshot manifest's ``failed_dbs`` / ``oversized_skipped``; Prism 72fe227c70de): that is not
@@ -359,13 +430,18 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
     live = home / CRON_DIR
     with lock(home), cj.use_cron_store(home):
         _refuse_linked_live_store(home)  # again under the lock: nothing swapped in meanwhile
+        if not cj._destructive_ok():
+            raise PairRefused("restore requires the cross-process cron lock")
         live.mkdir(parents=True, exist_ok=True)
         jobs_file, db_file = live / JOBS_NAME, live / DB_NAME
         try:
             with tempfile.TemporaryDirectory(prefix="hermes-cron-pair-") as tmp:
                 rollback = Path(tmp) / DB_NAME
-                had_db = db_file.exists()
-                touches_db = has_db or (had_db and not db_failed)
+                had_db = _regular_member(db_file, "restore")
+                mirror = live / _rs.RUNTIME_MIRROR_NAME
+                invalidate = has_db or not db_failed
+                old_mirror = mirror.read_bytes() if invalidate and _regular_member(mirror, "restore") else None
+                touches_db = has_db or (not db_failed and (had_db or old_mirror is not None))
                 if had_db and touches_db and not _copy_db(db_file, rollback):
                     raise PairRefused(f"could not copy the live {db_file} aside before the "
                                       "restore; nothing restored")
@@ -373,21 +449,41 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                 # interrupt anywhere after the first write puts BOTH back, never the db alone.
                 old_jobs = jobs_file.read_bytes() if _regular_member(jobs_file, "restore") else None
                 try:
+                    if not has_db and touches_db:
+                        # Don't let the new generation displace a retirement the old file committed.
+                        cj._recover_pending_now()
+                    cleanup = None
+                    if old_mirror is not None:
+                        # Before invalidating this cache, preserve history the old store can recover
+                        # only from it. Never import mirror definitions or overwrite a database row.
+                        history = _save_missing_history(cj, live)
+                    else:
+                        history = {}
                     if has_db:
-                        restored_db = (_restore_db(db_src, db_file) if had_db
+                        db_src, cleanup = _stage_restore(cj, db_src, rollback, data, history)
+                        if cleanup:
+                            doc = data if isinstance(data, dict) else {"jobs": data}
+                            raw = json.dumps(dict(doc, runtime_gen=cleanup), indent=2, ensure_ascii=False).encode()
+                    if old_mirror is not None:
+                        mirror.unlink()
+                    if has_db:
+                        restored_db = (_restore_db(db_src, db_file) if had_db or history
                                        else _copy_db(db_src, db_file))
                         if not restored_db:
                             raise PairRefused(f"{db_src} failed its integrity check or could not "
                                               "be restored; live store unchanged")
                     elif touches_db:
+                        _restore_json(cj, jobs_file, data)
+                    if has_db or not touches_db:
+                        _publish_jobs(cj, jobs_file, raw)
+                    if cleanup:
                         with cj._runtime_txn() as conn:
-                            conn.execute("DELETE FROM job_runtime")
-                            conn.execute("DELETE FROM pending_runtime")
-                            conn.execute("DELETE FROM mirror_state")
-                    _publish_jobs(cj, jobs_file, raw)
+                            _rs.apply_pending(conn, cleanup)
                 except BaseException:
                     _roll_back(cj, jobs_file, old_jobs, db_file, rollback if had_db and touches_db
-                               else None, created_db=has_db and not had_db)
+                               else None, created_db=touches_db and not had_db)
+                    if old_mirror is not None and not mirror.exists():
+                        _private_write(mirror, old_mirror)
                     raise
                 if has_db:
                     cj._secure_runtime_db()
@@ -444,9 +540,29 @@ def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path, *,
 
 def remove(home: Path) -> None:
     """Remove *home*'s store, BOTH halves, under its lock (``hermes import --keep-host`` of an archive
-    that carries no cron store). A stray copy beside the db is kept."""
+    that carries no cron store). Keep retirements in an empty store and leave stray copies alone."""
+    from cron import jobs as cj
+
     live = Path(home) / CRON_DIR
-    with lock(home):
+    _refuse_linked_live_store(home)
+    with lock(home), cj.use_cron_store(home):
+        _refuse_linked_live_store(home)
+        if not cj._destructive_ok():
+            raise PairRefused("remove requires the cross-process cron lock")
+        if _regular_member(live / DB_NAME, "remove"):
+            try:
+                # WAL readers can succeed while another writer owns the store.
+                with contextlib.closing(sqlite3.connect(
+                        f"{(live / DB_NAME).resolve().as_uri()}?mode=rw", uri=True, timeout=1)) as check:
+                    check.execute("BEGIN IMMEDIATE")
+                    kept = _rs.retirement_rows(live / DB_NAME, cj._file_runtime_gen())
+            except sqlite3.Error as exc:
+                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB:
+                    raise PairRefused(f"cannot check cron retirements: {exc}") from exc
+            else:
+                if any(kept.values()):
+                    restore_members({JOBS_NAME: lambda: io.BytesIO(b'{"jobs": []}')}, home)
+                    return
         with contextlib.suppress(FileNotFoundError):
             (live / JOBS_NAME).unlink()
         _unlink_created_db(live / DB_NAME)
@@ -454,21 +570,65 @@ def remove(home: Path) -> None:
 
 # --- exports ------------------------------------------------------------------------------
 
+def _refuse_unsettled_retired_file(cron_dir: Path, *, dropped: bool) -> None:
+    """``PairRefused`` when folding the staged store in *cron_dir* changes which jobs run. *dropped*: its
+    ``retired.json`` goes too, so an entry no load has recorded yet would no longer retire a job defined here.
+    Else the file stays without the clears that hold its entries back."""
+    from cron import jobs as cj
+
+    db, records = cron_dir / DB_NAME, _rs.Records()
+    with cj.use_cron_store(cron_dir.parent):
+        if dropped and cj._record_mode() == "0":
+            return  # that mode takes nothing from the file: the job runs
+        if db.is_file() and not db.is_symlink():
+            try:
+                with cj._look() as conn:
+                    records = _rs.read_records(conn, isolate=True)
+            except (sqlite3.Error, RuntimeError):
+                return  # the fold refuses such a database
+        if not dropped:
+            if held := cj._held_back(records):
+                raise PairRefused(f"{RETIRED_NAME} lists job(s) {', '.join(sorted(held))}, which only a clear in "
+                                  f"{DB_NAME} keeps running; take those entries out of {RETIRED_NAME} first")
+            return
+        lost, listed = {e["id"] for e in cj._new_retirements(records)} - records.standing, cj._peek_jobs_unlocked()
+        if listed is not None:  # None: a shape only a load can read (an id-keyed map), so any of them may be defined
+            lost &= {str(j.get("id")) for j in listed if isinstance(j, dict)} | set(records.local)
+        if lost:
+            raise PairRefused(f"{RETIRED_NAME} retires job(s) {', '.join(sorted(lost))}, which are or may be still "
+                              f"defined here; load the store once (`hermes cron list`), then {_KEPT_HINT}")
+
+
 def scrub(staged_root: Path, *, what: str = "export") -> None:
     """Export rule (the secret scrubber skips binaries): every staged ``cron/`` dir with a
     ``runtime_state.db`` is folded into its jobs.json (``PairRefused`` when it cannot be folded in
-    full), then every ``runtime_state.db*`` left anywhere in the tree is removed. Symlinks are
+    full), then every ``runtime_state.db*`` left anywhere in the tree is removed. An export also
+    drops each store's ``retired.json``: a retirement does not follow a job. Symlinks are
     never followed (a link is removed, not its target). Only call on a STAGED copy."""
     staged_root = Path(staged_root)
     for dirpath, dirnames, filenames in os.walk(staged_root, followlinks=False):
         here = Path(dirpath)
+        where = here.relative_to(staged_root)
+        drops = what == "export" and pair_home((*where.parts, JOBS_NAME)) is not None
+        if here.name == CRON_DIR and RETIRED_NAME in filenames:
+            try:
+                _refuse_unsettled_retired_file(here, dropped=drops)
+            except PairRefused as exc:
+                raise PairRefused(f"refusing {what}: {where}: {exc}") from exc
         if here.name == CRON_DIR and DB_NAME in filenames and not (here / DB_NAME).is_symlink():
-            if not _rs.fold_staged_copy(here):
+            try:
+                folded = _rs.fold_staged_copy(here)
+            except _rs.RetiredJobsNotPortable as exc:
+                raise PairRefused(f"refusing {what}: {where}: {exc}; {_KEPT_HINT}") from exc
+            if not folded:
                 raise PairRefused(
-                    f"refusing {what}: {here.relative_to(staged_root)} has a {DB_NAME} that "
+                    f"refusing {what}: {where} has a {DB_NAME} that "
                     "cannot be folded in full into readable jobs.json definitions (the database "
                     "would ship unscrubbed); repair cron/jobs.json or run `hermes cron "
                     "runtime-export --to-json --retire` first")
+        if drops:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(here / RETIRED_NAME)
         for name in filenames + [d for d in dirnames if (here / d).is_symlink()]:
             if name.startswith(DB_NAME):
                 with contextlib.suppress(FileNotFoundError):

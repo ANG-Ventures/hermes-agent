@@ -80,3 +80,24 @@ def test_pool_rotation_evicts_client_built_with_revoked_credential(monkeypatch):
 
     assert stale_key not in aux._client_cache
     pool.mark_exhausted_and_rotate.assert_called_once()
+
+
+def test_a_fallback_that_answers_does_not_keep_the_dead_client(monkeypatch):
+    """t_c448fc53: the title client kept an address from an outage because its fallback answered each time."""
+    dead, fallback = MagicMock(name="dead_client"), MagicMock(name="fallback_client")
+    dead.base_url = "http://127.0.0.1:1/unrouted-rig"
+    dead.chat.completions.create.side_effect = ConnectionError("Connection error.")
+    fallback.base_url = "https://openrouter.ai/api/v1"
+    fallback.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="ok", tool_calls=None))])
+    key = aux._client_cache_key("rig", async_mode=False)
+    monkeypatch.setattr(aux, "_client_cache", {key: (dead, "m", None)})
+    monkeypatch.setattr(aux, "_TRANSIENT_RETRY_BACKOFF_BASE", 0.0)
+    with patch.object(aux, "_resolve_task_provider_model", return_value=("rig", "m", None, None, None)), \
+         patch.object(aux, "_get_cached_client", return_value=(dead, "m")), \
+         patch.object(aux, "_try_configured_fallback_chain",
+                      return_value=(fallback, "f", "fallback_chain[0](openrouter)")):
+        aux.call_llm(task="title_generation", messages=[{"role": "user", "content": "x"}])
+
+    assert fallback.chat.completions.create.called
+    assert key not in aux._client_cache

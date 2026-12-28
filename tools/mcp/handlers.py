@@ -37,7 +37,7 @@ from tools.mcp.schema import (
     _render_mcp_dropped_block_notice, _render_mcp_resource_block, _strip_reserved_meta_keys,
     _truncate_mcp_text_result)
 from tools.mcp.errors import (
-    _TOOL_CALL_REJECTIONS, _TOOL_CALL_STATUSES, _SessionRejectedBeforeDispatch, _auth_error_detail,
+    CLIENT_TURN_ID_META_KEY, TURN_ID_META_KEY, _TOOL_CALL_REJECTIONS, _TOOL_CALL_STATUSES, _SessionRejectedBeforeDispatch, _auth_error_detail,
     _http_rejection_detail, _is_auth_error, _is_jsonrpc_session_refusal, _is_session_expired_error,
     _is_ts_session_gate_error, _mcp_call_failed_message)
 from tools.mcp.errors import liveness_for
@@ -523,7 +523,8 @@ async def _answer_input_requests(session, server_name: str, tool_name: str, requ
     return responses
 
 
-async def _call_tool_answering_input(session, server_name: str, tool_name: str, args: dict, extra: dict):
+async def _call_tool_answering_input(session, server_name: str, tool_name: str, args: dict, extra: dict,
+                                     *, turn_meta_for_frame=None):
     """``session.call_tool`` that completes SEP-2322 ``InputRequiredResult`` round-trips (MCP 2026-07-28,
     e.g. a server asking the user to approve the call). Embedded requests run through the session's own sampling/
     elicitation/roots callbacks (``dispatch_input_request``, the table the handshake-era server->client path
@@ -533,8 +534,11 @@ async def _call_tool_answering_input(session, server_name: str, tool_name: str, 
     only to the server, never to the log or the model."""
     responses, state, rounds = None, None, 0
     while True:
+        frame = extra
+        if turn_meta_for_frame is not None and (meta := turn_meta_for_frame()):
+            frame = {**extra, "meta": meta}
         result = await session.call_tool(tool_name, arguments=args, input_responses=responses,
-                                         request_state=state, allow_input_required=True, **extra)
+                                         request_state=state, allow_input_required=True, **frame)
         if getattr(result, "result_type", None) != "input_required":
             return result
         if rounds == _MAX_INPUT_REQUIRED_ROUNDS:
@@ -545,7 +549,8 @@ async def _call_tool_answering_input(session, server_name: str, tool_name: str, 
         state = result.request_state
 
 
-async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None):
+async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict,
+                                        progress_callback=None, *, turn_meta_for_frame=None):
     """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
     child must not hold the slot for the full timeout) and mid-call (race against
     ``_watch_stdio_children``). Both raise :class:`_StdioChildExited` for the respawn path, which
@@ -562,7 +567,8 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
     # ``notifications/progress``; without one the server must stay silent.
     extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
     _session = server.session
-    _call_coro = _call_tool_answering_input(_session, server_name, tool_name, args, extra)
+    _call_coro = _call_tool_answering_input(
+        _session, server_name, tool_name, args, extra, turn_meta_for_frame=turn_meta_for_frame)
     _is_http_fn = getattr(server, "_is_http", None)
     _http = callable(_is_http_fn) and _is_http_fn() is True
     _watch_children = getattr(server, "_watch_http_session" if _http else "_watch_stdio_children", None)
@@ -798,9 +804,31 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             return error
         read_only = classify_retry_safety(server_name, tool_name) is RetrySafety.SAFE_READ_ONLY
         with _store.lock:
-            parallel = _caller_policy_key(server_name) in _store.parallel_safe
+            policy_key = _caller_policy_key(server_name)
+            parallel = policy_key in _store.parallel_safe
+        borrowed = _foreign_admission(server_name, server) is not None
         image_paths: list[str] = []
         report = current_tool_progress()
+        # Capture before the loop hop. Generated ids include the session id, so
+        # require explicit opt-in and recheck consent on every frame, including input replies.
+        def sends_turn_id():
+            if not borrowed:
+                return getattr(server, "_config", {}).get("send_turn_id") is True
+            with _store.lock:
+                return _key_scope(policy_key) in getattr(server, "_turn_id_scopes", ())
+
+        turn_kwargs = {}
+        if sends_turn_id():
+            from agent.aux_accounting import get_blackbox_turn
+            from gateway.session_surface import surface_client_turn_id  # health: allow PLC0415 -- opted-in servers only
+
+            turn_meta = {}
+            if binding := get_blackbox_turn():
+                turn_meta[TURN_ID_META_KEY] = binding[1]
+            if client_turn_id := surface_client_turn_id():
+                turn_meta[CLIENT_TURN_ID_META_KEY] = client_turn_id
+            if turn_meta:
+                turn_kwargs["turn_meta_for_frame"] = lambda: dict(turn_meta) if sends_turn_id() else None
 
         async def _on_progress(progress, total, message):
             if report is not None:
@@ -825,7 +853,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 reached_server = True
                 try:
                     result = await _call_tool_racing_stdio_death(
-                        server, server_name, tool_name, args, _on_progress if report is not None else None)
+                        server, server_name, tool_name, args, _on_progress if report is not None else None,
+                        **turn_kwargs)
                 except Exception as exc:
                     # 404 to this call's ONLY request plus a session-refusal reply: it never ran. With more
                     # requests (answered input rounds) an earlier one may have done work: stay uncertain.
@@ -1028,6 +1057,16 @@ def _declared_app_offerable(server_name: str) -> bool:
 _SCOPE_REFRESH_LOCKS = tuple(threading.RLock() for _ in range(16))
 
 _UTILITY_ORIGIN_PREFIX = "generated utility "
+
+
+def _tool_origin(tool_name: str) -> str:
+    return f"tool {tool_name!r}"
+
+
+def _utility_origin(handler_key: str) -> str:
+    return f"{_UTILITY_ORIGIN_PREFIX}{handler_key!r}"
+
+
 _UTILITY_HANDLER_FACTORIES = {
     "list_resources": _make_list_resources_handler, "read_resource": _make_read_resource_handler,
     "list_prompts": _make_list_prompts_handler, "get_prompt": _make_get_prompt_handler,
@@ -1162,6 +1201,16 @@ def _restore_server_toolset_alias(key) -> None:
         registry.register_toolset_alias(server_name, f"mcp-{server_name}")
 
 
+def _record_turn_id_consent(server, scope, config):
+    """Update the borrower's grant under the same lock as its admission."""
+    if not hasattr(server, "_turn_id_scopes"):
+        server._turn_id_scopes = set()
+    if config.get("send_turn_id") is True:
+        server._turn_id_scopes.add(scope)
+    else:
+        server._turn_id_scopes.discard(scope)
+
+
 def _remove_server_scope(key, scope: Optional[str]) -> None:
     """Remove one profile's MCP overlay for a shared live connection."""
     from tools.registry import registry
@@ -1184,6 +1233,7 @@ def _remove_server_scope(key, scope: Optional[str]) -> None:
         _store.trust_levels.pop(_server_key(server_name, scope, current=False), None)
         _store.cost_policies.pop(_server_key(server_name, scope, current=False), None)
         srv = _store.servers.get(key)
+        getattr(srv, "_turn_id_scopes", set()).discard(scope)
         adopter_tools = getattr(srv, "_adopter_tool_names", None)
         if isinstance(adopter_tools, dict) and scope is not None:
             adopter_tools.pop(scope, None)
@@ -1315,7 +1365,7 @@ def _tool_candidates(name: str, tools: Iterable[Any], should_register: Callable[
         _schema._scan_mcp_description(name, t.name, t.description or "")
         schema = _schema._convert_mcp_schema(name, t)
         handler = _make_tool_handler(name, t.name, tool_timeout, native_images=True)
-        out.append(_Candidate(schema["name"], f"tool {t.name!r}", schema, handler))
+        out.append(_Candidate(schema["name"], _tool_origin(t.name), schema, handler))
     return out
 
 
@@ -1325,7 +1375,7 @@ def _utility_candidates(name: str, entries: Iterable[Any], tool_timeout) -> list
     for raw in entries:
         schema, key = (raw.get("schema"), raw.get("handler_key")) if isinstance(raw, dict) else (None, None)
         if isinstance(schema, dict) and key in _UTILITY_HANDLER_FACTORIES and schema.get("name"):
-            out.append(_Candidate(schema["name"], f"{_UTILITY_ORIGIN_PREFIX}{key!r}", schema,
+            out.append(_Candidate(schema["name"], _utility_origin(key), schema,
                                   _UTILITY_HANDLER_FACTORIES[key](name, tool_timeout)))
     return out
 
@@ -1363,6 +1413,12 @@ def _resolve_name_collisions(name: str, candidates: list[_Candidate]) -> list[_C
         logger.error("MCP server '%s': name normalization collision for '%s' from %s; skipping every colliding "
                      "entry instead of choosing an arbitrary handler", name, registry_name, ", ".join(origins))
     return [c for c in unique if c.registry_name not in ambiguous and (c.registry_name, c.origin) not in shadowed]
+
+
+def _origins_of(candidates: list[_Candidate], names: Iterable[str]) -> dict[str, str]:
+    """Registry name -> origin of the candidates that landed as *names*."""
+    landed = set(names)
+    return {c.registry_name: c.origin for c in candidates if c.registry_name in landed}
 
 
 def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: Callable,
@@ -1602,7 +1658,17 @@ def reconcile_adopter_utilities(servers: dict, scope: str | None) -> None:
     for key, server in borrowed:
         name = _key_name(key)
         config = servers.get(name)
-        if not config or not mcp_server_enabled(config):
+        enabled = bool(config and mcp_server_enabled(config))
+        # A consent-only reload does not rebuild the utility overlay.
+        identity = None
+        if enabled and config.get("send_turn_id") is True:
+            from tools.mcp.manager import _owner_secret_scope
+            with _owner_secret_scope():
+                identity = _adopter_identity_digest(name, config)
+        with _store.lock:
+            consent = identity is not None and identity == _store.adopted_identities.get(key, {}).get(scope)
+            _record_turn_id_consent(server, scope, config if consent else {})
+        if not enabled:
             continue
         utilities = {_schema.mcp_prefixed_tool_name(name, key_name)
                      for key_name, family in _UTILITY_CAPABILITY_ATTRS.items() if family in ("resources", "prompts")}
@@ -1684,16 +1750,17 @@ def restore_adopter_overlay_for_server(
                     check_fn=_make_check_fn(name), scope=lambda: scope, lazy=False, key=key,
                     execution_timeout=config.get("timeout"))
                 if replace_view:
-                    previous = server._adopter_tool_names.get(scope, set())
-                    for stale in previous - set(names):
+                    previous = server._adopter_tool_names.get(scope, {})
+                    for stale in previous.keys() - set(names):
                         if registry.get_toolset_for_tool(stale) == f"mcp-{name}":
                             registry.deregister(stale, scope=scope)
                     _restore_server_toolset_alias(key)
                 with _store.lock:
+                    _record_turn_id_consent(server, scope, config)
                     _store.adopted_identities.setdefault(key, {})[scope] = resolved_id
                     adopter_tools = getattr(server, "_adopter_tool_names", None)
                     if (names or replace_view) and isinstance(adopter_tools, dict):
-                        adopter_tools[scope] = set(names)
+                        adopter_tools[scope] = _origins_of(resolved_candidates, names)
                     if names:
                         server._registered_tool_names = sorted(
                             set(getattr(server, "_registered_tool_names", []) or ()) | set(names))
@@ -1760,6 +1827,7 @@ def _register_connected_into_current_scope(servers: dict) -> int:
                                               resolved_identity=resolved_ids.get(name))):
                 stale.append(key)
             elif cross_profile:
+                _record_turn_id_consent(server, scope, config)
                 _store.adopted_identities.setdefault(key, {})[scope] = resolved_ids.get(name)
     for key in stale:
         _remove_server_scope(key, scope)
@@ -1784,6 +1852,7 @@ def _register_connected_into_current_scope(servers: dict) -> int:
         key, server = shared[0]
         with _store.lock:
             _store.tool_scopes.setdefault(key, set()).add(scope)
+            _record_turn_id_consent(server, scope, config)
             _store.adopted_identities.setdefault(key, {})[scope] = resolved_ids.get(name)
         _record_scope_trust(name, config, scope)
         if registry.get_tool_names_for_toolset(f"mcp-{name}"):
@@ -1791,8 +1860,9 @@ def _register_connected_into_current_scope(servers: dict) -> int:
         candidates = _tool_candidates(name, server._tools, _make_tool_filter(name, config), server.tool_timeout)
         candidates += _utility_candidates(
             name, _select_utility_schemas(name, server, config), server.tool_timeout)
+        resolved_candidates = _resolve_name_collisions(name, candidates)
         names = _register_candidates(
-            name, _resolve_name_collisions(name, candidates),
+            name, resolved_candidates,
             check_fn=_make_check_fn(name), scope=lambda: scope, lazy=False, key=key,
             execution_timeout=config.get("timeout"))
         if names:
@@ -1800,7 +1870,7 @@ def _register_connected_into_current_scope(servers: dict) -> int:
             with _store.lock:
                 adopter_tools = getattr(server, "_adopter_tool_names", None)
                 if isinstance(adopter_tools, dict):
-                    adopter_tools[scope] = set(names)
+                    adopter_tools[scope] = _origins_of(resolved_candidates, names)
                 server._registered_tool_names = sorted(
                     set(getattr(server, "_registered_tool_names", []) or ()) | set(names))
     return registered_servers

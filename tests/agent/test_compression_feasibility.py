@@ -469,7 +469,7 @@ def test_feasibility_check_passes_live_main_runtime():
     """Compression feasibility should probe using the live session runtime."""
     agent = _make_agent(main_context=200_000, threshold_percent=0.50)
     agent.model = "gpt-5.4"
-    agent.provider = "openai-codex"
+    agent.provider = agent.requested_provider = "openai-codex"
     agent.base_url = "https://chatgpt.com/backend-api/codex"
     agent.api_key = "codex-token"
     agent.api_mode = "codex_responses"
@@ -488,6 +488,7 @@ def test_feasibility_check_passes_live_main_runtime():
         main_runtime={
             "model": "gpt-5.4",
             "provider": "openai-codex",
+            "requested_provider": "openai-codex",
             "base_url": "https://chatgpt.com/backend-api/codex",
             "api_key": "codex-token",
             "api_mode": "codex_responses",

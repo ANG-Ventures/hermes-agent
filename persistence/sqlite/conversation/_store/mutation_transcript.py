@@ -1,13 +1,14 @@
-"""The rewind body run inside a write transaction."""
+"""Transcript mutations that take rows off the live view: the rewind body run inside a write transaction, one row."""
 
 
 from session_rules.turns import STEER_DISPLAY_KIND
+from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.sql_common import _placeholders
 from persistence.sqlite.conversation._store.messages import (
     _active_transcript_counts, _check_transcript_write_guards, _insert_message_rows, _row_to_message_dict,
     _split_rewind_target,
 )
-from persistence.sqlite.conversation._store.messages_sql import _ACTIVE_IDS_SQL, _SET_COUNTERS_SQL
+from persistence.sqlite.conversation._store.messages_sql import _ACTIVE_IDS_SQL, _SET_COUNTERS_SQL, _tool_calls_len
 from persistence.sqlite.conversation._store.uid_carry import link_legacy_display_copies, snapshot_display_links
 
 
@@ -83,3 +84,27 @@ def restore_in_transaction(holder, conn, session_id, message_ids):
     conn.execute(f"{_SET_COUNTERS_SQL}, redo_count = COALESCE(redo_count, 0) + 1 WHERE id = ?",
                  (message_count, tool_call_count, session_id))
     return len(ids)
+
+
+def deactivate_message(holder: StoreHolder, session_id: str, row_id: int) -> int:
+    """Deactivate ONE known row (id-addressed, idempotent; 1 when the row exists). The session's counters drop the row
+    with it, once: they count active rows, and the drain's re-appended copy was counted on insert. Used by
+    the queued-prompt drain: the row written at accept time sits ahead of the in-flight turn's
+    assistant reply, and the drain re-appends an identical row at the transcript end — leaving the
+    early row active would put two user rows before that reply and the alternation repair would
+    glue the two turns into one. The durable row is preserved (inactive), never deleted."""
+    if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
+        return 0
+
+    def _do(conn) -> int:
+        row = conn.execute("SELECT active, tool_calls FROM messages WHERE id = ? AND session_id = ?",
+                           (row_id, session_id)).fetchone()
+        if row is None:
+            return 0
+        if row[0]:
+            conn.execute("UPDATE messages SET active = 0 WHERE id = ?", (row_id,))
+            conn.execute("UPDATE sessions SET message_count = MAX(message_count - 1, 0),"
+                         " tool_call_count = MAX(tool_call_count - ?, 0) WHERE id = ?",
+                         (_tool_calls_len(row[1], scalar=1), session_id))
+        return 1
+    return holder._execute_write(_do)

@@ -27,6 +27,7 @@ from .codex_routing import (
     _codex_oauth_context_cap,
     _is_codex_gpt55_route,
 )
+from . import host_uid
 from .config import LCMConfig
 from .dag import SummaryDAG, SummaryNode
 from .diagnostics import _enforce_state_db_containment
@@ -754,6 +755,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # visible; full lossless retention (store with ignored=1) is a larger
         # follow-up that touches cursor reconciliation and FTS.
         self._ignore_pattern_dropped_count: int = 0
+        # Rows whose stored text was kept although the host sent the same message id with other text.
+        self._uid_text_changed_count: int = 0
+        self._host_uid_seen: host_uid.Seen | None = None
+        # Ids of rows this engine or an earlier one wrote into the live context itself (mode ``uid``).
+        self._emitted_uids: set[str] = set()
 
         # Track which store_ids have been ingested into the DAG
         self._last_compacted_store_id: int = 0
@@ -3906,6 +3912,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             # old/child session as missing even though its payload was only
             # reassigned to the next compression segment.
             moved_nodes = self._dag.reassign_session_nodes(source_session_id, session_id)
+            self._record_compaction_child(source_session_id, session_id)
             logger.debug(
                 "LCM compression boundary continued %s -> %s: carried %d DAG nodes; preserved raw message ownership",
                 source_session_id,
@@ -5702,7 +5709,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     ) -> list[dict[str, Any]]:
         """Copy of the ``cached`` rows for ``original_messages``. Their identity leaves out ``api_content``, which
         the host stamps after the turn, so a row whose sidecar changed since takes this pass's (redacted) one. A
-        row whose cached content is a stand-in for the original keeps no sidecar."""
+        row whose cached content is a stand-in for the original keeps no sidecar. In ``uid``, a cached row is not
+        reused for a message with other ids: it would be stored under the old ones."""
         reused = self._copy_active_replay_messages_preserving_generated_ids(cached)
         known = self._last_active_replay_source_sidecars
         for row, original, fresh, sidecar in zip(reused, original_messages, replay_messages, known):
@@ -5710,10 +5718,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 drop_stale_api_content(row)
                 if fresh.get("api_content"):
                     row["api_content"] = fresh["api_content"]
+        if self._config.replay_identity == "uid":
+            return [row if host_uid.same_ids(row, fresh) else fresh for row, fresh in zip(reused, replay_messages)]
         return reused
 
     def _is_replayed_context_scaffold_message(self, msg: Dict[str, Any]) -> bool:
         """Return true for active-context scaffolding that should not be re-ingested."""
+        if self._is_emitted_row(msg):
+            return True
         role = str(msg.get("role") or "")
         content = normalize_content_value(msg.get("content")) or ""
         if role == "system":
@@ -6255,7 +6267,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         n = len(messages)
         cursor = min(max(self._ingest_cursor, 0), n)
-        scan_start = 0 if self._ingest_cursor_needs_reconcile else cursor
+        known_uids = self._known_host_uids(messages)
+        by_id = self._decided_by_ids(messages, known_uids)
+        scan_start = 0 if self._ingest_cursor_needs_reconcile else self._host_uid_scan_start(messages, cursor, known_uids)
         ignored_original_messages = [False] * n
         if self._compiled_ignore_message_patterns:
             previous_store_id_map = self._current_compress_store_ids_by_message_id
@@ -6271,9 +6285,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._current_compress_store_ids_by_message_id = previous_store_id_map
         externalize_messages = [False] * n
         prefer_existing_externalized = [False] * n
-        for idx in range(scan_start, n):
+        for idx in range(self._payloads_from(scan_start, n), n):
             externalize_messages[idx] = not ignored_original_messages[idx]
-        for idx in range(0, scan_start):
+        for idx in range(self._payloads_from(scan_start, n)):
             prefer_existing_externalized[idx] = not ignored_original_messages[idx]
         replay_messages = quarantine_suspicious_assistant_messages(
             messages,
@@ -6299,26 +6313,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         with self._replay_identity_memo_scope():
             reconcile_consumed_durable_tail = False
             reconciled_this_call = False
+            reconcile_messages = None
             if self._ingest_cursor_needs_reconcile:
-                reconcile_messages = [
-                    original_msg
-                    if (
-                        (
-                            str(original_msg.get("role") or "") == "tool"
-                            and _is_hermes_persisted_output_marker(
-                                normalize_content_value(original_msg.get("content")) or ""
-                            )
-                            and self._has_any_durable_persisted_output_payload_for_marker(original_msg)
-                        )
-                        or (
-                            self._compiled_ignore_message_patterns
-                            and ignored_original_messages[idx]
-                        )
-                    )
-                    else replay_msg
-                    for idx, (original_msg, replay_msg) in enumerate(zip(messages, replay_messages))
-                ]
-                self._ingest_cursor = self._reconcile_ingest_cursor_from_store(reconcile_messages)
+                reconcile_messages = self._rows_the_text_matcher_reads(
+                    messages, replay_messages, ignored_original_messages)
+                self._ingest_cursor = self._resume_cursor(messages, replay_messages, reconcile_messages, by_id)
                 self._ingest_cursor_needs_reconcile = False
                 reconciled_this_call = True
                 # Did the reconcile advance the cursor PAST durable (non-scaffold)
@@ -6357,10 +6356,23 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._session_id, cursor, n,
         )
 
-        new_messages = replay_messages[cursor:] if cursor < n else []
-        original_new_messages = messages[cursor:] if cursor < n else []
-
-        if not new_messages:
+        text_start = self._skip_stored_replay_tail(
+            messages,
+            replay_messages,
+            cursor,
+            reconciled_this_call=reconciled_this_call,
+            reconcile_consumed_durable_tail=reconcile_consumed_durable_tail or by_id is not None,
+        )
+        known_uids = self._known_after_binding(messages, reconcile_messages, text_start, known_uids, by_id)
+        new_indexes = self._rows_to_store(
+            messages, replay_messages, text_start, known_uids, ignored=ignored_original_messages,
+            reconciled_this_call=reconciled_this_call,
+        )
+        if not new_indexes:
+            if cursor < n:
+                self._ingest_cursor = n
+            if cursor < text_start == n:
+                return replay_messages
             cached_replay = self._cached_active_replay_messages(messages, replay_messages)
             self._compression_boundary_ingest_pending = False
             self._compression_boundary_active_placeholder_digest_budget = {}
@@ -6370,64 +6382,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if cached_replay is not None:
                 return cached_replay
             return self._remember_active_replay_messages(messages, replay_messages)
-
-        # --- Compacted-replay suffix-overlap guard (dup-on-replay fix) ---------
-        # After a compaction the active context replayed on a restart/re-bind is
-        # [scaffold/summary head] + [fresh tail of already-stored rows]. The
-        # scaffold head breaks prefix-based replay proof, so the cursor only
-        # skips the head and the (already-stored) fresh tail gets re-ingested as
-        # duplicates. When — and ONLY when — the head carries scaffold evidence
-        # (proving this is a post-compaction replay, never a genuinely-new
-        # tail-only delta), drop the leading run of new_messages that already
-        # exists as the stored tail. Gating on scaffold evidence preserves the
-        # deliberate dup-over-loss guarantee for anchorless deltas.
-        # FORK GUARD RETAINED (not superseded). An earlier merge hard-disabled
-        # this (`overlap = 0`) believing ReconcileMixin's
-        # `_find_reconciled_cursor_for_store_tail` fully subsumed it. It does
-        # NOT: the fork's four dup-on-replay tests (test_dup_on_replay_fix) fail
-        # without this guard, because the mixin reconcile handles the cursor
-        # advance but a scaffold-head + already-stored fresh-tail replay still
-        # re-ingests the tail as duplicates when the reconcile only skipped the
-        # scaffold head (no durable rows consumed). The double-count the merge
-        # worried about is avoided the way the fork always did it: SUPPRESS the
-        # guard only when the reconcile already consumed the durable tail
-        # (`reconcile_consumed_durable_tail`, computed above). Gating on scaffold
-        # evidence preserves the dup-over-loss guarantee for anchorless deltas.
-        overlap = (
-            0
-            if reconcile_consumed_durable_tail
-            else self._compacted_replay_stored_tail_overlap(
-                new_messages, original_new_messages, replay_messages
-            )
-        )
-        if overlap == 0 and reconciled_this_call and not reconcile_consumed_durable_tail:
-            # Re-bind replay whose fresh tail is not an exact stored suffix
-            # (store-only rows interleaved): match it against the stored rows
-            # since its anchor instead (t_0877ab8b).
-            overlap = self._rebind_replay_stored_window_overlap(
-                new_messages, replay_messages
-            )
-        if overlap > 0:
-            self._record_ingest_reconciliation(
-                action="skipped overlap",
-                reason="skipped already-stored compacted tail",
-                cursor=cursor + overlap,
-                incoming=n,
-                session_count=self._store.get_session_count(self._session_id),
-                stored_tail_count=overlap,
-            )
-            logger.debug(
-                "LCM skipped %d already-stored rows after compacted replay: session=%s",
-                overlap,
-                self._session_id,
-            )
-            new_messages = new_messages[overlap:]
-            original_new_messages = original_new_messages[overlap:]
-            cursor += overlap
-
-        if not new_messages:
-            self._ingest_cursor = n
-            return replay_messages
+        cursor = new_indexes[0]
+        new_messages = [replay_messages[idx] for idx in new_indexes]
+        original_new_messages = [messages[idx] for idx in new_indexes]
 
         active_replay_messages = replay_messages
         compression_boundary_ingest_pending = self._compression_boundary_ingest_pending
@@ -6441,10 +6398,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             except Exception:
                 empty_session_placeholder_budget = {}
                 empty_session_placeholder_ordinals = {}
-        messages_to_store_with_index: list[tuple[int, Dict[str, Any]]] = [
-            (cursor + offset, replay_msg)
-            for offset, replay_msg in enumerate(new_messages)
-        ]
+        messages_to_store_with_index: list[tuple[int, Dict[str, Any]]] = list(zip(new_indexes, new_messages))
         if messages_to_store_with_index:
             kept: list[tuple[int, Dict[str, Any]]] = []
             boundary_placeholder_seen: dict[str, int] = {}
@@ -6498,8 +6452,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     for msg in new_messages
                 )
             )
-            for offset, (original_msg, replay_msg) in enumerate(zip(original_new_messages, new_messages)):
-                absolute_idx = cursor + offset
+            for absolute_idx, original_msg, replay_msg in zip(new_indexes, original_new_messages, new_messages):
                 replay_text = text_content_for_pattern_matching(replay_msg.get("content")) or ""
                 original_text = text_content_for_pattern_matching(original_msg.get("content")) or ""
                 volatile_placeholder = self._is_volatile_ignored_quarantine_placeholder(
@@ -7348,11 +7301,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         i += 1
 
                     if not matched_direct_result and insert_missing_tool_stubs:
-                        sanitized.append({
+                        sanitized.append(self._emit_row({
                             "role": "tool",
                             "content": "[Result from earlier conversation — see context summary above]",
                             "tool_call_id": expected_id,
-                        })
+                        }, "note"))
                         inserted_stub_results += 1
 
                 while i + 1 < len(messages) and messages[i + 1].get("role") == "tool":
@@ -7974,6 +7927,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # Node ids placed in the summary prefix — used to dedupe proactive-recall
         # injection against summaries already visible in the active context.
         active_summary_node_ids: set = set()
+        node_of_part: dict[str, int] = {}
         all_nodes = self._dag.get_session_nodes(self._session_id)
         if all_nodes:
             # Group by depth, take the most recent uncondensed at each level
@@ -7994,6 +7948,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         f"{node.summary}\n"
                         f"[Expand for details: {node.expand_hint}]"
                     )
+                    node_of_part[summary_parts[-1]] = node.node_id
 
         if summary_parts:
             selected_parts = summary_parts
@@ -8014,7 +7969,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 # text surviving content flattening. ``_``-prefixed → stripped by the
                 # transport sanitizer / not copied by the allowlist-rebuild adapters,
                 # so it never reaches a provider request or perturbs the prompt cache.
-                result.append({"role": summary_role, "content": combined, "_lcm_summary": True})
+                nodes = [node_of_part[part] for part in selected_parts if part in node_of_part]
+                result.append(self._emit_row({"role": summary_role, "content": combined, "_lcm_summary": True},
+                                             "summary" if nodes else "objective", nodes))
 
         # Proactive memory injection (SPEC F, default-off). One bounded block is
         # placed adjacent to the summary prefix — a stable position below the
@@ -8025,7 +7982,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             tail_messages, summary_role, active_summary_node_ids
         )
         if proactive_msg is not None:
-            result.append(proactive_msg)
+            result.append(self._emit_row(proactive_msg, "note"))
 
         # Fresh tail
         result.extend(tail_selected)

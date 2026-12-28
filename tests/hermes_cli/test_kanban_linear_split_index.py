@@ -1,6 +1,6 @@
 """t_e4777f23: ``enrollment_profile: split``, one card's comment index over several attachments. Synthetic, offline, the
 fake provider only. Most tests shrink the part size, so a few dozen comments already need several parts; the slow one
-runs at the real bounds."""
+runs at the real sizes with 1,500 cards. ``scripts/linear_rehearse.py --cards`` runs a board as large as the cap."""
 from __future__ import annotations
 
 import contextlib
@@ -15,7 +15,8 @@ from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_l
 from hermes_cli import kanban_linear_out as lo, kanban_linear_split_index as si, kanban_linear_transport as lt
 from tests.hermes_cli.linear_fake import Clock
 from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
-from tests.hermes_cli.test_kanban_linear_comment_index import MIXED, _index, _ops, _seed, _set_profile
+from tests.hermes_cli.linear_busiest_card import MIXED, _ops, _seed
+from tests.hermes_cli.test_kanban_linear_comment_index import _index, _set_profile
 from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, _configured
 from tests.hermes_cli.test_kanban_linear_transport import NS
 from tests.hermes_cli.test_kanban_linear_w5 import cli
@@ -364,16 +365,35 @@ def test_past_cap_field_is_checked_and_bound(tmp_path, monkeypatch, all_assignee
 
 
 def test_admission_bounds(tmp_path, monkeypatch, all_assignees_spawnable):
-    conn, _ = _configured(tmp_path, monkeypatch)
+    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + SPLIT)
     with contextlib.closing(conn):
-        _seed(conn, [10_000] + [0] * 1_499, authors=tuple(f"lane{i}" for i in range(200)))
+        _seed(conn, [10_000] + [0] * 3_999, authors=tuple(f"lane{i}" for i in range(200)))
         # Any number of labels, and of comments: what is past Linear's limit would fit no profile and stays local.
         assert lo._size_refusal(conn, large=True, split=True, attribution=True) is None
-        assert "1500 active card(s) (cap 675)" in lo._size_refusal(conn, large=True, compact=True)
+        assert "4000 active card(s) (cap 675)" in lo._size_refusal(conn, large=True, compact=True)
         assert "(cap 1492)" in lo._size_refusal(conn, large=True)
         with kb.write_txn(conn):
             conn.execute("INSERT INTO tasks (id, title, status, created_at) VALUES ('t_ffffffff', 'x', 'ready', 0)")
-        assert "1501 active card(s)" in lo._size_refusal(conn, large=True, split=True)
+    step = cli("linear-sync")
+    assert step["exit"] == 2 and not fake.issues and "WriteBatch" not in fake.http, step
+    assert "refused (linear_enrol_too_large): 4001 active card(s) (cap 4000)" in step["stderr"], step
+
+
+def test_the_checkpoint_of_a_full_board_fits_its_file(tmp_path):
+    """The one structure that grows with the cards. A re-enrolment that the quota stops early names every card twice, as
+    changed and as unread; here with 150 refused texts, 150 masked ones and 50 cards past the comment cap too."""
+    cards = [f"t_{i:08x}" for i in range(lo.SPLIT_MAX_CARDS)]
+    texts = [[card, f"comment:{10**9 + i}", "egress:secret_pattern", "0" * 64] for i, card in enumerate(cards[:150])]
+    full = {"version": cp.FORMAT, "scope": ["default", "w" * 36, "t" * 36, "n" * 63], "incarnation": "0" * 32,
+            "file": [2**63, 2**63], "generation": 10**9, "state": "clean", "digest": "0" * 64, "serial": "0" * 32,
+            cp.TEXTS: {"codes": {"egress:secret_pattern": 150}, "texts": texts, "waiting": {}, "issues": {}},
+            cp.MASKED: [[card, field, value, 1] for card, field, _, value in texts],
+            cp.PAST_CAP: {"cards": dict.fromkeys(cards[:50], 1_000), "digest": "0" * 64},
+            cp.AS_OF: {"at": 1_800_000_000, "cards": {card: [1, lo.SPLIT_MAX_COMMENTS, 20] for card in cards},
+                       "unread": {"cards": cards, "comments": [], "links": []}}}
+    path = tmp_path / "witness.json"
+    cp._store(path, full)
+    assert cp.read(path) == full
 
 
 # --- the cold rebuild's own bound -----------------------------------------------------------------------------------

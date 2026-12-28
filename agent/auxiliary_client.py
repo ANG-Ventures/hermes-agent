@@ -75,7 +75,7 @@ class _OpenAIProxy:
     __slots__ = ()
 
     def __call__(self, *args, **kwargs):
-        return _load_openai_cls()(*args, **kwargs)
+        return install_llm_response_hook(_load_openai_cls()(*args, **kwargs))
 
     def __instancecheck__(self, obj):
         return isinstance(obj, _load_openai_cls())
@@ -130,7 +130,7 @@ def aux_probe_mode():
 from agent.credential_pool import load_pool
 from agent.credential_pool_model_cooldowns import pool_failure_reason
 from agent.credential_pool_plugin import external_process_client_credentials, main_pool_row
-from agent.custom_entry_pool import builtin_pool_address, custom_header_name, entry_scoped_pool, pool_for_aux_provider, runtime_header_name
+from agent.custom_entry_pool import builtin_pool_address, custom_header_name, entry_scoped_pool, named_custom_runtime, pool_for_aux_provider, runtime_header_name
 from agent.message_metadata import data_use_requirement, without_data_use
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
 from tools.connectors.data_use import bind_session_data_use, session_data_use
@@ -146,7 +146,7 @@ from agent.auxiliary_unavailable import (
     AuxiliaryClientUnavailable, clear_nous_credential_failure, missing_provider_credentials_message,
     nous_credential_failure_detail, record_nous_credential_failure)
 from hermes_constants import OPENROUTER_BASE_URL, hermes_home_key
-from utils import base_url_host_matches, base_url_hostname, base_url_origin, base_url_path, env_float, is_truthy_value, normalize_proxy_env_vars
+from utils import base_url_host_matches, base_url_hostname, base_url_origin, base_url_path, env_float, is_truthy_value, is_unrouted_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +177,11 @@ _WARNED_KEEPALIVE_IMPORT_SKEW = False
 
 def _openai_http_client_kwargs(base_url: Optional[str], *, async_mode: bool = False) -> dict[str, Any]:
     """Inject keepalive httpx client with env-only proxy (not macOS system proxy)."""
+    if lane := gemini_elr_lane(base_url):
+        from agent.fork_ext.relay_headers import anote_aux_http_response, note_aux_http_response
+        return {"http_client": loopback_openai_http_client(
+            lane, base_url, async_mode=async_mode, verify=_resolve_aux_verify(base_url),
+            event_hooks={"response": [anote_aux_http_response if async_mode else note_aux_http_response]})}
     try:
         from agent.process_bootstrap import build_keepalive_http_client
         # S7 D1 (t_ebbae2c8 / t_d5f71d8e): the aux route id is recorded from what the WIRE saw
@@ -1012,6 +1017,8 @@ def _fast_model_from_catalog(provider_id: str) -> str:
         base_url = base_url.rstrip("/")
         if not base_url:
             return ""
+        if gemini_elr_lane(base_url, provider_id):
+            return ""  # a fixed model list: no catalog request carries the caller key
         base_url = base_url.removesuffix("/v1")
         # Nous-only args must match the pickers' or the seeded cache loses sale chrome and
         # policy-catalog expiry.
@@ -1264,6 +1271,8 @@ from agent.portal_tags import nous_portal_tags as _nous_portal_tags
 from agent.fork_ext.relay_headers import (  # S7 D1 aux route id
     aux_route_headers as _aux_route_headers,
     aux_route_scope as _aux_route_scope,
+    gemini_elr_lane,
+    loopback_openai_http_client,
 )
 
 
@@ -3179,40 +3188,7 @@ def _current_custom_base_url() -> str:
     return custom_base or ""
 
 
-def _validate_proxy_env_urls() -> None:
-    """Fail fast on malformed proxy env URLs (a shell typo like ``:6153export`` otherwise surfaces as a cryptic httpx ``Invalid port``)."""
-    from urllib.parse import urlparse
-    normalize_proxy_env_vars()
-    for key in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
-        value = str(os.environ.get(key) or "").strip()
-        if not value:
-            continue
-        try:
-            parsed = urlparse(value)
-            if parsed.scheme:
-                _ = parsed.port          # raises ValueError for e.g. '6153export'
-        except ValueError as exc:
-            raise RuntimeError(
-                f"Malformed proxy environment variable {key}={value!r}. "
-                "Fix or unset your proxy settings and try again."
-            ) from exc
-
-
-def _validate_base_url(base_url: str) -> None:
-    """Reject obviously broken custom endpoint URLs before they reach httpx."""
-    from urllib.parse import urlparse
-    candidate = str(base_url or "").strip()
-    if not candidate or candidate.startswith("acp://"):
-        return
-    try:
-        parsed = urlparse(candidate)
-        if parsed.scheme in {"http", "https"}:
-            _ = parsed.port              # raises ValueError for malformed ports
-    except ValueError as exc:
-        raise RuntimeError(
-            f"Malformed custom endpoint URL: {candidate!r}. "
-            "Run `hermes setup` or `hermes model` and enter a valid http(s) base URL."
-        ) from exc
+from agent.auxiliary_url_validation import _validate_base_url, _validate_proxy_env_urls  # noqa: E402,F401 -- call sites and tests read them here
 
 
 def _try_custom_endpoint() -> tuple[Optional[Any], Optional[str]]:
@@ -4726,7 +4702,8 @@ def _resolve_fallback_entry(entry: dict[str, Any]) -> tuple[Optional[Any], Optio
     client, resolved_model = resolve_provider_client(
         provider, model=model, explicit_base_url=str(entry.get("base_url") or "").strip() or None,
         explicit_api_key=_fallback_entry_api_key(entry),
-        api_mode=str(entry.get("api_mode") or entry.get("transport") or "").strip() or None,
+        api_mode=str(entry.get("api_mode") or entry.get("transport") or "").strip() or None, **named_custom_runtime(
+            provider, entry.get("requested_provider"), entry.get("base_url"), entry.get("api_key")),
     )
     if client is not None:
         with contextlib.suppress(Exception):
@@ -4791,12 +4768,9 @@ def resolve_auto_chain_entry(
     if not provider or not model or provider == AUTO_CHAIN_PROVIDER:
         return None
     resolved = {k: v for k, v in entry.items() if k not in _AUTO_CHAIN_ROUTE_KEYS}
-    # The session's endpoint and key come with its provider/model, through
-    # the same translation Step 1 uses, so ``auto`` reaches the session's
-    # main route rather than the provider's defaults.
-    route_provider, route_base_url, route_api_key = _main_runtime_route(
-        provider, base_url, api_key,
-    )
+    # The session's endpoint, key and entry name (whose headers it sends) come with its provider/model,
+    # through Step 1's translation, so ``auto`` reaches the session's main route, not provider defaults.
+    route_provider, route_base_url, route_api_key = _main_runtime_route(provider, base_url, api_key)
     resolved.update(provider=route_provider, model=model)
     if route_base_url:
         resolved["base_url"] = route_base_url
@@ -4804,6 +4778,8 @@ def resolve_auto_chain_entry(
         resolved["api_key"] = route_api_key
     if api_mode:
         resolved["api_mode"] = api_mode
+    if named_custom_runtime(route_provider, runtime.get("requested_provider"), route_base_url, route_api_key):
+        resolved["requested_provider"] = runtime["requested_provider"]
     return resolved
 
 
@@ -5034,15 +5010,13 @@ def _main_route_target(runtime: dict[str, Any], task: Optional[str]) -> tuple[st
 
 
 def _try_main_provider_route(
-    main_provider: str, main_model: str, runtime_base_url: str, runtime_api_key: Any, runtime_api_mode: str,
+    main_provider: str, main_model: str, runtime_base_url: str, runtime_api_key: Any, runtime_api_mode: str, requested_provider: str = "",
 ) -> Optional[tuple[Any, str, str]]:
-    """Step 1: route aux onto the main provider + main model; None if unusable."""
+    """Step 1: route aux onto the main provider + main model; None if unusable. *requested_provider*: the entry a ``custom`` runtime was selected as."""
     if not (main_provider and main_model and main_provider not in {"auto", ""}):
         return None
     health_base_url = _custom_health_base_url(main_provider, runtime_base_url or None)
-    resolved_provider, explicit_base_url, explicit_api_key = _main_runtime_route(
-        main_provider, runtime_base_url, runtime_api_key,
-    )
+    resolved_provider, explicit_base_url, explicit_api_key = _main_runtime_route(main_provider, runtime_base_url, runtime_api_key)
     # Skip if the main provider was recently 402'd (unhealthy TTL bounds the bypass).
     main_chain_label = _normalize_chain_label(resolved_provider)
     if main_chain_label and _is_provider_unhealthy(main_chain_label, health_base_url):
@@ -5051,6 +5025,7 @@ def _try_main_provider_route(
     client, resolved = resolve_provider_client(
         resolved_provider, main_model, explicit_base_url=explicit_base_url,
         explicit_api_key=explicit_api_key, api_mode=runtime_api_mode or None,
+        **named_custom_runtime(resolved_provider, requested_provider, explicit_base_url, explicit_api_key),
     )
     if client is None:
         return None
@@ -5108,7 +5083,7 @@ def _resolve_auto_route(
     runtime = _normalize_main_runtime(main_runtime)
     _warn_stale_openai_base_url(runtime.get("provider", ""))
     main_provider, main_model, base_url, api_key, api_mode = _main_route_target(runtime, task)
-    routed = _try_main_provider_route(main_provider, main_model, base_url, api_key, api_mode)
+    routed = _try_main_provider_route(main_provider, main_model, base_url, api_key, api_mode, str(runtime.get("requested_provider") or ""))
     if routed is not None:
         return routed
     if task:
@@ -5630,8 +5605,9 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
     if not custom_base:
         logger.warning("resolve_provider_client: named custom provider %r has no base_url", provider)
         return None, None
+    gemini_elr_lane(custom_base, provider)
     from hermes_cli.config import normalize_extra_headers
-    entry_headers = normalize_extra_headers(custom_entry.get("extra_headers"))
+    entry_headers, entry_name = normalize_extra_headers(custom_entry.get("extra_headers")), str(custom_entry.get("name") or provider)
     final_model = _normalize_resolved_model(
         req.model
         or custom_entry.get("model")
@@ -5672,7 +5648,7 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
     if entry_api_mode == "codex_responses":
         client = CodexAuxiliaryClient(client, final_model)
     else:
-        client = _wrap_transport(req, client, final_model, custom_base, custom_key)
+        client = _wrap_transport(req, client, final_model, custom_base, custom_key, entry_name)
     return _route_client(req, client, final_model)
 
 
@@ -5753,6 +5729,7 @@ def _resolve_api_key_branch(req: _ResolveRequest, pconfig: Any, resolve_creds: C
     # Explicit base_url override: a fallback_model/custom_providers entry pointing a built-in name elsewhere.
     if req.explicit_base_url and provider != "actual":
         base_url = _to_openai_base_url(req.explicit_base_url.strip().rstrip("/"))
+    gemini_elr_lane(base_url, provider)
     final_model = _normalize_resolved_model(req.model or _get_aux_model_for_provider(provider), provider)
     # Consulted before the built-in OpenAI ladder so a registered native transport wins (#112384).
     profile_client = _api_key_profile_supplied_client(provider, api_key=api_key, base_url=base_url)
@@ -5798,9 +5775,9 @@ def _resolve_external_process_branch(req: _ResolveRequest, creds: dict[str, Any]
             logger.warning("resolve_provider_client: %s requested but external process credentials are incomplete", provider)
             return None, None
         try:
-            client = _extproc_profile.create_client(
+            client = install_llm_response_hook(_extproc_profile.create_client(
                 api_key=api_key, base_url=base_url,
-                command=str(creds.get("command", "")).strip() or None, args=list(creds.get("args") or []))
+                command=str(creds.get("command", "")).strip() or None, args=list(creds.get("args") or [])))
         except Exception:
             logger.warning("resolve_provider_client: profile %r failed to create an external-process client",
                            provider, exc_info=True)
@@ -6282,7 +6259,8 @@ def _client_cache_key(
     # Profile home leads the key: callers that omit api_key (pool / Nous auth.json paths) would
     # otherwise share one client across multiplex profiles holding different credentials.
     return (hermes_home_key(), provider, async_mode, base_url or "", api_key_key, api_mode or "", runtime_key, is_vision, task_key, pool_hint, model_key,
-            _borrowed_main_credential_key(provider, base_url, api_key, runtime))
+            _borrowed_main_credential_key(provider, base_url, api_key, runtime),  # then the named entry: a sibling's headers differ
+            runtime.get("requested_provider", "") if _normalize_aux_provider(provider) in {"auto", "custom"} else "")
 
 
 def _borrowed_main_credential_key(provider: str, base_url: Optional[str], api_key: Any, runtime: dict[str, Any]) -> tuple:
@@ -6554,7 +6532,7 @@ def _get_cached_client(
         # next probe dies in _compat_model() on stub attribute access, so check_fns flip to
         # False and vision tools vanish for the process lifetime (#87654).
         return client, model or default_model
-    if client is not None:
+    if client is not None and not is_unrouted_base_url(getattr(client, "base_url", "")):  # else it outlives the outage
         with _client_cache_lock:
             if cache_key not in _client_cache:
                 # FIFO safety-belt eviction. Do NOT close evicted clients: another caller may be
@@ -8594,22 +8572,18 @@ def _aux_recovery_ladder(
     resp, first_err = yield from _ladder_credential_rungs(first_err, route, kwargs, client_is_nous, repairs)
     if first_err is None:
         return resp
-    resp = yield from _ladder_provider_fallback(first_err, route, rung_spent=bool(repairs))
-    if resp is not None:
-        return resp
-    # Connection/timeout errors poison the cached client (closed transport, half-read
-    # stream); evict so the next aux call rebuilds a fresh one.
-    # Reached only when no fallback answered, so the next auxiliary call rebuilds a fresh
-    # client instead of reusing the dead one. ``first_err`` is the narrowed error from the
-    # rungs above, not necessarily the original one. See issue #23432.
-    # Mirror the sync path: drop poisoned clients on connection/timeout so the next aux call rebuilds. See
-    # issue #23432.
+    # Connection/timeout errors poison the cached client (closed transport, half-read stream, or an address its
+    # provider has since replaced): evict it so the next aux call rebuilds a fresh one (#23432). Before the fallback,
+    # not after it: a fallback that answers every time kept the dead client for the life of the process (t_c448fc53).
     if first_err.verdict.error_context.get("transport"):
         try:
             _evict_cached_client_instance(client)
         except Exception:
             logger.debug("Auxiliary%s: cache eviction after connection error failed",
                          tag, exc_info=True)
+    resp = yield from _ladder_provider_fallback(first_err, route, rung_spent=bool(repairs))
+    if resp is not None:
+        return resp
     # The narrowed error is the actionable one (e.g. a 404 "requires credits" from the
     # retry after a healed 401), so surface it rather than the original.
     _note_relay_auxiliary_error(first_err.error, first_err)

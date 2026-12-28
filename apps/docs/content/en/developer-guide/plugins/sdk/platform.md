@@ -98,10 +98,10 @@ CardAdapter.read_intake(read: Callable[..., None], *args: Any) -> None
 
 ### CardAdapter.note_inbound [#card-adapter-note-inbound]
 
-Call where all input of the platform passes, before any filter, merge or queue. Never raises.
+Call where all input of the platform passes, before any filter, merge or queue. `idle`: how many seconds ago it was, for input that the platform repeats at a connect. Never raises.
 
 ```python
-CardAdapter.note_inbound(user_id: Any, kind: str) -> None
+CardAdapter.note_inbound(user_id: Any, kind: str, idle: float = 0.0) -> None
 ```
 
 ### CardAdapter.note_intake_gap [#card-adapter-note-intake-gap]
@@ -126,6 +126,14 @@ Post `questions`: each has `question`, `choices`, `irreversible` and `prefix` (`
 
 ```python
 CardAdapter.send_ask(chat_id: str, questions: list[dict], *, source: SessionSource, session_key: str, metadata: Optional[dict[str, Any]] = None) -> SendResult
+```
+
+### CardAdapter.chat_link [#card-adapter-chat-link]
+
+A web link that opens the chat, `""` where the platform has none.
+
+```python
+CardAdapter.chat_link(chat_id: str) -> str
 ```
 
 ### CardAdapter.asks_have_buttons [#card-adapter-asks-have-buttons]
@@ -460,10 +468,10 @@ PluginAdapter.read_intake(read: Callable[..., None], *args: Any) -> None
 
 ### PluginAdapter.note_inbound [#plugin-adapter-note-inbound]
 
-Call where all input of the platform passes, before any filter, merge or queue. Never raises.
+Call where all input of the platform passes, before any filter, merge or queue. `idle`: how many seconds ago it was, for input that the platform repeats at a connect. Never raises.
 
 ```python
-PluginAdapter.note_inbound(user_id: Any, kind: str) -> None
+PluginAdapter.note_inbound(user_id: Any, kind: str, idle: float = 0.0) -> None
 ```
 
 ### PluginAdapter.note_intake_gap [#plugin-adapter-note-intake-gap]
@@ -480,6 +488,14 @@ Post `questions`: each has `question`, `choices`, `irreversible` and `prefix` (`
 
 ```python
 PluginAdapter.send_ask(chat_id: str, questions: list[dict], *, source: SessionSource, session_key: str, metadata: Optional[dict[str, Any]] = None) -> SendResult
+```
+
+### PluginAdapter.chat_link [#plugin-adapter-chat-link]
+
+A web link that opens the chat, `""` where the platform has none.
+
+```python
+PluginAdapter.chat_link(chat_id: str) -> str
 ```
 
 ### PluginAdapter.asks_have_buttons [#plugin-adapter-asks-have-buttons]

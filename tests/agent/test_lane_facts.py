@@ -18,6 +18,7 @@ from hermes_constants import reset_hermes_home_override, set_hermes_home_overrid
 
 _FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "lane_answers.json").read_text(encoding="utf-8"))
 _TABLE, _FACTS, _ANSWERS = _FIXTURE["table"], _FIXTURE["facts"], _FIXTURE["answers"]
+_CAPABILITIES = {row["name"]: frozenset(row["capabilities"]) for row in _TABLE["pools"]}
 _REGISTRY = {"subs": [{"key": "local"}, {"key": "sub-vps-7"}, {"key": "sub-vps-26", "seat_name": "s"}]}
 
 
@@ -27,12 +28,7 @@ class _Home:
     def __init__(self, root):
         self.table = root / "plugins" / "model-providers" / "lane-names.json"
         self.registry = root / "usage-registry.json"
-        hosts = root / "fleet" / "hosts.json"   # where today's pin_seat finds a seat
         self.table.parent.mkdir(parents=True)
-        hosts.parent.mkdir()
-        hosts.write_text(json.dumps({"hosts": [
-            {"alias": alias, "services": {"a": f"claude-apx-{n}.service", "b": f"claude-bpx-{n}.service"}}
-            for alias, n in (("local", 0), ("sub-vps-7", 7))]}), encoding="utf-8")
         self._tick = 1_000_000_000
 
     def write(self, path, text):
@@ -83,7 +79,7 @@ def test_the_names_are_the_ten_pools_and_19_pins():
 def test_unpublished_lane_is_read_from_its_name(lf, name):
     facts = lf.lane_of(name)
     assert _row(facts) == _FACTS[name]
-    assert facts.capabilities == frozenset()
+    assert facts.capabilities == _CAPABILITIES.get(facts.pool or facts.name, frozenset())
 
 
 @pytest.mark.parametrize("alias,name", [
@@ -105,7 +101,7 @@ def test_not_a_lane(lf, name):
 
 def test_a_pool_rows_capabilities_reach_its_unpublished_lanes(lf, home):
     home.write_table(pools=[
-        {**row, "capabilities": ["eligibility", "from_a_newer_table"]} if row["name"] == "claude-alr" else row
+        {**row, "capabilities": ["eligibility", "from_a_newer_table"] if row["name"] == "claude-alr" else []}
         for row in _TABLE["pools"]])
     assert lf.lane_of("claude-alr").capabilities == {"eligibility"}
     assert lf.lane_of("claude-alx-7").capabilities == {"eligibility"}
@@ -131,6 +127,9 @@ def test_published_facts_win_and_the_same_name_replaces(lf):
     "{", "[]", '{"prefix": "claude-"}', None,
     pytest.param(json.dumps({**_TABLE, "alias_templates": [
         {"old": "claude-bridge-f{n}", "new": "claude-bpx-{n}", "min_n": "x"}]}), id="min_n is no number"),
+    pytest.param(json.dumps({**_TABLE, "alias_templates": [
+        {"old": "claude-bridge-f{n}", "new": "claude-bpx-{n}", "min_n": 0}]}).replace('"min_n": 0', '"min_n": 1e309'),
+                 id="min_n is infinite"),
 ])
 def test_unreadable_table_keeps_the_last_good_facts(lf, home, caplog, broken):
     good, generation = lf.lane_of("claude-elr"), lf.generation()
@@ -181,7 +180,7 @@ def test_a_home_never_answers_with_another_homes_facts(lf, tmp_path, caplog):
         assert len(caplog.records) == 1
         b.write_table()
         assert lf.lane_of("claude-mine") is None
-        assert lf.lane_of("claude-alr").capabilities == frozenset()
+        assert lf.lane_of("claude-alr").capabilities == _CAPABILITIES["claude-alr"]
         assert lf.generation() != generation_a
     a.table.unlink()
     with caplog.at_level(logging.WARNING, logger=lf.__name__), _bound(tmp_path / "a"):
@@ -189,6 +188,18 @@ def test_a_home_never_answers_with_another_homes_facts(lf, tmp_path, caplog):
         assert lf.lane_of("claude-old") is published
         assert lf.generation() == generation_a
     assert len(caplog.records) == 2                          # b's outage did not use up a's warning
+
+
+def test_two_homes_out_at_once_each_get_their_warning(lf, tmp_path, caplog):
+    """Neither outage ends before the other starts, so no recovery can clear the way for the second line."""
+    for name in ("a", "b"):
+        _Home(tmp_path / name)                               # no table in either
+    with caplog.at_level(logging.WARNING, logger=lf.__name__):
+        for name in ("a", "b", "a", "b"):
+            with _bound(tmp_path / name):
+                assert lf.lane_of("claude-alr") is None
+    assert len(caplog.records) == 2
+    assert [str(tmp_path / n) in r.getMessage() for n, r in zip("ab", caplog.records)] == [True, True]
 
 
 def test_the_table_reader_keeps_one_table_per_home(tmp_path):
@@ -248,25 +259,39 @@ _DIALS = {
 }
 
 
-def _agent(name, **extra):
+def _on_relay(name):
+    """Where the pin factory sends a box pin since t_7aee352b: its pool's relay, not the seat's own box."""
+    return _RELAY.get(_FACTS[name]["pool"]) if _FACTS[name]["family"] in "ab" else None
+
+
+def _agent(name, dials=None, **extra):
     """An agent on lane ``name``, as its primary, dialing what the registry says."""
-    url = _DIALS.get(name, "")
+    url = dials or _DIALS.get(name, "")
     wire = "anthropic_messages" if url.endswith("/anthropic") else "chat_completions"
     return SimpleNamespace(provider=name, model="claude-opus-5-5", base_url=url, api_mode=wire, session_id="sid",
                            platform="cli", _primary_runtime={"provider": name, "model": "claude-opus-5-5",
                                                              "base_url": url}, **extra)
 
 
-def _headers_sent(name):
+def _headers_sent(name, dials=None):
     from agent.fork_ext import relay_headers as rh
 
-    agent, kwargs = _agent(name), {}
+    agent, kwargs = _agent(name, dials), {}
     kwargs["extra_headers"] = dict(rh._pool_affinity_headers(agent))
     rh.merge_pool_capability_headers(agent, kwargs)
     rh.stamp_call_id(agent, kwargs)
     rh.stamp_correlation_headers(agent, kwargs)
     rh.stamp_bridge_lane(agent, kwargs)
     return sorted(kwargs["extra_headers"])
+
+
+def _headers_on_relay(name, *, bridge_lane):
+    """``agent.bridge_background_lane`` on or off, for a pin that dials its pool's relay."""
+    from agent.fork_ext import relay_headers as rh
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(rh, "_bridge_lane_enabled", lambda: bridge_lane)
+        return _headers_sent(name, _on_relay(name))
 
 
 def _first_request_pin(name):
@@ -279,7 +304,7 @@ def _first_request_pin(name):
 def _aux_route_offered(name):
     from agent.fork_ext import relay_headers as rh
 
-    return bool(rh._AUX_ROUTE_PROVIDER_RE.fullmatch(name) or rh.direct_pinned_face(name, _DIALS.get(name)))
+    return bool(rh.takes_aux_route_id(name) or rh.direct_pinned_face(name, _DIALS.get(name)))
 
 
 def _eligibility_session_key(name):
@@ -333,8 +358,8 @@ def _checks():
     from agent import request_body_budget as rbb
     from agent import usage_pricing as up
     from agent.fork_ext import relay_headers as rh
+    from hermes_cli import inventory
     from hermes_cli import model_policy as mp
-    from hermes_cli import model_switch as ms
     from tools import cronjob_tools as ct
 
     return {
@@ -344,7 +369,7 @@ def _checks():
         "relay_lanes.box_pin": rl.box_pin,
         "relay_lanes.SEAT_PIN_RE": lambda n: bool(rl.SEAT_PIN_RE.fullmatch(n)),
         "relay_lanes.is_subscription_lane": rl.is_subscription_lane,
-        "fallback_policy.RELAY_PROVIDERS": lambda n: n in fp.RELAY_PROVIDERS,
+        "fallback_policy.pool_can_seat_attribution": lambda n: fp.pool_can(n, "seat_attribution"),
         "fallback_policy.has_seat_signal": fp.has_seat_signal,
         "fallback_policy.pin_seat": fp.pin_seat,
         "fallback_policy.pin_hop": lambda n: fp.pin_hop(n, http_status=429),
@@ -354,10 +379,12 @@ def _checks():
         "fallback_policy.relay_conn_without_evidence": _conn_failure_unproven,
         "fallback_events.quota_seat_on_relay": _quota_seat_on_relay,
         "fallback_wiring.eligibility_session_key": _eligibility_session_key,
-        "chat_completion_helpers.POOLED_PROVIDERS": lambda n: n in cch._POOLED_PROVIDERS,
+        "chat_completion_helpers.POOLED_PROVIDERS": lambda n: "seat_attribution" in cch.pool_capabilities(n),
         "chat_completion_helpers.served_by_seat": lambda n: _served_by(n, "sub-vps-7"),
         "chat_completion_helpers.served_by_credit_key": lambda n: _served_by(n, "credit:sub-vps-7"),
         "relay_headers.headers_sent": _headers_sent,
+        "relay_headers.headers_on_relay[bridge_background_lane on]": lambda n: _headers_on_relay(n, bridge_lane=True),
+        "relay_headers.headers_on_relay[bridge_background_lane off]": lambda n: _headers_on_relay(n, bridge_lane=False),
         "relay_headers.first_request_pin": _first_request_pin,
         "relay_headers.fork_seat_lane": rh.fork_seat_lane,
         "relay_headers.pooled_capability_face": rh.pooled_capability_face,
@@ -366,7 +393,7 @@ def _checks():
         "relay_headers.aux_route_offered": _aux_route_offered,
         "relay_headers.receipt_relay_class": lambda n: rh.receipt_relay_class(n, _DIALS.get(n)),
         "request_body_budget.CLAUDE_ANTHROPIC_RELAY_RE":
-            lambda n: bool(rbb._CLAUDE_ANTHROPIC_RELAY_RE.fullmatch(n)),
+            lambda n: "anthropic_body_cap" in rbb.lane_capabilities(n),
         "usage_pricing.is_notional_anthropic_provider": up.is_notional_anthropic_provider,
         "usage_pricing.custom_lane": lambda n: up._resolve_notional_custom_lane(f"custom:{n}"),
         "model_policy.is_sub_pin_route": lambda n: mp.is_sub_pin_route(None, n),
@@ -374,7 +401,7 @@ def _checks():
         "model_policy.pin_needs_reason": lambda n: mp.pinned_sub_provider_error(None, n) is not None,
         "model_policy.personal_seat": lambda n: mp.personal_seat_pin_reason_error(None, n, "x") is not None,
         "model_policy.PRE_RENAME_PROVIDER_ALIAS_RE": lambda n: bool(mp.PRE_RENAME_PROVIDER_ALIAS_RE.match(n)),
-        "model_switch.picker_hidden": lambda n: bool(ms._PICKER_HIDDEN_FAILOVER_LANE_RE.match(n)),
+        "model_switch.picker_hidden": lambda n: not inventory._apply_desktop_picker_prefs([{"slug": n}]),
         "cronjob_tools.pool_for_single_sub": ct._pool_for_single_sub,
         "cron.jobs.default_fallback_chain": _default_cron_chain,
     }

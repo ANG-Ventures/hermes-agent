@@ -2667,7 +2667,7 @@ class TestQuickSnapshot:
         from hermes_cli.backup import create_quick_snapshot, list_quick_snapshots
 
         # First snapshot: complete (state.db is small, under any cap)
-        first_id = create_quick_snapshot(label="complete", hermes_home=hermes_home)
+        first_id = create_quick_snapshot(label="pre-update", hermes_home=hermes_home, keep=1)
         assert first_id is not None
         first_dir = hermes_home / "state-snapshots" / first_id
         assert (first_dir / "state.db").exists()
@@ -2677,7 +2677,7 @@ class TestQuickSnapshot:
         # Second snapshot: state.db exceeds the 1024-byte cap → skipped for
         # size, but small config files (32-54 bytes) still land in the manifest.
         second_id = create_quick_snapshot(
-            label="oversized", hermes_home=hermes_home, max_file_size=1024, keep=1
+            label="pre-update", hermes_home=hermes_home, max_file_size=1024, keep=1
         )
         assert second_id is not None
         second_dir = hermes_home / "state-snapshots" / second_id

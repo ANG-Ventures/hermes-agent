@@ -25,8 +25,8 @@ logger = logging.getLogger("approval.gate")
 
 class _ApprovalEntry:
     """One pending dangerous-command approval inside a gateway session."""
-    __slots__ = ("authority", "cancelled", "card_deny_only", "data", "event", "expired", "identity", "observers",
-                 "owner", "reason", "result", "settle", "text_deny_only")
+    __slots__ = ("answerer_checked", "authority", "cancelled", "card_deny_only", "data", "event", "expired", "identity",
+                 "observers", "owner", "reason", "result", "settle", "text_deny_only")
 
     def __init__(self, data: dict):
         self.owner = None
@@ -45,6 +45,8 @@ class _ApprovalEntry:
         # Who may answer (gateway.approval_actor): the turn's actor, approvers and admins. Kept off
         # ``data`` so the prompt and replay payloads sent to clients stay exactly what was raised.
         self.authority = _ctx.exec_prompt_authority()
+        # Set by the chat answer paths, in the critical section that settles it, once ``may_answer`` accepted the account.
+        self.answerer_checked = False
         # Surface hook run once when the wait ends by ANY path (answer, timeout, interrupt, /approve from
         # another client): the tui_gateway withdraws its open server→client request through it.
         self.settle = None
@@ -67,7 +69,7 @@ def _same_answerers(leader: dict, follower: dict) -> bool:
     """A follower adopts its leader's answer only when the same people may give it: the default
     (``approvers: ["*"]``, anyone admitted) or the same requester. Otherwise another requester's
     deny (or grant) would answer this wait without its own requester's say."""
-    if leader.get("approvers_only") != follower.get("approvers_only"):
+    if any(leader.get(key) != follower.get(key) for key in ("approvers_only", "identified_only")):
         return False
     if "*" in (follower.get("approvers") or []) and "*" in (leader.get("approvers") or []):
         return True
@@ -167,7 +169,8 @@ def _await_coalesced_leader(session_key: str, leader, payload: dict):
 
 
 def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *, surface: str = "gateway",
-                            identity: str | None = None, coalesce: bool = True) -> dict:
+                            identity: str | None = None, coalesce: bool = True,
+                            authority: dict | None = None) -> dict:
     """Enqueue *approval_data*, notify the user, and block until resolved or timed
     out. Shared by the terminal command guard, the execute_code guard, the plugin
     escalation gate, and MCP elicitation. Returns ``{"resolved", "choice",
@@ -183,7 +186,9 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
 
     ``coalesce=False`` keeps this request its own prompt: a once-only action (a connector send the
     card could not fully name) is consent for this one call, so neither a parallel call nor any
-    answer to another prompt may decide it."""
+    answer to another prompt may decide it.
+
+    *authority* replaces who may answer (default: ``approval.context.exec_prompt_authority``)."""
     from approval import gate as _approval
     from agent.terminal_approval_batch import approval_published, preparing_terminal_approval, register_prepared_approval
 
@@ -201,6 +206,8 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
     owner = current(session_key)
     keys = list(approval_data.get("pattern_keys") or [])
     entry = _ApprovalEntry(approval_data)
+    if authority is not None:
+        entry.authority = authority
     if identity is not None:
         # Two commands that render alike after redaction must not share one session/always answer.
         entry.identity = _identity_digest(identity)

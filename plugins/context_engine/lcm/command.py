@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from enum import Enum
@@ -17,7 +18,7 @@ from typing import Any
 import uuid
 
 from .db_bootstrap import (
-    check_external_content_fts_integrity,
+    _open_background_connection,
     external_content_fts_needs_repair,
     inspect_lcm_schema_health,
     join_background_integrity_scans,
@@ -48,13 +49,15 @@ from .presets import (
     suggest_preset_for_engine,
     unsupported_runtime_fields_text,
 )
+from .fts_index import ExternalContentFtsSpec
+from .fts_integrity import check_external_content_fts_integrity, check_for_repair, repair_apply_lines, repair_state, unchecked_reason
 from .maintenance import backup_database, rotate_backup_database
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
 from .rollup_store import RollupStore
 from .session_patterns import build_session_match_keys, matches_session_pattern
-from .sqlite_util import connect_read
+from .sqlite_util import connect_read, says_nothing_about_the_data
 from .store import build_message_fts_spec
 from .chunking import (
     VALID_CONTENT_POLICIES,
@@ -925,7 +928,7 @@ def _scan_fts_repair(engine) -> dict[str, Any]:
     for label, spec in specs.items():
         try:
             structural_needs_repair = external_content_fts_needs_repair(conn, spec)
-            integrity_check = check_external_content_fts_integrity(conn, spec)
+            integrity_check = check_for_repair(conn, spec)
             integrity_status = str(integrity_check.get("status") or "fail")
             needs_repair = structural_needs_repair or integrity_status == "fail"
             content_count = int(conn.execute(
@@ -944,13 +947,14 @@ def _scan_fts_repair(engine) -> dict[str, Any]:
                 "integrity_detail": integrity_check.get("detail"),
                 "error": None,
             }
-        except Exception as exc:  # pragma: no cover - defensive
+        except Exception as exc:
+            not_read = says_nothing_about_the_data(exc)
             checks[label] = {
                 "ok": False,
-                "needs_repair": True,
+                "needs_repair": not not_read,
                 "content_rows": None,
                 "fts_rows": None,
-                "integrity_status": "error",
+                "integrity_status": "unchecked" if not_read else "error",
                 "integrity_detail": str(exc),
                 "error": str(exc),
             }
@@ -962,13 +966,13 @@ def _scan_fts_repair(engine) -> dict[str, Any]:
 
 def _doctor_repair_text(engine) -> str:
     scan = _scan_fts_repair(engine)
+    unchecked = any(item["integrity_status"] == "unchecked" for item in scan["checks"].values())
     lines = [
         "LCM doctor repair",
-        f"status: {'repair-needed' if scan['needs_repair'] else 'ok'}",
+        f"status: {'repair-needed' if scan['needs_repair'] else 'unchecked' if unchecked else 'ok'}",
     ]
     for label, item in scan["checks"].items():
-        state = "repair-needed" if item["needs_repair"] else "ok"
-        lines.append(f"{label}: {state}")
+        lines.append(f"{label}: {repair_state(item)}")
         if item["error"]:
             lines.append(f"{label}_error: {item['error']}")
         else:
@@ -998,10 +1002,12 @@ def _doctor_repair_apply_text(engine) -> str:
     # via a race (F3).
     join_background_integrity_scans()
 
-    conn = engine._store.connection
     try:
-        messages_result = repair_external_content_fts(conn, build_message_fts_spec())
-        nodes_result = repair_external_content_fts(conn, build_nodes_fts_spec())
+        # A connection of its own: on the shared one another thread's open ingest would make the repair part of that
+        # transaction, and the whole rebuild would then hold the write lock.
+        with closing(_open_background_connection(str(backup["db_path"]))) as conn:
+            messages_result = repair_external_content_fts(conn, build_message_fts_spec())
+            nodes_result = repair_external_content_fts(conn, build_nodes_fts_spec())
     except sqlite3.Error as exc:
         return "\n".join([
             "LCM doctor repair apply",
@@ -1013,19 +1019,18 @@ def _doctor_repair_apply_text(engine) -> str:
             "note: backup was created before repair apply",
         ])
 
+    unchecked = messages_result.get("unchecked") or nodes_result.get("unchecked")
     return "\n".join([
         "LCM doctor repair apply",
-        "status: ok",
+        f"status: {'unchecked' if unchecked else 'ok'}",
         f"database_path: {backup['db_path']}",
         f"backup_path: {backup['backup_path']}",
         f"backup_size: {_fmt_size(int(backup['backup_size']))}",
-        f"messages_fts_rebuilt: {_fmt_bool(messages_result['rebuilt'])}",
-        f"messages_fts_triggers_recreated: {_fmt_bool(messages_result['triggers_recreated'])}",
-        f"messages_fts_degraded: {_fmt_bool(messages_result['degraded'])}",
-        f"nodes_fts_rebuilt: {_fmt_bool(nodes_result['rebuilt'])}",
-        f"nodes_fts_triggers_recreated: {_fmt_bool(nodes_result['triggers_recreated'])}",
-        f"nodes_fts_degraded: {_fmt_bool(nodes_result['degraded'])}",
+        *repair_apply_lines("messages_fts", messages_result),
+        *repair_apply_lines("nodes_fts", nodes_result),
         "note: backup created before repair apply",
+        *(["note: an unchecked index was not rebuilt; run `/lcm doctor repair apply` again once the cause is gone"]
+          if unchecked else []),
     ])
 
 
@@ -1283,6 +1288,18 @@ def _doctor_source_apply_text(engine) -> str:
     ])
 
 
+def _doctor_index_check(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> tuple[int | str, str, dict[str, str]]:
+    """``(row count, ok | fail | unchecked | error: ..., the check's result)``."""
+    try:
+        count = int(conn.execute(f"SELECT COUNT(*) FROM {spec.table_name}").fetchone()[0])
+        result = check_external_content_fts_integrity(conn, spec)
+    except Exception as exc:  # health: allow BLE001 -- the doctor reports whatever went wrong
+        if says_nothing_about_the_data(exc):
+            return f"error: {exc}", "unchecked", {"status": "unchecked", "detail": str(exc)}
+        return f"error: {exc}", f"error: {exc}", {"status": "fail", "detail": str(exc)}
+    return count, "ok" if result["status"] == "pass" else result["status"], result
+
+
 def _doctor_text(engine) -> str:
     db_path = Path(engine._store.db_path)
     runtime_identity = engine.get_runtime_identity()
@@ -1314,37 +1331,13 @@ def _doctor_text(engine) -> str:
         integrity = f"error: {exc}"
         issues.append("sqlite_integrity")
 
-    def _fts_text_status(result: dict[str, Any]) -> str:
-        status = str(result.get("status") or "fail")
-        return "ok" if status == "pass" else status
-
-    try:
-        store_fts_count = int(store_conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0])
-        store_fts_integrity = check_external_content_fts_integrity(store_conn, build_message_fts_spec())
-        store_fts = _fts_text_status(store_fts_integrity)
-        if store_fts == "fail":
-            issues.append("messages_fts")
-        elif store_fts == "unchecked":
-            recommended_actions.append("rerun `/lcm doctor` with read-write SQLite access if a deep messages FTS check is needed")
-    except Exception as exc:  # pragma: no cover - defensive
-        store_fts_count = f"error: {exc}"
-        store_fts = f"error: {exc}"
-        store_fts_integrity = {"status": "fail", "detail": str(exc)}
-        issues.append("messages_fts")
-
-    try:
-        node_fts_count = int(dag_conn.execute("SELECT COUNT(*) FROM nodes_fts").fetchone()[0])
-        node_fts_integrity = check_external_content_fts_integrity(dag_conn, build_nodes_fts_spec())
-        node_fts = _fts_text_status(node_fts_integrity)
-        if node_fts == "fail":
-            issues.append("nodes_fts")
-        elif node_fts == "unchecked":
-            recommended_actions.append("rerun `/lcm doctor` with read-write SQLite access if a deep nodes FTS check is needed")
-    except Exception as exc:  # pragma: no cover - defensive
-        node_fts_count = f"error: {exc}"
-        node_fts = f"error: {exc}"
-        node_fts_integrity = {"status": "fail", "detail": str(exc)}
-        issues.append("nodes_fts")
+    store_fts_count, store_fts, store_fts_integrity = _doctor_index_check(store_conn, build_message_fts_spec())
+    node_fts_count, node_fts, node_fts_integrity = _doctor_index_check(dag_conn, build_nodes_fts_spec())
+    for label, kind, status in (("messages_fts", "messages", store_fts), ("nodes_fts", "nodes", node_fts)):
+        if status == "unchecked":
+            recommended_actions.append(f"deep {kind} FTS check not done; `/lcm doctor repair` does it by hand and may block saves meanwhile")
+        elif status != "ok":
+            issues.append(label)
 
     # A prior non-blocking background integrity scan (issue #6) records a
     # persisted ``fts_integrity_failed:<table>`` flag when it finds corruption
@@ -1709,9 +1702,9 @@ def _doctor_text(engine) -> str:
         f"message_sessions_total: {total_message_sessions}",
         f"summary_nodes_total: {total_nodes}",
         f"summary_node_sessions_total: {total_node_sessions}",
-        f"messages_fts: {store_fts}",
+        f"messages_fts: {store_fts}{unchecked_reason(store_fts_integrity)}",
         f"messages_fts_rows: {store_fts_count}",
-        f"nodes_fts: {node_fts}",
+        f"nodes_fts: {node_fts}{unchecked_reason(node_fts_integrity)}",
         f"nodes_fts_rows: {node_fts_count}",
         f"largest_content_rows: {payload_risks['largest_content_rows']}",
         f"largest_tool_calls_rows: {payload_risks['largest_tool_calls_rows']}",

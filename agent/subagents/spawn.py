@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # ``agent.subagents.config``. Mutable flag globals live only in their owning module.
 from agent.subagents import child_run as _child_run  # a run's knobs are read, and patched, there
 from agent.subagents import config as delegate_tool_config
-from agent.subagents import results_folder
+from agent.subagents import auth_lock_retry, results_folder
 from agent.subagents import live_log  # called through its owner so a rebinding of live_log.create_live_transcripts applies
 from agent.subagents.auto_resume import refuse_waiting_duplicates
 from agent.subagents.dispatch_receipts import admit
@@ -42,10 +42,10 @@ from agent.subagents.child_run import (
     _Heartbeat, _validate_child_output_schema,
 )
 from agent.subagents.config import (
-    DEFAULT_MAX_ITERATIONS, _DEFAULT_MAX_CONCURRENT_CHILDREN, _get_max_async_children, _get_max_concurrent_children,
+    _RUNTIME_PROVIDER_CUSTOM, DEFAULT_MAX_ITERATIONS, _DEFAULT_MAX_CONCURRENT_CHILDREN, _get_max_async_children, _get_max_concurrent_children,
     _get_detached_background, _get_max_spawn_depth, _get_oneshot_max_children, _get_orchestrator_enabled,
     _get_max_iterations, _inherit_parent_capabilities, _merge_request_overrides, _resolve_child_credential_pool,
-    _resolve_child_runtime, _resolve_delegation_credentials,
+    _get_unit_store, _resolve_child_runtime, _resolve_delegation_credentials,
     _subagent_auto_approve, _subagent_auto_deny,
 )
 from agent.subagents import batch as _batch_mod
@@ -67,6 +67,7 @@ from tools.delegate_tool_tasks import (
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
 )
 from agent.subagents.resumable import refused_start
+from agent.subagents.storage_retry import run_child_turn
 from agent.subagents.tuning import pin_child_service_tier
 from agent.subagents.redaction import redact_child_result, redact_child_text, redact_summary
 from agent.subagents.toolsets import (
@@ -99,7 +100,6 @@ from typing import Callable, Tuple
 from agent.interrupt_compat import request_hard_interrupt
 from agent.session_activity import format_iteration_progress
 from tools.builtin.files import state as file_state
-from agent.subagents.config import _RUNTIME_PROVIDER_CUSTOM
 # Sibling-owned helpers the fork's inline _run_single_child / delegate_task still call directly.
 from agent.subagents.registry import _close_subagent_steering
 from agent.subagents.results import (
@@ -107,6 +107,7 @@ from agent.subagents.results import (
 )
 from tools.delegate_tool_tasks import _recover_tasks_from_json_string, _validate_batch_tasks
 from tools.registry import tool_error
+from tools.unit_recall import reading_own_lineage
 
 
 _ROLES = frozenset({"leaf", "orchestrator"})
@@ -1433,8 +1434,12 @@ def _apply_output_schema(
     first_text = result.get("final_response") or ""
     schema_valid, schema_errors = validate_output(first_text, output_schema)
     retries = 0
+    # A turn stopped because its rows could not be saved gets no correction: its text is the failure's explanation,
+    # and the correction would take those rows as history, which marks them saved without writing them.
+    unsaved = str(result.get("failure_reason") or "").startswith("session_persistence_failed")
     if (
         not schema_valid
+        and not unsaved
         and first_text.strip()
         and not result.get("interrupted", False)
     ):
@@ -1457,11 +1462,9 @@ def _apply_output_schema(
                 with _inline_turn(child), child_profile_scope(child), delegated_child_context(
                     str(getattr(child, "session_id", "") or ""), delegation_id=_kernel_owner_session_id(child),
                 ), bound(getattr(child, "_pool_lease", None)):
-                    retry_result = child.run_conversation(
-                        user_message=retry_prompt,
-                        task_id=child_task_id,
-                        stream_callback=stream_callback,
-                        conversation_history=history,
+                    retry_result = run_child_turn(
+                        child, retry_prompt, conversation_history=history,
+                        task_id=child_task_id, stream_callback=stream_callback,
                     )
         except _LateTurnStalled:
             raise
@@ -3068,12 +3071,9 @@ def _run_single_child(
                         delegated_child_context(str(getattr(child, "session_id", "") or ""),
                                                 delegation_id=_kernel_owner_session_id(child)), \
                         _dpp.bound(getattr(child, "_pool_lease", None)):
-                    return child.run_conversation(
-                        user_message=user_message,
-                        task_id=child_task_id,
-                        stream_callback=_relay_child_text,
-                        **({"conversation_history": conversation_history}
-                           if conversation_history is not None else {}),
+                    return run_child_turn(
+                        child, user_message, conversation_history=conversation_history,
+                        task_id=child_task_id, stream_callback=_relay_child_text,
                     )
             finally:
                 _clear_child_send_origin(_origin_tokens)
@@ -4275,7 +4275,7 @@ def build_recovered_delegation_runner(
             raise ValueError("recovered delegate_task returned a non-object payload")
         return parsed
 
-    return _runner
+    return reading_own_lineage(_runner) if _get_unit_store() == "own" else _runner
 
 
 def _credential_overrides(creds: dict[str, Any], routing_cfg: dict[str, Any]) -> dict[str, Any]:
@@ -4704,8 +4704,7 @@ def _delegate_task_impl(
     # ({provider, model, base_url, api_key, api_mode}); the /review engine
     # uses it to route its reviewer subagent onto ``auxiliary.review``
     # without touching the global delegation pin.
-    # Keep the route and its fallback policy together through child construction
-    # (upstream c47bf78d68): ``routing_cfg`` rides into _build_child_agent.
+    # ``routing_cfg`` rides into _build_child_agent, keeping route and fallback policy together (upstream c47bf78d68).
     routing_cfg = credentials_cfg if credentials_cfg is not None else cfg
     try:
         from tools.delegate_tool_fork import normalize_inherit_mode, resolve_inherit_mode
@@ -4721,7 +4720,8 @@ def _delegate_task_impl(
         # own route) resolves once, here. Every other call asks the active delegation provider per task, below.
         _own_route = None
         if _only_parent_routes or model or provider or credentials_cfg is not None or _recovery_spec:
-            _own_route = _resolve_delegation_credentials({} if _only_parent_routes else routing_cfg, parent_agent)
+            _own_route = auth_lock_retry.call_route(
+                _resolve_delegation_credentials, {} if _only_parent_routes else routing_cfg, parent_agent, _recovery_spec)
     except ValueError as exc:
         return tool_error(str(exc))
     if _recovery_spec and not model and _inherited_route and _model_pinned:
@@ -4945,9 +4945,9 @@ def _delegate_task_impl(
     live_deleg_id, live_writers, live_paths = live_log.create_live_transcripts(
         task_list, context, model=creds.get("model"), provider=creds.get("provider"),
         model_requested=_model_requested,
-        # A detached child writes the transcripts its dispatch advertised.
-        delegation_id=(_recovery_spec or {}).get("live_delegation_id") or None,
-        home=_live_home,
+        # A unit run from its record (its own process, or a restart's) continues the folder its dispatch advertised.
+        delegation_id=(_recovery_spec or {}).get("live_delegation_id") or (_recovery_spec or {}).get("delegation_id"),
+        home=_live_home, adopt=_recovery_spec is not None,
     )
     if route_refused:  # settled before anything runs: transcripts and manifest show the refusal
         _settle_refused_transcripts(route_refused, live_deleg_id, live_writers, _live_home)
@@ -5399,7 +5399,7 @@ def _delegate_task_impl(
         # headroom (split across the batch) before they enter the parent's
         # conversation. Full text is spilled to disk so nothing is lost.
         # Covers both the single-task and batch paths. See PR #9126.
-        _finalize_child_results(results, task_list, children, parent_agent)
+        answers = _finalize_child_results(results, task_list, children, parent_agent)
 
         total_duration = round(time.monotonic() - overall_start, 2)
 
@@ -5427,7 +5427,7 @@ def _delegate_task_impl(
                 if _show_paths and _idx < len(live_paths):
                     entry["live_transcript"] = live_paths[_idx]
         if any(writer is not None for writer in live_writers):  # else the directory is another call's
-            update_manifest_statuses(live_deleg_id, results, home=_live_home)
+            update_manifest_statuses(live_deleg_id, results, home=_live_home, answers=answers)
         finish_delegation_unit(task_list, results, background=not honor_parent_interrupt)
 
         from tools.delegate_pool_placement import batch_summary
@@ -5795,12 +5795,7 @@ def _delegate_task_impl(
                 )
             if live_paths and _show_paths:
                 payload["live_transcripts"] = list(live_paths)
-                payload["live_transcripts_hint"] = (
-                    "Each subagent streams a human-readable transcript of its "
-                    "operations to the file listed above (append-only, one per "
-                    "task). Read or `tail -f` these paths at any time to watch "
-                    "a child work while it runs."
-                )
+                payload["live_transcripts_hint"] = _batch_mod._BACKGROUND_NOTES["live_transcripts_hint"]
             return json.dumps(payload, ensure_ascii=False)
 
         return _reject_admission(dispatch.get("reason") or "admission_unavailable", dispatch)

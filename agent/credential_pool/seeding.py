@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import fields, replace
 from datetime import datetime
 from typing import Any, Callable, Optional
@@ -774,7 +776,32 @@ def hydrate_pool_rows(provider: str, entries: list[PooledCredential], disk_ids: 
     return changed, owns_provider
 
 
+_POOLS_OFF: ContextVar[bool] = ContextVar("_POOLS_OFF", default=False)
+
+
+@contextmanager
+def without_pools():
+    """Resolve a route from config and environment alone. Loading a pool can rewrite ``auth.json`` and picking from one
+    can drop a dead login, so a caller that only asks where a route goes must do neither: here ``load_pool`` raises,
+    which every resolver takes as "no pool"."""
+    token = _POOLS_OFF.set(True)
+    try:
+        yield
+    finally:
+        _POOLS_OFF.reset(token)
+
+
+def has_stored_login(provider: str) -> bool:
+    """Whether the pool of ``provider`` holds a login that is in neither the environment nor the config. Read-only."""
+    rows = [r for r in read_credential_pool(provider) if isinstance(r, dict)]
+    entries = [PooledCredential.from_dict(provider, row) for row in rows]
+    hydrate_pool_rows(provider, entries, {row["id"] for row in rows if row.get("id")})
+    return any(not str(e.source).startswith(("env:", "config:", "model_config")) for e in entries)
+
+
 def load_pool(provider: str) -> CredentialPool:
+    if _POOLS_OFF.get():
+        raise RuntimeError("credential pools are off here (without_pools)")
     provider = (provider or "").strip().lower()
     if provider == "openai-codex":
         # Codex pools are always loaded at their explicit auth-store owner

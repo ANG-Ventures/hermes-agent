@@ -26,6 +26,7 @@ from gateway.platforms.base_log_safety import _log_safe_path, describe_proxy_err
 from gateway.platforms.base_image_sniff import _looks_like_image
 from gateway.platforms.base_media_flags import pad_inline_flags
 from gateway.platforms.base_kanban_media import _kanban_attachment_roots, _kanban_board_db_paths
+from gateway.platforms.resolved_path_cache import ResolvedPathCache
 from gateway.run_plugin_rewire import snapshot_platform_factories, wire_platform_handlers
 from gateway.runtime_footer import footer_onto_photo_caption, send_footer_unless_captioned
 from gateway.platforms.session_model import _SessionModelSettingsMixin
@@ -1268,19 +1269,17 @@ def _resolve_path(path: Path, *, strict: bool = False, expand: bool = False) -> 
         return None
 
 
+_resolved_denied_paths = ResolvedPathCache()
+
+
 def _path_under_denied_prefix(resolved: Path) -> bool:
     """True if ``resolved`` lives under a deny-listed system path — except a denied prefix that
     IS the running user's own home: ``/root`` is listed so a non-root gateway can't deliver
     another user's home, but a root-run gateway's own deliverables live under ``$HOME=/root``.
     Credential sub-dirs (``~/.ssh``, ``~/.hermes/.env``) stay blocked (more-specific entries)."""
     home = _resolve_path(Path(os.path.expanduser("~")))
-    for denied in _media_delivery_denied_paths():
-        resolved_denied = _resolve_path(denied, expand=True)
-        if resolved_denied is None:
-            continue
-        if deny_path_under(resolved, resolved_denied) and resolved_denied != home:
-            return True
-    return False
+    denied_paths = _resolved_denied_paths.get(_media_delivery_denied_paths(), lambda p: _resolve_path(p, expand=True))
+    return any(deny_path_under(resolved, denied) and denied != home for denied in denied_paths)
 
 
 def _file_is_recently_produced(resolved: Path, window_seconds: float) -> bool:
@@ -1573,10 +1572,6 @@ MEDIA_TAG_CLEANUP_RE = re.compile(
     r'''(?:\\[nrt])+(?=[\s`"'*_,;:)\]}\[''' + _MEDIA_CJK_TERMINATORS + r''']|MEDIA:|$))''',
     re.IGNORECASE)
 
-# Extension-less (Caddyfile) / unknown-ext (.py, .log) tags deliver only after
-# ``validate_media_delivery_path`` accepts them, so injected paths that don't validate stay visible.
-# The bare path class is whitespace-bounded (a tag glued to the next ``MEDIA:`` or prose must not
-# absorb it); spaced paths are recovered by ``_match_extensionless_path`` with on-disk validation.
 # Paths NOT covered by MEDIA_TAG_CLEANUP_RE's extension alternation — both extension-less files (Caddyfile,
 # Dockerfile, Makefile) and files with an unknown extension (.py, .log, .weirdext, ...) — are validated and
 # delivered via MEDIA_EXTENSIONLESS_TAG_RE. Every ``MEDIA:`` path is therefore deliverable regardless of
@@ -1603,19 +1598,21 @@ MEDIA_EXTENSIONLESS_TAG_RE = re.compile(
     re.IGNORECASE)
 
 
-def _match_extensionless_path(scan_text: str, match: re.Match) -> Optional[tuple[str, int]]:
+def ask_host(question: str, path: str) -> Any:
+    """What the MEDIA tag scan asks about a path, answered from the filesystem now. A caller on the event
+    loop passes an ``ask`` that only looks answers up (``SettledMediaPaths``)."""
+    return validate_media_delivery_path(path) if question == "deliverable" else _existing_regular_file(path)
+
+
+def _match_extensionless_path(scan_text: str, match: re.Match, ask=ask_host) -> Optional[tuple[str, int]]:
     """Extensionless MEDIA tag match -> validated on-disk ``(safe_path, end_offset)`` or None: the
     captured path first, then extended across single spaces (max 8 tokens, never past a newline
-    or the next ``MEDIA:``).
-
-    Unknown-extension paths containing spaces deliver (#24032). Returns ``(safe_path, end_offset)`` where
-    ``end_offset`` is the index in ``scan_text`` just past the matched path, or ``None`` when nothing
-    validates.
-    """
+    or the next ``MEDIA:``), so unknown-extension paths containing spaces deliver (#24032).
+    ``end_offset`` is the index in ``scan_text`` just past the matched path."""
     path = _normalize_media_tag_path(match.group("path"))
     if not path:
         return None
-    safe = validate_media_delivery_path(path)
+    safe = ask("deliverable", path)
     if safe:
         return safe, match.end("path")
     start = match.start("path")
@@ -1629,7 +1626,7 @@ def _match_extensionless_path(scan_text: str, match: re.Match) -> Optional[tuple
         if not token:
             break
         tok_end = pos + token.end()
-        safe = validate_media_delivery_path(_normalize_media_tag_path(segment[:tok_end]))
+        safe = ask("deliverable", _normalize_media_tag_path(segment[:tok_end]))
         if safe:
             return safe, start + tok_end
         pos = tok_end
@@ -1676,22 +1673,22 @@ def _terminal_sentinel_start(text: str) -> int:
     return start if start < end else -1
 
 
-def _mask_media_scan_text(text: str) -> str:
+def _mask_media_scan_text(text: str, ask=ask_host) -> str:
     """Offset-preserving mask of protected spans (code, quotes, JSON string values) and of a
     terminal ``<|eos|>`` sentinel, so a tag glued to it ends on whitespace like any other.
     BasePlatformAdapter is defined later in this module; resolved at call time."""
     A = BasePlatformAdapter
-    masked = A._mask_json_string_media(A._mask_protected_spans(text))
+    masked = A._mask_json_string_media(A._mask_protected_spans(text, ask))
     start = _terminal_sentinel_start(text)
     if start >= 0:
         masked = _blank_spans(masked, [(start, len(text.rstrip()))])
     return masked
 
 
-def _deliverable_tag_spans(text: str) -> list:
+def _deliverable_tag_spans(text: str, ask=ask_host) -> list:
     """Spans to delete from ``text``: its deliverable MEDIA tags (located on the masked copy)
     plus a terminal ``<|eos|>`` sentinel, which is a control token and never user content."""
-    spans = _real_media_tag_spans(_mask_media_scan_text(text))
+    spans = _real_media_tag_spans(_mask_media_scan_text(text, ask), ask)
     start = _terminal_sentinel_start(text)
     if spans and start >= 0:
         spans.append((start, len(text.rstrip())))
@@ -1701,36 +1698,36 @@ def _deliverable_tag_spans(text: str) -> list:
 _BACKUP_END = re.compile(r"\.(?:" + _MEDIA_EXT_ALTERNATION + r")_\S+(?=\s)", re.IGNORECASE)
 
 
-def _media_tag_matches(masked: str):
+def _media_tag_matches(masked: str, ask=ask_host):
     # A spaced match can run into prose ending in a known extension. Keep a real full
     # filename first; otherwise stop at a real backup, before the first-space fallback.
     for match in MEDIA_TAG_CLEANUP_RE.finditer(masked):
         raw = match.group("path")
-        if (end := _BACKUP_END.search(raw)) and not _existing_regular_file(_normalize_media_tag_path(raw)):
+        if (end := _BACKUP_END.search(raw)) and not ask("exists", _normalize_media_tag_path(raw)):
             shorter = MEDIA_TAG_CLEANUP_RE.match(masked, match.start(), match.start("path") + end.end())
-            if shorter and _existing_regular_file(_normalize_media_tag_path(shorter.group("path"))):
+            if shorter and ask("exists", _normalize_media_tag_path(shorter.group("path"))):
                 match = shorter
         yield match
 
 
-def _extensionless_media_matches(masked: str):
+def _extensionless_media_matches(masked: str, ask=ask_host):
     """Yield ``(match, safe_path, end_offset)`` for every extension-less / unknown-extension MEDIA tag in
     ``masked`` that validates, skipping one inside a REAL known-extension file's tag (spaced path, #78383)."""
-    known = [m.span() for m in _media_tag_matches(masked) if "MEDIA:" not in m.group("path")
-             and _existing_regular_file(_normalize_media_tag_path(m.group("path")))]
+    known = [m.span() for m in _media_tag_matches(masked, ask) if "MEDIA:" not in m.group("path")
+             and ask("exists", _normalize_media_tag_path(m.group("path")))]
     for match in MEDIA_EXTENSIONLESS_TAG_RE.finditer(masked):
         path = _normalize_media_tag_path(match.group("path"))
         if path and _path_lacks_deliverable_extension(path) and not any(s <= match.start() < e for s, e in known):
-            resolved = _match_extensionless_path(masked, match)
+            resolved = _match_extensionless_path(masked, match, ask)
             if resolved is not None:
                 yield match, resolved[0], resolved[1]
 
 
-def _real_media_tag_spans(masked: str) -> list:
+def _real_media_tag_spans(masked: str, ask=ask_host) -> list:
     """(start, end) spans of deliverable MEDIA tags on a masked copy: known-extension tags
     unconditionally, extension-less / unknown ones only if validate_media_delivery_path accepts."""
-    spans: list = [m.span() for m in _media_tag_matches(masked)]
-    spans.extend((match.start(), end) for match, _, end in _extensionless_media_matches(masked))
+    spans: list = [m.span() for m in _media_tag_matches(masked, ask)]
+    spans.extend((match.start(), end) for match, _, end in _extensionless_media_matches(masked, ask))
     return spans
 
 
@@ -1768,7 +1765,7 @@ def _delete_spans(text: str, spans: list) -> str:
     return "".join(chars)
 
 
-def _strip_media_tag_directives(text: str) -> str:
+def _strip_media_tag_directives(text: str, ask=ask_host) -> str:
     """Remove MEDIA: tags and [[audio_as_voice]] / [[as_document]] markers so they never render
     as text (backstop after ``extract_media``). Protected spans are mask-located only — tags
     inside them are neither stripped nor mangled, matching ``extract_media`` so display and
@@ -1779,7 +1776,7 @@ def _strip_media_tag_directives(text: str) -> str:
     if not text or not _has_media_directives(text):
         return text
     cleaned = text.replace("[[audio_as_voice]]", "").replace("[[as_document]]", "")
-    return _delete_spans(cleaned, _deliverable_tag_spans(cleaned))
+    return _delete_spans(cleaned, _deliverable_tag_spans(cleaned, ask))
 
 
 def cache_document_from_bytes(data: bytes, filename: str) -> str:
@@ -3599,19 +3596,17 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         await self.stop_typing(chat_id)
 
     async def send_multiple_images(
-        self, chat_id: str, images: list[tuple[str, str]],
-        metadata: Optional[dict[str, Any]] = None, human_delay: float = 0.0) -> SendResult:
+        self, chat_id: str, images: list[tuple[str, str]], metadata: Optional[dict[str, Any]] = None, human_delay: float = 0.0) -> SendResult:
         """Send ``(url, alt)`` images (``http(s)://`` or ``file://``) one by one (GIFs via ``send_animation``,
-        local files via ``send_image_file``); override to bundle natively (Signal). Returns success when at
-        least one image was delivered (a ``link_fallback`` text is not one, #160210) — the outcome the turn-level
-        delivery tracker records; every override must return it, or a media-only turn reports FAILURE (#106153)."""
-        delivered = shown = False  # shown: a link or notice reached the chat, so a failed batch says link_fallback
+        local files via ``send_image_file``); override to bundle natively (Signal). Success = at least one image delivered
+        (not a ``link_fallback`` text, #160210; a media-only turn reads it, #106153). ``raw_response["undelivered_images"]``: each lost image the chat was not told of -> its error ("" = no answer)."""
+        from gateway.platforms._shared import undelivered_error
+        undelivered, delivered, shown = {}, False, False  # shown: a link or notice reached the chat, so a failed batch says link_fallback
         for image_url, alt_text in images:
             if human_delay > 0:
                 await asyncio.sleep(human_delay)
             try:
-                logger.info("[%s] Sending image: %s (alt=%d chars)", self.name,
-                            safe_url_for_log(image_url), len(alt_text or ""))
+                logger.info("[%s] Sending image: %s (alt=%d chars)", self.name, safe_url_for_log(image_url), len(alt_text or ""))
                 if image_url.startswith("file://"):
                     from urllib.request import url2pathname
                     sender, url_kw = self.send_image_file, {"image_path": url2pathname(image_url[7:])}
@@ -3621,15 +3616,17 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                     sender, url_kw = self.send_image, {"image_url": image_url}
                 img_result = await sender(chat_id=chat_id, **url_kw, caption=alt_text or None, metadata=metadata)
                 shown = shown or img_result.success or bool(isinstance(r := img_result.raw_response, dict) and r.get("failure_notice_sent"))
+                delivered = delivered or (img_result.success and not img_result.link_fallback)
+                undelivered.update({} if (missed := undelivered_error(img_result)) is None else {image_url: missed})
                 if not img_result.success:
                     logger.error("[%s] Failed to send image: %s", self.name, img_result.error)
-                else:
-                    delivered = delivered or not img_result.link_fallback
             except Exception as img_err:
+                undelivered[image_url] = "" if isinstance(img_err, TimeoutError) else str(img_err) or type(img_err).__name__
                 logger.error("[%s] Error sending image: %s", self.name, img_err, exc_info=True)
         if not images:
             return SendResult(success=False, error="no images to send")
-        return SendResult(success=delivered, error=None if delivered else "all images failed to send", link_fallback=shown and not delivered)
+        return SendResult(success=delivered, error=None if delivered else "all images failed to send", link_fallback=shown and not delivered,
+                          raw_response={"undelivered_images": undelivered} if undelivered else None)
 
     async def send_image(
         self, chat_id: str, image_url: str, caption: Optional[str] = None,
@@ -3714,15 +3711,14 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
     ) -> SendResult:
         """Present an optional media diagnostic without losing the requested caption.
 
-        Preserve the legacy fallback-text receipt when shown (``shown_metadata`` is the exact
-        metadata the legacy shown path passed; default None keeps callers that sent none
-        byte-identical). When hidden, preserve the media failure even if the independent
-        caption itself was delivered.
-        """
+        Preserve the legacy fallback-text receipt when shown, marked as a warning's (``shown_metadata`` is the exact
+        metadata the legacy shown path passed; default None keeps callers that sent none byte-identical). When
+        hidden, preserve the media failure even if the independent caption itself was delivered."""
+        from gateway.platforms._shared import warned_instead
         result = await self.emit_warning(chat_id, f"{caption}\n{notice}" if caption else notice,
                                          reply_to=reply_to, metadata=shown_metadata)
         if result is not None:
-            return result
+            return warned_instead(result, notice)
         if caption:
             await self.send(chat_id, caption, reply_to=reply_to, metadata=metadata)
         return SendResult(success=False, error=notice)
@@ -3862,7 +3858,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         return [p for p in safe_paths if p]
 
     @staticmethod
-    def _mask_protected_spans(content: str) -> str:
+    def _mask_protected_spans(content: str, ask=ask_host) -> str:
         """Blank fenced code, inline code and blockquotes (length-preserving so regex offsets stay
         valid) against MEDIA: false positives; backtick-quoted paths inside MEDIA: tags stay
         scannable."""
@@ -3877,7 +3873,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             inner = m.group(0)[1:-1].strip()
             if inner.upper().startswith("MEDIA:"):
                 candidate = _normalize_media_tag_path(inner[6:])
-                if candidate and validate_media_delivery_path(candidate):
+                if candidate and ask("deliverable", candidate):
                     continue  # Real deliverable tag in inline code — keep it scannable
             spans.append((start, m.end()))
         spans.extend(m.span() for m in re.finditer(r'^>.*$', content, re.MULTILINE))
@@ -3946,13 +3942,13 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         return media, cleaned
 
     @staticmethod
-    def strip_media_directives_for_display(text: str) -> str:
+    def strip_media_directives_for_display(text: str, ask=ask_host) -> str:
         """Strip MEDIA: directives from streamed/display text. Known-extension tags are
         removed unconditionally (as ``MEDIA_TAG_CLEANUP_RE``); extension-less tags only when
         ``validate_media_delivery_path`` accepts the path, so undeliverable paths stay visible."""
         if not _has_media_directives(text):
             return text
-        return re.sub(r'\n{3,}', '\n\n', _strip_media_tag_directives(text)).rstrip()
+        return re.sub(r'\n{3,}', '\n\n', _strip_media_tag_directives(text, ask)).rstrip()
 
     @staticmethod
     def extract_local_files(content: str) -> tuple[list[str], str]:
@@ -4567,9 +4563,6 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             or result.retry_after is not None
             or self._is_retryable_error(error_str)
         )
-        # Timeouts: not safe to retry (may have delivered) and not a formatting error.
-        if not is_network and self._is_timeout_error(error_str):
-            return result
         if is_network:
             # A server-requested retry_after (Telegram FloodWait) overrides backoff, once per send.
             server_retry_after = result.retry_after
@@ -4649,6 +4642,8 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         if self._is_partial_delivery(result):
             # Part of a split payload is already on screen; a plain-text re-send of the whole would duplicate it.
             logger.warning("[%s] Send failed after partial delivery: %s — not re-sending as plain text", self.name, error_str)
+            return result
+        if self._is_timeout_error(error_str):  # first try or a retry: it may have arrived, so nothing is sent again
             return result
         logger.warning("[%s] Send failed: %s — trying plain-text fallback", self.name, error_str)
         fallback_result = await self._send_plain_fallback(chat_id, content, reply_to=reply_to, metadata=metadata)
@@ -5376,19 +5371,19 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         pre_extract = response
         # Rebind the routed profile for Docker translation and bare-path validation (#109024).
         with self._media_delivery_scope(event.source):
-            media_files, response = self.extract_media(response)
-            media_files = self.filter_media_delivery_paths(media_files, session_key=session_key)
+            media_files, response = await asyncio.to_thread(self.extract_media, response)
+            media_files = await asyncio.to_thread(self.filter_media_delivery_paths, media_files, session_key=session_key)
             images, text_content = self.extract_images(response)
             # Strip any remaining internal directives from message body (fixes #1561). _strip_media_directives
             # shares MEDIA_TAG_CLEANUP_RE, so a MEDIA: tag with an unknown extension is intentionally left in
             # the body for extract_local_files below to pick up rather than silently dropped (#34517).
-            text_content = _strip_media_directives(text_content).strip()
+            text_content = (await asyncio.to_thread(_strip_media_directives, text_content)).strip()
             if images:
                 logger.info("[%s] extract_images found %d image(s) in response (%d chars)", self.name, len(images), len(response))
             local_files = []
             if not is_ephemeral_response:
                 local_files, text_content = self.extract_local_files(text_content)
-                local_files = self.filter_local_delivery_paths(local_files, session_key=session_key)
+                local_files = await asyncio.to_thread(self.filter_local_delivery_paths, local_files, session_key=session_key)
         history = (await self._bounded_history_media_paths_for_session(session_key)
                    if local_files else None)
         if history:
@@ -5401,7 +5396,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             logger.info("[%s] extract_local_files found %d file(s) in response", self.name, len(local_files))
         # Recover text only when extraction left no attachments (#29346).
         if not (text_content or images or local_files or media_files):
-            _recovered = _strip_media_directives(response).strip()
+            _recovered = (await asyncio.to_thread(_strip_media_directives, response)).strip()
             if _recovered:
                 logger.warning("[%s] response_delivery_recovered: extract pipeline "
                                "reduced a non-empty response (%d chars) to empty with "

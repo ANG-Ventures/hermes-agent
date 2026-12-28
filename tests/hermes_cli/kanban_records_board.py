@@ -50,6 +50,11 @@ def isolate(tmp_path: Path, monkeypatch) -> Path:
     return home
 
 
+def switch(home: Path, **modes: str) -> None:
+    lines = "".join(f"  {name}: '{mode}'\n" for name, mode in modes.items())
+    (home / "config.yaml").write_text(f"records:\n{lines}", encoding="utf-8")
+
+
 def columns(conn: sqlite3.Connection, table: str) -> list:
     return [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
 

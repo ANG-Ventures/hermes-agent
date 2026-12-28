@@ -1,5 +1,6 @@
 """Delivery policy for engine diagnostics, never assistant or command responses."""
 
+from agent.notice_text import NoticeKind, notice_kind
 from gateway.display_config import display_scope, resolve_display_setting
 
 
@@ -10,6 +11,8 @@ class DiagnosticText(str):
     Durable carriers must serialize their own category, not this in-memory marker.
     """
 
+    kind: NoticeKind = NoticeKind.DIAGNOSTIC
+
 
 class WaitNoticeText(DiagnosticText):
     """A wall-budget wait notice (``agent.fallback_wall_budget.notice_due``, solo or shared).
@@ -18,10 +21,25 @@ class WaitNoticeText(DiagnosticText):
     failed turn is not one of these and still posts.
     """
 
+    kind = NoticeKind.WAIT
+
 
 class TerminalFailureText(DiagnosticText):
     """The turn-ending provider failure status: the failed turn's final reply repeats it, so chat
     surfaces drop this copy whatever its length or shape (#72131)."""
+
+    kind = NoticeKind.TERMINAL_FAILURE
+
+
+def as_diagnostic(message: str) -> DiagnosticText:
+    """*message* as a ``DiagnosticText`` that keeps the producer's kind and narrower class."""
+    if isinstance(message, DiagnosticText):
+        return message
+    text = DiagnosticText(message)
+    kind = notice_kind(message)
+    if kind is not NoticeKind.OTHER:
+        text.kind = kind
+    return text
 
 
 def is_warning_status(event_type: str, message: str) -> bool:

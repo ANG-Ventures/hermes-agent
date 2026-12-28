@@ -138,6 +138,29 @@ def _clear_wake_episode(key: str, room: str) -> None:
         logger.error("kanban wake-drop episode clear for %s not dispatched", room, exc_info=True)
 
 
+OWED_PRODUCER = "gateway-fabric-owed"
+_owed_paged: Set[str] = set()
+
+
+def page_owed_bookkeeping(profile: str, reason: str) -> bool:
+    """Page once per profile and gateway process when the notes of what a chat is owed after it ran on a pool
+    computer could not be read or written beside a reply (``gateway.fabric_turn``). The reply is not held back
+    and the line stays owed, so this is the only witness. True when a page was dispatched. Never raises."""
+    if profile in _owed_paged:
+        return False
+    try:
+        why = " ".join(str(reason).split())[:REASON_CHARS] or "(no detail)"
+        _dispatch(["page", "--producer", OWED_PRODUCER, "--key", profile, "--remind-h", "inf", "--text",
+                   f"🔴 **Pool-computer chat notes** · profile `{profile}`\nreason: {why}\n"
+                   "-# The reply was not held back; what the chat is owed could not be read or recorded, and "
+                   "stays owed. One page per profile per gateway start."], None)
+        _owed_paged.add(profile)
+        return True
+    except Exception:
+        logger.error("owed-notes page for %s not dispatched", profile, exc_info=True)
+        return False
+
+
 def _forget(key: str) -> None:
     handle = _open_episodes.pop(key, None)
     if handle is not None:

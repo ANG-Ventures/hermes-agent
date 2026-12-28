@@ -40,7 +40,7 @@ from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, fetch_model_metadata
 from agent.native_compaction import native_compaction_settings, resolve_native_compaction_capabilities
 from agent.process_transport import is_local_server
 from agent.agent_init_ollama import _clamp_compressor_to_ollama_num_ctx, _configure_ollama_num_ctx
-from agent.agent_init_compression_notice import _emit_compression_summary
+from agent.agent_init_compression_notice import _emit_compression_summary, refuse_compaction_rotation
 from agent.primary_runtime_snapshot import _snapshot_primary_runtime
 from agent.process_bootstrap import _install_safe_stdio
 from agent.subdirectory_hints import SubdirectoryHintTracker
@@ -1537,7 +1537,7 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         checkpoint_required=checkpoint_required,
         # In-place compaction: no session-id rotation. default=True MUST match DEFAULT_CONFIG
         # (a False default flipped agents into rotation mode when the key was omitted).
-        in_place=is_truthy_value(cfg.get("in_place"), default=True),
+        in_place=refuse_compaction_rotation(cfg),
         # Opt-in: micro-compaction rewrites sent history per turn (breaks the cache prefix).
         micro_compact=is_truthy_value(cfg.get("micro_compact"), default=False),
         # Pass cadence in completed turns; each pass costs one prompt-cache break (>= 1).

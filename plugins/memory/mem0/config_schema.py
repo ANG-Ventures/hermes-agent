@@ -43,6 +43,9 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "hindsight_host": _STR,
     "hindsight_api_key": _STR,
     "hindsight_bank": _STR,  # absent = the user_id
+    "hindsight_key_refresh": _BOOL + _STR,  # on a 401, read hindsight_api_key here again and retry once; absent = off
+    "hindsight_atomic_delete": _BOOL,  # keyed single-memory tools; absent = off
+    "hindsight_curate": _BOOL,  # forget/delete of one fact of a captured turn; absent = off
     # identity
     "user_id": _STR,
     "agent_id": _STR,
@@ -58,6 +61,8 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "temporal_search": _BOOL + _STR,
     "temporal_tz": _STR,
     "temporal_overfetch": _NUM,
+    "owner_rule_label": _BOOL + _STR,  # default true; false = uncited owner rules are recalled without a label
+    "show_learned_date": _BOOL + _STR,  # default false; README "When a fact was learned"
     "retrieval_kill": _DICT,
     "hindsight_kill": _DICT,
     "prefetch_relevance_floor": _DICT,
@@ -114,7 +119,8 @@ BLOCKS: Dict[str, Dict[str, Tuple[type, ...]]] = {
     "mem0_gbrain": {"enabled": _BOOL + _STR, "prefetch_enabled": _BOOL + _STR,
                     "search_enabled": _BOOL + _STR, "url": _STR, "creds_path": _STR,
                     "total_deadline_s": _NUM, "mem0_budget_s": _NUM, "min_score": _NUM,
-                    "prefetch_limit": _NUM, "search_limit": _NUM, "intent_min_tokens": _NUM},
+                    "prefetch_limit": _NUM, "search_limit": _NUM, "intent_min_tokens": _NUM, "text_chars": _NUM,
+                    "private_slug_prefixes": _DICT},
     "mem0_history_hint": {"enabled": _BOOL + _STR, "max_terms": _NUM},
     "graph": {"ssh_host": _STR, "container": _STR},
 }
@@ -160,6 +166,28 @@ def gbrain_block(cfg: Any) -> Tuple[str, Any]:
     return "mem0_gbrain", None
 
 
+def private_slug_prefixes(block_cfg: Any) -> Dict[str, List[str]]:
+    """`private_slug_prefixes` of a gbrain block as {prefix: [chat or thread ids]}; absent -> {}.
+    ValueError when it is set to anything else (null included): a privacy filter that cannot be read
+    must never pass for "no filter"."""
+    if not isinstance(block_cfg, dict) or "private_slug_prefixes" not in block_cfg:
+        return {}
+    raw = block_cfg["private_slug_prefixes"]
+    if not isinstance(raw, dict) or not all(
+            k.strip() and isinstance(ids, list) and all(_type_ok(i, (str, int)) for i in ids)
+            for k, ids in raw.items()):
+        raise ValueError("private_slug_prefixes must be an object of slug prefix -> list of chat or thread ids")
+    return {k: [str(i) for i in ids] for k, ids in raw.items()}
+
+
+def _private_prefix_errors(block: str, block_cfg: Any) -> List[Tuple[str, str, str]]:
+    try:
+        private_slug_prefixes(block_cfg)
+    except ValueError as e:
+        return [("error", f"{block}.private_slug_prefixes", str(e))]
+    return []
+
+
 RETIRED = {"mem0_qmd", "qmd", "qmd_total_deadline_s"}
 CAPTURE_VALUES = {"auto", "on", "true", "1", "off", "manual", "false", "0"}
 RERANK_VALUES = {"off", "builtin"}
@@ -168,6 +196,19 @@ BACKEND_VALUES = {"mem0", "hindsight"}
 
 def _truthy(v: Any) -> bool:
     return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+def reject_constant(value: str):
+    raise ValueError("nonstandard JSON constant")
+
+
+def route_problem(key: str, value: Any) -> str:
+    """Check explicit values before the loader drops empty settings."""
+    if key == "backend" and (not isinstance(value, str) or value.strip().lower() not in BACKEND_VALUES):
+        return "backend is not mem0 or hindsight"
+    if key in ("hindsight_atomic_delete", "hindsight_curate") and type(value) is not bool:
+        return f"{key} is not true or false"
+    return ""
 
 
 def _tname(t: Tuple[type, ...]) -> str:
@@ -190,6 +231,9 @@ def validate(cfg: Any, *, env_keys: Optional[set] = None) -> List[Tuple[str, str
     if not isinstance(cfg, dict):
         return [("error", "", "mem0.json is not a JSON object")]
     for k, v in cfg.items():
+        if problem := route_problem(k, v):
+            out.append(("error", k, problem))
+            continue
         if k in RETIRED:
             out.append(("warn", k, "retired key (qmd leg removed); delete it"))
             continue
@@ -218,12 +262,15 @@ def validate(cfg: Any, *, env_keys: Optional[set] = None) -> List[Tuple[str, str
                 require(b, block, sk)
             except MissingConfigKey as e:
                 out.append(("error", e.key, "required when the block is enabled: no default"))
+        out.extend(_private_prefix_errors(block, b))
     # The same verdicts as _resolve_backend (this file imports nothing outside the stdlib).
     backend = str(cfg.get("backend") or "mem0").strip().lower()
     recall = str(cfg.get("recall_backend") or backend).strip().lower()
     hs_host = str(cfg.get("hindsight_host") or "").strip()
     bad = [(k, v) for k, v in (("backend", backend), ("recall_backend", recall)) if v not in BACKEND_VALUES]
     for key, _ in bad:
+        if key == "backend":  # already reported by route_problem
+            continue
         out.append(("error", key, f"want one of {sorted(BACKEND_VALUES)}: the provider stays on mem0"))
     if not bad and backend == "hindsight" and recall == "mem0":
         out.append(("error", "recall_backend", "mem0 would never see what backend hindsight writes: "
@@ -287,7 +334,7 @@ def scan_home(home: str) -> List[Dict[str, Any]]:
             continue
         try:
             with open(path, encoding="utf-8-sig") as f:
-                cfg = json.load(f)
+                cfg = json.load(f, parse_constant=reject_constant)
             findings = validate(cfg, env_keys=_env_keys(os.path.join(os.path.dirname(path), ".env")))
         except (OSError, ValueError) as e:
             findings = [("error", "", f"unreadable: {type(e).__name__}")]

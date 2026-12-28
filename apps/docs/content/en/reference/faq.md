@@ -800,8 +800,8 @@ Skills with very long descriptions are truncated to 40 characters in the Telegra
    hermes backup
    ```
    This saves a zip archive at `~/hermes-backup-<timestamp>.zip`.
-   The full backup covers configuration, credentials, memories, skills, sessions,
-   and agents under the Hermes data root. It is not an application or runtime image.
+   The full backup covers configuration, credentials, memories, skills, the default agent's
+   sessions, and agents under the Hermes data root (named agents without their conversation history). It is not an application or runtime image.
 
 3. Copy the zip to the new machine and import it:
    ```bash
@@ -834,7 +834,7 @@ The imported agent will have all config, memories, sessions, and skills from the
 | :--- | :--- | :--- |
 | **Use Case** | **Full machine migration** | **Porting/sharing a specific agent** |
 | **Scope** | Hermes data root, with the exclusions listed below | Single agent directory |
-| **Includes** | All agents, global config, API keys, sessions | Single agent: SOUL.md, memories, sessions, skills |
+| **Includes** | All agents, global config, API keys, the default agent's sessions | Single agent: SOUL.md, memories, sessions, skills |
 | **Credentials** | **Included** (`.env` and `auth.json`) | **Excluded** (stripped for safe sharing) |
 | **Format** | `.zip` | `.tar.gz` |
 
@@ -843,6 +843,7 @@ The full backup excludes:
 - The source checkout, dependency environments, and downloaded tools, models, and runtimes.
 - Build caches, checkpoints, previous backups, and quick snapshots.
 - Browser profiles, including copies of real-browser credentials.
+- The conversation history of named agents (`state.db`, `lcm.db`, `lcm-archive.db` under `profiles/<name>/`). The backup and the import both list what was left out.
 - Bytecode, SQLite sidecars, `gateway.pid`, `cron.pid`, and `.backup.lock`.
 
 `hermes backup --quick` saves selected state files instead of a full archive.

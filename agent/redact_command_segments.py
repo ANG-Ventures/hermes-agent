@@ -1,5 +1,12 @@
 """Quote-aware pipeline/sequence splitting for agent.redact's command classifiers (moved from agent.redact)."""
 
+import re
+
+# ``ssh [options] host [options] command``. Possessive runs keep it linear.
+_SSH_WORD = r"""(?:'[^']*'|"[^"]*"|[^\s'"])++"""
+_SSH_OPTIONS = rf"(?:\s++-(?:[46AaCfGgKkMNnqsTtVvXxYy]*+[BbcDEeFIiJLlmOoPpQRSWw]\s*+{_SSH_WORD}|[46AaCfGgKkMNnqsTtVvXxYy-]++(?=\s)))*+"
+_SSH_RE = re.compile(rf"(?:\S*/)?ssh{_SSH_OPTIONS}\s++(?!-){_SSH_WORD}{_SSH_OPTIONS}\s++(.+)", re.DOTALL)
+
 
 def _command_segments(command: str) -> list[str]:
     """Pipeline/sequence segments, split only on unquoted ``| ; &`` so an
@@ -29,3 +36,17 @@ def _command_segments(command: str) -> list[str]:
     if seg:
         segments.append(seg)
     return segments
+
+
+def ssh_remote_command(segment: str) -> str:
+    """The command an ``ssh`` segment runs on the remote host, without its local quoting; ``""`` when
+    the segment's executable is not ``ssh`` or it names no command."""
+    match = _SSH_RE.match(segment)
+    if not match:
+        return ""
+    remote = match.group(1)
+    quote = remote[0]
+    if quote not in "'\"":
+        return remote
+    remote = remote[1:remote.rfind(quote)]
+    return re.sub(r'\\(["$])', r"\1", remote) if quote == '"' else remote

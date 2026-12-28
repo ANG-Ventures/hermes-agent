@@ -48,6 +48,7 @@ from agent.model_metadata import (
     estimate_request_tokens_rough,
 )
 from agent.route_identity import ROUTE_NOTE_DISPLAY_KIND
+from agent.session_persistence import stamp_review_prompt
 from agent.route_note_ingest import (
     relabel_replayed_user_content, relabel_route_note_content, relabel_route_note_text,
 )
@@ -325,7 +326,7 @@ def _maybe_title_session_at_turn_start(
         # same ``x-opencode-session`` affinity as the turn it belongs to (#112717).
         main_runtime = {
             k: getattr(agent, k, None)
-            for k in ("model", "provider", "base_url", "api_key", "api_mode", "session_id")
+            for k in ("model", "provider", "requested_provider", "base_url", "api_key", "api_mode", "session_id")
         }
         # See #19027.
         upgrade = maybe_auto_title(
@@ -1017,9 +1018,8 @@ def _stage_turn_user_message(
     # CLI input is stamped when staged; gateway input may carry the platform event
     # time. Preserve either value and cover any legacy unstamped handoff.
     stamp_message_timestamp(user_msg, timestamp=persist_user_timestamp)
-
-    # Synthesized turns stamp their transcript type so the crash persist writes a typed
-    # row; the model still receives role/content unchanged (api_messages strips both).
+    stamp_review_prompt(agent, user_msg)  # before the turn-start flush stores the row
+    # Synthesized turns stamp their transcript type so the crash persist writes a typed row (never sent to the model).
     if persist_user_display_kind:
         user_msg["display_kind"] = persist_user_display_kind
     if persist_user_display_metadata:
@@ -2166,6 +2166,7 @@ def build_api_messages(
     from agent.conversation_loop import _clone_message_for_send
     from agent.message_sanitization import neutralize_failed_turn_notice_rows
     from agent.replay_cleanup import canonicalize_replay_history
+    from tools.delegate_tool_fork import mark_fork_cut
 
     has_current = isinstance(current_turn_user_idx, int) and 0 <= current_turn_user_idx < len(messages)
     current_turn_message = messages[current_turn_user_idx] if has_current else None
@@ -2198,7 +2199,6 @@ def build_api_messages(
     # BEFORE PERSISTENCE_ONLY_MESSAGE_FIELDS strips TOOL_CALL_UIDS / TOOL_CALL_UID below.
     from session_rules.recovery import alias_duplicate_occurrence_wire_ids
     canonical_messages = alias_duplicate_occurrence_wire_ids(canonical_messages)
-
     api_messages = []
     # A provider that keeps its own transcript (a bridge over a resident CLI session) is told each row's ids and
     # not sent the harness-authored interrupt-close row (t_f40dc54a): it never produced that reply, and answers it
@@ -2208,7 +2208,7 @@ def build_api_messages(
     # Only the Responses converter needs the root boundary. Mark its wire copy, not durable
     # history or unrelated transports: later user-role nudges must not renew a task deadline.
     root = len(canonical_messages) - (len(messages) - split) if has_current else len(canonical_messages)
-    for idx, msg in enumerate(canonical_messages):
+    for idx, msg in enumerate(mark_fork_cut(agent, canonical_messages, root if has_current else 0)):
         if _owns_transcript and is_interrupt_close_row(msg):
             continue
         # Metadata-only provider events (fork, agent/confab_notice.py) are durable UI

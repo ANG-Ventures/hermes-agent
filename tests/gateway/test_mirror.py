@@ -6,6 +6,7 @@ from unittest.mock import patch, MagicMock
 
 import gateway.mirror as mirror_mod
 from gateway.mirror import (
+    Mirror,
     mirror_to_session,
     _find_session_id,
 )
@@ -99,7 +100,7 @@ class TestMirrorToSession:
                 user_id="alice",
             )
 
-        assert result is True
+        assert result is Mirror.MIRRORED
         mock_sqlite.assert_called_once()
         assert mock_sqlite.call_args[0][0] == "sess_alice"
 
@@ -121,7 +122,7 @@ class TestMirrorToSession:
              patch("persistence_assembly.open_persistence", _fake_open_persistence(broken_db, [])):
             result = mirror_to_session("telegram", "123", "Hello!")
 
-        assert result is False
+        assert result is Mirror.NOT_WRITTEN
         broken_db.messages.append.assert_called_once()
 
 

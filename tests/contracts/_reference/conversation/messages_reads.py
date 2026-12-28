@@ -6,9 +6,10 @@ import json
 from typing import Any, Iterator, Optional, Sequence
 
 from dataclasses import replace
+from functools import partial
 
 from persistence import ProfileScope, RowVisibility
-from session_rules.fork_markers import OVERSIZED_USER_PROMPT, STEER_ORIGIN_HEADER
+from session_rules.fork_markers import OVERSIZED_USER_PROMPT, steer_origin_names
 from session_rules.media import ARCHIVE_POINTER_MARKERS
 from session_rules.turns import STEER_DISPLAY_KIND, WITHHELD_PROMPT
 from persistence.conversation.messages import (
@@ -462,6 +463,13 @@ class MessageReadsMixin(MessageBase):
             and not (unless_flag and (row.message.display_metadata or {}).get(unless_flag))
             for row in transcript.rows)
 
+    def knows_platform_message_id(self, platform_message_id: str, *, unless_flag: str, transport_profile: Optional[str] = None) -> bool:
+        scope = self._backend.scope
+        sessions = self._sessions(scope)
+        return any(self.has_platform_message_id(SessionId(sid), platform_message_id, unless_flag)
+                   for sid in self._ns(scope)["transcripts"]
+                   if transport_profile is None or sessions.get(sid, {}).get("transport_profile") == transport_profile)
+
     def _active_users(self, session_id: SessionId) -> list[_StoredRow]:
         transcript = self._transcript(self._backend.scope, session_id)
         return [row for row in (transcript.active() if transcript else ()) if row.message.role == "user"]
@@ -490,10 +498,7 @@ class MessageReadsMixin(MessageBase):
 
     def has_steered_platform_message_id(self, session_id: SessionId, platform_message_id: str) -> bool:
         transcript = self._transcript(self._backend.scope, session_id)
-        ids = (f'"message_id": "{platform_message_id}"', f'"message_id": {platform_message_id},')
-
-        def named(text: Any) -> bool:
-            return isinstance(text, str) and STEER_ORIGIN_HEADER in text and any(i in text for i in ids)
+        named = partial(steer_origin_names, platform_message_id=str(platform_message_id))
         return transcript is not None and any(
             row.message.role == "user" and (named(row.message.content)
                                             or (row.message.display_kind == STEER_DISPLAY_KIND and named(row.message.api_content)))

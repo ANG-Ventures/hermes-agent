@@ -403,15 +403,15 @@ def note_turn_persisted(agent):
 
 
 def repair_message_sequence_with_cursor(agent, messages: list[dict]) -> int:
-    """Run :func:`repair_message_sequence` and keep ``_last_flushed_db_idx`` consistent. Repair
-    shrinks the list in place; counting identity-preserved survivors of the flushed prefix gives
-    the exact new cursor, whereas a ``min()`` clamp would skip unflushed rows (used only without a snapshot)."""
+    """Run :func:`repair_message_sequence` and keep ``_last_flushed_db_idx`` consistent. Repair shrinks the list in place; counting
+    identity-preserved survivors of the flushed prefix gives the exact new cursor (a ``min()`` clamp skips unflushed rows)."""
     from agent.context_compressor import _DB_PERSISTED_MARKER
+    from agent.session_persistence import repair_message_sequence_with_origins
 
     flush_cursor = getattr(agent, "_last_flushed_db_idx", None)
     flushed_ids = {id(m) for m in messages[:flush_cursor]} if isinstance(flush_cursor, int) and flush_cursor > 0 else None
     stamped_ids = {id(m) for m in messages if isinstance(m, dict) and m.get(_DB_PERSISTED_MARKER)}
-    repairs = repair_message_sequence(agent, messages)
+    repairs = repair_message_sequence_with_origins(agent, messages)
     if repairs > 0:
         # A stamped survivor that lost its marker was mutated in place by a merge/prune pass; the
         # bounded flush scan would skip past it inside the identity-matched prefix, so force a
@@ -1204,7 +1204,7 @@ def restore_primary_runtime(agent, *, _policy_decision=None, _failed_class=None)
             from agent.auxiliary_client import set_runtime_main
             _pri_aux_key = agent.api_key if isinstance(getattr(agent, "api_key", ""), str) else ""
             set_runtime_main(
-                agent.provider, agent.model,
+                agent.provider, agent.model, requested_provider=agent.requested_provider,
                 base_url=agent.base_url, api_key=_pri_aux_key, api_mode=agent.api_mode,
             )
         except Exception:
@@ -1700,7 +1700,7 @@ def _provider_supplied_client(agent, client_kwargs: dict) -> Any | None:
     if profile is None:
         return None
     try:
-        return profile.create_client(**client_kwargs)
+        return install_llm_response_hook(profile.create_client(**client_kwargs))
     except Exception:
         if getattr(profile, "auth_type", "") == "external_process" or getattr(profile, "strict_client", False):
             raise
@@ -1759,6 +1759,10 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     client_kwargs = dict(client_kwargs)
     if client_kwargs.get("base_url"):
         client_kwargs["base_url"] = _to_openai_base_url(client_kwargs["base_url"])
+    from agent.fork_ext.relay_headers import require_loopback_lane
+    from agent.openai_client_transport import install_http_client
+    loopback_lane = require_loopback_lane(
+        client_kwargs.get("base_url"), getattr(agent, "provider", ""), getattr(agent, "requested_provider", ""))
     try:
         from providers import get_provider_profile
 
@@ -1799,22 +1803,7 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
             "%s client created from provider profile (%s, shared=%s) %s",
             agent.provider, reason, shared, agent._client_log_context(),
         )
-        return install_llm_response_hook(provider_client)
-    # TCP keepalives so dead provider connections are detected (~60s) instead of hanging in
-    # CLOSE-WAIT. Injected into the local copy only, so each client gets its own httpx.Client;
-    # pinned by tests/agent/test_create_openai_client_reuse.py. What IS shared across those per-client wrappers is the
-    # connection pool: ``build_keepalive_http_client`` mounts a process-shared ``HTTPTransport``
-    # behind a per-client view whose ``close()`` is a no-op for the pool, so a closed wrapper
-    # never takes a sibling's (or the successor's) connections with it
-    # (tests/agent/test_shared_http_transport.py).
-    # Without this, a peer that drops mid-stream leaves the socket in a state where epoll_wait never fires,
-    # ``httpx`` read timeout may not trigger, and the agent hangs until manually killed. Probes after 30s
-    # idle, retry every 10s, give up after 3 → dead peer detected within ~60s. Safety against #10933: the
-    # ``client_kwargs = dict(client_kwargs)`` above means this injection only lands in the local per-call
-    # copy, never back into ``agent._client_kwargs``. Each ``_create_openai_client`` invocation therefore
-    # gets its OWN fresh ``httpx.Client`` whose lifetime is tied to the OpenAI client it is passed to. When
-    # the OpenAI client is closed (rebuild, teardown, credential rotation), the paired ``httpx.Client``
-    # closes with it, and the next call constructs a fresh one — no stale closed transport can be reused.
+        return provider_client
     # Bedrock Mantle: the ``aws-sdk`` placeholder is a sentinel for IAM-chain auth, not a bearer token.
     # Every rebuild from bare ``{api_key, base_url}`` kwargs (switch_model, fallback restore, credential
     # rotation, request-scoped clients) must reinstall the SigV4 http_client or Mantle answers 401.
@@ -1824,10 +1813,7 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
         configure_bedrock_openai_client_kwargs(
             client_kwargs, timeout=timeout if isinstance(timeout, (int, float)) else None,
         )
-    if "http_client" not in client_kwargs:
-        keepalive_http = agent._build_keepalive_http_client(client_kwargs.get("base_url", ""), verify=httpx_verify)
-        if keepalive_http is not None:
-            client_kwargs["http_client"] = keepalive_http
+    install_http_client(agent, client_kwargs, loopback_lane, httpx_verify)
     # Retries belong to the outer conversation loop (honors Retry-After); SDK retries would
     # double-retry inside it (#26293). auxiliary_client keeps its own retry policy.
     client_kwargs.setdefault("max_retries", 0)
@@ -1842,12 +1828,12 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     apply_xai_grok_proxy_headers(client_kwargs)
     # ``process_bootstrap.OpenAI`` is a lazy SDK proxy; resolved at call time so tests can patch it.
     from agent import process_bootstrap
-    client = process_bootstrap.OpenAI(**client_kwargs)
+    client = install_llm_response_hook(process_bootstrap.OpenAI(**client_kwargs))
     # Routing proxies name the deployment they served in a response header (#54864).
     from agent.served_model import install_served_model_capture
     install_served_model_capture(agent, client)
     _ra().logger.info("OpenAI client created (%s, shared=%s) %s", reason, shared, agent._client_log_context())
-    return install_llm_response_hook(client)
+    return client
 
 
 def _apply_switched_provider_request_overrides(agent, new_provider):

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
+from agent.notice_text import NoticeKind, notice_kind
 from agent.replay_cleanup import strip_stale_dangerous_confirmations
 from gateway import early_tool_line
 from gateway.config import Platform
@@ -109,6 +110,12 @@ def _tool_lifecycle_payload(call_id, tool_name, args) -> dict:
     return payload
 
 
+def _tool_start_payload(call_id, tool_name, args, client_turn_id=None) -> dict:
+    """``tool.start``: the lifecycle contract, plus the name the client gave this turn when it gave one."""
+    payload = _tool_lifecycle_payload(call_id, tool_name, args)
+    return {**payload, "client_turn_id": client_turn_id} if client_turn_id else payload
+
+
 def _tool_complete_payload(call_id, tool_name, args, result, *, is_error=None, verbose=False) -> dict:
     """``tool.complete`` as every viewer reads it: the start contract plus the executor's verdict and
     the result (ACP renders paths/output and failure from it), and ``result_text`` under /verbose."""
@@ -129,14 +136,18 @@ def publish_worker_tool_event(authority, session_id, generation, frame) -> bool:
     (the shared viewer stream and this admission's API observers). False for any other frame."""
     kind = frame.get("type")
     fields = {"type", "tool_call_id", "name", "args"} | ({"result", "is_error"} if kind == "tool.complete" else set())
+    from gateway.session_surface import is_client_turn_id
+    named = kind == "tool.start" and "client_turn_id" in frame
+    if named:
+        fields.add("client_turn_id")
     if (kind not in ("tool.start", "tool.complete") or set(frame) != fields
             or not isinstance(frame["tool_call_id"], str) or not isinstance(frame["name"], str)
-            or not isinstance(frame["args"], dict)
+            or not isinstance(frame["args"], dict) or (named and not is_client_turn_id(frame["client_turn_id"]))
             or (kind == "tool.complete" and (not isinstance(frame["result"], str) or type(frame["is_error"]) is not bool))):
         return False
     call_id, name, args, result = frame["tool_call_id"], frame["name"], frame["args"], frame.get("result")
     if kind == "tool.start":
-        payload = _tool_lifecycle_payload(call_id, name, args)
+        payload = _tool_start_payload(call_id, name, args, frame.get("client_turn_id"))
     else:
         verbose = getattr(authority.sessions[session_id], "tool_progress_mode", None) == "verbose"
         payload = _tool_complete_payload(call_id, name, args, result, is_error=frame["is_error"], verbose=verbose)
@@ -1300,7 +1311,8 @@ class GatewayTurnProgressMixin:
         if local_viewer_turn(self):
             from gateway import local_viewer_events
             local_viewer_events.note_tool_start(self, call_id, tool_name, args)
-        self._publish_execution("tool.start", _tool_lifecycle_payload(call_id, tool_name, args))
+        from gateway.session_surface import surface_client_turn_id
+        self._publish_execution("tool.start", _tool_start_payload(call_id, tool_name, args, surface_client_turn_id()))
         self._publish_api_tool("tool.start", call_id, tool_name, args)
         if self._ctx._voice_ack_guild[0] is not None:
             self.voice_ack_callback(call_id, tool_name, args)
@@ -1523,13 +1535,13 @@ class GatewayTurnProgressMixin:
         route-notice outbox so the next turn in this chat redelivers it (t_b2e9bb23).
         """
         from gateway.run import (
-            _is_model_route_change_status, _prepare_gateway_status_message,
-            _redact_gateway_user_facing_secrets, _send_or_update_status_coro,
+            _prepare_gateway_status_message, _redact_gateway_user_facing_secrets, _send_or_update_status_coro,
         )
         from gateway.run_status_filter import status_chat_type
         from gateway.warning_notifications import is_warning_status, render_notification
         ctx = self._ctx
-        is_route_change = _is_model_route_change_status(message)
+        kind = notice_kind(message)  # the producer's stamp, never the wording; a line that lost it is posted
+        is_route_change = kind is NoticeKind.ROUTE_CHANGE
         dropped = False if is_route_change else None
 
         def _warn_route_drop(reason: str, detail: str = "") -> None:
@@ -1564,15 +1576,14 @@ class GatewayTurnProgressMixin:
                 write_route_notice_agent_log(ctx.source, redacted)
                 return False
         else:
-            from gateway.response_filters import is_compaction_announce, lifecycle_notice_muted
-            if is_compaction_announce(message) and lifecycle_notice_muted(
+            from gateway.response_filters import lifecycle_notice_muted
+            if kind is NoticeKind.COMPACTION and lifecycle_notice_muted(
                     ctx.source.platform, ctx.source.chat_id, ctx.user_config):
                 # Not a lost send: None tells _emit_compaction_announce the boundary was handled
                 # (no STATUS_CALLBACK_FAILED, no re-announce). t_75a91ccc.
                 logger.info("COMPACTION_ANNOUNCE_MUTED in-turn page_channel=%s", ctx._status_chat_id)
                 return None
-            from gateway.warning_notifications import WaitNoticeText
-            if isinstance(message, WaitNoticeText) and lifecycle_notice_muted(
+            if kind is NoticeKind.WAIT and lifecycle_notice_muted(
                     ctx.source.platform, ctx.source.chat_id, ctx.user_config):
                 # A wall-budget wait notice is the session's own machinery, not a page; the cut
                 # banner and a failed turn are other lines and still post (t_8743ee84).

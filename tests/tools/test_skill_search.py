@@ -535,6 +535,29 @@ def test_agent_init_prewarm_builds_index_in_background(home, monkeypatch):
     assert builds == [1]  # off: no prewarm work at all
 
 
+def test_kanban_worker_builds_the_index_on_its_first_search_only(home, monkeypatch):
+    """t_445a5b79: no index at start, on a turn or on a skills sync; a search still sees every change."""
+    from agent import skills_refresh
+    _orchard(home)
+    _set_config(home, search=True, suggestions=True)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_0123abcd")
+    builds = []
+    real = ss._build_index
+    monkeypatch.setattr(ss, "_build_index", lambda *a: builds.append(1) or real(*a))
+    ss.prewarm_for_agent(_agent())
+    assert ss.suggestions_enabled() is False  # the turn's hint step stops here, delegate children's too
+    skills_refresh.refresh()
+    assert builds == []
+    assert "orchard-ledger" in _names(ss.skill_search(_ORCHARD_Q))
+    assert "orchard-ledger" in _names(ss.skill_search(_ORCHARD_Q))
+    assert builds == [1]  # kept for the run
+    _write_skill(home / "skills", "misc", "lychee-grove", "Tend the lychee grove", body="lychee")
+    skills_refresh.refresh()
+    assert builds == [1]  # a sync alone rebuilds nothing
+    assert _names(ss.skill_search("lychee grove")) == ["lychee-grove"]
+    assert builds == [1, 1]
+
+
 def test_agent_init_load_tools_prewarms_with_resolved_tools(monkeypatch):
     import agent.agent_init as ai
     seen = []

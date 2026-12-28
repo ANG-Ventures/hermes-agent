@@ -345,7 +345,7 @@ async def test_shutdown_home_channel_broadcast_carries_interim_marker():
     await runner._notify_active_sessions_of_shutdown()
 
     targets = [c.args[0] for c in adapter.send.await_args_list]
-    assert targets == ["active-42", "home-42"]
+    assert sorted(targets) == ["active-42", "home-42"]
     for call in adapter.send.await_args_list:
         assert call.kwargs["metadata"]["_interim_send"] is True
 

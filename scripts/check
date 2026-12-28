@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run every blocking lint check CI runs, locally, with the same pinned tools: the lint
 the workflow's guards, ruff and the code-health ratchet, plus the case-collision, lazy-deps,
-profile-archive and blob-size guards that CI runs in workflows of their own.
+profile-archive and blob-size guards that CI runs in workflows of their own, the kanban
+board-access ratchet (its own lint.yml step) and the core/plugin boundary lint (a test).
 
     python scripts/check                # what the diff vs the merge-base with origin/main can affect
     python scripts/check --full         # every check on the whole tree
@@ -143,10 +144,21 @@ _DIFF_GUARDS = {
     "blob-size": ["scripts/ci/check_blob_size.py"],
     "ty": ["scripts/ci/lint_baseline.py", "ty-gate"],
 }
-_CHECKS = (*_GUARDS, *_DIFF_GUARDS, "ruff", "health")
+# Blocking in CI outside the "Run static guards" step, so a green run here used to meet them red there:
+# name -> (argv, the flag that takes the base commit or None).
+#   kanban-board-access: its own lint.yml step, graded against the pull request base's copy of the exceptions file;
+#   boundary: the test suite (tests/scripts/test_boundary_lint.py).
+# Each runs whole on every diff. A tree that does not carry the script (the fixture repos of
+# tests/scripts/test_code_health_cli.py) has nothing for it to judge.
+_CI_ELSEWHERE = {
+    "kanban-board-access": (["scripts/check_kanban_board_access.py"], "--base-ref"),
+    "boundary": (["scripts/boundary_lint.py", "--check"], None),
+}
+_CHECKS = (*_GUARDS, *_DIFF_GUARDS, *_CI_ELSEWHERE, "ruff", "health")
 # Run whole even in the changed scope: they judge a diff themselves (ty narrows its own head scan
 # with --changed), or reading the whole tree costs less than deciding what to skip.
-_WHOLE_IN_CHANGED_SCOPE = frozenset({"blob-size", "ty", "health", "case-collisions", "profile-archives"})
+_WHOLE_IN_CHANGED_SCOPE = frozenset({"blob-size", "ty", "health", "case-collisions", "profile-archives",
+                                     *_CI_ELSEWHERE})
 
 
 @dataclass
@@ -208,8 +220,16 @@ def _jobs(names: list[str], base: str | None, head: str | None,
             argv += ["--base", base] if base else []
             argv += ["--head", head] if head else []
             jobs[name] = _Job(argv, root, env)
+        elif name in _CI_ELSEWHERE:
+            argv, base_flag = _CI_ELSEWHERE[name]
+            if not (root / argv[0]).is_file():
+                continue
+            if base_flag:  # the base the ratchet uses: the merge-base with origin/main unless --base names one
+                argv = [*argv, base_flag, base or gitio.default_base(REPO, gitio.commit_or_none(REPO, head) or "HEAD")]
+            jobs[name] = _Job([sys.executable, *argv], root, env)
         elif name == "ruff":
-            jobs[name] = _Job([*resolve_ruff(root), "check", "--config", str(root / "ruff.toml"), "."], root, env)
+            # Fork: CI blocks on pyproject's [tool.ruff]; ruff.toml (upstream's rules) is only its advisory diff.
+            jobs[name] = _Job([*resolve_ruff(root), "check", "--config", str(root / "pyproject.toml"), "."], root, env)
         else:
             # The ratchet reads both sides from git. It runs from `root` like every other job, so
             # in a snapshot its engine, rules and policy files (profile_scope_patterns.json, the
@@ -304,7 +324,7 @@ def _scoped_jobs(names: list[str], base: str | None, head: str | None, root: Pat
         elif not files:
             continue
         elif name == "ruff":
-            argv = [*resolve_ruff(root), "check", "--config", str(root / "ruff.toml"), "--force-exclude", "--", *files]
+            argv = [*resolve_ruff(root), "check", "--config", str(root / "pyproject.toml"), "--force-exclude", "--", *files]
         elif name in SCOPED_PY_GUARD_SCRIPTS:
             argv = [sys.executable, "scripts/code_health/guard_runner.py", "--root", str(root), "--only", name,
                     "--", *files]

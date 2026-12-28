@@ -53,13 +53,18 @@ the SQLite transaction only has to be atomic, not the serialization point.
 from __future__ import annotations
 
 import contextlib
+import copy
+import hashlib
 import json
+import logging
+from datetime import datetime, timezone
+from functools import lru_cache
 import os
 import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional
+from typing import Any, Collection, Dict, Iterable, Iterator, List, Optional
 
 # stdlib-only at import time: out-of-process readers (monitors, dashboards) import this module
 # by path to merge runtime rows onto a raw jobs.json read (see ``merged_jobs``).
@@ -78,7 +83,7 @@ DEFAULT_MIRROR_INTERVAL_S = 30.0
 #   claim_job_for_fire / due scan / _restore_unclaimed_slot      pending_slot, last_dispatch
 #   mark_job_run (_record_run_outcome + _advance_after_run)      last_run_at, next_run_at,
 #       last_status, last_error, last_failure, last_delivery_error, failure_streak, error_repeat_streak,
-#       canonical_completions, manual_run_at, manual_run_prompt, preflight_alerted, last_fire_error,
+#       last_outcome, canonical_completions, manual_run_at, manual_run_prompt, preflight_alerted, last_fire_error,
 #       restart_requeue_count, interval_fire_at, interval_fire_tick, repeat.completed
 #   cron/unreachable_retry.py plan_retry / clear_state           unreachable_retry
 #   cron/quota_hold.py plan_hold / clear_state                   quota_hold_until, quota_hold_cron_expr
@@ -106,6 +111,8 @@ RUNTIME_FIELDS = frozenset({
     "last_run_silent", "last_delivery_reached_none", "last_delivery_reached_none_execution_id",
     # execution ids of recorded runs, appended by mark_job_run on every agent fire (hermes-home 19951)
     "canonical_completions",
+    # cron/run_outcome.py to_row: how the last run's script ended (hermes-home 20467)
+    "last_outcome",
 })
 REPEAT_COMPLETED = "repeat.completed"
 
@@ -129,7 +136,58 @@ CREATE TABLE IF NOT EXISTS pending_runtime (
 CREATE TABLE IF NOT EXISTS mirror_state (
     k TEXT PRIMARY KEY,
     v REAL NOT NULL
-)
+);
+CREATE TABLE IF NOT EXISTS job_override (
+    job_id TEXT NOT NULL,
+    "group" TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    actor TEXT,
+    reason TEXT,
+    at TEXT NOT NULL,
+    base_digest TEXT NOT NULL,
+    PRIMARY KEY (job_id, "group")
+);
+CREATE TABLE IF NOT EXISTS job_local (
+    job_id TEXT PRIMARY KEY,
+    definition_json TEXT NOT NULL,
+    actor TEXT,
+    at TEXT NOT NULL,
+    expires_at TEXT
+);
+CREATE TABLE IF NOT EXISTS job_retired (
+    job_id TEXT NOT NULL,
+    name TEXT,
+    actor TEXT,
+    reason TEXT,
+    at TEXT NOT NULL,
+    cleared_at TEXT,
+    cleared_by TEXT,
+    cleared_why TEXT,
+    PRIMARY KEY (job_id, at)
+);
+-- cron/occurrence_store.py; instants are UTC ISO text
+CREATE TABLE IF NOT EXISTS occurrences (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    due_at TEXT NOT NULL,
+    cause TEXT NOT NULL CHECK (cause IN ('schedule','manual','catch_up','retry','requeue','replay')),
+    state TEXT NOT NULL CHECK (state IN
+        ('due','claimed','running','held','interrupted','done','missed','cancelled')),
+    not_before TEXT,
+    hold_reason TEXT CHECK (hold_reason IN ('quota','unreachable','spread','dispatch')),
+    owner TEXT,
+    lease_until TEXT,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    retry_of TEXT,
+    execution_id TEXT,
+    prompt TEXT,
+    schedule_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_occ_slot ON occurrences(job_id, due_at) WHERE cause = 'schedule';
+CREATE INDEX IF NOT EXISTS idx_occ_open ON occurrences(job_id, due_at)
+    WHERE state IN ('due','claimed','running','held','interrupted')
 """
 
 # Top-level jobs.json keys a mirror write embeds (first, so a 256-byte peek reads them): the seq
@@ -148,17 +206,54 @@ FOLD_TMP_NAME = "jobs.json.fold-tmp"
 RUNTIME_MIRROR_NAME = "jobs.runtime.json"
 ENV_DEFINITIONS_ONLY = "HERMES_CRON_DEFINITIONS_ONLY"
 
+# The definition fields the cron API changes live, grouped because a group only means something whole.
+# Same groups and reasons as hermes-home scripts/lib/cron_runtime_fields.py LIVE_GROUPS / LIVE_REASONS
+# (pinned by tests/cron/test_override_records.py). ``runs_on`` is a definition, not an override.
+LIVE_GROUPS: Dict[str, tuple] = {
+    "route": ("model", "provider", "base_url"),
+    "fallback": ("fallback", "allow_cross_provider_fallback"),
+    "pause": ("enabled", "state", "paused_at", "paused_reason"),
+    "deliver": ("deliver",),
+}
+# Reason key -> the groups it can travel with; a change of the reason alone goes to the first.
+LIVE_REASONS: Dict[str, tuple] = {
+    "model_repin_reason": ("route", "fallback"),
+    "allow_flagship_reason": ("route",),
+    "disabled_reason": ("pause",),
+}
+RETIRED_NAME = "retired.json"  # the removals by PR, beside jobs.json
+_LIVE_KEYS = frozenset(k for keys in LIVE_GROUPS.values() for k in keys) | frozenset(LIVE_REASONS)
+# In-memory mark for overrides made against a different definition value.
+STALE_KEY = "override_stale"
+
 # Statement counter for tests/bench (done-when 1): one per row INSERT/UPDATE that changed a row.
 UPSERT_COUNT = 0
 # jobs.json mirror rewrites performed by this process (tests/bench).
 MIRROR_WRITES = 0
 
 
+def _store_setting(name: str) -> str:
+    """Setting *name* for the ACTIVE store. ``ENV_OVERRIDES`` is always the store owner's. Once the owner
+    turns it on, the two settings it builds on are too, and one the owner leaves out has its default,
+    never this process's value. Else they are read as before."""
+    from cron.env_settings import cron_env_setting, foreign_store_env
+    from cron.jobs import _current_cron_store
+
+    env = foreign_store_env(_current_cron_store().cron_dir.parent)
+    if env is None:
+        return cron_env_setting(name)
+    # Foreign settings are literal. Treating a template as 0 would fold away the owner's records.
+    active = (env.get(ENV_OVERRIDES) or "").strip().lower() in ("both", "only")
+    for key in ((ENV_OVERRIDES, ENV_DEFINITIONS_ONLY, ENV_MODE) if active else (ENV_OVERRIDES,)):
+        if "${" in (env.get(key) or ""):
+            raise OverridesModeRefused(f"Foreign cron store needs a literal {key}; nothing changed")
+    owners = name == ENV_OVERRIDES or active
+    return (env.get(name) or "") if owners else cron_env_setting(name)
+
+
 def mode() -> str:
     """``sqlite`` (default) or ``json`` (the kill switch). Anything else reads as ``sqlite``."""
-    from cron.env_settings import cron_env_setting
-
-    return "json" if cron_env_setting(ENV_MODE).strip().lower() == "json" else "sqlite"
+    return "json" if _store_setting(ENV_MODE).strip().lower() == "json" else "sqlite"
 
 
 def enabled() -> bool:
@@ -170,9 +265,7 @@ def definitions_only() -> bool:
     OFF when unset, see the module docstring for who arms it): jobs.json holds definitions only and
     the merged view is mirrored to ``RUNTIME_MIRROR_NAME``. json mode keeps runtime in jobs.json, so
     it is never definitions-only."""
-    from cron.env_settings import cron_env_setting
-
-    return enabled() and cron_env_setting(ENV_DEFINITIONS_ONLY).strip().lower() in (
+    return enabled() and _store_setting(ENV_DEFINITIONS_ONLY).strip().lower() in (
         "1", "true", "yes", "on")
 
 
@@ -401,16 +494,68 @@ def connect(cron_dir: Path, *, create: bool = True) -> Iterator[Optional[sqlite3
     _ensure_anchor(path)
     try:
         conn.isolation_level = None  # explicit BEGIN/COMMIT only (see ``transaction``)
-        conn.executescript(_SCHEMA)
-        # A database created before pending_runtime.staged_at/base/published_at existed.
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
-        for col, decl in (("staged_at", "REAL"), ("base", "TEXT"), ("published_at", "REAL")):
-            if col not in cols:
-                with contextlib.suppress(sqlite3.OperationalError):  # a sibling added it first
-                    conn.execute(f"ALTER TABLE pending_runtime ADD COLUMN {col} {decl}")
+        _bring_up_schema(conn)
         yield conn
     finally:
         conn.close()
+
+
+# A database created before these existed lacks them.
+_LATER_PENDING_COLUMNS = (("staged_at", "REAL"), ("base", "TEXT"), ("published_at", "REAL"))
+
+
+def _bring_up_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(_SCHEMA)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
+    for col, decl in _LATER_PENDING_COLUMNS:
+        if col not in cols:
+            with contextlib.suppress(sqlite3.OperationalError):  # a sibling added it first
+                conn.execute(f"ALTER TABLE pending_runtime ADD COLUMN {col} {decl}")
+
+
+def _schema_is_current(conn: sqlite3.Connection) -> bool:
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    wanted = {line.split()[5] for line in _SCHEMA.splitlines() if line.startswith("CREATE TABLE")}
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
+    return wanted <= tables and {col for col, _ in _LATER_PENDING_COLUMNS} <= cols
+
+
+def _open_unchanged(path: Path) -> sqlite3.Connection:
+    """Read-only; ``rw`` only when SQLite must first recover the file (a hot journal), which ``ro`` cannot."""
+    for mode in ("ro", "rw"):
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True, timeout=30.0, isolation_level=None)
+        try:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+            return conn
+        except sqlite3.Error as exc:
+            conn.close()
+            if mode == "rw" or not isinstance(exc, sqlite3.OperationalError):
+                raise
+    raise AssertionError("unreachable")
+
+
+@contextlib.contextmanager
+def reading(cron_dir: Path, *, settle: bool = False,
+            file_gen: Optional[str] = None) -> Iterator[Optional[sqlite3.Connection]]:
+    """``connect`` for a decision that may be a refusal: the database is not created, migrated or recovered.
+    ``None`` when there is none. An older schema is brought up in an in-memory copy, and so, with *settle*, is
+    every committed generation (published, or *file_gen*, the one jobs.json names) applied."""
+    path = db_path(cron_dir)
+    if not path.exists():
+        yield None
+        return
+    with contextlib.closing(_open_unchanged(path)) as conn:
+        current = _schema_is_current(conn)
+        if current and not (settle and pending_gens(conn)):
+            yield conn
+            return
+        with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as copied:
+            conn.backup(copied)
+            _bring_up_schema(copied)
+            if settle:
+                for gen in dict.fromkeys([*published_gens(copied), *([file_gen] if file_gen else [])]):
+                    apply_pending(copied, gen)
+            yield copied
 
 
 @contextlib.contextmanager
@@ -621,6 +766,7 @@ def merge3(ours: Dict[str, Any], current: Dict[str, Any],
 
 
 _NO_ROW = "null"  # pending_runtime.base for a job that had no row at stage time
+_RECORDS_ENTRY = ""  # pending_runtime.job_id of a generation's record changes (no job has this id)
 
 
 def _resolve_pending(staged: Dict[str, Any], base_text: Optional[str],
@@ -638,9 +784,11 @@ def _resolve_pending(staged: Dict[str, Any], base_text: Optional[str],
 
 def stage_pending(conn: sqlite3.Connection, gen: str, rows: Dict[str, Dict[str, Any]],
                   delete_ids: Iterable[str] = (),
-                  bases: Optional[Dict[str, Optional[Dict[str, Any]]]] = None) -> None:
+                  bases: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
+                  records: Optional[Dict[str, Any]] = None) -> None:
     """Stage generation *gen*. ``bases[job_id]`` is the row each staged row was computed from
-    (``None`` = the job had no row); read in this same transaction by the caller."""
+    (``None`` = the job had no row); read in this same transaction by the caller. ``records``: the
+    ``plan_replacement`` that commits with the rename of jobs.json, and only with it."""
     # Only THIS generation: under a degraded jobs lock a sibling save may have its own staged.
     conn.execute("DELETE FROM pending_runtime WHERE gen=?", (gen,))
     at = _now()
@@ -656,6 +804,9 @@ def stage_pending(conn: sqlite3.Connection, gen: str, rows: Dict[str, Dict[str, 
         if job_id:
             conn.execute("INSERT OR REPLACE INTO pending_runtime(gen, job_id, fields, staged_at)"
                          " VALUES (?,?,NULL,?)", (gen, str(job_id), at))
+    if records:
+        conn.execute("INSERT INTO pending_runtime(gen, job_id, fields, staged_at) VALUES (?,?,?,?)",
+                     (gen, _RECORDS_ENTRY, _canonical(records), at))
 
 
 def pending_gens(conn: sqlite3.Connection) -> List[str]:
@@ -683,13 +834,17 @@ def mark_published(conn: sqlite3.Connection, gen: str) -> None:
 
 def published_gens(conn: sqlite3.Connection) -> List[str]:
     """Pending generations whose commit marker is set, oldest publication first. Tolerates a
-    database from an earlier PR head without the column (read-only callers cannot add it)."""
+    database from an earlier PR head without the column (read-only callers cannot add it).
+    Not one that carries record changes: only the file naming it commits that (the marker precedes the
+    rename, and its records must never meet the old jobs.json). It is saved under the cross-process
+    lock only, so no sibling's rename can have erased its name."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
     if "published_at" not in cols:
         return []
     return [r[0] for r in conn.execute(
         "SELECT gen, max(published_at) AS p FROM pending_runtime WHERE published_at IS NOT NULL"
-        " GROUP BY gen ORDER BY p, gen").fetchall()]
+        " AND gen NOT IN (SELECT gen FROM pending_runtime WHERE job_id=?)"
+        " GROUP BY gen ORDER BY p, gen", (_RECORDS_ENTRY,)).fetchall()]
 
 
 def _pending_entries(conn: sqlite3.Connection, gen: str) -> List[tuple]:
@@ -697,8 +852,8 @@ def _pending_entries(conn: sqlite3.Connection, gen: str) -> List[tuple]:
     from an earlier PR head may lack the ``base`` column; read-only callers cannot add it)."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
     base_col = "base" if "base" in cols else "NULL"
-    return conn.execute(f"SELECT job_id, fields, {base_col} FROM pending_runtime WHERE gen=?",
-                        (gen,)).fetchall()
+    return conn.execute(f"SELECT job_id, fields, {base_col} FROM pending_runtime WHERE gen=?"
+                        " AND job_id<>?", (gen, _RECORDS_ENTRY)).fetchall()
 
 
 def _apply_entries(rows: Dict[str, Dict[str, Any]], entries: List[tuple]) -> Dict[str, Any]:
@@ -731,6 +886,10 @@ def apply_pending(conn: sqlite3.Connection, gen: str) -> int:
                if row is not None}
     plan = _apply_entries(current, entries)
     written = upsert_rows(conn, plan["upsert"], delete_ids=plan["delete"])  # dirty=True
+    for text, staged_at in conn.execute("SELECT fields, staged_at FROM pending_runtime WHERE gen=? AND job_id=?",
+                                        (gen, _RECORDS_ENTRY)).fetchall():
+        # A capture and the original can replay independently. Both must name the same retirement.
+        _apply_replacement(conn, json.loads(text), datetime.fromtimestamp(staged_at, timezone.utc).isoformat())
     conn.execute("DELETE FROM pending_runtime WHERE gen=?", (gen,))
     return written
 
@@ -748,6 +907,570 @@ def resolve_committed_in_memory(conn: sqlite3.Connection, rows: Dict[str, Dict[s
     return rows
 
 
+# Plain classes: a reader that loads this file by path is not in sys.modules, which dataclasses need.
+
+class Records:
+    def __init__(self) -> None:
+        self.overrides: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self.local: Dict[str, Dict[str, Any]] = {}  # without the retired ones
+        self.local_at: Dict[str, str] = {}  # when each of those was last written
+        self.standing: set = set()  # ids with a retirement that is not cleared
+        self.removed: set = set()  # those of them someone removed: not only a one-shot the scheduler finished
+        self.retired: set = set()  # the standing ones, and the ids a read hides because their override is unreadable
+        self.unreadable: set = set()  # not retired, but a record of theirs cannot be read
+        self.torn: set = set()  # every (job_id, group) whose override cannot be read, retired or not
+        self.retirements: set = set()  # every (job_id, at), cleared or not
+        self.cleared: Dict[str, str] = {}  # job_id -> its last clear
+        self.live = False
+
+
+def group_value(definition: Dict[str, Any], group: str) -> Dict[str, Any]:
+    return {k: definition[k] for k in LIVE_GROUPS[group] if k in definition}
+
+
+def group_digest(definition: Dict[str, Any], group: str) -> str:
+    """sha256 of the canonical JSON of the group's keys the definition has (reasons not included)."""
+    return hashlib.sha256(_canonical(group_value(definition, group)).encode("utf-8")).hexdigest()
+
+
+# The jobs whose retirement is not cleared.
+STANDING = "(SELECT job_id FROM job_retired WHERE cleared_at IS NULL)"
+
+
+def _json_object(text: Any, what: str) -> Dict[str, Any]:
+    value = json.loads(text)
+    if not isinstance(value, dict):
+        raise ValueError(f"{what} is not a JSON object")
+    return value
+
+
+def mirror_overrides_mode(mirror_file: Path) -> Optional[str]:
+    """``_overrides`` of jobs.runtime.json (right after the mirror mark: a short prefix is enough), or None."""
+    try:
+        with open(mirror_file, encoding="utf-8-sig") as fh:
+            head = fh.read(512)
+    except (OSError, UnicodeDecodeError):
+        return None
+    before, found, rest = head.partition('"_overrides": "')
+    return rest.partition('"')[0] if found and '"jobs"' not in before else None
+
+
+ENV_OVERRIDES = "HERMES_CRON_OVERRIDES"
+
+
+class OverridesModeRefused(RuntimeError):
+    """``HERMES_CRON_OVERRIDES=only`` without the definitions-only mirror: nothing is read or written."""
+
+
+_BAD_MODE_WARNED: set = set()
+
+
+def _use_0(key: Any, why: str) -> str:
+    if key not in _BAD_MODE_WARNED:
+        _BAD_MODE_WARNED.add(key)
+        logging.getLogger(__name__).error("cron: %s; using 0", why)
+    return "0"
+
+
+def overrides_mode() -> str:
+    """``0`` (default), ``both`` or ``only``. The json kill switch folds outstanding records first. ``only``
+    without definitions-only mode refuses in the owner's process; another profile's process takes the
+    store as switched off."""
+    raw = _store_setting(ENV_OVERRIDES).strip().lower()
+    if raw in ("", "0"):
+        return "0"
+    if raw == "both":
+        return raw
+    if raw == "only":
+        if enabled() and not definitions_only():
+            from hermes_constants import get_routing_process_hermes_home, hermes_home_key
+            from cron.jobs import _current_cron_store
+
+            home = _current_cron_store().cron_dir.parent
+            if hermes_home_key(home) != hermes_home_key(get_routing_process_hermes_home()):
+                return _use_0(home, f"{home}/.env sets {ENV_OVERRIDES}=only without {ENV_DEFINITIONS_ONLY}=1")
+            raise OverridesModeRefused(
+                f"{ENV_OVERRIDES}=only needs {ENV_DEFINITIONS_ONLY}=1: without {RUNTIME_MIRROR_NAME} no "
+                "reader outside this database could see an override. Nothing was read or written")
+        return raw
+    return _use_0(raw, f"{ENV_OVERRIDES}={raw!r} is not 0, both or only")
+
+
+@lru_cache(maxsize=512)
+def _report_bad_record(table, jid, text):
+    logging.getLogger(__name__).error("Unreadable %s for cron job %s; skipping record", table, jid)
+
+
+def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
+    """Every record. Raises (``sqlite3.Error`` / ``ValueError``) when one cannot be read: a caller must
+    never take an unreadable pause for "no pause". A database without the tables has no records."""
+    out = Records()
+    if conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN"
+                    " ('job_override', 'job_local', 'job_retired')").fetchone()[0] == 0:
+        return out
+    out.live = bool(_state(conn, "overrides_live"))
+    for jid, at, cleared, reason in conn.execute("SELECT job_id, at, cleared_at, reason FROM job_retired"):
+        out.retirements.add((jid, at))
+        if cleared is None:
+            out.standing.add(jid)
+            if reason != "finished":
+                out.removed.add(jid)
+            out.retired.add(jid)
+        else:
+            out.cleared[jid] = max(cleared, out.cleared.get(jid, ""))
+    for jid, group, value, reason, at, digest in conn.execute(
+            'SELECT job_id, "group", value_json, reason, at, base_digest FROM job_override'):
+        try:
+            if group not in LIVE_GROUPS:
+                raise ValueError(f"job_override {jid!r} has an unknown group {group!r}")
+            parsed = _json_object(value, f"job_override {jid!r}/{group}")
+            if group == "pause" and not isinstance(parsed.get("enabled"), bool):
+                raise ValueError("invalid pause")
+        except (ValueError, TypeError):
+            if not isolate:
+                raise
+            _report_bad_record("job_override", jid, value)
+            out.torn.add((jid, group))
+            if jid not in out.standing:
+                out.unreadable.add(jid)
+            out.retired.add(jid)  # quarantine for this read only, never run through a bad pause
+            continue
+        out.overrides.setdefault(jid, {})[group] = {
+            "value": parsed,
+            "reason": reason, "at": at, "base_digest": digest}
+    for jid, text, at in conn.execute(
+            "SELECT job_id, definition_json, at FROM job_local WHERE job_id NOT IN"
+            f" {STANDING} ORDER BY rowid"):
+        try:
+            definition = _json_object(text, f"job_local {jid!r}")
+            if not jid or definition.get("id") != jid:
+                raise ValueError(f"job_local {jid!r} does not match its definition id")
+        except (ValueError, TypeError):
+            if not isolate:
+                raise
+            _report_bad_record("job_local", jid, text)
+            out.unreadable.add(jid)
+            continue
+        out.local[jid], out.local_at[jid] = definition, at
+    return out
+
+
+def _apply_overrides(job: Dict[str, Any], groups: Dict[str, Dict[str, Any]]) -> tuple:
+    """``(effective copy, changed)``. Oldest record first, so the newest reason wins.
+    Keys the job already has keep their place: an equal value never reorders the file."""
+    out = dict(job)
+    stale = []
+    for group, rec in sorted(groups.items(), key=lambda kv: (kv[1]["at"], kv[0])):
+        # Completion is terminal, even when a standing resume predates the last run.
+        if group == "pause" and job.get("state") == "completed" and job.get("enabled") is False:
+            continue
+        value = rec["value"]
+        now = group_value(job, group)
+        want = {k: v for k, v in value.items() if k in LIVE_GROUPS[group]}
+        if now != want and group_digest(job, group) != rec["base_digest"]:
+            stale.append(group)
+        for key in LIVE_GROUPS[group]:
+            if key in value:
+                out[key] = copy.deepcopy(value[key])
+            else:
+                out.pop(key, None)
+        for key in LIVE_REASONS:
+            if key in value:
+                out[key] = value[key]
+    changed = out != job
+    if stale:
+        out[STALE_KEY] = sorted(stale)
+    return out, changed
+
+
+def effective_jobs(file_jobs: Optional[List[Any]], records: Records) -> tuple:
+    """``(jobs, unshown)``: the definitions of *file_jobs* with the records applied (retired jobs out,
+    overrides on, local jobs the file lacks at the end). ``unshown``: the file differs from that (a job
+    hidden by an unreadable override does not count: nothing may be written for it)."""
+    # None means missing, not a valid empty file. Only local definitions can stand alone.
+    if file_jobs is None:
+        if not records.local:
+            raise FileNotFoundError("jobs.json")
+        file_jobs = []
+    jobs: List[Any] = []
+    unshown = False
+    seen = set()
+    for job in file_jobs:
+        jid = str(job.get("id") or "") if isinstance(job, dict) else ""
+        if jid in records.retired:
+            unshown = unshown or jid in records.standing
+            continue
+        seen.add(jid)
+        if jid in records.overrides:
+            job, changed = _apply_overrides(job, records.overrides[jid])
+            unshown = unshown or changed
+        jobs.append(job)
+    for jid, definition in records.local.items():
+        if jid in seen or jid in records.retired:
+            continue
+        unshown = True
+        jobs.append(_apply_overrides(definition, records.overrides.get(jid, {}))[0])
+    return jobs, unshown
+
+
+class RecordPlan:
+    """The records one save writes. ``file_defs`` (mode ``only``): what jobs.json must hold."""
+
+    def __init__(self) -> None:
+        self.overrides: Dict[tuple, Dict[str, Any]] = {}  # (job_id, group) -> row
+        self.local: Dict[str, Dict[str, Any]] = {}
+        self.retire: Dict[str, Optional[str]] = {}  # job_id -> name
+        self.forget: set = set()  # finished ids: no definition is kept
+        self.file_defs: List[Any] = []
+        self.file_changed = False
+
+    def ids(self) -> set:
+        return {jid for jid, _ in self.overrides} | set(self.local) | set(self.retire) | self.forget
+
+
+def _edited(target: Dict[str, Any], base: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, Any]:
+    """*target* with the edit base -> new applied, override groups and reasons left alone."""
+    out = dict(target)
+    for key in list(new) + [k for k in base if k not in new]:
+        if key == STALE_KEY or key in _LIVE_KEYS or ((key in base) == (key in new) and base.get(key) == new.get(key)):
+            continue
+        if key in new:
+            out[key] = new[key]
+        else:
+            out.pop(key, None)
+    return out
+
+
+def _changed_groups(base: Dict[str, Any], new: Dict[str, Any]) -> tuple:
+    """``(groups, reasons per group)`` the edit base -> new touches."""
+    groups = [g for g in LIVE_GROUPS if group_value(base, g) != group_value(new, g)]
+    reasons: Dict[str, set] = {}
+    for key, owners in LIVE_REASONS.items():
+        if base.get(key) == new.get(key) and (
+                (key in base) == (key in new) or not any(g in groups for g in owners)):
+            continue
+        hit = [g for g in owners if g in groups] or [owners[0]]
+        for g in hit:
+            reasons.setdefault(g, set()).add(key)
+    return list(dict.fromkeys(groups + list(reasons))), reasons
+
+
+def plan_records(file_jobs: List[Any], records: Records, defs: List[Any],
+                 base: Optional[Dict[str, Dict[str, Any]]], *, removed: Collection[str] = (),
+                 finished: bool = False) -> RecordPlan:
+    """What saving *defs* (effective definitions) changes, measured from *base* (the effective
+    definitions the caller loaded; ``None`` = the store as it is now)."""
+    plan = RecordPlan()
+    file_by_id = {str(j["id"]): j for j in file_jobs if isinstance(j, dict) and j.get("id")}
+    current = {str(j["id"]): j for j in effective_jobs(file_jobs, records)[0]
+               if isinstance(j, dict) and j.get("id")}
+    base = current if base is None else base
+    edited_file: Dict[str, Dict[str, Any]] = {}
+    added: List[Any] = []  # not a job with an id: nothing can hold it but the file
+    for new in defs:
+        if not isinstance(new, dict) or not new.get("id"):
+            added.append(new)
+            continue
+        jid = str(new["id"])
+        if jid in records.retired:
+            continue
+        old = base.get(jid)
+        if old is None and jid not in current:
+            plan.local[jid] = new
+            continue
+        old = current[jid] if old is None else old
+        if old == new:
+            continue
+        definition = file_by_id.get(jid) or records.local.get(jid) or old
+        groups, reasons = _changed_groups(old, new)
+        for group in groups:
+            prior = records.overrides.get(jid, {}).get(group)
+            value = group_value(new, group)
+            if group == "pause" and not isinstance(value.setdefault("enabled", True), bool):
+                raise ValueError("invalid pause")
+            for key in LIVE_REASONS:
+                if key in reasons.get(group, ()) or (prior and key in prior["value"]):
+                    value[key] = new.get(key)
+            why = next((new[k] for k in ("paused_reason", *LIVE_REASONS)
+                        if (k in LIVE_GROUPS[group] or group in LIVE_REASONS.get(k, ())) and new.get(k)), None)
+            plan.overrides[(jid, group)] = {"value": value, "reason": why, "base_digest": group_digest(definition, group)}
+        for source, target in ((file_by_id, edited_file), (records.local, plan.local)):
+            if jid in source:
+                # jobs.json wins over a local copy, so that copy takes the edit on the file's definition.
+                base_def = file_by_id.get(jid) or source[jid]
+                edit = _edited(base_def, old, new)
+                # Only a re-arm turns a completed job on: lift the terminal fence in the definition too.
+                if (base_def.get("state") == "completed" and old.get("enabled") is False
+                        and new.get("enabled") is True):
+                    edit.update(group_value(new, "pause"))
+                if edit != base_def:
+                    target[jid] = edit
+    for jid in (str(i) for i in removed if i):
+        last = file_by_id.get(jid) or records.local.get(jid) or base.get(jid)
+        if last is None or jid in records.retired:
+            continue
+        plan.retire[jid] = last.get("name")
+        if finished:
+            plan.forget.add(jid)
+        else:
+            plan.local[jid] = last
+    plan.file_defs = [edited_file.get(str(j.get("id") or ""), j) if isinstance(j, dict) else j for j in file_jobs]
+    plan.file_defs += [j for j in added if j not in plan.file_defs]
+    plan.file_changed = plan.file_defs != file_jobs
+    return plan
+
+
+def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str, Dict[str, Any]],
+                     gone: Dict[str, Optional[Dict[str, Any]]], actor: str) -> Dict[str, Any]:
+    """What a wholesale replace of jobs.json by *defs* (definitions by id) does to the records. Never
+    None, even with nothing to do: it is also what makes the rename the generation's only commit;
+    afterwards every job of *defs* shows as supplied. *gone*: the jobs it removes, each with its last
+    definition (None: unreadable everywhere). They are retired as ``write_records`` does; no record is deleted."""
+    def differs(jid: str, group: str, rec: Dict[str, Any]) -> bool:
+        shown = _apply_overrides(defs[jid], {group: rec})[0]
+        shown.pop(STALE_KEY, None)
+        return shown != defs[jid]
+
+    stored = {r[0] for r in conn.execute("SELECT job_id FROM job_local")}
+    return {
+        "actor": actor,
+        "retire": gone,
+        # Per group: an override the supplied definition agrees with is a standing choice and stays.
+        "supersede": sorted({(jid, g) for jid, g in records.torn if jid in defs} | {
+            (jid, g) for jid in defs for g, rec in records.overrides.get(jid, {}).items() if differs(jid, g, rec)}),
+        "local": {jid: defs[jid] for jid in defs if jid in stored},
+        "clear": sorted(records.standing & set(defs)),
+    }
+
+
+def _apply_replacement(conn: sqlite3.Connection, plan: Dict[str, Any], now: str) -> None:
+    """Write ``plan_replacement`` (caller owns the transaction; the new jobs.json is in place)."""
+    if plan.get("json_restore"):
+        # Read-only decisions replay in memory. Live recovery must still hold the jobs lock.
+        from cron.jobs import _destructive_ok
+        if conn.execute("PRAGMA database_list").fetchone()[2] and not _destructive_ok():
+            raise RuntimeError("cron restore recovery requires the jobs lock")
+        conn.execute("DELETE FROM job_runtime")
+        conn.execute("DELETE FROM pending_runtime")
+        conn.execute("DELETE FROM mirror_state WHERE k != 'overrides_live'")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='occurrences'").fetchone():
+            conn.execute("DELETE FROM occurrences")
+        for table in ("job_override", "job_local"):
+            conn.execute(f"DELETE FROM {table} WHERE job_id NOT IN {STANDING}")
+        return
+    keep_definitions(conn, {jid: d for jid, d in plan["retire"].items() if d}, plan["actor"])
+    for jid, definition in plan["retire"].items():
+        conn.execute("INSERT INTO job_retired(job_id, name, actor, at, reason) VALUES (?,?,?,?,'cron store replaced')",
+                     (jid, _name_text((definition or {}).get("name")), plan["actor"], now))
+    for jid, group in plan["supersede"]:
+        conn.execute('DELETE FROM job_override WHERE job_id=? AND "group"=?', (jid, group))
+    for jid, definition in plan["local"].items():
+        conn.execute("UPDATE job_local SET definition_json=?, at=? WHERE job_id=?",
+                     (json.dumps(definition), now, jid))
+    for jid in plan["clear"]:
+        conn.execute("UPDATE job_retired SET cleared_at=?, cleared_by=?, cleared_why='cron store replaced'"
+                     " WHERE job_id=? AND cleared_at IS NULL",
+                     (now, plan["actor"], jid))
+    mark_due(conn)
+
+
+def _name_text(name: Any) -> Optional[str]:
+    """A job's ``name`` for job_retired. It can be any JSON, and SQLite cannot bind a list or an object."""
+    return name if isinstance(name, str) else None
+
+
+_RECORD_TABLES = ("job_override", "job_local", "job_retired")
+
+
+def snapshot_records(conn: sqlite3.Connection, ids: Iterable[str]) -> Dict[str, Dict[str, List[tuple]]]:
+    return {jid: {t: conn.execute(f"SELECT * FROM {t} WHERE job_id=?", (jid,)).fetchall()
+                  for t in (*_RECORD_TABLES, "job_runtime")} for jid in ids}
+
+
+def restore_records(conn: sqlite3.Connection, snap: Dict[str, Dict[str, List[tuple]]]) -> None:
+    """Put the records of a save whose jobs.json never landed back (caller owns the transaction)."""
+    for jid, tables in snap.items():
+        for table, rows in tables.items():
+            if table == "job_runtime":
+                # An only-mode removal can commit its row delete without a file rename. Restore
+                # missing history on interrupt, but never overwrite a newer heartbeat.
+                conn.executemany("INSERT OR IGNORE INTO job_runtime VALUES (?,?,?,?,?)", rows)
+                continue
+            conn.execute(f"DELETE FROM {table} WHERE job_id=?", (jid,))
+            for row in rows:
+                conn.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(row))})", row)
+    mark_due(conn)
+
+
+def keep_definitions(conn: sqlite3.Connection, definitions: Dict[str, Dict[str, Any]], actor: str, *,
+                     finished: bool = False) -> None:
+    """Store *definitions*. What a standing retirement keeps is never overwritten: a definition of that
+    job can only come from an older file. A one-shot the scheduler finished keeps none; with *finished*,
+    the last one jobs.json had."""
+    done = "(SELECT job_id FROM job_retired WHERE cleared_at IS NULL AND reason='finished')"
+    now = datetime.now(timezone.utc).isoformat()
+    for jid, definition in definitions.items():
+        conn.execute("INSERT INTO job_local(job_id, definition_json, actor, at) SELECT ?,?,?,?"
+                     f" WHERE ? OR ? NOT IN {done}"
+                     " ON CONFLICT(job_id) DO UPDATE SET definition_json=excluded.definition_json, at=excluded.at"
+                     f" WHERE job_id NOT IN {STANDING} OR (? AND job_id IN {done})",
+                     (jid, json.dumps(definition), actor, now, finished, jid, finished))  # ASCII: SQLite cannot hold a lone surrogate
+
+
+def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str) -> None:
+    """Write *plan* (caller owns the transaction and holds the jobs lock)."""
+    now = datetime.now(timezone.utc).isoformat()
+    for jid in plan.forget:
+        conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
+        conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
+    for (jid, group), rec in plan.overrides.items():
+        conn.execute('INSERT OR REPLACE INTO job_override(job_id, "group", value_json, actor, reason, at,'
+                     " base_digest) VALUES (?,?,?,?,?,?,?)",
+                     (jid, group, _canonical(rec["value"]), actor, rec["reason"], now, rec["base_digest"]))
+    keep_definitions(conn, plan.local, actor)
+    for jid, name in plan.retire.items():
+        conn.execute("INSERT INTO job_retired(job_id, name, actor, at, reason) VALUES (?,?,?,?,?)",
+                     (jid, _name_text(name), actor, now, "finished" if jid in plan.forget else None))
+    conn.execute("INSERT OR REPLACE INTO mirror_state(k, v) VALUES ('overrides_live', 1)")
+    mark_due(conn)
+
+
+def known_job_ids(conn: sqlite3.Connection) -> tuple:
+    """``(ids, records)``: the jobs that have a runtime row or a readable record and are not removed."""
+    records = read_records(conn, isolate=True)
+    rows = {r[0] for r in conn.execute("SELECT job_id FROM job_runtime")}
+    return (rows | set(records.overrides) | set(records.local)) - records.standing, records
+
+
+def retired_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """One retired.json entry, its text fields as text and ``retired_at`` in one spelling per instant (UTC).
+    Raises KeyError, TypeError, ValueError or OverflowError when it cannot be used."""
+    if not isinstance(entry["id"], str) or not entry["id"]:
+        raise ValueError("no id")
+    out: Dict[str, Any] = {"id": entry["id"]}
+    for key in ("name", "by", "reason", "card"):
+        value = entry.get(key)
+        if isinstance(value, (list, dict)):
+            raise TypeError(f"{key} is not text")
+        out[key] = None if value is None else str(value)
+    at = datetime.fromisoformat(entry["retired_at"])
+    at = at.replace(tzinfo=timezone.utc) if at.tzinfo is None else at.astimezone(timezone.utc)
+    out["retired_at"] = at.isoformat()
+    out["reason"] = " ".join([f"{RETIRED_NAME}:", *(out[k] for k in ("reason", "card") if out[k])])
+    json.dumps(out, ensure_ascii=False).encode("utf-8")  # SQLite cannot hold a lone surrogate
+    return out
+
+
+def import_retirements(conn: sqlite3.Connection, entries: Iterable[Dict[str, Any]],
+                       last_defs: Dict[str, Dict[str, Any]]) -> None:
+    """Record the *entries* (``retired_entry``) that have no record yet, keep the definition each job has in
+    *last_defs* and delete its runtime row, as a removal does. ``(id, retired_at)`` names a retirement: one
+    that is recorded, cleared or not, changes nothing."""
+    for entry in entries:
+        jid = entry["id"]
+        if conn.execute("SELECT 1 FROM job_retired WHERE job_id=? AND at=?", (jid, entry["retired_at"])).fetchone():
+            continue
+        if jid in last_defs:
+            keep_definitions(conn, {jid: last_defs[jid]}, RETIRED_NAME)  # before this retirement stands
+        conn.execute("INSERT INTO job_retired(job_id, name, actor, reason, at) VALUES (?,?,?,?,?)",
+                     (jid, entry["name"], entry["by"] or RETIRED_NAME, entry["reason"], entry["retired_at"]))
+        conn.execute("DELETE FROM job_runtime WHERE job_id=?", (jid,))
+    mark_due(conn)
+
+
+def clear_retirements(conn: sqlite3.Connection, job_id: str, by: str, why: str) -> List[str]:
+    """Fill the three ``cleared_*`` columns of every standing retirement of *job_id*; its ``at`` values."""
+    ats = [r[0] for r in conn.execute(
+        "SELECT at FROM job_retired WHERE job_id=? AND cleared_at IS NULL ORDER BY at", (job_id,))]
+    conn.execute("UPDATE job_retired SET cleared_at=?, cleared_by=?, cleared_why=?"
+                 " WHERE job_id=? AND cleared_at IS NULL",
+                 (datetime.now(timezone.utc).isoformat(), by, why, job_id))
+    mark_due(conn)
+    return ats
+
+
+def unsettled(conn: sqlite3.Connection, job_id: Optional[str] = None) -> bool:
+    """Whether mode ``0`` has records to apply (to *job_id*, or to any job): a standing retirement, or an
+    override or local job that is not folded back yet."""
+    return any(conn.execute(f"SELECT 1 FROM {table} AND (? IS NULL OR job_id=?) LIMIT 1", (job_id, job_id)).fetchone()
+               for table in ("job_retired WHERE cleared_at IS NULL", "job_override WHERE 1", "job_local WHERE 1"))
+
+
+def foldable(records: Records, jobs: Iterable[Any]) -> set:
+    """The ids of *jobs* with an override or a local definition. An override whose job has no definition
+    is in no such list: it waits."""
+    return {str(j["id"]) for j in jobs if isinstance(j, dict) and j.get("id")} & (
+        records.overrides.keys() | records.local.keys())
+
+
+def fold_records(conn: sqlite3.Connection, ids: Iterable[str], records: Records) -> None:
+    """jobs.json now shows *ids* (``foldable`` of *records*, read under the same jobs lock): drop their overrides
+    and local definitions. Retirements stay, with what a clear needs to bring the job back, and so does a local
+    definition nobody could read: the file does not show it."""
+    for jid in ids:
+        conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
+        if jid in records.local:
+            conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
+
+
+def retirement_rows(db_file: Path, file_gen: Optional[str]) -> Dict[str, List[tuple]]:
+    """Include the live file's committed replacement, replayed only in memory (not into rollback)."""
+    with reading(db_file.parent, settle=True, file_gen=file_gen) as conn:
+        if conn is None:
+            raise sqlite3.OperationalError("missing cron database")
+        return {"job_retired": conn.execute("SELECT * FROM job_retired").fetchall(),
+                **{t: conn.execute(f"SELECT * FROM {t} WHERE job_id IN {STANDING}").fetchall()
+                   for t in ("job_override", "job_local")}}
+
+
+def put_retirement_rows(conn: sqlite3.Connection, rows: Dict[str, List[tuple]]) -> None:
+    """Put *rows* (``retirement_rows`` of the store that was here) over the records of a restored one: a
+    restore neither brings a retired job back nor retires one again that was cleared since."""
+    for jid in {row[0] for row in rows.get("job_local", ())}:  # not a mix with the older copy's overrides
+        conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
+    for table, found in rows.items():
+        for row in found:
+            conn.execute(f"INSERT OR REPLACE INTO {table} VALUES ({','.join('?' * len(row))})", row)
+    conn.execute(f"DELETE FROM job_runtime WHERE job_id IN {STANDING}")
+    conn.execute("INSERT OR REPLACE INTO mirror_state(k, v) VALUES ('overrides_live', 1)")
+    mark_due(conn)
+
+
+def record_rows(conn: sqlite3.Connection) -> Dict[str, List[tuple]]:
+    """Every record as stored: the compare token for ``delete_records_if_unchanged``."""
+    return {table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in _RECORD_TABLES}
+
+
+def delete_records_if_unchanged(conn: sqlite3.Connection, read: Dict[str, List[tuple]],
+                                shown: Optional[Collection[str]] = None) -> List[str]:
+    """Compare-and-delete, as ``delete_rows_if_unchanged`` (caller owns the transaction): the overrides and local
+    definitions of the jobs *shown*, or with None every record, retirements too. A job with a record that is not as
+    in *read* (``record_rows`` of the export's snapshot) keeps all of them; returns those ids."""
+    now = record_rows(conn)
+    changed = {row[0] for table in _RECORD_TABLES for row in set(read[table]) ^ set(now[table])}
+    for table in _RECORD_TABLES if shown is None else ("job_override", "job_local"):
+        for jid in {row[0] for row in read[table]} - changed:
+            if shown is None or jid in shown:
+                conn.execute(f"DELETE FROM {table} WHERE job_id=?", (jid,))
+    return sorted(changed)
+
+
+class RetiredJobsNotPortable(ValueError):
+    """A portable copy has no place for what a retirement keeps to bring its job back."""
+
+
+def _portable_records(conn: sqlite3.Connection) -> Records:
+    """The records of a copy that will be jobs.json alone. Raises when one cannot be read, and
+    ``RetiredJobsNotPortable`` when a removed job still has a definition or override here."""
+    records = read_records(conn)
+    if records.removed:
+        kept = {r[0] for r in conn.execute("SELECT job_id FROM job_local UNION SELECT job_id FROM job_override")}
+        if lost := sorted(kept & records.removed):
+            raise RetiredJobsNotPortable(f"the definition or overrides kept for {len(lost)} removed job(s) would be "
+                                         f"lost ({', '.join(lost)})")
+    return records
+
+
 def merged_jobs(jobs_file: Path, *, strict: bool = False,
                 complete: bool = False) -> List[Dict[str, Any]]:
     """READ-ONLY merged view for out-of-process readers (cron-health, dashboards, watchers that
@@ -760,8 +1483,11 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
     error returns the raw file view for monitors (best effort) and RAISES when *strict* (callers
     that delete the database afterwards must never treat the raw view as merged). With *complete*
     (implies strict) it also raises when a row would be left out of the view: a row that is not a
-    JSON object, or a row whose job is not in the file (Prism 93002a296759)."""
+    JSON object, or a row whose job is not in the file (Prism 93002a296759). *complete* is also the
+    only view with the definition records applied: exactly the jobs the store would run, and it
+    raises for a record that has no place in it (``_portable_records``)."""
     strict = strict or complete
+    records = Records()
     jobs_file = Path(jobs_file)
     with open(jobs_file, encoding="utf-8-sig") as fh:
         data = json.load(fh)
@@ -780,6 +1506,8 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
                                isolation_level=None)
         try:
             conn.execute("BEGIN")
+            if complete:
+                records = _portable_records(conn)
             for job_id, fields in conn.execute(
                     "SELECT job_id, fields FROM job_runtime").fetchall():
                 try:
@@ -796,6 +1524,9 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
             # named by the file, it is committed. Resolve it the way load_jobs' recovery
             # (apply_pending, same order) will, without writing.
             resolve_committed_in_memory(conn, rows, file_gen)
+            if complete and isinstance(file_gen, str) and file_gen and conn.execute(
+                    "SELECT 1 FROM pending_runtime WHERE gen=? AND job_id=?", (file_gen, _RECORDS_ENTRY)).fetchone():
+                raise ValueError("cannot retire cron definition records not applied yet")
             conn.execute("COMMIT")
         finally:
             conn.close()
@@ -804,10 +1535,12 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
             raise
         return jobs
     if complete:
+        jobs = [{k: v for k, v in j.items() if k != STALE_KEY} if isinstance(j, dict) else j
+                for j in effective_jobs(jobs, records)[0]]
         ids = {str(j.get("id")) for j in jobs if isinstance(j, dict)}
-        missing = sorted(jid for jid in rows if jid not in ids)
+        missing = sorted((rows.keys() | records.overrides.keys()) - records.standing - ids)
         if missing:
-            raise ValueError(f"runtime rows with no definition in {jobs_file}: {missing}")
+            raise ValueError(f"runtime rows or overrides with no definition in {jobs_file}: {missing}")
     return [overlay_row(job, rows[str(job.get("id"))])
             if isinstance(job, dict) and str(job.get("id")) in rows else job for job in jobs]
 
@@ -828,7 +1561,10 @@ def fold_staged_copy(cron_dir: Path) -> bool:
     All or nothing (Prism 93002a296759): returns False (database kept, nothing written) when it
     cannot fold EVERY row: no definitions, the database cannot be read in full, a row is not a
     JSON object, or a row's job is not in jobs.json (dropping the db would lose it, and keeping it
-    would ship it unscrubbed). jobs.json is replaced atomically before the database is removed."""
+    would ship it unscrubbed). jobs.json is replaced atomically before the database is removed.
+    The copy holds the jobs this store would run, with their overrides. A retirement does not follow a
+    job to another home, cleared or not; raises ``RetiredJobsNotPortable``, nothing written, when
+    dropping one would lose the definition or overrides it keeps."""
     cron_dir = Path(cron_dir)
     jobs_file = cron_dir / "jobs.json"
     if not db_path(cron_dir).exists():
@@ -849,6 +1585,8 @@ def fold_staged_copy(cron_dir: Path) -> bool:
         # complete=True: resolves a pending generation the file names, raises on any row it
         # cannot place.
         merged = merged_jobs(jobs_file, complete=True)
+    except RetiredJobsNotPortable:
+        raise
     except (OSError, ValueError, sqlite3.Error):
         return False
     payload = dict(data) if isinstance(data, dict) else {}

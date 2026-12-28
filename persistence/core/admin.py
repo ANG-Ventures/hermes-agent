@@ -5,15 +5,16 @@ The assembly opens a handle with ``open_store_admin(target, *, read_only=True)``
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, ContextManager, Iterable, Literal, Mapping, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Collection, ContextManager, Iterable, Literal, Mapping, Optional, Protocol, runtime_checkable
 
-from .errors import PersistenceError
+from .errors import PermanentStoreError, PersistenceError
 
 __all__ = [
-    "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "ProfileRepairAdmin", "RepairGuard",
-    "SessionCopyDelta", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
+    "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "MoveProgress", "MoveSourceUnreadable", "ProfileRepairAdmin", "RepairGuard", "SESSION_ID_BLOCK",
+    "SessionFileMove", "SessionFileRecord", "SessionFileRelease", "SessionCopyDelta", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
     "StoreAdmin",
 ]
 
@@ -28,6 +29,41 @@ WRITE_PROBE_SKIPPED = ("state.db write-health probe skipped: store is held by a 
 # and the purpose that lock records; a gateway booting meanwhile waits the budget out.
 BROWSE_RECONCILE_BUDGET_S = 3.0
 BROWSE_RECONCILE_PURPOSE = "browse_schema_reconcile"
+
+# How many message ids one block of ``ProfileRepairAdmin.take_session_id_block`` holds.
+SESSION_ID_BLOCK = 16_777_216
+
+
+class SessionCopyUnprepared(PermanentStoreError):
+    """The store holds nothing of the session copy: it never stamped a version, and no loop copies it."""
+
+
+class SessionCopyIncomplete(PermanentStoreError):
+    """The store was prepared for the session copy and a trigger of it is missing or changed: writes may have gone
+    unstamped, so what it holds beyond the copy cannot be told."""
+
+
+class MoveSourceUnreadable(PermanentStoreError):
+    """The store a session is moved out of cannot be read; the one it goes to is not at fault."""
+
+
+@dataclass(slots=True)
+class MoveProgress:
+    """How far one session's ``land_moved_session`` has come, kept by the caller between calls so that the next one reads nothing again. A new one is always right."""
+
+    landed: int = 0  # so many messages of the source are here, as the session's first
+    after_id: int = 0  # the source's number of the last of them
+    digest: Any = field(default_factory=hashlib.blake2b)  # of those messages, in order
+    seen: tuple | None = None  # what the session here looked like right after; None: look again
+    row_in: bool = False
+    why: str = ""
+
+    def restart(self) -> None:
+        self.landed, self.after_id, self.digest, self.row_in = 0, 0, hashlib.blake2b(), False
+
+    def advance(self, source_id: int, add: Callable[[Any], None]) -> None:
+        self.landed, self.after_id = self.landed + 1, source_id
+        add(self.digest)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +88,39 @@ class SessionRecoverySafetyError(SessionRecoveryError):
 
 class SessionRecoverySourceError(SessionRecoveryError):
     """Raised when the source cannot provide the required canonical tables."""
+
+
+@dataclass(frozen=True, slots=True)
+class SessionFileMove:
+    """What ``heat_session`` or ``fold_session`` did: ``heated``, ``adopted`` (a heat that found the session's file already there with messages the store has no record of, and named it again instead of making one), ``folded``, or ``busy`` (a fold that found another connection writing the file and changed nothing). ``rows`` is the message rows copied into the file, or changed in the home store; ``longest_hold_s`` the longest one write transaction of a fold held the home store."""
+
+    session_id: str
+    status: Literal["heated", "adopted", "folded", "busy"]
+    rows: int
+    seconds: float
+    longest_hold_s: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class SessionFileRelease:
+    """What ``release_session_file`` left a session with: the message ``rows`` the store holds for it, the highest of their ids, and the ``version`` of the lost file the store had been brought up to (None when no position row said). Whatever the file was given after that version is lost. For a file that is there and can be read, what it holds: its ``file_rows``, and how many message ids are ``only_in_file`` and ``only_in_store`` (each None when the file is gone or unreadable)."""
+
+    session_id: str
+    rows: int
+    last_id: Optional[int]
+    version: Optional[int]
+    file_rows: Optional[int] = None
+    only_in_file: Optional[int] = None
+    only_in_store: Optional[int] = None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionFileRecord:
+    """Which file is a session's: the first id of the message-id block the file was given (``generation``) and the random number of the heat that made it (``heat``; None for a file made before heats were numbered). A block alone does not name a heat: a store put back from before a heat hands the same block to the next one."""
+
+    session_id: str
+    generation: Optional[int]
+    heat: Optional[int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,6 +422,10 @@ class ProfileRepairAdmin(Protocol):
         """The session with its messages, for import into another profile's store; None when absent."""
         ...
 
+    def export_session_row(self, session_id: str) -> dict[str, Any] | None:
+        """The session's row alone, for ``import_moved_session`` into a store that lacks the session, so rows there can name it as their parent; a session the gateway's ledger references is served too. None when absent."""
+        ...
+
     def prepare_session_copy(self, *, remove: bool = False) -> bool:
         """Make the store stamp every message and session write with a version, or with ``remove`` stop it and drop the stamps; whether anything changed. No other verb does this and no open does: an operator asks for it."""
         ...
@@ -361,9 +434,77 @@ class ProfileRepairAdmin(Protocol):
         """A reader of those versions on its own read-only connection, going on from ``marks``; ``PermanentStoreError`` for a store not prepared."""
         ...
 
+    def take_session_id_block(self, session_id: str) -> int:
+        """Hand ``session_id`` the next block of :data:`SESSION_ID_BLOCK` message ids, for a file of its own, and return the block's first id: a multiple of the block size above every message id the store has given out and above every block handed out before. One write transaction; no row of the store's own ``messages`` changes, and the next row it numbers lies above the block. ``SessionFileRefused`` (``unprepared``) on a store ``prepare_session_files`` has not been run on."""
+        ...
+
+    def session_for_message_id(self, message_id: int) -> Optional[str]:
+        """The session whose block (``take_session_id_block``) holds ``message_id``; None when no block does, as for every row the store numbered itself."""
+        ...
+
+    def prepare_session_files(self) -> int:
+        """Make the directories session files live in under this store's home, once, each synced to disk, and add the store's own pieces of session files (``sessions.file_state`` and two tables; no row changes); how many directories were made. Only this verb and the open of a ``sqlite-sessions`` profile add those pieces: every other session-file verb refuses a store without them (``unprepared``). ``SessionFileRefused`` (``host``), before anything is made, on a network file system, where the interpreter's SQLite is not given WAL, or with fewer than 400 free descriptors."""
+        ...
+
+    def session_file_descriptors(self) -> tuple[Optional[int], Optional[int]]:
+        """``(this process's descriptor limit, descriptors open now)``; None where the system does not tell."""
+        ...
+
+    def sessions_in_files(self) -> list[str]:
+        """The sessions whose turn data is in a file of their own (``sessions.file_state = 'file'``)."""
+        ...
+
+    def session_file_registry(self) -> list[SessionFileRecord]:
+        """``sessions_in_files`` with the file the store names for each: its block and its heat."""
+        ...
+
+    def session_file_record(self, path: Path) -> Optional[SessionFileRecord]:
+        """Which heat's file is at ``path``, by the file's own word, wherever it lies (this home, a snapshot); None when nothing there can be read as the file of the session it is named for. A read."""
+        ...
+
+    def set_session_file_aside(self, session_id: str) -> Optional[Path]:
+        """Move whatever is at the session's path into the trash as ``*.replaced``, which no sweep deletes, and return where it went; None when nothing is there. No row of the store changes. For a restore about to put another heat's file at that path, under the home's maintenance reservation. ``SessionFileRefused`` (``in_use``, ``unprepared``) with nothing moved."""
+        ...
+
+    def heat_session(self, session_id: str, *, source: Optional[str] = None,
+                     on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
+        """Move a session's turn data from the store into a file of its own, the only way such a file is made. With ``source`` a session the store does not hold is created first; without, ``NotFound``. A file already at the session's path that holds messages the store has no record of (the store was put back from before the heat that made it) is never replaced: it is named as the session's file again (``adopted``) when the store holds no message of the session the file lacks. ``SessionFileRefused``: ``state`` (it already has a file), ``unprepared``, ``host``, ``name``, ``changed`` (it was written while it was copied; nothing changed), ``differs`` (such a file and the store each hold messages the other lacks, or the store gave the file's ids to another session: ``release_session_file(discard_file=True)`` keeps the file). ``on_step`` is called after each step (``heat:1`` to ``heat:3``)."""
+        ...
+
+    def fold_session(self, session_id: str, *, offline: bool = False,
+                     on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
+        """Check a session's file back into the store, in write transactions of a bounded number of message rows each, the registry's last. ``busy`` when the file is being written: the fold holds the file's write lock throughout, ``offline`` too. ``offline`` does not mark the file, for a home whose processes are stopped. ``SessionFileRefused``: ``state`` (the registry does not name this file as the session's), ``home_written`` (the store holds a message of the session written after the heat, which only a store that lost its guard triggers can; nothing is changed), ``differs`` (the store and the file did not compare equal, or an id of the file is another session's in the store); in each the session stays in its file and ``release_session_file(discard_file=True)`` is the way out. ``SessionFileMissing``: the file is not there, and is not made again. ``SessionFileDamaged``: the file cannot be read; the session keeps what the store holds and the file is kept in the trash. ``on_step``: ``fold:1`` to ``fold:4``."""
+        ...
+
+    def release_session_file(self, session_id: str, *, dry_run: bool = False,
+                             discard_file: bool = False) -> SessionFileRelease:
+        """Give a session whose file is gone, or holds 0 bytes, back to the store, with what the store holds: the one way out of ``SessionFileMissing`` and of an ``empty`` file (which goes to the trash). With ``discard_file`` also a session whose file is there: the one way out of a fold that refuses; the file is kept in the trash as ``.released`` and never swept. Its WAL is brought into it first, and the release is refused (``in_use``) while another connection keeps the WAL from emptying. With ``discard_file`` also a session the store holds whose path has a file no registry row names: that file is kept the same way and the registry is not changed. With ``dry_run`` nothing changes and the answer is what a release would leave and what each side holds, so a caller can say what is lost before it is. ``SessionFileRefused``: ``state`` (the registry does not say ``file``), ``present`` (the file is there and holds data: fold it), ``unknown`` (whether the file is there could not be told, or its directory is on another volume than the file was made on)."""
+        ...
+
+    def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
+        """Rename into the trash each session file no registry row names (ten minutes after a fold, 24 hours otherwise) and delete what has been in the trash for 24 hours (a damaged, released or replaced file is kept): ``trashed`` and ``deleted``. A file that holds a message and was made by a heat the store has no record of (``SessionFileRecord``) is never moved: one ERROR line says what to run (``heat_session`` names it again). ``session_retention.run_auto_prune_and_vacuum`` is its one caller."""
+        ...
+
+    def remove_session_files(self, session_ids: Iterable[str]) -> int:
+        """Move into the trash the file of each of these sessions, which were deleted: the file a fold left behind and the file a deleted session was in both hold its transcript. Only a file no registry row names; how many were moved. The sweep deletes them 24 hours later. ``session_retention.after_sessions_removed`` calls it after every delete and prune."""
+        ...
+
     def import_moved_session(self, payload: Mapping[str, Any], *, profile_name: str,
                              replace: bool = False) -> Literal["present", "imported", "replaced"]:
-        """Import a moved session; ``present`` when it is already here, or with ``replace`` its row, messages and usage become the payload's (``replaced``)."""
+        """Import a moved session; ``present`` when it is already here, or with ``replace`` its row, messages and usage become the payload's (``replaced``); ``ValueError`` for ``replace`` with a payload that carries no ``messages``."""
+        ...
+
+    def wait_for_writers(self, patience_s: float) -> None:
+        """Return once every write that had begun on this store is committed or gone; ``StoreContention`` when one lasts longer than ``patience_s``, ``CorruptStoreError`` for an empty or foreign file. With the store's directory renamed first, a handle opened before commits nothing after this."""
+        ...
+
+    def land_moved_session(self, source: "ProfileRepairAdmin", session_id: str, progress: "MoveProgress", *, profile_name: str,
+                           hold_s: float, deadline: float | None = None) -> Literal["present", "imported", "partial", "differs"]:
+        """Bring a session of ``source``, which nobody writes any more, here in several writes that each insert for about ``hold_s`` seconds, one message at least, so other writers get in between. ``present`` when all of it was here, ``imported`` when all is now, ``partial`` when ``deadline`` (``time.monotonic``) passed first (call again with the same ``progress``, or a new one after a restart), ``differs`` when the session here is another than the source's or its beginning: ``progress.why`` says where, and nothing here is lowered or replaced. :class:`MoveSourceUnreadable` when the source cannot be read."""
+        ...
+
+    def moved_sessions_missing(self, source: "ProfileRepairAdmin", *, copies: Collection[str] = (), only: Collection[str] | None = None) -> dict[str, str]:
+        """Each session of ``source`` (of ``only`` when given) that is not wholly here, with the first thing that is missing or different: its messages in order with every field, its usage, its row. Read in one snapshot of each store. A session in ``copies`` was given to the source and must have no messages and no usage there. Not compared: what each store numbers or derives itself, and what is set on a session in the store that lists it (title, pin, archive, read mark, project). Empty: the source can go."""
         ...
 
     def delete_moved_session(self, session_id: str) -> bool:

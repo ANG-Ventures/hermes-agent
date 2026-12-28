@@ -156,10 +156,13 @@ def record_api_call(
     cache_ttl_requested: str | None = None,
     call_id: str | None = None,
     api_kwargs: Any = None,
+    session_id: str | None = None,
     session_key: str | None = None,
     prefix_reset: str | None = None,
     prefix_compare_across_turns: bool = True,
     served_by_receipt: str | None = None,
+    cpa_trace_id: str | None = None,
+    cpa_request_id: str | None = None,
 ) -> None:
     """Persist one completion attempt when Blackbox is enabled.
 
@@ -196,6 +199,7 @@ def record_api_call(
         provider=provider,
         model=model,
         usage=billed,
+        session_id=session_id,
         usage_deferred=usage_is_deferred(usage),
         sub_key=sub_key,
         attribution=attribution,
@@ -203,6 +207,8 @@ def record_api_call(
         relay_synthetic=relay_synthetic,
         route_id=route_id,
         served_by_receipt=served_by_receipt,
+        cpa_trace_id=cpa_trace_id,
+        cpa_request_id=cpa_request_id,
         cache_write_5m=tier_5m,
         cache_write_1h=tier_1h,
         cache_ttl_requested=cache_ttl_requested,
@@ -517,11 +523,7 @@ def _placement_host() -> str | None:
     its resolved terminal backend is local. Anything else (gateway, interactive CLI, a child process
     that merely inherited a worker's env) is None.
     """
-    import os
-
     try:
-        if not (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
-            return None
         from agent.delegation_context import is_dispatcher_owned_worker_context
 
         if not is_dispatcher_owned_worker_context():

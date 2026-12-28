@@ -14,6 +14,8 @@ from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS
 from agent.transports import codex_app_server as cas
 from hermes_cli.codex_runtime_plugin_migration import migrate
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 class _RecordingPopen:
     commands: list[list[str]] = []

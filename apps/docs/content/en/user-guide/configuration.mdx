@@ -210,6 +210,79 @@ processes currently holding the database (`<db> is held by PID <n> (<command>)`)
 so you know what to stop; when the holder scan is partial or unavailable it says
 `cannot prove the database is quiet` instead of giving an all-clear.
 
+## Kanban Card Records
+
+The kanban board can store facts about a card as rows instead of working them out from comments each time. Each record has a switch, read only from the root `config.yaml` (the profile that owns the board), never from a named profile's:
+
+```yaml
+records:
+  prs: "off"             # which pull requests belong to a card
+  reviews: "off"         # review turns, and the verdicts on pull requests
+  run_workers: "off"     # each worker process of a run, with its exit code
+  workspaces: "off"      # which machine holds a card's working directory
+  conversations: "off"   # one lasting id per chat, in gateway/conversations.db; the gateway writes it
+```
+
+| Value | Effect |
+|---|---|
+| `"off"` | Nothing is written (default) |
+| `"shadow"` | Rows are written. A row that fails is logged and the board write still succeeds. Readers use the old source and log `record_mismatch` when a row differs from it |
+| `"on"` | Rows are written, and readers use them. A row that fails also fails the board write |
+
+Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
+
+`records.workspaces` starts empty. After you set it to `shadow`, run `python -m hermes_cli.kanban_workspaces backfill --apply` once to write the rows of the open cards, and again after any time in `off`. `python -m hermes_cli.kanban_workspaces compare` lists the cards for which the rows and the old source disagree.
+
+For `records.conversations`, `shadow` and `on` do the same: a row that fails is logged, the message is still answered, and the next save of that route writes the row again.
+
+`records.delegation_units` is separate: it belongs to one profile, not to the board, and is read from that profile's own `config.yaml`. It keeps each background `delegate_task` unit as a row in `state/delegation_units.db` next to `state/async-delegations.json`:
+
+```yaml
+records:
+  delegation_units: "off"
+```
+
+| Value | Effect |
+|---|---|
+| `"off"` | Only the JSON file is used (default) |
+| `"shadow"` | Rows are written too. Hermes still reads the file, and logs `record_mismatch` once for each unit whose row differs. A damaged database is renamed and rebuilt, unless it has units the file lost |
+| `"on"` | Rows are written and read. An unreadable database stops new background tasks. Finished results are kept until it is readable again, and the refused `delegate_task` call says how many |
+
+The JSON file is written in every mode, so you can switch back to `"off"` at any time. If the file had lost an unfinished unit that only the rows know, its result is no longer delivered: the gateway log names each such unit once (`delegation_unit_left_behind`) and says where the result will be.
+
+`records.turn_facts` is per profile too. It keeps one row for each turn that runs through the durable queue, in that profile's `state.db`: who caused the turn, its question and reply, when it started and ended, and the id its agent ran under. Chats that use the in-process queue (`gateway.chat_queue_in_process: true`, the default) write no rows yet:
+
+```yaml
+records:
+  turn_facts: "off"
+```
+
+`"shadow"` writes these rows and changes nothing else. `"on"` also stores who wrote each queued message, and that changes the queue: a person's message runs before waiting automation, and a session holds at most 8 waiting automation messages. A row that fails to write never stops a message or a reply.
+
+`records.cron_occurrences` is per profile too. It keeps one row for each run a cron job owes, in that profile's `cron/runtime_state.db`: when it was due, why, and whether it is waiting, claimed, done or missed:
+
+```yaml
+records:
+  cron_occurrences: "off"
+```
+
+`"shadow"` writes these rows next to the job's own fields and logs `record_mismatch name=cron_occurrences` once for each job and field where the two disagree. The job's fields still decide what runs and when, and a row that fails to write is logged and never stops, delays or repeats a run. `"on"` does the same as `"shadow"` for now. A change takes effect without a restart.
+
+`records.executions` is separate: each profile's own `config.yaml` sets it. It chooses how Hermes decides whether the running code is a card's worker or something that worker started:
+
+```yaml
+records:
+  executions: "off"
+```
+
+| Value | Effect |
+|---|---|
+| `"off"` | Environment variables and context flags decide (default) |
+| `"shadow"` | The same, and `record_mismatch name=executions` is logged where the typed value would answer differently |
+| `"on"` | The typed value decides |
+
+A process reads `records.executions` once per profile, so a change takes effect at the next process start: restart the gateway after changing it.
+
 ## Environment Variable Substitution
 
 You can reference environment variables in `config.yaml` using `${VAR_NAME}` syntax:
@@ -1271,7 +1344,7 @@ The value is the **first rung** of an escalating ladder, not a fixed interval: c
 
 `protect_first_n` controls how many **non-system** head messages are pinned across every compaction. Default `3` — the opening user/assistant exchange survives every summarizer pass so the original goal stays visible. On long-running rolling-compaction sessions where the opening turn is no longer relevant, set `protect_first_n: 0` to pin nothing but the system prompt + summary + tail. The system prompt itself is always preserved regardless of this setting.
 
-`in_place` (default `true`) controls what happens to the session identity when compaction fires. When `true`, compaction rewrites the message list and rebuilds the system prompt **without rotating the session id** — the conversation keeps one durable id for its whole life (no `parent_session_id` chain, no `name #2` / `#3` renumbering in session lists). Compaction is non-destructive: the live context is compacted, but the pre-compaction turns are soft-archived under the same id (marked inactive/compacted) — still searchable via `session_search` and recoverable, not deleted. Hooks see the mode via the `in_place` field on the `session:compress` event. Set `in_place: false` to restore the legacy behavior where each compaction rotates to a new session id linked to the old one.
+`in_place` (default `true`) keeps the session identity when compaction fires: compaction rewrites the message list and rebuilds the system prompt **without rotating the session id** — the conversation keeps one durable id for its whole life (no `parent_session_id` chain, no `name #2` / `#3` renumbering in session lists). Compaction is non-destructive: the live context is compacted, but the pre-compaction turns are soft-archived under the same id (marked inactive/compacted) — still searchable via `session_search` and recoverable, not deleted. Hooks see the mode via the `in_place` field on the `session:compress` event. `in_place: false` is refused on this fork: a compaction that starts a new session id would leave cards, wakes and background processes holding a dead one. Hermes logs one error per profile and process and compacts in place.
 
 `threshold_tokens` sets an optional **absolute token cap** for the compression trigger. When set, compression fires at the lower of the ratio-based `threshold` and this absolute count, so compaction never fires later than that token count regardless of which model is active. Use it when you want a fixed cost ceiling per call, for example `threshold_tokens: 256000` to compact a 1M-window model at 256K instead of 500K. The cap is clamped to the model's context length, so a value above the window is a no-op. Default `null` (disabled — ratio-based threshold only). The cap survives model switches and fallback activations.
 
@@ -1558,6 +1631,17 @@ context:
   engine: "lcm"          # must match the plugin's name
 ```
 
+LCM keeps its own database, `lcm.db`. A process that holds that database's write lock for 2 seconds or more records it (process, write name, seconds held, seconds in commit) in `lcm.db.lockholders/history.jsonl` next to the database, at most 8 MB. A record with `includes_wait: true` counts from before the write's first statement, so up to `first_stmt_s` of its `held_s` may be time spent waiting for the lock. To switch the record off:
+
+```yaml
+lcm:
+  lock_hold_ledger: false   # default true; read when a connection opens
+```
+
+Once a day LCM checks its search index for damage. It checks a private copy, so nobody waits for the database: in memory up to 64 MB, above that a file-system clone (APFS, XFS, Btrfs), which shares its data with the original. Where the file system cannot clone (ext4), or less than a tenth of the database's size is free, a larger database is not checked: `/lcm doctor` then says `unchecked` and why. Without clones, `/lcm doctor repair` still checks it by hand, in place, which blocks writes to it meanwhile.
+
+A damaged index is rebuilt (by `/lcm doctor repair apply`, or at start when its tables are broken) as a second index beside the old one, about 0.1 seconds of write lock at a time, so saves go on. That needs free space of half the database's size and at least 1 GB; with less, the old index is kept and the repair says so. If Hermes stops during a rebuild, a later start goes on with it.
+
 Plugin engines are **never auto-activated** — you must explicitly set `context.engine` to the plugin name. Available engines can be browsed and selected via `hermes plugins` → Provider Plugins → Context Engine.
 
 See [Memory Providers](./features/memory-providers.md) for the analogous single-select system for memory plugins.
@@ -1599,7 +1683,9 @@ The cycles are one budget per outage, saved in the profile's state store for eac
 
 **Checking a network wait on Telegram.** While a foreground turn is waiting for the network, send `/status` in the same chat to see when it recorded the wait and its original time limit. If a restart left the turn unresolved, `/status` still shows when it recorded the wait. It shows recorded history, not live connectivity, and a failed cleanup can leave it after the route is back. It does not say why the turn stopped. The gateway stores the reason and times alongside the turn in the profile's `state.db`. The wait record contains no prompt, endpoint or credentials and does not authorize a retry.
 
-`agent.resume_interrupted_turns` controls gateway restart recovery for interrupted turns. Valid values are `off`, `prompt`, `auto`, and `always`; the default is `prompt`. `auto` continues an interrupted turn once, unattended, when its persisted tail is mechanically safe — a turn cut in the middle of a mutating tool call (`terminal`, `write_file`, …) still falls back to `prompt`. `always` continues once even past an incomplete or unclassified tool call at the tail (for operators who want every interrupted sibling turn to resume without being asked); the structural guards — messaging surfaces only, a stable assistant rowid, once-ever per interrupted turn, and the finished-work skip — still apply in every mode.
+`agent.resume_interrupted_turns` controls gateway restart recovery for interrupted turns. Valid values are `off`, `prompt`, `auto`, and `always`; the default is `prompt`. `auto` continues an interrupted turn once, unattended, when its persisted tail is mechanically safe — a turn cut in the middle of a mutating tool call (`terminal`, `write_file`, …) still falls back to `prompt`. `always` continues even past an incomplete or unclassified tool call at the tail (for operators who want every interrupted sibling turn to resume without being asked). The structural guards still apply in every mode: messaging surfaces only, a stable assistant rowid, a bounded number of continuations per interrupted turn, and the finished-work skip.
+
+`agent.auto_resume_max_attempts_per_turn` (default `3`, minimum `1`) is that bound for `always`: how many times one interrupted turn is continued when each continuation is cut again before it completes a tool call. A completed tool call starts a new count; `auto` always uses `1`. When the bound is reached, the resume falls back to `prompt`: the agent reports what was cut and asks, unless the session has an active `/goal` or `/loop`, in which case it checks the unanswered action and continues that work. The separate per-session cap `agent.auto_resume_max_attempts` (default `3`) still stops resuming a session that keeps restarting without finishing a turn, so raise it too if you raise this one.
 
 **Who gets a turn after a restart.** When an external tool restarts the gateway, it can drop a resume request into `<HERMES_HOME>/gateway/resume_requests/` naming the session that asked for the restart (`"role": "caller"`, plus an optional `"handoff"` note). On the next boot:
 
@@ -3356,6 +3442,8 @@ browser:
   # Optional CDP override — when set, the browser tools attach to your own
   # Chromium-family browser (as /browser connect does) instead of launching one.
   cdp_url: ""
+  # Several local browsers a chat picks by name (see Browser Automation → Named local browsers)
+  named_browsers: {}             # e.g. {work: "http://127.0.0.1:9401", shop: "http://127.0.0.1:9402"}
   use_real_profile: false        # Browse on a managed copy of your real browser profile (opt-in)
   # Dialog supervisor — how native JS dialogs (alert / confirm / prompt / beforeunload) are handled
   dialog_policy: must_respond    # must_respond | auto_dismiss | auto_accept
@@ -3572,13 +3660,27 @@ delegation:
   orchestrator_enabled: true                # Global kill switch. When false, role="orchestrator" is ignored and every child is forced to leaf regardless of max_spawn_depth.
   boomerang:
     ask_session: true                       # A question from one gateway chat session to another (control-socket verb `ask`) is answered at once by a read-only fork of the target. false = the verb refuses and the caller sends an ordinary queued wake. Read on each ask.
+    wake_child:
+      max_concurrent: 10                    # Board-wake children (the forks that assess a card event before it reaches the chat) running at once in this gateway; the rest wait in arrival order. 0 = no cap. Read at every wake. See Kanban → Board-wake children.
   oneshot_max_children: 2                   # Total subagents a one-shot run (hermes chat -q / --oneshot) may spawn; 0 = unlimited. Interactive and gateway sessions are never capped by this.
   resumable_ttl_hours: 48                   # A child stopped by a restart, crash or provider failure stays continuable (delegate_task action=continue) this long, and its worktree is kept from the startup sweep.
   max_resumable: 32                         # Per profile, how many such children keep their worktree pinned; the oldest beyond it loses its pin (the record stays).
+  unit_store: home                          # Session store of a background unit that runs in its own process: home = the profile's shared state.db; own = delegation-units/<attempt>/state.db, and session_search inside any background unit then reads only the unit's own sessions. Keep home: own is not measured on a large store yet. See "Separate session stores for background units" below.
   auto_resume: false                        # Opt-in: the gateway resumes children stopped by a limit (at its reset) or a restart/crash, at most twice each, silently (no completion while it waits; see delegate_task list), until you stop it, /stop or /new. Spends tokens unattended. Off = you continue them.
   auto_resume_deadline_minutes: 360         # With auto_resume: give up this long after a child's first stop and send the parent one failure.
+  storage_retry: off                        # on = a child whose turn ended because the session database was busy runs that turn again in place (after 15, 45 and 90 s), and stays resumable (AUTO_AT) if every retry fails. Off: the child ends on that failure. Known gap: the retried turn sees images only as text.
   gateway_mode: background                  # Gateway sessions: background | auto | inline. auto = join children inside the turn (one answer) on a messaging chat whose display.interim_assistant_messages is off. See Subagent Delegation → Messaging chats without interim messages.
 ```
+
+**Separate session stores for background units (`unit_store`):** With `own`, a background unit writes its sub-agents' sessions to `delegation-units/<attempt>/state.db`. When the unit ends, the gateway imports that file into the profile's store and then delivers the result. A file it cannot import stays, with the reason in `delegation-units/<attempt>.left`; `hermes sessions import-unit <attempt>` imports it later. With `home` (the default) the gateway never touches `delegation-units/`: after a switch back from `own` it delivers results without their transcripts, logs once per start how many stores are still there, and `hermes sessions import-unit` imports each one by hand. Limits of `own`:
+
+- Not imported: the marks that a tool call had started (`tool_attempts`) and the sessions' rows in `state_meta`.
+- When the session store already has a usage entry of the same model and provider, its first and last use times (`first_seen`, `last_seen`) are not compared with the unit's.
+- Hermes's own writes to a unit's store are refused once its import has begun. A program that writes the SQLite file directly is not stopped, and what it writes then can be lost.
+- A unit in another process namespace (a second container on the same volume) looks as if it had ended. Its store is imported, and what it writes afterwards is refused.
+- When another process holds the write lock of a unit's file for 10 minutes, the gateway gives up on that import, leaves the store and delivers the result.
+- A store without `unit.json`, written by a version that did not import yet, can only be set aside (`--set-aside`).
+- Two gateways on one profile can delete a store that a unit opened again after its import.
 
 **Delegation strategy (`backend`):** `delegation.backend` picks the strategy plugin that decides each subagent's route. `default` follows the keys below (or the parent's route when they are empty). Plugin strategies such as `model_map` (a named model per task) and `profile_routes` (a Hermes agent per task) read their settings from `delegation.backends.<backend name>`. A backend whose plugin is missing or disabled fails closed: `delegate_task` returns a tool error naming it and the fix (`/delegation default`, or `hermes config set delegation.backend default`) instead of running children on another route. A backend route without its own `fallback_providers` uses `delegation.fallback_providers`. See [Subagent Delegation → Delegation strategies](features/delegation.md#delegation-strategies-delegationbackend).
 
@@ -3768,7 +3870,7 @@ dashboard:
 
 - `theme` — dashboard visual theme.
 - `sessions` — `gateway` (the default, also when the key is absent or empty) hands each chat a standalone `hermes serve` / `hermes dashboard` receives to the gateway for the same agent, starting that gateway when none runs. That gateway also runs the agent's scheduled jobs and messaging platforms, and keeps running after the dashboard exits when it has such work. `legacy` (or `false` / `off` / `no`) keeps the old behavior, where serve runs the chat in its own process and starts no gateway; any other value also reads as `legacy`. Read once when serve starts. See [Dashboard chats run in the gateway](./features/web-dashboard.md#dashboard-chats-run-in-the-gateway-dashboardsessions).
-- `show_token_analytics` — off by default. The Analytics page and token/cost figures are a **local lower-bound estimate** (they exclude auxiliary calls, retries, fallbacks, and cache writes), so they can read far below the provider bill. Set `true` only if you understand they're not billing.
+- `show_token_analytics` — off by default. The Analytics page and token/cost figures are a **local lower-bound estimate** (they include auxiliary calls but exclude retries, failed attempts, and cache writes), so they can read far below the provider bill. Set `true` only if you understand they're not billing.
 - `public_url` — legacy setting for `hermes dashboard` / `hermes serve` only. The gateway's Webapp reads `webapp.public_url` instead and ignores `dashboard.public_url`.
 - `trusted_proxies` — IP addresses or bounded CIDR networks allowed to supply `X-Forwarded-Proto` and `X-Forwarded-For`. Loopback remains trusted automatically. Configure this when the TLS reverse proxy connects from another container or host. Prefer the proxy's exact IP; use a small dedicated network only when its address is dynamic. Wildcards and `/0` networks are rejected. The gateway's [Webapp](#webapp) listener reads the same list.
 - `oauth` / `basic_auth` / `drain_auth` — auth provider config read by the bundled sign-in plugins. Use `hermes webapp register` or `hermes webapp password` to configure interactive sign-in; the drain secret itself is provisioned via the `HERMES_DASHBOARD_DRAIN_SECRET` env var. See [Webapp Authentication](./features/webapp-auth.md) for full auth setup.

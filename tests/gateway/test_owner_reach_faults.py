@@ -79,11 +79,11 @@ class MatrixWire:
             joined = {"!r": {"timeline": {"events": events}}} if events else {}
             return {"next_batch": "s", "rooms": {"join": joined}}
 
-        async def nothing(*args):
-            return None
+        async def cursor(*args):  # the initial sync left one, so every answer holds only what is new
+            return "s"
 
         self.adapter._client = SimpleNamespace(
-            sync=sync, crypto=object(), sync_store=SimpleNamespace(get_next_batch=nothing, put_next_batch=nothing),
+            sync=sync, crypto=object(), sync_store=SimpleNamespace(get_next_batch=cursor, put_next_batch=cursor),
             handle_sync=lambda data: [asyncio.ensure_future(self.handlers_free.wait())])
         self.loop = asyncio.create_task(self.adapter._sync_loop())
 
@@ -220,7 +220,7 @@ class Watchers:
 
         module = SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
         monkeypatch.setattr(owner_reach, "asyncio", module)
-        monkeypatch.setattr(owner_reach, "OwnerReach", lambda *args: reaches[-1])
+        monkeypatch.setattr(owner_reach, "OwnerReach", lambda *args, **kwargs: reaches[-1])
         monkeypatch.setattr(owner_reach, "configured_owner_ids", lambda: ALL_IDS)
 
     async def start(self, runner, name="default"):

@@ -35,20 +35,23 @@ from hermes_cli.kanban_identity import safe_comment_provenance
 from hermes_constants import get_hermes_home
 from hermes_cli.web_read_coalescing import coalesced_read
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.kanban_coordinator import away as _board_away, board_events, board_route_class
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
 from hermes_cli import kanban_board_read as kbr
-from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
+from hermes_cli.kanban_db import _safe_attachment_name
 from hermes_cli.kanban_status_move import (
     _REVIEW_EXIT_REFUSAL, _StatusRejected, _apply_status, _claimed_review_exit_refused, _open_parent_refusal,
     _parents_blocking_ready, _review_exit_refused, _set_status_direct)  # the last one: read here by tests
 
 log = logging.getLogger(__name__)
 
-router = APIRouter()
+# Board routes are answered on the board's home while the board is away; these are about this computer.
+router = APIRouter(route_class=board_route_class(__file__, "/api/plugins/kanban", (
+    "/config", "/model-options", "/profiles", "/workflow", "/orchestration", "/projects", "/estimate", "/boards/import")))
 
 _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
 
@@ -127,11 +130,10 @@ def _resolve_board(board: Optional[str]) -> str:
     if normed != kanban_db.DEFAULT_BOARD:
         if not kanban_db.board_exists(normed):
             raise HTTPException(status_code=404, detail=f"board {normed!r} does not exist")
-        # An archived board has a tombstone board.json; it must not be openable
-        # (connect() would refuse anyway) — a stale dashboard tab gets a clean
-        # 404 instead of a resurrection or a 500 (#43243).
-        if kanban_db.read_board_metadata(normed).get("archived"):
-            raise HTTPException(status_code=404, detail=f"board {normed!r} is archived")
+        # A stale tab on an archived board gets a clean 404, not a resurrection or a 500 (#43243).
+        with _value_error_400():
+            if kanban_db.board_archived(normed, kanban_db.read_board_metadata(normed)):
+                raise HTTPException(status_code=404, detail=f"board {normed!r} is archived")
     return normed
 
 
@@ -728,23 +730,14 @@ async def upload_task_attachment(
         dest_dir.mkdir(parents=True, exist_ok=True)
         if dest_dir.resolve() != dest_dir:
             raise ValueError("invalid task attachment directory")
-        dest_path = _collision_free_path(dest_dir, safe_name)  # foo.pdf → foo (1).pdf …
-        total = 0  # stream in chunks with a hard size cap so one upload can't fill the disk
         try:
-            with open(dest_path, "wb") as out:  # noqa: ASYNC230 -- chunked local write of the upload stream; open() is non-blocking in practice
-                while chunk := await file.read(1024 * 1024):
-                    total += len(chunk)
-                    if total > KANBAN_ATTACHMENT_MAX_BYTES:
-                        out.close()
-                        dest_path.unlink(missing_ok=True)
-                        raise HTTPException(
-                            status_code=413, detail=f"attachment exceeds {KANBAN_ATTACHMENT_MAX_BYTES // (1024 * 1024)} MB limit")
-                    out.write(chunk)
+            att_id = await kanban_db.store_attachment_upload(
+                conn, task_id, file, dest_dir, safe_name, content_type=file.content_type,
+                uploaded_by=_dashboard_author(request, uploaded_by))
+        except kanban_db.AttachmentTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc))
         except OSError as exc:
             raise HTTPException(status_code=500, detail=f"failed to store attachment: {exc}")
-        att_id = kanban_db.add_attachment(
-            conn, task_id, filename=dest_path.name, stored_path=str(dest_path.resolve()),
-            content_type=file.content_type, size=total, uploaded_by=_dashboard_author(request, uploaded_by))
         att = kanban_db.get_attachment(conn, att_id)
         return {"attachment": _attachment_dict(att) if att else None}
 
@@ -1662,7 +1655,8 @@ def list_kanban_projects(all_agents: bool = Query(False)):
 def list_boards(include_archived: bool = Query(False)):
     """Every board on disk with task counts. There is no active board (S7 D5): the client keeps
     its own selection and sends ``?board=`` on every call."""
-    boards = kanban_db.list_boards(include_archived=include_archived)
+    with _value_error_400():
+        boards = kanban_db.list_boards(include_archived=include_archived)
     project_name = _project_names()
     # Enumeration: this enrich loop asks every board on disk for its counts; the extent spans the
     # body so a per-board call added here later is covered without anyone remembering.
@@ -1939,6 +1933,7 @@ def set_orchestration_settings(payload: OrchestrationSettingsBody):
 
 # Event tail poll interval: WAL + 300 ms polling is the simplest robust approach (negligible CPU).
 _EVENT_POLL_SECONDS = 0.3
+_AWAY_POLL_SECONDS = 5.0      # one ssh call to the board's home per poll
 
 
 def _since_param(ws: WebSocket) -> Optional[int]:
@@ -1975,10 +1970,10 @@ def _ws_board_live(normed: Optional[str]) -> Optional[str]:
     """
     if not normed or normed == kanban_db.DEFAULT_BOARD:
         return normed
-    # The archive tombstone is a board.json too, so existence alone is not liveness.
-    if not kanban_db.board_exists(normed) or kanban_db.read_board_metadata(normed).get("archived"):
+    try:
+        return _resolve_board(normed)
+    except HTTPException:
         return None
-    return normed
 
 
 class _EventTail:
@@ -1993,28 +1988,15 @@ class _EventTail:
 
     def _latest(self) -> int:
         """The board's current tail: the cursor a client without one starts from."""
-        if self._conn is None:
-            self._conn = kbc.connect(board=self._board)
-        rows = self._conn.execute(
-            "SELECT COALESCE(MAX(id), 0) AS m FROM task_events", ()
-        ).fetchall()
-        return int(rows[0]["m"]) if rows else 0
+        return self._fetch(None)[0]
 
-    def _fetch(self, cursor: int) -> tuple[int, list[dict]]:
-        if self._conn is None:
+    def _fetch(self, cursor: Optional[int]) -> tuple[int, list[dict]]:
+        if _board_away() is not None:
+            self._close()       # opened before the board moved: the copy here is old
+        elif self._conn is None:
             self._conn = kbc.connect(board=self._board)
-        rows = self._conn.execute(
-            "SELECT id, task_id, run_id, kind, payload, created_at "
-            "FROM task_events WHERE id > ? ORDER BY id ASC LIMIT 200",
-            (cursor,)).fetchall()
-        out: list[dict] = []
-        for r in rows:
-            try:
-                payload = json.loads(r["payload"]) if r["payload"] else None
-            except Exception:
-                payload = None
-            out.append({**dict(r), "payload": payload})
-        return (rows[-1]["id"] if rows else cursor), out
+        new_cursor, events = board_events(self._board, cursor, self._conn)
+        return new_cursor, events
 
     def _close(self) -> None:
         if self._conn is not None:
@@ -2069,7 +2051,7 @@ async def stream_events(ws: WebSocket):
             # Race receive() against the poll interval so a disconnect is detected even when no
             # events flow (else idle boards leak poll tasks). Other client messages are ignored.
             try:
-                msg = await asyncio.wait_for(ws.receive(), timeout=_EVENT_POLL_SECONDS)
+                msg = await asyncio.wait_for(ws.receive(), timeout=_EVENT_POLL_SECONDS if _board_away() is None else _AWAY_POLL_SECONDS)
                 if msg["type"] == "websocket.disconnect":
                     return
             except TimeoutError:

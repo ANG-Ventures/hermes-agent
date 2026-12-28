@@ -51,12 +51,13 @@ def compress_preview_fields(messages, request) -> dict:
 async def prepare_compress(authority, live, payload, prepared):
     from gateway.session_persistence import authority_persistence
     from gateway.session_policy import restore_policy, policy_scope
+    from agent.auxiliary_client import scoped_runtime_main
     from agent.context_compressor import ContextCompressor
     from agent.agent_init import _parse_config_int
+    from agent.agent_init_compression_notice import refuse_compaction_rotation
     from agent.model_metadata import estimate_request_tokens_rough
     from hermes_cli.partial_compress import (
         rejoin_compressed_head_and_tail, split_history_for_partial_compress, summarize_compress_preview)
-    from utils import is_truthy_value
     request = compress_request(payload)
     snapshot = prepared['snapshot']
     policy = restore_policy(snapshot['receipt']['policy'])
@@ -90,7 +91,8 @@ async def prepare_compress(authority, live, payload, prepared):
     owner = SimpleNamespace(context_compressor=None, platform=_platform(live.source), _gateway_session_key=live.route)
 
     def summarize():
-        with policy_scope(policy, authority=authority):
+        # No turn bound this session's route here, and a plugin engine's summary call names none.
+        with policy_scope(policy, authority=authority), scoped_runtime_main({**runtime, 'model': model}):
             from agent.conversation_compression import _pre_compress_memory_context
             memory_context = _pre_compress_memory_context(resident, head, False) if resident is not None else ''
             engine = _plugin_engine(authority, policy, config, model, runtime, resident, snapshot['target'], owner)
@@ -103,7 +105,7 @@ async def prepare_compress(authority, live, payload, prepared):
                     raise
             compressor = ContextCompressor(model, base_url=runtime.get('base_url') or '',
                 api_key=runtime.get('api_key') or '', provider=runtime.get('provider') or '',
-                api_mode=runtime.get('api_mode') or '', quiet_mode=True, abort_on_summary_failure=True,
+                api_mode=runtime.get('api_mode') or '', requested_provider=runtime.get('requested_provider') or '', quiet_mode=True, abort_on_summary_failure=True,
                 protect_first_n=options.get('protect_first_n', 3), protect_last_n=options.get('protect_last_n', 20),
                 min_tail_user_messages=max(1, _parse_config_int(options.get('min_tail_user_messages', 1), 1)),
                 custom_providers=config.get('custom_providers'))
@@ -138,7 +140,7 @@ async def prepare_compress(authority, live, payload, prepared):
     # The committed boundary is announced to the engine that compressed (``on_session_start``
     # with boundary_reason="compression"), as the agent path does after its own commit.
     return dict(prepared, messages=compressed, summary=summary, post_compaction=hook, engine_owner=owner,
-                in_place=is_truthy_value(options.get('in_place'), default=True))
+                in_place=refuse_compaction_rotation(options))
 
 
 def _adopt_resident_prepared_summary(resident, compressor, session_id):

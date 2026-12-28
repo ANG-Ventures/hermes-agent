@@ -509,6 +509,10 @@ class ChannelOverride:
     allow_silence: Optional[bool] = None
     # This channel's ``compression.idle_compact_after_seconds`` (0 turns it off here); None = the global value.
     idle_compact_after_seconds: Optional[int] = None
+    # This channel's whole fallback chain (root ``fallback_providers`` shape); None = the root chain.
+    fallback_providers: Optional[list] = None
+    # True: the channel's route is fixed, so ``/model`` is refused and a chat pin is ignored.
+    pin: Optional[bool] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -522,6 +526,10 @@ class ChannelOverride:
         # A malformed value is ignored (the global one applies); a negative one is 0 (off), as globally.
         idle = None if isinstance(idle, bool) else _coerce_num(int, idle, None)
         values["idle_compact_after_seconds"] = None if idle is None else max(0, idle)
+        # A malformed chain stays declared as no fallback: it is never a runnable rung, nor the root chain.
+        chain = values["fallback_providers"]
+        values["fallback_providers"] = chain if chain is None or isinstance(chain, list) else []
+        values["pin"] = _gateway_bool(values["pin"], False) or None
         return cls(**values)
 
 
@@ -738,7 +746,7 @@ def _discovered_registry_entry(platform: Platform):
 
 # Top-level bool-ish keys read verbatim (no nested ``gateway.`` fallback) with their defaults.
 _TOPLEVEL_BOOL_DEFAULTS = {
-    "write_sessions_json": True, "always_log_local": True, "filter_silence_narration": True,
+    "write_sessions_json": False, "always_log_local": True, "filter_silence_narration": True,
     "group_sessions_per_user": True, "thread_sessions_per_user": False,
 }
 
@@ -750,11 +758,10 @@ class GatewayConfig:
     reset_triggers: list[str] = field(default_factory=lambda: ["/new", "/reset"])
     quick_commands: dict[str, Any] = field(default_factory=dict)  # slash commands that bypass the agent loop
     sessions_dir: Path = field(default_factory=lambda: get_hermes_home() / "sessions")
-    # Legacy sessions.json mirror of the routing index (primary: state.db) for external tooling / downgrades.
-    # The primary copy lives in state.db (gateway_routing table, #9006). Default True for backward
-    # compatibility with external tooling and downgrade safety; set gateway.write_sessions_json: false in
-    # config.yaml to stop producing the file.
-    write_sessions_json: bool = True
+    # Also write the routing index (state.db's gateway_routing table, #9006) to the legacy sessions.json on
+    # every full save, for external tooling or before a downgrade. Off, the file is written only when state.db
+    # refused a save, and once when old aliases retire.
+    write_sessions_json: bool = False
     always_log_local: bool = True  # Always save cron outputs to local files
     # Drop outbound "silence narration" (*(silent)*, 🔇, a bare ".") that ping-pongs in bot-to-bot
     # channels; a substrate guard that survives prompt drift.
@@ -824,6 +831,9 @@ class GatewayConfig:
     loaded_from_home: bool = field(default=False, compare=False, repr=False)
     # Runtime-only: config.yaml could not be read, so platforms that only it enables are missing here.
     yaml_unreadable: bool = field(default=False, compare=False, repr=False)
+    # Runtime-only: ``(holder, was read)`` of ``platforms.discord.connection`` as this load's own read of
+    # config.yaml gave it (``gateway.relay.holder_switch.loaded_holder``); None when no load built this config.
+    discord_holder: Any = field(default=None, compare=False, repr=False)
 
     # Scalar fields serialized verbatim by ``to_dict`` (in output order).
     _SCALAR_DICT_FIELDS = (
@@ -1032,7 +1042,7 @@ def load_gateway_config(*, strict: bool = False) -> GatewayConfig:
 
     _home = get_hermes_home()
     version = gate_config_version()
-    gw_data = config_loader.load_legacy_gateway_json(_home)
+    gw_data = config_loader.load_legacy_gateway_json(_home, strict=strict)
     # One transaction through typed construction, overrides and validation: the runner's authorization
     # reads the bridged env, so a load that fails after the YAML overlay must not leave its writes.
     with yaml_env_transaction():
@@ -1052,8 +1062,11 @@ def _load_gateway_config_layers(_home: Path, gw_data: dict, strict: bool) -> Gat
     layered = copy.deepcopy(gw_data)
     yaml_unreadable = False
 
+    yaml_read: Optional[dict] = None
+
     def overlay() -> dict:
-        config_loader.load_yaml_layer(_home, layered)
+        nonlocal yaml_read
+        yaml_read = config_loader.load_yaml_layer(_home, layered)
         return layered
 
     def legacy_only() -> dict:
@@ -1062,8 +1075,11 @@ def _load_gateway_config_layers(_home: Path, gw_data: dict, strict: bool) -> Gat
         abort_yaml_env_refresh()
         return gw_data
 
+    from gateway.relay import holder_switch
+    asked = holder_switch.asked(_home)
     config = GatewayConfig.from_dict(config_loader.with_yaml_fallback(_home, overlay, legacy_only, strict=strict))
     config.yaml_unreadable = yaml_unreadable
+    config.discord_holder = holder_switch.loaded_holder(_home, None if yaml_unreadable else yaml_read, asked)
     _apply_env_overrides(config)
     _validate_gateway_config(config)
     return config

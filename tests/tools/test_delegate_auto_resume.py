@@ -173,3 +173,46 @@ def test_stop_on_a_waiting_child_dismisses_it_and_releases_its_pin(tmp_path):
     state, pinned, record = _db_rows(parent)[sid]
     assert (state, pinned, dispatched) == ("stopped", 0, [])
     assert record["auto_note"] == "dismissed by its parent"
+
+
+@pytest.mark.parametrize("at_home", ["a part", "nothing"])
+def test_a_transcript_still_being_moved_in_delays_the_resume_and_does_not_end_it(tmp_path, at_home):
+    """``delegation.unit_store: own``: the child's rows are in its unit's store until the gateway has imported them.
+    "no saved transcript ... Spawn a new task" would be false then, and one early try must not switch the resume off."""
+    import shutil
+
+    from agent.subagents.auto_resume import tick
+    from agent.subagents.continuation import continue_subagent
+    from agent.subagents.spawn import delegate_task
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_profile_repair, profile_scope
+    from tools.delegation_unit_store import STILL_MOVING, open_unit_store, unit_store_dir
+    from tools.terminal_tool import record_session_cwd
+
+    _enable()
+    model, parent, dispatched = _AlwaysLimited(), _parent(), []
+    parent._current_task_id = "parent-task"
+    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
+    with patch("run_agent.AIAgent", side_effect=model):
+        out = json.loads(delegate_task(tasks=[{"goal": "write the parser"}], background=True, parent_agent=parent))
+        _settled(out["delegation_id"])
+        sid, child = out["subagent_ids"][0], model.turns[0]["session_id"]
+        home = open_profile_repair(profile_scope(), read_only=False)
+        whole = home.export_session_for_move(child)
+        if at_home == "nothing":
+            home.import_moved_session({**whole, "messages": []}, profile_name="default", replace=True)
+        with open_unit_store("deleg_x:1", None) as own:
+            own.sessions.create(NewSession(session_id=child, source="subagent"))
+            own.messages.append_batch(child, [NewMessage(role="user", content="more than the home store has")])
+        by_hand = json.loads(continue_subagent(sid, "go on", parent, background=True))["error"]
+        assert STILL_MOVING in by_hand and "deleg_x_1" in by_hand and "Spawn a new task" not in by_hand
+        tick(_scheduler(parent, dispatched), capacity=3)
+        _state, _pinned, record = _db_rows(parent)[sid]
+        assert (dispatched, record.get("auto_off"), record.get("auto_attempts") or 0) == ([], None, 0), "refunded"
+        assert STILL_MOVING in record["auto_note"]
+        shutil.rmtree(unit_store_dir(profile_scope().profile_dir, "deleg_x:1"))  # the import has finished
+        home.import_moved_session(whole, profile_name="default", replace=True)
+        tick(_scheduler(parent, dispatched), capacity=3)
+        assert len(dispatched) == 1
+        _settled(dispatched[0])

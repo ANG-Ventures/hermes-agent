@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -27,6 +28,7 @@ from persistence.sqlite.admin import SQLiteProfileRepairAdmin
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
 from plugins.context_engine.lcm.session_move import export_session_tree, import_session_tree
+from sqlite_support import WalUnsupportedError
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 REPO = Path(wire.__file__).resolve().parents[2]
@@ -396,7 +398,8 @@ def test_a_store_that_went_back_in_time_cannot_overwrite_a_row_with_another_mess
     assert restored.send(store, whole=True)["result"] == "applied"
     assert _held(store) == restored.history()
     [tail] = store.tails()
-    assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["u3"]
+    # u2 as held is filed too: the store went back, so what it changed may be a write from before that
+    assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["u2", "u3"]
 
 
 def _went_back(host, *uids):
@@ -477,6 +480,127 @@ def test_two_writes_of_a_row_under_one_version_are_both_kept(store):
     assert host.send(store, whole=True)["result"] == "applied"
     assert _went_back(host, "u1").send(store, whole=True)["result"] == "applied"
     assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["first", "second", "third"]
+
+
+def test_a_new_epoch_files_a_write_whose_version_was_given_twice(store):
+    """The new host pulls at version 2. The old host's store goes back and gives version 2 to another write of the same
+    message, which reaches the copy before the new history does: version 2 does not say which of the two the new host
+    saw, and the one it does not hold is filed. A message both hold alike is not, whatever id each store gives it."""
+    old = _first_push(store, "u1")
+    old.write("u2", id=2)
+    assert old.send(store)["result"] == "applied"
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    new.change(101, id=101)
+    restored = Host("gpu-box", 7)
+    restored.write("u1")
+    restored.head, restored.sent = old.head, old.sent
+    restored.write("u2", "u2, the second write", id=2)
+    assert restored.send(store, whole=True)["result"] == "applied"
+    [tail] = store.tails()
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["u2"]
+    assert new.send(store, whole=True)["result"] == "applied" and _held(store) == new.history()
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["u2", "u2, the second write"]
+
+
+def test_a_new_epoch_files_a_twice_given_version_above_every_version_in_the_tail(store):
+    """The restore files only row 2, at version 2, and gives version 3 to an edit of row 1. The new host pulled at
+    version 4, before the restore, so it never saw that edit: it is filed, though no row in the tail has version 3."""
+    old = _first_push(store, "A", "X", "B")
+    old.change(3, content="B, edited")
+    assert old.send(store)["result"] == "applied"
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    restored = _went_back(old, "A", "Y")
+    restored.change(1, content="A, edited after the restore")
+    restored.write("B", "B, edited")
+    assert restored.send(store, whole=True)["result"] == "applied"
+    [tail] = store.tails()                                          # a batch that shows a restore files what it changes
+    assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["A", "X"]
+    assert new.send(store, whole=True)["result"] == "applied" and _held(store) == new.history()
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == [
+        "A", "A, edited after the restore", "X", "Y"]
+
+
+def test_a_write_under_a_version_given_twice_is_filed_when_the_restore_left_no_tail(store):
+    """The new host pulls at version 3. The old host's store goes back to version 2 and gives version 3 to an edit of
+    another row. The new host never saw that edit, though its version says it did: it is filed when the new epoch
+    takes over. The restored store's push gives a version a second time, so what it changes is filed when it
+    arrives: the edit from before the restore among it. (Before, that push left no tail and the edit was dropped.)"""
+    old = _first_push(store, "A", "B")
+    old.change(1, content="A, edited")
+    assert old.send(store)["result"] == "applied"
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.base_version == 3
+    restored = _went_back(old, "A", "B")
+    restored.change(2, content="B, written after the restore")
+    restored.change(1, content="A, edited again")
+    assert [entry["version"] for entry in restored.batch(whole=True)["rows"]] == [4, 3]
+    assert restored.send(store, whole=True)["result"] == "applied"
+    assert new.send(store, whole=True)["result"] == "applied" and _held(store) == new.history()
+    assert [(tail["host"], tail["epoch"], [row["content"] for row in store.tail_rows(tail["tail_id"])])
+            for tail in store.tails()] == [
+        ("gpu-box", 7, ["A, edited", "A, edited again", "B", "B, written after the restore"])]
+
+
+def test_with_a_tail_a_twice_given_version_is_filed_and_the_new_host_s_own_edit_is_not(store):
+    """The old host has a tail (a whole-session batch dropped a row). The new host pulls and edits a message before
+    its first push: the copy's row is the one it pulled and wrote over, and it is not filed as a write it never saw.
+    A write the old host gave a version twice for, after that pull, still is."""
+    old = _first_push(store, "A", "B", "C")
+    dropped = old.rows.pop(3)["row"]
+    assert old.send(store, whole=True)["result"] == "applied"
+    [tail] = store.tails()
+    assert store.tail_rows(tail["tail_id"]) == [dropped]
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    new.change(101, content="B, edited on ci-box")
+    assert new.send(store, whole=True)["result"] == "applied" and _held(store) == new.history()
+    assert store.tail_rows(tail["tail_id"]) == [dropped]
+
+    third = Host("msa2-3", 9, first_row_id=200)
+    third.adopt(store.export_session(SESSION))
+    restored = Host("ci-box", 8, first_row_id=100)                  # ci-box put back to what it had pulled
+    for uid in ("A", "B"):
+        restored.write(uid)
+    restored.base, restored.base_version, restored.head, restored.sent = new.base, new.base_version, new.head, new.sent
+    restored.change(101, content="B, written after the restore")
+    assert restored.rows[101]["version"] == new.rows[101]["version"]
+    assert restored.send(store, whole=True)["result"] == "applied"
+    third.change(201, content="B, edited on msa2-3")
+    assert third.send(store, whole=True)["result"] == "applied" and _held(store) == third.history()
+    filed = {tail["host"]: [row["content"] for row in store.tail_rows(tail["tail_id"])] for tail in store.tails()}
+    assert filed == {"gpu-box": ["C"], "ci-box": ["B, edited on ci-box", "B, written after the restore"]}
+
+
+def test_a_store_from_before_the_added_columns_is_opened_and_goes_on(tmp_path, clock):
+    """An old store gets the columns when it is opened. Its rows carry no note of a version given twice, and are
+    judged as before: by content when their host has a tail."""
+    path = tmp_path / "old.db"
+    store = CentralStore(path, KEYS, now_ms=lambda: clock[0])
+    old = _first_push(store, "A", "B", "C")
+    dropped = old.rows.pop(3)["row"]
+    assert old.send(store, whole=True)["result"] == "applied"
+    store.close()
+    with sqlite3.connect(path) as conn:
+        for table, column in (("copy_rows", "again"), ("copy_tails", "manifest"), ("copy_manifest_marks", "went_back")):
+            conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+    conn.close()
+    store = CentralStore(path, KEYS, now_ms=lambda: clock[0])
+    try:
+        [tail] = store.tails()
+        assert tail["manifest"] is None and store.tail_rows(tail["tail_id"]) == [dropped]
+        new = Host("ci-box", 8, first_row_id=100)
+        new.adopt(store.export_session(SESSION))
+        new.change(101, content="B, edited on ci-box")
+        assert new.send(store, whole=True)["result"] == "applied" and _held(store) == new.history()
+        assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["B", "C"]
+        old.write("late")
+        assert old.send(store, manifest=_made(1))["result"] == "tail"
+        assert store.manifest(SESSION, 7)["manifest"] == _made(1)
+    finally:
+        store.close()
 
 
 def test_a_tail_holds_every_late_message_that_one_row_id_named(store):
@@ -675,6 +799,23 @@ def test_a_second_writer_is_refused_at_start(tmp_path, store):
     assert _child(_OPEN, path).returncode == 0
 
 
+def test_a_sqlite_with_the_wal_reset_bug_is_refused_before_a_file_is_opened(tmp_path, keys_file, monkeypatch, capsys):
+    """The central store is a WAL database, and SQLite 3.7.0 to 3.51.2 can corrupt one: the receiver does not start on
+    such a build, and says which one it runs on."""
+    path = tmp_path / "new" / "central.db"
+    path.parent.mkdir()
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 46, 1))
+    monkeypatch.setattr(sqlite3, "sqlite_version", "3.46.1")
+    with pytest.raises(WalUnsupportedError, match="SQLite 3.46.1 "):
+        CentralStore(path, KEYS)
+    assert main(["serve", "--store", str(path), "--keys", keys_file, "--listen", "0"]) == 1
+    [line] = capsys.readouterr().err.splitlines()
+    assert line.startswith("serve: SQLite 3.46.1 ")
+    assert list(path.parent.iterdir()) == []
+    monkeypatch.undo()
+    CentralStore(path, KEYS).close()
+
+
 _DIE_BETWEEN_ROWS = """
 import json, os, signal, sys
 from pathlib import Path
@@ -812,6 +953,277 @@ def test_an_early_batch_delivered_again_does_not_bring_back_its_older_manifest(s
     assert store.manifest(SESSION)["epoch"] == 8
 
 
+def test_of_two_manifests_made_in_one_millisecond_the_later_batch_keeps_its_own(store):
+    """The times say nothing here, the write counter does: the first batch, delivered again, changes nothing."""
+    first, second = dict(MANIFEST, files=[]), dict(MANIFEST, trees=[], files=[])
+    assert first != second
+    old = _first_push(store, "u1")
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.send(store, whole=True)["result"] == "applied"
+    old.write("late-1")
+    early = old.batch(manifest=first)
+    assert store.push(early)["result"] == "tail"
+    old.write("late-2")
+    assert old.send(store, manifest=second)["result"] == "tail"
+    assert store.push(early)["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == second
+
+
+def test_a_restored_old_host_brings_its_newer_manifest(store):
+    """Epoch 7's host pushes late, is put back from a backup and pushes again: its write counter is lower than
+    before, and what it carried off is what the manifest it made last says. The batch from before the restore,
+    delivered again, still changes nothing."""
+    def manifest(at):
+        return dict(MANIFEST, at_ms=MANIFEST["at_ms"] + at)
+
+    old = _first_push(store, "u1")
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.send(store, whole=True)["result"] == "applied"
+    for uid in ("late-1", "late-2", "late-3"):
+        old.write(uid)
+    early = dict(old.batch(manifest=manifest(1)), through_version=3, rows=old.batch()["rows"][:2])
+    assert store.push(early)["result"] == "tail"
+    last = old.batch(manifest=manifest(2))
+    assert store.push(last)["result"] == "tail"
+
+    restored = _went_back(old, "u1", "late-after-the-restore")
+    assert restored.writes < old.writes
+    assert restored.send(store, manifest=manifest(3))["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == manifest(3)
+    for before_the_restore in (early, last):
+        assert store.push(before_the_restore)["result"] == "tail"
+        assert store.manifest(SESSION, 7)["manifest"] == manifest(3)
+
+
+def _retired_epoch(store, *first):
+    """gpu-box pushes under epoch 7, one batch for each manifest in *first*, and ci-box takes the session over."""
+    old = Host("gpu-box", 7)
+    batches = []
+    for number, manifest in enumerate(first or (MANIFEST,)):
+        old.write(f"u{number}")
+        batches.append(old.batch(whole=not number, manifest=manifest))
+        assert old.send(store, whole=not number, manifest=manifest)["result"] == "applied"
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.send(store, whole=True)["result"] == "applied"
+    return old, batches
+
+
+def _made(at, *files):
+    """A manifest made *at* ms after ``MANIFEST``; *files* tells apart two made in one millisecond."""
+    return dict(MANIFEST, at_ms=MANIFEST["at_ms"] + at, files=[
+        {"path": name, "size": 1, "sha256": "0" * 64} for name in files])
+
+
+def test_a_rival_host_does_not_replace_the_manifest_of_the_host_that_held_the_epoch(store):
+    """Another host pushes late under the epoch gpu-box held, once with a lower write counter and a newer manifest and
+    once with both higher: its rows are filed under its own name, and epoch 7's manifest is still gpu-box's."""
+    old, _ = _retired_epoch(store)
+    old.write("late")
+    assert old.send(store, manifest=_made(1))["result"] == "tail"
+    rival = Host("rival-box", 7, first_row_id=200)
+    for number in range(5):
+        rival.write(f"rival-{number}")
+        assert rival.send(store, whole=True, manifest=_made(2 + number))["result"] == "tail"
+        assert store.manifest(SESSION, 7) == {"session_id": SESSION, "epoch": 7, "host": "gpu-box",
+                                              "manifest": _made(1)}
+    assert {(tail["host"], tail["rows"]) for tail in store.tails()} == {("gpu-box", 1), ("rival-box", 5)}
+
+
+def test_a_restored_host_s_later_manifest_of_the_same_millisecond_replaces_its_earlier_one(store):
+    """After the restore the write counter starts again below where it was: the second manifest made after it is
+    ordered against the first one made after it, not against the counter from before the restore."""
+    old, _ = _retired_epoch(store)
+    for uid in ("late-1", "late-2", "late-3"):
+        old.write(uid)
+    before = old.batch(manifest=_made(0, "before"))
+    assert store.push(before)["result"] == "tail"
+    restored = _went_back(old, "u0", "after-1")
+    first = restored.batch(manifest=_made(1, "first"))
+    assert store.push(first)["result"] == "tail"
+    restored.write("after-2")
+    assert restored.writes < old.writes
+    assert restored.send(store, manifest=_made(1, "second"))["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(1, "second")
+    for again in (before, first):
+        assert store.push(again)["result"] == "tail"
+        assert store.manifest(SESSION, 7)["manifest"] == _made(1, "second")
+
+
+@pytest.mark.parametrize("applied", [False, True], ids=["pushed late", "applied while the epoch was current"])
+def test_a_batch_delivered_again_after_the_host_s_clock_went_back_changes_no_manifest(store, applied):
+    """The later batch has the higher write counter and the earlier time. The first, delivered again, has the later
+    time of the two, and it is still the older manifest."""
+    if applied:
+        old, [first, _] = _retired_epoch(store, _made(1000), _made(0))
+    else:
+        old, _ = _retired_epoch(store)
+        old.write("late-1")
+        first = old.batch(manifest=_made(1000))
+        assert store.push(first)["result"] == "tail"
+        old.write("late-2")
+        assert old.send(store, manifest=_made(0))["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(0)
+    assert store.push(first)["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(0)
+
+
+def test_a_store_written_before_the_manifest_marks_keeps_the_order_of_its_manifests(store):
+    """A store from before the marks has the manifest held and its version: they are the marks to start from."""
+    old, _ = _retired_epoch(store)
+    old.write("late-1")
+    old.write("late-2")
+    last = old.batch(manifest=_made(1))
+    assert store.push(last)["result"] == "tail"
+    store._conn.execute("DELETE FROM copy_manifest_marks")
+    restored = _went_back(old, "u0", "after")
+    assert restored.writes < old.writes
+    assert restored.send(store, manifest=_made(2))["result"] == "tail"
+    assert store.push(last)["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(2)
+
+
+@pytest.mark.parametrize("before, lost, backup, after", [(2, 1, 0, 1), (1, 2, 0, 2), (1, 3, 2, 1)], ids=[
+    "its counter was seen to go back", "it gave a row id to a second message",
+    "known only when the batch from before the restore arrives"])
+def test_a_batch_from_before_a_restore_that_arrives_first_after_it_does_not_bring_back_its_manifest(
+        store, before, lost, backup, after):
+    """Epoch 7's host pushes late, writes more (that batch is delayed), is put back from a backup and pushes again.
+    Then the delayed batch arrives, for the first time, with the highest version seen: its rows are filed and the
+    manifest is still the one made after the restore."""
+    old, _ = _retired_epoch(store)
+    late = [f"late-{number}" for number in range(1, before + lost + 1)]
+    for uid in late[:before]:
+        old.write(uid)
+    early = old.batch(manifest=_made(1))
+    assert store.push(early)["result"] == "tail"
+    for uid in late[before:]:
+        old.write(uid)
+    delayed = old.batch(manifest=_made(2))
+    restored = _went_back(old, "u0", *late[:backup])
+    for number in range(after):
+        restored.write(f"after-{number}")
+    assert restored.send(store, manifest=_made(3))["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(3)
+
+    assert delayed["through_version"] > restored.writes
+    for batch in (delayed, early, delayed):
+        assert store.push(batch)["result"] == "tail"
+        assert store.manifest(SESSION, 7)["manifest"] == _made(3)
+    [tail] = store.tails()
+    assert {row["message_uid"] for row in store.tail_rows(tail["tail_id"])} == {
+        *late, *(f"after-{number}" for number in range(after))}
+    restored.write("after-that")                                    # a later one of the restored host still replaces it
+    assert restored.send(store, manifest=_made(4))["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(4)
+
+
+@pytest.mark.parametrize("first, backup, rewritten", [(1, 0, 1), (5, 2, 0)], ids=[
+    "it gave a version a second time", "it pushed its whole session below the version it had reached"])
+def test_a_restore_seen_while_the_host_holds_the_epoch_is_known_when_a_batch_from_before_it_arrives(
+        store, first, backup, rewritten):
+    """Epoch 7's host writes one more row (that batch is delayed), is put back from a backup and pushes its whole
+    session while it still holds the epoch. After epoch 8 takes over the delayed batch arrives, with the highest
+    version seen and a row id no tail holds: the manifest is still the one made after the restore."""
+    old = _first_push(store, *(f"u{number}" for number in range(first)))
+    old.write("delayed")
+    delayed = old.batch(manifest=_made(2))
+    restored = _went_back(old, *(f"u{number}" for number in range(backup)))
+    for number in range(rewritten):
+        restored.write(f"u{number}", "written after the restore")
+    assert restored.send(store, whole=True, manifest=_made(3))["result"] == "applied"
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.send(store, whole=True)["result"] == "applied"
+
+    assert delayed["through_version"] > max(first, restored.writes)
+    assert store.push(delayed)["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(3)
+    assert "delayed" in {row["message_uid"] for tail in store.tails() for row in store.tail_rows(tail["tail_id"])}
+
+
+def test_a_restore_that_shows_only_in_a_row_id_given_to_another_message_is_known_and_drops_no_edit(store):
+    """Epoch 7's host is put back from a backup, and writes until every version it gives is above the highest the
+    copy reached. Its whole session gives no version a second time, but row 2 now names another message: its store
+    went back. The edit of row 1 from before the restore is filed, and a batch from before the restore that arrives
+    after epoch 8 took over, with the highest version seen, does not bring the older manifest back."""
+    old = Host("gpu-box", 7)
+    edited = old.write("U")
+    old.write("A")
+    old.change(edited, content="edited before the restore")
+    assert old.send(store, whole=True)["result"] == "applied"
+    for number in range(3):
+        old.write(f"delayed-{number}")
+    delayed = old.batch(manifest=_made(2))
+    restored = _went_back(old, "U")
+    restored.writes = old.sent                      # the versions have caught up with the copy's
+    restored.write("B")
+    restored.change(edited, content="edited after the restore")
+    assert min(entry["version"] for entry in restored.rows.values()) > old.sent
+    assert restored.send(store, whole=True, manifest=_made(3))["result"] == "applied"
+
+    [tail] = store.tails()
+    assert sorted((row["message_uid"], row["content"]) for row in store.tail_rows(tail["tail_id"])) == [
+        ("A", "A"), ("U", "edited before the restore")]
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.send(store, whole=True)["result"] == "applied"
+    assert delayed["through_version"] > restored.writes
+    assert store.push(delayed)["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(3)
+
+
+def test_a_restore_that_shows_only_in_a_row_id_the_host_s_tail_holds_is_known_and_drops_no_edit(store):
+    """Epoch 7's host deletes row 2 (X goes to its tail) and edits row 1, then is put back from before X and writes
+    until its versions are above the copy's. Its whole session gives row 2 to another message, and the copy no
+    longer holds row 2: only the tail shows that its store went back. The edit of row 1 from before the restore is
+    filed, not written over."""
+    old = Host("gpu-box", 7)
+    edited = old.write("A")
+    deleted = old.write("X")
+    assert old.send(store, whole=True)["result"] == "applied"
+    old.rows.pop(deleted)
+    old.change(edited, content="edited before the restore")
+    assert old.send(store, whole=True)["result"] == "applied"
+    restored = _went_back(old, "A")
+    restored.writes = old.sent                      # the versions have caught up with the copy's
+    assert restored.write("Y") == deleted
+    restored.change(edited, content="edited after the restore")
+    assert min(entry["version"] for entry in restored.rows.values()) > old.sent
+    assert restored.send(store, whole=True)["result"] == "applied"
+
+    assert [(row["message_uid"], row["content"]) for row in _held(store)] == [
+        ("A", "edited after the restore"), ("Y", "Y")]
+    [tail] = store.tails()
+    assert sorted((row["message_uid"], row["content"]) for row in store.tail_rows(tail["tail_id"])) == [
+        ("A", "edited before the restore"), ("X", "X")]
+
+
+def test_a_manifest_for_an_epoch_the_copy_never_held_is_filed_with_its_tail_not_as_the_epoch_s(store):
+    """No batch of epoch 7 was applied here, so the store does not know which computer held it. The first to push
+    late under it may be a rival: neither its manifest nor the next host's becomes epoch 7's. Each is with its tail."""
+    first = _first_push(store, "u1", epoch=6)
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.send(store, whole=True)["result"] == "applied"
+    for name, made in (("rival-box", 5), ("msa2-3", 1), ("msa2-3", 2), ("msa2-3", 1)):
+        late = Host(name, 7, first_row_id=200)
+        late.write(f"late-on-{name}")
+        assert late.send(store, whole=True, manifest=_made(made))["result"] == "tail"
+        assert store.manifest(SESSION, 7) is None
+    assert {(tail["host"], tail["epoch"]): (tail["rows"], tail["manifest"]) for tail in store.tails()} == {
+        ("rival-box", 7): (1, _made(5)), ("msa2-3", 7): (1, _made(2))}
+    assert store.manifest(SESSION)["host"] == "ci-box" and store.manifest(SESSION, 6)["host"] == first.name
+
+    rival = Host("rival-box", 8, first_row_id=300)                  # a rival under the current epoch: the same
+    rival.write("rival-under-8")
+    assert rival.send(store, whole=True, manifest=_made(6))["result"] == "tail"
+    assert store.manifest(SESSION, 8)["host"] == "ci-box"
+    assert [tail["manifest"] for tail in store.tails() if tail["epoch"] == 8] == [_made(6)]
+
+
 # ---- the door and the commands
 
 @pytest.fixture
@@ -883,7 +1295,8 @@ def test_every_call_of_the_door_needs_a_credential_and_one_without_it_touches_no
     clock[0] = T0 + 45 * DAY_MS
     before = (store.tails(), store.export_session(SESSION), store.position(SESSION))
     calls = {"push": other.batch(whole=True), "position": {"session_id": SESSION}, "session": {"session_id": SESSION},
-             "manifest": {"session_id": SESSION}, "tails": {}, "tail": {"tail_id": 1}, "keep": {"tail_id": 1},
+             "manifest": {"session_id": SESSION}, "tails": {}, "tail": {"tail_id": 1}, "tail_tree": {"tail_id": 1},
+             "keep": {"tail_id": 1},
              "purge": {"older_than_ms": 30 * DAY_MS}}
     assert set(calls) == set(service.CALLS)
     malformed = "credential: must be '<key_id> <at_ms> <body_bytes> <body_sha256> <mac>'"
@@ -1072,7 +1485,8 @@ def test_the_tails_commands_list_keep_and_purge(store, url, keys_file, clock, ca
 
     assert main(["tails", "list", "--url", url, "--keys", keys_file]) == 0
     listed = capsys.readouterr().out
-    assert listed.startswith("1\t45.0d\t-\t1 rows\ttail from gpu-box, epoch 7\t" + SESSION)
+    # No batch of epoch 7 was applied here: gpu-box's manifest is not the epoch's, and is listed with its tail.
+    assert listed.startswith("1\t45.0d\t-\t1 rows and a manifest\ttail from gpu-box, epoch 7\t" + SESSION)
     assert main(["tails", "keep", "1", "--url", url, "--keys", keys_file]) == 0 and main(["tails", "keep", "7", "--url", url, "--keys", keys_file]) == 1
     assert main(["tails", "purge", "--older-than", "30d", "--url", url, "--keys", keys_file]) == 0
     assert "0 tails deleted" in capsys.readouterr().out and store.tails()[0]["kept"] is True

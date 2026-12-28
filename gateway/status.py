@@ -659,7 +659,7 @@ def get_current_boot_id() -> str:
 
 
 def is_boot_id_alive(boot_id: str) -> bool:
-    """Return whether a serialized gateway boot identity still owns a live PID."""
+    """Whether a serialized boot identity still owns a live PID (a zombie is dead); a clock step may lie between the two readings."""
     try:
         pid_text, created_text = str(boot_id).split(":", 1)
         if not created_text:
@@ -669,9 +669,9 @@ def is_boot_id_alive(boot_id: str) -> bool:
         import psutil
 
         process = psutil.Process(pid)
-        return process.is_running() and abs(
+        return _pid_exists(pid) and abs(
             process.create_time() - float(created_text)
-        ) < 0.01
+        ) <= START_TIME_DRIFT_TOLERANCE / 100
     except Exception:
         return False
 
@@ -1330,7 +1330,7 @@ def _prepare_runtime_status_update(
     retrying_since: Any = _UNSET, served_profiles: Any = _UNSET, session_store: Any = _UNSET,
     parked_profiles: Any = _UNSET, multiplex_standalone_reason: Any = _UNSET,
     cron_script_lane_delegation: Any = _UNSET, cron_script_lane_last_outcome: Any = _UNSET,
-    platform_metrics: Any = _UNSET,
+    platform_metrics: Any = _UNSET, wake_children: Any = _UNSET,
     ingress_url: Any = _UNSET, listener_base: Any = _UNSET, clear_profile_platforms: bool = False,
     drop_profile_platforms: Optional[str] = None, keep_platforms: Iterable[str] = (),
     drop_stale_platforms: bool = False,
@@ -1406,7 +1406,7 @@ def _prepare_runtime_status_update(
             ("cron_script_lane_delegation", cron_script_lane_delegation, lambda v: 1 if v else 0),
             ("cron_script_lane_last_outcome", cron_script_lane_last_outcome,
              lambda v: dict(v) if isinstance(v, dict) else {}),
-            ("session_store", session_store, _coerce_session_store),
+            ("session_store", session_store, _coerce_session_store), ("wake_children", wake_children, dict),
         ))
         if platform is not _UNSET:
             platform_payload = copy.deepcopy(payload["platforms"].get(platform, {}))

@@ -72,6 +72,13 @@ def pin_unknown_host(word: str, suggestions=()) -> str:
 PLACEMENT_WAIT_EVENT = "allocation_wait"
 # The task_event on a run that was spawned on a pool host (host, reason, band).
 WORKER_PLACED_EVENT = "worker_allocated"
+# These two are kept here, not in kanban_worker_pool, so `kanban show` reads them without loading the pool.
+PIN_STUDIO = "studio"
+# Where a run's worker is, over ``task_runs r`` (D3-06): a pool host id, ``studio`` for a local run, NULL when no
+# worker started. The host is stamped just BEFORE launch, so a refused run can carry one: ``no_worker_class``
+# (set at its close) voids it. An open run not stamped yet is starting here, so it reads ``studio``.
+RUN_HOST_SQL = ("CASE WHEN r.no_worker_class IS NOT NULL THEN NULL "
+                "WHEN r.host IS NULL AND r.ended_at IS NULL THEN 'studio' ELSE r.host END")
 # The task_event on every spawn, both routes (spec §4.1; written from Phase 2a).
 PLACEMENT_EVENT = "allocation"
 # The task_event a continuation card carries naming its parent's host (kanban_continuation).
@@ -261,12 +268,50 @@ def named_hosts(code: str, detail) -> "str | None":
     """The pool host(s) a reason names, for the dedup key (Momus R-B): a
     host change is a new hold even when the code is the same. Only the
     plan-wide ``pool_unavailable (<host>: <why>; ...)`` names hosts in its
-    detail; pin reasons carry their host in the payload already."""
+    detail; pin reasons carry their host in the payload already. An allocd
+    refusal is ONE hold whichever hosts it lists (:func:`allocd_refusal`)."""
     if code != POOL_UNAVAILABLE or not detail:
         return None
+    if str(detail).startswith(ALLOCD_DETAIL):
+        return ALLOCD_DETAIL.rstrip(": ")
     names = sorted({part.split(":", 1)[0].strip() for part in str(detail).split(";")
                     if ":" in part and part.split(":", 1)[0].strip()})
     return ",".join(names) or None
+
+
+ALLOCD_DETAIL = "allocd: "
+HOST_REASON_MAX = 120
+HOST_REASONS_MAX = 900
+
+
+def host_reasons(reasons: Mapping[str, Any], limit: int) -> str:
+    """``<host>: <why>; <host>: <why>`` in at most ``limit`` characters, whole
+    hosts only (``+N more`` for the rest). ``"; "`` separates hosts for the
+    readers of a wait's detail (fleet-why, allocate.ace), so a reason that
+    contains one is flattened."""
+    parts: list = []
+    room = limit - len("; +999 more")
+    for host, why in sorted(reasons.items()):
+        part = f"{host}: {str(why).replace(';', ',')[:HOST_REASON_MAX]}"
+        room -= len(part) + 2
+        if room < 0:
+            parts.append(f"+{len(reasons) - len(parts)} more")
+            break
+        parts.append(part)
+    return "; ".join(parts)
+
+
+def allocd_refusal(reason: Any, detail: Any) -> str:
+    """``allocd: <word>`` plus each host's own reason from allocd's 409 body
+    (``hosts``), in the allocator's words (t_3e5a3881), in at most
+    ``HOST_REASONS_MAX`` characters. ``all_closed`` alone never says that a
+    host is queued behind CI rather than full."""
+    word = f"{ALLOCD_DETAIL}{str(reason or 'refused')[:HOST_REASON_MAX]}"
+    hosts = detail.get("hosts") if isinstance(detail, Mapping) else None
+    if not isinstance(hosts, Mapping):
+        return word
+    why = {h: r["reason"] for h, r in hosts.items() if isinstance(r, Mapping) and r.get("reason")}
+    return f"{word}; {host_reasons(why, HOST_REASONS_MAX - len(word) - 2)}" if why else word
 
 
 def route_first(kanban_cfg: Any) -> bool:

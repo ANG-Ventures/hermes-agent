@@ -58,6 +58,9 @@ from typing import Any, Callable, Collection, Dict, Iterable, List, Mapping, Opt
 from hermes_cli import kanban_placement_reasons as _reasons
 from hermes_cli import placement_ledger as _ledger
 from hermes_cli import allocation_policy as _policy
+from hermes_cli.config_backend import config_exists
+from hermes_cli.kanban_coordinator import key_here
+from hermes_cli.kanban_host_capabilities import read_ssh_skills, skill_host_bound
 
 logger = logging.getLogger(__name__)
 
@@ -103,11 +106,9 @@ def count_free(h: "PoolHost", running: int) -> int:
 # <alias> true`` from EVERY worker host, rc recorded), read here fail-closed.
 REACH_FILE = "kanban-reach-matrix.json"
 REACH_STALE_SECONDS = 36 * 3600
-# Skills whose card drives a fleet HOST over ssh: the card is host-bound.
-HOST_BOUND_SKILLS = ("fleet-host-diagnosis", "ssh-machines", "unifi", "local-dns",
-                     "media-homelab-servarr")
 DEFAULT_CAPACITY = 0.80
 PLACED_EVENT = _reasons.WORKER_PLACED_EVENT
+RUN_HOST_SQL = _reasons.RUN_HOST_SQL
 PROBE_TIMEOUT_SECONDS = 8
 
 _PLAIN_RE = re.compile(r"[a-z][a-z0-9-]{0,62}")
@@ -140,7 +141,7 @@ PIN_LINE_RE = re.compile(
 # per-host ``aliases`` a pin may use (t_229d6bca).
 FLEET_HOSTS_FILE = "fleet-hosts.json"
 PIN_ANY = "any"
-PIN_STUDIO = "studio"
+PIN_STUDIO = _reasons.PIN_STUDIO
 STUDIO_HOST = "mac-studio"
 # kanban.placement.default is RETIRED (t_82b4db80, Ace 2026-10-19 21:2x): every
 # portable row is offered to the pool (admission by measured headroom over every
@@ -280,6 +281,8 @@ class PoolConfig:
     # ``{host: {alias: user}}``: the login ``ssh -G <alias>`` resolves to for
     # the worker user on that host (:func:`read_reach_logins`, t_8c580b20).
     reach_logins: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    # Index skills that drive a fleet HOST over ssh (:func:`read_ssh_skills`). None = no verified index: any binds.
+    ssh_skills: Optional[frozenset] = None
 
 
 # -- registry ---------------------------------------------------------------
@@ -344,14 +347,12 @@ def _ssh_user_ok(user) -> bool:
 
 
 def worker_login(sidecar: Mapping, hid: str) -> Tuple[Optional[str], Optional[str]]:
-    """``(login, key)`` a worker on ``hid`` uses: the row's value, else the top-level one. A login that
-    is absent or the retired kanbanw is None, as is an absent key: the caller does not place the host
-    (t_aad02bc5). Never returns kanbanw."""
+    """``(login, key)`` of a worker on ``hid``: the row's, else the top-level one; None (absent, kanbanw): not placed."""
     row = (sidecar.get("hosts") or {}).get(hid) or {}
     user = row.get("ssh_user", sidecar.get("ssh_user"))
     ident = row.get("ssh_identity", sidecar.get("ssh_identity"))
     return (user if _ssh_user_ok(user) and user != SSH_USER else None,
-            ident if _ssh_identity_ok(ident) else None)
+            key_here(ident) if _ssh_identity_ok(ident) else None)
 
 
 def validate_sidecar(doc) -> List[str]:
@@ -414,7 +415,7 @@ def derived_profiles(profiles_dir: Path, studio_only: Iterable[str]) -> Tuple[st
     deny = {s.strip().lower() for s in studio_only or ()}
     try:
         names = sorted(p.name for p in Path(profiles_dir).iterdir()
-                       if not p.name.startswith(".") and (p / "config.yaml").is_file())
+                       if not p.name.startswith(".") and config_exists(p / "config.yaml"))
     except OSError:
         return ()
     return tuple(n for n in names if n.lower() not in deny)
@@ -552,6 +553,7 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
         pin_aliases=pin_aliases(fleet_dir),
         caps=caps,
         reach_logins=reach_logins,
+        ssh_skills=read_ssh_skills(fleet_dir),
     )
 
 
@@ -611,14 +613,14 @@ def needs_allowed_hosts(body: Optional[str], pool, *,
     ``honor_declared`` (the capability layer enforces this tick): a body with
     an explicit ``requires:`` line is judged by that line, not by prose
     (None, t_6d9e7d90). ``prose_advisory`` (t_c82eded0,
-    ``kanban.placement.prose_pins_advisory``): a need no pool host covers is
-    advice, never a hold (None); a covering set still narrows the take.
+    ``kanban.placement.prose_pins_advisory``): a word is no requirement, so
+    it neither holds the card nor narrows its hosts (None, t_f1b1a9c8).
     ``absent`` (t_8c6e92c4, :func:`absent_hosts`): hosts this tick's probe
     could not reach cover nothing, so an away roaming host never narrows the
     take to itself while present hosts have room. A host whose fleet-roles
     state is not ``active`` (draining, drained) takes no new work and is never
     probed, so it covers nothing either (t_82dd9b0f)."""
-    if honor_declared and declares_requirements(body):
+    if prose_advisory or (honor_declared and declares_requirements(body)):
         return None
     needs = card_needs(body)
     if not needs:
@@ -628,7 +630,7 @@ def needs_allowed_hosts(body: Optional[str], pool, *,
     hosts = tuple(h.name for h in (getattr(pool, "pool_hosts", ()) or ())
                   if h.state == "active" and h.name.lower() not in gone
                   and needs <= caps.get(h.name.lower(), frozenset()))
-    return None if prose_advisory and not hosts else hosts
+    return hosts
 
 
 def absent_hosts(plan) -> frozenset:
@@ -981,8 +983,8 @@ def known_ssh_hosts(fleet_dir: Path, *, ssh_config: Optional[Path] = None) -> Op
 
 
 # A declared reach target (t_efd1497a): ``reach: dell-rugged`` / ``reach: ci-box, nas-fleet``. Only this line (or a
-# HOST_BOUND_SKILLS skill / a manifest target) binds host_reach in :func:`reach_allowed_hosts`. An ssh example in prose
-# (what :func:`host_bound_targets` reads) is reported by :func:`host_reach_prose` and does not pin (Apollo 2026-11-19:
+# skill the index marks fleet-ssh / a manifest target) binds host_reach in :func:`reach_allowed_hosts`. An ssh example
+# in prose (what :func:`host_bound_targets` reads) is reported by :func:`host_reach_prose` and does not pin (Apollo 2026-11-19:
 # t_a0f9580e, a design-only card, was held on host_reach for quoting ``ssh root@dell-rugged true``).
 REACH_LINE_RE = re.compile(r"^[ \t]*reach:[ \t]*(.*?)[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
 _REACH_NOTE_RE = re.compile(r"\s(?:\u2014|\u2013|--|#)|[(#]")
@@ -1015,18 +1017,17 @@ def host_reach_prose(body: Optional[str], aliases: Iterable[str], *, pin_hosts: 
 def host_bound_targets(body: Optional[str], skills: Iterable[str], aliases: Iterable[str],
                        *, pin_hosts: Iterable[str] = (),
                        ssh_hosts: Optional[Collection[str]] = None,
+                       ssh_skills: Optional[Collection[str]] = None,
                        ) -> Tuple[bool, Tuple[str, ...]]:
-    """``(host_bound, targets)``: is this card host-bound (a HOST_BOUND_SKILLS
-    skill, or a body line that addresses a probed ssh alias in an ssh shape),
-    and which aliases it names. A skill-bound card with no named alias has
-    targets ``()``: it needs a host that reaches EVERYTHING the matrix probed.
+    """``(host_bound, targets)``: is this card host-bound (:func:`skill_host_bound`, or
+    a body line that addresses a probed ssh alias in an ssh shape), and which aliases it names. A skill-bound card with
+    no named alias has targets ``()``: it needs a host that reaches EVERYTHING the matrix probed.
 
     Only ssh-shaped mentions count (``ssh [opts] [user@]ace-ai``,
     ``ace-ai:/path``, ``-H ace-ai``), never a bare word: "ci-box burst 2/6"
     or "the ci-box build sheet" is prose (t_696a9a06). Aliases compare whole,
     never as substrings. A ``host:<pin>`` line is not a target when it IS a
-    pin (``any``, ``studio`` or one of ``pin_hosts``). Skill ids compare on
-    their basename (``operations/ssh-machines``, Prism e5e1f41acb09).
+    pin (``any``, ``studio`` or one of ``pin_hosts``).
 
     Only the ssh TARGET position binds (t_f1b135a8): ``ssh in and check the
     ai lane`` names no target. A word-shaped alias (``ci``, ``ai``, ``media``)
@@ -1036,7 +1037,7 @@ def host_bound_targets(body: Optional[str], skills: Iterable[str], aliases: Iter
     (bound, stays local). A verbless ``word:path`` never binds a word alias
     (``ci:lint``, ``media: notes``).
     """
-    bound = any(s.rsplit("/", 1)[-1] in HOST_BOUND_SKILLS for s in (skills or ()))
+    bound = skill_host_bound(skills, ssh_skills)
     alias_set = {a for a in (aliases or ()) if a}
     pins = {PIN_ANY, PIN_STUDIO, *(h.lower() for h in (pin_hosts or ()))}
     found: List[str] = []
@@ -1685,9 +1686,9 @@ def reach_allowed_hosts(*, body: Optional[str], skills: Iterable[str], pool,
     aliases = tuple(dict.fromkeys([*(getattr(pool, "reach_aliases", ()) or ()),
                                    *(h.lower() for h in pool_hosts)]))
     # A declared ``reach:`` line binds (t_efd1497a); ssh-shaped prose alone is reported, never bound. A card a
-    # HOST_BOUND skill already binds still reads its ssh-shaped targets: without them an alias nobody reaches
+    # host-bound skill already binds still reads its ssh-shaped targets: without them an alias nobody reaches
     # would drop out of the fallback and the card would spill to a host with no route (Prism ac47bd4b21d9).
-    skill_bound = any(s.rsplit("/", 1)[-1] in HOST_BOUND_SKILLS for s in (skills or ()))
+    skill_bound = skill_host_bound(skills, getattr(pool, "ssh_skills", None))
     named = declared_reach(body, aliases)
     if skill_bound:
         # The ``reach:`` line (and its note) is a declaration, not ssh prose (Prism ac47bd4b21d9).
@@ -1723,7 +1724,7 @@ def prose_reach_preference(*, body: Optional[str], skills: Iterable[str], pool,
     """Soft narrowing for a card whose ssh-shaped PROSE names fleet aliases (Apollo 2026-11-20, t_efd1497a): the
     enabled pool hosts whose fresh row reaches every such alias, or None (place anywhere). Never a hold: None when
     no enabled host reaches them, and None whenever :func:`reach_allowed_hosts` already binds the card (a
-    ``reach:`` line, a HOST_BOUND skill or a manifest target decide then). Only ``_portable_only`` reads it, so
+    ``reach:`` line, a host-bound skill or a manifest target decide then). Only ``_portable_only`` reads it, so
     prose can never make :func:`portable` return HOST_REACH."""
     if reach_allowed_hosts(body=body, skills=skills, pool=pool, targets=targets) is not None:
         return None
@@ -2419,22 +2420,22 @@ def _band_reason(text: str) -> str:
     return why[:300] if isinstance(why, str) else ""
 
 
-def running_by_host(conn) -> Dict[str, int]:
-    """Running tasks whose CURRENT run carries a ``worker_placed`` event, per host."""
+def running_by_host(conn, skip: frozenset = frozenset()) -> Dict[str, int]:
+    """Running tasks whose CURRENT run is on a pool host (:data:`RUN_HOST_SQL`), per host; ``skip`` = card ids left out."""
     counts: Dict[str, int] = {}
-    for row in conn.execute(
-        "SELECT e.payload FROM task_events e JOIN tasks t ON t.id = e.task_id "
-        f"WHERE t.status = 'running' AND e.kind IN ({_reasons.kind_marks(PLACED_EVENT)}) "
-        "AND e.run_id IS NOT NULL AND e.run_id = t.current_run_id",
-        _reasons.kind_names(PLACED_EVENT),
+    for name, task_id in conn.execute(
+        f"SELECT {RUN_HOST_SQL}, t.id FROM tasks t JOIN task_runs r ON r.id = t.current_run_id "
+        "WHERE t.status = 'running'"
     ).fetchall():
-        try:
-            name = json.loads(row[0] or "{}").get("host")
-        except (TypeError, ValueError, AttributeError):
-            continue
-        if name:
+        if name and name != PIN_STUDIO and task_id not in skip:
             counts[name] = counts.get(name, 0) + 1
     return counts
+
+
+def run_host(conn, run_id: Optional[int]) -> Optional[str]:
+    """:data:`RUN_HOST_SQL` of one run; None also for an unknown run."""
+    row = conn.execute(f"SELECT {RUN_HOST_SQL} FROM task_runs r WHERE r.id = ?", (run_id,)).fetchone()
+    return row[0] if row else None
 
 
 @dataclass
@@ -2451,13 +2452,13 @@ class SpilloverPlan:
     band: Optional[str] = None           # the Studio gate band this tick
     spill_reason: Optional[str] = None
     pins_only: bool = False              # admitting band, worker_pool.overflow off: remote PINS only
-    # kanban.placement.default == remote this tick (spec v0.3 §3.1): every
-    # portable row is offered to take() before a local slot.
+    # kanban.placement.default == remote this tick (spec v0.3 §3.1): every portable row asks take() before a local slot.
     default_remote: bool = False
     signal: Optional[TargetSignal] = None  # None = KWLB v0.1 (read_signal false)
     taken: Dict[str, int] = field(default_factory=dict)  # this tick's takes, per host
     last_pick: Optional[str] = None      # hysteresis for placement.choose()
     last_decision: Any = None            # the placement.Decision behind the last take()
+    class_ask: Tuple[Sequence[str], Mapping[str, str]] = ((), {})  # last unified_filter(): (asked, {host: refusal})
     last_reservation: Optional[str] = None  # the headroom reservation the last take() wrote
     dry_run: bool = False                # True = choose() only, never write the ledger
     # Per pool host, one entry per take, newest last: the reservation id that
@@ -2465,6 +2466,7 @@ class SpilloverPlan:
     _rids: Dict[str, List[Optional[str]]] = field(default_factory=dict)
     # Dry-run takes per host: never in the ledger, so choose() adds them.
     _simulated: Dict[str, int] = field(default_factory=dict)
+    _drops_logged: set[str] = field(default_factory=set)
     # Dry-run takes per host under the ONE rule: each take's OWN lease (its estimate and class), newest last, so a
     # later verdict replays what was granted, never the current job's footprint times k (Prism fd6bd8070eee).
     _sim_leases: Dict[str, List[Any]] = field(default_factory=dict)
@@ -2690,39 +2692,20 @@ class SpilloverPlan:
                 return None
         else:
             allowed = set(self.hosts)
-        # t_62763de9: a host whose last spawn could not reach it is skipped for the backoff, so an
-        # unpinned card falls through to the next host instead of failing there again.
+        # t_62763de9: a host whose last spawn could not reach it is skipped for the backoff.
         holds = {n: h for n in allowed if n in self.hosts for h in [structural_hold(self, n)] if h}
-        faulted = {n: w for n, (kind, w) in holds.items() if kind == "fault"}
-        if faulted:
-            allowed = allowed - set(faulted)
-            if not allowed:
-                self.refusal = f"{_reasons.POOL_UNAVAILABLE} (" + "; ".join(
-                    f"{n}: spawn unreachable, backoff: {w}" for n, w in sorted(faulted.items())) + ")"
-                return None
-        # t_c2702888: a host the kanban door holds (its kanban@<host> pair token is bad) is skipped BEFORE selection
-        # on every path (legacy, no-signal, unified), so the next host takes the card instead of a refund loop.
-        door_held = {n: w for n, (kind, w) in holds.items() if kind == "door"}
-        if door_held:
-            allowed = allowed - set(door_held)
-            if not allowed:
-                self.refusal = f"{_reasons.POOL_UNAVAILABLE} (" + "; ".join(
-                    f"{n}: {w}" for n, w in sorted(door_held.items())) + ")"
-                return None
-        excluded = self.excluded(n for n in sorted(allowed) if n in self.hosts)   # FAB-X1: skipped before the pick
-        if excluded:
-            allowed = allowed - set(excluded)
-            if not allowed:
-                self.refusal = f"{_reasons.POOL_UNAVAILABLE} (" + "; ".join(excluded.values()) + ")"
-                return None
-        unhostable = {n: w for n in allowed if n in self.hosts
-                      for w in [self.board_refusal(n, board)] if w is not None}
-        if unhostable:
-            allowed = allowed - set(unhostable)
-            if not allowed:
-                self.refusal = "board_unhostable (" + "; ".join(
-                    f"{n}: {board} {w}" for n, w in sorted(unhostable.items())) + ")"
-                return None
+        allowed = self._leave_out(allowed, {n: f"{n}: spawn unreachable, backoff: {w}" for n, (kind, w)
+                                            in sorted(holds.items()) if kind == "fault"}, job_id)
+        # t_c2702888: a host whose kanban@<host> pair token is bad is skipped too, never picked and refunded.
+        allowed = allowed and self._leave_out(allowed, {n: f"{n}: {w}" for n, (kind, w)
+                                                        in sorted(holds.items()) if kind == "door"}, job_id)
+        allowed = allowed and self._leave_out(   # FAB-X1: skipped before the pick
+            allowed, self.excluded(n for n in sorted(allowed) if n in self.hosts), job_id)
+        allowed = allowed and self._leave_out(allowed, {
+            n: f"{n}: {board} {w}" for n in sorted(allowed) if n in self.hosts
+            for w in [self.board_refusal(n, board)] if w is not None}, job_id, code=_reasons.BOARD_UNHOSTABLE)
+        if self.refusal is not None:
+            return None
         if self.signal is not None and self.signal.placement_table is not None:
             from hermes_cli import kanban_headroom as _kh
             names = [n for n, h in self.hosts.items() if n in allowed and assignee in h.profiles]
@@ -2730,9 +2713,8 @@ class SpilloverPlan:
                 self.refusal = "pool_full"
                 return None
             names, held = _kh.unified_filter(self, names, job)
-            if not names:
-                self.refusal = f"{_reasons.UNIFIED_ADMISSION} (" + "; ".join(
-                    f"{n}: {w}" for n, w in sorted(held.items())) + ")"
+            if not self._leave_out({*names, *held}, {n: f"{n}: {w}" for n, w in sorted(held.items())}, job_id,
+                                   code=_reasons.UNIFIED_ADMISSION):
                 return None
             mode = _kh.plan_allocd_mode(self)
             if mode == _kh.ALLOCD_ON:
@@ -2763,6 +2745,24 @@ class SpilloverPlan:
                 return host
         self.refusal = "pool_full"
         return None
+
+    def _leave_out(self, allowed: set[str], dropped: Mapping[str, str], job_id: Optional[str],
+                   code: str = _reasons.POOL_UNAVAILABLE) -> set[str]:
+        """``allowed`` without the ``dropped`` hosts (``{host: line}``); none left = the refusal is set."""
+        left = allowed - set(dropped)
+        if left:
+            self._note_dropped(dropped.values(), job_id)
+        elif dropped:
+            self.refusal = f"{code} (" + "; ".join(dropped.values()) + ")"
+        return left
+
+    def _note_dropped(self, lines: Iterable[str], job_id: Optional[str]) -> None:
+        """Log the hosts a take left out while others remain: a refusal names only the hosts it asked
+        (t_3e5a3881). Once per plan (one tick) per line, for the first card it held for."""
+        why = "; ".join(lines)[:_reasons.HOST_REASONS_MAX]
+        if why and not self.dry_run and why not in self._drops_logged:
+            self._drops_logged.add(why)
+            _log.info("kanban pool: %s: hosts not asked: %s", job_id or "take", why)
 
     def _take_scored(self, names: List[str], job: Any, job_id: Optional[str]) -> Optional[PoolHost]:
         """The in-process scorer take (kanban.placement.allocd off / shadow): one
@@ -2807,6 +2807,7 @@ class SpilloverPlan:
         if not cands:
             self.refusal = "pool_full"
             return None
+        self._note_dropped([f"{n}: pool cap reached" for n in names if n not in cands], job_id)
         try:
             r = _kh.allocd_admit(self, cands, job, job_id)
         except Exception as exc:  # alloc_client.Refused, or the fallback's PlacementError: fail closed
@@ -2814,7 +2815,7 @@ class SpilloverPlan:
             return None
         self.last_decision = r
         if not r.host or not r.reservation_id:
-            self.refusal = f"pool_unavailable (allocd: {r.reason or 'refused'})"
+            self.refusal = f"pool_unavailable ({_reasons.allocd_refusal(r.reason, r.detail)})"
             return None
         key = _kh.pool_key(self.signal.placement_table, cands, r.host)
         if key is None:

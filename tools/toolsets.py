@@ -15,6 +15,7 @@ import logging
 import os
 from typing import Dict, List, Any, Set, Optional, Tuple
 
+from agent import execution
 from hermes_cli.config import get_env_value
 from hermes_cli.platforms import PLATFORMS as _PLATFORMS_REGISTRY
 from hermes_cli.toolset_scope import (
@@ -33,6 +34,8 @@ logger = logging.getLogger(__name__)
 _HERMES_CORE_TOOLS = [
     "web_search", "web_extract",
     "terminal", "process_manage",
+    # Supervised gateway only (its check_fn). In the `terminal` toolset: the terminal's restart refusal names it.
+    "gateway_restart",
     "read_file", "write_file", "patch", "search_files",
     "vision_analyze", "image_generate",
     "skills_list", "skill_view", "skill_manage",
@@ -52,7 +55,7 @@ _HERMES_CORE_TOOLS = [
     # tools[] for cache parity, can see it; its check_fn hides it unless
     # memory.background_review_mem0_write is on with mem0 configured, and the fork's dispatch
     # whitelist admits it only under the same knob.
-    "mem0_remember",
+    "memory_remember",
     "session_search",
     "clarify",
     # Gateway chat sessions only (its check_fn): the agent switches its own session's model/effort.
@@ -131,7 +134,8 @@ TOOLSETS = {
         "or keyboard focus. Works with any tool-capable model.",
         ["computer_use"],
     ),
-    "terminal": _ts("Terminal/command execution and process management tools", ["terminal", "process_manage"]),
+    "terminal": _ts("Terminal/command execution and process management tools",
+                    ["terminal", "process_manage", "gateway_restart"]),
     "skills": _ts(
         "Access, create, edit, and manage skill documents with specialized "
         "instructions and knowledge",
@@ -231,7 +235,8 @@ TOOLSETS = {
     "discord_admin": _ts("Discord server management (list channels/roles, pin messages, assign roles)", ["discord_admin"]),
 
     # Scenario-specific toolsets
-    "debugging": _ts("Debugging and troubleshooting toolkit", ["terminal", "process_manage"], includes=["web", "file"]),
+    "debugging": _ts("Debugging and troubleshooting toolkit", ["terminal", "process_manage", "gateway_restart"],
+                     includes=["web", "file"]),
     "safe": _ts("Safe toolkit without terminal access", [], includes=["web", "vision", "image_gen"]),
 
     # Coding posture, auto-selected in a code workspace (agent/coding_context.py).
@@ -725,7 +730,7 @@ def _select_tool_names(enabled_toolsets: Optional[list[str]], disabled_toolsets:
         enabled = list(enabled_toolsets)
         # Dispatcher-spawned kanban workers always get the lifecycle handoff
         # tools, even when the assignee profile restricts its chat toolsets.
-        if (os.environ.get("HERMES_KANBAN_TASK") and not _is_delegated_child_context()
+        if (execution.current().owns_card and not _is_delegated_child_context()
                 and _is_dispatcher_owned_worker() and "kanban" not in enabled):
             enabled.append("kanban")
         _apply_toolset_selection(tools, enabled, quiet_mode, disable=False)

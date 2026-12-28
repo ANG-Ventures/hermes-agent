@@ -39,6 +39,7 @@ from gateway.relay.egress import (
     log_decline,
 )
 from gateway.relay.holder_link import framed
+from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound
 from gateway.relay.media import RelayMediaClient
 from gateway.relay.transport import RelayCredentialsMissing, RelayTransport
 from datetime import UTC
@@ -169,7 +170,7 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
         self._discord_chat_labels: dict[tuple, tuple] = {}
         self._discord_labels_recorded: dict[tuple, tuple] = {}
         # (platform, chat_id) -> the chat's latest off-reader admission task (inbound_admission).
-        self._admission_lanes: dict[tuple[str, str], asyncio.Task] = {}
+        self._admission_lanes = AdmissionLanes()
         # Live cards: draft_key -> draft_id of the OPEN native stream. Armed by
         # send_draft; consumed by send() to convert the turn-final into
         # draft(final=true) instead of a duplicate post. Keyed by _draft_key (chat +
@@ -827,7 +828,7 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
             # fatal-error handler disconnect()s the old adapter first, cancelling its supervisor), so there
             # is nothing at the adapter layer to preserve.
             raise RuntimeError("RelayAdapter has no transport configured")
-        self._transport.set_inbound_handler(self._on_inbound)
+        self._transport.set_inbound_handler(lambda event: on_inbound(self, event))
         # Interrupts and passthrough-plane forwards (Discord interactions, Twilio, …)
         # ride the SAME outbound WS — no inbound HTTP receiver, no public port.
         for setter_name, handler in (
@@ -899,7 +900,6 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
             raise
         if native:
             from datetime import datetime
-            from gateway.relay.inbound_admission import admit_relay_delivery
             # The connector does not transmit a provider timestamp. Local arrival
             # time must not change the fingerprint of a retried provider identity.
             event.timestamp = datetime.fromtimestamp(0, UTC)

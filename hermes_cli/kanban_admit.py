@@ -11,6 +11,13 @@ hold, the browser gate, the respawn guard, provider admission, the lane-model
 override, workspace admission, the claim and the guarded launch are the tick's
 own code, so a gate added to the tick binds admit too (Apollo r5).
 
+While the agent start line (``studio_load``) holds, admit starts a card only when
+its agent loop will run on a pool host (a stub here); a full loop on the Studio is
+refused, because it makes the load that caused the hold worse (t_80e24f69: 154 such
+admits in one night took the load from 160 to 380). ``--studio-loop`` is the named
+override for a card that needs the Studio; the event records it. It overrides that
+load hold only: a recording, an agent pause or any other hold on the Studio refuses.
+
 The pool plan is the dispatcher's own (``GateTickBuilder.build_pool_plan``:
 pool files, signal, the real probe with ``kanban.workspaces_root``); None when
 the pool refuses, exactly as a tick with no plan (Apollo r7). The forced host is
@@ -35,10 +42,18 @@ every consumer on the host, this card's measured estimate, PSI mem/io, process
 slots, the SLO guard, and an unmeasured or unreadable input refuses (fail
 closed). There is no load1 bar and no memory floor of admit's own.
 
+``--host any`` (t_2474c346) starts the card on whichever eligible pool host the
+allocator picks: the tick's own unpinned take, so ONE ``/admit`` over the card's
+candidates, which judges door order and headroom per host and books the winner.
+It overrides nothing but the stub cap of the agent start line, as every admit does:
+nothing is skipped on the host, so the CPU line stands there too and the floor
+probe is not needed. A refusal lists each host's own reason; nothing is retried.
+
 There is no bulk form, no ``--max`` and no reordering: the 09-29 load-243
 incident was a bulk override (t_689b81b7). Every admission writes an
-``admission_override`` event naming the actor, host, reason and the band +
-headroom it overrode.
+``admission_override`` event naming the actor, host, reason, the band +
+headroom it overrode and the host's memory room before this card
+(``mem_room_gb``; for ``any`` read after the pick, t_81402f5c).
 """
 
 from __future__ import annotations
@@ -53,10 +68,12 @@ from typing import Any, Callable, Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_placement_reasons as _pr
 from hermes_cli.kanban_lazy import Module
 kbd = Module("hermes_cli.kanban_db_dispatch")
 
-from hermes_cli.kanban_dispatch_defaults import ADMISSION_EVENT as EVENT
+from hermes_cli.kanban_dispatch_defaults import ADMISSION_EVENT as EVENT, ADMIT_ANY, ROOM_OF
+from hermes_cli.kanban_loop_host import ADMIT_FULL_LOOP, BOOKED
 CONSUMER = "kanban"        # the placement consumer whose estimate prices one card (kanban_headroom.CONSUMER)
 LOCAL = "studio"           # the canonical name of the dispatcher's own host (kwp.PIN_STUDIO)
 # A tick now holds the board lock only while it decides (kanban.dispatch.narrow_lock, t_f60f502f), so
@@ -114,7 +131,10 @@ def floor_refusal(m: Measure) -> Optional[str]:
     m.extra["fwa_binding"], m.extra["fwa_free"] = v.binding, {k: round(float(x), 3) for k, x in v.free.items()}
     if v.ok:
         return None
-    return f"{m.host}: FWA refused: {v.reason} (binding {v.binding})"
+    # The reason's number is what is left after this card; the operator also sees the room before it (t_81402f5c).
+    room = f"; {round(v.free['mem_gb'] + m.need.ram_gb, 2):g} GB room, this card books {m.need.ram_gb:g} GB" \
+        if v.binding == "mem_gb" and "mem_gb" in v.free else ""
+    return f"{m.host}: FWA refused: {v.reason} (binding {v.binding}){room}"
 
 
 # -- host names ---------------------------------------------------------------
@@ -291,21 +311,59 @@ def measure_remote(host, signal, workspaces_root: Optional[str] = None) -> Measu
     }, threshold_error=err, boards=boards)
 
 
+def placed_room(table, name: str, task_id: str) -> dict:
+    """``{mem_room_gb, need_ram_gb}`` for the host the allocator just picked (``--host any``, t_81402f5c): its pushed
+    sample and the shared ledger, folded over the venues that share its RAM as the allocator does
+    (``AdmitContext.for_host``), through ``admission.admit``, before this card (whose newest booking is left out and is
+    ``need_ram_gb``; an earlier run's still counts). A reading that is missing says why in ``mem_room_unknown``; it never raises, so it never stops
+    a start."""
+    from hermes_cli.fleet_placement import admission as _ad
+    from hermes_cli.fleet_placement import alloc_client
+    from hermes_cli.fleet_placement import placement as pl
+
+    def unknown(why: str, need: Optional[float] = None) -> dict:
+        return {"mem_room_gb": None, "need_ram_gb": need, "mem_room_unknown": why}
+    try:
+        now = time.time()
+        hid, limits, _, leases, err = _fwa_inputs(table, name, _ad.Estimate(), now=now)
+        if err or table is None or hid not in table.hosts:
+            return unknown(err or f"{name} is not in the placement table")
+        own = [le for le in leases if le.host == hid and str(le.job_id or "").split("#", 1)[0] == task_id]
+        if not own:     # allocd keeps its ledger on another host: this file shows neither this booking nor the others
+            return unknown("this card's booking is not in the ledger here")
+        need = round(own[-1].need.ram_gb, 2)
+        sample = pl.sample_for(table, alloc_client.read_samples(now=now), hid)
+        if sample is None or sample.status != "fresh":
+            return unknown("no fresh sample", need)
+        others = pl.AdmitContext(CONSUMER, _ad.Estimate(), (), tuple(le for le in leases if le is not own[-1]))
+        free = _ad.admit(pl._sample_row(table.hosts[hid], sample), _ad.Estimate(), others.for_host(table, hid).leases,
+                         host=hid, limits=limits, now=now).free
+        return {"mem_room_gb": round(free["mem_gb"], 2), "need_ram_gb": need} if "mem_gb" in free else \
+            unknown("no memory reading in the sample", need)
+    except Exception as exc:  # health: allow BLE001 -- runs in the claim's event write; the fault is recorded in the event and printed
+        return unknown(f"{type(exc).__name__}: {exc}")
+
+
+def room_warning(host: str, payload: dict) -> Optional[str]:
+    """The operator's line when ``host`` had less memory room than this card books, or the room is not known."""
+    room, need = payload.get("mem_room_gb"), payload.get("need_ram_gb")
+    if room is None:
+        return f"{host}: memory room is not known ({payload.get('mem_room_unknown') or 'not measured'}); started anyway"
+    if need is not None and room < need:
+        return f"{host} has {room:g} GB room, this card's class books {need:g} GB; started anyway"
+    return None
+
+
 # -- the verb -------------------------------------------------------------------
 
 def _running_host(conn, task, canon: Callable[[str], str] = lambda w: w) -> str:
     """The host the card's current run is on, canonicalised like ``--host``."""
-    row = conn.execute(
-        "SELECT payload FROM task_events WHERE task_id = ? AND kind IN (?, ?) AND run_id = ? "
-        "ORDER BY id DESC LIMIT 1", (task.id, "worker_placed", "worker_allocated", task.current_run_id)).fetchone()
-    if row is not None:
-        try:
-            import json
-            host = json.loads(row[0]).get("host")
-            if host:
-                return canon(str(host))
-        except Exception:
-            pass
+    from hermes_cli import kanban_worker_pool as kwp
+    host = kwp.run_host(conn, task.current_run_id)
+    if host and host != kwp.PIN_STUDIO:
+        return canon(host)
+    if host is None and task.current_run_id is not None:
+        return "?"                           # the run started no worker: on no host
     word = (task.claim_lock or "").split(":", 1)[0]
     return canon(word) if word else "?"
 
@@ -319,10 +377,10 @@ def _actor() -> str:
 
 
 def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dict] = None,
-          board: Optional[str] = None, spawn_fn: Optional[Callable] = None,
+          board: Optional[str] = None, spawn_fn: Optional[Callable] = None, studio_loop: bool = False,
           measure_local_fn: Callable[[], Measure] = None,
           measure_remote_fn: Callable[..., Measure] = None) -> dict:
-    """Admit ONE ready card onto ONE host now. Returns ``{task_id, host, pid,
+    """Admit ONE ready card onto ONE host now (``any``: the allocator's pick). Returns ``{task_id, host, pid,
     payload}``; raises :class:`AdmitRefused` with the operator line otherwise."""
     if kanban_cfg is None:
         from hermes_cli.kanban_ops import _kanban_config
@@ -339,6 +397,7 @@ def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dic
     plan, fleet_dir, *rest = _dispatcher_plan(kanban_cfg)
     pool_off = rest[0] if rest else None
     host = canonical_host(host_word, plan.config if plan is not None else None, fleet_dir)
+    any_host = host == ADMIT_ANY
     if pool_off is not None and host != LOCAL:
         # The operator's pool off-switch: the tick plans nothing remote, so
         # neither does admit; the reason is the tick's own (gate.pool).
@@ -360,10 +419,22 @@ def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dic
             fix = f"; run first: hermes kanban unblock {task_id}" if task.status in ("blocked", "scheduled") else ""
             raise AdmitRefused(f"{task_id}: status is {task.status}, admit takes a ready card only{fix}")
         payload = {"source": "cli admit", "actor": _actor(), "host": host, "reason": reason.strip()}
-        floor = _floor(measure_local_fn or measure_local, measure_remote_fn, payload)
+        if any_host:
+            payload["asked"] = ADMIT_ANY
+            table = getattr(getattr(plan, "signal", None), "placement_table", None)
+            room: dict = {}
+
+            def room_of(name: str) -> dict:
+                room.update(placed_room(table, name, task_id))
+                return room
+        if studio_loop:
+            payload["studio_loop"] = True
+        # The allocator judges every axis of the host it picks, the CPU line included, so `any` probes nothing more.
+        floor = None if any_host else _floor(measure_local_fn or measure_local, measure_remote_fn, payload)
         try:
             res = kbd.admit_once(conn, task_id, host, board=board, spawn_fn=spawn_fn, spillover=plan,
-                                 admission_event=payload, admit_floor=floor,
+                                 admission_event={**payload, ROOM_OF: room_of} if any_host else payload,
+                                 admit_floor=floor, studio_loop=studio_loop,
                                  **_tick_knobs(kanban_cfg), lock_wait_s=_LOCK_WAIT_SECONDS)
         except Exception as exc:
             # The claim names THIS process; once it exits nothing heartbeats or
@@ -375,12 +446,18 @@ def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dic
             raise AdmitRefused(f"{task_id}: board tick lock held for {_LOCK_WAIT_SECONDS:.0f}s by "
                                f"{kb.format_dispatch_lock_skip(res.lock_holder)}")
         spawned = [x for x in res.spawned if x[0] == task_id]
-        if not spawned:
-            raise AdmitRefused(f"{task_id}: {refusal_from(res, task_id)}"
-                               f"{_release_failed_launch_claim(conn, task_id, 'admit: not spawned')}")
         after = kb.get_task(conn, task_id)
+        loop_on_host = bool(after) and any(
+            e.kind == BOOKED and e.run_id == after.current_run_id for e in kb.list_events(conn, task_id))
+        if not spawned:
+            released = _release_failed_launch_claim(conn, task_id, "admit: not spawned")
+            why = any_refusal(res, plan, after, board) if any_host else refusal_from(res, task_id)
+            raise AdmitRefused(f"{task_id}: {why}{released}")
+    if any_host:
+        host = payload["host"] = dict(res.placed)[task_id]
+        payload.update(room)
     out = {"task_id": task_id, "host": host, "pid": getattr(after, "worker_pid", None),
-           "workspace": spawned[0][2], "payload": payload}
+           "workspace": spawned[0][2], "payload": payload, "loop_on_host": loop_on_host}
     if out["pid"] is None:
         # Reported spawned, no pid recorded yet. A missing pid is not proof that no
         # worker launched (Prism 3515cb6bd1ed), so the claim stays; the dead-claimer
@@ -430,11 +507,13 @@ def _floor(measure_local_fn, measure_remote_fn, payload: dict):
             pool_host, getattr(plan, "signal", None))
         refusal = floor_refusal(m)
         mem = m.sample.get("mem_available_gb")
+        after = m.extra.get("fwa_free", {}).get("mem_gb")          # the verdict's own number, this card included
         measured = {
             "cpu_busy": m.sample.get("cpu_busy"),
             "mem_available_gb": round(float(mem), 2) if _finite(mem) else None,
             "mem_reserve_gb": getattr(m.limits, "mem_reserve_gb", None),
-            "need_ram_gb": getattr(m.need, "ram_gb", None), **m.extra,
+            "need_ram_gb": getattr(m.need, "ram_gb", None),
+            "mem_room_gb": None if after is None else round(after + m.need.ram_gb, 2), **m.extra,
         }
         payload.update(measured)
         return refusal, measured, m.boards
@@ -474,6 +553,8 @@ def refusal_from(res, task_id: str) -> str:
             return f"refused on measured danger: {why[len(kbd.ADMIT_FLOOR) + 2:]}"
         if why.startswith(kbd.ADMIT_INELIGIBLE + ": "):
             return why[len(kbd.ADMIT_INELIGIBLE) + 2:]
+        if why.startswith(ADMIT_FULL_LOOP + ": "):
+            return why[len(ADMIT_FULL_LOOP) + 2:]
         from hermes_cli.kanban_studio_allowlist import override_command
         cmd = override_command(task_id, why)
         if cmd is not None:
@@ -502,20 +583,95 @@ def refusal_from(res, task_id: str) -> str:
     return "the dispatcher did not spawn it (card no longer ready/unclaimed?)"
 
 
+def any_refusal(res, plan, task, board: Optional[str]) -> str:
+    """``--host any`` did not start the card: the dispatcher's reason, then one line per pool host when the
+    pool take is what refused. A host picked and then refused (the start door, the claim) is named instead."""
+    why = refusal_from(res, task.id)
+    if plan is None or plan.refusal is None:
+        picked = getattr(plan, "last_pick", None)
+        return f"{picked} was picked, then not started: {why}" if picked else why
+    if plan.refusal.startswith("pin_"):
+        return why           # a pinned card has one eligible host and the refusal names it
+    lines = host_refusals(plan, task, board)
+    head = "no eligible pool host admits it" if set(lines.values()) - {NOT_ELIGIBLE} else "no pool host is eligible"
+    # A narrowed card (worktree pin, capability exclusion) waits with its own reason: that one comes first.
+    own = [] if res.placement_waits.get(task.id) == plan.refusal else [why]
+    return "\n".join([*own, f"{head} ({_pr.take_refusal_code(plan.refusal)})",
+                      *(f"  {h}: {r}" for h, r in lines.items())])
+
+
+NOT_ELIGIBLE = "not eligible for this card, or during a hold its agent loop would run on the Studio"
+
+
+def host_refusals(plan, task, board: Optional[str]) -> dict:
+    """``{pool host: why it did not take the card}`` after a refused unpinned take: the per-card and structural
+    holds ``take()`` drops a host for, then the ONE rule's pre-check, then the allocator's own row."""
+    from hermes_cli import kanban_pause_hold as kph
+    from hermes_cli import kanban_worker_pool as kwp
+
+    held = kph.held_destinations(list(plan.hosts), {})
+    excluded = plan.excluded(plan.hosts)
+    slug = kb._normalize_board_slug(board) or kb.get_current_board()
+    asked, class_held = plan.class_ask
+    rows = _allocator_rows(plan)
+    table = getattr(plan.signal, "placement_table", None)
+
+    def why(name: str, host) -> str:
+        if name in asked:            # only a take with a placement table asks
+            row = rows.get(name if table is None else table.resolve(name) or name)
+            return class_held.get(name) or row or _closed(plan, name) or plan.refusal
+        hold = kwp.structural_hold(plan, name)
+        return (held.get(name) or (hold and hold[1]) or excluded.get(name) or plan.board_refusal(name, slug)
+                or (None if task.assignee in host.profiles else f"does not serve {task.assignee}")
+                or (_closed(plan, name) if table is None else None) or NOT_ELIGIBLE)
+    return {name: why(name, host) for name, host in plan.hosts.items()}
+
+
+def _allocator_rows(plan) -> dict:
+    """``{table host id: reason}`` from the last take's decision (allocd's 409 body, or the in-process scorer's).
+    A host that was eligible on its own row lost to the refusal of the whole ask."""
+    d = plan.last_decision
+    doc = d.as_row() if hasattr(d, "as_row") else getattr(d, "detail", None)
+    hosts = doc.get("hosts") if isinstance(doc, dict) else None
+    return {h: str(r.get("reason") or getattr(d, "reason", "") or "refused") for h, r in (hosts or {}).items()}
+
+
+def _closed(plan, name: str) -> Optional[str]:
+    """The host state that left ``name`` no pool slot this plan, or None."""
+    host, d = plan.hosts[name], plan.detail.get(name) or {}
+    if host.state != "active":
+        return f"state {host.state}"
+    if d.get("pressure"):
+        return str(d["pressure"])
+    if d.get("reachable") is False:
+        return "unreachable"
+    return "no free slot" if plan.slots.get(name, 0) <= 0 else None
+
+
 def cmd_admit(args) -> int:
     """CLI entry: one line on success, one refusal line (rc 1) otherwise."""
     import sys
 
     try:
-        res = admit(args.task_id, args.host, args.reason)
+        res = admit(args.task_id, args.host, args.reason, studio_loop=args.studio_loop)
     except AdmitRefused as exc:
         print(f"kanban admit: REFUSED {exc}", file=sys.stderr)
         return 1
     p = res["payload"]
-    print(f"kanban admit: {res['task_id']} spawned on {res['host']} pid={res['pid']} "
-          f"(overrode band={p.get('band')} allowance={p.get('gate_allowance', '-')}; "
-          f"FWA binding={p.get('fwa_binding')} cpu_busy={p.get('cpu_busy')}, mem {p.get('mem_available_gb')} GB "
-          f"/ reserve {p.get('mem_reserve_gb')} GB) event={EVENT}")
+    how = (f"picked by the allocator, every gate of the host kept; mem room {p.get('mem_room_gb')} GB, "
+           f"this card books {p.get('need_ram_gb')} GB" if p.get("asked") == ADMIT_ANY else
+           f"overrode band={p.get('band')} allowance={p.get('gate_allowance', '-')}; "
+           f"FWA binding={p.get('fwa_binding')} cpu_busy={p.get('cpu_busy')}, mem {p.get('mem_available_gb')} GB "
+           f"/ reserve {p.get('mem_reserve_gb')} GB")
+    print(f"kanban admit: {res['task_id']} spawned on {res['host']} pid={res['pid']} ({how}) event={EVENT}")
+    # A named host was refused unless the card fits, so only the allocator's pick can be short here.
+    warning = room_warning(res["host"], p) if p.get("asked") == ADMIT_ANY else None
+    if warning:
+        print(f"kanban admit: WARNING {warning}", file=sys.stderr)
+    if res["host"] != LOCAL:
+        print(f"kanban admit: {res['task_id']}: " + (
+            f"its agent loop runs on {res['host']}" if res["loop_on_host"] else
+            f"its agent loop runs on the Studio, only its commands run on {res['host']}"))
     if res.get("note"):
         print(f"kanban admit: {res['task_id']}: {res['note']}")
     return 0

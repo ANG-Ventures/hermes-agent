@@ -70,7 +70,7 @@ _version_info._cached_version_info = _SEEDED_VERSION_INFO
 # later importers get a brand-new module object, so a subsequent test patches an
 # orphaned copy while the code under test imports a different one.
 # Opt out with @pytest.mark.allow_sys_modules_purge (and say why).
-pytest_plugins = ["tests.sys_modules_leak_gate"]
+pytest_plugins = ["tests.sys_modules_leak_gate", "tests._fixtures.lane_table"]
 
 
 def _strip_nonsandbox_file_handlers(sandbox_prefix=None):
@@ -433,7 +433,7 @@ if not HOST_LOCK_DIR_AT_CONFTEST_IMPORT:
 # Fixtures imported here register exactly as if they were defined here.
 from tests._fixtures.bounds import addoption as _addoption_test_bounds, bounded_call, configure as _configure_test_bounds
 from tests._fixtures.env_filter import _BRIDGED_ENV_PREFIXES, _HERMES_BEHAVIORAL_VARS, _looks_like_credential
-from tests._fixtures.kanban_identity import kanban_identity, kanban_pins  # fixtures register here
+from tests._fixtures.kanban_identity import execution_from_env, isolate_process_execution, kanban_identity, kanban_pins
 from tests._fixtures.live_system_guard import (
     _GATEWAY_LOOKALIKE_MARK,
     _LIVE_SYSTEM_GUARD_BYPASS_MARK,

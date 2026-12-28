@@ -283,7 +283,7 @@ table. Pinned interface, `agent/lane_facts.py` (new):
 
 ```python
 CAPABILITIES = ("session_affinity", "lane_header", "error_class_v2", "seat_attribution",
-                "eligibility", "anthropic_body_cap")
+                "seat_receipt", "eligibility", "anthropic_body_cap", "conversation_envelope")
 
 @dataclass(frozen=True)
 class LaneFacts:
@@ -304,8 +304,22 @@ def generation() -> int                                                 # for ca
 ```
 
 - **Writer:** `_pin_factory.py` in hermes-home, for every pool and pin it mints. It imports the module if present, so either repo can deploy first.
-- **Not published yet:** `lane_of` parses the name once with the table's grammar and returns facts with empty `capabilities`. This is the one parser left in the runtime.
-- **An unreadable table:** `lane_of` returns the last good facts, or `None` with one warning. Callers then behave as for an ordinary provider, as today.
+- **Not published yet:** `lane_of` parses the name with the table's grammar and takes `capabilities` from the pool row the name belongs to. This is the one parser left in the
+  runtime. A name whose pool the grammar cannot tell (`claude-dslx-N`, which dials the `claude-dtlr` relay) gets `pool` None and no capabilities: that means unknown, not
+  "cannot".
+- **A pin carries its pool's list.** A reader that means the pool itself also checks `face` (`fallback_policy.pool_can`).
+- **An edited capability** reaches a reader of `lane_of(...).capabilities` for a lane that is already minted at the next gateway restart: its published facts win over the
+  table. Fallback, headers, receipts and the body cap ask `pool_words` / `pools` / `lane_capabilities`, which read the row on disk, so there it
+  counts from the next question. `billing`, `seat`, `family`, `face` and `host` of a minted lane still wait for the restart.
+- **Headers:** a pool gets what its own row lists, whoever shares its relay. Every other name goes by the relay its request dials
+  (`relay_headers`), because a pin's record says nothing about where the pin dials.
+- **`seat_attribution` and `seat_receipt` are two behaviours.** The first: a seat's limit is the relay's to route around, and a reply that
+  lost its relay headers is a recording fault. The second: the reply names its seat in `x-pool-served-by` and the runtime records it. All eight
+  pools on subscription seats have the second, four have the first. The credit relay (`claude-elr`, `claude-epr`) names a key, never a seat.
+- **A refused table:** a pool listed twice, a row without a list of words in `capabilities`, a malformed field, or a pool whose family and host have no `url_fields` entry
+  (no usage-registry field) refuses the whole file. A capability word the runtime does not know is dropped.
+- **An unreadable or refused table:** `lane_of` returns the last good facts, or `None` with one warning. Those never grant: `pool_capabilities` and `pin_seat` then answer
+  what the code answered before it read the table.
 - `billing` decides price class. A lane with unknown billing is priced per token, as `is_subscription_lane` does today.
 
 ### Readers, deletions, order

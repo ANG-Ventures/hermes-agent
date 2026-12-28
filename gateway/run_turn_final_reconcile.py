@@ -8,12 +8,14 @@ The preview is the answer's own message, so the gateway edits it up to the compl
 """
 
 import asyncio
+import contextlib
 import inspect
 import logging
 from typing import Any, Callable, Optional
 
 from gateway.delivery_ledger import flood_wait_seconds, is_flood_error
 from gateway.platforms.base import _SEND_RETRY_INLINE_WAIT_CAP_SECS
+from gateway.stream_consumer_directives import SettledMediaPaths
 
 logger = logging.getLogger("gateway.run")
 
@@ -53,6 +55,16 @@ def _edit_carries_whole(adapter: Any, chat_id: str, content: str) -> bool:
     return isinstance(limit, int) and all(len_fn(text) <= limit for text in sent)
 
 
+async def settle_final_media(consumer: Any, text: str) -> None:
+    """Look again at the files *text* names in ``MEDIA:`` tags, off the event loop, before the consumer
+    compares it with what it displayed: one may have been written, or removed, since. A failed look
+    keeps the earlier answers."""
+    paths = getattr(consumer, "_media_paths", None)
+    if isinstance(paths, SettledMediaPaths):
+        with contextlib.suppress(Exception):
+            await paths.settle(text, refresh=True)
+
+
 def owns_reconcilable_preview(consumer: Any, chat_id: str = "", content: Optional[str] = None) -> bool:
     """The consumer still holds ONE real preview of this answer, with nothing that may already
     show the answer elsewhere (a timed-out send that may have landed, a split whose id is only the
@@ -70,7 +82,7 @@ def owns_reconcilable_preview(consumer: Any, chat_id: str = "", content: Optiona
         return False
     if content is None:
         return True
-    clean = getattr(consumer, "_clean_for_display", None)
+    clean = getattr(consumer, "_settled_clean", None)
     return _edit_carries_whole(consumer.adapter, chat_id, clean(content) if callable(clean) else content)
 
 

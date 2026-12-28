@@ -9,6 +9,8 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from typing import Callable
@@ -17,7 +19,7 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from hermes_cli.kanban_db import Event
+    from hermes_cli.kanban_db import Event, Run, Task
 
 # The three plain modes are the only STORED modes.
 from hermes_cli.kanban_constants import BOOMERANG_REQUEST_MODES, NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
@@ -739,6 +741,32 @@ def add_notify_sub(
     return outcome
 
 
+def subscribe_chat(task_id: str, board: Optional[str], fields: Mapping[str, Any]) -> bool:
+    """Subscribe the chat named by ``fields`` (``add_notify_sub`` keywords) to a card just created from that chat.
+    Asked of the board's home when the board is away (``kanban_coordinator.READERS``)."""
+    from hermes_cli import kanban_coordinator as kco
+    if kco.away() is not None:
+        return bool(kco.at_home("subscribe", task_id=task_id, board=board, fields=dict(fields)))
+    if board:
+        conn = _kbc.connect(board=board)
+    else:
+        # The CLI may have derived the board (--parent/--continues/--workspace-of, or a
+        # --board after the verb); the card itself says where it landed (Prism 35e770f2b096).
+        from hermes_cli import kanban_db_board_registry as _kbr
+        # locate() returns a pin raw; expand ~ as kanban_db_path() does (Prism ab54f29e6449).
+        conn = _kbc.connect(db_path=Path(_kbr.locate(task_id)[1]).expanduser())
+    try:
+        mine = (fields["platform"], fields["chat_id"], fields.get("thread_id") or "")
+        if any((sub["platform"], sub["chat_id"], sub["thread_id"] or "") == mine for sub in list_notify_subs(conn, task_id)):
+            # An idempotent create can run this path again. Keep the existing row's explicit
+            # delivery policy instead of overwriting it with the automatic notify+wake default.
+            return True
+        add_notify_sub(conn, task_id=task_id, **fields)
+        return True
+    finally:
+        conn.close()
+
+
 def dedupe_notify_subs(conn: sqlite3.Connection, *, apply: bool = False) -> list[dict]:
     """Cards holding more than one notify subscription per platform.
 
@@ -916,8 +944,9 @@ def remove_notify_sub(
 def retarget_notify_subs(
     conn: sqlite3.Connection, *, platform: str, from_chat_ids: Iterable[str], to_chat_id: str,
 ) -> int:
-    """Re-key subscriptions bound to any of ``from_chat_ids`` onto ``to_chat_id`` (cursor kept), returning
-    how many moved. A row whose new key already exists is dropped: the owner's own subscription wins."""
+    """Re-key subscriptions bound to any of ``from_chat_ids`` onto ``to_chat_id`` (cursor and open claim kept: a batch
+    nobody delivered goes to the new chat), returning how many moved. A row whose new key already exists is dropped:
+    the owner's own subscription wins."""
     ids = sorted({c for c in from_chat_ids if c and c != to_chat_id})
     if not ids:
         return 0
@@ -999,19 +1028,111 @@ def unseen_events_for_sub(
     cursor = _notify_cursor(conn, task_id, platform, chat_id, thread_id)
     if cursor is None:
         return 0, []
-    kind_list = list(kinds) if kinds else None
-    q = (
-        "SELECT * FROM task_events WHERE task_id = ? AND id > ? "
-        + ("AND kind IN (" + ",".join("?" * len(kind_list)) + ") " if kind_list else "")
-        + "ORDER BY id ASC"
-    )
-    params: list[Any] = [task_id, cursor]
+    out = _events_between(conn, task_id, cursor, None, kinds)
+    return max([cursor, *(ev.id for ev in out)]), out
+
+
+def _events_between(conn: sqlite3.Connection, task_id: str, after: int, upto: Optional[int],
+                    kinds: Optional[Iterable[str]]) -> list[Event]:
+    """The card's events with ``after < id <= upto`` (``upto`` None: to the end) of ``kinds`` (None: all)."""
+    kind_list = list(kinds) if kinds else []
+    q = "SELECT * FROM task_events WHERE task_id = ? AND id > ? "
+    params: list[Any] = [task_id, after]
+    if upto is not None:
+        q += "AND id <= ? "
+        params.append(upto)
     if kind_list:
-        params.extend(kind_list)
-    rows = conn.execute(q, params).fetchall()
-    out = [_kb.Event.from_row(r) for r in rows]
-    max_id = max([cursor, *(int(r["id"]) for r in rows)])
-    return max_id, out
+        q += "AND kind IN (" + ",".join("?" * len(kind_list)) + ") "
+    return [_kb.Event.from_row(r) for r in conn.execute(q + "ORDER BY id ASC", (*params, *kind_list)).fetchall()]
+
+
+@dataclass(frozen=True)
+class WakeCard:
+    """What decides a wake that waited, as the board has it now (:func:`read_wake_card`)."""
+
+    task: Optional[Task]      # None: the card was deleted
+    events: list[Event]
+    run: Optional[Run]        # the run the wake's own event names
+    subs: list[dict]
+    waker: Optional[dict]
+
+
+def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) -> WakeCard:
+    """The card of the wake on ``event_id``, on a read-only open of ``board``. Raises when it cannot be read."""
+    with closing(_kb.connect_readonly(board=board)) as conn:
+        conn.row_factory = sqlite3.Row
+        # Events first: whatever changes after this read has a newer event than all of these.
+        events = _kb.list_events(conn, task_id)
+        run_id = next((e.run_id for e in events if e.id == event_id), None)
+        return WakeCard(task=_kb.get_task(conn, task_id), events=events,
+                        run=_kb.get_run(conn, run_id) if run_id is not None else None,
+                        subs=list_notify_subs(conn, task_id), waker=card_waker(conn, task_id))
+
+
+def board_events_after(cursor: Optional[int], *, board: Optional[str] = None,
+                       conn: Optional[sqlite3.Connection] = None) -> list:
+    """``[new cursor, events]`` of a board's ``task_events`` with ``id > cursor``, at most 200, payloads decoded
+    (``cursor`` None: the current tail and no events). Read on ``conn``, else on a read-only open of ``board``."""
+    if conn is None:
+        with _kbc.connect_closing(board=board, readonly=True) as opened:
+            return board_events_after(cursor, board=board, conn=opened)
+    if cursor is None:
+        tail = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM task_events", ()).fetchall()
+        return [int(tail[0]["m"]) if tail else 0, []]
+    rows = conn.execute("SELECT id, task_id, run_id, kind, payload, created_at FROM task_events WHERE id > ? "
+                        "ORDER BY id ASC LIMIT 200", (cursor,)).fetchall()
+    events = []
+    for r in rows:
+        try:
+            payload = json.loads(r["payload"]) if r["payload"] else None
+        except ValueError:
+            payload = None
+        events.append({**dict(r), "payload": payload})
+    return [rows[-1]["id"] if rows else cursor, events]
+
+
+@dataclass(frozen=True)
+class OpenClaim:
+    """``kanban_notify_subs.open_claim``: the batch a claimant took and has not settled. It is written with the cursor
+    move, and gone with the advance or the rewind that ends the batch, so a claimant killed in between leaves it.
+    Its text is unique (``no`` counts the claimant's claims): whoever holds it can tell its own claim from any other."""
+
+    old_cursor: int
+    new_cursor: int
+    at: int
+    no: int
+    tries: int      # how many gateways have claimed this batch, this one included
+    claimant: str
+
+    def __str__(self) -> str:
+        return f"{self.old_cursor}:{self.new_cursor}:{self.at}:{self.no}:{self.tries}:{self.claimant}"
+
+    @classmethod
+    def parse(cls, raw: Optional[str]) -> Optional[OpenClaim]:
+        try:
+            old, new, at, no, tries, claimant = str(raw or "").split(":", 5)
+            return cls(int(old), int(new), int(at), int(no), int(tries), claimant)
+        except ValueError:
+            return None
+
+
+def _swap_claim(conn: sqlite3.Connection, key: tuple, *, held: Optional[str], claim: Optional[str], cursor: int,
+                at: Optional[int] = None) -> bool:
+    """The one writer of ``open_claim``, always with the cursor: ``held``, the exact claim the caller read or made
+    (None: the row had none), becomes ``claim``. False, one log line and nothing written when the row has another claim
+    by now, is gone, or (``at``) its cursor is somewhere else."""
+    done = conn.execute(
+        "UPDATE kanban_notify_subs SET last_event_id = ?, open_claim = ? " + _SUB_KEY_WHERE
+        + " AND open_claim IS ? AND last_event_id = COALESCE(?, last_event_id)",
+        (int(cursor), claim, *key, held, at)).rowcount > 0
+    if not done:
+        _claim_lost(key, held)
+    return done
+
+
+def _claim_lost(key: tuple, held: Optional[str]) -> None:
+    _kb._log.info("kanban notify: claim %s of %s on %s is not the stored one any more; nothing changed",
+                  held, key[0], key[1])
 
 
 def claim_unseen_events_for_sub(
@@ -1022,6 +1143,8 @@ def claim_unseen_events_for_sub(
     chat_id: str,
     thread_id: Optional[str] = None,
     kinds: Optional[Iterable[str]] = None,
+    stamp: Optional[str] = None,
+    take_over: Optional[str] = None,
 ) -> tuple[int, int, list[Event]]:
     """Atomically claim unseen events for one subscription.
 
@@ -1031,27 +1154,61 @@ def claim_unseen_events_for_sub(
     writer lock and only the first claims a given event range. Callers send the
     events, then leave the cursor or call :func:`rewind_notify_cursor` on
     delivery failure.
+
+    ``stamp`` (an :class:`OpenClaim`'s text after its two cursors): the claim :func:`claim_text` is recorded with the
+    cursor move, until the caller advances or rewinds with it. While a row has a claim nothing of it is claimed: a
+    second claim would erase the only record of the first batch. ``take_over`` is the ``open_claim`` the caller read
+    and may take. Its batch is claimed again as it was, without anything newer: ``stamp`` counts the tries of these
+    events. A claim the cursor has left (older code went past it) is cleared, and what is new is claimed.
     """
+    key = _sub_key(task_id, platform, chat_id, thread_id)
     with _kb.write_txn(conn):
-        old_cursor = _notify_cursor(conn, task_id, platform, chat_id, thread_id)
-        if old_cursor is None:
+        row = conn.execute("SELECT last_event_id, open_claim FROM kanban_notify_subs " + _SUB_KEY_WHERE, key).fetchone()
+        if row is None:
             return 0, 0, []
-        new_cursor, events = unseen_events_for_sub(
-            conn, task_id=task_id, platform=platform, chat_id=chat_id,
-            thread_id=thread_id, kinds=kinds,
-        )
-        if not events:
-            return old_cursor, old_cursor, []
-        _cas_cursor(conn, _sub_key(task_id, platform, chat_id, thread_id), new_cursor, old_cursor)
-        return old_cursor, new_cursor, events
+        cursor = int(row["last_event_id"])
+        if row["open_claim"] != take_over:
+            _claim_lost(key, take_over)
+            return cursor, cursor, []
+        left = OpenClaim.parse(take_over)
+        if left is not None and left.new_cursor == cursor:
+            old_cursor, new_cursor = left.old_cursor, cursor
+            events = _events_between(conn, task_id, old_cursor, new_cursor, kinds)
+        else:
+            old_cursor, events = cursor, _events_between(conn, task_id, cursor, None, kinds)
+            new_cursor = events[-1].id if events else cursor
+        claim = claim_text(old_cursor, new_cursor, stamp) if events else None
+        if events or take_over is not None:
+            _swap_claim(conn, key, held=take_over, claim=claim, cursor=new_cursor)
+        return (old_cursor, new_cursor, events) if events else (cursor, cursor, [])
 
 
-def _cas_cursor(conn: sqlite3.Connection, key: tuple, new_cursor: int, expected: int) -> sqlite3.Cursor:
-    """Move ``last_event_id`` only if it still equals ``expected``."""
-    return conn.execute(
-        "UPDATE kanban_notify_subs SET last_event_id = ? " + _SUB_KEY_WHERE + " AND last_event_id = ?",
-        (int(new_cursor), *key, int(expected)),
-    )
+def claim_text(old_cursor: int, new_cursor: int, stamp: Optional[str]) -> Optional[str]:
+    """The ``open_claim`` that ``claim_unseen_events_for_sub`` recorded for ``stamp`` with these cursors."""
+    return f"{old_cursor}:{new_cursor}:{stamp}" if stamp else None
+
+
+def give_up_claim(
+    conn: sqlite3.Connection, *, task_id: str, platform: str, chat_id: str, thread_id: Optional[str] = None,
+    claim: str, kinds: Iterable[str],
+) -> None:
+    """End the batch of ``claim`` as failed: the cursor stays behind it and a comment on the card names its events, in
+    one write. Nothing when the row has another claim by now."""
+    left = OpenClaim.parse(claim)
+    if left is None:
+        return
+    with _kb.write_txn(conn):
+        if not _swap_claim(conn, _sub_key(task_id, platform, chat_id, thread_id), held=claim, claim=None,
+                           cursor=left.new_cursor, at=left.new_cursor):
+            return
+        named = ", ".join(f"{ev.id} ({ev.kind})" for ev in
+                          _events_between(conn, task_id, left.old_cursor, left.new_cursor, kinds))
+        _kb.add_comment(
+            conn, task_id, "kanban-notifier",
+            f"Notification given up: {left.tries} gateway processes ended while they delivered this card's events "
+            f"{named} to {platform}:{chat_id}. "
+            "The line may have posted up to that many times; no wake is owed from here for these events. "
+            "Later events are delivered as usual.")
 
 
 def advance_notify_cursor(
@@ -1062,12 +1219,14 @@ def advance_notify_cursor(
     chat_id: str,
     thread_id: Optional[str] = None,
     new_cursor: int,
-) -> None:
+    claim: Optional[str] = None,
+) -> bool:
+    """End a delivered batch: its ``claim`` goes, the cursor is behind it and never moves back. False when ``claim``
+    (None: no claim) is not what the row has: another gateway took the batch over, or the row moved to another chat."""
     with _kb.write_txn(conn):
-        conn.execute(
-            "UPDATE kanban_notify_subs SET last_event_id = ? " + _SUB_KEY_WHERE,
-            (int(new_cursor), *_sub_key(task_id, platform, chat_id, thread_id)),
-        )
+        cursor = _notify_cursor(conn, task_id, platform, chat_id, thread_id)
+        return _swap_claim(conn, _sub_key(task_id, platform, chat_id, thread_id), held=claim, claim=None,
+                           cursor=max(int(new_cursor), cursor or 0))
 
 
 def record_notify_ping(
@@ -1092,13 +1251,14 @@ def rewind_notify_cursor(
     thread_id: Optional[str] = None,
     claimed_cursor: int,
     old_cursor: int,
+    claim: Optional[str] = None,
 ) -> bool:
     """Undo a claim when delivery fails. The CAS guard only rewinds if no later
-    notifier advanced the row, so retries never clobber newer progress.
+    notifier advanced the row or took over ``claim``, so retries never clobber newer progress.
     """
     with _kb.write_txn(conn):
-        cur = _cas_cursor(conn, _sub_key(task_id, platform, chat_id, thread_id), old_cursor, claimed_cursor)
-    return cur.rowcount > 0
+        return _swap_claim(conn, _sub_key(task_id, platform, chat_id, thread_id), held=claim, claim=None,
+                           cursor=old_cursor, at=claimed_cursor)
 
 def rehome_card(
     conn: sqlite3.Connection, task_id: str, sid: str, row: Optional[Mapping[str, Any]],

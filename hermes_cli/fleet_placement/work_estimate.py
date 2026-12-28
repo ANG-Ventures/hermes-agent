@@ -24,7 +24,8 @@ outlier run never is, Prism 351931a4ea67); never reduced to fit a host. Oversize
 admission with a typed resource-fit reason; rows age out by TIME (CLASS_USAGE_WINDOW_S, the
 read_history cut; constraint 3), never by count alone. Too few rows there: the class across the fleet; too few
 anywhere: the seed (the consumer's declared number is only a cold-start prior). Never below FLOOR (a class that
-measures ~0 still reserves something). One exception (t_c882e071): a ``worker-heavy:<tool>`` class with fewer than
+measures ~0 still reserves something) or its CLASS_FLOOR.
+One exception (t_c882e071): a ``worker-heavy:<tool>`` class with fewer than
 MIN_ROWS runs books its smallest measured run, or nothing when it has none: no seed, no floor.
 
 The table: footprint_table() is that same estimate for every (class, host) the ledger holds, the ONE measured
@@ -42,6 +43,7 @@ import argparse
 import dataclasses
 import json
 import math
+import statistics
 import sys
 import threading
 from pathlib import Path
@@ -58,6 +60,13 @@ WINDOW = 50                  # over its last N runs on that host (doctrine rule 
 MIN_ROWS = 10                # nearest-rank p90 must not equal one isolated maximum during cold start
 HOST_ROWS_FACTOR = 2         # a pooled sub-class's host p90 needs 2 x MIN_ROWS host rows (p90 of 20 = 3rd largest)
 FLOOR = {"cpus": 0.1, "ram_gb": 0.25, "gpu_mib": 0.0}   # never below (a measured ~0 still reserves something)
+# t_90b2f139: a kanban worker's floor. Its agent loop runs on its pool host since 2026-12-24 and holds about 0.7 GB before
+# it has done anything; 74 loops sampled there on 12-27 peaked at 1.1 GB (median), 40 of them at 1 GB or more, page cache
+# left out. The rows from before hold only what the loop's commands used, so without this they book a class of light
+# cards below the loop itself.
+# t_b29562f3: the weekly secret scan (scripts/secret-sweep.py FOOTPRINT) took 17 GB on one repo; a run of small repos
+# must not teach the class a smaller number.
+CLASS_FLOOR = {"kanban-worker-llm-wait": {"ram_gb": 1.0}, "secret-sweep": {"ram_gb": 24.0}}
 SMALLEST_RUN_CONSUMER = "worker-heavy"                   # below MIN_ROWS: its smallest measured run, never a guess
 CLASS_USAGE_REL = Path("var") / "placement" / "class-usage.jsonl"
 CLASS_USAGE_WINDOW_S = 14 * 86400.0
@@ -134,6 +143,11 @@ def seed_of(fp) -> Estimate:
     get = (lambda k: fp.get(k)) if isinstance(fp, Mapping) else (lambda k: getattr(fp, k, None))
     return Estimate(cpus=float(get("threads") or 0.0), ram_gb=float(get("ram_gb") or 0.0),
                     gpu_mib=float(get("gpu_mb") or 0.0), source="seed")
+
+
+def floor_of(klass: str, ax: str) -> float:
+    """The least any estimate of ``klass`` books on ``ax``."""
+    return max(FLOOR[ax], CLASS_FLOOR.get(klass.split(":", 1)[0], {}).get(ax, 0.0))
 
 
 def _pctl(xs: Sequence[float], p: float) -> float:
@@ -278,11 +292,22 @@ def _estimate(klass, host, history, seed, *, p, window, min_rows):
         least = min(runs, key=lambda r: (r["ram_gb"], r["cpus"]), default=dict.fromkeys(AXES, 0.0))
         return Estimate(**least, source=f"min:{klass}@fleet n={len(runs)}"), []
     if source == "seed":
-        return (dataclasses.replace(seed, cpus=max(FLOOR["cpus"], seed.cpus), ram_gb=max(FLOOR["ram_gb"], seed.ram_gb),
-                                    gpu_mib=max(FLOOR["gpu_mib"], seed.gpu_mib), source="seed"), list(AXES))
+        return (dataclasses.replace(seed, **{ax: max(floor_of(klass, ax), getattr(seed, ax)) for ax in AXES},
+                                    source="seed"), list(AXES))
     seeded = [ax for ax in AXES if v[ax] is None]
-    return Estimate(**{ax: max(FLOOR[ax], v[ax] if v[ax] is not None else getattr(seed, ax)) for ax in AXES},
+    return Estimate(**{ax: max(floor_of(klass, ax), v[ax] if v[ax] is not None else getattr(seed, ax)) for ax in AXES},
                     cpu_s=v["cpu_s"], wall_s=v["wall_s"], source=source), seeded
+
+
+def ram_spread(klass: str, host: str, history: Iterable[Mapping]) -> Optional[tuple]:
+    """(average, standard deviation, runs) of ram_gb over the runs estimate() reads for ``klass`` on ``host``: its last
+    WINDOW there, the fleet's when the host has fewer than MIN_ROWS; None when both do (t_41191d93)."""
+    rows, by_host = _class_rows(history, klass)
+    for pick in (by_host.get(host, []), rows):
+        xs = [float(r["ram_gb"]) for r in pick[-WINDOW:] if _num(r.get("ram_gb")) and r["ram_gb"] >= 0]
+        if len(xs) >= MIN_ROWS:
+            return statistics.fmean(xs), statistics.stdev(xs), len(xs)
+    return None
 
 
 def table_seed_for(table):
@@ -343,7 +368,7 @@ def resolve_footprint(rows: Iterable[Mapping], klass: str, seed: Estimate) -> Es
     Rows with seed-backed CPU/RAM are not transferable to a new subclass: that
     subclass may have its own declared seed. Missing axes keep the caller seed.
     """
-    seed = dataclasses.replace(seed, **{ax: max(FLOOR[ax], getattr(seed, ax)) for ax in AXES})
+    seed = dataclasses.replace(seed, **{ax: max(floor_of(klass, ax), getattr(seed, ax)) for ax in AXES})
     by_class = {row.get("class"): row for row in rows}
     base = klass.split(":", 1)[0]
     for key in dict.fromkeys((klass, base)):
@@ -419,7 +444,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                          sort_keys=True))
         return 0
     print(f"{klass}  (consumer {consumer}; seed {seed.cpus:g} cpu / {seed.ram_gb:g} GB from config/fleet-hosts.json;"
-          f" p{int(P * 100)} of last {WINDOW}, >= {MIN_ROWS} rows, floor {FLOOR['cpus']:g} cpu / {FLOOR['ram_gb']:g} GB)")
+          f" p{int(P * 100)} of last {WINDOW}, >= {MIN_ROWS} rows, floor {floor_of(klass, 'cpus'):g} cpu / {floor_of(klass, 'ram_gb'):g} GB)")
     for r in out:
         extra = "".join(f"  {k} {r[k]:g}" for k in ("cpu_s", "wall_s") if r[k] is not None)
         print(f"  {r['host']:<16} {r['cpus']:>6g} cpu  {r['ram_gb']:>6g} GB{extra}  [{r['source']}]")

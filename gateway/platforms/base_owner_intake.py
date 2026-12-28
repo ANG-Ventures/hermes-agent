@@ -27,9 +27,10 @@ class OwnerIntakeMixin:
         """Run ``read(*args)``, the adapter's own look at raw input. Never raises: a failure counts as a gap."""
         owner_reach.read_input(read, *args)
 
-    def note_inbound(self, user_id: Any, kind: str) -> None:
-        """Call where all input of the platform passes, before any filter, merge or queue. Never raises."""
-        owner_reach.saw(self, user_id, kind)
+    def note_inbound(self, user_id: Any, kind: str, idle: float = 0.0) -> None:
+        """Call where all input of the platform passes, before any filter, merge or queue. ``idle``: how many seconds
+        ago it was, for input that the platform repeats at a connect. Never raises."""
+        owner_reach.saw(self, user_id, kind, idle)
 
     def note_intake_gap(self, why: str) -> None:
         """Events may be lost, or one came without saying who sent it. Never raises."""

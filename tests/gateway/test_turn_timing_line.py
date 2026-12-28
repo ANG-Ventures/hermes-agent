@@ -10,13 +10,13 @@ import logging
 import os
 import re
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from types import SimpleNamespace
 
-from agent.stream_diag import TURN_TRACE, TurnTrace, park_turn_trace
+from agent.stream_diag import TURN_TRACE, TurnTrace, park_turn_trace, turn_trace_compaction
 from gateway.config import Platform, StreamingConfig
 from gateway.session import SessionSource
 from gateway.session_local import LocalSessionAdapter
@@ -89,3 +89,20 @@ async def test_an_admission_ending_early_leaves_no_trace_in_the_drain_task(monke
         assert TURN_TRACE.get() is outer
     finally:
         TURN_TRACE.reset(token)
+
+
+def test_turn_start_compaction_is_timed_apart_from_the_prompt_build():
+    """The summariser's model call was counted as prompt build, so a 58 s compaction read as a slow prompt."""
+    trace = TurnTrace(session_id="sid", t0=0.0)
+    trace.marks.update(prompt_start=1.0, prompt_built=61.0)
+    token = TURN_TRACE.set(trace)
+    try:
+        assert " prompt_build_ms=60000" in trace.line() and "compaction_ms" not in trace.line()
+        with patch("agent.stream_diag.time.monotonic", side_effect=[2.0, 42.0, 43.0, 61.0]):
+            with turn_trace_compaction():
+                pass
+            with pytest.raises(RuntimeError), turn_trace_compaction():      # a pass that fails took the time too
+                raise RuntimeError
+    finally:
+        TURN_TRACE.reset(token)
+    assert " prompt_build_ms=2000" in trace.line() and " compaction_ms=58000" in trace.line()

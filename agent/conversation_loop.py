@@ -33,6 +33,7 @@ from agent.prompt_caching import (
 )
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
 from agent.runtime_cwd import resolve_agent_cwd
+from agent.session_persistence import turn_row_origin, turn_row_scope
 from agent.surface_switch import (
     identity_line_value, note_inert_pinned_tools, rewrite_identity_line, runtime_host_value,
     stage_surface_switch_note,
@@ -203,7 +204,7 @@ def _restore_user_after_reference_handoff(
     last = messages[-1] if messages else None
     if isinstance(last, dict) and last.get("role") == "user" and last.get("content") == user_message:
         return False
-    append_message(messages, {"role": "user", "content": user_message})
+    append_message(messages, {"role": "user", "content": user_message, **turn_row_origin(user_message)})
     return True
 
 
@@ -219,8 +220,7 @@ def _should_skip_model_call_for_reference_handoff(
     )
 
 
-# Fallback final_response for the sole-handoff skip (#80622); finalize_turn appends it as a
-# fresh assistant row, so it must not replay the last assistant text.
+# Fallback final_response for the sole-handoff skip (#80622).
 # Deliberately NOT a replay of the last assistant text: finalize_turn's non-assistant-tail chokepoint
 # (#43849) appends final_response as a fresh assistant row, so recovering the previous turn's prose here
 # would duplicate it in the durable transcript AND re-deliver it to the user as if it were this turn's
@@ -229,7 +229,6 @@ _HANDOFF_SKIP_FINAL_RESPONSE = (
     "Context was compacted. The previous response is complete — awaiting your next message."
 )
 
-# Terminal final_response when compression timed out while the request was still oversized (#98722).
 # Terminal final_response for a turn ended because context compression hit its host progress-aware timeout
 # while the request was still oversized (#98722, salvaged from #98741). Sending the unchanged request would
 # only bounce off the provider's overflow error and re-enter compression in the same turn.
@@ -397,7 +396,7 @@ def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text
         # as assistant text the model echoes it (#81841).
         append_message(messages, {"role": "assistant", "content": visible} if visible else hidden_interrupt_placeholder_row())
     # Transcript shows the user's own words; the provider replays the scaffolded form.
-    row = {"role": "user", "content": text, "api_content": correction}
+    row = {"role": "user", "content": text, "api_content": correction, "origin": "steer"}
     from agent.interrupt_control import stage_redirect_row
     from agent.voice_turn_route import flag_spoken_redirect
     staged_row = flag_spoken_redirect(agent, row)
@@ -1441,7 +1440,7 @@ def _redecorate_prompt_cache_for_provider(
             cache_ttl=effective_cache_ttl(agent._cache_ttl, provider=agent.provider, model=agent.model,
                                           base_url=getattr(agent, "base_url", "") or "",
                                           auto=getattr(agent, "_cache_ttl_auto", False)),
-            native_anthropic=agent._use_native_cache_layout,
+            native_anthropic=agent._use_native_cache_layout, anchor=agent._fork_cut_row,
             static_system_prefix=static if isinstance(static, str) else None,
             session_system_prompt=session_tail_split_prompt(agent),
             direct_native_tool_cache=getattr(
@@ -2542,7 +2541,7 @@ def _run_conversation_turn(
     # for on_turn_complete() stays None on turns that never reach a response.
     agent._delivered_interim_texts = set()
     agent._incremental_persistence_failed = False
-    agent._last_persistence_error_cause = None
+    agent._last_persistence_error_cause = agent._last_lock_wait = None
     agent._compression_adoption_failed = False
     agent._ephemeral_reasoning_off = False
     agent._auth_pool_refresh_counts = {}
@@ -2685,7 +2684,7 @@ def run_conversation(
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
     try:   # t_b83a6cf7: the export is the anchor's last reader; the anchor never outlives the turn, raised or not
-        with native_turn_images(user_message), observe_turn_completion(agent) as observation, turn_token_scope():
+        with native_turn_images(user_message), observe_turn_completion(agent) as observation, turn_token_scope(), turn_row_scope(agent):
             try:
                 result = _run_conversation_turn(
                     agent,

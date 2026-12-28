@@ -41,6 +41,7 @@ from gateway.config import Platform, PlatformConfig, StreamingConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.session import SessionSource
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+from gateway.stream_consumer_directives import SettledMediaPaths
 
 
 STREAMED_PREFIX = "Deploy summary: 713 items published (578 as of 08-26"
@@ -75,6 +76,7 @@ def _make_consumer(adapter=None, **overrides):
     consumer._initial_reply_to_id = None
     consumer.metadata = None
     consumer._already_sent = True
+    consumer._media_paths = SettledMediaPaths()
     for key, value in overrides.items():
         setattr(consumer, key, value)
     return consumer

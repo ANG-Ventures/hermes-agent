@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 
+from agent.subagents.auth_lock_retry import with_auth_lock_retry
 from tools.async_delegation_store import _carries_credential, persistable_fallback_chain
 
 _ROUTING_FILTERS = frozenset({"providers_allowed", "providers_ignored", "providers_order", "provider_sort",
@@ -77,6 +78,19 @@ def persist_route(agent):
     return route
 
 
+def unrouted_refusal(durable_spec):
+    """Why a unit cannot run in its own process, or None: a task's lane had no address when its child was built.
+
+    A provider plugin answers ``http://127.0.0.1:1/unrouted-<lane>`` for such a lane. The unit's process resolves the
+    lane itself, and :func:`recover_route_parent` refuses any other address than the recorded one."""
+    for task in durable_spec["source"]["tasks"]:
+        route = task.get("parent_route") or {}
+        if str(route.get("base_url") or "").startswith("http://127.0.0.1:1/unrouted-"):
+            return (f"provider {route.get('provider')} has no address in this process right now, so the subagent could "
+                    "not start; use another provider, or retry when the lane is back")
+    return None
+
+
 def recover_route_parent(parent, route, *, credential_ref=None, delegation_cfg=None):
     from agent.route_snapshot import snapshot_parent
     from gateway.run import _resolve_runtime_agent_kwargs_for_provider
@@ -93,11 +107,14 @@ def recover_route_parent(parent, route, *, credential_ref=None, delegation_cfg=N
         if (not isinstance(endpoint, str) or not route.get("base_url")
                 or endpoint.rstrip("/") != route["base_url"].rstrip("/")):
             raise ValueError("boomerang routing-unavailable: selected endpoint credentials could not be resolved")
-        runtime = _resolve_delegation_credentials({**cfg, "model": route["model"]}, parent)
+        runtime = with_auth_lock_retry(
+            lambda: _resolve_delegation_credentials({**cfg, "model": route["model"]}, parent), parent=parent)
         # The current config owns this key only for its configured endpoint. Do not
         # borrow an arbitrary provider key, even when that provider has the same URL.
     else:
-        runtime = _resolve_runtime_agent_kwargs_for_provider(route["provider"], target_model=route["model"])
+        runtime = with_auth_lock_retry(
+            lambda: _resolve_runtime_agent_kwargs_for_provider(route["provider"], target_model=route["model"]),
+            parent=parent)
     if not runtime.get("api_key") or not runtime.get("base_url"):
         raise ValueError("boomerang routing-unavailable: credentials could not be resolved")
     if route.get("base_url") and route["base_url"].rstrip("/") != runtime["base_url"].rstrip("/"):

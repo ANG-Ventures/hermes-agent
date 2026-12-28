@@ -37,7 +37,7 @@ AGENT_WORDS = frozenset({"chat", "delegation-unit", "cron.scheduler", "tools.del
 ARGV_HELPERS = frozenset({"_resolve_hermes_argv"})
 SUBPROCESS_FUNCS = frozenset({"run", "call", "check_call", "check_output"})
 SPAWN_FUNCS = frozenset({"Popen", "create_subprocess_exec", "create_subprocess_shell", "posix_spawn"})
-READERS = frozenset({"state", "wait_reason", "start_wait", "load_hold"})
+READERS = frozenset({"state", "wait_reason", "cron_wait", "load_hold"})
 
 Key = Tuple[str, str, str]   # (kind, repo-relative file, enclosing function)
 
@@ -192,7 +192,7 @@ def check(root: Path, sites: Dict[Key, Union[Gated, Exempt]]) -> List[str]:
     for file, func in sorted(gates):
         if not asks_the_switch(root, file, func):
             out.append(f"{file}:{func}: named as a gate in SITES but does not call studio_agent_pause ("
-                       "state, wait_reason, start_wait or load_hold).")
+                       "state, wait_reason, cron_wait or load_hold).")
     return out
 
 

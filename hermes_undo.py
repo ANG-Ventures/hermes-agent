@@ -17,7 +17,6 @@ from dataclasses import dataclass, field
 import logging
 import re
 from typing import Any, Dict, List, Optional
-from hermes_state import SessionDB
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +84,8 @@ def _get_db() -> Any:
     """Process default, for single-store surfaces. A caller serving several stores passes ``db=``."""
     global _session_db
     if _session_db is None:
-        _session_db = SessionDB()
+        from persistence_assembly import open_persistence, profile_scope
+        _session_db = PersistenceUndoStore(open_persistence(profile_scope()))
     return _session_db
 
 

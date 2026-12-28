@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from collections.abc import Sequence
 from typing import Any, Dict, List, Optional
 
 from .dag import SummaryNode
@@ -32,6 +33,12 @@ _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
 
 
 class CompactionMixin:
+    def _emit_row(self, row: Dict[str, Any], kind: str, node_ids: Sequence[int] = ()) -> Dict[str, Any]:
+        """``ReconcileMixin._emit_row``, which records the kind; a user row also says so to the host (``origin``)."""
+        if row.get("role") == "user":
+            row["origin"] = "summary" if kind == "summary" else "context_note"
+        return super()._emit_row(row, kind, node_ids)  # ty: ignore[unresolved-attribute]
+
     def _maybe_reclassify_late_auxiliary_before_compaction_write(self) -> None:
         maybe_reclassify = getattr(
             self,

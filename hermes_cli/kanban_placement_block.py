@@ -113,7 +113,7 @@ def classify(*, kind: Optional[str], reason: str, placed_host: Optional[str], bo
     is :data:`OWNER_WAKE` (stays blocked, the owner session is woken with the reason) and a reason that asks for the
     Studio by pin is unroutable; neither ever reaches the Studio.
 
-    ``placed_host`` is the pool host of the blocked run's ``worker_placed`` event (None = local run).
+    ``placed_host`` is the pool host the blocked run's worker ran on (None = local run, or no worker started).
     ``host`` is ``studio`` or an enabled pool host id. ``clone`` (:data:`CLONE_CURE`): an unpinned
     scratch card that blocked only because a home-absolute repo path is absent on the pool host goes
     back in the queue with no pin and a comment telling the next run to clone (t_dde97120)."""
@@ -159,10 +159,10 @@ def classify(*, kind: Optional[str], reason: str, placed_host: Optional[str], bo
 
 
 def _latest_blocks(conn) -> list:
+    from hermes_cli.kanban_worker_pool import RUN_HOST_SQL
     return conn.execute(
         "SELECT t.id, t.body, t.status, t.assignee, t.workspace_kind, b.payload AS blk, b.run_id, b.created_at AS blocked_at, "
-        "(SELECT p.payload FROM task_events p WHERE p.run_id = b.run_id AND p.kind IN (?, ?) "
-        " ORDER BY p.id DESC LIMIT 1) AS placed, "
+        f"(SELECT NULLIF({RUN_HOST_SQL}, 'studio') FROM task_runs r WHERE r.id = b.run_id) AS placed, "
         "EXISTS(SELECT 1 FROM task_events r WHERE r.task_id = t.id AND r.kind IN (?, ?)) AS rerouted, "
         "EXISTS(SELECT 1 FROM task_events u WHERE u.task_id = t.id AND u.kind = ? AND u.id > b.id) AS noted, "
         "EXISTS(SELECT 1 FROM task_events w WHERE w.task_id = t.id AND w.kind = ? AND w.id > b.id) AS owner_woken, "
@@ -170,7 +170,7 @@ def _latest_blocks(conn) -> list:
         "FROM tasks t JOIN task_events b ON b.id = (SELECT MAX(e.id) FROM task_events e "
         " WHERE e.task_id = t.id AND e.kind IN ('blocked', 'block_loop_detected')) "
         "WHERE t.status IN ('blocked', 'triage') AND t.block_kind = 'capability'",
-        (*_pr.kind_names(_pr.WORKER_PLACED_EVENT), *_pr.kind_names(REROUTED_EVENT), UNROUTABLE_EVENT,
+        (*_pr.kind_names(REROUTED_EVENT), UNROUTABLE_EVENT,
          OWNER_WAKE_EVENT),
     ).fetchall()
 
@@ -297,7 +297,7 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
     strict = strict_enabled()
     for row in _latest_blocks(conn):
         blk = _json(row["blk"])
-        placed_host = _json(row["placed"]).get("host") if row["placed"] else None
+        placed_host = row["placed"]
         verdict = classify(kind=blk.get("kind"), reason=str(blk.get("reason") or ""), placed_host=placed_host,
                            body=row["body"], pool=pool, rerouted_before=bool(row["rerouted"]),
                            assignee=row["assignee"], workspace_kind=row["workspace_kind"],

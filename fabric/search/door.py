@@ -36,7 +36,7 @@ _PAGE = 500
 _PATIENCE_S = 5.0
 _READ_ONLY = "this is a read-only fallback copy of the central store: nothing is written here"
 #: Arguments of ``search`` handed to the store's ``search_messages`` as they came.
-_FILTERS = ("source_filter", "exclude_sources", "role_filter", "after_ts", "before_ts", "session_ids")
+_FILTERS = ("source_filter", "exclude_sources", "role_filter", "after_ts", "before_ts", "session_ids", "fields")
 _TAIL_ROWS = """
 SELECT t.tail_id, t.session_id, t.host, t.epoch, r.row, json_extract(s.export, '$.session.source'),
        json_extract(s.export, '$.session.user_id'), json_extract(s.export, '$.session.chat_id'),

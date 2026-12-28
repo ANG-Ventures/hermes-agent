@@ -631,7 +631,7 @@ Control actions run synchronously in-turn (never backgrounded), are scoped to th
 
 | `resume_mode` | Typical cause | What continuing needs |
 |---|---|---|
-| `AUTO_AT` | usage/rate limit with a reset time, transient provider errors | wait until `failure_resets_at` |
+| `AUTO_AT` | usage/rate limit with a reset time, transient provider errors; with `delegation.storage_retry: on`, a session database still busy after three retries in place | wait until `failure_resets_at`, or a few minutes when there is none |
 | `AUTO_ON_BOOT` | gateway shutdown, crash or hard kill | nothing; check git state and the last tool before re-running side effects |
 | `ON_FIX` | credits, auth, model access, account policy, request-shape errors | you fix the cause first |
 | `REPAIR_THEN_CONTINUE` | the conversation no longer fits, or an image/reasoning part is rejected | the transcript needs repairing first |
@@ -691,7 +691,11 @@ The dispatch response includes the paths as `live_transcripts`, and the files ar
 tail -f ~/.hermes/cache/delegation/live/deleg_ab12cd34/task-0.log
 ```
 
-Each line is timestamped and shows the child's assistant text, thinking snippets, tool calls (`-> tool_name({args})`), tool results, and a final status marker. A `manifest.json` in the same directory describes the batch (goals, task count, per-task status). The logs persist after completion — they are a compact operational record alongside the summary (long lines are truncated and credentials redacted; the child's stored session holds the full text) — and directories older than 7 days are pruned automatically on new dispatches. Because they live under `cache/delegation`, they are also readable from remote terminal backends (Docker/Modal/SSH).
+Each line is timestamped and shows the child's assistant text, thinking snippets, tool calls (`-> tool_name({args})`), tool results, and a final status marker. A `manifest.json` in the same directory describes the batch (goals, task count, per-task status).
+
+When a task ends, the manifest's `status` for it changes from `running` to its outcome, and `result` names a `task-<n>.result.md` in the same directory with the full answer (credentials redacted). Both are written before the result is delivered, so a parent whose turn is still running can read a finished subagent's answer there; `delegate_task(action='list')` names the location too. A subagent whose process crashed, was killed or failed before it started ends as `failed`, with the reason in `error`; one that was stopped before it could report ends as `cancelled`.
+
+The logs persist after completion — they are a compact operational record alongside the summary (long lines are truncated and credentials redacted; the child's stored session holds the full text) — and directories older than 7 days are pruned automatically on new dispatches. Because they live under `cache/delegation`, they are also readable from remote terminal backends (Docker/Modal/SSH).
 
 ## Depth Limit and Nested Orchestration
 
@@ -896,6 +900,7 @@ delegation:
   # resumable_ttl_hours: 48                 # How long a stopped child stays continuable after a restart, worktree kept
   # max_resumable: 32                       # Resumable children per profile whose worktree is kept (oldest unpinned first)
   # auto_resume: false                      # Opt-in: the gateway resumes limit/restart-stopped children itself (spends tokens unattended)
+  # storage_retry: off                      # on = run a child's turn again in place when the session database was busy
   # auto_resume_deadline_minutes: 360       # Give up (one failure to the parent) this long after a child's first stop
   model: "google/gemini-3-flash-preview"             # Optional provider/model override
   provider: "openrouter"                             # Optional built-in provider

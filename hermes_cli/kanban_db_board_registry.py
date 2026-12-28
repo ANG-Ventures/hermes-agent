@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -89,15 +90,89 @@ def board_db_layout(home: Optional[Path] = None) -> list[tuple[str, Path]]:
     return out
 
 
+def board_archived(slug: str, meta: dict) -> bool:
+    """THE reader of ``board.json``'s ``archived`` flag. Missing is not archived; anything but JSON ``true`` /
+    ``false`` refuses, because a hand-written ``"false"`` is truthy and would hide a live board."""
+    value = meta.get("archived", False)
+    if value is True or value is False:
+        return value
+    raise KanbanBoardUnreadable(
+        f"kanban: board {slug} is unreadable (its board.json has \"archived\": {json.dumps(value)[:80]}); "
+        f"set it to true or false.")
+
+
 def _board_archived(board_path: Path, slug: str) -> bool:
     _kb = _facade()
     if slug == _kb.DEFAULT_BOARD:
-        return False
+        return False   # it cannot be archived, so no reader acts on a flag there, good or bad
     try:
         meta = json.loads((board_path / "board.json").read_text(encoding="utf-8-sig"))
-        return bool(meta.get("archived"))
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError):
         return False
+    return isinstance(meta, dict) and board_archived(slug, meta)
+
+
+def refused_boards() -> list[dict]:
+    """The boards :func:`sweep_boards` leaves out for a bad ``archived`` flag. Nothing new starts on one, but its
+    workers still run on this host and its project still has an owner. Empty when the boards dir cannot be listed."""
+    _kb = _facade()
+    out: list[dict] = []
+    try:
+        layout = board_db_layout()
+    except OSError:
+        return out
+    for slug, path in layout:
+        try:
+            _board_archived(path.parent, slug)
+        except KanbanBoardUnreadable:
+            out.append(_kb.read_board_metadata(slug))
+    return out
+
+
+def lapsed_dead_claims(conn: sqlite3.Connection) -> frozenset[str]:
+    """Running cards whose claim ran out and whose worker is not alive on this host: what ``release_stale_claims``
+    would reclaim. No dispatcher tick reclaims on a refused board, so the host counts leave these out there, or a
+    dead worker would hold a slot until the flag is repaired. Reads only."""
+    from hermes_cli.kanban_terminal_pending import NOT_EXTENDED_LEASE_SQL
+
+    _kb = _facade()
+    rows = conn.execute(
+        "SELECT id, claim_lock, worker_pid FROM tasks WHERE status = 'running' AND claim_expires < ? "
+        f"AND {NOT_EXTENDED_LEASE_SQL}", (int(time.time()),)).fetchall()
+    return frozenset(
+        r["id"] for r in rows
+        if not ((r["claim_lock"] or "").startswith(_kb._host_prefix()) and r["worker_pid"]
+                and _kb._recorded_worker_alive(conn, r["id"], r["worker_pid"])))
+
+
+def searched_boards(keep: Optional[str] = None) -> tuple[list[tuple[str, Path]], int, list[Path]]:
+    """``(boards, archived, leftovers)``: the boards a search over every board reads, how many archived ones it
+    leaves out, and the leftover dirs it ignores. ``keep`` (the board a DB pin names) is never left out, but a bad
+    ``archived`` flag on it refuses like on any other.
+
+    * An archived board is not opened, whatever its DB looks like.
+    * A dir with a zero-byte ``kanban.db`` and NO ``board.json`` is a leftover (a bare ``sqlite3 <path>`` makes
+      one), not a lost board: ``list_boards`` and ``board_exists`` already say it is no board. It is ignored with
+      a warning. With a ``board.json`` that is not archived, a zero-byte DB is a lost DB and stays in, so the
+      search refuses.
+    """
+    from hermes_cli.kanban_db_boards import warn_phantom_board
+
+    _kb = _facade()
+    boards: list[tuple[str, Path]] = []
+    archived, leftovers = 0, []
+    for slug, path in board_db_layout():
+        is_archived = _board_archived(path.parent, slug)
+        if slug not in (_kb.DEFAULT_BOARD, keep):
+            if is_archived:
+                archived += 1
+                continue
+            if not (path.parent / "board.json").exists() and path.stat().st_size == 0:
+                warn_phantom_board(path.parent)
+                leftovers.append(path.parent)
+                continue
+        boards.append((slug, path))
+    return boards, archived, leftovers
 
 
 def pinned_board() -> Optional[str]:
@@ -214,18 +289,18 @@ def board_of_task(task_id: str) -> str:
     """The ONE board holding ``task_id``, probed read-only across every board on disk.
 
     Never guesses (S7 D3, GT6): zero hits -> :class:`KanbanCardNotFound`; two or more ->
-    :class:`KanbanCardAmbiguous` (archived hits marked); any unreadable board ->
-    :class:`KanbanBoardUnreadable` (fail closed: the card might be on it). A board dir with no
-    ``kanban.db`` holds no cards. Each probe is a ``mode=ro`` open (no init, no
-    migration, no mkdir) on the board's layout path.
+    :class:`KanbanCardAmbiguous`; any unreadable board -> :class:`KanbanBoardUnreadable` (fail
+    closed: the card might be on it). Archived boards and leftover dirs are not opened
+    (:func:`searched_boards`). A live board dir with no ``kanban.db`` holds no cards. Each probe
+    is a ``mode=ro`` open (no init, no migration, no mkdir) on the board's layout path.
     """
     _kb = _facade()
     tid = str(task_id or "").strip()
     if not tid:
         raise KanbanCardNotFound("kanban: a card id is required to derive its board.")
-    hits: list[tuple[str, bool]] = []
+    hits: list[str] = []
     with _kb.enumerating_boards():
-        boards = board_db_layout()
+        boards, archived, leftovers = searched_boards()
         for slug, path in boards:
             if not path.exists():
                 continue
@@ -244,13 +319,15 @@ def board_of_task(task_id: str) -> str:
             finally:
                 conn.close()
             if row is not None:
-                hits.append((slug, _board_archived(path.parent, slug)))
+                hits.append(slug)
     if not hits:
-        raise KanbanCardNotFound(f"kanban: {tid} is on no board (checked {len(boards)} boards).")
+        skipped = f"; skipped {archived} archived, pass --board <slug> to read one" if archived else ""
+        skipped += "".join(f"; ignored {d}: empty kanban.db, no board.json" for d in leftovers)
+        raise KanbanCardNotFound(
+            f"kanban: {tid} is on no board (checked {len(boards)} boards{skipped}).")
     if len(hits) > 1:
-        named = ", ".join(f"{s} (archived)" if arch else s for s, arch in hits)
-        raise KanbanCardAmbiguous(f"kanban: {tid} exists on {named}; pass --board <slug>.")
-    return hits[0][0]
+        raise KanbanCardAmbiguous(f"kanban: {tid} exists on {', '.join(hits)}; pass --board <slug>.")
+    return hits[0]
 
 
 def locate(task_id: str) -> tuple[str, str]:

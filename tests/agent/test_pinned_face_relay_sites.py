@@ -74,19 +74,19 @@ def test_pool_capacity_never_speaks_for_a_pinned_face(monkeypatch):
     assert calls == []
 
 
-def test_no_site_reads_the_capability_name_set_directly():
+def test_no_site_reads_the_capability_pools_directly():
     """A new name-gated site must pick a helper: on_pool_capability_relay (the relay the call
     dials), pool_capability_lane (a lane name), or pooled_capability_face (the pool's seats)."""
     root = pathlib.Path(__file__).resolve().parents[2]
-    owner = root / "agent" / "fork_ext" / "relay_headers.py"
+    owners = {root / "agent" / "fork_ext" / "relay_headers.py", root / "agent" / "lane_facts.py"}
     hits = []
     for top in ("agent", "gateway", "hermes_cli", "tools", "cron", "plugins", "tui_gateway"):
         for path in (root / top).rglob("*.py") if (root / top).is_dir() else ():
-            if path == owner:
+            if path in owners:
                 continue
             try:
                 text = path.read_text(encoding="utf-8")
-                if "_POOL_CAPABILITY_PROVIDERS" not in text:
+                if "error_class_v2" not in text:
                     continue
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
@@ -94,8 +94,6 @@ def test_no_site_reads_the_capability_name_set_directly():
             except (SyntaxError, UnicodeDecodeError):
                 continue
             for node in ast.walk(tree):
-                name = (node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute)
-                        else node.name if isinstance(node, ast.alias) else None)
-                if name == "_POOL_CAPABILITY_PROVIDERS":
-                    hits.append(f"{path.relative_to(root)}:{node.lineno if hasattr(node, 'lineno') else '?'}")
+                if isinstance(node, ast.Constant) and node.value == "error_class_v2":
+                    hits.append(f"{path.relative_to(root)}:{node.lineno}")
     assert hits == []

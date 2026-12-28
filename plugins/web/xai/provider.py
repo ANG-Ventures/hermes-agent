@@ -12,6 +12,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
+from agent.only_model_endpoint import require_model_endpoint
 from plugins.web._common import BaseWebSearchProvider, search_fail as _fail, search_ok, setup_schema, title_hit as _row
 from hermes_cli.auth_xai import has_xai_credentials, resolve_xai_http_credentials
 from hermes_cli.version_info import hermes_user_agent
@@ -136,6 +137,7 @@ class XAIWebSearchProvider(BaseWebSearchProvider):
                 logger.warning("xAI web search OAuth refresh after 401 failed: %s", refresh_exc)
                 return ""
 
+        require_model_endpoint(base_url, "search call")
         resp = None
         for attempt in range(2):
             try:

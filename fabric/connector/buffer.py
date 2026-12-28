@@ -5,21 +5,31 @@ goes to the new one. Every delivery carries the entry's ``bufferId`` and the hos
 has taken the event (contract section 3.2), so a host that reconnects gets exactly the unacknowledged tail, in the
 order the platform gave it, and an acknowledged entry is never sent again.
 
-In memory: a holder that restarts reads the platform's history instead (spec 4.6, "Messages during a move").
+With a *path* the tail outlives the holder's process, and so do the ids of the platform messages taken: after a
+restart the platform's history says what was missed only beside what was not (``has_taken``). Without one, in memory.
+So does which session held which chat, and which one let go of it at which epoch (``held``): the next holder must
+not give a held chat to anyone else, nor hear a session it had stopped hearing.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import sqlite3
+import time
 from dataclasses import dataclass
-from typing import Any, Collection, Mapping, Optional
+from pathlib import Path
+from typing import Any, Collection, Iterable, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
-#: A chat: platform, guild (or ""), channel.
+#: A chat: platform, session key, chat id (``fabric.connector.ownership``).
 Chat = tuple[str, str, str]
 #: Entries kept for chats nobody acknowledges for. Past it the oldest is dropped, and logged.
 MAX_ENTRIES = 10_000
+#: How long the id of a taken message, and the place of its files, are remembered. A file longer, while its event waits.
+KEEP_S = 7 * 24 * 3600.0
 
 
 @dataclass(eq=False)
@@ -29,30 +39,128 @@ class Entry:
     event: Mapping[str, Any]
     #: The link this entry was last written to. A new link (a reconnect, or another host) gets it again.
     sent_on: Optional[object] = None
+    #: ``{"at", "error"}`` of the offers the chat's host said it could not take: the first, and the latest ones
+    #: (``Buffer.note_failed``).
+    tries: tuple[Mapping[str, Any], ...] = ()
+    #: The link whose offer of this entry was said to have failed: one offer is one failure, however often said.
+    failed_on: Optional[object] = None
 
 
 class Buffer:
-    def __init__(self, max_entries: int = MAX_ENTRIES) -> None:
-        self._max, self._next = max_entries, 1
+    def __init__(self, max_entries: int = MAX_ENTRIES, path: Optional[Path] = None) -> None:
+        self._max = max_entries
+        self.path = path
         self._entries: dict[str, Entry] = {}  # in arrival order
+        if path is not None:  # the file holds messages of the chats: its owner reads it, nobody else
+            os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+            os.chmod(path, 0o600)  # one that was there already, from a backup say, has the mode it came with
+        self._db = sqlite3.connect(path or ":memory:")
+        with self._db:
+            self._db.execute("CREATE TABLE IF NOT EXISTS entry (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                             "chat TEXT NOT NULL, event TEXT NOT NULL, tries TEXT)")
+            if "tries" not in [column[1] for column in self._db.execute("PRAGMA table_info(entry)")]:
+                self._db.execute("ALTER TABLE entry ADD COLUMN tries TEXT")  # a file from before the column
+            self._db.execute("CREATE TABLE IF NOT EXISTS taken (message_id TEXT PRIMARY KEY, at REAL NOT NULL)")
+            self._db.execute("CREATE TABLE IF NOT EXISTS file (media_id TEXT PRIMARY KEY, path TEXT NOT NULL, "
+                             "at REAL NOT NULL)")
+            self._db.execute("CREATE TABLE IF NOT EXISTS born (one INTEGER PRIMARY KEY CHECK (one = 1), at REAL NOT NULL)")
+            # host NULL: the session was released at that epoch. A file from before this table has no row.
+            self._db.execute("CREATE TABLE IF NOT EXISTS held (session_id TEXT PRIMARY KEY, host TEXT, "
+                             "epoch INTEGER NOT NULL, chat TEXT, lost_chat INTEGER NOT NULL, grant_shown TEXT)")
+            if "grant_shown" not in [column[1] for column in self._db.execute("PRAGMA table_info(held)")]:
+                self._db.execute("ALTER TABLE held ADD COLUMN grant_shown TEXT")  # a file from before the column
+            self._db.execute("INSERT OR IGNORE INTO born VALUES (1, ?)", (time.time(),))
+            self._forget_old()
+        #: When this buffer first existed. It cannot say of an earlier message whether it was handled.
+        self.since: float = self._db.execute("SELECT at FROM born").fetchone()[0]
+        for number, chat, event, tries in self._db.execute("SELECT id, chat, event, tries FROM entry ORDER BY id"):
+            platform, scope_id, chat_id = json.loads(chat)
+            self._entries[str(number)] = Entry(str(number), (platform, scope_id, chat_id), json.loads(event),
+                                               tries=tuple(json.loads(tries or "[]")))
 
-    def add(self, chat: Chat, event: Mapping[str, Any]) -> Entry:
-        entry = Entry(str(self._next), chat, event)
-        self._next += 1
-        self._entries[entry.buffer_id] = entry
+    def add(self, chat: Chat, event: Mapping[str, Any], message_ids: Iterable[str] = ()) -> Entry:
+        """Keep *event*. *message_ids* are the platform messages in it: several when the adapter joined them."""
+        with self._db:
+            number = self._db.execute("INSERT INTO entry (chat, event) VALUES (?, ?)",
+                                      (json.dumps(chat), json.dumps(event))).lastrowid
+            self._db.executemany("INSERT OR REPLACE INTO taken VALUES (?, ?)",
+                                 [(message_id, time.time()) for message_id in message_ids])
+            self._forget_old()
+        entry = self._entries[str(number)] = Entry(str(number), chat, event)
         if len(self._entries) > self._max:
-            dropped = self._entries.pop(next(iter(self._entries)))
+            dropped = next(iter(self._entries.values()))
+            self.ack(dropped.buffer_id)
             logger.error("connector: buffer full (%d); the oldest unacknowledged event, %s, is dropped",
                          self._max, dropped.buffer_id)
         return entry
+
+    def _forget_old(self) -> None:
+        """Drop what is past ``KEEP_S``, but not a file that an unacknowledged event names."""
+        before = (time.time() - KEEP_S,)
+        self._db.execute("DELETE FROM taken WHERE at < ?", before)
+        self._db.execute("DELETE FROM file WHERE at < ? AND NOT EXISTS "
+                         "(SELECT 1 FROM entry WHERE instr(entry.event, file.media_id))", before)
 
     def get(self, buffer_id: str) -> Optional[Entry]:
         return self._entries.get(buffer_id)
 
     def ack(self, buffer_id: str) -> bool:
         """Forget an entry its chat's host has taken. False for an id that is not held (a repeated ack)."""
-        return self._entries.pop(buffer_id, None) is not None
+        if self._entries.pop(buffer_id, None) is None:
+            return False
+        with self._db:
+            self._db.execute("DELETE FROM entry WHERE id = ?", (int(buffer_id),))
+        return True
+
+    def note_failed(self, buffer_id: str, error: str, at: float, keep: int) -> tuple[Mapping[str, Any], ...]:
+        """Keep that an offer of the entry failed with *error* at *at* (seconds, wall clock), in the file: the
+        count outlives a restart of the holder and of the host. Returns the failed offers kept, oldest first: the
+        first one and the latest ``keep - 1``, so a message that fails for days does not grow its row."""
+        entry = self._entries[buffer_id]
+        tries = (*entry.tries, {"at": at, "error": error})
+        if len(tries) > keep:
+            tries = (tries[0], *tries[1 - keep:])
+        with self._db:
+            self._db.execute("UPDATE entry SET tries = ? WHERE id = ?", (json.dumps(tries), int(buffer_id)))
+        entry.tries = tries
+        return tries
+
+    def chats(self) -> set[Chat]:
+        """The chats something is still owed to."""
+        return {entry.chat for entry in self._entries.values()}
 
     def unacked(self, chats: Collection[Chat]) -> list[Entry]:
         """What is still owed to *chats*, oldest first."""
         return [entry for entry in self._entries.values() if entry.chat in chats]
+
+    def has_taken(self, message_id: str) -> bool:
+        return self._db.execute("SELECT 1 FROM taken WHERE message_id = ?", (message_id,)).fetchone() is not None
+
+    # -- who held what (``fabric.connector.ownership``) ---------------------------------------------------------------
+    def note_held(self, *rows: tuple[str, Optional[str], int, Optional[Chat], bool, Any]) -> None:
+        """Keep each ``(session_id, host, epoch, chat, lost_chat, grant)``, in place of what was kept for that
+        session: all of them, or on an error none. *host* is None for a session released at *epoch*."""
+        with self._db:
+            self._db.executemany(
+                "INSERT OR REPLACE INTO held (session_id, host, epoch, chat, lost_chat, grant_shown) "
+                "VALUES (?, ?, ?, ?, ?, ?)", [
+                    (session_id, host, epoch, json.dumps(chat) if chat is not None else None, lost_chat,
+                     json.dumps(grant) if grant is not None else None)
+                    for session_id, host, epoch, chat, lost_chat, grant in rows])
+
+    def held(self) -> list[tuple[str, Optional[str], int, Optional[Chat], bool, Any]]:
+        """``(session_id, host, epoch, chat, lost_chat, grant)`` of every session noted; the grant is the one
+        the session showed for this row, None for a released session and in a row from before grants were kept."""
+        return [(session_id, host, epoch, tuple(json.loads(chat)) if chat is not None else None, bool(lost_chat),
+                 json.loads(grant) if grant is not None else None)
+                for session_id, host, epoch, chat, lost_chat, grant in self._db.execute(
+                    "SELECT session_id, host, epoch, chat, lost_chat, grant_shown FROM held")]
+
+    # -- the files the events name ------------------------------------------------------------------------------------
+    def note_file(self, media_id: str, path: str) -> None:
+        with self._db:
+            self._db.execute("INSERT OR REPLACE INTO file VALUES (?, ?, ?)", (media_id, path, time.time()))
+
+    def file(self, media_id: str) -> Optional[str]:
+        row = self._db.execute("SELECT path FROM file WHERE media_id = ?", (media_id,)).fetchone()
+        return row[0] if row is not None else None

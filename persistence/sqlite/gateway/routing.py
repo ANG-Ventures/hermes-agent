@@ -26,7 +26,9 @@ from .._last_active import (
 )
 from ..conversation._store.core import _session_row_dict
 from ..conversation._store.local import owned_lineage_ids
-from ..conversation._store.sessions import _own_profile_name
+from ..conversation._store.retirement import FILE_STORES, _in_files
+from ..conversation._errors import refusals
+from ..conversation._store.sessions import _collect_delegate_child_ids, _own_profile_name, delete_sessions
 from ..conversation.sessions import session_record
 from ._local_lineage import hand_off_conversations, moved_receipts
 from ._route_validation import (
@@ -323,26 +325,33 @@ class SQLiteRoutingRepository:
         # A fresh local reset tip is its conversation's current target, not a never-active chat:
         # the conversation holds the earlier segments' history and the owner's queued work.
         with translated():
-            with self._store.holder()._read_ctx() as conn:
+            with (holder := self._store.holder())._read_ctx() as conn:
                 ids = {str(row.session_id) for row in candidates
                        if owned_lineage_ids(conn, str(row.session_id)) == [str(row.session_id)]}
+                if holder in FILE_STORES:
+                    # The rows of a session in a file of its own are not here to look empty, and the delete takes a
+                    # candidate's delegate children with it: one of those in a file keeps its parent too.
+                    ids -= {sid for sid in ids if _in_files(conn, [sid, *_collect_delegate_child_ids(conn, [sid])])}
             if not ids:
                 return NeverActivePrune(0, 0, 0, (), ())
             # The delete retires the deleted rows' routing entries inside its own transaction, so count
             # what pointed at the candidates before it commits; the caller's sweep then only catches
             # entries a concurrent writer re-added.
             routed_before = self._routing_entries_for_sessions(ids)
-        outcome = self._store.sessions.delete_many(
-            [SessionId(sid) for sid in sorted(ids)], skip_guarded=True, media_root=media_root)
+        # The look above is not the delete's: a candidate, or a delegate child its delete takes along, may be heated
+        # between the two, so the delete looks again inside its own transaction and keeps such a root.
+        skipped: list[str] = []
+        with refusals(holder):
+            deleted, removed = delete_sessions(
+                holder, sorted(ids), exclude_active_write_guards=True, skipped_ids=skipped, media_root=media_root,
+                keep_in_files=True)
+        removed_ids = tuple(SessionId(sid) for sid in sorted(set(removed)))
         if artifacts is not None:
-            artifacts.remove_for(outcome.removed_ids)
-        kept = {str(sid) for sid in outcome.skipped_guarded}
+            artifacts.remove_for(removed_ids)
+        kept = set(skipped)
         routing_deleted = sum(1 for _, _, sid in routed_before if sid not in kept)
         return NeverActivePrune(
-            outcome.deleted, routing_deleted, len(kept),
-            tuple(SessionId(sid) for sid in sorted(ids - kept)),
-            tuple(sorted(outcome.removed_ids)),
-        )
+            deleted, routing_deleted, len(kept), tuple(SessionId(sid) for sid in sorted(ids - kept)), removed_ids)
 
     def sweep_routing_entries_for_sessions(self, session_ids: Iterable[str]) -> int:
         with translated():

@@ -43,6 +43,7 @@ from agent.redact import redact_approval_display
 from approval.gate import _run_approval_gate
 from approval import context as approval_context
 from hermes_cli.config_read_errors import FailedConfigRead
+from session_rules.recovery import tool_name_spellings
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +76,7 @@ class ToolRule:
     value: str | None = None
 
     def matches(self, tool_name: str, args: Any) -> bool:
-        if not fnmatch.fnmatchcase(tool_name.lower(), self.tool):
+        if not any(fnmatch.fnmatchcase(name, self.tool) for name in tool_name_spellings(tool_name.lower())):
             return False
         if self.arg is None or self.value is None:
             return True

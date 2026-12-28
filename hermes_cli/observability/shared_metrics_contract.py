@@ -177,7 +177,7 @@ BRIDGE_TOOL_NAMES = frozenset({"tool_call", "tool_describe", "tool_search"})
 # and Feishu left core for their catalog plugins (Weixin's and QQ Bot's toolsets too). v4 only adds values, and rows older releases saved with these names must still
 # package; recording maps through the live sets (tool_metric_name, toolset_metric_name).
 RETIRED_TOOL_NAMES = frozenset({
-    "setup_choose", "start_chat",
+    "setup_choose", "start_chat", "mem0_remember",  # memory_remember since 2026-12-27
     "browser_back", "browser_click", "browser_console", "browser_get_images", "browser_navigate",
     "browser_press", "browser_scroll", "browser_snapshot", "browser_type", "browser_vision",
     "browser_vault_enter_code", "browser_vault_fill", "browser_vault_list", "browser_vault_save_login",

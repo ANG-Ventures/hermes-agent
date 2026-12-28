@@ -25,6 +25,7 @@ import io
 import secrets
 import time
 import uuid
+import zipfile
 from argparse import Namespace
 from dataclasses import dataclass
 from datetime import datetime
@@ -375,8 +376,13 @@ def transfer(dashboard: AgentDashboard, name: str, progress: Progress,
     Nous sign-in's home, not necessarily the Hermes home this command was run for."""
     status = wait_reachable(dashboard, progress, sleep=sleep)
     check_receivable(status, name)
+    from hermes_cli.backup_restore import print_left_out
+
     archive, paused = source.run(back_up, progress)
     try:
+        # The backup's own output is captured, so the sender hears here which conversations are not sent.
+        with zipfile.ZipFile(archive) as backup:
+            print_left_out(backup.comment, limit=None)
         progress(f"Copying {archive.stat().st_size / 1e6:.1f} MB to {name} ...")
         size, upload_id = copy_archive(dashboard, archive, on_fraction, sleep=sleep)
     finally:

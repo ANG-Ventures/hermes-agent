@@ -16,6 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Iterable
 
+from agent import execution
 from hermes_constants import socket_safe_tmpdir
 from terminal_backends.environment import BaseEnvironment, EnvironmentConnectionError
 from terminal_backends.environment_output import _popen_bash
@@ -54,7 +55,7 @@ def _placed_kanban_exports() -> str:
     WORKSPACE is the HOST path (the placement's TERMINAL_CWD). The owner marker is not a pid, so a
     ``hermes`` started on the host never resolves itself as the worker (``owns_kanban_worker_authority``
     refuses a non-pid). Not secrets: a card id and a path. None for a delegate_task child."""
-    raw, task = os.environ.get("KANBAN_WORKER_PLACEMENT"), os.environ.get("HERMES_KANBAN_TASK")
+    raw, task = os.environ.get("KANBAN_WORKER_PLACEMENT"), execution.current().task_id
     if not raw or not task:
         return ""
     try:
@@ -137,7 +138,7 @@ exec 4<> <(:)
 v() { x=${s#*$nl$1 }; x=${x%%$nl*}; }
 nl=$'\n'
 while :; do
-  busy=; mapfile -t q < "$d/cgroup.procs"
+  busy= q=(); for g in "$d"{,/loop,/cmds}/cgroup.procs; do [[ ! -e $g ]] || mapfile -t -O ${#q[@]} q < "$g"; done
   for p in "${q[@]}"; do
     [[ $p != $$ ]] && read -r c < "/proc/$p/comm" && [[ $c != sshd* ]] || continue
     a=(); [[ $c != bash ]] || mapfile -d "" -t a < "/proc/$p/cmdline"
@@ -167,7 +168,10 @@ def _register_scope(control_scope: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", control_scope or ""):
         return ""
     return ('{ read -r _vr_c < /proc/self/cgroup && read -r _vr_b < /proc/sys/kernel/random/boot_id && '
-            f'[[ $_vr_c == 0::/user.slice/*.scope ]] && _vr_d="{SCOPE_REGISTER_DIR}/{control_scope}" && '
+            # a loop's connection is split below its scope (terminal_backends.loop_oom_order); the scope holds both parts
+            '{ [[ $_vr_c != *.scope/loop ]] || _vr_c=${_vr_c%/loop}; } && '
+            # two patterns, not @(a|b): macOS bash 3.2 cannot parse that, and this line precedes every remote command
+            f'[[ $_vr_c == 0::/user.slice/*.scope || $_vr_c == 0::/fleetwork.slice/*.scope ]] && _vr_d="{SCOPE_REGISTER_DIR}/{control_scope}" && '
             '_vr_f="$_vr_d/${_vr_b}_${_vr_c##*/}" && '
             '{ [ -s "$_vr_f" ] || (umask 077; mkdir -p "$_vr_d" && echo "${_vr_c#0::}" > "$_vr_f"); } && '
             f'(setsid flock -nF "$_vr_f.mem" bash -pc {shlex.quote(_MEM_SAMPLER_SH)} hermes-mem '

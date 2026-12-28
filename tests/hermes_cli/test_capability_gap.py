@@ -10,6 +10,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -21,6 +22,8 @@ from hermes_cli import kanban_db_capability_gap as gap
 from tools import capability_gap_hooks as hooks
 from tools import rail_preflight as rp
 from hermes_cli import kanban_worker_hosts as kwh
+
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -422,7 +425,9 @@ def test_emitter_is_fast_and_does_no_io_beyond_db_and_ledger(fleet, monkeypatch)
             conn.set_trace_callback(None)
         verbs = [s.split()[0].upper() for s in sql]
         assert [v for v in verbs if v != "PRAGMA"] == ["BEGIN", "INSERT", "COMMIT"], sql
-        assert len(verbs) <= 11, sql  # write_txn's own constant PRAGMA checks: 5 in WAL mode, 8 with a rollback journal
+        # write_txn's own constant PRAGMA checks, and from SQLite 3.51 four more: its checkpoint runs after COMMIT
+        # (kanban_lock_time.commit)
+        assert len(verbs) <= 11 + (4 if sqlite3.sqlite_version_info >= (3, 51, 0) else 0), sql
         # the board's own append-only journal is part of its commit, not the emitter's I/O
         assert [p for p in opened if Path(p).parent.name != "kanban-journal"] == [gap.ledger_path()]
         assert forbidden == []

@@ -33,6 +33,8 @@ import threading
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 @pytest.fixture(autouse=True)
 def _clear_kanban_detect_cache():

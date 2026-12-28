@@ -14,6 +14,7 @@ import sys
 
 from hermes_cli import kanban_constants as kc
 from hermes_cli.kanban_lazy import Module
+from hermes_cli.kanban_started_by import FLAG_HELP, NOTICE_HELP
 
 kb = Module("hermes_cli.kanban_db")  # calls only: building the parser must not import the DB stack
 
@@ -32,6 +33,12 @@ def _cmd(name: str, args=(), *, children=None, setup=None, **parser_kw):
     ``setup`` = callable(parser) for verbs whose arguments live with their
     implementation module (``clone``, ``base-check``)."""
     return (name, parser_kw, tuple(args), children, setup)
+
+
+def _records_setup(p: argparse.ArgumentParser) -> None:
+    from hermes_cli.kanban_records import setup_parser
+
+    setup_parser(p)
 
 
 def _add_arguments(p: argparse.ArgumentParser, args) -> None:
@@ -344,6 +351,10 @@ _RETIRED_REPO_OK = _arg(
          "fleet/repo-registry.json (normally refused; t_40cfe0c3), e.g. a deliberate upstream-fork card. "
          "The reason is recorded as a retired_repo_override event.",
 )
+_CARD_ORIGIN = (
+    _arg("--started-by", dest="started_by", metavar="CLASS[:MESSAGE_ID]", help=FLAG_HELP),
+    _arg("--owner-notices", dest="owner_notices", metavar="TEXT", help=NOTICE_HELP),
+)
 _ALLOW_FLAGSHIP = _arg(
     "--allow-flagship", "--firepower", dest="allow_flagship", metavar="REASON",
     help="Allow an orchestrator-only flagship model for this task. Requires a non-empty "
@@ -517,6 +528,7 @@ _SPECS = [
                   "card with the same title created in the last 24h, or an OPEN card with "
                   "a >=0.6 similar title head or the same 'Momus pass N' + spec. The reason "
                   "is recorded as a near_duplicate_forced event."),
+        *_CARD_ORIGIN,
         _REQUIRES_UNKNOWN_OK,
         _STUDIO_PIN_OK,
         _RETIRED_REPO_OK,
@@ -759,6 +771,35 @@ _SPECS = [
     ], help="Dispatcher-only pause: no new card is placed from the next tick; running workers, cron and gateway "
             "turns continue. Undo: `kanban dispatch-resume`"),
     _cmd("dispatch-resume", [], help="Lift `kanban dispatch-pause`: placement resumes on the next dispatcher tick"),
+    _cmd("coordinator", children=("coordinator_action", [
+        _cmd("status", help="Where the board lives, as this computer knows it (kanban/coordinator.json)"),
+        _cmd("move", [
+            _arg("--to", required=True, metavar="<ssh destination>|here",
+                 help="The new home: an ssh destination, or `here` to bring the board back to this computer"),
+            _arg("--remote-cmd", default="hermes", help="The hermes command on the other computer (default: hermes)"),
+            _arg("--reach", help="How the old home and --also computers reach the new home by ssh "
+                                 "(default: --to; required with `--to here`, or pass --no-route)"),
+            _arg("--no-route", action="store_true",
+                 help="With `--to here` and no --reach: leave the old home without a route (its board calls are refused)"),
+            _arg("--release-running", action="store_true",
+                 help="End the runs of cards that are running and put the cards back in their queue (default: refuse)"),
+            _arg("--stop-cmd", help="Shell command on the old home before the final copy (a standalone dispatcher's stop)"),
+            _arg("--start-cmd", help="Shell command on the new home once it has the board (its dispatcher's start)"),
+            _arg("--also", action="append", metavar="<ssh destination>",
+                 help="Another computer whose `hermes kanban` calls must follow the board; repeatable"),
+        ], help="Planned move of every board database, the attachments and the dispatcher to another computer"),
+        _cmd("pack", [_arg("--final", action="store_true"), _arg("--release-running", action="store_true"),
+                      _arg("--to-home", default=""), _arg("--token", default="")], help=argparse.SUPPRESS),
+        _cmd("fit", help=argparse.SUPPRESS),
+        _cmd("unpack", [_arg("--token", default="")], help=argparse.SUPPRESS),
+        _cmd("settle", [_arg("--token", required=True)], help=argparse.SUPPRESS),
+        _cmd("point", [_arg("--state", required=True, choices=("here", "away")), _arg("--home", default=""),
+                       _arg("--ssh", default=""), _arg("--remote-cmd", default=""),
+                       _arg("--epoch", type=int, default=0), _arg("--token", default="")], help=argparse.SUPPRESS),
+        _cmd("serve", help=argparse.SUPPRESS),
+        _cmd("serve-tool", help=argparse.SUPPRESS),
+        _cmd("serve-reader", help=argparse.SUPPRESS),
+    ]), help="The computer the board and its dispatcher live on: `status`, and the planned `move`"),
     # rehome (t_808bc8e6)
     _cmd("rehome", [
         _arg("task_id"),
@@ -900,6 +941,7 @@ _SPECS = [
         _arg("--body-file", metavar="PATH",
              help="Read the replacement body from a file ('-' = stdin), so backticks, $(...), "
                   "quotes and newlines survive shell quoting. Mutually exclusive with --body."),
+        *_CARD_ORIGIN,
         _REQUIRES_UNKNOWN_OK,
         _STUDIO_PIN_OK,
         _RETIRED_REPO_OK,
@@ -1116,11 +1158,17 @@ _SPECS = [
     _cmd("admit", [
         _TASK_ID,
         _arg("--host", required=True,
-             help="The ONE host to spawn this card on (must be in the card's eligible set)"),
+             help="The ONE host to spawn this card on (must be in the card's eligible set), or 'any': the "
+                  "allocator picks among the card's eligible pool hosts in one ask, every admission gate kept"),
         _arg("--reason", required=True,
              help="Why (required; quote the ruling). Recorded on the admission_override event"),
+        _arg("--studio-loop", dest="studio_loop", action="store_true",
+             help="Only for a card that needs the Studio: start it although its agent loop runs there and the "
+                  "agent start line (studio_load) holds. No other hold is overridden (a recording, a pause). "
+                  "Recorded on the event"),
     ], help="Operator-only: spawn ONE ready card on ONE host now, skipping the load gate "
-            "and the host admission band (never the measured-danger floor or eligibility). "
+            "and the host admission band (never the measured-danger floor or eligibility). While the agent start "
+            "line holds, only a card whose agent loop runs on a pool host starts. "
             "Needs KANBAN_OPERATOR_TOKEN; kill switch kanban.admin_admit.enabled"),
     _cmd("studio-override", [
         _TASK_ID,
@@ -1175,6 +1223,8 @@ _SPECS = [
                                    "Explicit and idempotent: no comment is created, no issue text is written, no "
                                    "entry is overwritten; each write is confirmed by a scoped read-back")],
          help="Linear backend: one inbound poll, then flush every card with unconfirmed revisions (exit 3: pending)"),
+    _cmd("linear-watch", [], help="Linear backend: long-running owner-side doorbell; starts a board's linear-sync "
+         "seconds after a local write or a change in Linear (one instance; exit 0: no Linear board; exit 2: no login)"),
     _cmd("linear-unenrol", [
         _arg("--name", action="append", default=[], metavar="KIND:KEY|CARD",
              help="Let this unconfirmed revision or conflict go (a card id, or a raw <kind>:<key>); repeatable"),
@@ -1187,7 +1237,7 @@ _SPECS = [
     ], help="Linear backend: clear a card's recorded conflict once its Linear text reads stable (exit 2: refused)"),
     _cmd("linear-secrets", [_json_flag()],
          help="Linear backend: list every text of the migration set held back as a secret (card, field, pattern rules, "
-              "classes of known secret values, length, released or refused, releasable or not), never the text. Local "
+              "classes of known secret values, length, released, refused or masked, releasable or not), never the text. Local "
               "and read-only; the board need not be enrolled"),
     _cmd("linear-release-secret", [
         _arg("task_id", metavar="CARD"),
@@ -1196,6 +1246,7 @@ _SPECS = [
         _arg("--reason", required=True, help="Why it is no secret (at least 20 characters); kept with the release"),
     ], help="Operator-only: release ONE text the secret redactor refuses by mistake, for its exact current bytes (an edit "
             "voids it). A text holding a value a secret store knows is refused. Needs KANBAN_OPERATOR_TOKEN"),
+    _cmd("records", setup=_records_setup, help="Typed card records: link a PR to its card (config records.<name>)"),
     _cmd("session-closeout", [
         _arg("session_ids", nargs="+", metavar="SESSION_ID",
              help="Session id(s) whose cards (tasks.session_id) are closed out; pass every id of the chat lineage"),
@@ -1350,7 +1401,9 @@ _SPECS = [
              "mirror lacks. A local-path source is cloned with --no-local (never hard-linked), "
              "borrowing from its origin's mirror when that is a fleet repo. Other URLs are "
              "cloned normally. Common git-clone options (-q, -b, --depth, --filter, "
-             "--no-checkout, --single-branch, --no-tags, --origin, ...) are forwarded."
+             "--no-checkout, --single-branch, --no-tags, --origin, ...) are forwarded. A fleet repo "
+             "clone fetches one branch (-b, else the default; plus the default branch with -b): get another "
+             "with `git fetch origin <branch>`, or every branch with --no-single-branch."
          )),
     _cmd("base-check", setup=_base_check_setup,
          help="fail if a worker branch sits on a stale/foreign base (run before push/handback)",

@@ -12,6 +12,7 @@ import logging
 import os
 import sys
 import time
+from agent import execution
 from agent.i18n import t
 from agent.interrupt_compat import request_hard_interrupt
 from hermes_cli.gateway_tools_notify import gateway_store
@@ -59,7 +60,7 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
     worker log is made of. The caller swallows all errors: a broken loop must never wedge a worker.
     """
     from cli import _goal_loop_run_id, _single_query_exit_code, _sync_cli_session_id_from_agent
-    task_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    task_id = execution.current().task_id
     if not task_id:
         return
     # OWNERSHIP GUARD (2026-08-07). Without expected_run_id a ZOMBIE run — one the dispatcher
@@ -217,7 +218,7 @@ def _raise_worker_exit(cli, result, code: int):
 
     exc = WorkerExit(result)
     exc.code = int(code)
-    if os.environ.get("HERMES_KANBAN_TASK"):
+    if execution.current().task_id:
         with suppress(Exception):
             # rc=130 alone reads as a signal; an in-process stop (turn lease, liveness watchdog)
             # names itself here so the worker log says who stopped the turn (t_61a89317).
@@ -226,6 +227,19 @@ def _raise_worker_exit(cli, result, code: int):
                 print(f"\n[kanban-worker-exit] interrupted: {reason}", file=sys.stderr, flush=True)
             print(f"\n{KANBAN_WORKER_EXIT_TRAILER}{int(code)}", file=sys.stderr, flush=True)
     raise exc
+
+
+def _refuse_model_test_rig() -> None:
+    """End a real Kanban worker that inherited a test rig's model switch: its first model call could only fail.
+    EX_CONFIG, so the dispatcher blocks the card on this first run with the refusal as the worker's last output.
+    A nested ``hermes chat`` inside a worker owns no card: that is a rig, and it starts."""
+    from agent.delegation_context import owned_kanban_task
+    from agent.only_model_endpoint import real_start_refusal
+    from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+    from hermes_cli.quiet_single_query import exit_single_query
+    if owned_kanban_task() and (refusal := real_start_refusal("kanban worker")):
+        print(refusal, file=sys.stderr, flush=True)
+        exit_single_query(KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
 
 
 def _run_quiet_single_query(cli, effective_query, emitter=None):
@@ -458,7 +472,7 @@ def _route_single_query_images(cli, query, effective_query, single_query_images,
 def _collect_kanban_task_images(single_query_images):
     """Kanban workers: image paths/URLs in the task body join the first turn's attachments."""
     single_query_image_urls: list[str] = []
-    _kanban_task_id = os.environ.get("HERMES_KANBAN_TASK", "").strip()
+    _kanban_task_id = execution.current().task_id
     if not _kanban_task_id:
         return single_query_image_urls
     try:
@@ -563,7 +577,7 @@ def _install_single_query_signal_handlers(cli):
         if signum != _signal.SIGINT:
             _recorder = _start_abandoned_turn_record(_agent, signum, _abandon_fired)
         _interrupt_agent_for_signal(_agent, signum)
-        if _recorder is not None and not os.environ.get("HERMES_KANBAN_TASK"):
+        if _recorder is not None and not execution.current().task_id:
             # Kanban: no join here. The record runs during the grace above, so the exit receipt and
             # the state.db flush start no later than before; it is joined after the flush below.
             _recorder.join(timeout=_record_wait)
@@ -579,7 +593,7 @@ def _install_single_query_signal_handlers(cli):
         # + stdout/stderr first so the final debug trace isn't lost; SIGALRM deadman guards the flush
         # against any rare blocking-I/O case (the reporter measured flush in <1ms; the alarm is a failsafe,
         # not the common path).
-        if os.environ.get("HERMES_KANBAN_TASK"):
+        if execution.current().task_id:
             with suppress(Exception):
                 if hasattr(_signal, "SIGALRM"):
                     _signal.signal(_signal.SIGALRM, _kill_foreground_and_exit)
@@ -664,12 +678,13 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
     # full timeout. See #86878.
     os.environ["HERMES_SINGLE_QUERY_SESSION"] = "1"
     from hermes_cli.quiet_single_query import exit_single_query
-    if os.environ.get("HERMES_KANBAN_TASK"):
+    if execution.current().task_id:
         from tools.kanban_tools import register_current_worker_from_env
         if not register_current_worker_from_env():
             # No exit trailer: the task log now belongs to the run that replaced this one.
             print(t("cli.single_query.kanban_run_reclaimed"), file=sys.stderr)
             sys.exit(0)
+        _refuse_model_test_rig()
         # Layer 0 (t_ecfd5591, F1): a placed worker whose host lacks an enforced hard
         # requirement ends here, before the first model call (and before the --skills
         # preload is folded in, F14).

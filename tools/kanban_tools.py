@@ -21,15 +21,18 @@ from typing import Any, Callable, Iterable, Optional
 from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
-from hermes_cli.kanban_identity import safe_comment_provenance
+from hermes_cli.kanban_identity import harness_of, safe_comment_provenance, verified_profile_author
+from tools.kanban_attach_source import Unreadable, read_attach_path
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_create_warnings import brief_warnings
 from hermes_cli.kanban_db_project_link import same_dir_workspace
+from hermes_cli import kanban_coordinator
 from hermes_cli.kanban_lazy import Module
+from hermes_cli.kanban_off_turn import OffTurn
+from hermes_cli import kanban_records_schema as _krs, kanban_started_by as _ksb
 from tools.kanban_tools_schemas import (
-    KANBAN_ATTACH_SCHEMA,
-    KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENT_READ_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
+    KANBAN_ATTACH_SCHEMA, KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENT_READ_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
     KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA,
     KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
@@ -199,12 +202,11 @@ def _persisted_identity() -> str:
     home override under a multiplexed tick or turn, else the dispatcher's ``HERMES_PROFILE`` pin,
     else the process home; the generic ``"worker"`` only when nothing names a profile. Never taken
     from tool args: board records are injected into future workers' prompts, so a caller-supplied
-    identity could forge an authoritative-looking author (see #19713).
-    """
-    from hermes_cli.kanban_identity import verified_profile_author
+    identity could forge an authoritative-looking author (see #19713). A session
+    in another harness signs with the harness its session id names (``kanban_external_session``)."""
     from hermes_cli.profiles import current_profile_name
 
-    return verified_profile_author(current_profile_name("worker") or "worker")
+    return harness_of(_current_session_id()) or verified_profile_author(current_profile_name("worker") or "worker")
 
 
 def _kanban_handler(tool_name: str) -> Callable:
@@ -668,31 +670,18 @@ def _goal_gate(tool_name: str, task, tid: str, evidence: str, *, conn=None) -> N
 
 
 # --- Runtime-activity → board bridges (auto-heartbeat, live comment injection) ---
-# The dispatcher watchdog reads ``tasks.last_heartbeat_at``, not the agent's in-process
-# activity timestamp, so normal work is mirrored onto the board here (``kanban_heartbeat``
-# stays for notes / pre-extending a claim). Best-effort: never raise into the agent loop;
-# rate-limited per process (a race costs one harmless extra write); no-op outside a
-# dispatcher-spawned worker.
-
-# --------------------------------------------------------------------------- Runtime-activity →
-# board-heartbeat bridge (#31752)
-# --------------------------------------------------------------------------- When the agent ticks
-# ``_touch_activity`` during normal work (between tool calls, mid-stream chunks, etc.), we want the kanban
-# board's ``last_heartbeat_at`` columns to reflect that liveness so the dispatcher watchdog (which reads
-# ``tasks.last_heartbeat_at``, not the agent's in-process timestamp) doesn't reclaim an actively-running
-# worker as stale. The model is not required to call the explicit ``kanban_heartbeat`` tool for this to work
-# — that tool stays available for workers that want to attach a note or pre-emptively extend a claim across
-# a known-long op. Constraints: - Best-effort: never raise. The agent loop must not care if the bridge fails
-# (board missing, DB locked, etc.). - Rate-limited to one DB write per 60s per-process; runtime activity can
-# tick on every chunk/tool result and we don't need that resolution. - No-op outside dispatcher-spawned
-# worker context (no ``HERMES_KANBAN_TASK``). - No durable note on these auto-heartbeats; that's reserved
-# for the explicit tool which carries a model-supplied note.
+# The dispatcher watchdog reads ``tasks.last_heartbeat_at``, not the agent's in-process activity
+# timestamp, so ``_touch_activity`` mirrors normal work onto the board here (#31752); the explicit
+# ``kanban_heartbeat`` tool stays for notes / pre-extending a claim. Best-effort: never raise into the
+# agent loop; rate-limited per process; no-op outside a dispatcher-spawned worker.
 _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS = 60.0
 # -inf, not 0.0: the limiter compares against time.monotonic(), whose origin is
 # host boot on Linux. On a freshly booted host/CI microVM (uptime < interval) a
 # 0.0 seed reads as "attempted just now" and silently drops the first write.
 _auto_heartbeat_last_attempt: float = float("-inf")
 _auto_heartbeat_fence_warned = False
+_auto_heartbeat_progress_at: Optional[float] = None     # the newest, also for a write already waiting its turn
+_auto_heartbeat = OffTurn("kanban-heartbeat")           # the write must not hold the turn (t_49f10888)
 
 
 def _throttled(last_attempt: float, now: float, interval: float) -> bool:
@@ -722,31 +711,43 @@ def register_current_worker_from_env() -> bool:
         return True
 
 
-def heartbeat_current_worker_from_env(progress_at: Optional[float] = None) -> bool:
+def _off_turn(write: Callable[[], bool]) -> Callable[..., bool]:
+    """``write`` when a heartbeat is due, off the turn; True iff it succeeded while the turn waited."""
+    def heartbeat(progress_at: Optional[float] = None) -> bool:
+        global _auto_heartbeat_last_attempt, _auto_heartbeat_progress_at
+        if not os.environ.get("HERMES_KANBAN_TASK") or _is_delegated_child_context():
+            # An in-process delegate child's activity is not the worker's liveness; checked before
+            # stamping the window so a chatty child cannot starve the worker's own heartbeat.
+            return False
+        if not _is_dispatcher_owned_worker() and not _delegation_ctx(
+                "is_delegated_child_process_context", False):
+            # A cron run fired in-process from the worker is not the worker's liveness either.
+            return False
+        _auto_heartbeat_progress_at = progress_at
+        now = time.monotonic()
+        if _auto_heartbeat.busy or _throttled(
+                _auto_heartbeat_last_attempt, now, _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS):
+            return False
+        _auto_heartbeat_last_attempt = now
+        return _auto_heartbeat.run(write) is True
+    return heartbeat
+
+
+@_off_turn
+def heartbeat_current_worker_from_env() -> bool:
     """Claim extension + board heartbeat for the current worker; True iff both writes
     succeed. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
     heartbeated; ``HERMES_KANBAN_CLAIM_LOCK`` absent -> default claimer (local workers)."""
-    global _auto_heartbeat_last_attempt, _auto_heartbeat_fence_warned
-    tid = os.environ.get("HERMES_KANBAN_TASK")
-    now = time.monotonic()
-    if not tid or _throttled(_auto_heartbeat_last_attempt, now, _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS):
-        return False
-    if _is_delegated_child_context():
-        # An in-process delegate child's activity is not the worker's liveness; checked before
-        # stamping the window so a chatty child cannot starve the worker's own heartbeat.
-        return False
-    if not _is_dispatcher_owned_worker() and not _delegation_ctx(
-            "is_delegated_child_process_context", False):
-        # A cron run fired in-process from the worker is not the worker's liveness either.
-        return False
-    _auto_heartbeat_last_attempt = now
+    global _auto_heartbeat_fence_warned
+    tid = os.environ["HERMES_KANBAN_TASK"]
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, verb="worker", card_ids=(tid,), quiet_close=True) as (kb, conn):
             ops: tuple[tuple[str, Callable[[], Any]], ...] = (
                 ("heartbeat_claim", lambda: kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))),
                 ("heartbeat_worker", lambda: kbd.heartbeat_worker(
-                    conn, tid, note=None, expected_run_id=_worker_run_id(tid), progress_at=progress_at)),
+                    conn, tid, note=None, expected_run_id=_worker_run_id(tid),
+                    progress_at=_auto_heartbeat_progress_at)),
             )
             succeeded = True
             for op, call_op in ops:
@@ -1108,7 +1109,8 @@ def _handle_list(args: dict, **kw) -> str:
     """Task summaries with the same core filters as the CLI."""
     _require_orchestrator_tool("kanban_list")
     include_archived = _parse_bool_arg(args, "include_archived")
-    flat = _parse_bool_arg(args, "all")
+    # A harness session's own id homes no card, so grouping by it would call the cards it may change not its own.
+    flat = _parse_bool_arg(args, "all") or bool(harness_of(_current_session_id()))
     limit = args.get("limit")
     try:
         limit = KANBAN_LIST_DEFAULT_LIMIT if limit is None else int(limit)
@@ -1561,40 +1563,6 @@ def _store_attachment(board, tid, filename, data, content_type, **extra: Any) ->
         return _ok(task_id=tid, attachment_id=att_id, size=len(data), **extra)
 
 
-def _read_attach_source_path(raw: str, max_bytes: int) -> bytes:
-    """Read a ``kanban_attach`` source file from the host filesystem: absolute path
-    (after ``~`` expansion) to a regular file, so the result never depends on the
-    process cwd. Reads at most ``max_bytes + 1`` bytes: an oversize file is then
-    rejected by ``store_attachment_bytes``'s own cap without being buffered whole."""
-    # Never strip: ``/tmp/report `` and ``/tmp/report`` are different files,
-    # and stripping would attach the second while reporting success (C6).
-    expanded = os.path.expanduser(raw)
-    if not os.path.isabs(expanded):
-        raise ValueError(f"path must be absolute: {raw!r}")
-    if not os.path.isfile(expanded):
-        raise ValueError(f"not a regular file: {expanded}")
-    with open(expanded, "rb") as fh:
-        return fh.read(max_bytes + 1)
-
-
-def _read_attach_backend_path(raw: str, max_bytes: int, task_id: str) -> bytes:
-    """Read a ``kanban_attach`` source file where the agent's terminal runs (ssh pool host,
-    container), through the environment ``read_file`` uses. The agent host is never read: the
-    same path there may be a different file."""
-    import tempfile
-    from pathlib import Path
-    from tools.builtin.files.tool import _get_file_ops
-
-    ops = _get_file_ops(task_id)
-    expanded = ops._expand_path(raw)
-    if not expanded.startswith("/"):
-        raise ValueError(f"path must be absolute: {raw!r}")
-    with tempfile.TemporaryDirectory(prefix="hermes-attach-") as tmp:
-        dest = Path(tmp) / "file"
-        ops.env.fetch_file(expanded, dest, max_bytes=max_bytes)
-        return dest.read_bytes()
-
-
 @_kanban_handler("kanban_attach")
 def _handle_attach(args: dict, **kw) -> str:
     """Attach a file to a task, read byte-exact from ``path`` or decoded from base64."""
@@ -1618,20 +1586,10 @@ def _handle_attach(args: dict, **kw) -> str:
         # The bytes never pass through the model: a model re-emitting a file as
         # base64 transcribes it token by token and drops or invents characters on
         # larger payloads (t_31148bf8).
-        backend = "local"
         try:
-            # The terminal's own resolver: per-turn profile scope, config.yaml bridge, kanban
-            # placement. It raises when the profile's policy refuses a terminal.
-            from tools.terminal_tool import _get_env_config
-            backend = _get_env_config()["env_type"]
-            if backend == "local":
-                data = _read_attach_source_path(source_path, kb.KANBAN_ATTACHMENT_MAX_BYTES)
-            else:
-                data = _read_attach_backend_path(
-                    source_path, kb.KANBAN_ATTACHMENT_MAX_BYTES, kw.get("task_id") or "default")
-        except Exception as e:  # a backend that cannot start raises its own types
-            where = "" if backend == "local" else f" on the {backend!r} terminal backend"
-            raise _Reject(f"kanban_attach: cannot read path{where}: {e}; nothing stored")
+            data = read_attach_path(source_path, kw.get("task_id"))
+        except Unreadable as e:
+            raise _Reject(f"kanban_attach: {e}")
         filename = args.get("filename") or os.path.basename(os.path.expanduser(source_path))
     else:
         filename = args.get("filename")
@@ -1830,8 +1788,8 @@ def _handle_attachment_read(args: dict, **kw) -> str:
 
 def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
     """Return a session id only when it is present in this profile's state.db."""
-    if not session_id:
-        return None
+    if not session_id or session_id in kanban_coordinator.vouched_sessions:
+        return session_id or None
     with ExitStack() as handles:
         try:
             from hermes_constants import get_hermes_home
@@ -1843,6 +1801,17 @@ def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
             logger.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
             return None
         return session_id if state.sessions.get(session_id) else None
+
+
+def caller_sessions(args: dict) -> tuple[str, list[str]]:
+    """For a board on another computer: the calling session as ``_handle_create`` resolves it, and the sessions named by
+    the call that this computer's state.db has. The board's home cannot look them up."""
+    from agent.subagents.background import _current_origin_session_id  # health: allow PLC0415 -- it imports this module's callers
+    from gateway.session_context import get_session_env  # health: allow PLC0415 -- the gateway package, not loaded by every tool user
+    current = next(filter(None, map(_persisted_session_id, (
+        _current_origin_session_id(), _current_session_id(), get_session_env("HERMES_SESSION_ID", "")))), "")
+    named = _persisted_session_id(args.get("session_id"))
+    return current or _current_session_id() or "", [s for s in (current, named) if s]
 
 
 def _slot_note(requested, stored) -> Optional[str]:
@@ -1888,21 +1857,17 @@ def _handle_create(args: dict, **kw) -> str:
     parents_kind = args.get("parents_kind")
     force_reason = args.get("force_reason")
     _check(force_reason is None or isinstance(force_reason, str), "force_reason must be a string")
-    not_a_duplicate = args.get("not_a_duplicate")
-    _check(not_a_duplicate is None or isinstance(not_a_duplicate, str),
-           "not_a_duplicate must be a reason string")
-    force_reason = force_reason or not_a_duplicate
+    for name in ("not_a_duplicate", "force_model", "allow_flagship"):
+        _check(args.get(name) is None or isinstance(args[name], str), f"{name} must be a reason string")
+    force_reason = force_reason or args.get("not_a_duplicate")
     i_mean_blocks = _parse_bool_arg(args, "i_mean_blocks")
     until_raw = args.get("until")
     force_model = args.get("force_model")
-    _check(force_model is None or isinstance(force_model, str), "force_model must be a reason string")
     model_rewritten = None  # G7 (t_1e1450d1): a RETIRED id becomes its successor unless forced
     if model_override and not (force_model or "").strip():
         from hermes_cli.model_registry import retired_rewrite
         model_override, model_rewritten = retired_rewrite(model_override)
     allow_flagship = args.get("allow_flagship")
-    _check(allow_flagship is None or isinstance(allow_flagship, str),
-           "allow_flagship must be a reason string")
     # The board's create code sees every caller's REAL body; the hook sees one agent's call (t_4743853f).
     body = args.get("body")
     body = body if isinstance(body, str) else None
@@ -1994,7 +1959,8 @@ def _handle_create(args: dict, **kw) -> str:
                 # to the caller above (Prism e4bda5926881).
                 home_named=bool(_persisted_session_id(args.get("session_id"))),
                 duplicate_guard=True, force_reason=force_reason,
-                until=until, time_gate_guard=True, i_mean_blocks=i_mean_blocks)
+                until=until, time_gate_guard=True, i_mean_blocks=i_mean_blocks,
+                **(origin := _ksb.tool_facts(args, _redact)))
         except kb.OrchestratorHomeRequired as exc:
             # t_043d310e: name the tool's parameter, and say plainly when the named
             # home is a session this profile cannot see (another profile's).
@@ -2035,11 +2001,13 @@ def _handle_create(args: dict, **kw) -> str:
         placement = preview_line(conn, new_tid)  # t_0a5740f3: where it will run, which line decided it
         from hermes_cli.kanban_requires_inherit import not_inherited_note
         not_inherited = not_inherited_note(conn, new_tid)  # t_41763e36: the caller sees it here
+        origin_ask = _ksb.ask_line(_krs.card_origin(conn, new_tid), new_tid, *origin.values())
         # ``wake_route``: whether any chat will actually be woken (never assumed).
         return _ok(task_id=new_tid, **landed, **gate, subscribed=subscribed,
                    wake_route=wake_route(conn, new_tid),
                    **({"placement": placement} if placement else {}),
                    **({"requires_not_inherited": not_inherited} if not_inherited else {}),
+                   **({"card_origin_ask": origin_ask} if origin_ask else {}),
                    **({"assignee_remapped": assignee_remap} if assignee_remap else {}),
                    **({"model_rewritten": model_rewritten}
                       if model_rewritten and store.get_task(new_tid).model_override
@@ -2518,7 +2486,7 @@ _TOOLS = (
 
 for _name, _sch, _handler, _emoji in _TOOLS:
     _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
-    _handler = _with_linear(_handler)
+    _handler = kanban_coordinator.tool_door(_name, _with_linear(_handler))
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
                       check_fn=_gate, compat_args=_UNDECLARED_ARGS.get(_name, ()),
                       # _kanban_handler rejects unknown keys before anything else and each handler

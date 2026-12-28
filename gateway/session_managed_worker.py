@@ -462,7 +462,7 @@ class ManagedWorker:
             self.process.stderr.close()
 
 
-def interrupt_managed(authority, actor, ref, generation):
+def interrupt_managed(authority, actor, ref, generation, *, cause='user_stop'):
     worker = getattr(authority, '_managed_workers', {}).get(ref.session_id)
     if worker is None:
         return False
@@ -470,6 +470,8 @@ def interrupt_managed(authority, actor, ref, generation):
     authority.check_approval_generation(ref.session_id, generation)
     if worker.handed_off:
         raise AuthorityRefusal('runtime_draining')
+    from gateway.run_runtime import note_stop
+    note_stop(authority, ref.session_id, generation, cause)
     worker.control({'type': 'stop'})
     return True
 

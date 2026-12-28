@@ -110,7 +110,7 @@ def test_terminalize_dead_owner_also_ends_the_session(env):
 
 
 def test_session_store_failure_does_not_break_ledger_recovery(env, monkeypatch):
-    monkeypatch.setattr(SessionDB, "end_orphaned_cron_sessions",
+    monkeypatch.setattr("persistence_assembly.open_persistence",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     attempt = _attempt("jobe", age_s=600)
 

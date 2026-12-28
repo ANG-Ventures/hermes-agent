@@ -17,6 +17,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Dict, List, Tuple
 
+from agent import execution
 from agent.display import KawaiiSpinner
 from agent.interrupt_control import interrupt_issuer, interrupted_during_api_call_reason
 from agent.turn_context import drop_stale_api_content
@@ -53,7 +54,6 @@ ITERATION_BUDGET_WARNING_TEMPLATE = (
 
 def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
     """Append the opt-in one-shot warning to the newest tool result."""
-    import os
     from agent.delegation_context import is_dispatcher_owned_worker_context
 
     # Cancellation results still need persistence, but must not urge more work.
@@ -62,7 +62,7 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
 
     ratio = getattr(agent, "budget_warning_ratio", None)
     kanban_worker = (
-        bool(os.environ.get("HERMES_KANBAN_TASK"))
+        bool(execution.current().task_id)
         and is_dispatcher_owned_worker_context()
         and "kanban_complete" in getattr(agent, "valid_tool_names", ())
     )
@@ -285,6 +285,7 @@ def prepare_iteration(
     # anchor (None, or reanchor's -1 for "no user row") leaves the fork on main's path.
     agent._fork_turn_prefix = (messages[:current_turn_user_idx]
                                if isinstance(current_turn_user_idx, int) and current_turn_user_idx >= 0 else None)
+    agent._fork_turn_prompt = agent._cached_system_prompt   # t_444f25a0: the prompt those rows are cached under
     # t_cba09fbc: a compaction can fold every finished answer AND this turn's user row into the summary, so the
     # list above holds nothing to cut at for the rest of the turn. The rows of the first request after the
     # compaction, through their last closed tool round, are a prefix the parent caches: the fork's fallback cut,

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 from agent.compaction_events import publish_micro
 from agent.context_compressor_telemetry import _safe_int
@@ -147,10 +147,7 @@ class MicroCompactionMixin:
         }
         self._apply_summary_route(call_kwargs)
         if self.model:
-            call_kwargs.setdefault("main_runtime", {
-                "model": self.model, "provider": self.provider or "", "base_url": self.base_url or "",
-                "api_key": self.api_key or "", "api_mode": getattr(self, "api_mode", "") or "",
-            })
+            call_kwargs.setdefault("main_runtime", cast(Any, self)._summary_main_runtime())
 
         try:
             with aux_interrupt_protection():

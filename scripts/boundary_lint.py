@@ -77,6 +77,7 @@ def module_to_core(root: Path = ROOT, modules: list[Path] | None = None) -> list
 
 def _core_files(root: Path, modules: list[Path]):
     seen: set[Path] = set()
+    in_module = set(modules)
     for top in sorted(_hermes_packages()):
         package = root / tree_moves(root).current(top)
         paths = sorted(package.rglob("*.py")) if package.is_dir() else [root / tree_moves(root).current(f"{top}.py")]
@@ -87,7 +88,7 @@ def _core_files(root: Path, modules: list[Path]):
             seen.add(path)
             if _SKIP_PARTS.intersection(rel.parts[:-1]) or path.name.startswith("test_"):
                 continue
-            if any(path.is_relative_to(d) for d in modules):
+            if not in_module.isdisjoint(path.parents):
                 continue
             yield path, rel
     if not seen:
@@ -122,12 +123,13 @@ def _in_module(target: str, root: Path, modules: list[Path]) -> bool:
     return False
 
 
-def _module_imports(rel: Path, tree: ast.Module, root: Path, modules: list[Path]) -> set[tuple[str, int, str]]:
+def _module_imports(rel: Path, tree: ast.Module, nodes: blindfold_lint.Nodes, root: Path,
+                    modules: list[Path]) -> set[tuple[str, int, str]]:
     """``(rel, line, module path)`` for every import in one core file that names a specific module."""
     found: set[tuple[str, int, str]] = set()
-    skipped = _type_checking_nodes(tree)
-    for node in ast.walk(tree):
-        if id(node) in skipped:
+    skipped = _type_checking_nodes(tree, nodes)
+    for node in nodes:
+        if not isinstance(node, (ast.Import, ast.ImportFrom, ast.Call)) or id(node) in skipped:
             continue
         for spellings in _targets(rel, node):
             # Collapse the spellings of one alias to one target; distinct aliases count separately.
@@ -137,7 +139,7 @@ def _module_imports(rel: Path, tree: ast.Module, root: Path, modules: list[Path]
 
 
 def _scan_core(root: Path, modules: list[Path]) -> tuple[list[str], blindfold_lint.Sites]:
-    """One read and parse per core file for both core scans: its imports of a specific module and its
+    """One read, parse and walk per core file for both core scans: its imports of a specific module and its
     Blindfold Wiring sites (move shims re-export, so only the import scan reads them)."""
     imports: set[tuple[str, int, str]] = set()
     probes = blindfold_lint.Sites()
@@ -145,9 +147,10 @@ def _scan_core(root: Path, modules: list[Path]) -> tuple[list[str], blindfold_li
         if (parsed := blindfold_lint.parse(path)) is None:
             continue
         tree, shim = parsed
-        imports |= _module_imports(rel, tree, root, modules)
+        nodes = blindfold_lint.nodes_of(tree)
+        imports |= _module_imports(rel, tree, nodes, root, modules)
         if not shim:
-            probes.add(tree, original_path(rel.as_posix()))
+            probes.add(nodes, original_path(rel.as_posix()))
     return [f"{rel}:{line} {original_module(target)}" for rel, line, target in sorted(imports)], probes
 
 

@@ -676,6 +676,138 @@ BEGIN
 {_list_revision_bump("new")}END;
 """
 
+PLATFORM_MSG_ID_INDEX_SQL = ("CREATE INDEX IF NOT EXISTS idx_messages_platform_msg_id "
+                             "ON messages(session_id, platform_message_id) WHERE platform_message_id IS NOT NULL")
+
+# The home-file pieces of the ``sqlite-sessions`` provider. They are NOT in SCHEMA_SQL: a store under the default
+# provider never gets them, its open runs no statement for them, and every read and write of it does without. Two
+# callers add them (``add_session_file_home``): ``hermes sessions prepare``, and the open of a store whose profile
+# sets ``persistence.provider: sqlite-sessions``.
+#   session_file_positions: what this file holds of a session's own file, the file (device, inode) and how far it was
+#     copied (the session-copy version, and the mark of that version).
+#   session_id_blocks: the message ids handed to session files. A block is the SESSION_ID_BLOCK ids from first_id on,
+#     so a message id names one row in the whole home and its block names the session.
+#   sessions.file_state: where the session's turn-owned data lives. NULL: in this file. 'file': the session's own file
+#     is the truth for it. 'folding': that file is being checked back in.
+#   session_file_pass: the session ``fold`` is writing home, for the length of one write transaction (see the guards).
+SESSION_FILE_HOME_SQL = (
+    "CREATE TABLE IF NOT EXISTS session_file_positions (session_id TEXT PRIMARY KEY, device INTEGER NOT NULL, "
+    "inode INTEGER NOT NULL, version INTEGER NOT NULL, mark INTEGER, generation INTEGER, applied_version INTEGER, "
+    "applied_mark INTEGER, heat INTEGER)",
+    "CREATE TABLE IF NOT EXISTS session_id_blocks (first_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, "
+    "heat INTEGER)",
+    "CREATE TABLE IF NOT EXISTS session_file_pass (session_id TEXT PRIMARY KEY)",
+)
+SESSION_FILE_HOME_TABLES = ("session_file_positions", "session_id_blocks", "session_file_pass")
+#   session_file_positions.generation: which file is the session's, by the file's own record (the first id of the
+#     block it was given when it was made), so a faithful copy of the home still names its files.
+#   session_file_positions.applied_version, applied_mark: the version of the file a fold has begun to bring home, set
+#     with its first rows; ``version`` is the one it finished. An older copy of the file is refused against both.
+#   heat (both tables): the random number of the heat that made the file (``session_file.heat_of``). A block does
+#     not name a heat: a ``state.db`` put back from before a heat hands the same block out again.
+SESSION_FILE_HOME_COLUMNS = {"sessions": {"file_state": "TEXT"}, "session_file_positions": {
+    "generation": "INTEGER", "applied_version": "INTEGER", "applied_mark": "INTEGER", "heat": "INTEGER"},
+    "session_id_blocks": {"heat": "INTEGER"}}
+
+#: The columns of ``sessions`` a turn writes: while ``file_state`` is set their truth is the session's file.
+TURN_OWNED_COLUMNS = frozenset({
+    "message_count", "tool_call_count", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+    "reasoning_tokens", "input_tokens_unknown", "output_tokens_unknown", "cache_read_tokens_unknown",
+    "cache_write_tokens_unknown", "usage_unknown", "last_turn_input_tokens", "last_turn_output_tokens",
+    "last_turn_cache_read_tokens", "last_turn_cache_write_tokens", "last_turn_reasoning_tokens",
+    "last_turn_input_tokens_unknown", "last_turn_output_tokens_unknown", "last_turn_cache_read_tokens_unknown",
+    "last_turn_cache_write_tokens_unknown", "last_turn_usage_unknown", "api_call_count", "estimated_cost_usd",
+    "actual_cost_usd", "cost_status", "cost_source", "pricing_version", "billing_provider", "billing_base_url",
+    "billing_mode", "last_activity_at", "last_activity_description", "last_activity_provenance", "system_prompt",
+    "system_prompt_hash", "system_prompt_static_len", "tool_names", "transcript_revision", "prompt_cache_clock",
+    "rewind_count", "redo_count", "compression_failure_cooldown_until", "compression_failure_error",
+    "compression_skew_history", "compression_fallback_streak", "compression_ineffective_count",
+    "compression_recovery_deadline", "compression_overload_streak",
+})
+
+# While ``sessions.file_state`` is set the session's file is the truth for its turn data, so this file refuses every
+# write to it AT WRITE TIME, whoever makes it: a row of ``messages``, ``session_model_usage`` or ``tool_attempts`` of
+# the session, a turn-owned column of its ``sessions`` row whose value changes, and the delete of that row. The one
+# writer let through is ``session_move.fold``, which puts the session's id in ``session_file_pass`` and takes it out
+# again inside each of its write transactions: no other connection ever sees the row. The message is a literal, not
+# an expression, so a SQLite older than 3.47 still reads the schema.
+SESSION_FILE_GUARD = "session_file_guard"
+_GUARD_RAISE = (f"SELECT RAISE(ABORT, '{SESSION_FILE_GUARD}: this session is in a file of its own and state.db does "
+                "not take its rows; `hermes sessions fold` checks the file back in')")
+
+
+def _in_file(session: str) -> str:
+    return (f"((SELECT file_state FROM sessions WHERE id = {session}) IS NOT NULL AND NOT EXISTS "
+            f"(SELECT 1 FROM session_file_pass WHERE session_id = {session}))")
+
+
+def session_file_guards() -> dict[str, str]:
+    """The guard triggers by name, as this release declares them."""
+    guards = {}
+    for table, session in (("messages", "{}.session_id"), ("session_model_usage", "{}.session_id"),
+                           ("tool_attempts", "(SELECT session_id FROM messages WHERE id = {}.request_row)")):
+        for event, rows in (("INSERT", ("new",)), ("UPDATE", ("old", "new")), ("DELETE", ("old",))):
+            name = f"{SESSION_FILE_GUARD}_{table}_{event.lower()}"
+            guards[name] = (f"CREATE TRIGGER {name} BEFORE {event} ON {table} WHEN "
+                            f"{' OR '.join(_in_file(session.format(row)) for row in rows)} BEGIN {_GUARD_RAISE}; END")
+    owned = sorted(TURN_OWNED_COLUMNS)
+    guards[f"{SESSION_FILE_GUARD}_sessions_update"] = (
+        f"CREATE TRIGGER {SESSION_FILE_GUARD}_sessions_update BEFORE UPDATE OF {', '.join(owned)} ON sessions WHEN "
+        f"{_in_file('old.id')} AND ({' OR '.join(f'old.{name} IS NOT new.{name}' for name in owned)}) "
+        f"BEGIN {_GUARD_RAISE}; END")
+    guards[f"{SESSION_FILE_GUARD}_sessions_delete"] = (
+        f"CREATE TRIGGER {SESSION_FILE_GUARD}_sessions_delete BEFORE DELETE ON sessions WHEN {_in_file('old.id')} "
+        f"BEGIN {_GUARD_RAISE}; END")
+    return guards
+
+
+def _guards_found(conn: sqlite3.Connection) -> dict[str, str]:
+    return dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE ?",
+                             (f"{SESSION_FILE_GUARD}%",)))
+
+
+def has_session_file_guards(conn: sqlite3.Connection) -> bool:
+    """Whether every guard trigger is there as this release declares it. A read."""
+    return _guards_found(conn) == session_file_guards()
+
+
+def has_session_file_tables(conn: sqlite3.Connection) -> bool:
+    """Whether the store has the tables and columns of ``sqlite-sessions``: what reading the registry and checking a
+    session back in need. A read."""
+    tables = {row[0] for row in conn.execute(
+        f"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ({', '.join('?' * len(SESSION_FILE_HOME_TABLES))})",
+        SESSION_FILE_HOME_TABLES)}
+    return len(tables) == len(SESSION_FILE_HOME_TABLES) and all(
+        column in {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")}
+        for table, columns in SESSION_FILE_HOME_COLUMNS.items() for column in columns)
+
+
+def has_session_file_home(conn: sqlite3.Connection) -> bool:
+    """Whether the store has every home-file piece of ``sqlite-sessions``, the guard triggers among them: what a heat
+    needs. A read."""
+    return has_session_file_tables(conn) and has_session_file_guards(conn)
+
+
+def add_session_file_home(conn: sqlite3.Connection, *, guards: bool = True) -> None:
+    """Add the home-file pieces a store lacks, inside the caller's write transaction. They only add: no row changes.
+    A guard trigger an earlier release declared otherwise is made again. Without ``guards`` the triggers are left
+    for a later call: a recovery copies the rows of a session in a file into the store first."""
+    for statement in SESSION_FILE_HOME_SQL:
+        conn.execute(statement)
+    for table, columns in SESSION_FILE_HOME_COLUMNS.items():
+        there = {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")}
+        for column, kind in columns.items():
+            if column not in there:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+    if not guards:
+        return
+    found = _guards_found(conn)
+    for name, sql in session_file_guards().items():
+        if found.get(name) != sql:
+            if name in found:
+                conn.execute(f"DROP TRIGGER {name}")
+            conn.execute(sql)
+
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
 # sessions_runtime_ledger_delete_guard: every delete path in this release retires a session's ledger rows
 # (session_admissions / worker_executions, ON DELETE RESTRICT) first, so only a release that predates the

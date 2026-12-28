@@ -35,6 +35,18 @@ from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig,
 
 # ── helpers ───────────────────────────────────────────────────────────────
 
+def test_fenced_split_preserves_indentation_and_blank_lines():
+    from gateway.platforms.base import strip_chunk_indicators
+
+    code = "def f():\n" + "    x = 123456\n\n" * 160 + "    return x"
+    chunks, tagged = strip_chunk_indicators(
+        BasePlatformAdapter.truncate_message(f"```python\n{code}\n```", 2000)
+    )
+    assert tagged
+    bodies = [chunk.removeprefix("```python\n").removesuffix("\n```") for chunk in chunks]
+    assert "\n".join(bodies) == code
+
+
 def _count_fences(text: str) -> int:
     """Count triple-backtick code fence markers in text."""
     return text.count("```")

@@ -509,15 +509,15 @@ os.environ.pop("HERMES_GH_LANE", None)
 # can spawn children of its own, so that only the dispatcher's actual worker
 # is ever authorized. Ordinary nested `hermes` processes started later from
 # that worker inherit a pid that is not theirs and are refused.
-#
-# Best-effort by design: a trimmed install without the agent package must still
-# start a normal CLI. Absent the marker the predicate fails open, so this is a
-# no-op for every non-worker invocation.
+# Best-effort: a trimmed install without the agent package must still start a CLI.
 # ---------------------------------------------------------------------------
 try:
     from agent.delegation_context import claim_kanban_worker_authority
+    from agent.execution import enter_process_from_env
 
     claim_kanban_worker_authority()
+    enter_process_from_env()
+    import hermes_cli.record_switch  # noqa: F401 -- the grant's questions read it; an update must not after its move
 except Exception:
     pass
 # ``-p``/active_profile re-homed the process: re-point temp vars at THIS home's scratch (a user TMPDIR stays).
@@ -1034,14 +1034,31 @@ def _confirm_startup_expensive_model_override(args) -> None:
     if not model:
         return
     provider = (explicit_provider or model_cfg.get("provider") or "").strip()
+    from hermes_cli.model_switch import resolve_startup_model_route
+    # session_local_route.resolve_launch_route treats explicit endpoints as literal.
+    literal = getattr(args, "output_format", None) == "stream-json" and any(
+        getattr(args, key, None) is not None for key in ("base_url", "api_key"))
+    route = None if literal else resolve_startup_model_route(
+        model, explicit_provider=explicit_provider, current_provider=provider,
+        user_providers=config.get("providers"), custom_providers=config.get("custom_providers"),
+        alias_config=config,
+    )
+    # Never pair an alias endpoint with credentials from the default route.
+    if route:
+        model, provider = route.model, route.provider or provider
+        base_url, api_key = route.base_url, route.api_key
+    elif literal:
+        base_url, api_key = getattr(args, "base_url", None), getattr(args, "api_key", None)
+    else:
+        base_url, api_key = model_cfg.get("base_url"), model_cfg.get("api_key")
     try:
         # Unified registry: cost guard + id-keyed guards (e.g. the
         # data-training-tier warning) all fire at startup too.
         warnings = selection_warnings(
             model,
             provider=provider,
-            base_url=(model_cfg.get("base_url") or ""),
-            api_key=(model_cfg.get("api_key") or ""),
+            base_url=base_url or "",
+            api_key=api_key or "",
         )
     except Exception as exc:
         logger.warning("startup model cost guard failed for %s/%s: %s", provider, model, exc)
@@ -1593,7 +1610,7 @@ cmd_auth = _forward_command("cmd_auth", "hermes_cli.auth_commands", "auth_comman
 cmd_status = _forward_command("cmd_status", "hermes_cli.status", "show_status", doc='Show status of all components.')
 cmd_cron = _forward_command("cmd_cron", "hermes_cli.cron", "cron_command", forward_return=True, doc='Cron job management.')
 cmd_webhook = _forward_command("cmd_webhook", "hermes_cli.webhook", "webhook_command", forward_return=True, doc='Webhook subscription management.')
-cmd_kanban = _forward_command("cmd_kanban", "hermes_cli.kanban", "kanban_command", forward_return=True, doc='Multi-profile collaboration board.')
+cmd_kanban = _forward_command("cmd_kanban", "hermes_cli.kanban_coordinator", "kanban_entry", forward_return=True, doc='Multi-profile collaboration board.')
 cmd_project = _forward_command("cmd_project", "hermes_cli.projects_cmd", "projects_command", forward_return=True, doc='Manage projects (named, multi-folder workspaces).')
 cmd_hooks = _forward_command("cmd_hooks", "hermes_cli.hooks", "hooks_command", doc='Shell-hook inspection and management.')
 cmd_doctor = _forward_command("cmd_doctor", "hermes_cli.doctor", "run_doctor", forward_return=True, doc='Check configuration and dependencies.')
@@ -2968,20 +2985,20 @@ def _register_plugin_cli_commands(subparsers) -> None:
     if not _plugin_cli_discovery_needed():
         return
     try:
+        from plugins.context_engine import discover_engine_cli_commands
         from plugins.memory import discover_plugin_cli_commands
         from hermes_cli.plugins import discover_plugins, get_plugin_manager
         from hermes_cli.left_core_migration import recover_for_command
 
         recover_for_command(_first_positional_argv())
         seen_plugin_commands = set()
-        for cmd_info in discover_plugin_cli_commands():
+        for cmd_info in [*discover_plugin_cli_commands(), *discover_engine_cli_commands()]:
             _attach_plugin_cli_command(subparsers, cmd_info)
             seen_plugin_commands.add(cmd_info["name"])
 
         discover_plugins()
         # The invoked platform may still be a deferred entry; import it so its
-        # register_cli_command side effect runs before we read _cli_commands.
-        # See #54678.
+        # register_cli_command side effect runs before we read _cli_commands (#54678).
         _resolve_deferred_platform_cli_command(_first_positional_argv())
         for cmd_info in get_plugin_manager()._cli_commands.values():
             if cmd_info["name"] not in seen_plugin_commands:

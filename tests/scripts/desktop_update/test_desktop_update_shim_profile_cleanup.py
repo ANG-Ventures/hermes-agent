@@ -20,6 +20,10 @@ def test_shim_removes_only_its_owned_profile(tmp_path, outcome):
         'while :; do sleep 0.1; done\n', encoding="utf-8",
     )
     browser.chmod(0o755)
+    # posix.sh asks xdg-settings for the default browser. A desktop's own answer (Brave, Firefox) would skip the window.
+    default_browser = bin_dir / "xdg-settings"
+    default_browser.write_text("#!/bin/sh\necho google-chrome.desktop\n", encoding="utf-8")
+    default_browser.chmod(0o755)
     if outcome == "allocation-failed":
         allocator = bin_dir / "mktemp"
         allocator.write_text('#!/bin/sh\nprintf "%s\\n" "$HOME"\nexit 1\n', encoding="utf-8")

@@ -441,6 +441,11 @@ def test_eperm_matched_worker_ttl_deferred_needs_attention(conn):
              int(time.time()) - kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS - 60,
              tid),
         )
+        # The run itself has been silent that long, not just an earlier run's beat.
+        conn.execute(
+            "UPDATE task_runs SET started_at=? WHERE task_id=?",
+            (int(time.time()) - 2 * kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS, tid),
+        )
     kb.release_stale_claims(conn, signal_fn=_eperm())
     assert _status(conn, tid) == "running"
     deferred = _events(conn, tid, "reclaim_deferred")

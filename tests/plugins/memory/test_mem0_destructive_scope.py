@@ -2,7 +2,7 @@
 
 2026-12-16: the store held 135,404 rows for user ace; the by-filter resolver
 read one 100,000-row page, matched 0 on a row written minutes earlier and
-reported total_in_scope 100000. Also: mem0_search dropped the row id, so the
+reported total_in_scope 100000. Also: memory_search dropped the row id, so the
 "search, then forget by memory id" path could not be followed from the tools.
 No network: fake clients only.
 """
@@ -84,14 +84,14 @@ class TestPagedScope:
     def test_filter_matches_row_beyond_first_page_and_total_is_real(self, monkeypatch, tmp_path):
         c = _ListClient(n=25)
         p = _provider(monkeypatch, tmp_path, c)
-        out = _call(p, "mem0_forget", {"filter": "needle-24"})
+        out = _call(p, "memory_forget", {"filter": "needle-24"})
         assert out["dry_run"] is True
         assert out["count"] == 1
         assert [r["id"] for r in out["preview"]] == ["m0024"]
         assert out["total_in_scope"] == 25
         assert out["confirm_token"]
         assert [x["offset"] for x in c.calls] == [None, 10, 20]
-        done = _call(p, "mem0_forget", {"filter": "needle-24",
+        done = _call(p, "memory_forget", {"filter": "needle-24",
                                         "confirm_token": out["confirm_token"]})
         assert done["forgotten"] == 1
         assert c.updated == ["m0024"]
@@ -106,15 +106,15 @@ class TestTruncatedScopeRefuses:
     def test_capped_single_page_refuses_mints_nothing_deletes_nothing(self, monkeypatch, tmp_path):
         c = _ListClient(n=25, honors_offset=False)
         p = _provider(monkeypatch, tmp_path, c)
-        for tool in ("mem0_forget", "mem0_delete"):
+        for tool in ("memory_forget", "memory_delete"):
             out = p.handle_tool_call(tool, {"filter": "needle-24"})
             body = json.loads(out)
             assert "error" in body, out
             assert "truncated at 10 rows" in body["error"]
-            assert "mem0_search" in body["error"] and "memory_id" in body["error"]
+            assert "memory_search" in body["error"] and "memory_id" in body["error"]
             assert "confirm_token" not in body
             # search hides forgotten rows: only delete points at the ledger.
-            assert ("forget ledger" in body["error"]) == (tool == "mem0_delete")
+            assert ("forget ledger" in body["error"]) == (tool == "memory_delete")
         assert p._load_mint_store() == {}
         assert c.deleted == [] and c.updated == []
         assert len(c._store) == 25
@@ -122,8 +122,8 @@ class TestTruncatedScopeRefuses:
     def test_capped_page_refuses_even_with_a_token(self, monkeypatch, tmp_path):
         c = _ListClient(n=25, honors_offset=False)
         p = _provider(monkeypatch, tmp_path, c)
-        token = p._mint_token(["m0024"])
-        out = json.loads(p.handle_tool_call("mem0_delete", {"filter": "needle-24",
+        token = p._mint_token("delete", ["m0024"])
+        out = json.loads(p.handle_tool_call("memory_delete", {"filter": "needle-24",
                                                             "confirm_token": token}))
         assert "truncated" in out["error"]
         assert c.deleted == []
@@ -133,7 +133,7 @@ class TestZeroMatchDryRun:
     def test_zero_match_has_no_token_instruction(self, monkeypatch, tmp_path):
         c = _ListClient(n=5)
         p = _provider(monkeypatch, tmp_path, c)
-        for tool in ("mem0_forget", "mem0_delete"):
+        for tool in ("memory_forget", "memory_delete"):
             raw = p.handle_tool_call(tool, {"filter": "no-such-text"})
             out = json.loads(raw)
             assert out["count"] == 0
@@ -147,7 +147,7 @@ class TestSearchCarriesId:
     def test_search_results_carry_id(self, monkeypatch, tmp_path):
         c = _ListClient(n=5)
         p = _provider(monkeypatch, tmp_path, c)
-        out = _call(p, "mem0_search", {"query": "hay"})
+        out = _call(p, "memory_search", {"query": "hay"})
         assert out["count"] == len(out["results"]) > 0
         for r in out["results"]:
             assert set(r) == {"id", "memory", "score"}

@@ -3,6 +3,7 @@
 One block, one order: D1 (PRs, reviews, holds, rulings), D2 (waits, attributes, actors, landing), D3 (run
 workers, workspaces, owed wakes, board identity). ``kanban_db.SCHEMA_SQL`` ends with :data:`TABLES_SQL`;
 :func:`migrate` adds the columns to boards that already exist. Leaf module: it imports nothing of the store.
+The ``*card_origin`` functions at the end own the ``task_attrs`` rows of :mod:`hermes_cli.kanban_started_by`.
 
 Older processes keep opening these boards after a deploy, so everything here is additive, every added column is
 nullable, and two tables that older code reads or writes by position are NOT widened:
@@ -22,11 +23,15 @@ One vocabulary for the three designs (the design notes differ; this is what is b
 from __future__ import annotations
 
 import contextlib
+import logging
 import secrets
 import sqlite3
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Mapping, Optional
+
+from hermes_cli import kanban_started_by as origin
+from hermes_cli.sqlite_util import write_txn
 
 
 D1_SQL = """
@@ -230,7 +235,7 @@ CREATE TABLE IF NOT EXISTS task_link_releases (
 """
 
 D3_SQL = """
--- Ontology D3. The one-open-run index and the claim mirror triggers are slice D3-04, not here.
+-- Ontology D3. The one-open-run index and the claim mirror triggers: enforce_one_open_run.
 CREATE TABLE IF NOT EXISTS run_workers (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id          INTEGER NOT NULL,
@@ -346,6 +351,78 @@ def migrate(conn: sqlite3.Connection) -> None:
             add_column_if_missing(conn, table, name, ddl)
 
 
+# The claim, on the open run and mirrored on its card (ontology D3-04).
+CLAIM_COLUMNS = ("claim_lock", "claim_expires", "worker_pid", "worker_started_at", "last_heartbeat_at")
+_CLAIM = ", ".join(CLAIM_COLUMNS)
+_COPY_CLAIM = "UPDATE tasks SET " + ", ".join(f"{c} = NEW.{c}" for c in CLAIM_COLUMNS) + " WHERE id = NEW.task_id"
+_CLEAR_CLAIM = "UPDATE tasks SET " + ", ".join(f"{c} = NULL" for c in CLAIM_COLUMNS)
+_CLOSED = "('done', 'archived', 'cancelled')"
+
+ONE_OPEN_RUN_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_one_open ON task_runs(task_id) WHERE ended_at IS NULL"
+# They live in the board file, so a process of any version that writes a run also writes the card's copy.
+CLAIM_MIRROR_TRIGGERS = (
+    "CREATE TRIGGER IF NOT EXISTS trg_runs_claim_open AFTER INSERT ON task_runs WHEN NEW.ended_at IS NULL "
+    f"BEGIN {_COPY_CLAIM}; END",
+    # Not on a run that had already ended: its pid stays for the reaper, which edits it later.
+    f"CREATE TRIGGER IF NOT EXISTS trg_runs_claim_change AFTER UPDATE OF {_CLAIM}, ended_at ON task_runs "
+    "WHEN OLD.ended_at IS NULL OR NEW.ended_at IS NULL "
+    f"BEGIN {_COPY_CLAIM} AND NEW.ended_at IS NULL; "
+    f"{_CLEAR_CLAIM} WHERE id = NEW.task_id AND NEW.ended_at IS NOT NULL "
+    "AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = NEW.task_id AND ended_at IS NULL); END",
+)
+
+
+def _has_claim_mirror(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_runs_claim_change'").fetchone() is not None
+
+
+def end_finished_runs(conn: sqlite3.Connection) -> None:
+    """A run whose status says it finished, with no end time (a table from before ``ended_at``), gets the last time it was
+    known to run: it is history, not an open run. Its end must not clear the claim of a card that still runs, so the
+    trigger goes first; ``enforce_one_open_run`` puts it back. On a board without the trigger (not migrated yet, or its
+    run table was just renumbered) a card also loses a pointer that is not to an open run of its own."""
+    if conn.execute("SELECT 1 FROM task_runs WHERE ended_at IS NULL AND status <> 'running' LIMIT 1").fetchone():
+        conn.execute("DROP TRIGGER IF EXISTS trg_runs_claim_change")
+        # What the trigger would have done for the other cards: a claim left on a ready card stops every later claim.
+        conn.execute(f"{_CLEAR_CLAIM} WHERE status <> 'running' AND id IN (SELECT task_id FROM task_runs WHERE ended_at IS NULL) "
+                     "AND id NOT IN (SELECT task_id FROM task_runs WHERE ended_at IS NULL AND status = 'running')")
+        conn.execute("UPDATE task_runs SET ended_at = COALESCE(last_heartbeat_at, started_at) "
+                     "WHERE ended_at IS NULL AND status <> 'running'")
+    if not _has_claim_mirror(conn):
+        conn.execute("UPDATE tasks SET current_run_id = NULL WHERE current_run_id IS NOT NULL AND NOT EXISTS (SELECT 1 "
+                     "FROM task_runs r WHERE r.id = tasks.current_run_id AND r.task_id = tasks.id AND r.ended_at IS NULL)")
+
+
+def enforce_one_open_run(conn: sqlite3.Connection, closed_run: Callable[[sqlite3.Connection, int], None]) -> None:
+    """One open run per card, and the card's claim columns are a copy of that run's (caller's transaction; after the
+    table rebuild, which drops a table's indexes and triggers). A run left open on a closed card is ended and handed to
+    ``closed_run``. A board that still has two open runs for a card gets no index and an error in the log, and works on."""
+    ended = [r[0] for r in conn.execute("SELECT r.id FROM task_runs r CROSS JOIN tasks t ON t.id = r.task_id "
+                                        f"WHERE r.ended_at IS NULL AND t.status IN {_CLOSED}").fetchall()]
+    for run_id in ended:
+        conn.execute("UPDATE task_runs SET status = 'reclaimed', outcome = 'reclaimed', claim_expires = NULL, ended_at = ?, "
+                     "error = COALESCE(error, 'left open on a closed card; ended by the board migration') WHERE id = ?",
+                     (int(time.time()), run_id))
+        conn.execute("UPDATE tasks SET current_run_id = NULL WHERE current_run_id = ?", (run_id,))
+        closed_run(conn, run_id)
+    conn.execute(f"{_CLEAR_CLAIM} WHERE status IN {_CLOSED} "
+                 "AND (claim_lock IS NOT NULL OR claim_expires IS NOT NULL OR worker_pid IS NOT NULL)")
+    double = [r[0] for r in conn.execute("SELECT task_id FROM task_runs WHERE ended_at IS NULL "
+                                         "GROUP BY task_id HAVING COUNT(*) > 1 ORDER BY task_id")]
+    if double:
+        logging.getLogger(__name__).error(
+            "kanban: %s has two open runs for %s, so the database does not refuse a second one there; end the stale run",
+            conn.execute("PRAGMA database_list").fetchone()[2], ", ".join(double))
+    else:
+        conn.execute(ONE_OPEN_RUN_INDEX)
+    if not _has_claim_mirror(conn):
+        # Until now the readers acted on the card's copy: where the two differ it wins, once.
+        conn.execute(f"UPDATE task_runs SET ({_CLAIM}) = (SELECT {_CLAIM} FROM tasks WHERE id = task_runs.task_id) "
+                     "WHERE ended_at IS NULL AND id IN (SELECT current_run_id FROM tasks WHERE status = 'running')")
+    for sql in CLAIM_MIRROR_TRIGGERS:
+        conn.execute(sql)
+
+
 def ensure_identity(conn: sqlite3.Connection, slug: Optional[str]) -> None:
     """Write the board's id once. ``slug`` None = no board owns this file (a snapshot, a copy): no id."""
     if slug:
@@ -397,3 +474,70 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
     conn.execute("DELETE FROM board_identity")
     ensure_identity(conn, slug)
     conn.execute("UPDATE board_identity SET source_board_id = ?", (source_board_id,))
+
+
+def _set_origin(conn: sqlite3.Connection, task_id: str, name: str, value: str, *, source: str,
+                message: Optional[str] = None, by: Optional[str] = None) -> None:
+    now = int(time.time())
+    conn.execute("UPDATE task_attrs SET removed_at = ? WHERE task_id = ? AND name = ? AND removed_at IS NULL",
+                 (now, task_id, name))
+    conn.execute("INSERT INTO task_attrs (task_id, name, value, strength, source, reason, set_by, set_at) "
+                 "VALUES (?, ?, ?, 'soft', ?, ?, ?, ?)", (task_id, name, value, source, message, by, now))
+
+
+_ORIGIN_KEYS = (origin.STARTED_BY, "message_id", "started_by_source", origin.OWNER_NOTICES)
+
+
+def record_card_origin(conn: sqlite3.Connection, card: Mapping[str, Any], facts: origin.Facts) -> None:
+    """Store :func:`kanban_started_by.facts` of a new card (t_959718ee; caller's transaction)."""
+    (known, line), by = facts, card.get("created_by")
+    if known:
+        _set_origin(conn, card["id"], origin.STARTED_BY, known[0], source=known[2], message=known[1], by=by)
+    if line:
+        _set_origin(conn, card["id"], origin.OWNER_NOTICES, line, source="flag", by=by)
+
+
+def inherit_card_origin(conn: sqlite3.Connection, root_id: str, child_id: str) -> None:
+    """A decomposition child was started by what started its root. What a minter said about the root wins over what
+    the child's own text suggests; a root whose class was itself derived does not."""
+    root = card_origin(conn, root_id)
+    started = root[origin.STARTED_BY]
+    if started and (root["started_by_source"] == "flag" or not card_origin(conn, child_id)[origin.STARTED_BY]):
+        _set_origin(conn, child_id, origin.STARTED_BY, started, source="inherited", message=root["message_id"])
+
+
+def card_origins(conn: sqlite3.Connection, task_id: Optional[str] = None) -> dict[str, dict[str, Optional[str]]]:
+    """``{card: {started_by, message_id, started_by_source, owner_notices}}`` of every card (or of ``task_id``) with
+    either fact recorded; None for the fact that is not."""
+    if not _columns(conn, "task_attrs"):  # an older board file
+        return {}
+    one, args = (" AND task_id = ?", (task_id,)) if task_id else ("", ())
+    cards: dict[str, dict[str, Optional[str]]] = {}
+    for card, name, value, source, message in conn.execute(
+            "SELECT task_id, name, value, source, reason FROM task_attrs WHERE name IN (?, ?) "
+            f"AND removed_at IS NULL{one} ORDER BY id", (origin.STARTED_BY, origin.OWNER_NOTICES, *args)):
+        facts = cards.setdefault(card, dict.fromkeys(_ORIGIN_KEYS))
+        facts.update({name: value, "message_id": message, "started_by_source": source}
+                     if name == origin.STARTED_BY else {name: value})
+    return cards
+
+
+def card_origin(conn: sqlite3.Connection, task_id: str) -> dict[str, Optional[str]]:
+    """:func:`card_origins` of one card, every value None when nothing is recorded."""
+    return card_origins(conn, task_id).get(task_id) or dict.fromkeys(_ORIGIN_KEYS)
+
+
+def edit_card_origin(conn: sqlite3.Connection, task_id: str, started_by: Optional[str], owner_notices: Optional[str],
+                     by: Optional[str]) -> bool:
+    """Set the given facts (:func:`kanban_started_by.check_edit` passed them) on a card. False: unknown id."""
+    said, line = origin.parse(started_by), origin.notice(owner_notices)
+    with write_txn(conn):
+        if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+            return False
+        if said:
+            had = card_origin(conn, task_id)
+            message = said[1] or (had["message_id"] if had[origin.STARTED_BY] == said[0] else None)
+            _set_origin(conn, task_id, origin.STARTED_BY, said[0], source="flag", message=message, by=by)
+        if line:
+            _set_origin(conn, task_id, origin.OWNER_NOTICES, line, source="flag", by=by)
+    return True

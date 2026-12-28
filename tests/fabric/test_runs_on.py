@@ -2,6 +2,7 @@
 clock. A computer here is a thread with its own host name and HERMES_HOME."""
 from __future__ import annotations
 
+import argparse
 import json
 import socket
 import threading
@@ -12,6 +13,8 @@ import pytest
 
 from cron import jobs, runs_on, scheduler
 from fabric.contracts import wire
+from hermes_cli import cron as cron_cli
+from hermes_cli.subcommands.cron import build_cron_parser
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
 T0 = datetime(2026, 12, 25, 0, 0, tzinfo=UTC)
@@ -55,7 +58,14 @@ def rig(tmp_path, monkeypatch):
                     self.ran.append((self.now, job["id"], host))
                     jobs.mark_job_run(job["id"], True)
             self.here.run = run
-            return self.on(host, home, scheduler.tick, verbose=False, **kwargs)
+            return self.on(host, home, kwargs.pop("entry", scheduler.tick), **{"verbose": False, **kwargs})
+
+        def cli(self, host, home, *argv):
+            """``hermes cron tick <argv>`` on *host*: parsed by the real parser, run by the real command."""
+            parser = argparse.ArgumentParser()
+            build_cron_parser(parser.add_subparsers(dest="command"), cmd_cron=cron_cli.cron_command)
+            args = parser.parse_args(["cron", "tick", *argv])
+            return self.tick(host, home, entry=lambda verbose: cron_cli.cron_command(args))
 
     r = Rig()
     monkeypatch.setattr(socket, "gethostname", lambda: getattr(r.here, "host", "nobody"))
@@ -193,3 +203,41 @@ def test_the_off_path_makes_no_new_call(rig, monkeypatch):
     assert rig.due("mac-studio-m3u", home) == ["plain"]
     rows = [{"id": "a"}, {"id": "b", "runs_on": None}]
     assert runs_on.rows_for_this_host(rows) is rows
+
+
+def _store_bytes(home):
+    return {p.name: p.read_bytes() for p in sorted((home / "cron").iterdir()) if p.is_file()}
+
+
+def test_the_named_rows_only_tick_command_runs_only_the_rows_that_name_this_computer(rig):
+    rows = [row("plain"), row("mine", runs_on="msa2-1"), row("studio-row", runs_on="mac-studio")]
+    home = rig.store("pool", rows)
+    assert rig.cli("msa2-1.lan", home, "--named-rows-only") == 0
+    assert rig.ran == [(T0, "mine", "msa2-1.lan")]
+    left = {job["id"]: job["next_run_at"] for job in rig.on("setup", home, jobs.load_jobs)}
+    assert (left["plain"], left["studio-row"]) == (T0.isoformat(), T0.isoformat()), "left due for their owners"
+
+
+def test_the_tick_command_without_the_flag_selects_as_before(rig, monkeypatch):
+    rows = [row("plain"), row("mine", runs_on="msa2-1"), row("studio-row", runs_on="mac-studio")]
+    home = rig.store("studio", rows)
+    seen = []
+    tick = scheduler.tick
+    monkeypatch.setattr(scheduler, "tick", lambda *args, **kwargs: seen.append((args, kwargs)) or tick(*args, **kwargs))
+    assert rig.cli("mac-studio-m3u", home) == 0
+    assert seen == [((), {"verbose": True, "lane": "all", "headless": True})], "the call the command made before the flag"
+    assert [job for _, job, _ in rig.ran] == ["plain", "studio-row"]
+
+
+@pytest.mark.parametrize("registry", ["this computer is not in it", "no file", "not readable"])
+def test_named_rows_only_on_a_computer_the_registry_does_not_carry_runs_nothing(rig, capsys, registry):
+    home = rig.store("pool", [row("plain"), row("mine", runs_on="stranger")])
+    if registry == "no file":
+        (home / runs_on.HOSTS_REL).unlink()
+    elif registry == "not readable":
+        (home / runs_on.HOSTS_REL).write_text("{", encoding="utf-8")
+    before = _store_bytes(home)
+    assert rig.cli("stranger", home, "--named-rows-only") == 2
+    assert rig.ran == [] and _store_bytes(home) == before, "no run, no lock file, no write"
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "refused" in err and str(runs_on.HOSTS_REL) in err

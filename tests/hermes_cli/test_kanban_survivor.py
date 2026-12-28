@@ -198,6 +198,12 @@ def test_workspace_deletion_has_one_choke_point():
         # finalize: rm -rf of the staging dir after rsync merged it into the workspace (the workspace is the target
         # of the merge, never of the rm).
         ("kanban_carry_background.py", "finalize"),
+        # t_5eb5b001, held for the operator's read on #1651: the board move's own staging, <home>/kanban/coordinator-move/
+        # in-<token> and replaced only; the function refuses any other name.
+        ("kanban_coordinator.py", "_discard"),
+        # t_49ce70da, held for the operator's read on #1864: a pool host's own record of one run's loop,
+        # ~/.hermes-worker/loops/<fence> (or the .new-* directory a start left there); the function refuses any other parent.
+        ("kanban_loop_attach.py", "_discard"),
     }
 
 
