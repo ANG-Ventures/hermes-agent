@@ -549,10 +549,13 @@ def _job_for_text(job_id: Optional[str]) -> Optional[dict]:
 
 
 def _refire_allowed(job_id: Optional[str]) -> bool:
-    """Whether cron will accept the one re-fire of this run, which is not counted yet."""
+    """Whether cron will accept the one re-fire of this run. ``mark_job_run`` has yet to count the run,
+    and never counts a manual one (``cron/extra_fire.py``)."""
+    from cron import extra_fire
     from cron.jobs import restart_refire_refusal
 
-    return restart_refire_refusal(_job_for_text(job_id), run_counted=False) is None
+    job = _job_for_text(job_id)
+    return job is not None and restart_refire_refusal(job, run_counted=extra_fire.is_extra(job)) is None
 
 
 def drain_kill_followup(job: Optional[dict], *, refire: bool) -> str:

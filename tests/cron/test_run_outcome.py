@@ -164,7 +164,10 @@ def test_an_older_ledger_gets_the_columns_and_keeps_its_rows(env):
 def test_a_script_that_outlived_the_gateway_gets_the_same_outcome(env, counted):
     from cron import script_outcome_records as records
     from cron.executions import create_execution, give_up_execution, ledger_path
-    from cron.jobs import mark_job_run
+    from cron.jobs import _job_output_dir, mark_job_run
+
+    def saved_output():
+        return [doc.read_text(encoding="utf-8") for doc in _job_output_dir(job["id"]).glob("*.md")]
 
     job = _job(env, "exit 0", findings_rc=[4, 5])
     row = create_execution(job["id"], source="scheduled")
@@ -178,16 +181,23 @@ def test_a_script_that_outlived_the_gateway_gets_the_same_outcome(env, counted):
     if counted:
         mark_job_run(job["id"], False, "Interrupted: the scheduler process exited", status="unknown")
 
-    # A ledger that cannot be written keeps the exit record, the only copy, and grades nothing yet.
+    # A ledger that cannot be written keeps the exit record and grades nothing yet. The output is saved at
+    # once, because a newer run drops the record, and only once, however often the pass is retried.
     before = _stored(job["id"])[0].get("last_error")
     with contextlib.closing(sqlite3.connect(ledger_path())) as conn:
         conn.execute("CREATE TRIGGER refuse BEFORE UPDATE OF exit_code ON executions "
                      "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
         assert records.settle() == 0
+        first = saved_output()
+        assert len(first) == 1 and "Script exited with code 76" in first[0]
+        for doc in _job_output_dir(job["id"]).glob("*.md"):
+            doc.rename(doc.with_name("first.md"))  # the file name is the second it was written in
+        assert records.settle() == 0
         conn.execute("DROP TRIGGER refuse")
     assert Path(f"{base}.rc").exists() and _stored(job["id"])[0].get("last_error") == before
 
     assert records.settle() == 1
+    assert saved_output() == first and not list(base.parent.glob(f"{base.name}*"))
     got, stored = _stored(job["id"])
     assert got["last_status"] == "error"
     assert got["last_error"] == ("Script exited with code 4 (read from the script's own exit status after the "
@@ -280,17 +290,20 @@ def test_cancel_text_tells_an_operator_from_a_lost_claim(env):
     assert (outcome.kind, outcome.cut_by) == ("cancelled", None)
 
 
-@pytest.mark.parametrize("withheld, fields, refire", [
-    (False, {}, True),
-    (True, {}, False),
-    (False, {"restart_requeue_count": 1}, False),
-    (False, {"repeat": {"times": 2, "completed": 1}}, False),
-], ids=["accepted", "withheld", "re-fire-spent", "final-repetition"])
-def test_shutdown_cut_text(env, withheld, fields, refire):
+@pytest.mark.parametrize("withheld, manual, fields, refire", [
+    (False, False, {}, True),
+    (True, False, {}, False),
+    (False, False, {"restart_requeue_count": 1}, False),
+    (False, False, {"repeat": {"times": 2, "completed": 1}}, False),
+    (False, True, {"repeat": {"times": 2, "completed": 1}}, True),  # a manual run spends no repetition
+], ids=["accepted", "withheld", "re-fire-spent", "final-repetition", "manual-before-final-repetition"])
+def test_shutdown_cut_text(env, withheld, manual, fields, refire):
     import cron.scheduler as sched
-    from cron.jobs import mark_job_run, request_restart_requeue
+    from cron.jobs import claim_job_for_fire, mark_job_run, request_restart_requeue
 
     job_id = _job(env, "exit 0", **fields)["id"]
+    if manual:
+        assert claim_job_for_fire(job_id, manual=True)
     started, release = env / "started", env / "release"
 
     def stop():

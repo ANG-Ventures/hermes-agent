@@ -48,7 +48,8 @@ RECORDS_DIRNAME = "script-runs"
 STRAY_RECORD_MAX_AGE_SECONDS = 7 * 24 * 3600
 # The settle output doc keeps the tail of the captured stdout/stderr, not an unbounded file.
 _OUTPUT_TAIL_BYTES = 16 * 1024
-_SUFFIXES = (".json", ".pid", ".rc", ".rc.tmp", ".out", ".err")
+# ``.saved``: settle has written the output doc, so a retried pass does not write it again.
+_SUFFIXES = (".json", ".pid", ".rc", ".rc.tmp", ".out", ".err", ".saved")
 # A record with no script identity at all (no note_pid, no shim .pid) this long after begin():
 # the shim never started (its first act writes .pid), so no exit status can ever arrive.
 _NO_SCRIPT_GRACE_SECONDS = 60
@@ -393,14 +394,18 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
             + (f"\n\nstderr:\n{stderr}" if stderr else "")
             + "\n"
         )
-        # Save the ledger columns and the output BEFORE grading the run: with the owner dead the
+        # Save the output and the ledger columns BEFORE grading the run: with the owner dead the
         # record holds the only copy, so a failed save keeps it and grades nothing; the next pass
-        # retries all three (Prism 90a59cadf99a). Grading first would count the run twice on that retry.
+        # retries (Prism 90a59cadf99a). Grading first would count the run twice on that retry. The
+        # output goes first: a newer attempt drops the record before a retry gets to it.
+        saved = Path(str(base) + ".saved")
         try:
+            if not saved.exists():
+                save_job_output(job_id, doc)
+                saved.touch()
             with run_outcome.scope(job_id, execution_id):
                 run_outcome.note(outcome)
                 record_settled_outcome(execution_id)
-            save_job_output(job_id, doc)
         except Exception:
             logger.warning("Job '%s': could not save settled output; script outcome %s kept for "
                            "a later pass", job_id, execution_id, exc_info=True)
