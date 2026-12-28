@@ -1262,7 +1262,7 @@ def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[
     is followed through the state.db row's ``session_key``. Raises
     ``kanban_home_route.SessionLookupError`` if state.db cannot be read."""
     sid = (home_sid or "").strip()
-    if sid.startswith("operator:") or store is None:
+    if store is None:
         return None
     if conversation_id:
         from gateway.kanban_home_route import recorded_chat
@@ -1272,7 +1272,7 @@ def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[
             return None
         entry = store.lookup_by_session_key(chat.session_key)
         return entry if getattr(entry, "session_id", None) == chat.current_session_id else None
-    if not sid:
+    if not sid or sid.startswith("operator:"):
         return None
     if ":" in sid:
         return store.lookup_by_session_key(sid)
