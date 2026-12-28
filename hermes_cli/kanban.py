@@ -56,6 +56,7 @@ from hermes_cli.kanban_parser import (
 )
 from hermes_cli.kanban_pr_freshness import DraftPrError
 from hermes_cli.kanban_branch_base import StaleBaseError
+from hermes_cli import kanban_close_receipts
 from hermes_cli.kanban_open_pr import ClosedUnmergedPrError, RoutedPrOpenError
 from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
@@ -3812,15 +3813,14 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     no_receipt = False
     with kbc.connect_closing() as conn:
         for tid in ids:
-            # Goal-mode judge gate (mirrors tools/kanban_tools.py). Apply it
-            # to every terminal handoff so request-review cannot bypass the
-            # acceptance contract that protects complete.
-            # A superseded close has no work for the judge to grade; gating it
-            # would push the worker back into exiting silently.
-            gate_err = None if (superseded_by is not None or external is not None) else _goal_gate_error(
-                conn, tid, (summary or args.result or "").strip(), "completion",
-                "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
-                "Provide evidence matching the task's acceptance criteria.")
+            # An operator's close waits for the handback's follow-ups. Then the goal-mode judge gate (mirrors
+            # tools/kanban_tools.py), on every terminal handoff so request-review cannot bypass the acceptance
+            # contract. A superseded close has no work to grade; gating it would make the worker exit silently.
+            gate_err = kanban_close_receipts.refusal(tid, _profile_author()) or (
+                None if (superseded_by is not None or external is not None) else _goal_gate_error(
+                    conn, tid, (summary or args.result or "").strip(), "completion",
+                    "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
+                    "Provide evidence matching the task's acceptance criteria."))
             if gate_err:
                 print(gate_err, file=sys.stderr)
                 failed.append(tid)
