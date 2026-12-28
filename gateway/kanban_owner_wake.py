@@ -1175,7 +1175,21 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
         status = p.get("status")
         if status not in PARKED_STATUSES or machine_comment(p.get("author"), item["actor_sid"]):
             return None
-        if item["actor_sid"] == str(r["home_sid"] or ""):
+        from hermes_cli import kanban_db_notify
+
+        if kanban_db_notify.homes_mode() == "on":
+            from hermes_cli import conversations
+
+            home = kanban_db_notify.inherited_home(conn, r["task_id"]).get("home_conversation_id")
+            if home:
+                try:
+                    actor = p.get("actor_conversation_id") or conversations.of_session(item["actor_sid"])
+                except conversations.ConversationConflict:
+                    actor = None
+                if actor and actor in conversations.ids_for(home):
+                    return None
+                item["foreign_chat"] = True
+        if not item.get("foreign_chat") and item["actor_sid"] == str(r["home_sid"] or ""):
             return None   # the owner's own comment
         item.update(trigger=TRIGGER_FOREIGN_COMMENT, status=status,
                     reason=comment_text(conn, r["task_id"], p.get("comment_id")))
@@ -1203,14 +1217,19 @@ def read_card(kb: Any, board: str, task_id: str) -> Optional[dict]:
     conn = kb.connect_readonly(board=board)
     conn.row_factory = sqlite3.Row
     try:
+        from hermes_cli import kanban_db_notify
+
         row = conn.execute("SELECT session_id, body, title, status FROM tasks WHERE id = ?",
                            (task_id,)).fetchone()
+        if row and kanban_db_notify.homes_mode() == "on":
+            return {**dict(row), **kanban_db_notify.inherited_home(conn, task_id)}
     finally:
         conn.close()
     return dict(row) if row else None
 
 
-def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]]):
+def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]],
+                  conversation_id: Optional[str] = None):
     """The live session-store entry that owns a card, or None.
 
     ``tasks.session_id`` is either a raw session id or (gateway-created cards)
@@ -1220,6 +1239,14 @@ def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[
     sid = (home_sid or "").strip()
     if not sid or sid.startswith("operator:") or store is None:
         return None
+    if conversation_id:
+        from gateway.kanban_home_route import recorded_chat
+
+        chat = recorded_chat(conversation_id)
+        if not chat or not chat.session_key:
+            return None
+        entry = store.lookup_by_session_key(chat.session_key)
+        return entry if getattr(entry, "session_id", None) == chat.current_session_id else None
     if ":" in sid:
         return store.lookup_by_session_key(sid)
     entry = store.lookup_by_session_id(sid)
@@ -1506,7 +1533,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         card["title"] = current.get("title") or card.get("title") or ""
         try:
             entry = await asyncio.to_thread(resolve_owner, store, card["home_sid"],
-                                            _hr.read_session_row)
+                                            _hr.read_session_row,
+                                            None if card.get("recipient") else current.get("home_conversation_id"))
         except _hr.SessionLookupError as exc:
             logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)
             continue
@@ -1526,7 +1554,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         # the last blocker, so protected triggers skip the own-session cut too.
         items = [i for i in card["items"]
                  if i.get("trigger") in _ns.NEVER_SUPPRESS_TRIGGERS
-                 or not (i.get("actor_sid") and i["actor_sid"] in own)]
+                 or i.get("foreign_chat") or not (i.get("actor_sid") and i["actor_sid"] in own)]
         _log_needs_input_cut(key, card["items"], items, "made by the owner session itself")
         # t_b087ccd7: one comment wake per card per debounce window, by comment time, counted only after the
         # owner's own comments are cut so one cannot reserve the window (Prism d393bbec54a2).

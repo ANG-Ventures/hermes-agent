@@ -10,6 +10,7 @@ import logging
 import os
 from typing import Any, Dict, List, Optional
 
+from agent.fork_ext import lane_door
 from agent.secret_scope import get_secret
 from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, success_response
 from agent.only_model_endpoint import admit_model_client
@@ -121,7 +122,7 @@ class DeepInfraImageGenProvider(StaticImageGenProvider):
         if err:
             return err
         fail = error_factory("deepinfra", aspect, model=model_id, prompt=prompt)
-        client = admit_model_client(openai.OpenAI(api_key=api_key, base_url=deepinfra_base_url(di_cfg)))
+        client = admit_model_client(lane_door.sdk_client(openai.OpenAI, api_key=api_key, base_url=deepinfra_base_url(di_cfg)))
         try:
             response = client.images.generate(model=model_id, prompt=prompt, size=size, n=1)
         except Exception as exc:

@@ -18,7 +18,7 @@ The move, run on a computer that is one of its two ends (the other is reached by
 0. a new home (or an ``--also`` computer) that has cards of its own is refused before anything is copied: only a home
    without cards, or one the board has left, is written over. So is a new home that is not fit (:func:`fit`): a
    SQLite with the WAL-reset bug or one that opens a new board outside WAL, another runtime commit, a pool host's
-   worker key missing, no pool host that answers it;
+   worker key missing, no pool host that answers it, or no pool at all on a computer that is not the board's first;
 1. copy while everything runs: an online backup of every ``kanban.db`` under the kanban home (the default board's and
    every named board's), then rsync of those copies, the attachment trees and the boards' own files. The first copy
    reserves the old home for this move (``coordinator-move/reserved``), so a second move is refused;
@@ -70,6 +70,7 @@ SSH = ("ssh", "-o", "BatchMode=yes")
 STEP_S = 3600              # one step on one end: a backup of every database, or the checks before the board is taken
 COPY_S = 6 * 3600          # one rsync pass; the first one carries every attachment
 CALL_S = 600               # one forwarded `hermes kanban` or tool call
+NOTIFY_S = 120             # one question of a gateway's notifier tick: a home that hangs is a home that is silent
 # Beside a kanban.db and part of its board: history moved out of it (sqlite), and the files its writers keep.
 SIBLING_DBS = ("kanban-archive.db", "kanban-events-archive.db")
 SIDECARS = ("kanban.db.linear-checkpoint.json", "kanban.db.mint-cap.jsonl")
@@ -208,6 +209,16 @@ def guest_home(root: Optional[Path] = None) -> str:
     return f"the board's home is {socket.gethostname()}, not {pointer.origin}"
 
 
+def own_pool_host(root: Optional[Path] = None) -> str:
+    """The id of the pool host that is this computer, or "": this host name as the fleet's host registry knows it
+    (``kanban_worker_pool.pin_aliases``: pool ids, ssh aliases, host labels). On a home the board moved to that
+    entry is no destination for a loop, and no worker the move can count on: a loop placed on it runs here."""
+    from hermes_cli import kanban_worker_pool as kwp
+    fleet = (root if root is not None else _home()) / "fleet"
+    canon = kwp.pin_aliases(fleet).get(socket.gethostname().split(".", 1)[0].lower(), "")
+    return "" if canon == kwp.PIN_STUDIO else canon
+
+
 def refuse_if_away(db_path: Path) -> None:
     """Called by ``kanban_db_connect.connect`` before a writable open. The kanban home is read off the database's own
     path (``<root>/kanban.db``, ``<root>/kanban/boards/[_archived/]<slug>/kanban.db``), so a pinned or explicit path
@@ -282,7 +293,7 @@ def status(root: Path) -> dict:
 def fit(root: Path) -> dict:
     """What the board's home needs, as this computer has it. Both ends answer before a move stops the old home:
     a SQLite without the WAL-reset bug that opens a new board in WAL (the board's copy to the NAS reads the WAL),
-    the runtime commit, for a home with pool hosts each one's worker key and one host that answers it, and why its
+    the runtime commit, for a home with pool hosts other than itself each one's worker key and one that answers it, and why its
     dispatcher would place nothing on the pool (``pool_off``: the operator's switch, or a refused pool)."""
     from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_worker_pool as kwp
@@ -308,27 +319,37 @@ def fit(root: Path) -> dict:
     pool = kwp.read_pool(root / "fleet", kanban_cfg=kanban_cfg)        # as the dispatcher's tick reads it
     pool_off = ("kanban.worker_pool.enabled is false" if cfg_get(kanban_cfg, "worker_pool", "enabled", default=True) is False
                 else "; ".join(pool.warnings) if pool.refused else "")
-    keyed = [h for h in pool.pool_hosts if h.ssh_identity and os.access(os.path.expanduser(h.ssh_identity), os.R_OK)]
+    own = own_pool_host(root)       # not a worker of this home's dispatcher (guest_home)
+    others = [h for h in pool.pool_hosts if h.name.lower() != own]
+    keyed = [h for h in others if h.ssh_identity and os.access(os.path.expanduser(h.ssh_identity), os.R_OK)]
     problems += [f"pool host {h.name}: its worker key {h.ssh_identity} is not readable here"
-                 for h in pool.pool_hosts if h not in keyed]
+                 for h in others if h not in keyed]
     answered = next((h.name for h in keyed if not _run(kwp._ssh_argv(h, "true"), timeout=60).returncode), "")
     if keyed and not answered:
         problems.append(f"no pool host answers the worker key from here (asked {', '.join(h.name for h in keyed)})")
     return {"host": socket.gethostname(), "python": sys.executable, "sqlite": sqlite3.sqlite_version, "journal_mode": mode,
-            "commit": runtime_commit(), "pool_hosts": len(pool.pool_hosts), "pool_host_that_answered": answered,
+            "commit": runtime_commit(), "pool_hosts": len(others), "pool_host_that_answered": answered,
             "pool_off": pool_off, "problems": problems}
 
 
-def _refuse_unfit(old: dict, new: dict) -> None:
+def _refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
+    """``origin``: the computer the board first lived on (the old home's pointer; empty before a first move). Any
+    other new home starts no card on itself (:func:`guest_home`), so without a pool its dispatcher starts none. A
+    return to the first computer is never refused for its count of pool hosts: it starts its own cards."""
     problems = list(new["problems"])
+    home_again = bool(origin) and new["host"] == origin
     if new["commit"] != old["commit"]:
         problems.append(f"it runs commit {new['commit']}, the old home {old['host']} runs {old['commit']}")
     if old["pool_hosts"] and new.get("pool_off"):
         problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s) and the dispatcher there "
                         f"would place none: {new['pool_off']}")
-    elif old["pool_hosts"] and not new["pool_hosts"]:
+    elif old["pool_hosts"] and not new["pool_hosts"] and not home_again:
         problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s); fleet/kanban-pool.json and "
                         "fleet/fleet-roles.json name none there")
+    elif new["host"] != (origin or old["host"]) and (new.get("pool_off") or not new["pool_hosts"]):
+        problems.append("its dispatcher would start no card: a home the board moved to starts none on itself, and it "
+                        "places none on a pool host ("
+                        + (new.get("pool_off") or "fleet/kanban-pool.json and fleet/fleet-roles.json name none there") + ")")
     if problems:
         raise MoveRefused(f"{new['host']} is not fit to be the board's home; nothing was changed: " + "; ".join(problems))
 
@@ -754,7 +775,7 @@ def move(plan: MovePlan) -> dict:
         raise MoveRefused(f"{new['host']} is giving its own board to another computer")
     for there in (new, *(End(host, plan.remote_cmd).call("status") for host in plan.also)):
         _refuse_own_boards(there)
-    _refuse_unfit(src.call("fit"), dst.call("fit"))
+    _refuse_unfit(src.call("fit"), dst.call("fit"), old["pointer"]["origin"])
     back = ("--state", HERE, "--epoch", str(old["pointer"]["epoch"]), "--home", old["host"], "--token", token)
     reach = plan.reach or (plan.to if plan.to != HERE else "")
     t0, stopped = clock(), False
@@ -871,8 +892,9 @@ def _piped_stdin(args: argparse.Namespace) -> str:
     return base64.b64encode(sys.stdin.buffer.read()).decode()
 
 
-def _send(pointer: Pointer, verb: str, payload: dict, *, capture: bool) -> subprocess.CompletedProcess:
-    return _run([*SSH, pointer.ssh, f"{pointer.remote_cmd} kanban coordinator {verb}"], timeout=CALL_S,
+def _send(pointer: Pointer, verb: str, payload: dict, *, capture: bool,
+          timeout: float = CALL_S) -> subprocess.CompletedProcess:
+    return _run([*SSH, pointer.ssh, f"{pointer.remote_cmd} kanban coordinator {verb}"], timeout=timeout,
                 capture=capture, stdin=json.dumps(payload) + "\n")
 
 
@@ -1023,11 +1045,20 @@ def at_home(reader: str, pointer: Optional[Pointer] = None, /, **kwargs: Any) ->
         raise ValueError(f"at_home({reader}): the board is on this computer")
     if pointer.state == MOVING or not pointer.ssh:
         raise KanbanBoardAway(pointer.line())
-    done = _send(pointer, "serve-reader", {"reader": reader, "kwargs": kwargs, "env": _forwarded_env()}, capture=True)
+    try:
+        done = _send(pointer, "serve-reader", {"reader": reader, "kwargs": kwargs, "env": _forwarded_env()},
+                     capture=True, timeout=NOTIFY_S if reader.startswith("notify-") else CALL_S)
+    except subprocess.TimeoutExpired as exc:    # the home may have run it: for the caller, an answer that was lost
+        raise KanbanBoardAway(f"{pointer.line()}; it did not answer {reader} within {exc.timeout:.0f} s") from None
+    except OSError as exc:                      # ssh did not start (no file handle, no process slot): not asked
+        raise KanbanBoardAway(f"{pointer.line()}; {reader} could not be sent: {exc}") from None
     if done.returncode or not done.stdout.strip():
         raise KanbanBoardAway(f"{pointer.line()}; it did not answer {reader} (rc {done.returncode}): "
                               f"{done.stderr.strip()[-300:]}")
-    return json.loads(done.stdout.strip().splitlines()[-1])
+    try:
+        return json.loads(done.stdout.strip().splitlines()[-1])
+    except ValueError:
+        raise KanbanBoardAway(f"{pointer.line()}; its answer to {reader} cannot be read") from None
 
 
 def slash_created_here(rest: str, **kw: Any) -> list:
@@ -1201,7 +1232,13 @@ def _serve_reader(payload: dict) -> int:
         return 1
     _as_caller({"env": payload.get("env")})
     module, _, name = READERS[str(payload["reader"])].partition(":")
-    with contextlib.redirect_stdout(sys.stderr):
+    route = contextlib.nullcontext()
+    if payload["reader"] in ("slash", "slash-created"):
+        from gateway.session_context import scoped_session_key
+
+        # _forwarded_env already carries the invoking route, not the remote process's turn.
+        route = scoped_session_key(os.environ.get("HERMES_SESSION_KEY", ""))
+    with route, contextlib.redirect_stdout(sys.stderr):
         answer = getattr(importlib.import_module(module), name)(**payload["kwargs"])
     print(json.dumps(answer))
     return 0

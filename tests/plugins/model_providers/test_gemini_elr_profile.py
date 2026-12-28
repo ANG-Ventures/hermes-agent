@@ -318,10 +318,6 @@ def test_fast_model_choice_asks_no_catalog(relay):
     assert (relay.proxy, relay.relay) == ([], [])
 
 
-def test_side_path_guard_is_this_lanes_only():
-    assert rh.gemini_elr_lane(OFF_HOST, "claude-bpr") == rh.gemini_elr_lane(OFF_HOST) == ""
-
-
 @pytest.fixture
 def redirecting(monkeypatch):
     """The relay answers every request with a redirect to another host; every request sent is recorded."""

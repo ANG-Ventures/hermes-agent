@@ -365,7 +365,7 @@ For users on `provider: auto` (no explicit aux provider), the existing auto-dete
 
 ### Optional: per-task fallback chain
 
-If you want a different fallback ordering than "main agent model first", configure `fallback_chain` explicitly. Each entry needs at least `provider`; `model`, `base_url`, and `api_key` are optional.
+If you want a different fallback ordering than "main agent model first", configure `fallback_chain` explicitly. Each entry needs at least `provider`; `model`, `base_url`, and `api_key` are optional. In a `compression` chain, an entry that gives a built-in provider its own `base_url` also needs `api_key` or `key_env`: when a stalled or refused summary is retried, an entry without a key is skipped with a warning, because the provider's stored key is not sent to another endpoint.
 
 ```yaml
 auxiliary:

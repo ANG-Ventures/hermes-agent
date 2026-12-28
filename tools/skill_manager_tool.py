@@ -27,6 +27,7 @@ import hermes_yaml as yaml
 from utils import atomic_write_text, is_truthy_value
 from hermes_constants import get_default_hermes_root, get_hermes_home
 from hermes_cli.config import cfg_get
+from agent import skill_utils
 from agent.skill_utils import (
     extract_skill_description,
     get_skill_desc_limit,
@@ -46,8 +47,10 @@ from tools.skill_manager_batch import (
 from tools.skill_manager_scan import (
     _background_origin, _introduced_findings, _replaying_background_write, _scan_baseline)
 from tools.skills_guard import scan_skill, should_allow_install, format_scan_report
-from tools.skills_tool import _skills_dir
+from tools.skills_tool import _declared_skill_name, _skills_dir
+from tools.skill_name_index import table_for
 from tools.skill_usage import _held_locks, skill_file_lock
+from utils.files import file_signature
 
 logger = logging.getLogger(__name__)
 
@@ -123,14 +126,41 @@ def _skill_mutation_lock(name: str):
 def _skill_mutation_locks(names):
     """Every lock of an atomic batch: name locks, then resolved-target locks, each in one stable
     path order (deadlock-free across batches). A re-entered name lock means an outer frame (the
-    batch) already holds this skill's target lock, so it is not looked up again."""
+    batch) already holds this skill's target lock, so it is not looked up again.
+
+    The full walk that finds the targets runs here, under the name locks; the call's memo keeps it for
+    the ledger and the handler. Nothing looked up before the lock is reused under it. When a target
+    changed or moved while this call waited for its lock, the names are looked up again; if that gives
+    a skill whose lock is not held, the target locks are released and taken anew."""
     held = getattr(_held_locks, "paths", set())
     name_locks = {n: _skill_lock_path(n) for n in names}
-    targets = {t for n, p in name_locks.items() if p not in held and (t := _skill_target_lock_path(n))}
-    stack = ExitStack()
-    for lock_path in [*sorted(set(name_locks.values())), *sorted(targets)]:
-        stack.enter_context(skill_file_lock(lock_path))
-    return stack
+    fresh = [n for n, p in name_locks.items() if p not in held]
+    memo = _open_memo()
+    with ExitStack() as stack:
+        for lock_path in sorted(set(name_locks.values())):
+            stack.enter_context(skill_file_lock(lock_path))
+        if fresh and memo is not None:
+            memo.clear()
+            memo.walk_only = True
+            stack.callback(setattr, memo, "walk_only", False)
+
+        def find_targets():
+            return {t for n in fresh if (t := _skill_target_lock_path(n))}
+
+        targets = find_targets()
+        while True:
+            before = _memo_signatures(memo)
+            with ExitStack() as target_locks:
+                for lock_path in sorted(targets):
+                    target_locks.enter_context(skill_file_lock(lock_path))
+                # A skill in an unmounted shared group is in no memo answer: compare the targets as well.
+                if memo is not None and (_memo_signatures(memo) != before or find_targets() != targets):
+                    memo.clear()
+                    if not (found := find_targets()) <= targets:
+                        targets = found
+                        continue
+                stack.push(target_locks.pop_all())
+                return stack.pop_all()
 
 
 def _remove_file_carry_fence():
@@ -494,22 +524,13 @@ def _read_frontmatter_name(skill_md: Path) -> Optional[str]:
     must never break the directory-name match, and an unreadable SKILL.md
     simply has no second name to offer. The value is truncated with the
     same ``MAX_NAME_LENGTH`` budget skills_list applies when displaying it.
+    An unchanged file is not read again (skill_view's own memo).
     """
-    try:
-        from agent.skill_utils import parse_frontmatter
-
-        content = skill_md.read_text(encoding="utf-8-sig", errors="replace")[:4000]
-        frontmatter, _ = parse_frontmatter(content)
-    except OSError:
-        logger.debug("frontmatter read failed for %s", skill_md, exc_info=True)
-        return None
-    name = frontmatter.get("name")
-    if isinstance(name, str):
-        return name[:MAX_NAME_LENGTH]
-    return None
+    name = _declared_skill_name(skill_md)
+    return name[:MAX_NAME_LENGTH] if isinstance(name, str) else None
 
 
-def _discover_skill(name: str) -> Optional[dict[str, Any]]:
+def _discover_skill(name: str, walked: Optional[dict[Path, list[Path]]] = None) -> Optional[dict[str, Any]]:
     """Find a skill (local skills dir, then skills.external_dirs) -> ``{"path": Path}`` | None.
 
     Accepts the bare dir name (``axolotl``; matches category-nested skills too) and the
@@ -524,7 +545,9 @@ def _discover_skill(name: str) -> Optional[dict[str, Any]]:
     directory/categorized match, so one skill's frontmatter cannot shadow another
     skill's directory. A display name held by two or more distinct skills resolves to
     nothing: like skill_view's same-tier collision refusal, refusing to guess beats
-    silently mutating the wrong skill; the directory name still resolves."""
+    silently mutating the wrong skill; the directory name still resolves.
+
+    *walked* (skills dir -> its skill dirs) is read, and filled, instead of walking a dir twice."""
     from agent.skill_utils import get_all_skills_dirs
     local_root = None
     if "/" in name or "\\" in name:
@@ -546,7 +569,11 @@ def _discover_skill(name: str) -> Optional[dict[str, Any]]:
                 is_local = skills_dir.resolve() == local_root
             except OSError:
                 is_local = skills_dir == local_root
-        for skill_dir in _iter_skill_dirs(skills_dir):
+        if walked is None:
+            skill_dirs = _iter_skill_dirs(skills_dir)
+        elif (skill_dirs := walked.get(skills_dir)) is None:
+            skill_dirs = walked[skills_dir] = list(_iter_skill_dirs(skills_dir))
+        for skill_dir in skill_dirs:
             if skill_dir.name == name:
                 return {"path": skill_dir}
             if local_root is not None and (
@@ -573,12 +600,20 @@ def _discover_skill(name: str) -> Optional[dict[str, Any]]:
 
 
 class _OperationMemo(dict):
-    """name -> discovery answer for ONE public skill_manage call, owned by the calling thread."""
-    __slots__ = ("closed", "thread")
+    """name -> discovery answer for ONE public skill_manage call, owned by the calling thread, and the
+    folder walk behind those answers (``walked``), so a second name costs no second walk."""
+    __slots__ = ("closed", "guessed", "thread", "walk_only", "walked")
 
     def __init__(self):
         super().__init__()
         self.thread, self.closed = threading.get_ident(), False
+        self.walk_only = False  # the skill locks are held, or a guess was refused: no more table answers
+        self.guessed = False  # the name table answered something before the lock
+        self.walked: dict[Path, list[Path]] = {}
+
+    def clear(self):
+        super().clear()
+        self.walked.clear()
 
 
 # A context copied into another thread carries the memo object along;
@@ -586,18 +621,58 @@ class _OperationMemo(dict):
 _SKILL_OPERATION_MEMO = _ctxvars.ContextVar("skill_operation_memo", default=None)
 
 
+def _open_memo() -> Optional[_OperationMemo]:
+    """The memo of the skill_manage call running on this thread, if any."""
+    memo = _SKILL_OPERATION_MEMO.get()
+    return None if memo is None or memo.closed or memo.thread != threading.get_ident() else memo
+
+
+def _memo_signatures(memo: Optional[_OperationMemo]) -> dict:
+    """What identifies the SKILL.md behind each remembered answer right now."""
+    def signature(found):
+        with suppress(OSError):
+            return file_signature(os.stat(found["path"] / "SKILL.md"))
+        return None
+    return {name: signature(found) for name, found in (memo or {}).items() if found}
+
+
 def _find_skill(name: str) -> Optional[dict[str, Any]]:
     """``_discover_skill`` with a per-call memo: one public skill_manage call resolves a name in
-    preflight, ledger capture, the handler and post-capture. The memo is emptied on entering the
+    preflight, ledger capture and the handler. The memo is emptied on entering the
     per-skill mutation lock (so nothing taken before the lock is reused under it), after the
     handler (a mutation can change which copy wins for ANY name)
-    and never outlives the call, so no answer is reused across calls, threads or sessions."""
-    memo = _SKILL_OPERATION_MEMO.get()
-    if memo is None or memo.closed or memo.thread != threading.get_ident():
+    and never outlives the call, so no answer is reused across calls, threads or sessions.
+
+    Before the lock the skill name table may answer (the preflight, repeated under the lock); once the
+    lock is held only a full walk does. A batch op's name stays the dir that walk found for it."""
+    memo = _open_memo()
+    if memo is None:
         return _discover_skill(name)
+    pinned = (_BATCH_SKILL_DIRS.get() or {}).get(name)
+    if pinned is not None and (pinned / "SKILL.md").is_file():
+        return {"path": pinned}
     if name not in memo:
-        memo[name] = _discover_skill(name)
+        if not memo.walk_only and (guess := _table_guess(name)) is not None:
+            memo.guessed = True
+            return {"path": guess}
+        memo[name] = _discover_skill(name, memo.walked)
     return memo[name]
+
+
+def _table_guess(name: str) -> Optional[Path]:
+    """The dir the name table gives for a bare *name*; None when it cannot tell."""
+    table = None if "/" in name else table_for(name, skill_utils.get_all_skills_dirs())
+    return table.directory(name) if table is not None else None
+
+
+def _drop_table_guess() -> bool:
+    """True when the name table answered something in this call; from now on only the full walk does.
+    ``guessed`` stays set, so skill_manage still repeats the preflight once it holds the locks."""
+    memo = _open_memo()
+    if memo is None or not memo.guessed:
+        return False
+    memo.walk_only = True
+    return True
 
 
 def _clear_skill_memo() -> None:
@@ -1292,20 +1367,29 @@ _ACTION_HANDLERS = {
     "remove_file": lambda a: _remove_file(a["name"], a["file_path"])}
 
 
+def _skill_after(action, name, result, before: Optional[Path]) -> Optional[Path]:
+    """The dir *name* holds after a successful *action*. The op wrote into a known dir; only a removed
+    entry point (or a delete) leaves the question open, and then the folders are walked again."""
+    written = Path(result["skill_md"]).parent if action == "create" else before
+    if action != "delete" and written is not None and (written / "SKILL.md").is_file():
+        return written
+    found = _find_write_target(name) if action in _LIBRARY_WRITE_ACTIONS else _find_skill(name)
+    return found["path"] if found else None
+
+
 def _record_success(action, name, result, *, file_path, absorbed_into, task_id,
-                    session_id, ledger_before) -> None:
+                    session_id, ledger_before, skill_dir=None) -> None:
     """Best-effort post-mutation side effects (never break the tool): ledger, prompt-cache
     clear, curator telemetry (which fires ``on_skill_lifecycle`` for plugins)."""
     with suppress(Exception):
         from tools import skill_ledger as _ledger
-        _post = _find_write_target(name) if action in _LIBRARY_WRITE_ACTIONS else _find_skill(name)
         # delete: consolidation vs prune, and whether the recoverable archive handled it
         _evidence = ({"absorbed_into": absorbed_into, "archived": bool(result.get("_archived"))}
                      if action == "delete" else {})
         _evidence.update({k: v for k, v in (("session_id", session_id), ("file_path", file_path)) if v})
         _ledger.record_mutation(
             action, name, before=ledger_before if ledger_before is not None else [],
-            after_root=_post["path"] if _post else None, evidence=_evidence)
+            after_root=_skill_after(action, name, result, skill_dir), evidence=_evidence)
     with suppress(Exception):
         from agent.prompt_builder import clear_skills_system_prompt_cache
         clear_skills_system_prompt_cache(clear_snapshot=True)
@@ -1334,8 +1418,8 @@ def _per_call_skill_memo(fn):
 
     @wraps(fn)
     def bound(*args, **kwargs):
-        if kwargs.get("operations") is not None:
-            return fn(*args, **kwargs)  # each batch op is its own flat call with its own memo
+        if _open_memo() is not None:
+            return fn(*args, **kwargs)  # an op of the batch that owns the memo
         memo = _OperationMemo()
         token = _SKILL_OPERATION_MEMO.set(memo)
         try:
@@ -1378,13 +1462,18 @@ def skill_manage(
     # to a helper: guards, ledger capture, patch matching, validation, rollback,
     # and the atomic replacement all belong to the same ownership window.
     with _skill_mutation_lock(name):
-        _clear_skill_memo()  # never reuse an answer taken before the lock (the preflight's)
+        # The preflight read the name table: ask again now that the walk has settled which skill this is.
+        memo = _open_memo()
+        if memo is not None and memo.guessed:
+            memo.guessed = False
+            if (preflight := _background_review_preflight(action, name)) is not None:
+                return json.dumps(preflight, ensure_ascii=False)
         # Ledger pre-capture: telemetry, not a gate — failures must NEVER block the mutation. delete
         # destroys the whole package (consolidation may have re-homed support files first), so
         # complete it from the newest curator backup or a restore is hollow.
         # Audit ledger (tracker #79686 P3): capture the pre-mutation state of the skill directory so every
         # mutation — any actor — lands in the append-only JSONL ledger with before/after blobs.
-        _ledger_before = None
+        _ledger_before = _pre = None
         with suppress(Exception):
             from tools import skill_ledger as _ledger
             _pre = _find_write_target(name) if action in _LIBRARY_WRITE_ACTIONS else _find_skill(name)
@@ -1399,7 +1488,8 @@ def skill_manage(
         if result.get("success"):
             _record_success(
                 action, name, result, file_path=file_path, absorbed_into=absorbed_into,
-                task_id=task_id, session_id=session_id, ledger_before=_ledger_before)
+                task_id=task_id, session_id=session_id, ledger_before=_ledger_before,
+                skill_dir=_pre["path"] if _pre else None)
     return json.dumps(result, ensure_ascii=False)
 
 

@@ -617,9 +617,9 @@ def add_notify_sub(
             INSERT OR IGNORE INTO kanban_notify_subs
                 (task_id, platform, chat_id, thread_id, user_id, user_id_alt,
                  chat_type, scope_id, notifier_profile, delivery_mode,
-                 delivery_metadata, created_at, last_event_id)
+                 delivery_metadata, created_at, last_event_id, made)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    COALESCE((SELECT MAX(id) FROM task_events WHERE task_id = ?), 0))
+                    COALESCE((SELECT MAX(id) FROM task_events WHERE task_id = ?), 0), lower(hex(randomblob(8))))
             """,
             (
                 task_id,
@@ -937,11 +937,15 @@ def remove_notify_sub(
     platform: str,
     chat_id: str,
     thread_id: Optional[str] = None,
+    made: Optional[str] = None,
 ) -> bool:
+    """``made``: only the row inserted with that ``made`` is removed (``""``: a row older than the column). A caller
+    that decided on a row it read earlier (the notifier, at the end of a batch) names it so: by the time the delete
+    runs, the chat may have left and subscribed again, and that row is another subscription."""
     with _kb.write_txn(conn):
         cur = conn.execute(
-            "DELETE FROM kanban_notify_subs " + _SUB_KEY_WHERE,
-            _sub_key(task_id, platform, chat_id, thread_id),
+            "DELETE FROM kanban_notify_subs " + _SUB_KEY_WHERE + " AND (? IS NULL OR COALESCE(made, '') = ?)",
+            (*_sub_key(task_id, platform, chat_id, thread_id), made, made),
         )
     return cur.rowcount > 0
 

@@ -74,6 +74,14 @@ selection, including provider exclusions, health, credentials, and minimum
 context length; no separate compression fallback configuration is required.
 Explicit compression providers do not inherit this main chain on watchdog expiry.
 
+The gateway's own work around the summary (memory hand-offs, matching and storing
+rows, assembling the context, rebuilding the system prompt) restarts the watchdog
+at each step. If one step still outlasts the limit, the warning names that step
+and no other model is tried, because a model was not what it waited for. The summary
+that needs no model still runs when the request is above the model's window or a
+summary already timed out in this session. An attempt of a second or more logs the wall and CPU time of each step in one
+`PHASE=compression_stages` line.
+
 If no eligible route exists or the bounded retry fails, compression is skipped
 without replacing the original context. `/stop` does not start a fallback, and
 the cancelled primary attempt cannot commit after the fallback succeeds.

@@ -4,7 +4,7 @@ import json
 import logging
 import urllib.request
 
-from hermes_cli.urllib_security import open_credentialed_url
+from agent.fork_ext import lane_door
 from providers import register_provider
 from providers.base import ProviderProfile
 
@@ -42,7 +42,7 @@ class AnthropicProfile(ProviderProfile):
             req = urllib.request.Request(_anthropic_models_url(base_url, after_id=after_id))
             for k, v in headers.items():
                 req.add_header(k, v)
-            with open_credentialed_url(req, timeout=timeout) as resp:
+            with lane_door.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode())
 
         try:

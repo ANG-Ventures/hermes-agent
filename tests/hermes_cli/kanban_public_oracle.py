@@ -519,6 +519,10 @@ class Runner:
         _time.time_ns = self.clock.time_ns
         self.trace.install()
         from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_db_dispatch as kbd
+        # The host's live memory is no input of the board: two arms read it at different moments. tests/conftest.py
+        # pins the same seam, but an arm is its own process.
+        kbd._system_memory_sample = dict
         # every board path must resolve inside the scratch home before anything is created there
         home = self.home.resolve()
         for what, path in (("kanban home", kb.kanban_home()), ("boards root", kb.boards_root()),

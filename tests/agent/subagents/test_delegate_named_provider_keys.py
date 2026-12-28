@@ -1,5 +1,6 @@
 """A named delegation provider keeps its own key on delegation.base_url, never the parent's (#150172)."""
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -208,3 +209,50 @@ def test_continue_native_anthropic_with_implicit_endpoint(monkeypatch):
             child.close()
     finally:
         parent.close()
+
+
+SECRET_URL = "https://user:hunter2@llm-proxy.example/v1?code=hunter3#hunter4"
+SHOWN_URL = "https://llm-proxy.example/v1"
+
+
+def _no_runtime(**_):
+    raise RuntimeError("no such provider")
+
+
+@pytest.mark.parametrize("provider,resolver,expected", [
+    (None, _no_runtime, f"Cannot resolve a key for delegation.base_url ({SHOWN_URL})"),
+    ("minimax-oauth", lambda **_: {"provider": "minimax-oauth", "base_url": "https://api.minimax.io/v1", "api_key": "k"},
+     f"does not accept delegation.base_url ({SHOWN_URL}); it resolved to https://api.minimax.io/v1."),
+    ("minimax-oauth", lambda **_: {"provider": "minimax-oauth", "base_url": SHOWN_URL, "api_key": "k"},
+     f"it resolved to {SHOWN_URL} with another query string or credentials."),
+    ("minimax-oauth", lambda **_: {"provider": "minimax-oauth", "base_url": SECRET_URL, "api_key": ""},
+     f"set delegation.api_key for {SHOWN_URL}."),
+], ids=["key-unresolved", "url-not-accepted", "only-the-query-differs", "no-api-key"])
+def test_config_errors_name_the_endpoint_without_its_credentials(monkeypatch, provider, resolver, expected):
+    """The error can be stored as a unit's completion error, and a base_url may carry a key."""
+    from hermes_cli import runtime_provider
+    monkeypatch.setattr(runtime_provider, "resolve_runtime_provider", resolver)
+    with pytest.raises(ValueError) as error:
+        _resolve_delegation_credentials({"provider": provider, "model": "m", "base_url": SECRET_URL}, _parent())
+    assert expected in str(error.value)
+    assert "hunter" not in str(error.value) and "user:" not in str(error.value)
+
+
+def test_config_debug_logs_name_the_endpoint_without_its_credentials(monkeypatch, caplog):
+    from agent import credential_pool
+    from agent.subagents import config
+
+    def broken(*_, **__):
+        raise RuntimeError("pool store unreadable")
+
+    monkeypatch.setattr(credential_pool, "get_custom_provider_pool_key", broken)
+    foreign = SimpleNamespace(provider="xiaomi", entries=lambda: [])
+    monkeypatch.setattr(config, "_pool_serves_endpoint", lambda *_: False)
+    monkeypatch.setattr(credential_pool, "load_pool", lambda *_, **__: None)
+    with caplog.at_level(logging.DEBUG, logger="agent.subagents.spawn"):
+        _resolve_delegation_credentials({"model": "m", "base_url": SECRET_URL, "api_key": "k"}, _parent())
+        config._resolve_child_credential_pool("custom", _parent(), SECRET_URL)
+        config._resolve_child_credential_pool(
+            "xiaomi", SimpleNamespace(provider="xiaomi", _credential_pool=foreign), SECRET_URL)
+    assert caplog.text.count(SHOWN_URL) == 3, caplog.text
+    assert "hunter" not in caplog.text

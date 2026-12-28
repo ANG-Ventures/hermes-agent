@@ -538,6 +538,7 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
     """
     try:
         from agent.auxiliary_client import call_llm
+        from agent.conversation_compression_deadline import waiting_for_summary_model
         call_kwargs = {
             "task": "compression",
             "messages": [{"role": "user", "content": prompt}],
@@ -550,12 +551,15 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             ),
         }
         if route:
-            call_kwargs.update(route)
+            # A complete route: never fill its missing endpoint/key from auxiliary.compression.
+            from agent.auxiliary_task_config import authoritative_auxiliary_task
+            call_kwargs.update(route, task=authoritative_auxiliary_task("compression"))
         else:
             apply_lcm_model_route(call_kwargs, model)
         if timeout is not None:
             call_kwargs["timeout"] = timeout
-        response = call_llm(**call_kwargs)
+        with waiting_for_summary_model():
+            response = call_llm(**call_kwargs)
         refusal = _summary_refusal_reason(response, max_tokens)
         if refusal:
             raise SummaryRefusedError(refusal)

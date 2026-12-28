@@ -1391,12 +1391,14 @@ class SessionAuthority:
             note_stop(self, ref.session_id, generation, cause)
         # Stop hard-cancels this turn (aborts compression too) before hold/await so hold errors never skip Stop.
         from agent.interrupt_compat import request_children_hard_interrupt, request_hard_interrupt
+        from agent.interrupt_control import deliver_off_loop
         from gateway.run_plugin_injection import wake_background_wait
         wake_background_wait(self, ref, person_input=True)  # a Stop never sits out a plugin turn's grace
+        # Never waits out a compaction commit on this loop: the Stop is latched above, and lands when it ends.
         if agent is not None:
-            request_hard_interrupt(agent)
+            deliver_off_loop(agent, partial(request_hard_interrupt, agent))
         if parent is not None:
-            request_children_hard_interrupt(parent)
+            deliver_off_loop(parent, partial(request_children_hard_interrupt, parent))
         if on_stopped is not None:
             on_stopped(stopped)  # delivered/latched for *generation*; strictly before wait_for_hold_stop awaits
         if handle.execution_state == 'running':

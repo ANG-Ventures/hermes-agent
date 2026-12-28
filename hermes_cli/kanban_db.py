@@ -2781,7 +2781,7 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     delivery_metadata TEXT,
     created_at    INTEGER NOT NULL,
     last_event_id INTEGER NOT NULL DEFAULT 0,
-    last_ping_event_id INTEGER NOT NULL DEFAULT 0,
+    last_ping_event_id INTEGER NOT NULL DEFAULT 0, made TEXT,  -- made: random per insert, which row of its key this is
     conversation_id TEXT, open_claim TEXT,  -- the conversation a waking row wakes; a claimed batch not settled (OpenClaim)
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
@@ -4050,7 +4050,8 @@ def _resolve_birth_session(
             ).fetchone()
             home = (row["session_id"] or "").strip() if row is not None else ""
             if home and not is_unhomed(home):
-                if home not in home_ids(caller_sid):
+                typed = typed_home_match(conn, tid, [caller_sid])
+                if typed is False or (typed is None and home not in home_ids(caller_sid)):
                     return caller_sid, None, None
                 break
     for tid in (
@@ -4419,6 +4420,112 @@ def home_ids(session_id: Optional[str], *, db_path: Any = None) -> frozenset[str
     cached per process (:data:`HOME_IDS_CACHE_TTL_S`).
     """
     return home_lineage(session_id, db_path=db_path)[0]
+
+
+def _caller_conversation(sid: str) -> Optional[str]:
+    # One transcript can be current in two chats. Only the bound route can
+    # distinguish them; never borrow another gateway turn's environment.
+    from gateway.session_context import bound_session_key
+    from hermes_cli import conversations
+
+    key = bound_session_key()
+    if not key and not _process_is_gateway() and _ambient_session_env("HERMES_SESSION_ID") == sid:
+        key = _ambient_session_env("HERMES_SESSION_KEY")
+    return conversations.of_session(sid, session_key=key or None)
+
+
+def conversation_ids(session_ids: Iterable[str]) -> Optional[frozenset[str]]:
+    """None means legacy comparison. An ambiguous or unknown caller owns no typed chat."""
+    from hermes_cli import conversations
+
+    if _kbn.homes_mode() != "on":
+        return None
+    ids = set()
+    try:
+        for sid in session_ids:
+            try:
+                cid = _caller_conversation(sid)
+            except conversations.ConversationConflict:
+                continue
+            if cid and cid not in ids:
+                ids.update(conversations.ids_for(cid))
+    except conversations.ConversationStoreUnavailable:
+        return None
+    return frozenset(ids)
+
+
+def home_filter(lineage: Iterable[str], *, callers: Optional[Iterable[str]] = None,
+                operator: Optional[bool] = None, typed_only: bool = False) -> tuple[str, list[str]]:
+    """Shared WHERE for tasks and the home index. Never expand a caller's chat via a legacy ancestor."""
+    legacy = list(lineage)
+    sessions = legacy if callers is None else list(callers)
+    chats = conversation_ids(sessions)
+    stamp = "NULL" if typed_only else f"session_id IN ({','.join('?' * len(legacy))})"
+    if _kbn.homes_mode() != "on":
+        return stamp, legacy
+    if operator is None:
+        operator = any(session_owner_profile(s) in OPERATOR_PROFILES for s in sessions)
+    if chats is None:
+        return f"(CASE WHEN home_kind = 'operator' THEN {int(operator)} ELSE {stamp} END)", legacy
+    match = f"home_conversation_id IN ({','.join('?' * len(chats))})"
+    return (f"(CASE WHEN home_kind = 'operator' THEN {int(operator)} "
+            f"WHEN home_conversation_id IS NOT NULL THEN {match} ELSE {stamp} END)",
+            [*chats, *legacy])
+
+
+def recorded_creator_session(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    row = conn.execute("SELECT creator_session_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return row[0] if row else None
+
+
+def recorded_card_chat(board: str, task_id: str) -> Optional[str]:
+    """Read the recorded chat at delivery time, including any rehome."""
+    from contextlib import closing
+
+    with closing(connect_readonly(board=board)) as conn:
+        return _kbn.inherited_home(conn, task_id).get("home_conversation_id")
+
+
+def recorded_homes(conn: sqlite3.Connection, card_ids: list[str], viewer_filter: tuple[str, list[str]]):
+    """Channel labels and ownership for the visible page, resolving each recorded chat once."""
+    recorded, matches = {}, set()
+    from hermes_cli import conversations
+
+    clause, params = viewer_filter
+    chats = {}
+    for tid, cid, mine in conn.execute(
+        f"SELECT id, home_conversation_id, {clause} FROM tasks WHERE id IN ({','.join('?' * len(card_ids))})",
+        [*params, *card_ids],
+    ):
+        if mine:
+            matches.add(tid)
+        if cid:
+            if cid not in chats:
+                try:
+                    chats[cid] = conversations.get(cid)
+                except conversations.ConversationStoreUnavailable:
+                    chats[cid] = None
+            chat = chats[cid]
+            recorded[tid] = (chat.platform, chat.chat_id) if chat else None
+    return recorded, matches
+
+
+def typed_home_match(conn: sqlite3.Connection, task_id: str, callers: Sequence[str], *,
+                     actor: Optional[MutationActor] = None) -> Optional[bool]:
+    """True/False for a recorded home; None delegates to the caller's legacy rule."""
+    if _kbn.homes_mode() != "on":
+        return None
+    row = conn.execute("SELECT home_kind, home_conversation_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if not row:
+        return None
+    if row[0] != "operator" and not row[1]:
+        return None
+    operator = None
+    if actor:
+        operator = row[0] == "operator" and bool(_actor_profiles(actor) & OPERATOR_PROFILES)
+    clause, params = home_filter((), callers=callers, operator=operator, typed_only=True)
+    result = conn.execute(f"SELECT {clause} FROM tasks WHERE id = ?", (*params, task_id)).fetchone()
+    return None if not result or result[0] is None else bool(result[0])
 
 
 def home_lineage(
@@ -4920,6 +5027,8 @@ def home_ruling_msg_id(
 
 
 def _origin_channel(conn: sqlite3.Connection, task_id: str) -> str:
+    if _kbn.homes_mode() == "on":
+        return "the home chat"
     row = conn.execute("SELECT body FROM tasks WHERE id = ?", (task_id,)).fetchone()
     for line in ((row["body"] if row else "") or "").splitlines():
         if line.startswith("origin:"):
@@ -5069,7 +5178,8 @@ def check_home_session(
     # that is the execution lane, not a chat acting on a foreign card.
     if not actor.session_ids:
         return None
-    if home in actor.session_ids:
+    typed = typed_home_match(conn, task_id, actor.session_ids, actor=actor)
+    if typed or (typed is None and home in actor.session_ids):
         return None
     # Operator-homed (t_09fea045): any operator-profile session owns it; a harness-made one, any harness session too.
     if is_operator_home(home) and (_actor_profiles(actor) & OPERATOR_PROFILES or (
@@ -5089,9 +5199,10 @@ def check_home_session(
         conn, task_id, worker_tid, actor.session_ids
     ):
         return None
-    for sid in actor.session_ids:
-        if home in home_ids(sid) or home in _caller_session_lineage(sid):
-            return None
+    if typed is None and any(
+        home in home_ids(sid) or home in _caller_session_lineage(sid) for sid in actor.session_ids
+    ):
+        return None
     # Assignee identity = the profile of the caller SESSION too, not only the
     # profile env (a root-home repoint makes that read ``default``).
     profiles = _actor_profiles(actor)
@@ -5646,9 +5757,27 @@ def needs_input_page_candidates(
             (DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
         ))
     out: list[dict] = []
+    typed = _kbn.homes_mode() == "on"
     for row in rows:
         priority = int(row["priority"] or 0)
-        channel = origin_discord_channel(row["body"])
+        sid = row["session_id"]
+        if typed:
+            from gateway.kanban_watchers_home import recorded_target, session_home_target
+            from hermes_cli import conversations
+
+            cid = _kbn.inherited_home(conn, row["id"]).get("home_conversation_id")
+            if cid:
+                try:
+                    chat = conversations.get(cid)
+                except conversations.ConversationStoreUnavailable:
+                    continue  # retry the page rather than send to a resumed session elsewhere
+                sid = chat.current_session_id if chat else None
+                target = recorded_target(chat)
+            else:
+                target = session_home_target(sid)
+            channel = target[0] if target else None
+        else:
+            channel = origin_discord_channel(row["body"])
         if priority < int(min_priority) and channel is None:
             continue
         if not needs_input_page_enabled(conn, row["id"]):
@@ -5682,7 +5811,8 @@ def needs_input_page_candidates(
             "kind": row["block_kind"],
             "reason": reason or "(no reason given)",
             "channel": channel,
-            "session_id": row["session_id"],
+            **({"recorded_profile": target[1] if target else None} if typed and cid else {}),
+            "session_id": sid,
         })
     return out
 
@@ -7390,10 +7520,10 @@ def _inherit_notify_subs(
             INSERT OR IGNORE INTO kanban_notify_subs
                 (task_id, platform, chat_id, thread_id, user_id, user_id_alt,
                  scope_id, chat_type, notifier_profile, delivery_mode,
-                 delivery_metadata, created_at, last_event_id)
+                 delivery_metadata, created_at, last_event_id, made)
             SELECT ?, platform, chat_id, thread_id, user_id, user_id_alt,
                    scope_id, COALESCE(chat_type, 'dm'), notifier_profile,
-                   ?, delivery_metadata, ?, ?
+                   ?, delivery_metadata, ?, ?, lower(hex(randomblob(8)))
               FROM kanban_notify_subs
              WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
             """,
@@ -7447,8 +7577,17 @@ def list_tasks(
         if not sids:
             query += " AND 0"
         else:
-            query += f" AND session_id IN ({','.join('?' * len(sids))})"
-            params.extend(sids)
+            callers = None
+            if len(sids) > 1 and _kbn.homes_mode() == "on":
+                # list --home supplies a cached lineage, not a set of actors.
+                from hermes_cli.kanban import _caller_session_id
+
+                caller = _caller_session_id()
+                if caller in sids:
+                    callers = [caller]
+            clause, values = home_filter(sids, callers=callers)
+            query += f" AND {clause}"
+            params.extend(values)
     if not include_archived and status != "archived":
         query += " AND status != 'archived'"
     if order_by is not None:
@@ -9592,6 +9731,16 @@ def _append_event(
         ).fetchone()[0]
     payload = _kes.stamp(conn, task_id, kind, payload, landing=_status_after)  # resulting status, same txn (t_52958ca7)
     actor_profile, actor_session_id = _event_actor()
+    if kind == "commented" and actor_session_id and _kbn.homes_mode() == "on":
+        # A later /resume must not change which chat wrote this comment.
+        from hermes_cli import conversations
+
+        try:
+            cid = _caller_conversation(actor_session_id)
+        except (conversations.ConversationConflict, conversations.ConversationStoreUnavailable):
+            cid = None
+        if cid:
+            payload = {**(payload or {}), "actor_conversation_id": cid}
     boot = _boot_evidence() if kind in _BOOT_EVIDENCE_KINDS else None
     if kind == "review_requested":
         review_exit_id = conn.execute(
@@ -17261,6 +17410,7 @@ def unblock_task(
     expect_last_comment: Optional[int] = None,
     expect_card_text: Optional[tuple] = None,
     expect_card_digest: Optional[str] = None,
+    start_beside: Optional[int] = None,
 ) -> bool:
     """Transition ``blocked``/``scheduled`` to its safe resumable phase.
 
@@ -17281,6 +17431,7 @@ def unblock_task(
     whose authorization decision depends on tags embedded in those fields.
     ``expect_card_digest`` is the same pin as :func:`card_text_digest` of ``(title, body)``,
     for a caller that persists the decision and should not store the text (t_2f7fd11c).
+    ``start_beside``: the run the operator lets the next one start beside unproven; only the block that asks about it.
 
     Defensively closes any stale ``current_run_id`` pointer before flipping
     status. In the common path (``block_task`` closed the run already) this
@@ -17299,9 +17450,11 @@ def unblock_task(
             row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None or card_text_digest(row[0], row[1]) != expect_card_digest:
                 return False
-        if (expect_block_event is not None or expect_last_comment is not None) and not (
-            _unblock_expectation_holds(conn, task_id, expect_block_event, expect_last_comment)
-        ):
+        if start_beside is not None:
+            from hermes_cli.kanban_loop_host import question_block
+            expect_block_event = question_block(conn, task_id, start_beside)
+        if (expect_block_event is not None or expect_last_comment is not None) and not _unblock_expectation_holds(
+                conn, task_id, expect_block_event, expect_last_comment):
             return False
         resume_status = (
             _resume_status_from_events(conn, task_id)
@@ -17345,14 +17498,10 @@ def unblock_task(
                 conn, task_id, c_author, c_body,
                 run_id=c_run_id, session_ref=c_session_ref,
             )
-        _append_event(
-            conn, task_id, "unblocked",
-            (
-                {"status": new_status, "resume_status": resume_status}
-                if new_status != "ready" or resume_status != "ready"
-                else None
-            ),
-        )
+        said: dict = {} if new_status == resume_status == "ready" else {"status": new_status, "resume_status": resume_status}
+        if start_beside is not None:
+            said["start_beside"] = start_beside
+        _append_event(conn, task_id, "unblocked", said or None)
         return True
 
 

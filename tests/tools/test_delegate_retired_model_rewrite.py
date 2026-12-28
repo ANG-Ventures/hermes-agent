@@ -8,7 +8,7 @@ import json
 import pytest
 
 from agent.subagents import spawn as delegate_tool
-from hermes_cli.model_registry import retired_rewrite
+from hermes_cli.model_registry import retired_resolve
 
 RETIRED = (
     "# GENERATED from config/model-registry.json\n"
@@ -30,34 +30,37 @@ def home(tmp_path, monkeypatch):
 
 
 def test_retired_id_rewritten_with_note(home):
-    new, note = retired_rewrite("gpt-6.1-sol")
+    new, note, refusal = retired_resolve("gpt-6.1-sol")
+    assert refusal is None
     assert new == "gpt-6.2-sol"
     assert "gpt-6.1-sol -> gpt-6.2-sol" in note and "retired" in note and "2026-11-18T21:52-08:00" in note
 
 
 def test_lane_prefix_is_kept(home):
-    assert retired_rewrite("cpa/gpt-6.1-sol")[0] == "cpa/gpt-6.2-sol"
+    assert retired_resolve("cpa/gpt-6.1-sol")[0] == "cpa/gpt-6.2-sol"
 
 
 def test_live_id_untouched(home):
-    assert retired_rewrite("gpt-6.2-sol") == ("gpt-6.2-sol", None)
-    assert retired_rewrite("claude-opus-5-5") == ("claude-opus-5-5", None)
+    assert retired_resolve("gpt-6.2-sol") == ("gpt-6.2-sol", None, None)
+    assert retired_resolve("claude-opus-5-5") == ("claude-opus-5-5", None, None)
 
 
 def test_chain_ending_on_a_retired_id_without_successor_is_not_rewritten(home):
     # gpt-5.6-sol -> gpt-6-sol, which is itself retired with no successor: never hand back a retired id.
-    assert retired_rewrite("gpt-5.6-sol") == ("gpt-5.6-sol", None)
+    model, note, refusal = retired_resolve("gpt-5.6-sol")
+    assert (model, note) == ("gpt-5.6-sol", None)
+    assert "gpt-6-sol is retired with no successor" in refusal
 
 
 @pytest.mark.parametrize("missing", ["model-retired-ids.txt", "model-successors.json"])
 def test_missing_file_fails_open(home, missing):
     (home / "config" / missing).unlink()
-    assert retired_rewrite("gpt-6.1-sol") == ("gpt-6.1-sol", None)
+    assert retired_resolve("gpt-6.1-sol") == ("gpt-6.1-sol", None, None)
 
 
 def test_unreadable_successors_fails_open(home):
     (home / "config" / "model-successors.json").write_text("{not json", encoding="utf-8")
-    assert retired_rewrite("gpt-6.1-sol") == ("gpt-6.1-sol", None)
+    assert retired_resolve("gpt-6.1-sol") == ("gpt-6.1-sol", None, None)
 
 
 def _capture(monkeypatch, result):

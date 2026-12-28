@@ -233,6 +233,19 @@ skills:
 Each turn then walks the skill folders itself. That is slower, and the first message with
 hints on also waits while the hint index is built.
 
+The same thread keeps a table of skill names, so loading a skill checks a few files instead of
+walking every folder. A name the table does not hold, or a file that changed, is still looked up
+in the folders. If another program adds a second skill with a name that already exists, the
+"share this name" refusal can come one check later. Editing a skill always walks the folders
+once before it writes. To look every name up in the folders again; no restart is needed:
+
+```yaml
+skills:
+  name_index: false   # default: true
+```
+
+`background_refresh: false` turns the table off too.
+
 ### Skills added during a conversation
 
 The list of skills the agent picks from is part of the conversation's system prompt, which stays

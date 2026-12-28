@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
 from session_rules.turns import stamp_message_uid
 
+from agent.conversation_compression_deadline import note_local_progress
+
 from . import host_uid
 from .externalize import (
     extract_externalized_ref,
@@ -1753,6 +1755,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
         found: List[Dict[str, Any]] = []
         after = self._last_compacted_store_id
         while page := match_rows_after(self._store, self._session_id, after):
+            note_local_progress()  # a long session is read for minutes on a busy host
             found.extend(page)
             after = page[-1]["store_id"]
         return found
@@ -1805,6 +1808,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
         previous_stored_cache = getattr(self, "_stored_row_identity_cache", None) or {}
         next_stored_cache: dict[int, tuple[tuple[Any, ...], tuple[Any, ...], Optional[tuple[Any, ...]]]] = {}
         for place, stored in enumerate(candidates):
+            note_local_progress()
             identity, cleanup_identity = self._cached_stored_row_identities(
                 stored,
                 previous_stored_cache,

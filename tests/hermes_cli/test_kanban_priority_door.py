@@ -177,7 +177,7 @@ def test_actual_launch_upgrades_once_and_reconciles_without_second_spawn(board, 
         board.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
         kb._end_run(board, tid, outcome="completed")
     door.maintain(board, client=client)
-    assert client.calls[-1] == ("release", "same-row", {"consumer": "kanban@ace-ai"})
+    assert client.calls[-1] == ("release", "same-row", {"consumer": "kanban@ace-ai", "strict": True})
     count = len(client.calls)
     door.maintain(board, client=client)
     assert len(client.calls) == count
@@ -476,3 +476,47 @@ def test_actual_local_ledger_does_not_leak_on_repeated_authorized_launch(board, 
         dispatch._launch_claimed(board,task,'/scratch',**args)
     rows=json.loads(rpath.read_text())['rows']
     assert len(rows)==1, f'duplicate real live capacity rows: {rows}'
+
+
+@pytest.mark.parametrize("measured", [True, False])
+def test_a_lapsed_lease_is_settled_once_and_an_unanswered_release_is_retried(board, monkeypatch, measured):
+    """t_c1f62af1: allocd answers 410 for a lease whose TTL passed. That run stayed unreleased, so every tick
+    measured it over ssh again. A release allocd did not answer is not "gone": it is tried on the next tick."""
+    _, _, task = _claimed(board, monkeypatch, "lapsed")
+    with kb.write_txn(board):
+        kb._append_event(board, task.id, door.EVENT, {"reservation_id": "r1", "consumer": "kanban@ace-ai"},
+                         run_id=task.current_run_id)
+        board.execute("UPDATE tasks SET status='done', current_run_id=NULL WHERE id=?", (task.id,))
+    measurements = []
+
+    def measure(fp):
+        measurements.append(fp)
+        if not measured:
+            raise RuntimeError("no scope register")
+        return {"host": "ace-ai", "cpus": 1.0}
+
+    monkeypatch.setattr(headroom, "run_footprint_target", lambda *a: {"host": "ace-ai"})
+    monkeypatch.setattr(headroom, "measure_run_footprint", measure)
+
+    class Lapsing(Client):
+        answers = False
+
+        def release(self, rid, *, strict=False, **kwargs):
+            super().release(rid, **kwargs)
+            if not self.answers and strict:
+                raise self.Unreachable("allocd slow")
+            return False    # 410 gone, or (not strict) not run
+
+    client = Lapsing()
+
+    def released():
+        return board.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind=?",
+                             (task.id, door.RELEASED)).fetchone()[0]
+
+    door.maintain(board, client=client)
+    assert released() == 0
+    client.answers = True
+    door.maintain(board, client=client)
+    assert released() == 1 and len(measurements) == 2
+    door.maintain(board, client=client)
+    assert released() == 1 and len(measurements) == 2 and len(client.calls) == 2

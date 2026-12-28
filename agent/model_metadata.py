@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import hermes_yaml as yaml
 
 from agent import model_metadata_http
+from agent.fork_ext import lane_door
 from agent.model_metadata_cache import (
     _write_context_cache, locked_context_cache, parse_context_limit_from_error, validate_cached_context_length,
 )
@@ -406,15 +407,12 @@ def _composition_chars_per_token_fixed() -> float:
 COMPOSITION_CHARS_PER_TOKEN_FIXED = _composition_chars_per_token_fixed()
 
 
-# Per-message wire-framing overhead, in tokens. Every chat message carries
-# structural scaffolding the char-based estimators don't see: role tokens,
-# message delimiters, and (for tool turns) tool-call id wrappers. The content
-# char-count misses all of it, which is a large part of why the displayed
-# Estimated request size runs under the provider's Measured occupancy on
-# many-message sessions. A flat per-message constant absorbs most of that gap
-# without tokenizing. ~4 tok/message is a conservative empirical fit across
-# Anthropic + OpenAI-wire requests. Tunable via env (clamped 0-20; 0 disables).
-# Display-only: never affects billing, Measured occupancy, or compression.
+# Per-message wire-framing overhead, in tokens. Every chat message carries structural scaffolding the char-based
+# estimators don't see: role tokens, message delimiters, and (for tool turns) tool-call id wrappers. The content
+# char-count misses all of it, which is a large part of why the displayed Estimated request size runs under the
+# provider's Measured occupancy on many-message sessions. A flat per-message constant absorbs most of that gap without
+# tokenizing. ~4 tok/message is a conservative empirical fit across Anthropic + OpenAI-wire requests. Tunable via env
+# (clamped 0-20; 0 disables). Display-only: never affects billing, Measured occupancy, or compression.
 def _per_message_framing_tokens() -> int:
     raw = os.environ.get("HERMES_PER_MESSAGE_FRAMING_TOKENS", "").strip()
     if raw:
@@ -1088,7 +1086,6 @@ def _is_lmstudio_models_payload(response: Any) -> bool:
 
 def detect_local_server_type(base_url: str, api_key: object = "") -> Optional[str]:
     """Probe known endpoints: "ollama", "lm-studio", "vllm", "llamacpp", or None (TTL-cached)."""
-    import httpx
     # IPv4-resolve BEFORE deriving server/LM Studio URLs and the cache lookup, so localhost and 127.0.0.1 share a cache entry.
     normalized = _localhost_to_ipv4(_normalize_base_url(base_url))
     # A hosted provider (api.openai.com, api.anthropic.com, ...) never runs Ollama/LM Studio/llama.cpp/vLLM:
@@ -1123,7 +1120,7 @@ def detect_local_server_type(base_url: str, api_key: object = "") -> Optional[st
     )
     result: Optional[str] = None
     try:
-        with httpx.Client(timeout=2.0, headers=_auth_headers(api_key, base_url), verify=model_metadata_http.resolve_verify(base_url), **model_metadata_http.lane_client_policy(base_url)) as client:
+        with lane_door.http_client(base_url, timeout=2.0, headers=_auth_headers(api_key, base_url), verify=model_metadata_http.resolve_verify(base_url)) as client:
             for name, urls, check in waterfall:
                 try:
                     for url in urls:
@@ -1735,9 +1732,8 @@ def _model_id_matches(candidate_id: str, lookup_model: str) -> bool:
 
 def _ollama_show(server_url: str, api_key: object, bare_model: str, timeout: float = 3.0, *, note_blackhole: bool = False, auth_url: str = "") -> Optional[dict[str, Any]]:
     """Ollama ``/api/show`` JSON for ``bare_model``, or None on any failure (``note_blackhole``: connect timeouts condemn the host)."""
-    import httpx
     try:
-        with httpx.Client(timeout=timeout, headers=_auth_headers(api_key, auth_url or server_url), verify=model_metadata_http.resolve_verify(server_url), **model_metadata_http.lane_client_policy(server_url)) as client:
+        with lane_door.http_client(server_url, timeout=timeout, headers=_auth_headers(api_key, auth_url or server_url), verify=model_metadata_http.resolve_verify(server_url)) as client:
             resp = client.post(f"{server_url}/api/show", json={"name": bare_model})
             return resp.json() if resp.status_code == 200 else None
     except Exception as exc:
@@ -1924,7 +1920,6 @@ def _openai_models_list_context(client, server_url: str, model: str) -> Optional
 
 def _query_local_context_length_uncached(model: str, base_url: str, api_key: str = "") -> Optional[int]:
     """Query a local server for the model's context length."""
-    import httpx
     model = _strip_provider_prefix(model)
     server_url = _server_root(base_url)
     lmstudio_url = _localhost_to_ipv4(_lmstudio_server_root(base_url))
@@ -1955,7 +1950,7 @@ def _query_local_context_length_uncached(model: str, base_url: str, api_key: str
     }.get(server_type)
     probes = ([typed] if typed else []) + [_model_detail_ctx, lambda client: _openai_models_list_context(client, server_url, model)]
     try:
-        with httpx.Client(timeout=3.0, headers=_auth_headers(api_key, base_url), verify=model_metadata_http.resolve_verify(base_url), **model_metadata_http.lane_client_policy(base_url)) as client:
+        with lane_door.http_client(base_url, timeout=3.0, headers=_auth_headers(api_key, base_url), verify=model_metadata_http.resolve_verify(base_url)) as client:
             return next((ctx for ctx in (probe(client) for probe in probes) if ctx is not None), None)
     except Exception as exc:
         _note_if_connect_timeout(exc, server_url)
@@ -2841,6 +2836,7 @@ _LANE_WINDOW_PROVIDERS = frozenset({"openai-codex", "copilot", "copilot-acp", "g
 
 @probes_for_provider
 @records_context_defaults
+@model_metadata_http.names_its_route
 def get_model_context_length(
     model: str, base_url: str = "", api_key: str = "", config_context_length: int | None = None,
     provider: str = "", custom_providers: list | None = None, requested_provider: str = "",
