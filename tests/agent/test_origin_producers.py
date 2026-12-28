@@ -18,6 +18,8 @@ from agent.context_compressor import _INFLIGHT_TASK_REPLAY_HEADER
 from agent.message_metadata import ABSORBED_MESSAGE_UIDS, MESSAGE_UID
 from session_rules.origin import ORIGIN, ORIGIN_SPANS, is_human, spans_of
 from session_rules.turns import _SUMMARY_END_MARKER, COMPRESSED_SUMMARY_METADATA_KEY
+from plugins.context_engine.lcm.tokens import count_messages_tokens
+from tests.agent.test_compaction_announce_lcm import _bulk_messages, _lcm_engine
 from tests.agent.test_in_place_preflight_rewind import _aux_llm
 from tests.agent.test_split_turn_compaction import _ACTIVE_REQUEST, _make_compressor, _oversized_active_turn
 from tests.fixtures.storage_read import conversation, message_reactions
@@ -303,15 +305,19 @@ def test_the_row_kept_when_nothing_a_person_wrote_is_left():
     assert _parts(target) == [("human", "go on"), ("context_note", "the task list")] and ORIGIN not in target
 
 
-def test_the_context_engines_own_summary_row_is_a_summary():
+def test_the_context_engines_own_summary_row_is_a_summary(tmp_path):
     """By the mark the engine puts on it (``_lcm_summary``), never by its words."""
-    from agent.session_persistence import stamp_engine_summaries
+    from agent.conversation_compression import _fold_todo_snapshot
 
-    rows = [{"role": "user", "content": "[Recent Summary (d0, node 1)]\nx", "_lcm_summary": True},
-            {"role": "user", "content": "[Recent Summary (d0, node 1)]\npasted by a person"},
-            {"role": "user", "content": "s\n\nand a question", "_lcm_summary": True, ABSORBED_MESSAGE_UIDS: ["a" * 32]}]
-    stamp_engine_summaries(rows)
-    assert [row.get(ORIGIN) for row in rows] == ["summary", None, None]
+    messages = _bulk_messages()
+    pasted = {"role": "user", "content": "[Recent Summary (d0, node 1)]\npasted by a person"}
+    compressed = _lcm_engine(tmp_path).compress([*messages, pasted], current_tokens=count_messages_tokens(messages))
+    joined = {"role": "user", "content": "s\n\nand a question", "_lcm_summary": True, ABSORBED_MESSAGE_UIDS: ["a" * 32]}
+    rows = [*compressed, {"role": "assistant", "content": "x"}, joined]
+    _fold_todo_snapshot(SimpleNamespace(_todo_store=TodoStore(), _repair_message_sequence=lambda rows: None), rows)
+    [summary] = [row for row in compressed if row.get("_lcm_summary") is True]
+    assert summary["role"] == "user" and summary[ORIGIN] == "summary"
+    assert [row for row in rows if ORIGIN in row] == [summary]
 
 
 # ── joined rows, live and stored ──
