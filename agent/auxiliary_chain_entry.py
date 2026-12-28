@@ -20,6 +20,8 @@ def own_route_entry(entry: dict[str, Any], label: str) -> Optional[dict[str, Any
     """
     from agent import auxiliary_client as aux
 
+    if entry.get("transport") and not entry.get("api_mode"):
+        entry = {**entry, "api_mode": entry["transport"]}  # the spelling the retries pass on
     try:
         key = aux._fallback_entry_api_key(entry)
     except Exception:  # health: allow BLE001 -- an unreadable key is no key; the rule below still applies
@@ -29,9 +31,10 @@ def own_route_entry(entry: dict[str, Any], label: str) -> Optional[dict[str, Any
     base_url = str(entry.get("base_url") or "").strip()
     if key:
         own_urls = {"openrouter": aux.OPENROUTER_BASE_URL, "anthropic": aux._ANTHROPIC_DEFAULT_BASE_URL}
-        # A ``providers:`` entry named like an alias (``claude``) is the user's own endpoint, not the built-in.
-        name = provider if aux._named_custom_provider_present(provider) else aux._normalize_aux_provider(provider)
-        own_url = base_url or own_urls.get(name)
+        # The router's lookup order: a ``providers:`` entry under the raw or canonical name supplies its own URL.
+        name = aux._normalize_aux_provider(provider)
+        named = aux._named_custom_provider_present(provider) or aux._named_custom_provider_present(name)
+        own_url = base_url or (None if named else own_urls.get(name))
         return {**entry, "api_key": key, **({"base_url": own_url} if own_url else {})}
     if (base_url and provider not in aux._LOCAL_SERVER_ALIASES
             and aux._builtin_provider_present(provider)):

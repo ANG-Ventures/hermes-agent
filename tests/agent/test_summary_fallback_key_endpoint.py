@@ -12,7 +12,9 @@ import pytest
 import yaml
 
 from agent import auxiliary_client as aux
-from agent.context_compressor import _SUMMARY_REFUSALS, ContextCompressor, pin_summary_route
+from agent.context_compressor import (
+    _SUMMARY_REFUSALS, ContextCompressor, _compression_refusal_fallback_routes, pin_summary_route,
+)
 from agent.conversation_compression import resolve_compression_fallback_route
 from plugins.context_engine.lcm import escalation
 from hermes_constants import get_hermes_home
@@ -35,10 +37,11 @@ def wire(monkeypatch):
             choices=[SimpleNamespace(message=message, finish_reason="content_filter" if refused else "stop")],
             usage=None, model=kwargs["model"])
 
-    def configure(*chain):
+    def configure(*chain, providers=None):
         (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({
             "model": {"provider": "custom", "default": "chat-model",
                       "base_url": "https://chat.example/v1", "api_key": "KEY-CHAT"},
+            "providers": providers or {},
             "auxiliary": {"compression": {"provider": "openrouter", "model": PRIMARY[2], "base_url": PROXY_A,
                                           "api_key": "KEY-A", "fallback_chain": list(chain)}},
         }), encoding="utf-8")
@@ -102,6 +105,24 @@ def test_backup_key_does_not_follow_a_pool_credential_to_its_proxy(wire, monkeyp
     sent = wire({"provider": provider, "model": "backup-model", "api_key": "KEY-B"})
     path()
     assert sent == [*before, (own, "KEY-B", "backup-model")]
+
+
+@pytest.mark.parametrize("name", ["claude", "anthropic"])
+@pytest.mark.parametrize("path, before", PATHS)
+def test_key_for_a_named_relay_goes_to_the_relay(wire, path, before, name):
+    """A ``providers.anthropic`` relay is found under the alias too, so no public URL replaces it (ee68d411be20)."""
+    relay = "https://relay.example/anthropic"
+    sent = wire({"provider": name, "model": "backup-model", "api_key": "PROXY-KEY"},
+                providers={"anthropic": {"base_url": relay, "transport": "anthropic_messages"}})
+    path()
+    assert sent == [*before, (relay, "PROXY-KEY", "backup-model")]
+
+
+def test_refusal_routes_keep_the_entrys_transport(wire):
+    wire({"provider": "custom", "model": "m", "base_url": "https://b.example/v1", "api_key": "KEY-B",
+          "transport": "anthropic_messages"})
+    [lcm], [builtin] = escalation._refusal_fallback_routes(), _compression_refusal_fallback_routes()
+    assert lcm["api_mode"] == builtin["api_mode"] == "anthropic_messages"
 
 
 @pytest.mark.parametrize("path, before", PATHS)
