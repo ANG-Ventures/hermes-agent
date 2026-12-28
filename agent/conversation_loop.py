@@ -33,7 +33,7 @@ from agent.prompt_caching import (
 )
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
 from agent.runtime_cwd import resolve_agent_cwd
-from agent.session_persistence import stamp_review_prompt, turn_row_origin, turn_row_scope
+from agent.session_persistence import turn_row_origin, turn_row_scope
 from agent.surface_switch import (
     identity_line_value, note_inert_pinned_tools, rewrite_identity_line, runtime_host_value,
     stage_surface_switch_note,
@@ -2527,7 +2527,6 @@ def _run_conversation_turn(
         )
     except PreflightCompressionTimedOut as _preflight_timeout_exc:
         return _preflight_timeout_result(agent, _preflight_timeout_exc, conversation_history)
-    stamp_review_prompt(agent)
     # Voice turns may run on auxiliary.voice_chat: bound after the prompt/row/compaction were settled
     # against the main model, undone in finalize_turn (and run_conversation's finally on early exits).
     from agent.voice_turn_route import begin_voice_turn_route

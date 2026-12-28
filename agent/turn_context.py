@@ -48,6 +48,7 @@ from agent.model_metadata import (
     estimate_request_tokens_rough,
 )
 from agent.route_identity import ROUTE_NOTE_DISPLAY_KIND
+from agent.session_persistence import stamp_review_prompt
 from agent.route_note_ingest import (
     relabel_replayed_user_content, relabel_route_note_content, relabel_route_note_text,
 )
@@ -1017,9 +1018,8 @@ def _stage_turn_user_message(
     # CLI input is stamped when staged; gateway input may carry the platform event
     # time. Preserve either value and cover any legacy unstamped handoff.
     stamp_message_timestamp(user_msg, timestamp=persist_user_timestamp)
-
-    # Synthesized turns stamp their transcript type so the crash persist writes a typed
-    # row; the model still receives role/content unchanged (api_messages strips both).
+    stamp_review_prompt(agent, user_msg)  # before the turn-start flush stores the row
+    # Synthesized turns stamp their transcript type so the crash persist writes a typed row (never sent to the model).
     if persist_user_display_kind:
         user_msg["display_kind"] = persist_user_display_kind
     if persist_user_display_metadata:
