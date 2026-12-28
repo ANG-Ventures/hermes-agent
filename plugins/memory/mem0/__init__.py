@@ -40,6 +40,7 @@ from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
 from . import conclude_gate
+from .dedup_embed import dedup_embed
 from . import gbrain_recall
 from . import history_hint
 from . import learned_date, owner_rule
@@ -1748,42 +1749,8 @@ class Mem0MemoryProvider(MemoryProvider):
             return 5
 
     def _dedup_embed(self, texts):
-        """Embed texts with the SAME model the store uses (text-embedding-3-small, 1536d).
-
-        Returns a list of vectors aligned to ``texts``, or None on any failure (the
-        caller fails-open to WRITE). Posts to the fleet embeddings door when the profile sets
-        both OPENAI_ELR_BASE_URL and OPENAI_ELR_KEY, else to api.openai.com. A door failure is
-        never retried direct: that would move the spend back onto the shared OpenAI key.
-        """
-        import urllib.request as _u
-        # Profile-scoped (multiplex: never the launch profile's key); no key -> caller's fallback.
-        try:
-            door = (get_secret("OPENAI_ELR_BASE_URL", "") or "").strip().rstrip("/").removesuffix("/v1")
-            door_key = (get_secret("OPENAI_ELR_KEY", "") or "").strip()
-            key = get_secret("OPENAI_API_KEY", "") or ""
-        except UnscopedSecretError:
-            door = door_key = key = ""
-        via_door = bool(door and door_key)
-        url = "https://api.openai.com/v1/embeddings"
-        if via_door:
-            url, key = f"{door}/c/dedup/v1/embeddings", door_key
-        else:
-            key = key or (self._config.get("openai_api_key", "") if self._config else "")
-        if not key or not texts:
-            return None
-        model = (self._config.get("dedup_embed_model") if self._config else None) or "text-embedding-3-small"
-        body = json.dumps({"model": model, "input": list(texts)}).encode("utf-8")
-        try:
-            req = _u.Request(url, data=body, method="POST",
-                             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-            with _u.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            return [d["embedding"] for d in data.get("data", [])]
-        except Exception as e:
-            if via_door:  # type and status only: an invalid-header error's text quotes the key
-                logger.warning("mem0: embeddings door failed (%s %s); duplicate check compared text only",
-                               type(e).__name__, getattr(e, "code", ""))
-            return None
+        """Vectors aligned to ``texts``, or None on any failure (the caller fails-open to WRITE)."""
+        return dedup_embed(self._config, texts)
 
     @staticmethod
     def _dedup_cos(a, b) -> float:

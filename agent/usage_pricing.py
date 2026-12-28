@@ -3557,11 +3557,11 @@ def _resolve_pricing_entry(
     if bundled_entry:
         return bundled_entry
     if route.base_url:
-        entry = _pricing_entry_from_metadata(
-            fetch_endpoint_model_metadata(route.base_url, api_key=api_key or ""), route.model,
-            source_url=f"{route.base_url.rstrip('/')}/models",
-            pricing_version="openai-compatible-models-api",
-        )
+        from agent.fork_ext.relay_headers import naming_route
+        with naming_route(route.provider, base_url=route.base_url):
+            entry = _pricing_entry_from_metadata(
+                fetch_endpoint_model_metadata(route.base_url, api_key=api_key or ""), route.model,
+                source_url=f"{route.base_url.rstrip('/')}/models", pricing_version="openai-compatible-models-api")
         if entry:
             return entry
     return _trusted_models_dev_pricing_entry(route)

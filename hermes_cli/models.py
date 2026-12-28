@@ -101,12 +101,10 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Provider-registry generation seam (hermes_cli/provider_seam.py).
 #
-# The static catalogs live in ``models_catalog_static`` (upstream extraction);
-# this facade is where the fleet reads them, so the seam containers are bound
-# HERE: copy-on-write facades whose generations are published atomically
-# (``provider_seam.publish``) and whose ``refresh()`` triggers run before
-# provider recognition (registry-pins v0.2 hot registration).
-# ---------------------------------------------------------------------------
+# The static catalogs live in ``models_catalog_static`` (upstream extraction); this facade is where the fleet reads
+# them, so the seam containers are bound HERE: copy-on-write facades whose generations are published atomically
+# (``provider_seam.publish``) and whose ``refresh()`` triggers run before provider recognition (registry-pins v0.2 hot
+# registration).
 class _SeamCuratedCatalog(_CuratedCatalog, GuardedDict):
     """``_PROVIDER_MODELS``: upstream's lazy xAI rows over seam storage. Reading an xAI row or the whole
     table fills them; asking which providers exist does not. Walks read the committed generation."""
@@ -158,18 +156,14 @@ def catalog_aliases_in(g=None) -> dict[str, str]:
     return {**plugin, **(g or provider_seam.snapshot())._PROVIDER_ALIASES}
 
 
-# Plugin auto-extend of CANONICAL_PROVIDERS runs on the FIRST READ of
-# CANONICAL_PROVIDERS (or of the dicts derived from it), never during this
-# module's own import.  ``providers.list_providers()`` imports every
-# model-provider plugin, and plugins routinely do
-# ``from hermes_cli.models import _PROVIDER_MODELS, CANONICAL_PROVIDERS`` at
-# their own import time.  Running discovery inside this module's import handed
-# those plugins a *partially initialised* ``hermes_cli.models``: under a
-# models-first import order they got ``ImportError: cannot import name
-# 'CANONICAL_PROVIDERS' from partially initialized module``, and under a
-# discovery-first order the plugin's providers were missing from
-# ``CANONICAL_PROVIDERS`` entirely.  Deferring to first read means the module is
-# always fully initialised before any plugin can import it.
+# Plugin auto-extend of CANONICAL_PROVIDERS runs on the FIRST READ of CANONICAL_PROVIDERS (or of the dicts derived
+# from it), never during this module's own import.  ``providers.list_providers()`` imports every model-provider
+# plugin, and plugins routinely do ``from hermes_cli.models import _PROVIDER_MODELS, CANONICAL_PROVIDERS`` at their
+# own import time.  Running discovery inside this module's import handed those plugins a *partially initialised*
+# ``hermes_cli.models``: under a models-first import order they got ``ImportError: cannot import name
+# 'CANONICAL_PROVIDERS' from partially initialized module``, and under a discovery-first order the plugin's providers
+# were missing from ``CANONICAL_PROVIDERS`` entirely.  Deferring to first read means the module is always fully
+# initialised before any plugin can import it.
 _canonical_extend_lock = threading.RLock()
 _canonical_extended = False
 _canonical_extended_at: object = None  # ``_registry_token()`` of the last completed pass
@@ -2170,12 +2164,7 @@ def _openai_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]
     # Custom OpenAI-compatible endpoints serve a small curated catalog — use it verbatim. Official
     # OpenAI hosts (canonical and data-residency regional) return 120+ embeddings/whisper/tts/…
     # entries, so intersect with the curated agentic catalog so ``/model`` matches ``hermes model``.
-    # Model not in live /v1/models — check the curated catalog before rejecting. Providers may omit models
-    # from their live listing that are still valid (stale cache, partial rollout, gated previews). Use the
-    # pure-catalog helper (no extra live fetch) so we only accept models Hermes actually ships. (#46850)
-    # Their /v1/models listing is access-scoped and authoritative — a model absent from it is one this key
-    # CANNOT serve, so the curated soft-accept would manufacture a selection that 400s at first use. Custom
-    # OpenAI-compatible proxies keep the fallback (incomplete listings are common there).
+    # Their listing is access-scoped: a model absent from it is one this key CANNOT serve (#46850).
     from hermes_cli.providers import is_official_openai_host
 
     try:
@@ -2444,16 +2433,15 @@ def _static_catalog(normalized: str, fetcher: Any) -> list[str]:
     Shared by the normal path's final fallback and by the configured-relay degrade path, which
     must never reach a live vendor fetcher (#121387).
     """
-    # Merge static curated list with live API results so models that the live endpoint omits (stale cache,
-    # partial rollout) still appear in the picker. Single providers (kimi, zai) use curated-first (commit
-    # 658ac1d86) to surface newest models even when live API lags (#46309). OpenCode Zen / Go are different:
-    # their live API is the authoritative catalog, so they merge live-first — live entries lead and stale
-    # curated entries no longer pollute the top of the picker. (#49129) Plugin providers with no static
-    # _PROVIDER_MODELS entry fall back to the profile's curated fallback_models so their agentic picks lead
-    # the picker instead of whatever the live catalog happens to return first (e.g. Fireworks lists an image
-    # model, flux-*, ahead of its chat models).
-    # A provider with a live fetcher that declined is serving a placeholder; one without any live
-    # source is serving its authoritative catalog.
+    # Merge static curated list with live API results so models that the live endpoint omits (stale cache, partial
+    # rollout) still appear in the picker. Single providers (kimi, zai) use curated-first (commit 658ac1d86) to
+    # surface newest models even when live API lags (#46309). OpenCode Zen / Go are different: their live API is the
+    # authoritative catalog, so they merge live-first — live entries lead and stale curated entries no longer pollute
+    # the top of the picker. (#49129) Plugin providers with no static _PROVIDER_MODELS entry fall back to the
+    # profile's curated fallback_models so their agentic picks lead the picker instead of whatever the live catalog
+    # happens to return first (e.g. Fireworks lists an image model, flux-*, ahead of its chat models). A provider with
+    # a live fetcher that declined is serving a placeholder; one without any live source is serving its authoritative
+    # catalog.
     curated_static = (CuratedFallbackModels if fetcher is not None else list)(static_catalog(normalized))
     if normalized not in _MODELS_DEV_PREFERRED:
         return _chat_catalog_rows(_drop_delisted_opencode_models(normalized, curated_static))
@@ -3028,14 +3016,11 @@ def normalize_opencode_base_url(
     return urllib.parse.urlunparse(parsed._replace(path=path))
 
 
-# Negative cache: monotonic timestamp of the last timed-out probe, keyed
-# by ``host:port`` so both URL candidates (``/v1`` + root) share one entry.
-# Without this, an unreachable endpoint (TCP blackhole — SYN draws no reply,
-# so every attempt burns its full connect timeout) makes every picker open /
-# chat turn re-pay the timeout per candidate, and the sequential stalls stack
-# past 10s while the Desktop sits on a spinner with no error (#81123). Short
-# TTL collapses the burst but still picks up recovery without a restart.
-# Mirrors _deepinfra_catalog_neg_cache.
+# Negative cache: monotonic timestamp of the last timed-out probe, keyed by ``host:port`` so both URL candidates
+# (``/v1`` + root) share one entry. Without this, an unreachable endpoint (TCP blackhole — SYN draws no reply, so
+# every attempt burns its full connect timeout) makes every picker open / chat turn re-pay the timeout per candidate,
+# and the sequential stalls stack past 10s while the Desktop sits on a spinner with no error (#81123). Short TTL
+# collapses the burst but still picks up recovery without a restart. Mirrors _deepinfra_catalog_neg_cache.
 _probe_neg_cache: dict[str, float] = {}
 _PROBE_NEG_TTL = 60.0  # seconds
 
@@ -3096,6 +3081,21 @@ def _probe_result(
         "tried_urls": list(tried_urls) if tried_urls else ([probed_url] if probed_url else [])}
 
 
+def _probe_settled_before_dialing(normalized: str, api_key: Optional[str], timeout: float) -> Optional[dict[str, Any]]:
+    """The answer of a probe that needs no generic listing request: a relay lane pointed off this machine (named by
+    the caller's ``naming_route``, else by its address) is refused, a host whose profile lists its own models asked."""
+    from agent.fork_ext.relay_headers import LoopbackLaneRefused, require_loopback_lane
+    from providers import profile_for_host
+    try:
+        require_loopback_lane(normalized)
+    except LoopbackLaneRefused as exc:
+        logger.warning("probe_api_models: %s", exc)
+        return _probe_result(None, normalized + "/models", normalized, failure="refused")
+    owner = profile_for_host(normalized, metadata=True)
+    owned = owner.probe_models(base_url=normalized, api_key=api_key, timeout=timeout) if owner else None
+    return _probe_result(*owned) if owned is not None else None
+
+
 def probe_api_models(
     api_key: Optional[str], base_url: Optional[str], timeout: float = 5.0,
     api_mode: Optional[str] = None, request_headers: Optional[dict[str, str]] = None,
@@ -3109,12 +3109,9 @@ def probe_api_models(
     normalized = (base_url or "").strip().rstrip("/")
     if not normalized:
         return _probe_result(None, None, "")
-    from providers import profile_for_host
-
-    owner = profile_for_host(normalized, metadata=True)
-    owned = owner.probe_models(base_url=normalized, api_key=api_key, timeout=timeout) if owner else None
-    if owned is not None:
-        return _probe_result(*owned)
+    settled = _probe_settled_before_dialing(normalized, api_key, timeout)
+    if settled is not None:
+        return settled
 
     alternate_base = normalized[:-3].rstrip("/") if normalized.endswith("/v1") else normalized + "/v1"
     candidates: list[tuple[str, bool]] = [(normalized, False)]
@@ -3425,6 +3422,7 @@ def cached_fetch_api_models(
     opens that must not block on a stopped local endpoint) still get a warm catalog instead of
     collapsing to the config-declared subset. ``fetch_models`` supplies native-aware discovery
     without minting a command token before cache admission."""
+    from agent.fork_ext.relay_headers import current_route_name, naming_route
     from hermes_cli.model_switch_providers import _NativePickerModelList
 
     def _catalog(entry):
@@ -3434,11 +3432,13 @@ def cached_fetch_api_models(
     def _entry(live, at=None):
         return {**_cache_entry(fp, live, at), "native_catalog": isinstance(live, _NativePickerModelList)}
 
+    route = current_route_name()
+
     def _live():
-        if fetch_models is not None:
-            return fetch_models()
         from agent.command_token_source import materialize_probe_api_key
-        return fetch_api_models(materialize_probe_api_key(api_key), base_url, timeout=timeout, api_mode=api_mode, headers=headers)
+        with naming_route(route, base_url=base_url):  # the stale-row refresh runs on a thread that does not know the row's lane
+            return fetch_models() if fetch_models is not None else fetch_api_models(
+                materialize_probe_api_key(api_key), base_url, timeout=timeout, api_mode=api_mode, headers=headers)
 
     normalized_url = str(base_url or "").strip().rstrip("/").lower()
     if not normalized_url:  # nothing to key the cache on

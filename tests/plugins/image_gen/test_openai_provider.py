@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import plugins.image_gen.openai as openai_plugin
+import hermes_cli.runtime_provider  # noqa: F401 -- first imported under _patched_openai, it would be dropped and loaded twice
 
 
 # 1×1 transparent PNG — valid bytes for save_b64_image()

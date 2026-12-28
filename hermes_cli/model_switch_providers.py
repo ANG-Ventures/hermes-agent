@@ -101,6 +101,8 @@ def _fetch_picker_live_models(
         should_use_ollama_native_catalog,
     )
 
+    from agent.fork_ext.relay_headers import require_loopback_lane
+    require_loopback_lane(api_url)  # a raise is "no live catalog" to the row builders; the key stays here
     if callable(api_key):
         # Let the catalog cache decide whether any token or network I/O is needed.
         return cached_fetch_api_models(
@@ -948,7 +950,7 @@ class _PickerBuild:
 
     def discover_endpoint(
         self, api_key: Any, api_url: str, native_provider: str, has_explicit_models: bool, *,
-        headers: dict | None, api_mode: str | None, discovery_allowed: bool, is_current: bool,
+        headers: dict | None, api_mode: str | None, discovery_allowed: bool, is_current: bool, slug: str,
     ) -> tuple[list | None, bool, bool]:
         """Probe policy shared by sections 3 and 4 (returns ``(models, native_empty, probed)``):
         with an api_key live /models is the source of truth (replaces the partial ``models:``
@@ -958,10 +960,12 @@ class _PickerBuild:
         probe_live = (
             discovery_allowed and (bool(api_key) or not has_explicit_models)
             and self.can_probe_custom(row_is_current=is_current))
-        discovered, native_catalog_empty = _discover_endpoint_models(
-            api_key, api_url, native_provider, has_explicit_models,
-            headers=headers, api_mode=api_mode, probe_live=probe_live,
-            discovery_allowed=discovery_allowed, fast_custom_probe=self.resolved_fast_custom_probe)
+        from agent.fork_ext.relay_headers import naming_route
+        with naming_route(slug, base_url=api_url):
+            discovered, native_catalog_empty = _discover_endpoint_models(
+                api_key, api_url, native_provider, has_explicit_models,
+                headers=headers, api_mode=api_mode, probe_live=probe_live,
+                discovery_allowed=discovery_allowed, fast_custom_probe=self.resolved_fast_custom_probe)
         return discovered, native_catalog_empty, probe_live
 
 
@@ -1188,7 +1192,7 @@ def _lap_user_provider_rows(b: _PickerBuild, user_providers: dict) -> None:
             grp["api_key"], api_url,
             ep_name if str(ep_name).strip().lower() in {"ollama", "custom:ollama"} else "custom",
             grp["has_explicit_models"], headers=grp["headers"] or None, api_mode=grp["api_mode"],
-            discovery_allowed=grp["discovery_allowed"], is_current=is_current)
+            discovery_allowed=grp["discovery_allowed"], is_current=is_current, slug=str(ep_name))
         if discovered is not None:
             models_list = discovered
         elif b.incomplete_catalogs is not None and grp["discovery_allowed"]:
@@ -1331,7 +1335,7 @@ def _lap_custom_provider_rows(b: _PickerBuild, custom_providers: list) -> None:
             "ollama" if "ollama" in {str(slug).strip().lower(), str(grp.get("name") or "").strip().lower()} else "custom",
             bool(grp.get("has_explicit_models")), headers=grp.get("extra_headers") or None,
             api_mode=grp.get("api_mode"), discovery_allowed=bool(api_url) and grp.get("discover_models", True),
-            is_current=is_current)
+            is_current=is_current, slug=slug)
         if discovered is not None:
             grp["models"] = discovered
             if probe_live:  # a successful live probe persists the catalog for no-probe surfaces

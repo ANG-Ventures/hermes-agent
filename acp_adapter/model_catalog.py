@@ -25,6 +25,7 @@ def _named_custom_provider_catalogs() -> list[tuple[str, str, list[tuple[str, st
     discovery (some endpoints have no ``/models`` route). Slugs use the ``custom:<name>`` shape
     ``parse_model_input``/``resolve_runtime_provider`` resolve, so choice ids round-trip."""
     try:
+        from agent.fork_ext.relay_headers import naming_route
         from hermes_cli.config import (get_compatible_custom_providers, is_provider_enabled, load_config)
         from hermes_cli.model_switch import _declared_model_ids, _entry_models_discovered, _models_config_is_allowlist
         from hermes_cli.model_switch_providers import _NativePickerModelList, _fetch_picker_live_models
@@ -76,11 +77,12 @@ def _named_custom_provider_catalogs() -> list[tuple[str, str, list[tuple[str, st
         live = None
         if _discover_flag(entry) and (api_key or is_native_ollama):
             try:
-                live = _fetch_picker_live_models(
-                    api_key, base_url, provider_key if is_native_ollama and is_ollama_key else "custom",
-                    _models_config_is_allowlist(models_cfg, _entry_models_discovered(entry)),
-                    headers=native_headers, timeout=1.5, api_mode=entry.get("api_mode"),
-                )
+                with naming_route(provider_key or name, base_url=base_url):
+                    live = _fetch_picker_live_models(
+                        api_key, base_url, provider_key if is_native_ollama and is_ollama_key else "custom",
+                        _models_config_is_allowlist(models_cfg, _entry_models_discovered(entry)),
+                        headers=native_headers, timeout=1.5, api_mode=entry.get("api_mode"),
+                    )
             except Exception:
                 live = None
             if isinstance(live, _NativePickerModelList):

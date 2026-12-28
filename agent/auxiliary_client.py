@@ -177,6 +177,11 @@ _WARNED_KEEPALIVE_IMPORT_SKEW = False
 
 def _openai_http_client_kwargs(base_url: Optional[str], *, async_mode: bool = False) -> dict[str, Any]:
     """Inject keepalive httpx client with env-only proxy (not macOS system proxy)."""
+    if lane := require_loopback_lane(base_url):
+        from agent.fork_ext.relay_headers import anote_aux_http_response, note_aux_http_response
+        return {"http_client": loopback_openai_http_client(
+            lane, base_url, async_mode=async_mode, verify=_resolve_aux_verify(base_url),
+            event_hooks={"response": [anote_aux_http_response if async_mode else note_aux_http_response]})}
     try:
         from agent.process_bootstrap import build_keepalive_http_client
         # S7 D1 (t_ebbae2c8 / t_d5f71d8e): the aux route id is recorded from what the WIRE saw
@@ -211,7 +216,10 @@ def _create_openai_client(*, api_key: str, base_url: str, **kwargs: Any) -> Any:
     apply_xai_grok_proxy_headers(kwargs, base_url=base_url)
     # Hermes owns aux retry/fallback policy (#54465); disable SDK-internal retries by default.
     kwargs.setdefault("max_retries", 0)
-    return install_llm_response_hook(OpenAI(api_key=api_key, base_url=base_url, **kwargs))
+    client = install_llm_response_hook(OpenAI(api_key=api_key, base_url=base_url, **kwargs))
+    with contextlib.suppress(AttributeError):  # a stub client without attributes: a rebuild goes by its address
+        client._hermes_route_name = current_route_name()  # an async rebuild outside this route's resolution still knows its lane
+    return client
 
 
 # Interrupt protection for atomic aux tasks: a compression summary killed by an ordinary
@@ -1012,6 +1020,7 @@ def _fast_model_from_catalog(provider_id: str) -> str:
         base_url = base_url.rstrip("/")
         if not base_url:
             return ""
+        require_loopback_lane(base_url, provider_id)
         base_url = base_url.removesuffix("/v1")
         # Nous-only args must match the pickers' or the seeded cache loses sale chrome and
         # policy-catalog expiry.
@@ -1264,6 +1273,10 @@ from agent.portal_tags import nous_portal_tags as _nous_portal_tags
 from agent.fork_ext.relay_headers import (  # S7 D1 aux route id
     aux_route_headers as _aux_route_headers,
     aux_route_scope as _aux_route_scope,
+    current_route_name,
+    loopback_openai_http_client,
+    naming_route,
+    require_loopback_lane,
 )
 
 
@@ -2500,24 +2513,30 @@ def _resolve_api_key_provider() -> tuple[Optional[OpenAI], Optional[str]]:
         logger.debug("Auxiliary text client: %s (%s)%s", pconfig.name, model, via)
         # Provider-owned native transport (e.g. Gemini), else OpenAI-wire + Anthropic rewrap.
         base_url = _to_openai_base_url(raw_base_url)
+        try:
+            require_loopback_lane(base_url, provider_id)
+        except ValueError as exc:  # discovery: this lane is out, the next provider may still serve
+            logger.warning("Auxiliary api-key chain: skipping %s: %s", provider_id, exc)
+            continue
         aux_profile_client = _api_key_profile_supplied_client(
             provider_id, api_key=api_key, base_url=base_url, auxiliary_chain=True,
         )
         if aux_profile_client is not None:
             return _tag_backend(aux_profile_client, provider_id), model
-        if base_url_host_matches(base_url, "api.kimi.com"):
-            headers = {"User-Agent": "claude-code/0.1.0"}
-        elif base_url_host_matches(base_url, "integrate.api.nvidia.com"):
-            headers = build_nvidia_nim_headers(base_url)
-        else:
-            headers = _route_client_headers(base_url, provider_id) or _profile_default_headers(provider_id)
-        extra = {"default_headers": headers} if headers else {}
-        merged = _apply_user_default_headers(extra.get("default_headers"))
-        if merged:
-            extra["default_headers"] = merged
-        client = _create_openai_client(api_key=api_key, base_url=base_url, **extra)
-        return _tag_backend(_maybe_wrap_anthropic(client, model, api_key, raw_base_url), provider_id), model
+        merged = _apply_user_default_headers(_api_key_chain_headers(base_url, provider_id) or None)
+        extra = {"default_headers": merged} if merged else {}
+        with naming_route(provider_id):
+            client = _create_openai_client(api_key=api_key, base_url=base_url, **extra)
+            return _tag_backend(_maybe_wrap_anthropic(client, model, api_key, raw_base_url), provider_id), model
     return None, None
+
+
+def _api_key_chain_headers(base_url: str, provider_id: str) -> Optional[dict]:
+    if base_url_host_matches(base_url, "api.kimi.com"):
+        return {"User-Agent": "claude-code/0.1.0"}
+    if base_url_host_matches(base_url, "integrate.api.nvidia.com"):
+        return build_nvidia_nim_headers(base_url)
+    return _route_client_headers(base_url, provider_id) or _profile_default_headers(provider_id)
 
 
 def _tag_backend(client: Any, provider: str) -> Any:
@@ -3179,40 +3198,7 @@ def _current_custom_base_url() -> str:
     return custom_base or ""
 
 
-def _validate_proxy_env_urls() -> None:
-    """Fail fast on malformed proxy env URLs (a shell typo like ``:6153export`` otherwise surfaces as a cryptic httpx ``Invalid port``)."""
-    from urllib.parse import urlparse
-    normalize_proxy_env_vars()
-    for key in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
-        value = str(os.environ.get(key) or "").strip()
-        if not value:
-            continue
-        try:
-            parsed = urlparse(value)
-            if parsed.scheme:
-                _ = parsed.port          # raises ValueError for e.g. '6153export'
-        except ValueError as exc:
-            raise RuntimeError(
-                f"Malformed proxy environment variable {key}={value!r}. "
-                "Fix or unset your proxy settings and try again."
-            ) from exc
-
-
-def _validate_base_url(base_url: str) -> None:
-    """Reject obviously broken custom endpoint URLs before they reach httpx."""
-    from urllib.parse import urlparse
-    candidate = str(base_url or "").strip()
-    if not candidate or candidate.startswith("acp://"):
-        return
-    try:
-        parsed = urlparse(candidate)
-        if parsed.scheme in {"http", "https"}:
-            _ = parsed.port              # raises ValueError for malformed ports
-    except ValueError as exc:
-        raise RuntimeError(
-            f"Malformed custom endpoint URL: {candidate!r}. "
-            "Run `hermes setup` or `hermes model` and enter a valid http(s) base URL."
-        ) from exc
+from agent.auxiliary_url_validation import _validate_base_url, _validate_proxy_env_urls  # noqa: E402,F401 -- call sites and tests read them here
 
 
 def _try_custom_endpoint() -> tuple[Optional[Any], Optional[str]]:
@@ -5199,7 +5185,8 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
         async_kwargs["default_headers"] = headers
     _apply_required_codex_headers(async_kwargs, access_token=sync_client.api_key, base_url=sync_base_url)
     apply_xai_grok_proxy_headers(async_kwargs, base_url=sync_base_url)
-    async_kwargs = {**_openai_http_client_kwargs(sync_base_url, async_mode=True), **async_kwargs}
+    with naming_route(getattr(sync_client, "_hermes_route_name", "")):
+        async_kwargs = {**_openai_http_client_kwargs(sync_base_url, async_mode=True), **async_kwargs}
     # Hermes owns the auxiliary retry/timeout budget (#54465); disable SDK retries.
     async_kwargs.setdefault("max_retries", 0)
     return install_llm_response_hook(AsyncOpenAI(**async_kwargs)), model
@@ -5560,7 +5547,8 @@ def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
                            get_custom_provider_extra_headers(custom_base, provider_name=(_hname := route_name or runtime_header_name(main_runtime, req.explicit_base_url or custom_base, custom_key) or custom_header_name(provider, req.original_provider, req.explicit_base_url or custom_base, custom_key))))
         if _custom_headers:
             extra["default_headers"] = _custom_headers
-        client = _create_openai_client(api_key=custom_key, base_url=_clean_base, **extra)
+        with naming_route(_hname):  # the entry a bare ``custom`` runtime was selected as
+            client = _create_openai_client(api_key=custom_key, base_url=_clean_base, **extra)
         client = _wrap_transport(req, client, final_model, wrap_base or custom_base, custom_key, _hname)  # its headers too
         return _route_client(req, client, final_model)
     # Try custom first, then API-key providers (Codex excluded here:
@@ -5629,6 +5617,7 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
     if not custom_base:
         logger.warning("resolve_provider_client: named custom provider %r has no base_url", provider)
         return None, None
+    require_loopback_lane(custom_base, provider)
     from hermes_cli.config import normalize_extra_headers
     entry_headers, entry_name = normalize_extra_headers(custom_entry.get("extra_headers")), str(custom_entry.get("name") or provider)
     final_model = _normalize_resolved_model(
@@ -5752,6 +5741,7 @@ def _resolve_api_key_branch(req: _ResolveRequest, pconfig: Any, resolve_creds: C
     # Explicit base_url override: a fallback_model/custom_providers entry pointing a built-in name elsewhere.
     if req.explicit_base_url and provider != "actual":
         base_url = _to_openai_base_url(req.explicit_base_url.strip().rstrip("/"))
+    require_loopback_lane(base_url, provider)
     final_model = _normalize_resolved_model(req.model or _get_aux_model_for_provider(provider), provider)
     # Consulted before the built-in OpenAI ladder so a registered native transport wins (#112384).
     profile_client = _api_key_profile_supplied_client(provider, api_key=api_key, base_url=base_url)
@@ -5938,29 +5928,13 @@ def resolve_provider_client(
     # Excluded: ``auto`` (a stale main slug could pair with any picked provider) and Nous + vision (the
     # Portal's tier-aware vision recommendation must win over a text-only model).
     if not model and provider != "auto" and not (provider == "nous" and is_vision):
-        # ``auto`` is intentionally excluded: `_resolve_auto_route(main_runtime=...)` returns the model paired
-        # with the provider it actually selected. Pre-filling an auto call from `_read_main_model()` can
-        # leak a stale process-global runtime into a different provider (for example Claude model slug on
-        # Codex OAuth) and override that correctly resolved model. 1. ``model`` argument (caller knew what
-        # they wanted) 2. Provider's catalog default — cheap/fast model the provider registered via
-        # ``ProviderProfile.default_aux_model`` or the legacy ``_API_KEY_PROVIDER_AUX_MODELS_FALLBACK``
-        # dict. 3. User's main model from ``model.model`` in config.yaml. This is the load-bearing step for
-        # OAuth providers: an xai-oauth user with grok-4.3 configured gets grok-4.3 for title generation
-        # instead of silently dropping to whatever Step-2 fallback (#31845). When the main provider is MoA,
-        # ``_read_main_model_for_aux()`` substitutes the preset's aggregator model — the preset NAME is
-        # never a valid wire model id, so unset aux models default to the preset's acting model instead.
-        # Each provider branch below sees a non-empty ``model`` whenever the user has *anything* configured
-        # — no provider-specific empty-model guards needed. When the user has NOTHING configured (fresh
-        # install, main_model also empty), the branches still hit their own missing-credentials returns and
-        # ``_resolve_auto_route`` falls through to the Step-2 chain as before. Do NOT pre-fill a blank ``auto``
-        # request from the config/main default here. Claude model sent to Codex after the main lane fell
-        # back to gpt-5.5). Let _resolve_auto_route() return the actual current runtime model when the caller did
-        # not explicitly request one. (# compression-current-model) Nous + vision is the one carve-out: the
-        # branch below resolves its model from the Portal's tier-aware vision recommendation
-        # (``_try_nous(vision= True)``), and ``final_model = model or default`` means anything pre-filled
-        # here wins over that. The main chat model is routinely text-only (e.g. a ``:free`` chat SKU), so
-        # pre-filling it sends the image to a model that cannot accept one and the Portal 404s. Leave
-        # ``model`` unset and let the Portal slot through; only an explicit caller model may override it.
+        # ``auto``: `_resolve_auto_route` returns the model paired with the provider it selected; pre-filling it from
+        # `_read_main_model()` leaked a Claude slug into a Codex OAuth route (# compression-current-model). The main
+        # model is the load-bearing step for OAuth providers: an xai-oauth user with grok-4.3 configured gets it for
+        # title generation instead of dropping to the Step-2 fallback (#31845). MoA: ``_read_main_model_for_aux()``
+        # gives the preset's aggregator model, since a preset NAME is no wire model id. Nous + vision: the branch
+        # takes the Portal's vision slot (``_try_nous(vision=True)``); a pre-filled text-only main model would win
+        # over it and 404 on the image.
         model = _get_aux_model_for_provider(provider) or _read_main_model_for_aux() or model
     # Every aux / fallback / MoA client is built here: a slot name never reaches a branch or the wire.
     from hermes_cli.model_registry import slot_resolve
@@ -5969,6 +5943,13 @@ def resolve_provider_client(
         provider, original_provider, model, async_mode, raw_codex,
         explicit_base_url, explicit_api_key, api_mode, main_runtime, is_vision, task, pool_choice,
     )
+    with naming_route(provider):  # the clients built below that are handed only a URL still know their lane
+        return _resolve_request(req)
+
+
+def _resolve_request(req: _ResolveRequest) -> _ResolveResult:
+    """The configured client of a normalized request: a named entry, an explicit provider's branch, or the registry."""
+    provider, original_provider = req.provider, req.original_provider
     branch = _EXPLICIT_PROVIDER_BRANCHES.get(provider)
     alias_identity = original_provider.removeprefix("custom:")
     # A configured provider whose name collides with a local-server alias is still a named

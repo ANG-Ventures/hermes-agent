@@ -226,6 +226,19 @@ def _probe_anthropic() -> ProbeResult:
     return _row(name, *{200: ("ok",), 401: ("fail", "(invalid API key)")}.get(r.status_code, ("warn", "(couldn't verify)")))
 
 
+def _named_if_pinned(check):
+    """Name a pin's route to the lane guard. ``pname`` may be a display name, so any other row is known by its address."""
+    from agent.relay_lanes import is_relay_pinned
+
+    @functools.wraps(check)
+    def named(pname, *row):
+        from agent.fork_ext.relay_headers import naming_route
+        with naming_route(pname if is_relay_pinned(pname) else None):
+            return check(pname, *row)
+    return named
+
+
+@_named_if_pinned
 def _probe_apikey_provider(pname, env_vars, default_url, base_env, supports_health_check) -> ProbeResult:
     key = next((k for k in (os.getenv(ev, "") for ev in env_vars) if k), "")
     if not key:
@@ -244,7 +257,8 @@ def _probe_apikey_provider(pname, env_vars, default_url, base_env, supports_heal
             if r.status_code == 403:
                 return _row(pname, "fail", "(access denied)", [f"Check {env_vars[0]} in .env"], label=label)
         else:
-            r = httpx.get(url, headers=headers, timeout=10)
+            from agent.model_metadata_http import lane_client_policy
+            r = httpx.get(url, headers=headers, timeout=10, **lane_client_policy(url))
         if pname == "Alibaba/DashScope" and not base and r.status_code == 401:
             r = httpx.get("https://dashscope.aliyuncs.com/compatible-mode/v1/models", headers=headers, timeout=10)
     except Exception as e:
@@ -270,7 +284,9 @@ def _anthropic_messages_probe(base: str, key: str):
     headers.update(get_custom_provider_extra_headers(base))
     model = str(_model_cfg().get("default") or "").strip() or "claude-sonnet-4-5"
     body = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]}
-    return httpx.post(normalized + "/v1/messages", headers=headers, params=kwargs.get("default_query"), json=body, timeout=10)
+    from agent.model_metadata_http import lane_client_policy
+    return httpx.post(normalized + "/v1/messages", headers=headers, params=kwargs.get("default_query"), json=body, timeout=10,
+                      **lane_client_policy(normalized))
 
 
 def _model_cfg() -> dict:
@@ -311,6 +327,8 @@ def _apikey_request(key: str, base_env, default_url) -> tuple:
     if base_url_host_matches(base, "api.kimi.com") and base.rstrip("/").endswith("/coding"):
         base = base.rstrip("/") + "/v1"
     url = (base.rstrip("/") + "/models") if base else default_url
+    from agent.fork_ext.relay_headers import require_loopback_lane
+    require_loopback_lane(url)
     headers = {"Authorization": f"Bearer {key}", "User-Agent": hermes_user_agent()}
     if base_url_host_matches(base, "api.kimi.com"):
         headers["User-Agent"] = "claude-code/0.1.0"

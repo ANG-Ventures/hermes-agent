@@ -733,7 +733,7 @@ Both approaches persist to `config.yaml`, which is the source of truth for model
 
 ### Relay lanes that only serve this machine
 
-Some provider names belong to a relay that listens on the machine Hermes runs on: `openai-elr`, `gemini-elr`, `claude-duet` and the pooled Claude lanes (`claude-apr`, `claude-alr`, `claude-bpr`, `claude-btpr`, `claude-dtlr`, `claude-elr`, `claude-epr` and their variants). Hermes sends their key and your prompts to a loopback address only: `localhost`, `127.0.0.0/8` or `::1`. If the lane's `*_BASE_URL` variable, or a `providers:` entry with the lane's name, points anywhere else, a conversation turn on that lane sends nothing and names the setting to change. A refused fallback entry is skipped. Auxiliary tasks on the OpenAI-compatible lanes, model lists and `hermes doctor` do not make this check yet.
+Some provider names belong to a relay that listens on the machine Hermes runs on: `openai-elr`, `gemini-elr`, `claude-duet` and the pooled Claude lanes (`claude-apr`, `claude-alr`, `claude-bpr`, `claude-btpr`, `claude-dtlr`, `claude-elr`, `claude-epr` and their variants). Hermes sends their key and your prompts to a loopback address only: `localhost`, `127.0.0.0/8` or `::1`. If the lane's `*_BASE_URL` variable, or a `providers:` entry with the lane's name, points anywhere else, Hermes sends nothing and names the setting to change. The same check covers `/model`, model lists and auxiliary tasks. A refused fallback entry is skipped.
 
 Host names are never looked up. A name that resolves to `127.0.0.1` is refused too, and `localhost` always means `127.0.0.1` (or `::1`), whatever your hosts file or DNS says.
 

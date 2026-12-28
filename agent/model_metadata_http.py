@@ -70,6 +70,27 @@ def resolve_verify(base_url: str = ""):
     )
 
 
+def names_its_route(lookup):
+    """``get_model_context_length`` with its route named to the lane guard: the probes below it are given only a URL."""
+    @functools.wraps(lookup)
+    def named(model, base_url="", api_key="", config_context_length=None, provider="", custom_providers=None,
+              requested_provider=""):
+        from agent.fork_ext.relay_headers import naming_route
+
+        with naming_route(provider, requested_provider, base_url):
+            return lookup(model, base_url, api_key, config_context_length, provider, custom_providers, requested_provider)
+
+    return named
+
+
+def lane_client_policy(base_url: str) -> dict:
+    """``httpx.Client`` kwargs for a probe of *base_url*: a loopback-only relay lane is dialed directly, since a
+    probe carries its caller key. ``{}`` (the environment's proxy policy) for every other endpoint."""
+    from agent.fork_ext.relay_headers import require_loopback_lane
+
+    return {"trust_env": False, "follow_redirects": False} if require_loopback_lane(base_url) else {}
+
+
 @contextmanager
 def stream(url: str, *, headers=None, params=None, timeout=10.0, verify=None):
     import httpx
@@ -98,8 +119,8 @@ def stream(url: str, *, headers=None, params=None, timeout=10.0, verify=None):
     with httpx.Client(
         verify=resolve_verify() if verify is None else verify,
         timeout=timeout,
-        follow_redirects=True,
         event_hooks={"request": [scope_credentials]},
+        **{"follow_redirects": True, **lane_client_policy(url)},
     ) as client:
         def fetch():
             response = client.send(client.build_request("GET", url, headers=headers, params=params), stream=True)
