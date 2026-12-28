@@ -10,11 +10,17 @@ lifecycle hooks) are always scrubbed (``force=True``, the default). The parent
 model's own in-process copy and live progress honour ``security.redact_secrets:
 false`` (``force=False``), the same as any other tool result the parent reads.
 Registered vault values are scrubbed in both modes.
+
+A unit's error is stored through ``stored_error``, whatever wrote its text: the URLs in it keep only
+scheme, host and path.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
+from pathlib import Path
 from typing import Any, Callable
 
 import agent.redact as _redact
@@ -50,6 +56,64 @@ _PARENT_EVENT_FIELDS = frozenset(
 _RESULT_METADATA = frozenset(
     {"task_index", "model", "group", "_child_role", "status", "exit_reason", "effect_fence"}
 )
+
+
+#: A URL up to the quote it was opened with, else up to whitespace: a raw quote inside a query value must not end it
+#: early. Before its query, a URL also ends where another one begins.
+_URL_RE = re.compile(
+    r"""(?i)(?P<quote>["'`])(?P<scheme>https?://)(?P<rest>(?:(?!(?P=quote))\S)*)(?=(?P=quote))"""
+    r"""|(?P<bare_scheme>https?://)(?P<bare_rest>(?:(?!https?://)[^\s?#])*(?:[?#]\S*)?)"""
+)
+#: Host and optional port, with a bracket the surrounding text may close right after it. Not ``user:pa`` of a
+#: password that holds a raw ``/``, ``?`` or ``#``.
+_HOST_RE = re.compile(r"(?:\[[^\]@]*\]|[^:@\[]*)(?::\d*)?[\])}]*")
+_UNPARSEABLE_URL = "(unparseable url)"
+
+
+def _bare_url(match: re.Match[str]) -> str:
+    rest = match["rest"] if match["quote"] else match["bare_rest"]
+    body = rest if match["quote"] else rest.rstrip("\"'`>,.;:)}")
+    address = re.split(r"[?#]", body, maxsplit=1)[0]
+    authority, slash, path = address.partition("/")
+    host = authority.rpartition("@")[2]
+    shown = (match["scheme"] or match["bare_scheme"]) + host + slash + path
+    if not _HOST_RE.fullmatch(host) or _URL_RE.search(path):
+        shown = _UNPARSEABLE_URL
+    return (match["quote"] or "") + shown + rest[len(body):]
+
+
+def stored_error(error: Any) -> Any:
+    """``error`` as a unit's record may keep it: every http(s) URL in it cut to scheme, host and path.
+
+    Every write of a unit's error goes through here (``redact_child_result`` does it for a whole result), so no
+    message has to clean the URL it names. Any query value may be a credential, so the whole query goes."""
+    if isinstance(error, str):
+        return _URL_RE.sub(_bare_url, error)
+    if isinstance(error, dict):
+        return {stored_error(key) if isinstance(key, str) else key: stored_error(value) for key, value in error.items()}
+    if isinstance(error, (list, tuple)):
+        return [stored_error(item) for item in error]
+    return error
+
+
+def with_stored_errors(result: dict[str, Any]) -> dict[str, Any]:
+    """``result`` with its own error and each child's as ``stored_error``, everything else as it is."""
+    cleaned = dict(result)
+    if "error" in cleaned:
+        cleaned["error"] = stored_error(cleaned["error"])
+    if isinstance(cleaned.get("results"), list):
+        cleaned["results"] = [with_stored_errors(r) if isinstance(r, dict) else r for r in cleaned["results"]]
+    return cleaned
+
+
+def read_log_tail(path: Path, limit: int = 2048) -> str:
+    """The last ``limit`` bytes of a dead unit's log, for its error. A word the cut went through is dropped: the end of
+    a URL without its scheme is no URL to ``stored_error``. Raises ``OSError``."""
+    with open(path, "rb") as log:
+        start = max(0, log.seek(0, os.SEEK_END) - limit)
+        log.seek(start)
+        tail = log.read().decode("utf-8", "replace")
+    return re.sub(r"\A\S+", "", tail) if start else tail
 
 
 class _ParentCopy(str):
@@ -191,6 +255,8 @@ def redact_child_result(result: dict[str, Any], output_schema=None, *, force: bo
     revalidation after annotations/truncation belongs to the output-schema owner.
     Old durable entries do not retain the schema, so their previous positive verdict
     cannot certify a newly redacted summary.
+
+    A copy that is stored (``force``) keeps its error as ``stored_error``.
     """
     structured = isinstance(output_schema, dict) or "schema_valid" in result
     cleaned = {}
@@ -204,6 +270,8 @@ def redact_child_result(result: dict[str, Any], output_schema=None, *, force: bo
             ]
         elif key == "summary":
             cleaned[key] = redact_summary(value, structured, force)
+        elif key == "error" and force:
+            cleaned[key] = redact_child_value(stored_error(unwrap_parent_copies(value)))
         else:
             cleaned[key] = (
                 value if key in _RESULT_METADATA else redact_child_value(value, force=force)

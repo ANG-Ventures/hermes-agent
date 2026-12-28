@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from agent.subagents.redaction import read_log_tail
 from tools import async_delegation_store as _store
 from tools.delegation_store.held import report as report_held, warn_left_behind
 from tools.delegation_store.spill import prune_unclaimed, refusal, remove, set_aside, spilled_results
@@ -581,11 +582,7 @@ def _put(payloads: List[Dict[str, Any]], profile_home: Path) -> None:
 
 def _log_tail(task_id: str, limit: int = 2048) -> str:
     try:
-        path = _kb().worker_logs_dir(board=_board()) / f"{task_id}.log"
-        with open(path, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            fh.seek(max(0, fh.tell() - limit))
-            return fh.read().decode("utf-8", "replace")
+        return read_log_tail(_kb().worker_logs_dir(board=_board()) / f"{task_id}.log", limit)
     except OSError:
         return ""
 
