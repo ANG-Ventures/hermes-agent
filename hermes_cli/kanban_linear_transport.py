@@ -75,7 +75,7 @@ from hermes_cli.kanban_linear_relations import NativeBlock, NativeObservation
 from hermes_cli.kanban_linear_request import LinearError, Requests
 from hermes_cli.kanban_linear_split_wire import SplitWire
 from hermes_cli.kanban_linear_unarchive import ISSUE_ARCHIVED, RestoreArchived
-from hermes_cli.kanban_linear_write_batch import WriteBatch
+from hermes_cli.kanban_linear_write_batch import WriteBatch, mutation_order
 from hermes_cli.kanban_linear_token import TOKEN_EARLY, CachedToken  # noqa: F401  (TOKEN_EARLY: read by its callers here)
 
 LINEAR_API_URL = "https://api.linear.app/graphql"
@@ -177,26 +177,6 @@ def _signature(doc: str) -> tuple[str, dict]:
     head, _, body = doc.partition(")")
     types = dict(re.findall(r"\$(\w+):\s*([\w!\[\]]+)", head))
     return re.search(r"\{\s*(\w+)\s*\(", body).group(1), types
-
-
-def _mutation_order(queued: list, *, large: bool = False) -> list:
-    objects, last, commented = [], {}, set()
-    for n, (op, v) in enumerate(queued):
-        if op == "AttachmentCreate":
-            last[(v["input"]["issueId"], v["input"]["url"])] = n
-        else:
-            if large and op == "CommentCreate":
-                iid = v["input"]["issueId"]
-                if iid not in commented:
-                    # A comment may depend on a binding created in simulation. Send that full record first,
-                    # even if the size limit puts the comment in the next request.
-                    for key in [key for key in last if key[0] == iid]:
-                        objects.append(last.pop(key))
-                commented.add(iid)
-            elif large and op == "IssueUpdate":
-                commented.discard(v["id"])
-            objects.append(n)
-    return objects + sorted(last.values())
 
 
 class TransportRefused(RuntimeError):
@@ -1419,6 +1399,27 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             return None  # our own prior split write, before attachment publication
         return live
 
+    def _first_kept(self: Any, rev: lo.Revision, status: str, priority: int) -> dict:
+        """What a new record on a person's issue keeps of its values. Not the priority where the board has moved its own since
+        both were last confirmed (the earlier record was lost): a kept one says that Linear's may stay. The board's is sent
+        if Linear has the confirmed one; if not, nothing tells whose Linear's is, and the read-back holds the card."""
+        base, mine = lo.confirmed_guard(self.conn, rev.key, "priority"), lo.priority_bucket(rev.payload["state"]["priority"])
+        if base in (None, str(mine)):
+            return {"status": status, "priority": priority}
+        if str(priority) == base:
+            self._mutate("IssueUpdate", {"id": self._card_iid(rev.key), "input": {"priority": mine}})
+        return {"status": status}
+
+    def _still_kept(self: Any, rev: lo.Revision, record: dict, kept: dict, live: Any, acked: bool) -> dict:
+        """``kept`` of ``record``, without a priority that says nothing any more: the board imported a later one whose record
+        did not land, or its own is due over a ``live`` one confirmed since (``acked``: over our write without its record)."""
+        base, mine = lo.confirmed_guard(self.conn, rev.key, "priority"), str(lo.priority_bucket(rev.payload["state"]["priority"]))
+        if "priority" not in kept or base is None:
+            return kept
+        imported = base == mine != str(lo.priority_bucket(record["card"]["priority"]))
+        due = base != mine and live != kept["priority"] and (acked or str(live) == base)
+        return {f: v for f, v in kept.items() if f != "priority"} if imported or due else kept
+
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
         wt, wb = self._wire(rev.key, st["title"], st["body"])
@@ -1447,8 +1448,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         if native and previous is not None and (previous.get("native") != iid or previous.get("task_id") != rev.key):
             raise TransportRefused("native_record_changed")
         if native and previous is None:
-            # Bind by writing only the record. Even if the person edited status/priority after poll, neither field
-            # is in a mutation input. The record keeps the observed Linear values alongside the local baseline.
+            # Bind by writing only the record. Even if the person edited status/priority after poll, neither field is in a
+            # mutation input, but for a priority ``_first_kept`` sends. The record keeps Linear's values beside the local ones.
             if issue is None:
                 raise TransportRefused("native_issue_unreadable")
             if not self._complete_attachments(issue) or self._foreign_record(issue):
@@ -1460,7 +1461,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             if not isinstance(live_status, str) or type(live_priority) is not int or live_priority not in _PRIORITY_IN:
                 raise TransportRefused("native_workflow_unreadable")
             self._put_meta(iid, rev.key, {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {},
-                                         "native": iid, "native_kept": {"status": live_status, "priority": live_priority},
+                                         "native": iid, "native_kept": self._first_kept(rev, live_status, live_priority),
                                          "card": {"id": st["id"], "title": title, "body": body,
                                                   "status": st["status"], "priority": st["priority"]}})
             return
@@ -1508,7 +1509,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         else:   # B3: only the guarded fields off the confirmed tuple; a priority Linear holds already is not sent
             unsent = lo.unsent_fields(self.conn, rev.key, st) | (
                 {"priority"} if issue.get("priority") == fields["priority"] else set())
-            kept = dict(kept)
+            kept = dict(self._still_kept(rev, previous, kept, issue.get("priority"), ack is not None))
             for field, wire, live, target in zip(
                     ("status", "priority"), ("stateId", "priority"), self._native_values(issue),
                     (str(st["status"]).capitalize(), fields["priority"])):
@@ -1533,8 +1534,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                     fields[wire] = keep_wire
                     unsent.discard(field)
                     continue
-                if ack is None and live not in (kept[field], target) and not (
-                        field == "priority" and str(live) == lo.confirmed_guard(self.conn, rev.key, field)):
+                if ack is None and live not in (kept[field], target):
                     raise TransportRefused(f"native_{field}_changed")
                 if live == target:
                     fields.pop(wire)
@@ -2244,7 +2244,7 @@ class DryRunTransport(LinearTransport):
         failed, _ = self._collect_revisions(revs)
         if self.large:
             queued = self._collect[start:]
-            queued, _, order = self._split_records(queued, [0] * len(queued), _mutation_order(queued, large=self.large))
+            queued, _, order = self._split_records(queued, [0] * len(queued), mutation_order(queued, large=self.large))
             if order:
                 self.recorded.extend(op for op, *_ in self._write_requests(queued, order))
             for layout in self._layouts.values():
