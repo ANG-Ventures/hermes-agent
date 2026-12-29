@@ -1,4 +1,4 @@
-"""t_9ff7880c: ``person_edits`` is refused beside masked texts and beside the split index, and what it does on the boards that
+"""t_9ff7880c: ``person_edits`` is refused beside masked texts and beside an enrollment profile, and what it does on the boards that
 are left when a send does not show, when two texts are held for two reasons, and when a rule of the board refuses a text.
 Real verbs against the recorded GraphQL fake; made-up text, no network."""
 from __future__ import annotations
@@ -12,6 +12,7 @@ from hermes_cli import kanban_backend_setting as settings, kanban_close_on_main 
 from hermes_cli import kanban_linear_out as lo, kanban_ruling_citation as citation
 from tests.hermes_cli.linear_fake import PERSON, FakeLinear
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board as _native_board, _candidate, _native
+from tests.hermes_cli import test_kanban_linear_split_index as split_index
 from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, KEY, OLD, Board, _masks
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 
@@ -62,8 +63,10 @@ def _rule(monkeypatch, refused, body_rule=False):
 # --- the key is refused beside two others -------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("argv", [("linear-sync",), ("linear-sync", "--dry-run")], ids=["sync", "dry_run"])
-@pytest.mark.parametrize("key", ["masked_texts", "enrollment_profile"])
-def test_person_edits_is_refused_beside(tmp_path, monkeypatch, all_assignees_spawnable, key, argv):
+@pytest.mark.parametrize("key,value", [("masked_texts", "true"), ("enrollment_profile", "split"),
+                                       ("enrollment_profile", "large"), ("enrollment_profile", "compact")])
+def test_person_edits_is_refused_beside(tmp_path, monkeypatch, all_assignees_spawnable, key, value, argv):
+    monkeypatch.setattr(split_index, "SPLIT", f"        enrollment_profile: {value}\n")   # what the board is enrolled with
     b = Board(tmp_path, monkeypatch, split=key == "enrollment_profile", on=False)
     monkeypatch.setattr(settings, "person_edits", refuses)
     if key == "masked_texts":
@@ -75,14 +78,14 @@ def test_person_edits_is_refused_beside(tmp_path, monkeypatch, all_assignees_spa
     asked = len(b.fake.http)
     step = b.run(*argv)
     assert step["exit"] == 2 and step["stdout"] == "" and step["stderr"].count("person_edits_not_with:") == 1, step
-    assert f"person_edits_not_with:{key}: " in step["stderr"] and "remove person_edits from its entry" in step["stderr"]
+    assert f"person_edits_not_with:{key}: a board with {key}: {value} " in step["stderr"] and "remove person_edits from its entry" in step["stderr"]
     assert b.run("claim", b.card)["exit"] != 0 and len(b.fake.http) == asked     # nothing is read, nothing is sent
     assert (b.local[0], b.issue[0]) == (AGENT, HUMAN)
     b.switch(False)
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
 
 
-@pytest.mark.parametrize("more", [{}, {"masked_texts": False}, {"enrollment_profile": "large"}, {"enrollment_profile": "compact"}])
+@pytest.mark.parametrize("more", [{}, {"masked_texts": False}, {"withheld_texts": True, "drift_check": True}])
 def test_person_edits_is_on_beside_anything_else(more):
     assert settings.person_edits({"person_edits": True, **more})
     assert not settings.person_edits({"person_edits": False, "masked_texts": True, "enrollment_profile": "split"})

@@ -343,7 +343,7 @@ class Unbound:
             verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
             as_of=bool(e.get(settings.AS_OF_KEY)), relations=settings.PERSON_RELATIONS_KEY in e,
             person_edits=bool(e.get(settings.PERSON_EDITS_KEY)), waits=self.waits,
-            live_panel=li.goes_by_text(conn, e),
+            live_panel=li.goes_by_text(conn, e), person_comments=bool(e.get(settings.PERSON_COMMENTS_KEY)),
             masking=bool(e.get(settings.MASKED_TEXTS_KEY)), comment_parts=bool(e.get(settings.PARTS_KEY)))
 
     def _large(self) -> bool:
@@ -513,7 +513,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                  attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
                  split_index: bool = False, as_of: bool = False, relations: bool = False, person_edits: bool = False,
                  waits: bool = True, live_panel: bool = False, masking: bool = False,
-                 comment_parts: bool = False) -> None:
+                 comment_parts: bool = False, person_comments: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
@@ -534,7 +534,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         self.masking = masking and real_text   # t_1e895c38: masked_texts approved: new masks are made
         self._masked_ahead: set = set()   # the cards :meth:`_mask_ahead` has been through
         self.attribution = attribution   # t_d94d416c: comment_attribution approval (index entries carry a/t)
-        self.comment_parts = comment_parts   # t_aa79af1e: a full issue's next comments may go to a new sub-issue
+        self.comment_parts, self.person_comments = comment_parts, person_comments   # t_aa79af1e: new sub-issues; t_f5ea1a40
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
         self.verify_creator = verify_creator   # t_b4f6da79: moratorium_intake approved: read the creator's app/active
         self.token: Optional[str] = None
@@ -1579,7 +1579,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         expected = comment_entry(cid, body, self._attribution(rev.key, st))
         meta = self._home_meta(issue, home)
         index = meta["comments"]
-        if self.person_edits and self._put_back_due(index.get(rev.key), cid, body):
+        if self.person_comments and self._put_back_due(index.get(rev.key), cid, body):
             return self._put_comment_back(rev, cid, iid, body)
         if rev.key in index and index[rev.key] != expected:
             raise TransportRefused("comment_index_mismatch")  # legacy entries are never upgraded
@@ -1851,7 +1851,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                     entry == {"id": cid, "h": comment_hash(body)} and lo.retained_comment_id(self.conn, key)):
                 raise TransportRefused("comment_index_mismatch")
         except TransportRefused as exc:
-            if self.person_edits and exc.code == "comment_body_mismatch" and self._comment_edited(node, key, cid, card, body):
+            if self.person_comments and exc.code == "comment_body_mismatch" and self._comment_edited(node, key, cid, card, body):
                 return {"comment_edited": node.get("body") or ""}
             return {"comment_refusal": exc.code}
         payload = lo._payload("comment", key, local)
@@ -2142,7 +2142,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         last = max(history, key=lambda h: h.get("createdAt") or "", default=None)
         actor = ((last or {}).get("actor") or {}).get("id") if last else (n.get("creator") or {}).get("id")
         listed = self._all_comments(n)
-        changes = self._comment_changes(n, task, rid, meta, listed) if self.person_edits and rid else None
+        changes = self._followed(n, task, rid, meta, listed) if rid else None
         comments = tuple(li.RemoteComment(c["id"], (c.get("user") or {}).get("id"), c.get("body") or "")
                          for c in listed if (c.get("user") or {}).get("id") not in (None, self.me))
         by_other = actor is not None and actor != self.me
