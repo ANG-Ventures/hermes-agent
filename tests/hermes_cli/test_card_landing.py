@@ -202,6 +202,19 @@ def test_archive_historical_done(board):
     assert close_kind(board, task) == "completed"
 
 
+def test_capture_and_dashboard_share_landing_read(kanban_home):
+    from unittest.mock import patch
+
+    (kanban_home / "config.yaml").write_text("records: {landing: 'off'}\n")
+    with kb.connect() as setup:
+        parent, child = pair(setup)
+    with kb.connect() as conn, patch.object(kb.record_switch, "mode", wraps=kb.record_switch.mode) as mode:
+        for _ in range(50):
+            assert set(cap.linear_required_by(conn, child)) == {parent, child}
+            assert [row["id"] for row in move._parents_blocking_ready(conn, child)] == [parent]
+        assert sum(call.args == ("landing",) for call in mode.call_args_list) <= 1
+
+
 def test_landing_reads_per_tick(board, kanban_home, monkeypatch):
     parent = kb.create_task(board, title="gate")
     kids = [kb.create_task(board, title=f"child {i}", parents=[parent], parents_kind="after-merge")

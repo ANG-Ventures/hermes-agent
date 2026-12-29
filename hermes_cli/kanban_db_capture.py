@@ -160,8 +160,8 @@ _REQUIRED_BY = (
     f" WHERE {_REQUIRED_EDGE}{{released}} AND EXISTS (SELECT 1 FROM tasks WHERE id = l.parent_id)) SELECT id FROM needed")
 
 
-def _gating_query(sql):
-    return sql.format(released=kb.unreleased_sql())
+def _gating_query(sql, conn=None):
+    return sql.format(released=kb.unreleased_sql(conn))
 
 
 def has_linear_exclusion_table(conn: sqlite3.Connection) -> bool:
@@ -174,17 +174,17 @@ def linear_card_included(conn: sqlite3.Connection, card: str) -> bool:
     # Most reads follow a refresh: if the card is not in the exclusion table there is no graph to walk.
     return not (has_linear_exclusion_table(conn) and conn.execute(
         "SELECT 1 FROM kanban_linear_out_excluded WHERE card = ?", (card,)).fetchone()
-        and not conn.execute(_gating_query(_POINT_INCLUDED), (card,)).fetchone())
+        and not conn.execute(_gating_query(_POINT_INCLUDED, conn), (card,)).fetchone())
 
 
 def linear_excluded_cards(conn: sqlite3.Connection) -> set[str]:
     """ID-only exclusion snapshot for one bulk selection; never retained across operations."""
-    return {r[0] for r in conn.execute(_gating_query(LINEAR_EXCLUDED_SELECT))} if has_linear_exclusion_table(conn) else set()
+    return {r[0] for r in conn.execute(_gating_query(LINEAR_EXCLUDED_SELECT, conn))} if has_linear_exclusion_table(conn) else set()
 
 
 def linear_included_cards(conn: sqlite3.Connection) -> set[str]:
     """Every stored card id in the Linear scope, on the caller's snapshot; the complement of the exclusions."""
-    out = f" WHERE id NOT IN ({_gating_query(LINEAR_EXCLUDED_SELECT)})" if has_linear_exclusion_table(conn) else ""
+    out = f" WHERE id NOT IN ({_gating_query(LINEAR_EXCLUDED_SELECT, conn)})" if has_linear_exclusion_table(conn) else ""
     return {r[0] for r in conn.execute("SELECT id FROM tasks" + out)}
 
 
@@ -223,7 +223,7 @@ def linear_panel_block(conn: sqlite3.Connection, card: str) -> Optional[sqlite3.
 
 def linear_required_by(conn: sqlite3.Connection, card: str) -> list[str]:
     """``card`` and its required parents at any distance: what is in scope when ``card`` is."""
-    return [r[0] for r in conn.execute(_gating_query(_REQUIRED_BY), (card,))]
+    return [r[0] for r in conn.execute(_gating_query(_REQUIRED_BY, conn), (card,))]
 
 
 def refresh_linear_exclusions(conn: sqlite3.Connection, cards: Optional[list[str]] = None) -> None:
@@ -233,7 +233,7 @@ def refresh_linear_exclusions(conn: sqlite3.Connection, cards: Optional[list[str
     if not has_linear_exclusion_table(conn):
         return
     if cards is None:
-        conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card NOT IN ({_gating_query(LINEAR_EXCLUDED_SELECT)})")
+        conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card NOT IN ({_gating_query(LINEAR_EXCLUDED_SELECT, conn)})")
         # The runtime brings a card's moved comments back at the write that takes it in. This is for one that did not: a
         # fresh enrollment, a process on older code. Nothing of such a card is sent before it is whole.
         back = moved(conn)
@@ -243,7 +243,7 @@ def refresh_linear_exclusions(conn: sqlite3.Connection, cards: Optional[list[str
     for card in cards:
         for end in (card, *(r[0] for r in conn.execute("SELECT child_id FROM task_links WHERE parent_id = ?", (card,)).fetchall())):
             if linear_card_included(conn, end):
-                conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card IN ({_gating_query(_REQUIRED_BY)})", (end,))
+                conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card IN ({_gating_query(_REQUIRED_BY, conn)})", (end,))
                 bring_back(conn, [end])
 
 
@@ -262,7 +262,7 @@ def linear_left_behind(conn: sqlite3.Connection) -> dict[str, str]:
     this one's scope: their issues stay as they are."""
     return {card: status or "deleted" for card, status in conn.execute(
         "SELECT s.key, t.status FROM kanban_linear_out_sent s LEFT JOIN tasks t ON t.id = s.key WHERE s.kind = 'card' "
-        f"AND (t.id IS NULL OR s.key IN ({_gating_query(LINEAR_EXCLUDED_SELECT)})) ORDER BY s.key")}
+        f"AND (t.id IS NULL OR s.key IN ({_gating_query(LINEAR_EXCLUDED_SELECT, conn)})) ORDER BY s.key")}
 
 
 def linear_requeue_removed_links(conn: sqlite3.Connection, stamps: dict[str, str]) -> None:
@@ -280,7 +280,7 @@ def linear_requeue_removed_links(conn: sqlite3.Connection, stamps: dict[str, str
 
 def linear_disposition(conn: sqlite3.Connection) -> tuple[int, dict[str, int], dict[str, int], dict[str, int]]:
     """Included count, excluded by status, cross-scope links and excluded-only links (both by kind)."""
-    cohort = _gating_query(_COHORT) if has_linear_exclusion_table(conn) else "WITH cohort(id) AS (SELECT id FROM tasks)"
+    cohort = _gating_query(_COHORT, conn) if has_linear_exclusion_table(conn) else "WITH cohort(id) AS (SELECT id FROM tasks)"
     rows = conn.execute(cohort + """,
         card_counts AS (
             SELECT c.id IS NOT NULL AS admitted, t.status, COUNT(*) AS n
@@ -320,7 +320,7 @@ def linear_dirty_in_scope(conn: sqlite3.Connection, since: int, *, sent_links: b
     """``(kind, key, {its cards}, {those out of scope})`` of every dirty key newer than ``since``, without the ones
     wholly out of scope: a board keeps those for good, a hundred for each key that will be sent (t_721ce4c3).
     ``sent_links``: a link out of scope is listed all the same when it was sent once."""
-    out = _gating_query(LINEAR_EXCLUDED_SELECT) if has_linear_exclusion_table(conn) else "SELECT NULL WHERE 0"
+    out = _gating_query(LINEAR_EXCLUDED_SELECT, conn) if has_linear_exclusion_table(conn) else "SELECT NULL WHERE 0"
     is_out = "{} IN (SELECT card FROM out)".format
     ends = ("substr(key, 1, instr(key, '>') - 1)", "substr(key, instr(key, '>') + 1)")
     was_sent = "EXISTS (SELECT 1 FROM kanban_linear_out_sent s WHERE s.kind = 'link' AND s.key = keys.key)"
@@ -352,7 +352,7 @@ def linear_crossing_links(conn: sqlite3.Connection) -> list[tuple]:
     if not has_linear_exclusion_table(conn):
         return []
     ends = [f"({end} IN (SELECT card FROM out))" for end in ("parent_id", "child_id")]
-    return [tuple(r) for r in conn.execute(f"WITH out(card) AS MATERIALIZED ({_gating_query(LINEAR_EXCLUDED_SELECT)}) SELECT parent_id, "
+    return [tuple(r) for r in conn.execute(f"WITH out(card) AS MATERIALIZED ({_gating_query(LINEAR_EXCLUDED_SELECT, conn)}) SELECT parent_id, "
                                            f"child_id, kind FROM task_links WHERE {ends[0]} != {ends[1]}")]
 
 
