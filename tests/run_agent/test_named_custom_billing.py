@@ -5,6 +5,7 @@ does: config.yaml -> ``resolve_runtime_provider`` -> ``AIAgent`` -> ``run_conver
 Blackbox hook and store. The billing name is never passed in (t_494e219f, Prism b9610d28b2ae).
 """
 import json
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -131,6 +132,74 @@ def test_a_namespaced_model_keeps_the_price_its_endpoint_lists(home, monkeypatch
     assert agent.session_estimated_cost_usd == pytest.approx(WANT)
     (turn,), calls = _rows(home)
     assert turn == (key, pytest.approx(WANT), key) and calls == [key]
+
+
+KIMI = "moonshotai/Kimi-K2.7-Code"
+KIMI_WANT = (1000 * 0.95 + 100 * 4.00) / 1e6
+CHUTES = {"chutes": {"base_url": "https://llm.chutes.ai/v1", "api_key": "k-chu-1234"}}
+
+
+@pytest.mark.parametrize("listed, cost", [({}, KIMI_WANT), ({KIMI: {"pricing": {"prompt": "0.00000025", "completion": "0.0000015"}}}, WANT)])
+@pytest.mark.parametrize("provider", ["custom", "chutes", "custom:chutes"])
+def test_a_vendor_named_model_takes_the_vendors_rate_when_its_endpoint_lists_none(home, monkeypatch, provider, listed, cost):
+    """``provider``: as a session starts on the entry, as ``/model`` switches to it, as a delegated child runs."""
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: listed)
+    _configure(home, CHUTES)
+    agent = _agent("chutes", model=KIMI)
+    agent.provider = provider
+    agent.run_conversation("hello")
+    assert agent.session_estimated_cost_usd == pytest.approx(cost)
+    (turn,), _calls = _rows(home)
+    assert turn[1] == pytest.approx(cost)
+
+
+@pytest.mark.parametrize("model, provider, url, priced", [
+    (KIMI, "chutes", CHUTES["chutes"]["base_url"], True),
+    ("acct/kimi-k2.7-code", "chutes", CHUTES["chutes"]["base_url"], False),
+    (KIMI, "custom", CHUTES["chutes"]["base_url"], False),
+    (KIMI, "my-box", "http://127.0.0.1:8010/v1", False),
+])
+def test_only_the_vendors_own_prefix_on_a_remote_named_entry_takes_its_rate(home, model, provider, url, priced):
+    from agent.usage_pricing import get_pricing_entry
+
+    assert (get_pricing_entry(model, provider, url) is not None) is priced
+
+
+# Snapshot keys that are a host's own tariff, not the model vendor's; every other key is a vendor.
+RESELLERS = {"bedrock", "fireworks", "minimax-cn", "openrouter", "refuseless"}
+
+
+def test_every_vendor_in_the_bundled_snapshot_prices_its_own_ids_on_a_named_entry(home):
+    from agent.usage_pricing import _OFFICIAL_DOCS_PRICING, get_pricing_entry
+    from hermes_cli.model_normalize import detect_vendor
+
+    wrong = []
+    for (key, model), row in _OFFICIAL_DOCS_PRICING.items():
+        if key in RESELLERS:
+            continue
+        at = datetime(2026, 1, 1, tzinfo=UTC)  # before any announced rate change: the row itself
+        for prefix in {key, detect_vendor(model)}:
+            if get_pricing_entry(f"{prefix}/{model}", "team-box", "https://relay.example/v1", at=at) != row:
+                wrong.append(f"{prefix}/{model}")
+    assert wrong == []
+
+
+def test_a_deepseek_id_on_a_named_entry_takes_deepseeks_rate(home):
+    from agent.usage_pricing import get_pricing_entry
+
+    entry = get_pricing_entry("deepseek/deepseek-v4-pro", "team-box", "https://relay.example/v1")
+    assert entry and (float(entry.input_cost_per_million), float(entry.output_cost_per_million)) == (0.66, 1.98)
+
+
+def test_a_reprice_leaves_a_turn_its_localhost_entry_could_not_price(home):
+    """The stored row names the entry, not its address, so nothing proves the vendor served it."""
+    from plugins.blackbox.commands import _handle_reprice
+
+    _configure(home, {"my-box": {"base_url": "http://127.0.0.1:8010/v1", "api_key": "k-box-1234"}})
+    _agent("my-box", model=KIMI).run_conversation("hello")
+    assert _rows(home)[0] == [("my-box", None, "my-box")]
+    _handle_reprice(["--apply"])
+    assert _rows(home)[0] == [("my-box", None, "my-box")]
 
 
 def test_an_entry_whose_v1_the_runtime_drops_is_still_named(home, monkeypatch):

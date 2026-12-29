@@ -43,6 +43,8 @@ class AnthropicTransport(ProviderTransport):
     _STOP_REASON_MAP = {
         "end_turn": "stop", "tool_use": "tool_calls", "max_tokens": "length", "stop_sequence": "stop",
         "refusal": "content_filter", "model_context_window_exceeded": "length",
+        # A 200 whose output never matched the request's schema: no OpenAI spelling, so it keeps its own name.
+        "schema_enforcement_failed": "schema_enforcement_failed",
     }
 
     @property

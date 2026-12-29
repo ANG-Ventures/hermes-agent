@@ -1639,7 +1639,8 @@ def test_stop_threads_the_one_deadline_into_both_the_drain_and_the_cron_leash(
 
     Geometry (clamp 60, production): capped drain 28 (60 - 10 hard exit -
     22 measured), armed = min(28 + max(60, 22), 50) = 50 (outer min binds),
-    deadline = 50 - 22 = 28. All hand-computed.
+    planned end = 50 - min(15, (50 - 22) / 2) = 36, deadline = 36 - 22 = 14.
+    All hand-computed.
     """
     import asyncio
 
@@ -1710,20 +1711,17 @@ def test_stop_threads_the_one_deadline_into_both_the_drain_and_the_cron_leash(
         "armed with, which is the #838 defect"
     )
     # Hand-computed: the outer min() binds at the production clamp.
-    assert armed == pytest.approx(50.0), (
-        f"armed deadline {armed} is not the hand-computed 50.0 "
-        f"(min(28 + max(60, 22), 60 - 10))"
-    )
-    assert armed == pytest.approx(runner._armed_shutdown_deadline_s)
+    assert runner._armed_shutdown_deadline_s == pytest.approx(50.0)
+    assert armed == pytest.approx(36.0), f"planned end {armed} is not 50.0 less the spare of 14"
 
     deadline = cron_kwargs[0]["deadline_s"]
     assert deadline is not None, (
         "the cron leash received deadline_s=None — it is re-deriving from "
         "the raw SIGKILL wall, which is finding 2 of the #838 review"
     )
-    # armed 50 minus the measured 22s teardown reserve.
-    assert deadline == pytest.approx(28.0), (
-        f"cron deadline {deadline} is not armed(50) - reserve(22) = 28"
+    # planned end 36 minus the measured 22s teardown reserve.
+    assert deadline == pytest.approx(14.0), (
+        f"cron deadline {deadline} is not planned end(36) - reserve(22) = 14"
     )
     # Both consumers saw ONE deadline, derived from the same armed value.
     assert deadline == pytest.approx(armed - 22.0)
@@ -1753,8 +1751,8 @@ def test_drain_consumes_the_REARMED_deadline_at_the_inner_leash_geometry(
         capped drain    = 180                       (fits under the wall)
         armed at t=0    = min(180 + max(60, 70), 290)          = 250
         re-armed        = min(0.9 + 180 + 70, 290)             = 250.9
-        deadline CONSUMED  = 250.9 - 70                        = 180.9
-        deadline REDERIVED = 250   - 70                        = 180
+        deadline CONSUMED  = 250.9 - 15 (spare) - 70           = 165.9
+        deadline REDERIVED = 250   - 15 (spare) - 70           = 165
 
     Re-derivation silently discards the pre-drain cost the re-arm just
     bought back and hands it to the teardown reserve instead.
@@ -1825,10 +1823,10 @@ def test_drain_consumes_the_REARMED_deadline_at_the_inner_leash_geometry(
     armed = drain_kwargs[0]["armed_deadline_s"]
     # The RE-ARMED value, i.e. the t=0 250 extended by the measured cost.
     # 🔴 THE DISCRIMINATING ASSERTION, and load-immune by construction:
-    # re-derivation from the hard-exit wall gives exactly 250.0 here, so any
-    # value STRICTLY GREATER than 250 proves the consumed deadline is the
-    # re-armed one. Scheduling jitter only makes the elapsed larger, which
-    # pushes this further from 250, never toward it. Hard-wiring
+    # planning from the t=0 arming gives exactly 235.0 here (250 less the
+    # 15s spare), so any value STRICTLY GREATER proves the consumed deadline
+    # is the re-armed one. Scheduling jitter only makes the elapsed larger,
+    # which pushes this further from 235, never toward it. Hard-wiring
     # armed_deadline_s=None at the call site passes the clamp-60 sibling
     # test and fails this one.
     assert armed is not None, (
@@ -1836,8 +1834,9 @@ def test_drain_consumes_the_REARMED_deadline_at_the_inner_leash_geometry(
         "the deadline instead of consuming the value the watchdog was "
         "armed with (finding 1 of the #838 review)"
     )
-    assert armed > 250.0, (
-        f"armed deadline {armed} did not exceed the t=0 arming (250) — the "
+    assert armed == pytest.approx(runner._armed_shutdown_deadline_s - 15.0)
+    assert armed > 235.0, (
+        f"planned end {armed} did not exceed that of the t=0 arming (235) — the "
         f"pre-drain elapsed the re-arm bought back was discarded, which is "
         f"exactly what a re-derived deadline yields at this geometry"
     )
@@ -1850,9 +1849,9 @@ def test_drain_consumes_the_REARMED_deadline_at_the_inner_leash_geometry(
         "the cron leash received deadline_s=None — it is re-deriving from "
         "the raw SIGKILL wall (finding 2 of the #838 review)"
     )
-    # Same shape: re-derivation collapses this to exactly 180.0.
-    assert deadline > 180.0, (
-        f"cron deadline {deadline} collapsed to the re-derived 180 — the "
+    # Same shape: the t=0 arming collapses this to exactly 165.0.
+    assert deadline > 165.0, (
+        f"cron deadline {deadline} collapsed to the re-derived 165 — the "
         f"elapsed adjustment was silently undone at the cron call site"
     )
     # ONE deadline: both consumers, same armed value, same 70s reserve.

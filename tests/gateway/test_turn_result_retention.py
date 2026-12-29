@@ -37,7 +37,7 @@ from tests.fixtures.storage_seed import seed_session
 
 
 
-def test_results_retain_only_turn_output_and_retirement_keeps_accounting(owner):
+def test_results_retain_only_turn_output_and_leave_with_their_session(owner):
     seed_session(owner.persistence, 's', 'api_server')
     messages = []
     admissions = []
@@ -56,7 +56,5 @@ def test_results_retain_only_turn_output_and_retirement_keeps_accounting(owner):
     removed = owner.persistence.sessions.delete('s', media_root=str(native_inputs_root()))
     after_sessions_removed(owner.persistence, owner.persistence.scope.profile_dir, removed, reason='delete', primary='s')
     for aid in admissions:
-        saved = admission_result(authority_persistence(owner), aid)
-        assert saved['result']['messages'] == []
-        assert saved['usage'] == {'input_tokens': 11, 'cost': .5}
-        assert saved['result']['completed'] is True
+        assert owner.persistence.admissions.get(admission_id=aid).status == 'terminal'
+        assert admission_result(authority_persistence(owner), aid) is None

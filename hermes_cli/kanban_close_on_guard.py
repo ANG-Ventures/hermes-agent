@@ -248,8 +248,11 @@ def _restates(conn, task_id, gate_raw, latest, authors, gate_setter, line_re, ne
     sp = "hermes_if_latest_release_probe"
     conn.execute(f"SAVEPOINT {sp}")
     try:
-        conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                     (task_id, str(author or "").strip(), str(new_body or "").strip(), now))
+        from hermes_cli.kanban_actors import stamp_comment
+
+        cur = conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                           (task_id, str(author or "").strip(), str(new_body or "").strip(), now))
+        stamp_comment(conn, cur.lastrowid, author=str(author or "").strip())
         st = latest(conn, task_id, trusted=lambda a: gate_setter(a, ""), is_machine=authors.is_machine)
     finally:
         conn.execute(f"ROLLBACK TO {sp}")
