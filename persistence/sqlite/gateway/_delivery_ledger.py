@@ -222,15 +222,15 @@ class DeliveryObligationVerbs:
         with translated():
             return self._obligation_write(_do)
 
-    def change_obligation_attempts(self, *, obligation_id: str, delta: int, owner: OwnerStamp) -> bool:
+    def spend_obligation_attempt(self, *, obligation_id: str, owner: OwnerStamp) -> bool:
         if owner.started_at is None:
             return False
         def _do(conn):
             return bool(conn.execute(
-                """UPDATE delivery_obligations SET attempts=MAX(0, attempts + ?)
-                    WHERE obligation_id=? AND (state='attempting' OR (state='failed' AND ? > 0))
+                """UPDATE delivery_obligations SET attempts=attempts+1
+                    WHERE obligation_id=? AND state IN ('attempting', 'failed')
                       AND owner_pid IS ? AND owner_started_at IS ?""",
-                (delta, obligation_id, delta, owner.pid, owner.started_at)).rowcount)
+                (obligation_id, owner.pid, owner.started_at)).rowcount)
         with translated():
             return self._obligation_write(_do)
 
@@ -239,9 +239,9 @@ class DeliveryObligationVerbs:
                                       deliverable_platforms: Optional[frozenset[str]] = None,
                                       deliverable_targets: Optional[frozenset[tuple[str, str]]] = None,
                                       owner: OwnerStamp,
-                                      dead_owners: frozenset[RecordedOwner]) -> tuple[ClaimedObligation, ...]:
+                                      dead_owners: frozenset[RecordedOwner], spend: bool = True) -> tuple[ClaimedObligation, ...]:
         """Claim undelivered rows of dead owners: each claim re-stamps the owner, moves the row to ``attempting`` and
-        spends an attempt, guarded on the previous owner stamp. Exhausted or stale rows become ``abandoned``; a
+        spends an attempt (unless ``spend`` is off), guarded on the previous owner stamp. Exhausted or stale rows become ``abandoned``; a
         flood row inside its wait is adopted without spending an attempt; rows of a platform or target the caller
         cannot send on are left alone."""
         now, (pid, started) = now if now is not None else time.time(), (owner.pid, owner.started_at)
@@ -287,11 +287,11 @@ class DeliveryObligationVerbs:
                 # claimed flood row also drops its stale refusal.
                 cursor = conn.execute(
                     """UPDATE delivery_obligations
-                       SET owner_pid=?, owner_started_at=?, attempts=attempts+1, updated_at=?,
+                       SET owner_pid=?, owner_started_at=?, attempts=attempts+?, updated_at=?,
                            adapter_profile=COALESCE(adapter_profile, 'default'), state='attempting',
                            last_error=CASE WHEN ? THEN NULL ELSE last_error END
                        WHERE obligation_id=? AND (owner_pid IS ? OR owner_pid=?)""",
-                    (pid, started, now, 1 if flood_row else 0, oid, owner_pid, owner_pid))
+                    (pid, started, int(spend), now, 1 if flood_row else 0, oid, owner_pid, owner_pid))
                 if cursor.rowcount:
                     # A never-claimed pending row was never sent: redeliver plainly; anything else carries a marker.
                     claimed.append(_claimed_row(oid, session_key, platform, chat_id, thread_id, content, attempts,
@@ -307,7 +307,7 @@ class DeliveryObligationVerbs:
     # candidate read saw it.
     def sweep_failed_obligations_for_runtime(self, platform: str, *, now: Optional[float] = None,
                                              profile: Optional[str] = None, owner: OwnerStamp,
-                                             due: Sequence[RetryDue]) -> tuple[ClaimedObligation, ...]:
+                                             due: Sequence[RetryDue], spend: bool = True) -> tuple[ClaimedObligation, ...]:
         """Claim this process's failed rows that are due for another send, for one adapter: only rows stamped to
         this exact process instance and profile, every update guarded by the prior owner stamp and ``failed``
         state. Claimed rows always carry a marker: the reconnect one, or the flood one."""
@@ -350,9 +350,9 @@ class DeliveryObligationVerbs:
                 # without losing the platform wait, even if the error text was opaque.
                 cursor = conn.execute(
                     """UPDATE delivery_obligations
-                       SET state='attempting', attempts=attempts+1, updated_at=?, last_error=NULL
+                       SET state='attempting', attempts=attempts+?, updated_at=?, last_error=NULL
                        WHERE obligation_id=? AND state='failed'
-                         AND owner_pid IS ? AND owner_started_at IS ?""", owner_guard)
+                         AND owner_pid IS ? AND owner_started_at IS ?""", (int(spend), *owner_guard))
                 if cursor.rowcount:
                     claimed.append(_claimed_row(oid, session_key, row_platform, chat_id, thread_id, content,
                                                 attempts, adapter_profile, needs_marker=True, runtime=True,

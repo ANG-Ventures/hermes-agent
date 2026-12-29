@@ -26,7 +26,8 @@ from agent.ssl_verify import platform_ssl_context
 from gateway.platforms._shared import (
     decode_json_list_literal as _decode_json_list_literal,
     extra_or_secret as _extra_or_secret, get_scoped_secret as _get_scoped_secret,
-    mark_live_gate_baseline, note_send, platform_gate_env as _scoped_gate_env)
+    mark_live_gate_baseline, note_send, platform_gate_env as _scoped_gate_env,
+    request_starts)
 
 
 def _intake_update_kind(update: Any) -> str:
@@ -472,7 +473,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     reply_message_count, send_reply_document = reply_message_count, send_reply_document
     supports_code_blocks = True  # MarkdownV2 renders fenced code blocks
     allow_from_covers_groups = True  # allow_from is global (DMs + groups); group_allow_from adds group-only users
-    splits_long_messages = True  # send() chunks via truncate_message(MAX_MESSAGE_LENGTH)
+    splits_long_messages = tells_request_start = True  # send(): truncate_message(MAX_MESSAGE_LENGTH), request_starts()
     RICH_MESSAGE_MAX_CHARS = 32768  # Bot API 10.1 rich cap; above it use legacy chunking
     _SPLIT_THRESHOLD = 4000  # chunk near this length ⇒ a client-side split continuation is almost certain
     MEDIA_GROUP_WAIT_SECONDS = 1.5  # default album debounce; extra.media_group_wait_seconds overrides
@@ -3662,7 +3663,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # One chat at a time (held only around the API calls, never across the reconnect wait above), so
         # two concurrent split replies to one chat cannot interleave their chunks (#114396).
         async with self._chat_send_lock(chat_id):
-            note_send(waiting=False)
+            await request_starts()
             result = await self._send_text_locked(chat_id, content, reply_to, metadata)
         return explain_username_chat_not_found(result, chat_id)  # live sends bypass standalone_send
 

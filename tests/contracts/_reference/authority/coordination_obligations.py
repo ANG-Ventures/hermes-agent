@@ -136,16 +136,16 @@ class ObligationLedger:
         row.update(state="failed", attempts=max(0, row["attempts"] - refund), updated_at=time.time(), last_error=error[:500] if error else None)
         return True
 
-    def change_obligation_attempts(self, *, obligation_id: str, delta: int, owner: OwnerStamp) -> bool:
+    def spend_obligation_attempt(self, *, obligation_id: str, owner: OwnerStamp) -> bool:
         row = self._obligations().get(obligation_id)
         if owner.started_at is None or row is None or not _stamped(row, owner):
             return False
-        if row["state"] != "attempting" and not (row["state"] == "failed" and delta > 0):
+        if row["state"] not in ("attempting", "failed"):
             return False
-        row.update(attempts=max(0, row["attempts"] + delta))
+        row.update(attempts=row["attempts"] + 1)
         return True
 
-    def sweep_recoverable_obligations(self, *, now: Optional[float] = None, deliverable_platforms: Optional[frozenset[str]] = None, deliverable_targets: Optional[frozenset[tuple[str, str]]] = None, owner: OwnerStamp, dead_owners: frozenset[RecordedOwner]) -> tuple[ClaimedObligation, ...]:
+    def sweep_recoverable_obligations(self, *, now: Optional[float] = None, deliverable_platforms: Optional[frozenset[str]] = None, deliverable_targets: Optional[frozenset[tuple[str, str]]] = None, owner: OwnerStamp, dead_owners: frozenset[RecordedOwner], spend: bool = True) -> tuple[ClaimedObligation, ...]:
         now = now if now is not None else time.time()
         claimed: list[ClaimedObligation] = []
         for row in [row for row in self._obligations().values() if row["state"] in ("pending", "attempting", "failed")]:
@@ -158,11 +158,11 @@ class ObligationLedger:
             if ((deliverable_platforms is not None and row["platform"] not in deliverable_platforms)
                     or (deliverable_targets is not None and (row["platform"], row["adapter_profile"]) not in deliverable_targets)):
                 continue
-            claimed.append(self._recover_row(row, now, owner))
+            claimed.append(self._recover_row(row, now, owner, spend))
         return tuple(claimed)
 
     @staticmethod
-    def _recover_row(row: dict[str, Any], now: float, owner: OwnerStamp) -> ClaimedObligation:
+    def _recover_row(row: dict[str, Any], now: float, owner: OwnerStamp, spend: bool) -> ClaimedObligation:
         """One dead owner's row: adopted inside a flood wait, else claimed to ``attempting``. The claim's owner guard always holds here: the backend lock admits no writer between the read and this write."""
         flood_row = row["state"] == "failed" and is_flood_error(row["last_error"], row.get("error_kind"), row.get("retry_after"))
         profile = row["adapter_profile"] or "default"
@@ -174,11 +174,11 @@ class ObligationLedger:
                 not_before=flood_not_before(row["updated_at"], row["last_error"], row.get("error_kind"), row.get("retry_after")))
         claimed = _claimed_row(row, profile, needs_marker=row["state"] != "pending" or row["attempts"] > 0, flood=flood_row,
                                last_error=row["last_error"])
-        row.update(owner_pid=owner.pid, owner_started_at=owner.started_at, attempts=row["attempts"] + 1, updated_at=now,
+        row.update(owner_pid=owner.pid, owner_started_at=owner.started_at, attempts=row["attempts"] + spend, updated_at=now,
                    adapter_profile=profile, state="attempting", last_error=None if flood_row else row["last_error"])
         return claimed
 
-    def sweep_failed_obligations_for_runtime(self, platform: str, *, now: Optional[float] = None, profile: Optional[str] = None, owner: OwnerStamp, due: Sequence[RetryDue]) -> tuple[ClaimedObligation, ...]:
+    def sweep_failed_obligations_for_runtime(self, platform: str, *, now: Optional[float] = None, profile: Optional[str] = None, owner: OwnerStamp, due: Sequence[RetryDue], spend: bool = True) -> tuple[ClaimedObligation, ...]:
         now = now if now is not None else time.time()
         if owner.started_at is None:
             return ()
@@ -199,7 +199,7 @@ class ObligationLedger:
                 continue
             last_error = row["last_error"]
             claimed.append(_claimed_row(row, row["adapter_profile"], needs_marker=True, runtime=True, flood=is_flood_error(last_error, row.get("error_kind"), row.get("retry_after")), last_error=last_error))
-            row.update(state="attempting", attempts=row["attempts"] + 1, updated_at=now, last_error=None)
+            row.update(state="attempting", attempts=row["attempts"] + spend, updated_at=now, last_error=None)
         return tuple(claimed)
 
     # ── reads ────────────────────────────────────────────────────────────

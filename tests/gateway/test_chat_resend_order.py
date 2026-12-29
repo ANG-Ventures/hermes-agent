@@ -38,9 +38,12 @@ class Wire(Adapter):
         self.gateway_runner = runner
         self._running = True
         self.hold, self.refuse, self.begun, self.open, self.peak = {}, {}, [], 0, 0
+        self.at_start = None  # called with the text in the slice that starts its request
 
     async def send(self, chat_id, content, reply_to=None, metadata=None):
         text = content.split("\n")[-1]
+        if self.at_start is not None:
+            self.at_start(text)
         self.begun.append(text)
         self.open += 1
         self.peak = max(self.peak, self.open)
@@ -179,7 +182,7 @@ async def test_y_is_resent_while_x_is_blocked_and_x_keeps_its_order(queue, rig):
     rig.sweep()
     await rig.begun("X1")
     await rig.sent("Y1")
-    assert rig.wire.begun == ["X1", "Y1"]
+    assert sorted(rig.wire.begun) == ["X1", "Y1"]
     rig.release("X1")
     await rig.sent("X1", "X2", "X3")
     assert [t for t in rig.wire.sent if t[0] == "X"] == ["X1", "X2", "X3"]
@@ -492,10 +495,8 @@ async def test_many_chats_start_few_tasks_and_few_sends(rig):
 
 
 @pytest.mark.asyncio
-async def test_hung_chats_are_parked_and_starve_nobody(rig, monkeypatch):
+async def test_hung_chats_are_parked_and_starve_nobody(rig, pass_time):
     """Sends that never return in every slot give their slots back at the deadline and are tried again later."""
-    from gateway import obligation_resend
-    monkeypatch.setattr(obligation_resend, "LINE_DEADLINE_SECONDS", 0.2, raising=False)
     hung = [f"H{i}" for i in range(SLOTS)]
     for oid in hung:
         failed(oid, oid)
@@ -503,8 +504,10 @@ async def test_hung_chats_are_parked_and_starve_nobody(rig, monkeypatch):
     failed("Y1", "Y")
     rig.block(*hung)
     rig.sweep()
-    await rig.begun(hung[-1])
+    for oid in hung:
+        await rig.begun(oid)
     live = rig.live("H0-new", "H0")
+    await pass_time(DEADLINE + 1)
     await rig.sent("Y1", "H0-new")
     await live
     from gateway.delivery_ledger import pending_retries
@@ -518,15 +521,14 @@ async def test_hung_chats_are_parked_and_starve_nobody(rig, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_hung_last_attempt_is_not_spent(rig, monkeypatch):
+async def test_a_hung_last_attempt_is_not_spent(rig, pass_time):
     """The send may only have waited for the adapter's lock (a long upload); a spent last attempt is never sent."""
-    from gateway import obligation_resend
-    monkeypatch.setattr(obligation_resend, "LINE_DEADLINE_SECONDS", 0.2)
     failed("X1", "X")
     set_attempts("X1", 2)
     rig.block("X1")
     rig.sweep()
     await rig.begun("X1")
+    await pass_time(DEADLINE + 1)
     await rig.state("X1", "failed")
     rig.release()
     rig.sweep()
@@ -534,35 +536,37 @@ async def test_a_hung_last_attempt_is_not_spent(rig, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_hung_last_attempt_of_a_flood_row_keeps_its_timer_and_is_refunded_once(rig, monkeypatch):
+async def test_a_hung_last_attempt_of_a_flood_row_keeps_its_timer_and_is_refunded_once(rig, pass_time, monkeypatch):
     """No reconnect comes on a healthy bot, so its timer must send it; a platform that takes the reply and never
     answers must not get it again and again."""
     import gateway.delivery_ledger as ledger
-    from gateway import obligation_resend
-    monkeypatch.setattr(obligation_resend, "LINE_DEADLINE_SECONDS", 0.2)
     monkeypatch.setattr(ledger, "FLOOD_RETRY_SLACK_SECONDS", 0.0)
     failed("X1", "X", error="flood_control:0.01")
     set_attempts("X1", 2)
     rig.block("X1")
     rig.runner._schedule_flood_redelivery(TELEGRAM)
+    await rig.begun("X1")
+    await pass_time(DEADLINE + 1)
     await async_wait_until(lambda: rig.wire.begun == ["X1", "X1"], what="the refunded attempt")
+    await pass_time(DEADLINE + 1)
     await rig.state("X1", "failed")
     assert ledger.pending_retries() == []
     assert rig.wire.begun == ["X1", "X1"]
 
 
 @pytest.mark.asyncio
-async def test_a_last_attempt_behind_a_hung_send_is_still_made(rig, monkeypatch):
+async def test_a_last_attempt_behind_a_hung_send_is_still_made(rig, pass_time):
     """Boot claimed it for its last send and no timer would retry it, so the parked chat sends it next."""
-    from gateway import obligation_resend
-    monkeypatch.setattr(obligation_resend, "LINE_DEADLINE_SECONDS", 0.2)
     failed("X1", "X")
     failed("X2", "X", error="http 502")
     set_attempts("X2", 2)
     with sqlite3.connect(ledger_path()) as db:
         db.execute("UPDATE delivery_obligations SET owner_pid = NULL, owner_started_at = NULL")
     rig.block("X1")
-    assert await rig.runner._redeliver_pending_obligations() == 1
+    boot = asyncio.create_task(rig.runner._redeliver_pending_obligations())
+    await rig.begun("X1")
+    await pass_time(DEADLINE + 1)
+    assert await boot == 1
     assert states() == {"X1": "failed", "X2": "delivered"}
 
 
@@ -715,18 +719,23 @@ DEADLINE = 120
 
 
 class Telling(Wire):
-    """A wire that says when its request starts, as Telegram does. ``locked``: chats whose send lock is taken."""
+    """A wire that says when its request starts, as Telegram does. ``locked``: chats whose send lock is taken.
+    ``offline``: it refuses before any request."""
+
+    tells_request_start = True
 
     def __init__(self, runner=None):
         super().__init__(runner)
-        self.locked = {}
+        self.locked, self.offline = {}, False
 
     async def send(self, chat_id, content, reply_to=None, metadata=None):
-        from gateway.platforms._shared import note_send
+        from gateway.platforms._shared import note_send, request_starts
         note_send(waiting=True)
+        if self.offline:
+            return SendResult(success=False, error="Not connected")
         if chat_id in self.locked:
             await self.locked[chat_id].wait()
-        note_send(waiting=False)
+        await request_starts()
         return await super().send(chat_id, content, reply_to, metadata)
 
 
@@ -736,13 +745,30 @@ def telling(rig):
 
 
 @pytest_asyncio.fixture
-async def pass_time(rig, later):
+async def pass_time(rig, later, monkeypatch):
+    """Moves the clock while nothing runs. A claiming pass has a deadline too: on a slow host the clock ran out on
+    one that was still in its store calls, so every thread hop must be back first."""
     later(0.001)  # in place before a send reads the clock
+    loop, hops = asyncio.get_running_loop(), set()
+    run_in_executor = loop.run_in_executor
+
+    def counted(*args):
+        hop = run_in_executor(*args)
+        hops.add(hop)
+        hop.add_done_callback(hops.discard)
+        return hop
+    monkeypatch.setattr(loop, "run_in_executor", counted, raising=False)
+
+    async def settled():
+        idle = 0
+        while idle < 60:  # loop turns in a row without a hop
+            await asyncio.wait(hops) if hops else await asyncio.sleep(0)
+            idle = 0 if hops else idle + 1
 
     async def move(seconds):
-        await rig.quiet()
+        await settled()
         later(seconds)
-        await rig.quiet()
+        await settled()
     return move
 
 
@@ -766,7 +792,12 @@ async def test_a_last_attempt_behind_a_long_telegram_upload_is_sent_when_the_upl
     monkeypatch.setattr(ledger, "FLOOD_RETRY_SLACK_SECONDS", 0.0)
     telegram = TelegramAdapter(PlatformConfig(enabled=True, token="test-token"))
     telegram.gateway_runner = rig.runner
-    telegram._bot = MagicMock(send_message=AsyncMock(return_value=MagicMock(message_id=1)))
+    spent = []
+
+    async def send_message(**kwargs):
+        spent.append(attempts("X1"))
+        return MagicMock(message_id=1)
+    telegram._bot = MagicMock(send_message=AsyncMock(side_effect=send_message))
     rig.runner.adapters[TELEGRAM] = telegram
     failed("X1", "12345", error="flood_control:0.01")
     set_attempts("X1", 2)
@@ -776,8 +807,9 @@ async def test_a_last_attempt_behind_a_long_telegram_upload_is_sent_when_the_upl
         for _ in range(3):
             await pass_time(DEADLINE + 1)
         assert telegram._bot.send_message.await_count == 0
+        assert attempts("X1") == 2, "nothing is spent while it waits"
     await rig.state("X1", "delivered")
-    assert telegram._bot.send_message.await_count == 1
+    assert spent == [3], "one request, and its attempt was saved before it"
 
 
 @pytest.mark.asyncio
@@ -1031,27 +1063,79 @@ async def test_a_crash_before_the_first_deadline_loses_no_unsent_last_attempt(ri
     assert [row["obligation_id"] for row in sweep_recoverable()] == ["X1"]
 
 
+TELLS = pytest.mark.parametrize("tells", [True, False], ids=["telling", "silent"])
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tells", [True, False], ids=["telling", "silent"])
-async def test_an_attempt_is_spent_once_its_request_has_started(rig, tells):
+@TELLS
+@pytest.mark.parametrize("spent", [0, 2], ids=["first-attempt", "last-attempt"])
+async def test_an_attempt_is_saved_before_its_request_starts(rig, tells, spent):
     """A reply whose send kills the gateway must reach the cap, not be sent again at every start."""
+    from gateway.delivery_ledger import sweep_recoverable
+    if tells:
+        telling(rig)
+    saved = []
+    rig.wire.at_start = lambda oid: saved.append(attempts(oid))
+    failed("X1", "X")
+    set_attempts("X1", spent)
+    rig.block("X1")
+    rig.sweep()
+    await rig.begun("X1")
+    assert saved == [spent + 1]
+    await rig.quiet()
+    assert attempts("X1") == spent + 1, "spent once"
+    execute("UPDATE delivery_obligations SET owner_pid = NULL, owner_started_at = NULL")
+    assert [row["obligation_id"] for row in sweep_recoverable()] == ([] if spent == 2 else ["X1"])
+
+
+@pytest.mark.asyncio
+@TELLS
+async def test_no_request_starts_when_its_attempt_cannot_be_saved(rig, monkeypatch, tells):
+    """The store refuses the write: the reply is not sent, and its last attempt is still there afterwards."""
+    import gateway.delivery_ledger as ledger
     if tells:
         telling(rig)
     failed("X1", "X")
     set_attempts("X1", 2)
-    rig.block("X1")
+
+    refused = []
+
+    def refuse(oid):
+        refused.append(oid)
+        raise sqlite3.OperationalError("database is locked")
+    with monkeypatch.context() as broken:
+        broken.setattr(ledger, "spend_claim", refuse)
+        await rig.sweep()
+        await async_wait_until(lambda: refused)
+        await rig.state("X1", "failed")
+    assert (rig.wire.begun, attempts("X1"), refused) == ([], 2, ["X1"])
     rig.sweep()
-    await rig.begun("X1")
-    await attempts_are(3, "X1")
+    await rig.state("X1", "delivered")
+    assert rig.wire.begun == ["X1"]
 
 
 @pytest.mark.asyncio
-async def test_an_attempt_refused_at_once_is_spent(rig, monkeypatch):
-    """The refusal is in before the note that the request started."""
-    from gateway.obligation_resend import ChatResends
-    monkeypatch.setattr(ChatResends, "_spend_at_start", staticmethod(lambda row, progress: asyncio.sleep(0)))
+async def test_a_claim_to_queue_never_reads_as_spent(rig, monkeypatch):
+    """The gateway may die right after the claim is committed, before anything else is written."""
+    import gateway.delivery_ledger as ledger
+    sweep, saved = ledger.sweep_failed_for_runtime, []
+
+    def seen(*args, **kwargs):
+        rows = sweep(*args, **kwargs)
+        saved.append((states()["X1"], attempts("X1")))
+        return rows
+    monkeypatch.setattr(ledger, "sweep_failed_for_runtime", seen)
     failed("X1", "X")
-    rig.wire.refuse["X1"] = "http 502"
+    set_attempts("X1", 2)
+    await rig.sweep()
+    assert saved == [("attempting", 2)]
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_before_the_request_spends_one_attempt(rig):
+    """As before: a bot that is not connected backs off, it is not asked again at once."""
+    telling(rig).offline = True
+    failed("X1", "X")
     rig.sweep()
     await rig.state("X1", "failed")
     await attempts_are(1, "X1")

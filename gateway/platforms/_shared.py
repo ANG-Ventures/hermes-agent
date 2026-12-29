@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Awaitable, Callable, Iterable, Optional
 
 # Profile-scoped secret reader for multiplexing support (PR #50094)
 from agent.secret_scope import UnscopedSecretError as _UnscopedSecretError
@@ -36,10 +36,10 @@ WEBHOOK_REPLAY_WINDOW_SECONDS = 300
 
 @dataclass
 class SendProgress:
-    """Whether one resend has started its request, as its adapter tells it (``note_send``). An adapter that says
-    nothing may have sent it at any time."""
+    """Whether one resend has started its request, as its adapter tells it. An adapter that says nothing may have
+    sent it at any time."""
     at: float  # loop time from which the resend's deadline runs
-    started: asyncio.Event = field(default_factory=asyncio.Event)  # set when a send that waited goes on
+    spend: Callable[[], Awaitable[None]]  # saves that the attempt is spent; raises when it cannot
     waiting: bool = False  # no request has started: the send waits for the adapter's own lock or connection
 
 
@@ -47,13 +47,21 @@ send_progress: contextvars.ContextVar[Optional[SendProgress]] = contextvars.Cont
 
 
 def note_send(*, waiting: bool) -> None:
-    """Called by an adapter's ``send()``: it waits and has sent nothing, or its first request starts now. The
-    deadline of a resend (``gateway.obligation_resend``) runs from there; no-op for any other send."""
+    """Called by an adapter's ``send()``: it waits and has sent nothing, or it goes on. The deadline of a resend
+    (``gateway.obligation_resend``) runs from there; no-op for any other send."""
     if (progress := send_progress.get()) is not None:
         progress.at = asyncio.get_running_loop().time()
         progress.waiting = waiting
-        if not waiting:
-            progress.started.set()
+
+
+async def request_starts() -> None:
+    """Awaited by ``send()`` right before its first request, by an adapter with ``tells_request_start = True``; for
+    any other the resend awaits it before ``send()``. The attempt is saved first: if the request kills the process,
+    the next boot must count it. What it raises must leave ``send()``. No-op outside a resend."""
+    if (progress := send_progress.get()) is not None:
+        note_send(waiting=False)
+        await progress.spend()
+        note_send(waiting=False)
 
 
 def thread_archived(result: Any) -> bool:

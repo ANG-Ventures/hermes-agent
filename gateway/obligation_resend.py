@@ -18,7 +18,7 @@ from typing import Any, Optional
 
 from gateway.config import Platform
 from gateway.inbound_reply_context import record_replayed_cron, recording_cron_delivery
-from gateway.platforms._shared import SendProgress, send_progress
+from gateway.platforms._shared import SendProgress, request_starts, send_progress
 from gateway.relay.obligation_replay import (
     record_delivered, relay_refused_before_sending, resolve_obligation_adapter, send_relay_obligation)
 
@@ -29,7 +29,7 @@ logger = logging.getLogger("gateway.run")
 # one slot, so this caps open requests; the request rate is at most this over the platform's round trip. It is
 # also the most replies one crash can show twice.
 MAX_CONCURRENT_RESENDS = 2
-# For one send (from the start of its request, where the adapter tells it: ``note_send``), for a line to start its
+# For one send (from the start of its request, where the adapter tells it: ``request_starts``), for a line to start its
 # last send, for a new reply to wait, and for the rows it went past to wait for it. Longer than one request may take
 # on its own (Telegram gives up after 30 s, Matrix after 45 s), with room for a long split reply.
 LINE_DEADLINE_SECONDS = 120.0
@@ -42,6 +42,10 @@ _OWED = "_owed"  # set on a claimed row by ChatResends.add
 
 Bot = tuple[str, str]
 Chat = tuple[str, str, str, str]
+
+
+class AttemptNotSaved(Exception):
+    """The store did not take the attempt, so its request was not made: the row goes back unspent."""
 
 
 def chat_key(platform: Any, profile: Optional[str], chat_id: Any, thread_id: Any) -> Chat:
@@ -272,9 +276,8 @@ class ChatResends:
             raise RuntimeError("the adapter is being torn down")
         relay = getattr(adapter, "platform", None) is Platform.RELAY and row["platform"] != "relay"
         clock = asyncio.get_running_loop().time
-        progress = SendProgress(clock())
+        progress = SendProgress(clock(), partial(self._spend, row["obligation_id"]))
         send = asyncio.create_task(self._send(adapter, row, relay, progress), name="resend-send")
-        spend = asyncio.create_task(self._spend_at_start(row, progress), name="resend-spend")
         # Only the adapter that sends may cut the send: a replaced one's teardown must not.
         if isinstance(tasks := getattr(adapter, "_background_tasks", None), set):
             runner._track_task_in(tasks, send)
@@ -288,8 +291,6 @@ class ChatResends:
             if _succeeded(send):  # the platform answered as the gateway stopped
                 await record_delivered(row["obligation_id"])
             raise
-        finally:
-            spend.cancel()  # a send that is over settles its own attempt
         if not send.done():
             await self._cut(send)
             if not _succeeded(send):
@@ -308,7 +309,9 @@ class ChatResends:
         if send.cancelled():
             row["needs_marker"] = True  # the platform may have accepted the cut one
             return await self._resend(owed, cut_by=adapter)
-        if (failure := send.exception()) is not None:
+        if isinstance(failure := send.exception(), AttemptNotSaved):
+            raise failure
+        if failure is not None:
             logger.warning("obligation %s: redelivery send raised: %s", row["obligation_id"], failure)
         result = None if failure else send.result()
         if relay and result is None and not failure:
@@ -330,6 +333,8 @@ class ChatResends:
     async def _send(self, adapter, row: dict, relay: bool, progress: SendProgress) -> Any:
         from gateway.delivery_ledger import RECOVERED_MARKER
         send_progress.set(progress)  # this task's own context
+        if getattr(adapter, "tells_request_start", False) is not True:
+            await request_starts()
         content = row["content"]
         if row.get("needs_marker"):
             content = row.get("marker", RECOVERED_MARKER) + content
@@ -341,16 +346,12 @@ class ChatResends:
         return await send
 
     @staticmethod
-    async def _spend_at_start(row: dict, progress: SendProgress) -> None:
-        """The claim's attempt is given back while it waits; it is spent once its request starts."""
-        from gateway.delivery_ledger import spend_refunded_claim
-        await asyncio.sleep(0)  # the send runs first, so an adapter that waits has said so
-        if progress.waiting:
-            await progress.started.wait()
+    async def _spend(obligation_id: str) -> None:
+        from gateway.delivery_ledger import spend_claim
         try:
-            await asyncio.to_thread(spend_refunded_claim, row["obligation_id"])
-        except Exception:
-            logger.debug("delivery ledger update failed", exc_info=True)
+            await asyncio.to_thread(spend_claim, obligation_id)
+        except Exception as exc:
+            raise AttemptNotSaved(obligation_id) from exc
 
     @staticmethod
     async def _cut(send: asyncio.Task) -> None:
