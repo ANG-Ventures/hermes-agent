@@ -500,7 +500,9 @@ class EngineHost:
     def recall_filter(self) -> Callable[[str], bool] | None:
         """Say which sessions the person the agent is answering may recall, by session id, or None for all of them
         (``group_sessions.recall_scope``, as ``session_search`` applies it). Ask on every search, on the turn's thread:
-        the answer is for the current turn. Raises `RuntimeError` in an isolated engine, which cannot ask."""
+        the answer is for the current turn. Raises `RuntimeError` in an isolated engine, which cannot ask.
+        The setting that limits recall, `group_sessions.recall_scope: sender`, is
+        [not available yet](../../../user-guide/sessions.mdx#keeping-group-members-recall-apart)."""
         if self._remote is not None:
             raise RuntimeError("An isolated engine cannot read the recall scope")
         return self._recall_filter() if self._recall_filter is not None else None

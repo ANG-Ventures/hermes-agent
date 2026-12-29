@@ -120,7 +120,7 @@ EngineHost.with_other_computers(answer: dict[str, Any], own_last: Callable[[str]
 
 ### EngineHost.recall_filter [#engine-host-recall-filter]
 
-Say which sessions the person the agent is answering may recall, by session id, or None for all of them (`group_sessions.recall_scope`, as `session_search` applies it). Ask on every search, on the turn's thread: the answer is for the current turn. Raises `RuntimeError` in an isolated engine, which cannot ask.
+Say which sessions the person the agent is answering may recall, by session id, or None for all of them (`group_sessions.recall_scope`, as `session_search` applies it). Ask on every search, on the turn's thread: the answer is for the current turn. Raises `RuntimeError` in an isolated engine, which cannot ask. The setting that limits recall, `group_sessions.recall_scope: sender`, is [not available yet](../../../user-guide/sessions.mdx#keeping-group-members-recall-apart).
 
 ```python
 EngineHost.recall_filter() -> Callable[[str], bool] | None
