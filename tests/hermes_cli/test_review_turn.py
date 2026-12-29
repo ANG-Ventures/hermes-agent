@@ -83,7 +83,11 @@ def test_approval_while_claimed_survives_return(c):
     assert turn(c, tid, "land") == wid
 
 
-def test_all_own_merges_and_open_evidence(c):
+def test_all_own_merges_and_open_evidence(c, home, monkeypatch):
+    from hermes_cli import kanban_records
+    from tests.hermes_cli.test_kanban_records_prs import _cli
+
+    rec.switch(home, waits="on", reviews="on", prs="shadow", close="on")
     tid = review(c)
     approve(c, tid, None)
     c.execute("INSERT INTO close_conditions(task_id,kind,state,set_by,proof,set_at) "
@@ -99,6 +103,11 @@ def test_all_own_merges_and_open_evidence(c):
     c.execute("UPDATE card_prs SET ended_at=3,end_reason='merged' WHERE number=22")
     assert kb.recompute_ready(c) == 0
     turn(c, tid, "live_evidence")
+    assert not waits.pending_repairs(c)
+    monkeypatch.setattr(kanban_records, "caller_proof", lambda: ("apollo", "operator"))
+    assert _cli("records", "close", "met", tid, "verified") == 0
+    assert kb.get_task(c, tid).status == "review"
+    turn(c, tid, "verdict", "human:one")
     assert not waits.pending_repairs(c)
 
 

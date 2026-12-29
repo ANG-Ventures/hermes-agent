@@ -309,7 +309,8 @@ def _review_spec(conn, task_id, reviewer, prs):
             "SELECT 1 FROM close_conditions WHERE task_id=? AND kind='evidence' AND state='open'",
             (task_id,)).fetchone():
         return 'live_evidence', target, None
-    if _approved(conn, task_id, repo, number):
+    # After merge the review lane owns final closure, not the lander.
+    if ended is None and _approved(conn, task_id, repo, number):
         return 'land', target, None
     if is_review_hold_assignee(reviewer):
         return 'checks', target, None
