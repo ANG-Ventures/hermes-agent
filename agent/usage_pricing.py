@@ -3517,11 +3517,11 @@ def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
 
 def _vendor_named_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     """The vendor's rate for a ``vendor/model`` id (``moonshotai/Kimi-K2.7-Code``) on a remote named custom endpoint
-    that lists no price of its own, as the bare id gets. Another tenant's prefix (``acct/claude-...``) names no vendor."""
+    that lists no price. ``acct/claude-...`` names no vendor; a route with no address (a reprice) may be localhost."""
     from hermes_cli.model_normalize import detect_vendor
 
     prefix, _, bare = route.model.partition("/")
-    local = route.provider in {"custom", "local"} or base_url_hostname(route.base_url) in ("localhost", "127.0.0.1")
+    local = route.provider in {"custom", "local"} or base_url_hostname(route.base_url) in ("", "localhost", "127.0.0.1")
     if route.billing_mode != "unknown" or local or not bare or "/" in bare or detect_vendor(bare) != prefix.lower():
         return None
     bare_route = replace(route, model=bare)
@@ -3673,7 +3673,7 @@ def is_known_model(
     except Exception:
         pass
     try:
-        return (_lookup_official_docs_pricing(route) or _vendor_named_pricing_entry(route)) is not None
+        return _lookup_official_docs_pricing(route) is not None
     except Exception:
         return True
 

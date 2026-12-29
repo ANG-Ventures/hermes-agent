@@ -153,17 +153,26 @@ def test_a_vendor_named_model_takes_the_vendors_rate_when_its_endpoint_lists_non
 
 
 @pytest.mark.parametrize("model, provider, url, priced", [
-    (KIMI, "chutes", None, True),  # a reprice of a stored row knows no address
-    ("acct/kimi-k2.7-code", "chutes", None, False),
+    (KIMI, "chutes", CHUTES["chutes"]["base_url"], True),
+    ("acct/kimi-k2.7-code", "chutes", CHUTES["chutes"]["base_url"], False),
     (KIMI, "custom", CHUTES["chutes"]["base_url"], False),
     (KIMI, "my-box", "http://127.0.0.1:8010/v1", False),
 ])
 def test_only_the_vendors_own_prefix_on_a_remote_named_entry_takes_its_rate(home, model, provider, url, priced):
-    from agent.usage_pricing import get_pricing_entry, is_known_model
+    from agent.usage_pricing import get_pricing_entry
 
     assert (get_pricing_entry(model, provider, url) is not None) is priced
-    if url is None:
-        assert is_known_model(model, provider) is priced
+
+
+def test_a_reprice_leaves_a_turn_its_localhost_entry_could_not_price(home):
+    """The stored row names the entry, not its address, so nothing proves the vendor served it."""
+    from plugins.blackbox.commands import _handle_reprice
+
+    _configure(home, {"my-box": {"base_url": "http://127.0.0.1:8010/v1", "api_key": "k-box-1234"}})
+    _agent("my-box", model=KIMI).run_conversation("hello")
+    assert _rows(home)[0] == [("my-box", None, "my-box")]
+    _handle_reprice(["--apply"])
+    assert _rows(home)[0] == [("my-box", None, "my-box")]
 
 
 def test_an_entry_whose_v1_the_runtime_drops_is_still_named(home, monkeypatch):
