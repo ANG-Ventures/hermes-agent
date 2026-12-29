@@ -183,6 +183,10 @@ def _holds(c, tid, body, by, proof, grant_id):
                       (tid, repo, n, head, str(record.get('reason') or 'approval hold'), by, proof, now))
         elif proof in ('operator', 'grant') and _can_release(record):
             # grant_id has been validated under the comment write lock. Keep its identity for read-time revocation.
+            if grant_id:
+                grant = grants.get(c, grant_id, tid)
+                if not grant or 'release' not in json.loads(grant['verbs']):
+                    continue
             lifted_by = grants.granted_author(by, grant_id) if grant_id else by
             c.execute('''UPDATE pr_holds SET lifted_at=?, lifted_by=?, lifted_head=?, lift_reason='approval release'
                          WHERE repo=? AND number=? AND task_id=? AND held_head IS NOT NULL''',
@@ -237,8 +241,6 @@ def _link(c, source, target, by, proof):
 
 
 def _comment_links(c, tid, body, by, proof):
-    if proof != 'operator' and (proof != 'worker_run' or rec.own_run(c, tid) is None):
-        return
     sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
                                             'AND ended_at IS NULL', (tid,))]
     for value in _markers(body, 'lands-after', 'stacked-on'):
@@ -260,19 +262,34 @@ def _comment_links(c, tid, body, by, proof):
 
 
 def record_comment(c, tid, author, body, *, run_id, grant_id=None):
-    def signer():
-        return rec.comment_proof(author, run_id=run_id, grant_id=grant_id)
+    # Capture authority while the run and validated grant still belong to this write, not
+    # after commit when a shadow callback may see another run.
+    def signer(pattern):
+        if re.search(pattern, body, re.I):
+            return rec.comment_proof(author, run_id=run_id, grant_id=grant_id)
+        return None
 
-    def holds():
-        if re.search('merge-hold:|review_coverage:', body, re.I):
-            _holds(c, tid, body, author, signer(), grant_id)
+    proof = rec.prepare('holds', lambda: signer('merge-hold:|review_coverage:'))
+    if proof:
+        rec.write(c, 'holds', lambda: _holds(c, tid, body, author, proof, grant_id))
 
-    def links():
-        if re.search('lands-after:|stacked-on:', body, re.I):
-            _comment_links(c, tid, body, author, signer())
+    def implementer():
+        actor = signer('lands-after:|stacked-on:')
+        if actor == 'operator' or (actor == 'worker_run' and rec.own_run(c, tid) is not None):
+            return actor
+        return None
 
-    rec.write(c, 'holds', holds, when=lambda: re.search('merge-hold:|review_coverage:', body, re.I))
-    rec.write(c, 'links', links, when=lambda: re.search('lands-after:|stacked-on:', body, re.I))
+    actor = rec.prepare('links', implementer)
+    if actor:
+        from hermes_cli.kanban_db_connect import on_commit
+
+        def detach():
+            # Run after the link writer in either mode: don't lock default on unrelated transactions.
+            if any(row[1] == 'records_default' for row in c.execute('PRAGMA database_list')):
+                c.execute('DETACH DATABASE records_default')
+
+        rec.write(c, 'links', lambda: _comment_links(c, tid, body, author, actor))
+        on_commit(c, detach)
 
 
 # --- PR-only verbs -------------------------------------------------------------------------------

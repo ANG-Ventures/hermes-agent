@@ -71,13 +71,16 @@ def test_batch_atomic_and_repeatable(home, monkeypatch):
     assert not held(A) and (h.set_by, h.set_at, json.loads(h.reads)) == ('reader', 123, ['read.md'])
 
 
-def test_card_hold_and_link_on_second_board(home):
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+def test_card_hold_and_link_on_second_board(home, mode):
+    boards.switch(home, holds=mode, links=mode, prs=mode)
     from hermes_cli import kanban_records_pr_state as state
     kb.create_board('other')
     with kb.connect_closing(board='other') as c:
         tid = kb.create_task(c, title='another board', board='other')
         prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
         kb.add_comment(c, tid, 'apollo', 'merge-hold: wait\nstacked-on: x/y#7')
+        assert 'records_default' not in [r[1] for r in c.execute('PRAGMA database_list')]
         assert not held(kind='operator') and held()[0].board == 'other'
         kb.add_comment(c, tid, 'worker', 'merge-hold: release\nlands-after: x/y#8')
         assert held()
@@ -114,6 +117,9 @@ def test_grant_release_expires_with_its_grant(home):
     with kb.connect_closing() as c:
         tid = kb.create_task(c, title='signed')
         kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        limited = grants._mint(tid, verbs=['approve'])['grant_id']
+        grants._child_comment(tid, stamp(release=True), limited)
+        assert held()
         gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
         grants._child_comment(tid, stamp(release=True), gid)
         assert not held()
