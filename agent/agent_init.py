@@ -52,6 +52,7 @@ from agent.tool_guardrails import (
 )
 from hermes_cli.config import DEFAULT_CONFIG, cfg_get
 from hermes_cli.route_identity import normalize_route_base_url, provider_bound_base_url
+from hermes_cli.runtime_provider_custom import _shadowed_by_builtin
 from hermes_cli.timeouts import get_provider_request_timeout
 from hermes_constants import get_hermes_home
 from session_rules.session_ids import new_session_id
@@ -227,17 +228,16 @@ def _custom_provider_extra_body_for_agent(
     for entry in custom_providers or []:
         if not isinstance(entry, dict):
             continue
-        entry_keys = {
-            str(entry.get("provider_key", "") or "").strip().lower(),
-            str(entry.get("name", "") or "").strip().lower(),
-        }
-        if provider_key_filter and provider_key_filter not in entry_keys:
+        entry_key, entry_name = (str(entry.get(k, "") or "").strip().lower() for k in ("provider_key", "name"))
+        if provider_key_filter and provider_key_filter not in (entry_key, entry_name):
             continue
         if _normalized_custom_base_url(entry.get("base_url")) != target_url:
             continue
         extra_body = entry.get("extra_body")
         if not isinstance(extra_body, dict) or not extra_body:
             continue
+        if entry_key != provider_norm and _shadowed_by_builtin(provider_norm):
+            continue  # as in the resolver: a bare built-in name means an entry by its key, never its display name
         if str(entry.get("model", "") or "").strip():
             if _custom_provider_model_matches(model, entry):
                 return dict(extra_body)

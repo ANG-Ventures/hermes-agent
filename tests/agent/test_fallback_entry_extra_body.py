@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 import yaml
 
+from agent.agent_init import _custom_provider_extra_body_for_agent
 from run_agent import AIAgent
 
 EXTRA = {"max_tokens": 32000, "provider": {"zdr": True}}
@@ -75,3 +76,19 @@ def test_a_fallback_entry_sends_its_providers_extra_body(lanes, named):
     servers["primary"].status, agent._rate_limited_until = 200, 0
     assert agent.run_conversation("again")["final_response"] == "ok"
     assert not EXTRA.keys() & servers["primary"].bodies[-1].keys()
+
+
+@pytest.mark.parametrize("name, key, sends", [("nous", "portal-batch", False), ("Nous", "", False),
+                                               ("Portal", "nous", True), ("my-relay", "portal-batch", True)])
+def test_a_display_name_never_claims_a_built_in_provider(name, key, sends):
+    # The resolver routes bare ``nous`` to the built-in unless a ``providers.nous`` KEY owns it, so a custom entry
+    # merely named ``nous`` must not replace the built-in's retention settings (Prism 32b3017000b8).
+    url = "https://inference-api.nousresearch.com/v1"
+    entry = {"name": name, "provider_key": key, "base_url": url, "extra_body": {"provider": {"data_collection": "deny"}}}
+    asked = "nous" if "nous" in (name.lower(), key) else name
+
+    def body(provider):
+        return _custom_provider_extra_body_for_agent(provider=provider, model="m", base_url=url, custom_providers=[entry])
+
+    assert body(asked) == (entry["extra_body"] if sends else None)
+    assert body(f"custom:{key or name}") == entry["extra_body"], "custom:<name> always means the saved entry"
