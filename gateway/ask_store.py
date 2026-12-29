@@ -11,7 +11,8 @@ written, and only a question with buttons carries a ``ref`` (the id its agent cl
 
 Who tapped a button is a second record, ``Tap``, in a folder of its own beside the questions
 (``<HERMES_HOME>/gateway/ask-answers/<ref>.json``): it outlives the question, so a gate can prove afterwards that a
-person chose something.
+person chose something. Both folders are in the home of the bot that posted the question, also when the chat is routed
+to another profile.
 """
 
 from __future__ import annotations

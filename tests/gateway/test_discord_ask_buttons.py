@@ -601,6 +601,27 @@ async def test_a_reply_the_runner_refuses_leaves_the_buttons_live(refuse, monkey
 
 
 @pytest.mark.asyncio
+async def test_a_tap_in_a_muted_chat_leaves_no_record_and_the_question_open(monkeypatch, tmp_path):
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question())
+    runner = adapter.gateway_runner = _live(adapter, monkeypatch, tmp_path)
+    with monkeypatch.context() as muted:
+        _refuse_muted(runner, muted)
+        tap = _tap(buttons[0])
+        await ask_buttons.handle_interaction(adapter, tap)
+        await _settled(adapter)
+    runner._run_agent.assert_not_awaited()
+    tap.message.edit.assert_not_awaited()
+    tap.followup.send.assert_awaited_once()
+    assert _taps(adapter) == {} and _open(adapter) == 1
+
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    await _settled(adapter)
+    runner._run_agent.assert_awaited_once()
+    assert len(_taps(adapter)) == 1 and _open(adapter) == 0
+
+
+@pytest.mark.asyncio
 async def test_the_question_closes_between_the_last_setup_step_and_the_agent_run(monkeypatch, tmp_path):
     """The admit point. Setup is the last code that can end a turn before the agent runs, so a gate added
     anywhere up to its end still leaves the question open."""

@@ -287,8 +287,10 @@ async def handle_interaction(adapter, interaction) -> None:
     event.allow_gateway_control = False
     logger.info("[%s] ask %s: question %d answered, asked in %s, answer goes to %s",
                 adapter.name, ask_id, q + 1, record["session_key"], adapter._event_session_key(event))
-    # While paused the runner refuses a new turn only after the adapter accepted it: ask first.
+    # While paused, or in a muted chat, the runner drops the turn only after the adapter accepted it: ask first.
     undelivered = _paused_notice(event.source)  # the key above pinned its identity
+    if undelivered is None and adapter.gateway_runner is not None and adapter.gateway_runner._mute_drops(event):
+        undelivered = t("platform.discord.prompt.clarify_not_delivered")
     if undelivered is None:
         ref = ask_store.question_ref(record, q)
         await record_tap(adapter._asks_dir, interaction, ref=ref, ask_id=ask_id, number=q + 1,
