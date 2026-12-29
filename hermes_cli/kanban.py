@@ -4636,6 +4636,13 @@ def _cmd_sendback(args: argparse.Namespace) -> int:
 
 def _cmd_request_changes(args: argparse.Namespace) -> int:
     tid = args.task_id
+    refusal = kvi.changes_stdin_refusal(args, in_slash=_IN_SLASH.get())
+    if refusal and getattr(args, "why", False):
+        with kbc.connect_closing() as conn:
+            print(kvi.why_report(conn, "request-changes", tid, [refusal]))
+        return 0
+    if refusal:
+        return kvi.refuse("request-changes", refusal)
     reason, text_error = kvi.resolve_text(args, "request-changes", words_attr="reason")
     reason = reason or ""
     operator = (getattr(args, "operator", None) or "").strip() or None
@@ -4759,16 +4766,19 @@ def _cmd_request_changes(args: argparse.Namespace) -> int:
 
 def _resolve_change_coverage(args, tid: str, reason: str, text_error: Optional[str],
                              operator: Optional[str]) -> Optional[int]:
-    """Fold ``--json`` / ``--coverage @PATH`` / ``--finding`` / ``--lens`` into ``args.coverage`` (the built record), or
+    """Fold ``--json`` / ``--coverage @PATH|-`` / ``--finding`` / ``--lens`` into ``args.coverage`` (the built record), or
     refuse / answer ``--why``. ``None`` = continue with the send-back."""
-    json_cov, json_error = _json_alias(args, "coverage")
+    json_cov = json_error = None
+    if (reason and not text_error) or getattr(args, "json_input", None) not in kvi.STDIN_TOKENS:
+        json_cov, json_error = _json_alias(args, "coverage")    # a call refused for its text does not wait for stdin
     findings = list(getattr(args, "finding", None) or [])
     lens_specs = list(getattr(args, "lens", None) or [])
     problems = [e for e in (text_error, json_error) if e]
     if not reason:
-        problems.append("reason: missing (positional text, --body or --body-file)")
+        problems.append(kvi.REASON_MISSING)
     built = None
-    if not problems and (findings or lens_specs or json_cov is not None or (args.coverage or "").startswith("@")):
+    if not problems and (findings or lens_specs or json_cov is not None or args.coverage in kvi.STDIN_TOKENS
+                         or (args.coverage or "").startswith("@")):
         legacy = None
         if args.coverage is not None:
             legacy, legacy_error = kvi.resolve_json(args.coverage, "--coverage")

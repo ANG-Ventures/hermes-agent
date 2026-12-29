@@ -1093,7 +1093,7 @@ _SPECS = [
                   "mutation='n/a: docs only', or all=done for every lens not named."),
         _arg("--coverage",
              help="Review coverage JSON; records a run-attributed comment before transition (human CLI). "
-                  "Same as --json; with --finding its keys override the built ones."),
+                  "Same as --json (@PATH and '-' too); with --finding its keys override the built ones."),
         _JSON_IN, _WHY,
         _arg("--operator-kind", dest="operator_kind", choices=list(kc.OPERATOR_KINDS), default=None,
              help="With --operator: who sent it back, recorded on the changes_requested event "
