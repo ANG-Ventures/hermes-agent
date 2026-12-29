@@ -33,7 +33,7 @@ from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
 from gateway.session_usage import publish_compacted_context
 from gateway.slash_commands_goals import GatewayGoalCommandsMixin
-from gateway import model_cmd_timing as _mct, slash_host, typed_restart_approval
+from gateway import fabric_turn, host_pin, model_cmd_timing as _mct, slash_host, typed_restart_approval
 from gateway.slash_commands_model import GatewayModelCommandsMixin, _model_switch_skew_guard
 from gateway.slash_commands_branch_thread import merge_delta_rows
 from gateway.slash_commands_session import (
@@ -2262,7 +2262,7 @@ class GatewaySlashCommandsMixin(
             _tip_line = t("gateway.reset.tip", tip=get_random_tip())
         except Exception:
             _tip_line = ""
-        body = f"{header}\n\n{session_info}" if session_info else header
+        body = await asyncio.to_thread(fabric_turn.with_owed_on_leaving, f"{header}\n\n{session_info}" if session_info else header, _old_sid)
         if paused_count:
             from gateway.session_authorities import active_authority
             body += t("gateway.reset.paused_left", count=paused_count, discard=discard_command_for(source),
@@ -4510,7 +4510,7 @@ class GatewaySlashCommandsMixin(
             fold_key = "gateway.merge.fold_body_thread" if is_thread_form else "gateway.merge.fold_body"
             fold_text = t(fold_key, title=source_title, summary=summary)
             try:
-                await store.aio.messages.append(target_id, NewMessage(role="user", content=fold_text))
+                await store.aio.call(host_pin.append_outside_a_turn, store, target_id, NewMessage(role="user", content=fold_text))
             except Exception as exc:
                 logger.error("merge: failed to append fold to target %s: %s", target_id, exc)
                 # Roll back the ledger entry — the fold never landed, so a retry
@@ -4539,7 +4539,7 @@ class GatewaySlashCommandsMixin(
             from datetime import datetime as _dt
             _ts = _dt.now().strftime("%Y-%m-%d %H:%M")
         try:
-            await store.aio.messages.append(source_session_id, NewMessage(role="user", content=t(
+            await store.aio.call(host_pin.append_outside_a_turn, store, source_session_id, NewMessage(role="user", content=t(
                 "gateway.merge.source_marker" if is_thread_form else "gateway.merge.source_marker_named",
                 target=target_title, when=_ts,
             )))

@@ -10,7 +10,9 @@ import logging
 import threading
 import time
 from agent.turn_context import extract_api_content_sidecar
+from gateway import host_pin
 from gateway.session_routing_state import SessionStoreHost
+from hermes_constants import get_hermes_home
 from session_rules.origin import known_origin
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -174,7 +176,13 @@ class SessionTranscriptMixin(SessionStoreHost):
         (#114266)."""
         if skip_db:
             return
-        with self._get_transcript_drain_lock():
+        outside: Any = contextlib.nullcontext()
+        if message.get("observed"):
+            # An adapter's note of a message no turn ran for: a chat on a pool computer, which never sees this
+            # row, is owed a line of it (``host_pin.writing_outside_a_turn``).
+            home = self._profile_home_for_key(self._owner_key_for_session_id(session_id)) or get_hermes_home()
+            outside = host_pin.writing_outside_a_turn(home, session_id)
+        with outside, self._get_transcript_drain_lock():
             self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
 
     def _follow_reroutes(self, session_id: str) -> str:
@@ -226,7 +234,6 @@ class SessionTranscriptMixin(SessionStoreHost):
             if _spool_dropped(session_id, dropped) is None:
                 logger.warning("pending fallback failed for replaced state.db transcript on %s", session_id)
         try:
-            from hermes_constants import get_hermes_home
             from session_rescue import divert_session_transcript_jsonl
             divert_session_transcript_jsonl(session_id, remaining, sessions_dir=get_hermes_home() / "sessions")
         except Exception:

@@ -33,6 +33,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 from gateway.chat_host_pins import ChatHostPins, clean_host
+from persistence import ProfileScope
+from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +209,17 @@ def writing_outside_a_turn(home: Path, session_id: str) -> Iterator[Outside]:
     if placed_once(home):
         with mirror_lock(home):
             _note_outside(home, session_id, found)
+
+
+def append_outside_a_turn(persistence: Any, session_id: str, message: Any) -> Outside:
+    """Append *message*, which no turn wrote (a `/merge` fold, a message a restart recovers), to *persistence*'s
+    transcript of *session_id*, inside ``writing_outside_a_turn`` of the home that store is of: its profile's,
+    whichever profile is bound here. A handle that names no profile is of the current home. Blocking."""
+    scope = getattr(persistence, "scope", None)
+    home = Path(scope.profile_dir) if isinstance(scope, ProfileScope) else get_hermes_home()
+    with writing_outside_a_turn(home, session_id) as outside:
+        persistence.messages.append(session_id, message)
+    return outside
 
 
 def _note_outside(home: Path, session_id: str, found: Outside) -> None:

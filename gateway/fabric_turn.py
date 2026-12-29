@@ -92,6 +92,28 @@ def owed_text(owed: list, host: str = "") -> str:
         owed_line(owed)) if part)
 
 
+def with_owed_on_leaving(body: str, session_id: Optional[str]) -> str:
+    """*body*, the reply of `/new`, with the line the conversation it ends is still owed (the bound profile's).
+    Blocking."""
+    from hermes_constants import get_hermes_home
+    owed = owed_on_leaving(get_hermes_home(), session_id)
+    return f"{body}\n\n{owed}" if owed else body
+
+
+def owed_on_leaving(home: Any, session_id: Optional[str]) -> str:
+    """The line the conversation `/new` ends is still owed, for the reply of `/new`; "" for nothing, and for a
+    profile that never placed a chat. No reply of that conversation follows to carry it. It stays owed, as it is
+    not known here that the reply is delivered: `/resume` of the conversation says it again. Blocking."""
+    try:
+        if not session_id or not host_pin.placed_once(home):
+            return ""
+        from fabric.session import stub
+        return owed_text(stub.all_owed(home, session_id)).replace("this chat", "the conversation that just ended")
+    except OSError:     # a file of the hand-over that cannot be opened: the reset is not held for its line
+        logger.warning("fabric: what session %s is owed could not be read at its reset", session_id, exc_info=True)
+        return ""
+
+
 #: How long the reply of a turn that ran waits for the line the chat is owed: the read of what is owed, the
 #: line's own send and its acknowledgement (which waits for ``host_pin.mirror_lock``) together. After it the reply
 #: goes out, what was begun goes on by itself, and a line that was not acknowledged stays owed.
