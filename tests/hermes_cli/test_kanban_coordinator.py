@@ -457,6 +457,22 @@ def test_a_forwarded_call_keeps_the_callers_input_identity_and_limits(hosts, mon
                                        (other,)).fetchone()[0])["from"] == "a"
 
 
+@pytest.mark.parametrize("option", [["--coverage", "-"], ["--coverage", "@-"], ["--json", "-"], ["--json", "@-"],
+                                    ["--coverage=-"]], ids=" ".join)
+def test_piped_coverage_reaches_the_boards_home(hosts, option):
+    """Every spelling ``kanban_verb_input.resolve_json`` reads stdin for, as with the board here."""
+    a, _ = hosts("a"), hosts("b")
+    kco.write_pointer(a, kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd=REMOTE_CMD, epoch=1))
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="on b", assignee="alpha")
+    call = ("request-changes", task, "--body", "fix it", "--finding", "one", "--lens", "all=done", "--why", *option)
+    here = _cli(*call, stdin='{"batch_id": "piped"}')
+    hosts("a")
+    away = _cli(*call, stdin='{"batch_id": "piped"}')
+    assert '"batch_id": "piped"' in here.stdout, here.stdout + here.stderr
+    assert (away.returncode, away.stdout) == (here.returncode, here.stdout), away.stderr
+
+
 def test_the_boards_home_switches_off_another_computers_harness_sessions(hosts, monkeypatch):
     """``kanban.external_sessions`` is the board owner's: the asking computer's default does not reach past it."""
     import tools.kanban_tools
