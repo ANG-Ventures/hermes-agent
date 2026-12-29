@@ -64,6 +64,7 @@
    "hermes_cli.kanban_db.arm_review_stale_alerts",
    "hermes_cli.kanban_db.backfill_notify_sub_user_ids",
    "hermes_cli.kanban_db.backfill_unhomed",
+   "hermes_cli.kanban_db.card_home_fields",
    "hermes_cli.kanban_db.clear_all_lane_model_overrides",
    "hermes_cli.kanban_db.clear_lane_model_override",
    "hermes_cli.kanban_db.clear_pin_flagship_reason",
@@ -182,7 +183,6 @@
    "hermes_cli.kanban_db.SqliteRecordStore"
   ],
   "surface_helper": [
-   "hermes_cli.kanban._card_homes",
    "hermes_cli.kanban._completion_outcome",
    "hermes_cli.kanban._draft_override_of",
    "hermes_cli.kanban._goal_gate_error",
@@ -216,7 +216,6 @@
  "callee_class": {
   "hermes_cli.goals.kanban_handoff_rejection": "local_policy",
   "hermes_cli.kanban.<dynamic:unbound.bind>": "admin",
-  "hermes_cli.kanban._card_homes": "surface_helper",
   "hermes_cli.kanban._completion_outcome": "surface_helper",
   "hermes_cli.kanban._draft_override_of": "surface_helper",
   "hermes_cli.kanban._goal_gate_error": "surface_helper",
@@ -249,6 +248,7 @@
   "hermes_cli.kanban_db.board_identity_matches": "local_policy",
   "hermes_cli.kanban_db.board_stats": "record",
   "hermes_cli.kanban_db.build_worker_context": "record",
+  "hermes_cli.kanban_db.card_home_fields": "local_only",
   "hermes_cli.kanban_db.child_ids": "record",
   "hermes_cli.kanban_db.child_links": "record",
   "hermes_cli.kanban_db.clear_all_lane_model_overrides": "local_only",
@@ -424,18 +424,6 @@
  },
  "surfaces": {
   "hermes_cli/kanban.py": {
-   "_card_homes": [
-    {
-     "callee": "conn.execute:PRAGMA",
-     "count": 2,
-     "kind": "raw_sql"
-    },
-    {
-     "callee": "conn.execute:fstring",
-     "count": 1,
-     "kind": "raw_sql"
-    }
-   ],
    "_cmd_archive": [
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
@@ -1267,14 +1255,14 @@
    ],
    "_cmd_list": [
     {
-     "callee": "hermes_cli.kanban._card_homes",
-     "count": 1,
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
+     "count": 2,
      "kind": "handle",
      "mode": "positional"
     },
     {
-     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
-     "count": 2,
+     "callee": "hermes_cli.kanban_db.card_home_fields",
+     "count": 1,
      "kind": "handle",
      "mode": "positional"
     },
@@ -1876,12 +1864,6 @@
    ],
    "_cmd_show": [
     {
-     "callee": "hermes_cli.kanban._card_homes",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
      "callee": "hermes_cli.kanban_archive_read.archived_rows",
      "count": 1,
      "kind": "handle",
@@ -1890,6 +1872,12 @@
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 8,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.card_home_fields",
+     "count": 1,
      "kind": "handle",
      "mode": "positional"
     },

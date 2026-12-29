@@ -122,7 +122,7 @@ def test_list_batches_distinct_chats_and_tolerates_purge(board, capsys, monkeypa
     cards.chat("room-43", "second-session")
     with kb.connect_closing() as conn:
         second = cards.card(conn, "second-session")
-    original = cli._card_homes
+    original = kb.card_home_fields
 
     def after_purge(conn, tasks):
         # Simulate a stale task snapshot without deleting its event history.
@@ -131,7 +131,7 @@ def test_list_batches_distinct_chats_and_tolerates_purge(board, capsys, monkeypa
         tasks.append(stale)
         return original(conn, tasks)
 
-    monkeypatch.setattr(cli, "_card_homes", after_purge)
+    monkeypatch.setattr(kb, "card_home_fields", after_purge)
     monkeypatch.setattr(cards.conversations, "get", lambda cid: pytest.fail("per-card lookup"))
     rows = {t["id"]: t["home_chat"] for t in json.loads(run(capsys, "list", "--json"))}
     assert rows[moved] == "discord:room-42"

@@ -1451,24 +1451,7 @@ def _conversation_labels(cids):
     return labels
 
 
-def _card_homes(conn, tasks):
-    """Read-only show can precede schema migration. Project only columns the board has."""
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
-    fields = ("home_kind", "home_conversation_id", "creator_session_id", "creator_class")
-    projection = [name if name in columns else "NULL" for name in fields]
-    if any(row[1] == "actor_session_id" for row in conn.execute("PRAGMA table_info(task_events)")):
-        projection[2] = (f"COALESCE({projection[2]}, (SELECT actor_session_id FROM task_events "
-                         "WHERE task_id = tasks.id AND kind = 'created' ORDER BY id LIMIT 1))")
-    # Keep a null entry if a task was purged after the initial read.
-    homes = {t.id: dict.fromkeys((*fields, "home_chat")) for t in tasks}
-    ids = list(homes)
-    for start in range(0, len(ids), 900):
-        batch = ids[start:start + 900]
-        for tid, *values in conn.execute(
-            f"SELECT id, {', '.join(projection)} FROM tasks WHERE id IN ({','.join('?' * len(batch))})", batch,
-        ):
-            homes[tid].update(zip(fields, values))
-
+def _card_homes(homes, tasks):
     # A recorded conversation wins even if its session has since moved elsewhere.
     chats = _conversation_labels({h["home_conversation_id"] for h in homes.values() if h["home_conversation_id"]})
     legacy = {t.id: t.session_id for t in tasks if not homes[t.id]["home_conversation_id"]
@@ -1556,7 +1539,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         except Exception:
             refusals = {}
         held = klh.holds(conn, tasks)
-        homes = _card_homes(conn, tasks)
+        homes = _card_homes(kb.card_home_fields(conn, tasks), tasks)
         origins = _krs.card_origins(conn) if getattr(args, "json", False) else {}
     if _json_out(args, [{**_task_to_dict(t), **homes[t.id], **klh.field(held.get(t.id)),
                          **({"card_origin": origins[t.id]} if t.id in origins else {})} for t in tasks]):
@@ -1853,7 +1836,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
         except kb.sqlite3.Error:  # older/minimal board schema
             placement = None
         level = kbn.card_level(task.boomerang_wake, kbn.list_notify_subs(conn, task.id))
-        home = _card_homes(conn, [task])[task.id]
+        home = _card_homes(kb.card_home_fields(conn, [task]), [task])[task.id]
         card_origin = _krs.card_origin(conn, task.id)
         try:
             from hermes_cli import kanban_pr_owner as kpo

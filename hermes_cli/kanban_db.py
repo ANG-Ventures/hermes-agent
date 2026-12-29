@@ -7552,6 +7552,26 @@ def _inherit_notify_subs(
     _kbn.record_home(conn, child_id)   # the parent's conversation may not be the child's
 
 
+def card_home_fields(conn: sqlite3.Connection, tasks: list[Task]) -> dict[str, dict]:
+    """Read-only show can precede schema migration. Project only columns the board has."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+    fields = ("home_kind", "home_conversation_id", "creator_session_id", "creator_class")
+    projection = [name if name in columns else "NULL" for name in fields]
+    if any(row[1] == "actor_session_id" for row in conn.execute("PRAGMA table_info(task_events)")):
+        projection[2] = (f"COALESCE({projection[2]}, (SELECT actor_session_id FROM task_events "
+                         "WHERE task_id = tasks.id AND kind = 'created' ORDER BY id LIMIT 1))")
+    # Keep a null entry if a task was purged after the initial read.
+    homes = {t.id: dict.fromkeys(fields) for t in tasks}
+    ids = list(homes)
+    for start in range(0, len(ids), 900):
+        batch = ids[start:start + 900]
+        for tid, *values in conn.execute(
+            f"SELECT id, {', '.join(projection)} FROM tasks WHERE id IN ({','.join('?' * len(batch))})", batch,
+        ):
+            homes[tid].update(zip(fields, values))
+    return homes
+
+
 def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
     row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     return _kar.whole_text(conn, Task.from_row(row)) if row else None
