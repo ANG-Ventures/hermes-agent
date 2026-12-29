@@ -1,0 +1,232 @@
+"""D2 P1: the body projection and every board writer, with no placement cutover."""
+import sqlite3
+
+import pytest
+
+from hermes_cli import kanban_db as kb, record_switch
+from hermes_cli import kanban_db_attrs as attrs
+from hermes_cli import kanban_records as records
+from tests.hermes_cli import test_kanban_linear_in as inbound
+from tests.hermes_cli import test_kanban_placement_block as placement
+from tests.hermes_cli.test_kanban_linear_out import board, held, lo  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def enabled(monkeypatch):
+    monkeypatch.setattr(record_switch, "mode", lambda name: "on" if name == "attrs" else "off")
+
+
+def pairs(conn, tid):
+    return [(r.name, r.value) for r in attrs.read_attrs(conn, tid) if r.source == "body"]
+
+
+@pytest.mark.parametrize("seconds", [(1, 2, 3), (1, 1, 1)], ids=["19a7dcbbac5d", "684d614a0548"])
+def test_latest_host(board, seconds, monkeypatch):
+    _, conn = board
+    for second, host in zip(seconds, ("ci-a", "ci-b", "ci-a")):
+        monkeypatch.setattr(attrs.time, "time", lambda: second)
+        attrs.set_attr(conn, "t", "host", host, source="reroute")
+    assert attrs.requirements(conn, "t").host == "ci-a"
+
+
+def test_remove_canonical_00a7855473be(board):
+    _, conn = board
+    attrs.set_attr(conn, "t", "repo", " Org/Repo ", source="flag")
+    assert attrs.read_attrs(conn, "t")[0].value == "org/repo"
+    assert attrs.remove_attr(conn, "t", "repo", " Org/Repo ") == 1
+    assert not attrs.read_attrs(conn, "t")
+
+def test_parser():
+    text = ("Repo: Org/Repo\nkind: host, fix-round\nrequires: none\nreach: a, b -- c\n"
+            "factory-fallback: long enough\npublish-ok: requested\nkeep-alive: demo\n"
+            "capability-gap: audio\nThis is no PR work in src/foo.py")
+    assert {(r.name, r.value) for r in attrs.attrs_from_body(text, aliases=["a", "c"])} == {
+        ("repo", "org/repo"), ("work_kind", "host"), ("work_kind", "fix_round"),
+        ("requires", "none"), ("reach", "a"), ("factory_fallback", "long enough"),
+        ("publish_ok", "requested"), ("keep_alive", "demo"), ("capability_gap", "audio")}
+    assert {(r.name, r.value) for r in attrs.attrs_from_body("no-pr: local\nscope: any")} == {
+        ("no_pr", "local"), ("scope_path", "any")}
+
+
+def test_create_edit_specify_dashboard(board):
+    from plugins.kanban.dashboard import plugin_api as api
+
+    _, conn = board
+    tid = kb.create_task(conn, title="test", body="requires: none", triage=True, assignee="alpha")
+    assert pairs(conn, tid) == [("requires", "none")]
+    attrs.set_attr(conn, tid, "host", "ci-a", source="reroute")
+    assert kb.specify_triage_task(conn, tid, body="host: ci-a")
+    assert pairs(conn, tid) == []
+    assert kb.edit_task(conn, tid, body="host: ci-b")
+    assert pairs(conn, tid) == [("host", "ci-b")]
+    assert attrs.requirements(conn, tid).host == "ci-a"
+    api._patch_title_body(conn, tid, api.UpdateTaskBody(body="scope: any"), None)
+    assert pairs(conn, tid) == [("scope_path", "any")]
+    assert attrs.read_attrs(conn, tid, "host")[0].source == "reroute"
+
+
+def test_conflict(held):
+    conn, transport, coord, _, tid, rid = held
+    transport.store[rid]["state"]["body"] = "host: ci-a"
+    kb.edit_task(conn, tid, priority=9)
+    assert lo.flush(conn, tid, transport, comments=coord).reason == "person_edit"
+    lo.clear_conflict(conn, tid, transport, stands="person")
+    assert pairs(conn, tid) == [("host", "ci-a")]
+
+
+def test_rebuild(board, tmp_path):
+    _, source = board
+    text = "host: ci-a\nrequires: none\nRepo: Org/Name"
+    old = kb.create_task(source, title="original", body=text, assignee="alpha")
+    conn, enrollment = inbound._new_board(tmp_path, "rebuild.db")
+    issue = inbound._issue(task_id=old, title="original", description=text)
+    inbound.lin.rebuild(conn, enrollment, inbound.FakeTransport({None: inbound.lin.Page((issue,), "c1")}))
+    new, status, body = conn.execute("SELECT id,status,body FROM tasks").fetchone()
+    assert new != old and status == "blocked" and '> "host: ci-a"' in body
+    assert sorted(pairs(source, old)) == [("host", "ci-a"), ("repo", "org/name"), ("requires", "none")]
+    assert pairs(conn, new) == []
+    conn.close()
+
+
+def test_repair(board):
+    from hermes_cli import kanban_lifecycle_repair as repair
+
+    _, conn = board
+    conn.execute("DROP TRIGGER tasks_scheduled_wake_insert")  # pre-guard row
+    tid = "t_d394f63b"
+    conn.execute("INSERT INTO tasks(id,title,body,status,created_at) VALUES(?,?,?,'scheduled',1)",
+                 (tid, "legacy", "host: ci-a"))
+    conn.commit()
+    repair.repair(conn, apply=True)
+    assert pairs(conn, tid) == [("host", "ci-a")]
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_pin_and_revert(board, monkeypatch, success):
+    _, conn = board
+    monkeypatch.setattr(placement.kpb, "strict_enabled", lambda: False)
+    tid = placement._placed_block(conn, "requires: none", placement.CI_BOX_REASON)
+    if not success:
+        monkeypatch.setattr(kb, "unblock_task", lambda *a, **kw: False)
+    placement.kpb.reroute_placement_blocks(conn, placement.POOL)
+    assert attrs.requirements(conn, tid).host == ("studio" if success else None)
+    assert attrs.requirements(conn, tid).none_declared
+
+
+def test_failfast(board, monkeypatch):
+    from hermes_cli import kanban_placement_failfast as ff, kanban_worker_hosts as hosts
+
+    _, conn = board
+    tid = kb.create_task(conn, title="test", assignee="alpha")
+    assert kb.claim_task(conn, tid)
+    monkeypatch.setattr(hosts, "remote_workspace_has_content", lambda raw: False)
+    monkeypatch.setattr(hosts, "is_pool_host", lambda host: True)
+    assert ff.reroute_or_park(conn, tid, kb.latest_run(conn, tid).id,
+                              "BROWSER_RAIL_ABSENT cap=browser-session host=ace-ai", placed_host="ace-ai") == "rerouted"
+    assert pairs(conn, tid) == [("requires", "browser-session")]
+
+
+def test_failure_modes(board, monkeypatch, caplog):
+    _, conn = board
+    tid = kb.create_task(conn, title="test", body="scope: any", assignee="alpha")
+    before = kb.get_task(conn, tid).body
+    conn.execute("CREATE TRIGGER fail BEFORE INSERT ON task_attrs BEGIN SELECT RAISE(ABORT,'test'); END")
+    with pytest.raises(sqlite3.IntegrityError):
+        kb.edit_task(conn, tid, body="host: ci-a")
+    assert kb.get_task(conn, tid).body == before
+    monkeypatch.setattr(record_switch, "mode", lambda name: "shadow" if name == "attrs" else "off")
+    assert kb.edit_task(conn, tid, body="host: ci-b")
+    assert kb.get_task(conn, tid).body == "host: ci-b" and "attrs failed" in caplog.text
+    assert pairs(conn, tid) == [("scope_path", "any")]
+    conn.execute("DROP TABLE task_attrs")
+    with pytest.raises(records.RecordsAbsent):
+        attrs.read_attrs(conn, tid)
+    conn.execute("CREATE TABLE task_attrs (bad TEXT)")
+    with pytest.raises(records.RecordsUnreadable):
+        attrs.read_attrs(conn, tid)
+
+
+def test_backfill_only_open_body_facts(board, monkeypatch):
+    from hermes_cli import kanban_attr_backfill as backfill
+
+    path, conn = board
+    monkeypatch.setattr(record_switch, "mode", lambda name: "off")
+    tid = kb.create_task(conn, title="open", assignee="alpha", body="requires: none")
+    assert not attrs.read_attrs(conn, tid)
+    conn.execute("INSERT INTO tasks(id,title,status,body,created_at) VALUES('closed','old','archived','scope: any',1)")
+    conn.execute("INSERT INTO task_attrs(task_id,name,value,source,set_at) VALUES(?, 'started_by','upkeep','body',1)",
+                 (tid,))
+    attrs.set_attr(conn, tid, "host", "ci-a", source="reroute")
+    conn.commit()
+    args = ["--db", str(path)]
+    assert backfill.main(args) == 0 and not pairs(conn, tid)
+    assert backfill.main(args + ["--check"]) == 1
+    monkeypatch.setattr(record_switch, "mode", lambda name: "shadow" if name == "attrs" else "off")
+    assert backfill.main(args + ["--apply"]) == 0
+    assert backfill.main(args + ["--check"]) == 0
+    assert pairs(conn, tid) == [("requires", "none")] and not pairs(conn, "closed")
+    monkeypatch.setattr(record_switch, "mode", lambda name: "off")
+    assert backfill.main(args + ["--undo"]) == 0
+    assert not pairs(conn, tid) and attrs.requirements(conn, tid).host == "ci-a"
+    assert conn.execute("SELECT value FROM task_attrs WHERE task_id=? AND name='started_by' AND removed_at IS NULL",
+                        (tid,)).fetchone()[0] == "upkeep"
+
+
+def test_body_set_cannot_take_ownership(board):
+    _, conn = board
+    attrs.set_attr(conn, "t", "requires", "gpu", source="flag")
+    attrs.set_attr(conn, "t", "requires", "GPU", source="body")
+    attrs.sync_body(conn, "t", "")
+    assert [(r.source, r.value) for r in attrs.read_attrs(conn, "t")] == [("flag", "gpu")]
+
+
+def test_mixed_kinds(board):
+    _, conn = board
+    body = "kind: code, host, fix-round, research, multi-repo, operator, unknown"
+    tid = kb.create_task(conn, title="mixed", assignee="alpha", body=body)
+    assert [r.value for r in attrs.read_attrs(conn, tid, "work_kind")] == [
+        "code", "host", "fix_round", "research", "multi_repo", "operator"]
+    assert not kb._FACTORY_NONCODE_KIND_RE.search(body)
+
+
+def test_header_before_pin(board, monkeypatch):
+    from hermes_cli import kanban_worker_pool as pool
+
+    _, conn = board
+    monkeypatch.setattr(pool, "read_pool", lambda *a, **kw: pool.PoolConfig(hosts=("ace-ai",)))
+    tid = kb.create_task(conn, title="headers", assignee="alpha", body="Host: example.com\nhost:ace-ai")
+    assert pairs(conn, tid) == [("host", "ace-ai")]
+
+
+def test_header_before_pin_without_pool(board, monkeypatch, tmp_path):
+    _, conn = board
+    monkeypatch.setattr(kb, "kanban_home", lambda: tmp_path)
+    fleet = tmp_path / "fleet"
+    fleet.mkdir()
+    (fleet / "fleet-roles.json").write_text('{"hosts":{"ace-ai":{"roles":{"kanban-worker":{}}}}}')
+    tid = kb.create_task(conn, title="no pool", assignee="alpha", body="Host: example.com\nhost:ace-ai")
+    assert pairs(conn, tid) == [("host", "ace-ai")]
+
+
+@pytest.mark.parametrize("storage", ["BLOB", "TEXT"])
+def test_backfill_legacy_cell(board, storage):
+    from hermes_cli import kanban_attr_backfill as backfill
+
+    path, conn = board
+    tid = kb.create_task(conn, title="legacy", assignee="alpha", body="scope: any")
+    conn.execute(f"UPDATE tasks SET body=CAST(? AS {storage}) WHERE id=?", (b"\xff\xfe\nrequires: none", tid))
+    conn.commit()
+    args = ["--db", str(path)]
+    assert backfill.main(args + ["--check"]) == 1
+    assert backfill.main(args + ["--apply"]) == 0
+    assert pairs(conn, tid) == [("requires", "none")]
+    assert backfill.main(args + ["--check"]) == 0
+
+
+def test_invalid_inputs(board):
+    _, conn = board
+    for name, value in (("started_by", "upkeep"), ("host", "two words"), ("requires", ""),
+                        ("scope_path", "../escape"), ("repo", "bare"), ("work_kind", "unknown")):
+        with pytest.raises(attrs.AttrRefused):
+            attrs.set_attr(conn, "t", name, value, source="flag")
+    assert not attrs.read_attrs(conn, "t")

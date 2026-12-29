@@ -26,7 +26,6 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Iterator, Literal, Mapping, Optional
 
-from gateway.session_identity import transport_profile_of
 from sqlite_support import open_db, read_only_db_uri, secure_db_files
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli.sqlite_util import write_txn
@@ -226,6 +225,7 @@ def _key_participant(session_key: str, chat_id: str, thread_id: str) -> str:
 
 def _describe(source: SessionSource, session_key: Optional[str]) -> dict[str, Optional[str]]:
     """The row's columns that come from *source*. Local and keyless conversations have no address."""
+    from gateway.session_identity import transport_profile_of  # here: `kanban show` reads this store and loads no gateway
     row: dict[str, Optional[str]] = {
         "platform": source.platform.value, "chat_type": source.chat_type,
         "transport_profile": transport_profile_of(source),

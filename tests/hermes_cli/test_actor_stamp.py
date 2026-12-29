@@ -36,6 +36,23 @@ def rows(c):
     return [tuple(r) for r in c.execute(f'SELECT author, {COLS} FROM task_comments ORDER BY id')]
 
 
+@pytest.mark.parametrize('token', ['absent', 'ok'])
+def test_dashboard_does_not_inherit_operator_proof(board, monkeypatch, token):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from plugins.kanban.dashboard import plugin_api
+
+    c, tid = board
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: token)
+    app = FastAPI()
+    app.include_router(plugin_api.router)
+    with TestClient(app) as client:
+        response = client.post(f'/tasks/{tid}/comments?board=default', json={'author': 'default', 'body': 'note'})
+        assert response.status_code == 200, response.text
+    assert rows(c) == [('default', 'apollo', 'operator_agent', 'none', 0)]
+
+
 def test_unproven_default(board):
     c, tid = board
     kb.add_comment(c, tid, 'default', 'note', session_ref=kb.derive_session_ref('session'))
@@ -92,6 +109,44 @@ def test_token_alias_cli(board, monkeypatch):
     args = SimpleNamespace(task_id=tid, text=['note'], max_len=None, author='apollo/operator')
     assert kanban._cmd_comment(args) == 0
     assert rows(c) == [('apollo/operator', 'apollo', 'operator_agent', 'token', 0)]
+
+
+def test_human_review_token(board, monkeypatch):
+    from hermes_cli import kanban
+    c, _ = board
+    tid = reviews._in_review(c)
+    sid = 'review-session'
+    ref = kb.derive_session_ref(sid)
+    claim = kb.claim_review_task(c, tid, session_ref=ref, operator_claim=True)
+    monkeypatch.setattr(kanban, '_caller_session_id', lambda: sid)
+    monkeypatch.setattr(ident, '_resolve_current_session_id', lambda: sid)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: 'ok')
+    args = SimpleNamespace(task_id=tid, text=['note'], max_len=None, author='apollo/operator')
+    assert kanban._cmd_comment(args) == 0
+    assert c.execute('SELECT run_id FROM task_comments').fetchone()[0] == claim.current_run_id
+    assert rows(c)[0][3] == 'token'
+
+
+def test_local_after_import(home, board):
+    from hermes_cli import kanban_actors as actors, kanban_transfer as transfer
+    rec.switch(home, actors='off')
+    archive = transfer.export_board('default', str(home / 'export'))['archive']
+    target = transfer.import_board(archive)['board']
+    with kb.connect_closing(board=target) as c, kb.event_actor('worker', session_id='local'):
+        tid = kb.create_task(c, title='local')
+        kb.add_comment(c, tid, 'worker', 'local', run_id=7)
+        assert actors.backfill(c) == {'unknown/run': 1}
+
+
+def test_old_replay_run(home, board):
+    from hermes_cli import kanban_actors as actors
+    c, tid = board
+    rec.switch(home, actors='off')
+    kb.add_comment(c, tid, 'worker', 'old replay', run_id=7)
+    c.execute("UPDATE task_events SET actor_session_id=NULL, actor_profile=NULL WHERE kind='commented'")
+    rec.switch(home, actors='shadow')
+    assert actors.backfill(c, apply=True) == {'unknown/none': 1}
+    assert rows(c)[0][3] == 'none'
 
 
 def test_stamp_samples_token_once(board, monkeypatch):
@@ -176,7 +231,8 @@ def test_backfill(home, board, monkeypatch):
     from hermes_cli import kanban_actors as actors
     c, tid = board
     rec.switch(home, actors='off')
-    kb.add_comment(c, tid, 'default', 'run', run_id=7)
+    with kb.event_actor('worker', session_id='local'):
+        kb.add_comment(c, tid, 'default', 'run', run_id=7)
     lost = kb.add_comment(c, tid, 'default', 'pruned', run_id=7)
     c.execute("DELETE FROM task_events WHERE json_extract(payload,'$.comment_id')=?", (lost,))
     for status in ('done', 'archived'):

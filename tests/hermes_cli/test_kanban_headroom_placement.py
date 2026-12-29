@@ -540,6 +540,46 @@ def test_live_run_reservation_is_renewed_past_the_admission_ttl(home):
     assert not _ledger_rows(home)
 
 
+def test_a_held_ledger_lock_does_not_stop_the_tick_from_building(home, monkeypatch, caplog):
+    """The renewal ahead of dispatch gives up on a held ledger lock after one bounded wait, whatever the number of
+    leases, and says so; it stays due, so the tick's end renews and reaps once the lock is free. The early pass
+    never reaps: ``placement.reap`` waits for the lock without a limit (Prism 963c196ad45e)."""
+    import threading
+    import time as _t
+    now = _t.time()
+    plan = _plan(home, Fleet(), now=now)
+    with kb.connect_closing() as conn:
+        for i in range(3):
+            kb.create_task(conn, title=f"c{i}", assignee="alpha")
+        kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: FAKE_PID, max_spawn=8, spawn_paused=None, spawn_limit=0,
+                          spillover=plan, reconcile_orphans=False)
+    monkeypatch.setattr(kgt, "PRE_DISPATCH_GIVE_UP_S", 0.2, raising=False)
+    b = kgt.GateTickBuilder(SimpleNamespace(), fleet_dir=lambda: home / "fleet", kanban_cfg=lambda: {},
+                            ledger=lambda boards: {}, connect=lambda board=None: kb.connect(board=board))
+    built = threading.Event()
+    monkeypatch.setattr(b, "build", lambda boards: built.set())
+    tick = threading.Thread(target=b.open_tick, args=([{"slug": "default"}],), daemon=True)
+    with placement._locked(home / placement.RESERVATIONS_REL):
+        tick.start()
+        ran_under_the_held_lock = built.wait(10)
+    tick.join(30)
+    assert ran_under_the_held_lock
+    assert caplog.text.count("held past") == 1 and "renewal before dispatch skipped" in caplog.text   # one row tried
+    assert b.renew_reservations() == {"renewed": 3, "lapsed": 0, "reaped": 0}
+
+
+def test_an_early_renewal_leaves_the_reaping_to_the_ticks_end(home, monkeypatch):
+    b = kgt.GateTickBuilder(SimpleNamespace(), fleet_dir=lambda: home / "fleet", kanban_cfg=lambda: {},
+                            ledger=lambda boards: {}, connect=lambda board=None: kb.connect(board=board))
+    monkeypatch.setattr(b, "build", lambda boards: None)
+    reaps: list = []
+    monkeypatch.setattr(placement, "reap", lambda **kw: reaps.append(kw) or 4)
+    b.open_tick([{"slug": "default"}])
+    assert reaps == []
+    assert b.renew_reservations() == {"renewed": 0, "lapsed": 0, "reaped": 4}
+    assert b.renew_reservations() is None                # neither is due again yet
+
+
 def test_diagnostics_slot_count_reads_the_ledger_with_a_fixed_live_snapshot(home):
     """With placement_live set (pick_rung's snapshot) the slot cap still counts
     the ledger's live rows, so --placement agrees with admit() (Prism

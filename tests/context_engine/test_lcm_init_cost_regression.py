@@ -49,7 +49,7 @@ from typing import cast
 import pytest
 
 from plugins.context_engine.lcm import db_bootstrap
-from plugins.context_engine.lcm.config import LCMConfig
+from plugins.context_engine.lcm.config import INTEGRITY_CHECK_INTERVAL_ENV, LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
 from plugins.context_engine.lcm.lifecycle_state import LifecycleStateStore
 from plugins.context_engine.lcm.storage_security import AEAD_PREFIX
@@ -367,7 +367,7 @@ def test_negative_parity_interval_never_counts_on_startup(tmp_path, monkeypatch)
     _fill(db, 20)
     db_bootstrap.join_background_integrity_scans(timeout=30.0)
     monkeypatch.setenv(db_bootstrap.PARITY_CHECK_INTERVAL_ENV, "-1")
-    monkeypatch.setenv(db_bootstrap.INTEGRITY_CHECK_INTERVAL_ENV, "0")
+    monkeypatch.setenv(INTEGRITY_CHECK_INTERVAL_ENV, "0")
     calls = []
     real = db_bootstrap._fts_count_parity_mismatch
 

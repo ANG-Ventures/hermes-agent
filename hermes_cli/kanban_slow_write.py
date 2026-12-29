@@ -10,6 +10,12 @@ The line also says which board, and where a hold went (t_0413fb9d): ``statements
 ran between them, fetching rows included. After the lock was released, when only this caller waits: ``journal_after_s``,
 the write to the journal file, and ``checkpoint_s``, the WAL checkpoint.
 
+``cpu_s`` is the CPU time this thread got during the hold. Far below ``hold_s``, the thread was waiting, not working:
+for the GIL, which every statement gives up and takes back, for the disk, or for a core.
+
+``longest_statement_ms`` and ``sql`` name the one statement that took longest, out of ``statements_n`` (t_11adcb4c): a
+large ``statements_s`` with a small ``longest_statement_ms`` is many statements, not a slow one.
+
 ``lifted=1``: the thread was lifted out of macOS's Utility tier for this write (``kanban_lock_priority``).
 ``lift_ended_early=1``: the lift ended before the write did, at its CPU limit.
 """
@@ -44,9 +50,11 @@ class TxnClock:
     def __enter__(self) -> None:
         self._begun: Optional[float] = None
         self._released: Optional[float] = None
+        self._cpu = 0.0
         self._spent = {"statements": 0.0, "journal": 0.0, "commit": 0.0}
         self._journal_after = 0.0
         self._gap, self._gap_after, self._last_sql = 0.0, "", "BEGIN"
+        self._statements, self._longest, self._longest_sql = 0, 0.0, ""
         self._lift.start()
         self._asked = time.monotonic()
 
@@ -55,6 +63,7 @@ class TxnClock:
             self.ended()
             return
         self._begun = self._last_end = time.monotonic()
+        self._cpu = -time.thread_time()
         if self._conn is not None:
             self._conn.txn_clock = self
 
@@ -72,13 +81,19 @@ class TxnClock:
         finally:
             self._last_end = time.monotonic()
             self._last_sql = sql or name
-            self._spent[name] += self._last_end - start
+            took = self._last_end - start
+            self._spent[name] += took
+            if name == "statements":
+                self._statements += 1
+                if took > self._longest:
+                    self._longest, self._longest_sql = took, sql
             self._lift.check()
             self._lift.raise_caught()
 
     def released(self) -> None:
         """COMMIT has returned: the write lock is free. What runs on the connection from here is not part of the hold."""
         self._released = time.monotonic()
+        self._cpu += time.thread_time()
         self.detach()
 
     @contextlib.contextmanager
@@ -96,6 +111,8 @@ class TxnClock:
 
     def ended(self) -> None:
         now = time.monotonic()
+        if self._begun and self._released is None:
+            self._cpu += time.thread_time()
         self.detach()
         wait_s = (self._begun or now) - self._asked
         free = self._released or now
@@ -118,9 +135,11 @@ class TxnClock:
         code_s = max(0.0, hold_s - sum(self._spent.values()))
         return (f" board={_board_name(self._conn)} "
                 + " ".join(f"{name}_s={spent:.1f}" for name, spent in self._spent.items())
-                + f" code_s={code_s:.1f} journal_after_s={self._journal_after:.1f}"
+                + f" code_s={code_s:.1f} cpu_s={self._cpu:.2f} journal_after_s={self._journal_after:.1f}"
                 + f" checkpoint_s={max(0.0, after_s - self._journal_after):.1f}"
-                + f" longest_pause_s={self._gap:.1f} after={self._gap_after!r}")
+                + f" longest_pause_s={self._gap:.1f} after={self._gap_after!r}"
+                + f" statements_n={self._statements} longest_statement_ms={self._longest * 1000:.0f}"
+                + f" sql={self._longest_sql!r}")
 
 
 class TimedConnection(sqlite3.Connection):

@@ -198,13 +198,13 @@ def _oneshot_agent_and_session(cli):
     return agent, getattr(agent, "session_id", None) or getattr(cli, "session_id", None)
 
 
-def _invoke_interrupted_session_end(agent, session_id, reason: str, **extra) -> None:
+def _invoke_interrupted_session_end(agent, session_id, reason: str, *, model=None, **extra) -> None:
     """Best-effort ``on_session_end`` hook for a turn cut short (never raises)."""
     with suppress(Exception):
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
         _invoke_hook(
             "on_session_end", session_id=session_id, completed=False, interrupted=True,
-            model=getattr(agent, "model", None), platform=getattr(agent, "platform", None) or "cli",
+            model=model or getattr(agent, "model", None), platform=getattr(agent, "platform", None) or "cli",
             # Without these Blackbox books a killed kanban worker's turn under no card (t_85db6ad8).
             chat_id=getattr(agent, "_chat_id", None) or "", chat_name=getattr(agent, "_chat_name", None) or "",
             reason=reason, **extra,
@@ -220,7 +220,8 @@ def _emit_interrupted_session_end(
     (``signal_15``); blackbox stores it on the turn row so a killed worker's
     turn is distinguishable from a user interrupt.
     """
-    from agent.model_slots import served_slot
+    from agent.dispatch_route import recorded_provider, turn_route
+    from agent.turn_finalizer import published_turn_calls
     from cli import _invoke_interrupted_session_end, _oneshot_agent_and_session
     agent, session_id = _oneshot_agent_and_session(cli)
     if agent is None:
@@ -256,13 +257,17 @@ def _emit_interrupted_session_end(
     try:
         if turn_id and getattr(agent, "_session_end_emitted_turn_id", None) == turn_id:
             return
+        # This row replaces the provisional one, so it names the same route. Copy: the loop may be appending.
+        route = turn_route(agent, list(published_turn_calls(agent, turn_id)))
         _invoke_interrupted_session_end(
             agent, session_id, reason,
             task_id=getattr(agent, "_current_task_id", "") or "",
             turn_id=turn_id,
             api_request_id=getattr(agent, "_current_api_request_id", "") or "",
-            provider=getattr(agent, "provider", None) or "",
-            model_slot=served_slot(agent),
+            model=route["model"],
+            provider=route["provider"],
+            billing_provider=recorded_provider(agent, route),
+            model_slot=route.get("model_slot", ""),
             terminal_error=terminal_error,
         )
     finally:
