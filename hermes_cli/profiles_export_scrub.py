@@ -113,10 +113,7 @@ def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
         admin = open_store_admin(source)
         return not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
 
-    if left_out and copy.is_symlink():  # archived as a link: there is no copy to fold the files into
-        raise ValueError(f"refusing export: {source} is a link and says {len(left_out)} session(s) are in files of "
-                         "their own, which no archive holds; run `hermes sessions fold --all` first")
-    if copy.is_file() and not copy.is_symlink():  # a link is archived as a link: nothing of the store is copied
+    if copy.is_file() and not copy.is_symlink():  # a link is archived as a link, with the files its store names
         if left_out:
             for side in ("", "-wal", "-shm", "-journal"):
                 copy.with_name(copy.name + side).unlink(missing_ok=True)

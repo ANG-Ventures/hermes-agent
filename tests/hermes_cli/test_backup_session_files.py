@@ -21,6 +21,7 @@ import persistence_assembly
 from hermes_cli import backup_restore, profile_transfer, profiles, profiles_export_scrub
 from hermes_cli.backup import _write_full_zip_backup, create_quick_snapshot, restore_quick_snapshot, run_backup
 from hermes_constants import get_default_hermes_root
+from persistence.core.errors import PersistenceError
 from persistence.sqlite.admin import session_file
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.persistence_sqlite.conftest import profile_home, session_files_lab  # noqa: F401 -- autouse here too
@@ -235,7 +236,8 @@ def test_a_full_backup_that_cannot_make_state_db_whole_is_incomplete_without_it_
     complete, archive = _backup(root, tmp_path)
     said = capsys.readouterr().out
     assert complete is False and "state.db" not in archive.namelist() and "config.yaml" in archive.namelist()
-    assert _rel(root) not in archive.namelist()  # a registry that cannot be read is not one that names none
+    # The copy of a state.db whose registry cannot be read is refused; the file it may name is then in the archive.
+    assert (_rel(root) in archive.namelist()) is (fault == "registry cannot be read")
     assert "Backup incomplete" in said and "NOT captured" in said and ("session 'one'" in said) is (fault == "not at its place")
 
 
@@ -345,14 +347,45 @@ def test_an_export_whose_raw_copy_of_state_db_lacks_the_commit_that_names_a_file
     assert texts == (ALL, []) and not [name for name in names if "/sessions/" in name and ".db" in name]
 
 
-def test_an_export_of_a_linked_state_db_that_names_a_session_file_is_refused(home, tmp_path):
-    """Prism 9fc2cbd6d12b: the link was archived, the file it names was left out, and nothing was folded."""
+def _linked(home) -> None:
+    """``state.db`` as a link to the store: a full backup and an export archive no copy of the store through it."""
     _heated(home, "in the file")
     (home / "state.db").rename(home / "chat-store.db")
     (home / "state.db").symlink_to("chat-store.db")
-    with pytest.raises(ValueError, match="refusing export"):
-        profiles.export_profile("snapshots", str(tmp_path / "refused"))
-    assert not list(tmp_path.glob("refused*"))
+
+
+def test_an_export_of_a_linked_state_db_carries_the_session_file_it_names(home, tmp_path):
+    """Prism 9fc2cbd6d12b: the link was archived, the file it names was left out, and nothing was folded."""
+    _linked(home)
+    with tarfile.open(profiles.export_profile("snapshots", str(tmp_path / "export"))) as archive:
+        archive.extract(f"snapshots/{_rel(home)}", tmp_path / "carried", filter="data")
+    assert _file_texts(tmp_path / "carried" / "snapshots") == ALL
+
+
+def test_a_full_backup_of_a_linked_state_db_carries_the_session_file_it_names(root, tmp_path):
+    """Prism 80d357ccadec: a full backup archives no link, so no copy of ``state.db`` was there to fold the file
+    into, and the file was left out: its turns were in no copy at all."""
+    _linked(root)
+    _complete, archive = _backup(root, tmp_path)
+    assert "state.db" not in archive.namelist()
+    archive.extract(_rel(root), tmp_path / "carried")
+    assert _file_texts(tmp_path / "carried") == ALL
+
+
+def test_a_registry_read_that_fails_does_not_leave_out_a_session_file_state_db_does_not_name(home, tmp_path, monkeypatch):
+    """Prism 5f3de87ebc82: a failed read of the home's registry counted as "state.db names it", the copy of
+    ``state.db`` named none and was kept, and the pack held neither copy of the file's turns."""
+    _left_unnamed(home)
+    door_of = backup_restore._session_door
+
+    def failing(home_dir):
+        door = door_of(home_dir)
+        return SimpleNamespace(session_file_record=door.session_file_record,
+                               sessions_in_files=lambda: (_ for _ in ()).throw(PersistenceError("busy")))
+
+    monkeypatch.setattr(backup_restore, "_session_door", failing)
+    profile_transfer.stage_profile("snapshots", tmp_path / "staged")
+    assert _file_texts(tmp_path / "staged") == ["before the heat", "only in the file"]
 
 
 # ── a home with no session file: nothing but the read of the copy ──
