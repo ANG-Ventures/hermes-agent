@@ -1,5 +1,5 @@
-"""A live session's settled results are compacted once they pass the retry horizon, as retirement compacts a deleted
-session's: an exact retry inside the horizon replays the stored result unchanged, one after it still gets the reply,
+"""A live session's settled results are compacted once they pass the retry
+horizon: an exact retry inside the horizon replays the stored result unchanged, one after it still gets the reply,
 and an admission that is not settled is never touched (#158976)."""
 import json
 import threading

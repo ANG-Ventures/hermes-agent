@@ -433,8 +433,12 @@ class SessionMaintenance(Protocol):
         """Fork: end the open ``cron`` rows whose id starts with ``cron_<job_id>_`` and whose ``started_at`` is in ``[started_since, started_before)`` (epoch; ``started_before=None`` is open-ended), with ``end_reason``, and return their ids. For a cron attempt whose owner died before it could end its session. A row under a live turn lease or compression lock is spared; a row that already ended keeps its reason; an ended row stays resumable."""
         ...
 
+    def expire_retired_receipts(self) -> int:
+        """Reclaim what deleted sessions left, in one write and without deleting any session: retry receipts retired more than ``RETRY_HORIZON_S`` ago (``prune_sessions`` ends with the same pass), and at once any chat text (a stored result, a goal, loop or heartbeat) an earlier release's delete kept. Returns the rows of such text dropped."""
+        ...
+
     def compact_settled_results(self) -> int:
-        """Compact one bounded batch of the stored results of live sessions' admissions settled more than ``RETRY_HORIZON_S`` ago, as session retirement compacts a deleted session's, in one write: the final response, outcome flags and usage stay, the turn's transcript copies go. A result ages from the first call after its settlement and an admission that is not settled is never touched. Returns the number compacted; 0 without a write when nothing is due."""
+        """Compact one bounded batch of the stored results of live sessions' admissions settled more than ``RETRY_HORIZON_S`` ago, in one write: the final response, outcome flags and usage stay, the turn's transcript copies go. A result ages from the first call after its settlement and an admission that is not settled is never touched. Returns the number compacted; 0 without a write when nothing is due."""
         ...
 
     def auto_archive_lineage(self, session_id: SessionId) -> bool:

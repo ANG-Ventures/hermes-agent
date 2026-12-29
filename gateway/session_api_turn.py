@@ -467,6 +467,9 @@ def _settled_api_result(authority, admission_id):
         if current.outcome == 'steered':
             # Delivered into the running turn (``if_busy: steer``): that turn's run carries the answer.
             return {'final_response': '', 'completed': True, 'steered': True}, {}
+        if store.runtime.retired_session(current.target_session_id):
+            # The delete took the answer; the key stays spent, so the turn never runs again.
+            raise AuthorityRefusal('session_deleted')
         raise AuthorityRefusal('unknown_execution')
     return saved['result'], saved['usage']
 

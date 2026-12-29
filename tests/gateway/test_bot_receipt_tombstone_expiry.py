@@ -131,7 +131,7 @@ def test_the_runtime_api_starts_after_a_deleted_bot_chat_expired(tmp_path, monke
         db.close()
 
 
-@pytest.mark.parametrize("days_ago, expected, text", [(6, 200, "answer"), (8, 409, "admission_conflict")])
+@pytest.mark.parametrize("days_ago, expected, text", [(6, 409, "session_deleted"), (8, 409, "admission_conflict")])
 @pytest.mark.asyncio
 async def test_a_responses_key_of_a_deleted_session_never_reruns_and_never_503s(
         api, owner, days_ago, expected, text):

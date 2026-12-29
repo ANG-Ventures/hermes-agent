@@ -474,8 +474,12 @@ class InMemoryMaintenance:
         rows.sort(key=lambda row: row["started_at"])
         return tuple(SessionId(row["session_id"]) for row in rows)
 
+    def expire_retired_receipts(self) -> int:
+        """Reference limit: tombstones never age out here, and its deletes leave no chat text to drop."""
+        return 0
+
     def compact_settled_results(self) -> int:
-        """Reference limit: stored results are kept whole (session retirement does not compact them here either)."""
+        """Reference limit: a live session's stored results are kept whole."""
         return 0
 
     def auto_archive_lineage(self, session_id: SessionId) -> bool:

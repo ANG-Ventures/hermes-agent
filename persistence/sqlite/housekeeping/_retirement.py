@@ -1,10 +1,13 @@
-"""The reclaim of aged-out deletion tombstones the prune runs inside its deleting transaction, a module function on the
-open connection. The deletion fence itself is the conversation store's (``conversation._store.retirement``)."""
+"""The reclaim of aged-out deletion tombstones, a module function on the open connection: the prune runs it after its
+deletes, and ``expire_retired_receipts`` runs it alone, so it does not depend on ``sessions.auto_prune``.
+The deletion fence itself is the conversation store's (``conversation._store.retirement``)."""
 
 from __future__ import annotations
 
 import json
 import time
+
+from persistence.conversation.sessions import SESSION_TEXT_PREFIXES
 
 from ..conversation._store.retirement import RETIRED_PREFIX
 from ..conversation._store.terminal import ADMISSION_PREFIX, RESULT_PREFIX, WORKER_PREFIX, identity_key, steer_evidence_key
@@ -15,15 +18,18 @@ __all__ = ["prune_retired_tombstones"]
 
 def prune_retired_tombstones(conn, older_than=RETRY_HORIZON_S):
     """Reclaim deletion tombstones retired more than *older_than* seconds ago: the terminal admission
-    with its identity pointer and compacted result, terminal workers and a sweep's (``expires``)
+    with its identity pointer, terminal workers and a sweep's (``expires``)
     retired-session marker or shared routing fence. An admission's interrupted-steer evidence goes with its tombstone. A user delete's marker is the deletion fence itself and is never
     reclaimed: it holds only ``retired_at``, and without it a deleted id could be recreated,
     re-admitted or reissued as a Bot Chat generation.
-    Tombstones written before ``retired_at`` existed are stamped now and age from this pass."""
+    Tombstones written before ``retired_at`` existed are stamped now and age from this pass.
+    The chat text an earlier release's delete left behind goes at once, whatever its age. Returns
+    how many rows of it went."""
     from ..gateway.turn_facts import prune as prune_turn_facts
 
     prefixes = (ADMISSION_PREFIX, WORKER_PREFIX)
     now = time.time()
+    left_behind = _drop_left_behind_text(conn)
     for prefix in prefixes:
         conn.execute("UPDATE state_meta SET value=json_set(value, '$.retired_at', ?) WHERE key GLOB ? "
                      "AND json_valid(value) AND json_extract(value, '$.retired_at') IS NULL", (now, prefix + '*'))
@@ -31,10 +37,26 @@ def prune_retired_tombstones(conn, older_than=RETRY_HORIZON_S):
     for key, raw in conn.execute(f'SELECT key,value FROM state_meta WHERE key GLOB ? AND {_EXPIRED}',
                                  (ADMISSION_PREFIX + '*', cutoff)).fetchall():
         row = json.loads(raw)
-        conn.execute('DELETE FROM state_meta WHERE key IN (?,?,?,?)', (key, RESULT_PREFIX + row['admission_id'],
+        conn.execute('DELETE FROM state_meta WHERE key IN (?,?,?)', (key,
                      identity_key(row['principal_id'], row['target_session_id'], row['request_id']),
                      steer_evidence_key(row['admission_id'])))
     conn.execute(f'DELETE FROM state_meta WHERE key GLOB ? AND {_EXPIRED}', (WORKER_PREFIX + '*', cutoff))
     for prefix in (RETIRED_PREFIX, ROUTE_FENCE_PREFIX):
         _reclaim_expired(conn, prefix, cutoff)
     prune_turn_facts(conn, cutoff)
+    return left_behind
+
+
+def _drop_left_behind_text(conn):
+    """Drop the stored results of retired admissions, and the goal, loop and heartbeat of each retired session with no
+    row (an id recreated beside its marker keeps its own). Deletes used to keep these; returns the rows dropped."""
+    dropped = conn.execute(
+        "DELETE FROM state_meta WHERE key IN (SELECT ? || substr(t.key, ?) FROM state_meta t WHERE t.key GLOB ?)",
+        (RESULT_PREFIX, len(ADMISSION_PREFIX) + 1, ADMISSION_PREFIX + '*')).rowcount
+    start = len(RETIRED_PREFIX) + 1
+    for prefix in SESSION_TEXT_PREFIXES:
+        dropped += conn.execute(
+            "DELETE FROM state_meta WHERE key IN (SELECT ? || substr(r.key, ?) FROM state_meta r WHERE r.key GLOB ? "
+            "AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = substr(r.key, ?)))",
+            (prefix, start, RETIRED_PREFIX + '*', start)).rowcount
+    return dropped
