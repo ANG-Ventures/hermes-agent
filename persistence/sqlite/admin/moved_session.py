@@ -114,8 +114,6 @@ _ROW_OWN = frozenset({
 _GROWS = ("_tokens", "_count", "_usd", "_unknown", "_at", "_revision", "_generation", "_streak")
 _USAGE_KEY = ("model", "billing_provider", "billing_base_url", "billing_mode", "task")
 _READ_AHEAD = 500
-#: How often the last look is taken again because a writer here changed a compared session during it.
-_LAST_LOOKS = 3
 
 
 @contextmanager
@@ -385,22 +383,21 @@ def land(  # health: allow CC -- one loop: read ahead, check, write, let others 
 def missing(target: Any, source: Any, *, copies: Collection[str], only: Optional[Collection[str]],
             then: Optional[Callable[[], None]] = None, deadline: Optional[float] = None) -> dict[str, str]:
     """See ``ProfileRepairAdmin.moved_sessions_missing``."""
-    for _ in range(_LAST_LOOKS):
-        out, seen = _compare(target, source, copies=copies, only=only)
-        if out or then is None:
-            return out
+    out, seen = _compare(target, source, copies=copies, only=only)
+    if out or then is None:
+        return out
 
-        def _fenced(conn) -> bool:
-            """Under this store's write lock, where no writer can come between the check and what *then* does."""
-            if not all(_stamp(conn, payload["session"]["id"]) == stamp and _plan(conn, payload) == ({}, [], "")
-                       for stamp, payload in seen):
-                return False
-            then()
-            return True
-        with target._writer("moved_sessions_missing") as holder:
-            if holder._execute_write(_fenced, None if deadline is None else max(deadline - time.monotonic(), 1.0)):
-                return {}
-    raise TransientStoreError("the sessions to compare kept changing in this store", reason="busy")
+    def _fenced(conn) -> bool:
+        """Under this store's write lock, where no writer can come between the check and what *then* does."""
+        if not all(_stamp(conn, payload["session"]["id"]) == stamp and _plan(conn, payload) == ({}, [], "")
+                   for stamp, payload in seen):
+            return False
+        then()
+        return True
+    with target._writer("moved_sessions_missing") as holder:
+        if holder._execute_write(_fenced, None if deadline is None else max(deadline - time.monotonic(), 1.0)):
+            return {}
+    raise TransientStoreError("a compared session changed in this store during the comparison", reason="busy")
 
 
 def _compare(target: Any, source: Any, *, copies: Collection[str], only: Optional[Collection[str]],

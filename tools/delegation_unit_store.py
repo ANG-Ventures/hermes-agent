@@ -14,7 +14,9 @@ remembered between passes (``_importing``); after a restart it is found again by
 the home store, after the last write, in one read snapshot of each. It is then renamed once more
 (``<attempt>.<n>.done``); that name means "delete, unread". That rename is made under the home store's write lock,
 after a check there that no compared session changed since the snapshot: a home writer that deletes a landed session
-during the last look gets it imported again instead of leaving no copy.
+during the last look gets it imported again instead of leaving no copy. Every rename of an attempt's directory is made
+under one lock and only of the directory the importer began with (``_Rename``): a store opened later for the same
+attempt, which another importer moved to the same name meanwhile, is not the one that was compared and stays.
 
 All of this only while the profile says ``own``. With ``home`` the gateway neither imports, marks nor pages a store that
 is still there, and holds no result back; it says once per start how many there are, and an operator imports them.
@@ -28,6 +30,7 @@ mark, like any call from before the marks.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -38,7 +41,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from hermes_constants import get_default_hermes_root, mkdir_under_hermes_home
 from persistence import ProfileScope
@@ -280,7 +283,8 @@ def unit_stores(home: Path) -> dict[str, str]:
 
 def set_aside(directory: Path) -> Path:
     """Give up on a store: its files are kept under a name that nothing reads. ``FileNotFoundError``: it is gone."""
-    kept = (_present(directory) or directory).rename(f"{directory}.{time.time_ns()}{SET_ASIDE}")
+    with _renaming(directory):
+        kept = (_present(directory) or directory).rename(f"{directory}.{time.time_ns()}{SET_ASIDE}")
     _resolve_left(directory, f"The transcripts of background unit {directory.name} were set aside in {kept}.")
     return kept
 
@@ -415,8 +419,12 @@ def import_unit_store(home: Path, directory: Path, *, deadline: Optional[float] 
             why = ""
         except _CannotLand as exc:
             why = str(exc)
+        finally:
+            if landed:
+                moved.release()
         if not why and not landed:
             moved.to(f"{directory}.closing")
+            moved.release()
         if isinstance(moved.failed, FileNotFoundError):
             continue  # another importer (the gateway, the operator's verb) took it from here
         if moved.failed is not None:
@@ -446,18 +454,59 @@ class _CannotLand(Exception):
     """Why a unit's store cannot be imported, whatever the state of the home store."""
 
 
+@contextlib.contextmanager
+def _renaming(directory: Path) -> Iterator[None]:
+    """Alone, among the processes and threads that rename the directory of any attempt of this home: between one's
+    look at what a name holds and its rename, no other puts another directory under that name."""
+    with open(f"{directory.parent}.lock", "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt  # health: allow PLC0415 -- Windows only
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl  # health: allow PLC0415 -- not on Windows
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield  # closing the file gives the lock back
+
+
 @dataclass
 class _Rename:
-    """One rename of the unit's directory, which the last look runs under the home store's write lock."""
+    """One rename of the unit's directory as it was when this was made, which the last look runs under the home store's
+    write lock. Whatever else has that name by then (a store opened again for the attempt, after another importer
+    finished this one) was not compared and is not renamed: ``failed`` then says the directory is gone."""
 
     path: Path
     failed: Optional[OSError] = None
+    _held: Optional[int] = field(default=None, init=False)  # open, so that the directory's number names no later one
+    _was: Optional[tuple] = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        with contextlib.suppress(OSError):  # Windows opens no directory: there the time it was made tells them apart
+            self._held = os.open(self.path, os.O_RDONLY)
+        self._was = self._now()
+
+    def _now(self) -> Optional[tuple]:
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino) if os.name != "nt" else (st.st_dev, st.st_ino, st.st_ctime_ns)
 
     def to(self, name: str) -> None:
         try:
-            self.path.rename(name)
+            with _renaming(self.path):
+                if self._was is None or self._now() != self._was:
+                    raise FileNotFoundError(f"{self.path} is not the directory this import began with")
+                self.path.rename(name)
         except OSError as exc:
             self.failed = exc
+
+    def release(self) -> None:
+        if self._held is not None:
+            os.close(self._held)
+            self._held = None
 
 
 def _land(scope: ProfileScope, path: Path, deadline: Optional[float], done: Callable[[], None]) -> bool:

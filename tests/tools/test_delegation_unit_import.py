@@ -439,8 +439,25 @@ def test_a_session_deleted_at_home_during_the_last_look_is_imported_again(home, 
                 conn.execute("DELETE FROM messages WHERE session_id = 'grandchild'")
                 deleted.append(conn.execute("DELETE FROM sessions WHERE id = 'grandchild'").rowcount)
     monkeypatch.setattr(moved_session, "_snapshot", _then_deleted)
-    assert (_drain(home), deleted) == ([unit.did], [1])
-    assert (_landed(home), _store(home, unit.attempt)) == (_LANDED, None)
+    assert (_drain(home), deleted, _store(home, unit.attempt).suffix) == ([], [1], ".closing")
+    assert (_drain(home), _landed(home), _store(home, unit.attempt)) == ([unit.did], _LANDED, None)
+
+
+def test_a_store_opened_again_for_the_attempt_is_not_deleted_for_the_one_that_was_compared(home, unit, monkeypatch, tmp_path):
+    """While this importer waited for the home store's write lock, another finished the store it had compared and moved
+    a store the unit opened since to the same name (Prism 8ffe98762ab4)."""
+    own, land, later = unit_store_dir(home, unit.attempt), dus._land, tmp_path / "later"
+
+    def _overtaken(scope, path, deadline, done):
+        monkeypatch.setattr(dus, "_land", land)
+        with open_unit_store(unit.attempt, "parent-1") as again:
+            again.sessions.create(NewSession(session_id="late", source="subagent", parent_session_id="parent-1"))
+            again.messages.append_batch("late", [NewMessage(role="user", content=f"late {n}") for n in range(3)])
+        own.rename(later)  # out of the way of the pass, which finds a store by its name
+        return land(scope, path, deadline, lambda: (path.rename(f"{own}.1.done"), later.rename(path), done()))
+    monkeypatch.setattr(dus, "_land", _overtaken)
+    assert (_drain(home), _landed(home)) == ([unit.did], [*_LANDED, ("late", "parent-1", 3)])
+    assert list(own.parent.iterdir()) == []
 
 
 def test_a_home_store_that_keeps_changing_during_the_last_look_keeps_the_units_store(home, unit, monkeypatch):
@@ -457,11 +474,11 @@ def test_a_home_store_that_keeps_changing_during_the_last_look_keeps_the_units_s
                 db.messages.append_batch("grandchild", [NewMessage(role="user", content="a turn here")])
             turns.append(1)
     monkeypatch.setattr(moved_session, "_snapshot", _then_written)
-    assert _drain(home) == [] and len(turns) == moved_session._LAST_LOOKS
+    assert _drain(home) == [] and len(turns) == 1
     assert _store(home, unit.attempt).suffix == ".closing" and not dus.left_note(unit_store_dir(home, unit.attempt)).exists()
     turns = None
     assert (_drain(home), _store(home, unit.attempt)) == ([unit.did], None)
-    assert len(_query(home / "state.db", "SELECT 1 FROM messages WHERE session_id = 'grandchild'")) == 3 + moved_session._LAST_LOOKS
+    assert len(_query(home / "state.db", "SELECT 1 FROM messages WHERE session_id = 'grandchild'")) == 4
 
 
 def test_the_record_of_long_lock_holds_beside_a_store_does_not_keep_it(home, unit):
