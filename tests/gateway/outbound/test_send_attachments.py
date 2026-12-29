@@ -49,7 +49,7 @@ def test_a_relative_tag_becomes_a_deliverable_absolute_one(folder, tag, name):
 @pytest.mark.parametrize("tag", ["MEDIA:https://example.com/a.png", "MEDIA:/nowhere/run.log", "MEDIA:gone.pdf",
                                  "MEDIA:my gone file.pdf", 'MEDIA: "my gone file.pdf"',
                                  "MEDIA: https://example.com is down", "MEDIA: my gone file.pdf", "MEDIA: gone.pdf for details",
-                                 "MEDIA: my folder/gone file", r"MEDIA:.\gone file", r"MEDIA: ..\out\gone.log", "MEDIA: /mnt/media 92% full", "MEDIA: gone.pdfMEDIA:second.pdf", "MEDIA: https://example.com/download", 'MEDIA: "https://example.com/download"'])
+                                 "MEDIA: my folder/gone file", r"MEDIA:.\gone file", r"MEDIA: ..\out\gone.log", "MEDIA: /mnt/media 92% full", "MEDIA: https://example.com/download", 'MEDIA: "https://example.com/download"'])
 def test_a_tag_left_in_the_text_is_reported(tag):
     assert len(unsent_media_tags(f"see {tag}")) == 1
 
@@ -127,6 +127,29 @@ def test_a_line_tag_attaches_the_exact_name_not_a_shorter_namesake(folder, monke
     assert result["success"] is True
     assert [sent for sent, _ in send.await_args.kwargs["media_files"]] == [str((folder / files[0]).resolve())]
     assert send.await_args.args[3].strip() == caption.strip()
+
+
+@pytest.mark.parametrize("start", ["", "Reports "])
+@pytest.mark.parametrize("gap", [" ", " {folder}/"])
+@pytest.mark.parametrize("files, tags, sent", [
+    (["quarterly"], "MEDIA:quarterly report.pdfMEDIA:second.pdf", None),
+    (["quarterly", "second.pdf"], "MEDIA:quarterly report.pdfMEDIA:second.pdf", None),
+    (["quarterly report.pdf"], "MEDIA:quarterly report.pdfMEDIA:second.pdf", None),
+    (["run.log"], "MEDIA:run.logMEDIA:second.pdf", None),
+    (["quarterly", "quarterly report.pdf", "second.pdf"], "MEDIA:quarterly report.pdfMEDIA:second.pdf",
+     ["quarterly report.pdf", "second.pdf"]),
+])
+def test_glued_tags_attach_every_file_or_nothing(folder, monkeypatch, start, gap, files, tags, sent):
+    for name in files:
+        (folder / name).write_bytes(b"x")
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", start + tags.replace(":", ":" + gap.format(folder=folder), 1), require_media=True)
+    if sent is None:
+        send.assert_not_awaited()
+        assert "Nothing was sent" in result["error"]
+    else:
+        assert [path for path, _ in send.await_args.kwargs["media_files"]] == [str((folder / name).resolve()) for name in sent]
+        assert send.await_args.args[3].strip() == start.strip()
 
 
 def _tool_send(target, message, *, send_result=None, **args):
