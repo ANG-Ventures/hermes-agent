@@ -968,3 +968,18 @@ async def test_a_last_attempt_that_waited_and_was_then_refused_is_spent(rig, pas
     wire.locked["X"].set()
     await rig.state("X1", "failed")
     assert attempts("X1") == 3
+
+
+@pytest.mark.asyncio
+async def test_a_held_last_attempt_is_given_back_once_when_the_gateway_stops(rig, pass_time):
+    from gateway.obligation_resend import close_resends
+    telling(rig).locked["X"] = asyncio.Event()
+    failed("X1", "X")
+    set_attempts("X1", 2)
+    rig.sweep()
+    await rig.state("X1", "attempting")
+    await rig.quiet()
+    await pass_time(DEADLINE + 1)
+    assert attempts("X1") == 2
+    await close_resends(rig.runner)
+    assert (states()["X1"], attempts("X1")) == ("failed", 2)
