@@ -577,15 +577,15 @@ _STAGING_MARK = ".hermes-staging"
 def mark_staging(folder: Path) -> None:
     """Write into a staging folder this code made the marker that says so: the folder's own name. A folder that
     a kill left is known by it, never by its name alone."""
-    (folder / _STAGING_MARK).write_text(folder.name, encoding="utf-8")
+    (folder / _STAGING_MARK).write_bytes(os.fsencode(folder.name))
 
 
 def _left_by_a_killed_run(home: Path) -> list[Path]:
     """The staging folders in ``home`` that hold the marker of the run that made them."""
     left = []
     for folder in home.glob(f"{_WHOLE_PREFIX}*"):
-        with suppress(OSError, ValueError):
-            if not folder.is_symlink() and (folder / _STAGING_MARK).read_text(encoding="utf-8") == folder.name:
+        with suppress(OSError):
+            if not folder.is_symlink() and (folder / _STAGING_MARK).read_bytes() == os.fsencode(folder.name):
                 left.append(folder)
     return left
 
