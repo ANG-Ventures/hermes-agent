@@ -59,7 +59,7 @@ def decision(task_id: str, kind: str, subject: str, *, conn: sqlite3.Connection 
     return rows[0] if rows and rows[0].value != "reopened" else None
 
 
-_SEND_BACK = re.compile(r"^ {0,3}changes requested \([^)\n]*\):[ \t]*")
+_SEND_BACK = re.compile(r"^ {0,3}changes requested \(")
 _OVERRIDE = re.compile(r"OPERATOR (?:CUT RULING|OVERRIDE)\b(?!\s*:\s*(?i:round cap))")
 _WAIVER = re.compile(r"(?:fixes-main-red|ungraded-run|never-run-list-add):\s*(\S+)")
 _DISCORD = re.compile(r"\b(?:discord(?:\.com/channels/\d+/\d+/|\s+(?:msg|message(?: id)?)?)|msg)[: #]*(\d{17,20})\b", re.I)
@@ -72,6 +72,22 @@ class Comment:
     run_id: int | None
     grant_id: str | None
     lines: list[tuple[str, str, str, str]]
+
+
+def _unwrap(line: str) -> str:
+    # Operator reasons may contain parentheses, even a nested "):". Stop at the outer delimiter.
+    if start := _SEND_BACK.match(line):
+        depth = 1
+        for i in range(start.end(), len(line)):
+            if line[i] == "(":
+                depth += 1
+            elif line[i] == ")":
+                depth -= 1
+                if not depth:
+                    if line.startswith("):", i):
+                        return line[i + 2:].lstrip(" \t")
+                    break
+    return line
 
 
 def _parse(line: str) -> tuple[str, str, str] | None:
@@ -99,11 +115,11 @@ def read_comment(author: str, body: str, *, run_id: int | None, grant_id: str | 
         lines = body.splitlines()
         # The send-back wrapper precedes the whole body. Never rewrite a fence inside quoted code.
         if lines:
-            lines[0] = _SEND_BACK.sub("", lines[0])
-        prose = rec._prose(lines)
+            lines[0] = _unwrap(lines[0])
+        prose = rec._prose(lines, markdown_indent=True)
         found = []
         for i, raw in enumerate(lines):
-            line = raw if i == 0 else _SEND_BACK.sub("", raw)
+            line = raw if i == 0 else _unwrap(raw)
             if i in prose and (parsed := _parse(line.strip())):
                 found.append((*parsed, line.strip()))
         if not found:

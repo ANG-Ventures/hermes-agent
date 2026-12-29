@@ -42,6 +42,20 @@ def test_only_prose_at_line_start(conn):
     assert rows(conn) == [("round_cap", "card", "lifted", "machine", None)] * 2
 
 
+@pytest.mark.parametrize("body, count", [
+    (f"```text\nexample\n  ```\n{CAP}", 1),
+    (f"   ~~~~\n  ~~~\n{CAP}\n ~~~~~\n{CAP}", 1),
+    (f"changes requested (operator send-back, apollo: retry (CI)): ```text\n{CAP}\n```", 0),
+    (f"changes requested (operator send-back, apollo: retry (CI)): {CAP}", 1),
+    (f"changes requested (operator send-back, apollo: retry (CI): now): ```text\n{CAP}\n```", 0),
+    (f"changes requested (review): example (quoted): {CAP}", 0),
+])
+def test_send_back_and_fence_boundaries(conn, body, count):
+    tid = kb.create_task(conn, title="fence boundaries")
+    kb.add_comment(conn, tid, "bot", body)
+    assert rows(conn) == [("round_cap", "card", "lifted", "machine", None)] * count
+
+
 def test_ruling_waivers_and_proof(conn):
     tid = kb.create_task(conn, title="question")
     assert kb.claim_task(conn, tid)
