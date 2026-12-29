@@ -62,10 +62,10 @@ def _delete(home, store, session_id, tmp_path) -> None:
 # ── F: a deleted session leaves no transcript in a session file ──
 
 
-def test_a_session_deleted_after_its_fold_leaves_no_transcript_in_its_shard(real, tmp_path):
+def test_a_session_deleted_after_its_fold_leaves_no_transcript_in_its_shard_and_nothing_deletes_it(real, tmp_path):
     """Prism bd1f7ff8ce7e: heat, fold, delete reported the session deleted and left ``sessions/<shard>/<id>.db``
-    readable for good: nothing called the sweep. The delete moves the file to the trash, and the automatic
-    maintenance pass, the sweep's one caller, deletes it a day later."""
+    readable for good: nothing called the sweep. The delete moves the file to the trash. No maintenance pass
+    deletes it from there (operator ruling S1), and the purge keeps it: nothing else holds its messages."""
     home, store, door = real
     door.heat_session("one")
     door.fold_session("one")
@@ -75,7 +75,8 @@ def test_a_session_deleted_after_its_fold_leaves_no_transcript_in_its_shard(real
     for entry in (home / "sessions" / ".trash").iterdir():
         os.utime(entry, (time.time() - 2 * session_file.TRASH_KEEP_S,) * 2)
     run_auto_prune_and_vacuum(store, None, store_home=home, media_root=str(tmp_path), retention_days=10 ** 6)
-    assert _trash(home) == []
+    assert _trash(home) == ["one"]
+    assert [entry["deleted"] for entry in door.purge_session_files()] == [False] and _trash(home) == ["one"]
 
 
 def test_a_session_deleted_while_it_is_in_its_file_gives_the_file_up_first(real, tmp_path):
@@ -258,7 +259,8 @@ def test_a_sweep_goes_on_past_a_file_it_cannot_move(real, monkeypatch):
     done = door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_GRACE_S)
     assert done == {"trashed": 1, "deleted": 0, "kept": 0} and _shards(home) == [first.name]
     done = door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)
-    assert done == {"trashed": 0, "deleted": 1, "kept": 0} and _trash(home) == []
+    assert done == {"trashed": 0, "deleted": 0, "kept": 0} and len(_trash(home)) == 1
+    assert [entry["deleted"] for entry in door.purge_session_files()] == [True] and _trash(home) == []
 
 
 # ── G: a cross-profile move does not take the stale rows of a session in a file ──

@@ -494,7 +494,7 @@ def test_a_file_cut_to_half_is_refused_kept_in_the_trash_and_the_session_keeps_t
     assert _files(scope_a) == ["two.db"] and _registry(scope_a, "one") == (None, None)
     assert admin.fold_session("two").status == "folded" and _digests(scope_a) == before
     admin.sweep_session_files(now=time.time() + 10 * session_file.TRASH_KEEP_S)
-    assert [entry.name for entry in (_home(scope_a) / "sessions" / ".trash").iterdir()] == kept  # never deleted
+    assert kept[0] in [entry.name for entry in (_home(scope_a) / "sessions" / ".trash").iterdir()]  # never deleted
 
 
 def test_a_file_that_is_not_a_database_is_damaged(backend, scope_a):
@@ -746,7 +746,7 @@ def test_the_test_home_is_on_a_local_file_system(tmp_path):
 # ── sweep ──
 
 
-def test_sweep_trashes_a_folded_file_after_ten_minutes_an_unnamed_one_after_a_day_and_empties_old_trash(backend, scope_a):
+def test_sweep_trashes_a_folded_file_after_ten_minutes_an_unnamed_one_after_a_day_and_deletes_nothing(backend, scope_a):
     admin = _seeded(backend, scope_a, "kept", "folded")
     admin.heat_session("kept")
     admin.heat_session("folded")
@@ -762,7 +762,9 @@ def test_sweep_trashes_a_folded_file_after_ten_minutes_an_unnamed_one_after_a_da
     trash = _home(scope_a) / "sessions" / ".trash"
     assert {entry.name.split(".")[0] for entry in trash.iterdir()} == {"folded", "junk"}
     # A day on: the unnamed file goes to the trash, and what the trash holds by then has been there a day.
-    assert admin.sweep_session_files(now=now + session_file.TRASH_KEEP_S + 60) == {"trashed": 1, "deleted": 2, "kept": 0}  # the folded file and the unnamed one
-    # What cannot be read as a session's file is kept as *.damaged: no sweep deletes it.
+    assert admin.sweep_session_files(now=now + session_file.TRASH_KEEP_S + 60) == {"trashed": 1, "deleted": 0, "kept": 0}  # the unnamed one
+    assert {entry.name.split(".")[0] for entry in trash.iterdir()} == {"folded", "junk", "stray"}  # no sweep deletes
+    # The purge deletes what state.db holds whole and what holds nothing; what cannot be read as a session's file stays.
+    assert sorted(Path(entry["path"]).name.split(".")[0] for entry in admin.purge_session_files() if entry["deleted"]) == ["folded", "stray"]
     assert [entry.name.split(".")[0] + entry.suffix for entry in trash.iterdir()] == ["junk.damaged"]
     assert _files(scope_a) == ["kept.db"] and _registry(scope_a, "kept")[0] == "file"

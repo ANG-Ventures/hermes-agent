@@ -840,18 +840,14 @@ def _write_zip_file(zf: zipfile.ZipFile, path: Path, arcname: str) -> None:
 def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, out_path: Path,
                          on_db_failure=lambda _rel: None, unit: Optional[ZipSessionUnit] = None) -> Optional[int]:
     """Add a WAL-safe snapshot of *abs_path* to *zf*; return its byte size, or None when there is none to add.
-
-    Staged beside the output zip: /tmp may be a small tmpfs that cannot hold large databases. ``unit`` is told the
-    copy while it is staged.
-    """
+    Staged beside the output zip: /tmp may be a small tmpfs that cannot hold large databases. ``unit`` is told the copy while it is staged."""
     with staged_backup_file(out_path.parent, "snapshot.db") as tmp_db:
         warn_legacy_backup_file(abs_path)
         if not _snapshot_db(abs_path, tmp_db):
             on_db_failure(rel_path)
             if not tmp_db.exists():
                 return None
-        if unit is not None:
-            unit.copied(rel_path.as_posix(), tmp_db)
+        if unit is not None: unit.copied(rel_path.as_posix(), tmp_db)
         _write_zip_file(zf, tmp_db, str(rel_path))
         return tmp_db.stat().st_size
 
@@ -1164,7 +1160,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
             zf, files_to_add, out_path, on_progress=_progress, track_bytes=True,
             on_db_failure=lambda rel: errors.append(f"{rel}: SQLite safe copy failed"),
             on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"),
-            on_vanished=lambda rel: vanished.append(str(rel)), unit=(unit := ZipSessionUnit()))
+            on_vanished=lambda rel: vanished.append(str(rel)), unit=(unit := ZipSessionUnit(hermes_root)))
         captured: dict = {}  # store identity -> home it was archived from (Prism dafc6732ca54)
         total_bytes += _zip_cron_pairs(zf, hermes_root, cron_homes, out_path,
                                        lambda rel, exc: errors.append(f"{rel}: {exc}"), captured, paused_names)
@@ -2132,7 +2128,7 @@ def _create_quick_snapshot_locked(
         except (OSError, PermissionError) as exc:
             logger.warning("Could not snapshot %s: %s", rel, exc)
 
-    session_files = seal_session_unit(manifest, staging_dir, failed_dbs, oversized_skipped)
+    session_files = seal_session_unit(manifest, staging_dir, failed_dbs, oversized_skipped, home)
     if failed_dbs:
         # Critical: update path used to log-and-continue with exit 0, so a
         # missing state.db backup looked like a successful pre-update snapshot
@@ -2363,8 +2359,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
             done = restore_snapshot_file(rel, src, dst, meta, _entry_paths, home)  # state.db: with its session files
             restored += done
             state_restored = state_restored or done > 0 and rel == "state.db"
-            auth_restore_failed = auth_restore_failed or not done and (
-                rel == "auth.json" or Path(rel).name in ("kanban.db", "kanban-archive.db"))  # a board not put back too
+            auth_restore_failed = auth_restore_failed or not done and (rel == "auth.json" or Path(rel).name in ("kanban.db", "kanban-archive.db"))  # a board not put back too
         sessions_failed = sessions_left_without_state(files, state_restored)
 
     logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
@@ -2885,7 +2880,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
                 zf, plain_files, out_path, on_db_failure=_db_failure, track_bytes=False,
                 on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"),
                 on_progress=lambda i: logger.info(
-                    "automatic backup phase=archive status=progress completed=%d total=%d", i, len(files_to_add)), unit=(unit := ZipSessionUnit()))
+                    "automatic backup phase=archive status=progress completed=%d total=%d", i, len(files_to_add)), unit=(unit := ZipSessionUnit(hermes_root)))
             errors.extend(unit.why(logger.info))  # published as incomplete, with what is not whole in the log
             _zip_cron_pairs(zf, hermes_root, cron_homes, out_path,
                             lambda rel, exc: errors.append(f"{rel}: {exc}"))

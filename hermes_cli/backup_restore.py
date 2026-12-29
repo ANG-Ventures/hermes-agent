@@ -461,20 +461,51 @@ def _session_file_whole(path: Path) -> dict:
     return verify_sqlite_integrity(path, max_bytes=0)
 
 
-def _registry_of(state: Path) -> list[tuple[Any, Optional[str]]]:
-    """Each session the copy of a ``state.db`` at ``state`` (staged under any name) says is in a file of its own,
-    with where its home keeps that file (``_session_rel``)."""
-    unit = Path(tempfile.mkdtemp(dir=state.parent, prefix=".unit-"))  # the door reads ``<home>/state.db``
+@contextmanager
+def _door_of(state: Path) -> Iterator[Any]:
+    """The session-file door of the ``state.db`` at ``state``: a live one where it lies, a copy staged under any
+    other name through a link in a directory of its own (the door reads ``<home>/state.db``)."""
+    if state.name == "state.db":
+        yield _session_door(state.parent)
+        return
+    unit = Path(tempfile.mkdtemp(dir=state.parent, prefix=".unit-"))
     try:
         try:
             os.link(state, unit / "state.db")
         except OSError:  # a destination without hard links (exFAT)
             shutil.copyfile(state, unit / "state.db")
-        door = _session_door(unit)
-        return [] if door is None else [(named, _session_rel(door, named.session_id))
-                                        for named in door.session_file_registry()]
+        yield _session_door(unit)
     finally:
         shutil.rmtree(unit, ignore_errors=True)
+
+
+def _registry_of(state: Path) -> list[tuple[Any, Optional[str]]]:
+    """Each session the copy of a ``state.db`` at ``state`` (staged under any name) says is in a file of its own,
+    with where its home keeps that file (``_session_rel``)."""
+    with _door_of(state) as door:
+        return [] if door is None else [(named, _session_rel(door, named.session_id))
+                                        for named in door.session_file_registry()]
+
+
+UNREADABLE = "unreadable"
+
+
+def _state_hash(state: Path) -> Optional[str]:
+    """The content digest of the ``state.db`` at ``state`` (``state_content_hash``: every row, read whole).
+    ``UNREADABLE`` for one the store reports corrupt (the damaged ``state.db`` the update guard replaces): it
+    holds nothing a turn can be read from or written to, so two of them are the same side of a restore. None
+    for one that is not there, or that could not be read for another reason (nothing is concluded from that)."""
+    from persistence.core.errors import CorruptStoreError, PersistenceError
+
+    if not state.is_file():
+        return None
+    try:
+        with _door_of(state) as door:
+            return door.state_content_hash() if door is not None else None
+    except (CorruptStoreError, sqlite3.DatabaseError) as exc:
+        return None if isinstance(exc, sqlite3.OperationalError) else UNREADABLE
+    except (PersistenceError, OSError):
+        return None
 
 
 def _named_session_files(door, root: Path, files) -> tuple[list[dict], list[str]]:
@@ -506,17 +537,21 @@ def _named_session_files(door, root: Path, files) -> tuple[list[dict], list[str]
     return registry, why
 
 
-def seal_session_unit(manifest: dict, staging_dir: Path, failed_dbs: list, oversized) -> list[dict]:
+def seal_session_unit(manifest: dict, staging_dir: Path, failed_dbs: list, oversized,
+                      home: Optional[Path] = None) -> list[dict]:
     """Make ``state.db`` and the session files of a snapshot one unit; the registry the staged ``state.db`` holds
     (``_named_session_files``), which the snapshot's manifest carries as ``session_files``. The unit is published
     only whole: when a file the staged ``state.db`` names is not staged (not there when it was copied, a link, over
     the size cap, a copy that failed) or is another heat's, or any session file was missed, ``state.db`` and the
     session files are taken back out, each reason is printed, and ``state.db`` is added to ``failed_dbs``.
-    Restored, such a ``state.db`` would name a file that is not there, or an unrelated later one."""
+    Restored, such a ``state.db`` would name a file that is not there, or an unrelated later one. The same for a
+    ``home`` that is half-changed (``unfinished_unit``)."""
     if "state.db" not in manifest:
         return []
     registry, why = _named_session_files(_session_door(staging_dir), staging_dir, manifest)
     why += [f"{rel} was not copied" for rel in (*failed_dbs, *oversized) if is_session_file(rel)]
+    if home is not None and (record := unfinished_unit(home)) is not None:
+        why.append(half_changed_line(home, record))  # a copy of it would restore as a whole home
     for rel in [rel for rel in manifest if rel == "state.db" or is_session_file(rel)]:
         for side in ("-wal", "-shm"):  # what reading the staged copy left beside it
             (staging_dir / (rel + side)).unlink(missing_ok=True)
@@ -547,7 +582,8 @@ class ZipSessionUnit:
     copy of the turns written since. What else is not whole it SAYS (``why``), and the archive is then published
     as incomplete. ``copied`` is told each database copy while it is still staged."""
 
-    def __init__(self) -> None:
+    def __init__(self, root: Optional[Path] = None) -> None:
+        self._root, self._unread = root, ""
         self._registry: list = []
         self._records: dict[str, Optional[tuple]] = {}  # by the place in the archive, not the file's name alone
         self._listed: set[str] = set()  # the homes whose ``state.db`` the backup set out to copy
@@ -569,7 +605,12 @@ class ZipSessionUnit:
         if Path(rel).name == "state.db":
             self._copied.add("/".join(Path(rel).parts[:-1]))
         if rel == "state.db":
-            self._registry = _registry_of(staged)
+            from persistence.core.errors import PersistenceError
+
+            try:
+                self._registry = _registry_of(staged)
+            except PersistenceError as exc:  # which files it names cannot be told
+                self._unread = str(exc)
         elif is_session_file(rel) and (door := _session_door(staged.parent)) is not None:
             found = door.session_file_record(staged, Path(rel).stem)
             self._records[rel] = None if found is None else (found.generation, found.heat)
@@ -585,6 +626,12 @@ class ZipSessionUnit:
         why = [f"{home + '/' if home else ''}state.db was not copied, so the {count} session file(s) of that home "
                "were left out: a session file is restored only with the state.db that names it"
                for home, count in sorted(self._left.items()) if home in self._listed]
+        if self._unread:
+            why.append(f"state.db: the session files it names cannot be read ({self._unread}), so it is not known "
+                       "whether this backup holds them")
+        for home in (sorted(self._root / home for home in self._copied) if self._root is not None else ()):
+            if (record := unfinished_unit(home)) is not None:
+                why.append(half_changed_line(home, record))
         for named, rel in self._registry:
             if rel not in self._records:
                 why.append(f"state.db: session {named.session_id} is in a file of its own that is NOT in this backup "
@@ -684,6 +731,7 @@ def session_files_restorable(meta: dict, entry_paths, home: Path) -> bool:
     try:
         finish_unit(home)  # what a killed restore left is finished or undone before this one looks at the home
     except OSError as exc:
+        print(f"  ✗ {exc}")
         logger.error("%s; nothing was restored", exc)
         return False
     for rel in filter(is_session_file, files):
@@ -759,38 +807,6 @@ class UnitOutcome:
     despite: str = ""
 
 
-def _state_content(state: Path) -> Optional[list]:
-    """What tells one ``state.db`` from another without reading every row: the files it names and its counts of
-    sessions and messages. None for one that is not there or cannot be read."""
-    from persistence.core.errors import PersistenceError
-
-    if not state.is_file():
-        return None
-    try:
-        if state.name == "state.db":  # a live one, with its WAL
-            door = _session_door(state.parent)
-            names = [] if door is None else [(named, None) for named in door.session_file_registry()]
-        else:
-            names = _registry_of(state)
-        counts = _count_session_rows(state)
-    except (PersistenceError, OSError, sqlite3.Error):
-        return None
-    if counts is None:
-        return None
-    return [sorted([named.session_id, named.generation, named.heat] for named, _ in names), list(counts)]
-
-
-def _state_stat(state: Path) -> list:
-    found = []
-    for path in (state, Path(f"{state}-wal")):
-        try:
-            st = os.stat(path)
-            found.append([st.st_ino, st.st_size, st.st_mtime_ns])
-        except OSError:
-            found.append(None)
-    return found
-
-
 def _write_unit_record(home: Path, record: dict) -> None:
     path = home / UNIT_RECORD
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -824,197 +840,223 @@ def unfinished_unit(home: Path) -> Optional[dict]:
     return record if isinstance(record, dict) else {}
 
 
-def _unit_verdict(home: Path, record: dict) -> str:
-    """Whether ``state.db`` in ``home`` is the one the restore of ``record`` brought (``published``), the one that
-    was there before (``unchanged``), or cannot be told (``unknown``): looked at now, not taken from what the
-    step that writes it said."""
-    state = home / "state.db"
-    if "stat_before" not in record or _state_stat(state) == record["stat_before"]:
-        return "unchanged"  # the plan was never written down, so nothing was moved; or the file was not touched
-    now, before, incoming = _state_content(state), record.get("content_before"), record.get("content_incoming")
-    if now is not None and now == incoming and now != before:
-        return "published"
-    if now is not None and now == before:
-        return "unchanged"
-    return "unknown"
-
-
 def _unit_staged(home: Path, record: dict) -> list[Path]:
     token = record.get("token")
     return sorted((home / "sessions").glob(f"[0-9a-f][0-9a-f]/.*.{token}.restoring")) if token else []
 
 
 def _end_unit(home: Path, record: dict) -> None:
+    """Drop the staged copies and then the record. A staged copy that was given a place is that file's second
+    name; one that was not is a copy of what the archive still holds, under a name no process opens."""
     for staged in _unit_staged(home, record):
         _drop_staged(staged)
     (home / UNIT_RECORD).unlink(missing_ok=True)
 
 
-def _undo_unit(home: Path, record: dict, door, *, fresh: bool) -> list[str]:
-    """Put the session files of ``home`` back where they were before the restore of ``record`` moved them; what
-    is NOT as it was afterwards, each by name (none: checked, they are as they were). The file the restore put
-    at a place is unlinked when this very run put it there (``fresh``); after a kill it goes to the trash, where
-    the sweep compares it before deleting it: a turn may have been written to it since."""
+def _file_word(door, path: Path, session_id: str) -> Optional[list]:
+    """``[block, heat, version, mark]`` of the session file at ``path`` by its own word; None when nothing there
+    reads as one."""
+    found = door.session_file_record(path, session_id) if os.path.lexists(path) else None
+    return None if found is None else [found.generation, found.heat, found.version, found.mark]
+
+
+def _plan_state(home: Path, door, plan: dict) -> str:
+    """Where one file of a restore's plan stands now: ``installed`` (the incoming file is at its place and was
+    not written since: the same version and mark), ``moved`` (the live file is aside and the place is empty),
+    ``untouched`` (nothing was moved yet and the place holds the heat that was there), or ``""`` for anything
+    else: written since, or not a state this restore leaves."""
+    place = home / plan["rel"]
+    word = _file_word(door, place, plan["session_id"])
+    aside = bool(plan.get("aside")) and os.path.lexists(home / plan["aside"])
+    if word is not None and word == plan["heat"] and (aside or not plan.get("aside")):
+        return "installed"
+    if aside:
+        return "" if os.path.lexists(place) else "moved"
+    return "untouched" if [os.path.lexists(place), *(word or [None, None])[:2]] == plan["was"] else ""
+
+
+def _move_back(home: Path, plan: dict) -> None:
+    for side in ("", "-wal", "-shm"):
+        try:
+            os.rename(f"{home / plan['aside']}{side}", f"{home / plan['rel']}{side}")
+        except FileNotFoundError:
+            pass
+
+
+def _resolve_unit(home: Path, record: dict, door) -> str:
+    """Finish or undo a restore that began and did not end, and only when NOTHING was written since it stopped:
+    ``finished`` when ``state.db`` holds exactly what the restore brought (equal content digests) and every file
+    of the plan is ``installed``; ``undone`` when ``state.db`` holds exactly what it held before and every file
+    is where the restore left it, each put back and then checked. A file the restore had installed is set aside
+    in ``sessions/.trash``, not unlinked. In every other case ``OSError`` with ``half_changed_line``: the record
+    stays, and ``hermes sessions settle`` is the way out."""
     from persistence.core.errors import PersistenceError
 
-    wrong = []
-    for plan in reversed(record.get("files", [])):
-        place, staged = home / plan["rel"], home / plan["staged"]
-        aside = home / plan["aside"] if plan.get("aside") else None
-        try:
-            moved = aside is not None and os.path.lexists(aside)
-            if os.path.lexists(place) and (moved or aside is None):
-                if not (staged.exists() and os.path.samefile(staged, place)):
-                    wrong.append(f"{plan['rel']} (a file the restore did not put there is at its place)")
-                    continue
-                if fresh:
-                    _drop_staged(place)
-                else:
-                    door.set_session_file_aside(plan["session_id"], to=door.session_file_aside_name(plan["session_id"], kept=False))
-            if moved:
-                for side in ("", "-wal", "-shm"):
-                    try:
-                        os.rename(f"{aside}{side}", f"{place}{side}")
-                    except FileNotFoundError:
-                        pass
-        except (OSError, PersistenceError) as exc:
-            wrong.append(f"{plan['rel']} ({exc})")
-            continue
-        found = door.session_file_record(place) if os.path.lexists(place) else None
-        if [os.path.lexists(place), *((found.generation, found.heat) if found else (None, None))] != plan["was"]:
-            wrong.append(f"{plan['rel']} (not the file that was there)")
-    return wrong
+    if record.get("v") != 2 or not record.get("token"):  # not a record this code wrote, or one cut short
+        raise UnitError(half_changed_line(home, record))
+    if "hash_before" not in record and record.get("files") == []:
+        _end_unit(home, record)  # the plan was never written down: only staged copies were made
+        return "undone"
+    try:
+        plans = record["files"]
+        states = [_plan_state(home, door, plan) for plan in plans]
+        now = _state_hash(home / "state.db")
+        if now not in (None, UNREADABLE) and now == record.get("hash_incoming") and all(state == "installed" for state in states):
+            _end_unit(home, record)
+            return "finished"
+        if now is None or now != record["hash_before"] or "" in states:
+            raise UnitError(half_changed_line(home, record))
+        for plan, state in zip(plans, states):
+            if state == "installed":
+                door.set_session_file_aside(plan["session_id"])
+            if state != "untouched" and plan.get("aside"):
+                _move_back(home, plan)
+        for plan in plans:
+            word = _file_word(door, home / plan["rel"], plan["session_id"])
+            if [os.path.lexists(home / plan["rel"]), *(word or [None, None])[:2]] != plan["was"]:
+                raise UnitError(half_changed_line(home, record))
+    except (KeyError, TypeError, IndexError, PersistenceError) as exc:  # a record that is not whole, a file in use
+        raise UnitError(f"{half_changed_line(home, record)} ({exc})") from exc
+    _end_unit(home, record)
+    return "undone" if now != UNREADABLE else "undone_damaged"
 
 
 def finish_unit(home: Path) -> None:
-    """Finish or undo a restore of ``home``'s unit that began and did not end (killed, interrupted, failed
-    half-way), before any other restore changes the home: finished when ``state.db`` is the one it brought,
-    undone when ``state.db`` is the one from before. ``OSError`` while neither can be told: the home stays
-    half-changed, and says so."""
+    """Before any restore changes ``home``: finish or undo one that began and did not end (``_resolve_unit``),
+    and say which. ``OSError`` (``half_changed_line``) when the home was written since: nothing is changed."""
     record = unfinished_unit(home)
     if record is None:
         return
-    verdict = _unit_verdict(home, record) if record else "unknown"
-    wrong = [] if verdict != "unchanged" else _undo_unit(home, record, _session_door(home), fresh=False)
-    if verdict == "unknown" or wrong:
-        raise OSError(half_changed_line(home, record, wrong))
-    _end_unit(home, record)
-    print(f"  ⚠ An earlier {record.get('what', 'restore')} of {home} had stopped half-way; it was "
-          + ("finished: state.db is the one it brought, and its session files are in place"
-             if verdict == "published" else
-             "undone: state.db is the one from before it, and the session files are back where they were"))
-    logger.warning("An unfinished %s of %s was %s", record.get("what", "restore"), home,
-                   "finished" if verdict == "published" else "undone")
+    how = _resolve_unit(home, record, _session_door(home))
+    print(f"  ⚠ An earlier {record.get('what', 'restore')} of {home} had stopped half-way and nothing was written "
+          "since; it was " + _RESOLVED[how])
+    logger.warning("An unfinished %s of %s was %s", record.get("what", "restore"), home, how)
 
 
-def half_changed_line(home: Path, record: dict, wrong: Iterable[str] = ()) -> str:
-    """What to say of a home whose ``UNIT_RECORD`` is there."""
-    wrong = list(wrong)
-    return (f"{home} is HALF-CHANGED: a {record.get('what', 'restore')} began to replace state.db and the session "
-            "files it names and did not end, and "
-            + (f"these session files could not be put back: {'; '.join(wrong)}" if wrong else
-               "state.db is neither the one from before nor the one it brought, as far as can be read")
-            + f". Nothing was deleted: what was moved is in sessions/.trash as *.replaced, and {UNIT_RECORD} lists it. "
-              "Run the same restore or import again")
+_RESOLVED = {"finished": "finished: state.db holds exactly what it brought, and its session files are in place",
+             "undone": "undone: state.db holds exactly what it held before, and the session files are back where "
+                       "they were",
+             "undone_damaged": "undone: state.db cannot be read as a store, as before it began, and the session "
+                               "files are back where they were"}
+
+
+class UnitError(OSError):
+    """``state.db`` and its session files could not be changed as one unit: refused, or failed and settled. What
+    the write of ``state.db`` itself raises in a home with no session file to bring is not this, and passes."""
+
+
+def half_changed_line(home: Path, record: dict) -> str:
+    """THE message for a home whose ``UNIT_RECORD`` is there and that no run may finish or undo by itself."""
+    what = record.get("what", "restore")
+    return (f"{home} is HALF-CHANGED: a {what} began to replace state.db and the session files it names and did "
+            "not end, and the home was written to since, or cannot be read as either side. Nothing was deleted. "
+            "Settle it with `hermes sessions settle --keep-current` (keep the state.db that is there now and give "
+            f"each session the file that state.db names) or `hermes sessions settle --take-archive` (finish what the "
+            f"{what} began). Each sets the other side's files aside in sessions/.trash and removes {UNIT_RECORD}")
 
 
 def _plan_unit(home: Path, door, record: dict, files: list[UnitFile], keep_live: bool) -> list[dict]:
     """Stage each file beside its place and check it, with nothing in the home changed; one entry of
     ``UNIT_RECORD`` for each that is to be given its place: where it is staged, where what is at the place now
-    goes (``aside``) and what that is (``was``). ``OSError`` for a file that cannot go in."""
+    goes (``aside``), what that is (``was``) and which file comes in (``heat``: block, heat, version, mark).
+    ``OSError`` for a file that cannot go in."""
     plans = []
     for file in files:
         place = home / file.rel
         there = os.path.lexists(place)
         if file.named is None and there:
             continue
+        if not there and (wal := Path(f"{place}-wal")).is_file() and wal.stat().st_size:
+            # Put beside another file's WAL, SQLite would read that WAL into this file.
+            raise UnitError(f"{file.rel} is not there and its WAL {wal.name} is: what that WAL holds is of a file "
+                          "that is gone. Move it out of the way (it is not a file Hermes reads on its own) and "
+                          "run this again")
         place.parent.mkdir(parents=True, exist_ok=True)
         staged = place.with_name(f".{place.name}.{record['token']}.restoring")
         if file.stage(staged) is False:
-            raise OSError(f"{file.rel} could not be staged (see the log)")
+            raise UnitError(f"{file.rel} could not be staged (see the log)")
         if (check := _session_file_whole(staged))["valid"] is not True:
-            raise OSError(f"{file.rel} failed its integrity check ({check['message']})")
-        incoming = door.session_file_record(staged, file.session_id)
-        if file.named is not None and (incoming is None or (incoming.generation, incoming.heat) != tuple(file.named)):
-            raise OSError(f"{file.rel} is not the file state.db names for session {file.session_id} (another "
+            raise UnitError(f"{file.rel} failed its integrity check ({check['message']})")
+        incoming = _file_word(door, staged, file.session_id)
+        if file.named is not None and (incoming is None or tuple(incoming[:2]) != tuple(file.named)):
+            raise UnitError(f"{file.rel} is not the file state.db names for session {file.session_id} (another "
                           "heat's, or not readable)")
-        live = door.session_file_record(place) if there else None
+        live = _file_word(door, place, file.session_id)
         if (live is not None and door.session_file_continues(place, staged, file.session_id)
                 and (keep_live or door.session_file_continues(staged, place, file.session_id))
                 and _session_file_whole(place)["valid"] is True):
             _drop_staged(staged)  # the live file is the incoming one (keep_live: or a later version of it)
             continue
         if there and (held := _open_in(place)):
-            raise OSError(f"{file.rel} in the home is open in {held}, which would go on writing it where it is "
+            raise UnitError(f"{file.rel} in the home is open in {held}, which would go on writing it where it is "
                           "moved to: stop that process and run this again")
         plans.append({"rel": file.rel, "session_id": file.session_id, "staged": staged.relative_to(home).as_posix(),
                       "aside": door.session_file_aside_name(file.session_id).relative_to(home).as_posix() if there else None,
-                      "was": [there, *((live.generation, live.heat) if live else (None, None))],
-                      "heat": [incoming.generation, incoming.heat] if incoming else [None, None]})
+                      "was": [there, *(live or [None, None])[:2]], "heat": incoming or [None, None, None, None]})
     return plans
 
 
-def _settle_unit(home: Path, record: dict, door, failure: BaseException, outcome: UnitOutcome) -> UnitOutcome:
-    """A restore's publish step failed, raised or was interrupted: LOOK at ``state.db`` (``_unit_verdict``) and
-    leave the unit whole. Found replaced: the run ends as done (``despite``). Found as before: the session files
-    are put back, that is checked, and only then does the ``OSError`` say so. Neither: the record stays and the
-    error says half-changed. Anything that is not an ``Exception`` (Ctrl-C) is raised again after that."""
-    verdict = _unit_verdict(home, record)
-    wrong = _undo_unit(home, record, door, fresh=True) if verdict == "unchanged" else []
-    said = str(failure).rstrip(".")
-    if verdict == "unknown" or wrong:
-        line = half_changed_line(home, record, wrong)
-        logger.error("%s (%r)", line, failure)
+def _unit_failed(home: Path, record: dict, door, failure: BaseException, outcome: UnitOutcome) -> UnitOutcome:
+    """A restore's publish step failed, raised or was interrupted: finish or undo it now (``_resolve_unit``,
+    which LOOKS at what ``state.db`` holds), and say what was found. Found replaced: the run ends as done
+    (``despite``). Found as before: the ``OSError`` says so. Neither: the record stays and the error is
+    ``half_changed_line``. Anything that is not an ``Exception`` (Ctrl-C) is raised again after that."""
+    # Never "left untouched" on the step's word: it answers a failure after it replaced the file too. This looks.
+    said = str(failure).replace("; the existing database was left untouched", "").rstrip(".")
+    try:
+        how = _resolve_unit(home, record, door)
+    except OSError as half:
+        logger.error("%s (%r)", half, failure)
         if not isinstance(failure, Exception):
-            print(f"  ✗ {line}")
+            print(f"  ✗ {half}")
             raise failure
-        raise OSError(f"{said}. {line}") from failure
-    _end_unit(home, record)
+        raise UnitError(f"{said}. {half}") from failure
     if not isinstance(failure, Exception):
-        print("  ⚠ Interrupted: state.db " + ("WAS replaced and its session files are in place" if verdict == "published"
-              else "is the one from before and the session files are back where they were") + " (checked)")
+        print(f"  ⚠ Interrupted; the home was {_RESOLVED[how]} (checked by content)")
         raise failure
-    if verdict == "published":
+    if how == "finished":
         outcome.despite = type(failure).__name__
-        logger.error("state.db of %s WAS replaced and its session files are in place (checked), although the step "
-                     "that writes it reported a failure after it: %r", home, failure)
+        logger.error("state.db of %s WAS replaced and its session files are in place (checked by content), although "
+                     "the step that writes it reported a failure after it: %r", home, failure)
         return outcome
-    raise OSError(f"{said}. Checked afterwards: state.db is the one from before and the session files are back "
-                  "where they were") from failure
+    if how == "undone_damaged":
+        raise UnitError(f"{said}. Checked afterwards: state.db cannot be read as a store, as before, and the "
+                        "session files are back where they were") from failure
+    raise UnitError(f"{said}. Checked afterwards by content: state.db holds exactly what it held before and the "
+                    "session files are back where they were") from failure
 
 
 def change_unit(home: Path, state: Optional[Path], files: list[UnitFile], publish: Callable[[], Any], *,
                 keep_live: bool = False, what: str = "restore") -> UnitOutcome:
     """THE way a restore changes ``state.db`` and the session files it names in ``home``: ``hermes import``, the
     quick-snapshot restore and the update guard all call this, under the home's maintenance reservation. One
-    order: (1) an unfinished earlier run is finished or undone (``finish_unit``); (2) ``UNIT_RECORD`` is written;
-    (3) each file is staged beside its place and checked, with nothing changed (``_plan_unit``: every page; the
-    heat ``state.db`` names; no process has open what it would take the place of), and the record gets the plan;
-    (4) each live file that is not the incoming one (with ``keep_live``: not it and not a later version of it) is
+    order: (1) an unfinished earlier run is finished or undone when nothing was written since, else this one is
+    refused (``finish_unit``); (2) a home with no session file to bring is done here: ``publish()`` and no
+    record; (3) ``UNIT_RECORD`` is written; (4) each file is staged beside its place and checked, with nothing
+    changed (``_plan_unit``: every page; the heat ``state.db`` names; no process has open what it would take the
+    place of), and the record gets the plan and the content digests of both ``state.db`` (``_state_hash``); (5)
+    each live file that is not the incoming one (with ``keep_live``: not it and not a later version of it) is
     moved into ``sessions/.trash`` as ``*.replaced``, never written over, and the staged file is given the place
-    by a hard link; (5) ``publish()`` writes ``state.db`` (``state`` is the copy it writes): the registry is
-    last; (6) the record is removed. When ``publish`` fails, raises or is interrupted: ``_settle_unit``."""
+    by a hard link; (6) ``publish()`` writes ``state.db`` (``state`` is the copy it writes): the registry is
+    last; (7) the record is removed. When ``publish`` fails, raises or is interrupted: ``_unit_failed``."""
     from persistence.core.errors import PersistenceError
 
     finish_unit(home)
     door = _session_door(home)
-    if not files or door is None:  # nothing to move: state.db alone
-        value = publish()
-        if value is False:
-            raise OSError("the restore of state.db was refused or failed (see the log)")
-        return UnitOutcome(value)
-    record: dict = {"v": 1, "what": what, "token": os.urandom(6).hex(), "files": []}
+    if not files or door is None:  # nothing to move: state.db alone, as before there were session files
+        return UnitOutcome(publish())
+    record: dict = {"v": 2, "what": what, "token": os.urandom(6).hex(), "files": []}
     _write_unit_record(home, record)
     try:
-        record.update(files=_plan_unit(home, door, record, files, keep_live),
-                      content_before=_state_content(home / "state.db"),
-                      content_incoming=_state_content(state) if state is not None else None)
-        record["stat_before"] = _state_stat(home / "state.db")  # after the reads above, which may checkpoint it
+        plans = _plan_unit(home, door, record, files, keep_live)
+        record.update(files=plans, state=str(state) if state is not None else None,
+                      hash_incoming=_state_hash(state) if state is not None else None,
+                      hash_before=_state_hash(home / "state.db"))
         _write_unit_record(home, record)
     except BaseException as exc:
         _end_unit(home, record)  # only staged copies were made
         if isinstance(exc, (OSError, PersistenceError)):
-            raise OSError(f"state.db and the session files it names are one unit and were not restored: {exc}. "
+            raise UnitError(f"state.db and the session files it names are one unit and were not restored: {exc}. "
                           "Nothing in the home was changed") from exc
         raise
     outcome = UnitOutcome()
@@ -1023,15 +1065,15 @@ def change_unit(home: Path, state: Optional[Path], files: list[UnitFile], publis
             if plan["aside"]:
                 kept = door.set_session_file_aside(plan["session_id"], to=home / plan["aside"])
                 outcome.notes.append(f"{plan['rel']} in the home was " + (
-                    "another version of the file being restored" if plan["was"][1:] == plan["heat"] else
+                    "another version of the file being restored" if plan["was"][1:] == plan["heat"][:2] else
                     "the file of another heat than the one being restored, or could not be read") + f"; it is kept as {kept}")
             os.link(home / plan["staged"], home / plan["rel"])  # never over a file: the place is empty
             outcome.installed += 1
         outcome.value = publish()
         if outcome.value is False:
-            raise OSError("the restore of state.db was refused or failed (see the log)")
+            raise UnitError("the restore of state.db was refused or failed (see the log)")
     except BaseException as exc:  # health: allow BLE001 -- a Ctrl-C too: the home is settled, then it is raised again
-        return _settle_unit(home, record, door, exc, outcome)
+        return _unit_failed(home, record, door, exc, outcome)
     _end_unit(home, record)
     return outcome
 
@@ -1044,14 +1086,14 @@ def restore_snapshot_file(rel: str, src: Path, dst: Path, meta: dict, entry_path
     try:
         done = change_unit(home, src, snapshot_unit_files(meta, entry_paths),
                            lambda: _restore_snapshot_entry(rel, src, dst), what="snapshot restore")
-    except OSError as exc:
+    except UnitError as exc:
         logger.error("state.db and the snapshot's session files were not restored: %s", exc)
         print(f"  ✗ {exc}")
         return 0
     for note in done.notes:
         print(f"  ⚠ Restore: {note}")
         logger.error("Restore: %s", note)
-    return 1 + done.installed
+    return int(bool(done.value)) + done.installed
 
 
 def sessions_left_without_state(files, state_restored: bool) -> bool:
@@ -1073,7 +1115,7 @@ def snapshot_unit_files(meta: dict, entry_paths) -> list[UnitFile]:
         return []
     registry, why = _snapshot_registry(meta, entry_paths)
     if why:
-        raise OSError("the snapshot's state.db and session files could not be read as one unit (" + "; ".join(why) + ")")
+        raise UnitError("the snapshot's state.db and session files could not be read as one unit (" + "; ".join(why) + ")")
     named = {entry["path"]: entry for entry in registry}
 
     def staging(rel: str) -> Callable[[Path], Any]:
@@ -1676,6 +1718,19 @@ def _member_staging(zf: zipfile.ZipFile, member: str, place: Path) -> Callable[[
     return stage
 
 
+def _session_place_but_for_case(member: str) -> bool:
+    """Whether an archive member lies where a session's file, its WAL or its shared memory lies but for the case
+    of ``sessions``, of the shard or of the suffix: a volume that folds case would write it over the live file."""
+    parts = Path(member).parts[-3:]
+    if len(parts) != 3:
+        return False
+    name, side = parts[2], ""
+    if name.lower().endswith(("-wal", "-shm")):
+        name, side = name[:-4], name[-4:]
+    folded = (parts[0].lower(), parts[1].lower(), name[:-3] + name[-3:].lower())
+    return is_session_file("/".join(folded)) and (parts[0], parts[1], name, side) != (*folded, side.lower())
+
+
 class SessionUnits:
     """The ``state.db`` of each home an import carries and the session files that ``state.db`` names: one unit,
     changed through ``change_unit`` as a quick-snapshot restore changes it. A session file of the archive is
@@ -1695,10 +1750,13 @@ class SessionUnits:
                 continue
             if parts:
                 self._by_target[root.joinpath(*parts)] = member
+        self.case_only = {member for member in self._members if _session_place_but_for_case(member)}
         self._states = {target.parent for target in self._by_target if target.name == "state.db"}  # homes
         self._named: dict[Path, set[Path]] = {}  # a home whose ``state.db`` was published -> the places it names
         self.left_out: list[str] = []
-        self.unfinished: list[str] = []  # the import's first error lines: what a killed restore of ``root`` left
+        # The import's first error lines: the members left out for their case, and what a killed restore left.
+        self.unfinished = [f"  {member}: left out, it differs from a session file's place only by case and would "
+                           "be written over that file on a volume that folds case" for member in sorted(self.case_only)]
         try:
             finish_unit(root)
         except OSError as exc:
@@ -1722,7 +1780,7 @@ class SessionUnits:
             if place is not None and is_session_file(Path(*place.parts[-3:]).as_posix()) and place.parents[2] in states:
                 ordered.setdefault(states[place.parents[2]])
             ordered.setdefault(member)
-        return list(ordered)
+        return [member for member in ordered if member not in self.case_only]
 
     def publish_state(self, staged: Path, target: Path, publish: Callable[[], Any]) -> Any:
         """Publish the archived ``state.db`` staged at ``staged`` with the session files it names
@@ -1732,10 +1790,15 @@ class SessionUnits:
         home, files = target.parent, []
         try:
             registry = _registry_of(staged) if _session_door(home) is not None else []
-        except PersistenceError as exc:  # not readable as a store: the restore's own check of it decides
-            logger.warning("Import: the registry of the archived %s could not be read (%s); no session file is "
-                           "installed with it", target.name, exc)
-            registry = []
+        except PersistenceError as exc:
+            from hermes_cli.backup import verify_sqlite_integrity
+
+            if verify_sqlite_integrity(staged)["valid"]:
+                # A whole database whose registry cannot be read (its positions table is gone): which session
+                # files belong to it cannot be told, so it is as incomplete as an archive without state.db.
+                raise OSError(f"the archived {target.name} does not say which session files it names ({exc}), so "
+                              "it is incomplete and was not imported. Nothing in the home was changed") from exc
+            registry = []  # not readable as a store: the restore's own check of it decides
         for named, rel in registry:
             if rel is None or (member := self._by_target.get(home / rel)) is None:
                 raise OSError(f"state.db and the session files it names are one unit and were not imported: it "
@@ -1862,12 +1925,14 @@ def _publish_db_member(zf: zipfile.ZipFile, member: str, staged: Path, target: P
         # Re-check only on failure so the user gets the real cause; the
         # detailed integrity message was already logged by _safe_restore_db.
         if not verify_sqlite_integrity(staged)["valid"]:
-            raise OSError("the archived database failed its integrity check and was not imported")
-        # Not "the existing database was left untouched": the restore answers False for a failure after it
-        # replaced the file too. For state.db ``change_unit`` looks, and says what it found.
+            raise OSError(
+                "the archived database failed its integrity check; the existing "
+                "database was left untouched."
+            )
         raise OSError(
-            "live-safe restore refused or failed. Stop the gateway/dashboard "
-            "processes holding it open and re-run the import."
+            "live-safe restore refused or failed; the existing database was "
+            "left untouched. Stop the gateway/dashboard processes holding it "
+            "open and re-run the import."
         )
     restore_file_owner(target, owner)
     restore_file_mode(target, mode)

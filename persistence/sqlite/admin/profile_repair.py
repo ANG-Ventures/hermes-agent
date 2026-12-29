@@ -16,7 +16,9 @@ empty (no rows, no messages, no payload) without opening anything.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
 from pathlib import Path
 from contextlib import contextmanager
 from typing import Any, Callable, Collection, Iterable, Iterator, Literal, Mapping, Optional
@@ -411,8 +413,27 @@ class SQLiteProfileRepairAdmin(AdminFile):
     def set_session_file_aside(self, session_id: str, to: Optional[Path] = None) -> Optional[Path]:
         return session_move.set_aside(self.db_path.parent, session_id, to)
 
-    def session_file_aside_name(self, session_id: str, *, kept: bool = True) -> Path:
-        return session_move.aside_name(self.db_path.parent, session_id, kept=kept)
+    def session_file_aside_name(self, session_id: str) -> Path:
+        return session_move.aside_name(self.db_path.parent, session_id)
+
+    def state_content_hash(self) -> str:
+        def digest(conn: sqlite3.Connection) -> str:
+            found, own = hashlib.sha256(), not conn.in_transaction
+            if own:
+                conn.execute("BEGIN")  # one snapshot for every table
+            try:
+                for kind, name, sql in conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").fetchall():
+                    found.update(repr((kind, name, sql)).encode())
+                    if kind == "table" and not (sql or "").upper().startswith("CREATE VIRTUAL"):
+                        for row in conn.execute(f'SELECT * FROM "{name}"'):
+                            found.update(repr(tuple(row)).encode())
+            finally:
+                if own and conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            return found.hexdigest()
+
+        with self._reader() as holder:
+            return holder._read_retrying_ioerr(digest)
 
     def session_file_path(self, session_id: str) -> Path:
         return session_file.path_for(self.db_path.parent, session_id)
@@ -438,7 +459,10 @@ class SQLiteProfileRepairAdmin(AdminFile):
         return session_move.sweep(self, now=now)
 
     def kept_session_files(self) -> dict[str, int]:
-        return {"kept": 0, "files": 0, "bytes": 0, "unfinished": 0} if self._absent() else session_move.kept_files(self)
+        return dict.fromkeys(session_move.KEPT_KEYS, 0) if self._absent() else session_move.kept_files(self)
+
+    def purge_session_files(self, *, dry_run: bool = False) -> list[dict[str, Any]]:
+        return [] if self._absent() else session_move.purge(self, dry_run=dry_run)
 
     def remove_session_files(self, session_ids: Iterable[str]) -> int:
         return 0 if self._absent() else session_move.trash_removed(self, session_ids)

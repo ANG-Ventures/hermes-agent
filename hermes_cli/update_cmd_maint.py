@@ -536,7 +536,7 @@ def _tables_missing_after_restore(state_path: Path, snap_state: Path) -> list[st
 def _keep_and_restore_state_db(state_path: Path, snap_state: Path) -> bool:
     from hermes_cli.backup import verify_sqlite_integrity
     from hermes_cli.backup_restore import (
-        _safe_restore_db, before_store_publish, change_unit, quick_snapshot_unit, session_files_restorable,
+        UnitError, _safe_restore_db, before_store_publish, change_unit, quick_snapshot_unit, session_files_restorable,
         snapshot_unit_files, unlisted_session_files)
     from hermes_cli.sqlite_safe_read import has_live_connection
 
@@ -575,12 +575,14 @@ def _keep_and_restore_state_db(state_path: Path, snap_state: Path) -> bool:
     # One unit, one order (``change_unit``): the snapshot's session files first (a live file that is the
     # snapshot's copy or a later version of it is left as it is, any other is moved aside), state.db last. When
     # state.db turns out not to be replaced, the session files are put back and that is checked.
-    published, unit_error = True, ""
+    unit_error = ""
     try:
-        for note in change_unit(state_path.parent, snap_state, snapshot_unit_files(meta, entry_paths), publish,
-                                keep_live=True, what="update restore").notes:
+        outcome = change_unit(state_path.parent, snap_state, snapshot_unit_files(meta, entry_paths), publish,
+                              keep_live=True, what="update restore")
+        published = outcome.value
+        for note in outcome.notes:
             print(f"  ⚠ Restore: {note}")
-    except OSError as exc:
+    except UnitError as exc:
         published, unit_error = False, str(exc)
         logger.error("%s", exc)
     if copy_failures:
@@ -596,7 +598,8 @@ def _keep_and_restore_state_db(state_path: Path, snap_state: Path) -> bool:
             print(f"    Salvage it with `hermes sessions recover --source {kept} --output <new-path> --allow-partial`")
             return False
         _discard_kept_state_db(kept)
-        print(f"  ✗ {unit_error}")
+        if unit_error:
+            print(f"  ✗ {unit_error}")
         _print_restore_refused()
         return False
     print(f"  ⚠ Replaced state.db kept at {kept}")

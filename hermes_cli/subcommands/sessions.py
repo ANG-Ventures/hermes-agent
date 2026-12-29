@@ -86,6 +86,28 @@ def _add_session_files(sessions_subparsers) -> None:
     _flag(release, "--discard-file", help="Also release a session whose file is there, the way out when fold refuses "
                                           "it, and for a file state.db has no record of that heat refuses: prints "
                                           "what each side holds; the file is kept in sessions/.trash")
+    any_provider = " Runs under any persistence.provider."
+    sessions_subparsers.add_parser(
+        "status", help="Session files: how many sessions are in one, and what is set aside and never deleted",
+        description="Print the number of sessions in a file of their own, the count and size of the files set aside "
+            "in sessions/.trash, of the files kept in their shards, of the staging files killed heats and restores "
+            "left and of the state.db copies killed imports left, and whether the home is half-changed. Nothing "
+            "deletes these on its own." + any_provider)
+    purge = sessions_subparsers.add_parser(
+        "purge", help="List the session files set aside in sessions/.trash and delete those held elsewhere",
+        description="List each file set aside in sessions/.trash with its size and why it is there, and delete "
+            "those that hold no message or whose every message state.db or the session's live file holds. Every "
+            "other file is kept and the line says why. This is the only thing that deletes a session file that "
+            "holds messages." + any_provider)
+    _flag(purge, "--dry-run", help="Delete nothing: print what would be deleted and what would be kept")
+    settle = sessions_subparsers.add_parser(
+        "settle", help="Settle a home that a restore or import left half-changed",
+        description="When `hermes import`, a snapshot restore or the update guard stopped half-way and the home was "
+            "written to since, each of them refuses and names this command. Both ways set the other side's "
+            "session files aside in sessions/.trash, delete nothing and remove the record "
+            "sessions/.restore-unfinished.json." + any_provider)
+    _flag(settle, "--keep-current", help="Keep the state.db that is there now and give each session the file it names")
+    _flag(settle, "--take-archive", help="Finish what the restore or import began: its state.db and its session files")
 
 
 def _add_browse(sessions_subparsers) -> None:

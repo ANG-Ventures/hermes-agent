@@ -35,6 +35,8 @@ SESSION_ID_BLOCK = 16_777_216
 # Where, relative to a profile home, a restore writes down that it began to replace ``state.db`` and the session
 # files it names (``hermes_cli.backup_restore.change_unit``): there until the restore ended whole.
 SESSION_RESTORE_RECORD = "sessions/.restore-unfinished.json"
+# The copies of ``state.db`` an import stages beside it, as a glob relative to the home: a killed import leaves one.
+SESSION_STATE_COPIES = ".state.db.*.dbimport"
 
 
 class SessionCopyUnprepared(PermanentStoreError):
@@ -124,6 +126,10 @@ class SessionFileRecord:
     session_id: str
     generation: Optional[int]
     heat: Optional[int]
+    # How far the file itself has been written, when it was the file that was asked (``session_file_record``). Not
+    # part of which file it is: a file's record still equals the registry row that names it.
+    version: Optional[int] = field(default=None, compare=False)
+    mark: Optional[int] = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -466,11 +472,15 @@ class ProfileRepairAdmin(Protocol):
         ...
 
     def set_session_file_aside(self, session_id: str, to: Optional[Path] = None) -> Optional[Path]:
-        """Move whatever is at the session's path into the trash as ``*.replaced``, which no sweep deletes, and return where it went; None when nothing is there. ``to``: the name in the trash, for a caller that wrote it down before the move (``session_file_aside_name``). No row of the store changes. For a restore about to put another file at that path, under the home's maintenance reservation. The trash is made when it is missing (a home an import made has none). ``SessionFileRefused`` (``in_use``) with nothing moved."""
+        """Move whatever is at the session's path into the trash as ``*.replaced`` and return where it went; None when nothing is there. ``to``: the name in the trash, for a caller that wrote it down before the move (``session_file_aside_name``). No row of the store changes. For a restore about to put another file at that path, under the home's maintenance reservation. The trash is made when it is missing (a home an import made has none). ``SessionFileRefused`` (``in_use``) with nothing moved."""
         ...
 
-    def session_file_aside_name(self, session_id: str, *, kept: bool = True) -> Path:
-        """A new name in the trash for ``set_session_file_aside``: ``*.replaced``, or with ``kept`` False a name the sweep deletes once the store or the session's file holds every message of the file."""
+    def session_file_aside_name(self, session_id: str) -> Path:
+        """A new ``*.replaced`` name in the trash for ``set_session_file_aside``."""
+        ...
+
+    def state_content_hash(self) -> str:
+        """A digest of everything the store file holds, read in one snapshot: its schema and every row of every table. Two store files with the same digest hold the same content, whatever their pages look like; a write of any row changes it. It reads the whole store."""
         ...
 
     def session_file_path(self, session_id: str) -> Path:
@@ -493,15 +503,19 @@ class ProfileRepairAdmin(Protocol):
 
     def release_session_file(self, session_id: str, *, dry_run: bool = False,
                              discard_file: bool = False) -> SessionFileRelease:
-        """Give a session whose file is gone, or holds 0 bytes, back to the store, with what the store holds: the one way out of ``SessionFileMissing`` and of an ``empty`` file (which goes to the trash). With ``discard_file`` also a session whose file is there: the one way out of a fold that refuses; the file is kept in the trash as ``.released`` and never swept. Its WAL is brought into it first, and the release is refused (``in_use``) while another connection keeps the WAL from emptying. With ``discard_file`` also a session the store holds whose path has a file no registry row names: that file is kept the same way and the registry is not changed. With ``dry_run`` nothing changes and the answer is what a release would leave and what each side holds, so a caller can say what is lost before it is. ``SessionFileRefused``: ``state`` (the registry does not say ``file``), ``present`` (the file is there and holds data: fold it), ``unknown`` (whether the file is there could not be told, or its directory is on another volume than the file was made on)."""
+        """Give a session whose file is gone, or holds 0 bytes, back to the store, with what the store holds: the one way out of ``SessionFileMissing`` and of an ``empty`` file (which goes to the trash). With ``discard_file`` also a session whose file is there: the one way out of a fold that refuses; the file is kept in the trash as ``.released``. Its WAL is brought into it first, and the release is refused (``in_use``) while another connection keeps the WAL from emptying. With ``discard_file`` also a session the store holds whose path has a file no registry row names: that file is kept the same way and the registry is not changed. With ``dry_run`` nothing changes and the answer is what a release would leave and what each side holds, so a caller can say what is lost before it is. ``SessionFileRefused``: ``state`` (the registry does not say ``file``), ``present`` (the file is there and holds data: fold it), ``unknown`` (whether the file is there could not be told, or its directory is on another volume than the file was made on)."""
         ...
 
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
-        """Rename into the trash each session file no registry row names (ten minutes after a fold, 24 hours otherwise) and delete what has been in the trash for 24 hours (a damaged, released or replaced file is kept): ``trashed``, ``deleted`` and ``kept``. What a file holds decides, not a record of it: a file is moved only when the store holds every one of its messages, and a trashed file is deleted only when the store or the session's file does, or when its session was deleted and still is. One that fails the compare is ``kept``: in its shard, where one ERROR line says what to run (``heat_session`` names it again), or in the trash as ``*.kept``. ``session_retention.run_auto_prune_and_vacuum`` is its one caller."""
+        """Set aside in the trash each session file no registry row names (ten minutes after a fold, 24 hours otherwise), and only one whose every message the store holds: ``trashed``. One that fails that compare is ``kept`` in its shard, where one ERROR line says what to run (``heat_session`` names it again). Nothing in the trash is deleted (``purge_session_files``); ``deleted`` counts the staging files of killed heats that held no message. ``session_retention.run_auto_prune_and_vacuum`` is its one caller."""
         ...
 
     def kept_session_files(self) -> dict[str, int]:
-        """What no sweep deletes: ``kept`` session files in the shards that hold messages state.db lacks, the ``files`` and ``bytes`` of ``sessions/.trash`` (a damaged, released or replaced file stays there until someone removes it), and ``unfinished``: 1 while a restore that began to replace state.db and its session files has not ended (``SESSION_RESTORE_RECORD``)."""
+        """What nothing deletes on its own: ``kept`` session files in the shards that hold messages state.db lacks; the ``files`` and ``bytes`` set aside in ``sessions/.trash``; ``staging`` files (``staging_bytes``) killed heats and restores left in the shards; ``state_copies`` (``state_copy_bytes``) of state.db killed imports left beside it; and ``unfinished``: 1 while a restore that began to replace state.db and its session files has not ended (``SESSION_RESTORE_RECORD``)."""
+        ...
+
+    def purge_session_files(self, *, dry_run: bool = False) -> list[dict[str, Any]]:
+        """Go through every file set aside in ``sessions/.trash`` and delete those that hold no message, or whose every message the store or the session's live file holds: the one place a session file that holds messages is deleted, run by a person (``hermes sessions purge``). One entry per file: ``path``, ``bytes``, ``why`` it is there, ``deleted`` (with ``dry_run``: would be) and why it was ``kept``."""
         ...
 
     def remove_session_files(self, session_ids: Iterable[str]) -> int:

@@ -83,7 +83,7 @@ def _session_file_door(store):
 
 
 def remove_session_stores(store, session_ids: Sequence[str]) -> None:
-    """Move the SQLite file of each deleted session (``sessions/<2 hex>/<id>.db``, the session's whole transcript) to ``sessions/.trash``; the sweep deletes it a day later. A failure is logged and never blocks a store operation: the sweep comes back to the file."""
+    """Move the SQLite file of each deleted session (``sessions/<2 hex>/<id>.db``, the session's whole transcript) to ``sessions/.trash``, where nothing deletes it but `hermes sessions purge`. A failure is logged and never blocks a store operation: the sweep comes back to the file."""
     try:
         if (door := _session_file_door(store)) is not None:
             door.remove_session_files(session_ids)
@@ -98,17 +98,23 @@ def session_gone(store, gone, *, primary: Optional[str] = None) -> None:
         remove_session_stores(store, gone.session_ids)
 
 
+#: Above this many bytes of set-aside session files, staging files and state.db copies, each maintenance pass (one a day) logs one WARNING.
+SET_ASIDE_WARN_BYTES = 1 << 30
+
+
 def sweep_session_stores(store) -> None:
-    """The one caller of the session-file sweep: each automatic maintenance pass trashes the files no session names and deletes what has been in the trash for a day."""
+    """The one caller of the session-file sweep: each automatic maintenance pass sets aside the files no session names. Nothing deletes a set-aside file but `hermes sessions purge`, so the pass says, once, what is waiting when it passes ``SET_ASIDE_WARN_BYTES``."""
     try:
         if (door := _session_file_door(store)) is None:
             return
         if any((done := door.sweep_session_files()).values()):
-            logger.info("state.db auto-maintenance: session files: %d moved to the trash, %d deleted, %d kept (they hold messages state.db lacks)", done["trashed"], done["deleted"], done["kept"])
-        if (held := door.kept_session_files())["unfinished"]:
-            logger.error("state.db auto-maintenance: this home is HALF-CHANGED: a restore or import began to replace state.db and its session files and did not end (%s); run the same restore or import again", SESSION_RESTORE_RECORD)
-        if held["kept"] or held["files"]:  # what no sweep deletes: nothing else measures it
-            logger.log(logging.WARNING if held["kept"] else logging.INFO, "state.db auto-maintenance: session files: %d kept in the shards hold messages state.db lacks; sessions/.trash holds %d file(s), %.1f MB (a damaged, released or replaced file stays until it is removed by hand)", held["kept"], held["files"], held["bytes"] / 1e6)
+            logger.info("state.db auto-maintenance: session files: %d set aside in sessions/.trash, %d empty staging file(s) deleted, %d kept in their shards (they hold messages state.db lacks)", done["trashed"], done["deleted"], done["kept"])
+        held = door.kept_session_files()
+        if held["unfinished"]:
+            logger.error("state.db auto-maintenance: this home is HALF-CHANGED: a restore or import began to replace state.db and its session files and did not end (%s); `hermes sessions settle --keep-current` or `--take-archive` settles it", SESSION_RESTORE_RECORD)
+        waiting = held["bytes"] + held["staging_bytes"] + held["state_copy_bytes"]
+        if held["kept"] or waiting > SET_ASIDE_WARN_BYTES:
+            logger.warning("state.db auto-maintenance: session files nothing deletes: %d kept in the shards, %d set aside (%.1f MB), %d staging file(s) of killed runs (%.1f MB), %d state.db cop(ies) of killed imports (%.1f MB). `hermes sessions status` lists them; `hermes sessions purge` deletes the set-aside ones whose messages are all held elsewhere", held["kept"], held["files"], held["bytes"] / 1e6, held["staging"], held["staging_bytes"] / 1e6, held["state_copies"], held["state_copy_bytes"] / 1e6)
     except Exception as exc:  # health: allow BLE001 -- a failing sweep never blocks the pass
         logger.warning("the session-file sweep failed: %s", exc)
 

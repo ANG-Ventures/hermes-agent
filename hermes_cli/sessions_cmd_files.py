@@ -1,11 +1,15 @@
-"""``hermes sessions prepare | heat | fold | release``: a session's own SQLite file, by hand (``sqlite-sessions``).
+"""``hermes sessions prepare | heat | fold | release | status | purge | settle``: a session's own SQLite file, by
+hand (``sqlite-sessions``).
 
 No turn makes or uses a session file yet. These four commands are the only way one comes to be and goes away
 (``prepare`` and ``heat`` need the provider; ``fold`` and ``release``, the ways back, run under any):
 ``prepare`` makes the directories once, ``heat`` moves a session out of ``state.db`` into its file, ``fold`` checks it
 back in, and ``release`` gives a session whose file is gone or empty back to ``state.db`` with what ``state.db`` holds,
 saying what is lost before it does; with ``--discard-file`` also one whose file is there and will not fold. Each
-prints one line per session: id, rows, seconds, result.
+prints one line per session: id, rows, seconds, result. Nothing deletes a session file that holds messages on its
+own: it is set aside in ``sessions/.trash``. ``status`` says how much is waiting there, ``purge`` lists each
+set-aside file and deletes those whose messages are all held elsewhere, and ``settle`` is the way out of a home a
+restore or import left half-changed.
 """
 from __future__ import annotations
 
@@ -18,7 +22,7 @@ if TYPE_CHECKING:
 PROVIDER = "sqlite-sessions"
 #: The two ways back to state.db, which a profile needs most after its provider was set back with a session still
 #: in its file: they run under any provider.
-_ANY_PROVIDER = frozenset({"fold", "release"})
+_ANY_PROVIDER = frozenset({"fold", "release", "status", "purge", "settle"})
 
 
 def _line(session_id: str, rows: object, seconds: float, result: str) -> None:
@@ -98,7 +102,58 @@ def _release(admin, args) -> int:
     return 0
 
 
-_ACTIONS = {"prepare": _prepare, "heat": _heat, "fold": _fold, "release": _release}
+def _status(admin, args) -> int:
+    from hermes_cli.sizefmt import format_bytes
+
+    held = admin.kept_session_files()
+    print(f"sessions in a file of their own: {len(admin.sessions_in_files())}")
+    print(f"set aside in sessions/.trash: {held['files']} file(s), {format_bytes(held['bytes'])} "
+          "(`hermes sessions purge --dry-run` lists each and why it is there)")
+    print(f"kept in their shards with messages state.db lacks: {held['kept']}")
+    print(f"staging files left by killed heats and restores: {held['staging']}, {format_bytes(held['staging_bytes'])}")
+    print(f"state.db copies left by killed imports: {held['state_copies']}, {format_bytes(held['state_copy_bytes'])}")
+    print("half-changed: " + ("YES, a restore or import began and did not end: `hermes sessions settle "
+                              "--keep-current` or `--take-archive`" if held["unfinished"] else "no"))
+    return 0
+
+
+def _purge(admin, args) -> int:
+    from hermes_cli.sizefmt import format_bytes
+
+    listed = admin.purge_session_files(dry_run=args.dry_run)
+    verb = "would delete" if args.dry_run else "deleted"
+    for entry in listed:
+        print(f"{entry['path']}\t{format_bytes(entry['bytes'])}\tthere because {entry['why']}\t"
+              + (verb if entry["deleted"] else f"KEPT: {entry['kept']}"))
+    gone = [entry for entry in listed if entry["deleted"]]
+    print(f"{len(listed)} file(s) set aside: {verb} {len(gone)} ({format_bytes(sum(entry['bytes'] for entry in gone))}), "
+          f"kept {len(listed) - len(gone)}. A kept file holds messages nothing else holds: it is a SQLite database, "
+          "and only removing it by hand deletes it.")
+    return 0
+
+
+def _settle(admin, args) -> int:
+    from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
+    from hermes_cli.sessions_settle import settle_unit
+    from hermes_constants import get_hermes_home
+
+    if args.keep_current == args.take_archive:
+        print("✗ Pass one of --keep-current and --take-archive.")
+        return 1
+    home = get_hermes_home()
+    try:
+        with exclusive_maintenance([home.absolute(), home.resolve()]):
+            said = settle_unit(home, take_archive=args.take_archive)
+    except (OSError, OwnershipConflict) as exc:
+        print(f"✗ {exc}")
+        return 1
+    for line in said:
+        print(line)
+    return 0
+
+
+_ACTIONS = {"prepare": _prepare, "heat": _heat, "fold": _fold, "release": _release, "status": _status,
+            "purge": _purge, "settle": _settle}
 
 
 def cmd_session_files(args) -> int:

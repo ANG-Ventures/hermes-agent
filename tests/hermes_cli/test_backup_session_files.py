@@ -1080,7 +1080,7 @@ def test_an_import_interrupted_after_state_db_was_replaced_leaves_the_unit_whole
     persistence_assembly.close_all_stores()
     assert _whole(home) and _file_texts(home) == ["before the heat", "in heat 1"] and _unfinished(home) is None
     assert [_texts_of(path)[-1] for path in _trash(home, ".replaced")] == ["only in heat 2"]
-    assert "state.db WAS replaced and its session files are in place" in capsys.readouterr().out
+    assert "finished: state.db holds exactly what it brought, and its session files are in place" in capsys.readouterr().out
 
 
 def test_an_import_whose_restore_step_fails_after_it_replaced_state_db_does_not_say_untouched(home, monkeypatch, capsys):
@@ -1106,8 +1106,8 @@ def test_an_import_that_is_refused_puts_the_session_files_back_and_says_so_after
     _imported(home, archive, monkeypatch)
     out = capsys.readouterr().out
     assert _whole(home) and _file_texts(home) == ["before the heat", "in heat 1", "only in heat 2"]
-    assert _trash(home, ".replaced") == [] and _unfinished(home) is None
-    assert "Checked afterwards: state.db is the one from before and the session files are back" in out
+    assert [_texts_of(path)[-1] for path in _trash(home, ".replaced")] == ["in heat 1"] and _unfinished(home) is None
+    assert "Checked afterwards by content: state.db holds exactly what it held before and the session files are back" in out
 
 
 def _import_killed_before_state_db(home, archive) -> None:
@@ -1143,9 +1143,10 @@ def test_an_import_killed_between_the_session_files_and_state_db_is_undone_by_th
     monkeypatch.setattr(backup_restore, "_safe_restore_db", lambda src, dst: False)
     _imported(home, archive if second == "refused" else _zip_without(archive, "state.db", _rel(home)), monkeypatch)
     out = capsys.readouterr().out
-    assert "had stopped half-way; it was undone" in out and _unfinished(home) is None
+    assert "nothing was written since; it was undone" in out and _unfinished(home) is None
     assert _whole(home) and _file_texts(home) == ["before the heat", "in heat 1", "only in heat 2"]
-    assert _trash(home, ".replaced") == []
+    # The archive's file, each time one was put in place and taken out again: set aside, never unlinked.
+    assert [_texts_of(path)[-1] for path in _trash(home, ".replaced")] == ["in heat 1"] * (2 if second == "refused" else 1)
 
 
 @pytest.mark.platforms("posix")
@@ -1162,7 +1163,7 @@ def test_a_snapshot_restore_undoes_what_a_killed_import_left_before_it_looks_at_
     assert restore_quick_snapshot(snapshot, hermes_home=home) is True
     persistence_assembly.close_all_stores()
     assert _whole(home) and _file_texts(home) == ["before the heat", "in heat 1"] and _unfinished(home) is None
-    assert [_texts_of(path)[-1] for path in _trash(home, ".replaced")] == ["only in heat 2"]
+    assert sorted(_texts_of(path)[-1] for path in _trash(home, ".replaced")) == ["in heat 1", "only in heat 2"]
 
 
 def test_a_restore_that_cannot_write_a_session_file_changes_nothing(home, monkeypatch):
@@ -1193,5 +1194,242 @@ def test_a_restore_whose_state_db_is_refused_puts_the_session_files_back(home, m
     assert restore_quick_snapshot(snapshot, hermes_home=home) is False
     persistence_assembly.close_all_stores()
     assert _whole(home) and _file_texts(home) == ["before the heat", "only in heat 2"]
-    assert _trash(home, ".replaced") == [] and _unfinished(home) is None
+    # The snapshot's file, which the restore had put in place, is set aside: nothing is unlinked.
+    assert len(_trash(home, ".replaced")) == 1 and _unfinished(home) is None
+
+
+# --- Round 5 (operator rulings S2, S3 on the second reader's N4 to N8) ---
+
+
+def _heat_2_over_a_snapshot_and_an_archive_of_heat_1(home):
+    _heated(home, "in heat 1")
+    snapshot = create_quick_snapshot(hermes_home=home)
+    archive = _full_zip(home)
+    door = _opened(home)[1]
+    assert door.fold_session("one").status == "folded"
+    assert door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_GRACE_S)["trashed"] == 1
+    _heated(home, "only in heat 2")
+    return snapshot, archive
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("take_archive", [False, True])
+def test_a_half_changed_home_written_since_is_refused_by_all_three_and_settled_by_one_command(
+        home, monkeypatch, capsys, caplog, take_archive):
+    """Reader N4: after a killed import and ONE message written since, import, snapshot restore and the update
+    guard each refused for good and said to run the same command again. They refuse with one message that names
+    ``hermes sessions settle``, and either way of it leaves a whole home and deletes nothing."""
+    from hermes_cli import backup_restore
+    from hermes_cli.sessions_settle import settle_unit
+
+    snapshot, archive = _heat_2_over_a_snapshot_and_an_archive_of_heat_1(home)
+    _import_killed_before_state_db(home, archive)
+    seed_session(_opened(home)[0], "late", "cli")  # written since the kill
+    _imported(home, archive, monkeypatch)
+    out = capsys.readouterr().out
+    with caplog.at_level(logging.ERROR):
+        assert restore_quick_snapshot(snapshot, hermes_home=home) is False
+    with pytest.raises(OSError) as guard:
+        backup_restore.change_unit(home, None, [], lambda: True, keep_live=True, what="update restore")
+    for said in (out, caplog.text, str(guard.value)):
+        assert "HALF-CHANGED" in said and "hermes sessions settle --keep-current" in said and "--take-archive" in said
+        assert "Run the same" not in said
+    persistence_assembly.close_all_stores()
+    assert not _whole(home) and _unfinished(home) is not None
+    persistence_assembly.close_all_stores()
+    settle_unit(home, take_archive=take_archive)
+    persistence_assembly.close_all_stores()
+    assert _unfinished(home) is None and _whole(home)
+    mine, other = (["before the heat", "in heat 1"], "only in heat 2") if take_archive else (
+        ["before the heat", "in heat 1", "only in heat 2"], "in heat 1")
+    assert _file_texts(home) == mine and [_texts_of(path)[-1] for path in _trash(home, ".replaced")] == [other]
+    assert not list((home / "sessions").glob("??/.*.restoring"))
+    assert settle_unit(home, take_archive=take_archive)[0].endswith("nothing to settle")
+    capsys.readouterr()
+    _imported(home, archive, monkeypatch)  # and the next import runs
+    assert "HALF-CHANGED" not in capsys.readouterr().out and _unfinished(home) is None and _whole(home)
+
+
+def test_a_failure_after_state_db_was_replaced_is_told_by_what_state_db_holds(home, monkeypatch, capsys):
+    """Reader N5: ``state.db`` was told from the one before by the files it names and its row counts. With those
+    equal (one row edited since the backup) a replaced ``state.db`` was called "the one from before", and the
+    old session file was put back under it."""
+    from hermes_cli import backup_restore
+
+    _heated(home, "in heat 1")
+    archive = _full_zip(home)
+    _written(home, "since the backup")
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        conn.execute("UPDATE sessions SET title = 'edited since the backup' WHERE id = 'one'")
+        conn.commit()
+    restore = backup_restore._safe_restore_db
+    monkeypatch.setattr(backup_restore, "_safe_restore_db", lambda src, dst: restore(src, dst) and False)
+    _imported(home, archive, monkeypatch)
+    out = capsys.readouterr().out
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        assert conn.execute("SELECT title FROM sessions WHERE id = 'one'").fetchone()[0] != "edited since the backup"
+    assert "WAS replaced" in out and "what it held before" not in out
+    assert _whole(home) and _file_texts(home) == ["before the heat", "in heat 1"] and _unfinished(home) is None
+    assert [_texts_of(path)[-1] for path in _trash(home, ".replaced")] == ["since the backup"]
+
+
+def test_an_archived_state_db_that_cannot_say_which_files_it_names_is_not_imported(home, monkeypatch, capsys):
+    """Reader N7: with its positions table gone the archived ``state.db`` was read as naming no file and imported
+    as complete: the session was registered in a file, and write, fold and release all refused."""
+    archive = _heat_2_over_an_archive_of_heat_1(home)
+    staged = home.parent / "archived-state.db"
+    with zipfile.ZipFile(archive) as source:
+        staged.write_bytes(source.read("state.db"))
+    with closing(sqlite3.connect(staged)) as conn:
+        conn.execute("DROP TABLE session_file_positions")
+        conn.commit()
+    broken = _zip_without(archive, "state.db")
+    with zipfile.ZipFile(broken, "a") as target:
+        target.write(staged, "state.db")
+    _imported(home, broken, monkeypatch)
+    assert "does not say which session files it names" in capsys.readouterr().out
+    assert _whole(home) and _file_texts(home)[-1] == "only in heat 2" and _unfinished(home) is None
+
+
+def test_a_restore_refuses_a_place_whose_file_is_gone_and_whose_wal_is_there(home):
+    """Reader N6: the restore linked the snapshot's file beside the WAL of a file that was gone, SQLite read that
+    WAL into it, and the restore reported success over a file that no longer read."""
+    _heated(home, "in heat 1")
+    snapshot = create_quick_snapshot(hermes_home=home)
+    persistence_assembly.close_all_stores()
+    path = session_file.path_for(home, "one")
+    path.unlink()
+    Path(f"{path}-wal").write_bytes(b"what a file that is gone had not checkpointed" * 100)
+    assert restore_quick_snapshot(snapshot, hermes_home=home) is False
+    assert not path.exists() and _unfinished(home) is None and not list(path.parent.glob(".*.restoring"))
+
+
+def test_an_archive_member_at_a_session_files_place_but_for_case_is_left_out(home, monkeypatch, capsys):
+    """On a volume that folds case ``Sessions/76/one.db`` is the live session file, written over in place."""
+    archive = _heat_2_over_an_archive_of_heat_1(home)
+    shard, name = _rel(home).split("/")[1:]
+    with zipfile.ZipFile(archive) as source:
+        data = source.read(_rel(home))
+    with zipfile.ZipFile(archive, "a") as target:
+        for spelled in (f"Sessions/{shard}/{name}", f"sessions/{shard.upper()}/{name}", f"sessions/{shard}/{name[:-3]}.DB",
+                        f"SESSIONS/{shard}/{name}-wal"):
+            if spelled != _rel(home):
+                target.writestr(spelled, data)
+    _imported(home, archive, monkeypatch)
+    out = capsys.readouterr().out
+    assert out.count("only by case") >= 3, out
+    # Nothing of them was written (the import's reservation leaves its lock file in each database's directory).
+    assert {path.name for spelled in ("Sessions", "SESSIONS") for path in home.glob(f"{spelled}/*/*")} <= {"gateway.lock"}
+    assert not list((home / "sessions").glob("*/*.DB")) and _whole(home)
+
+
+@pytest.mark.platforms("posix")
+def test_a_half_changed_home_is_not_backed_up_as_a_whole_one(home, capsys):
+    """Reader N8: a quick snapshot and a full backup of a half-changed home were published as whole, and
+    importing the backup said "Import complete" with the older session file under the newer ``state.db``."""
+    archive = _heat_2_over_an_archive_of_heat_1(home)
+    _import_killed_before_state_db(home, archive)
+    snapshot = create_quick_snapshot(hermes_home=home)
+    assert "HALF-CHANGED" in capsys.readouterr().out
+    if snapshot is not None:
+        files = json.loads((home / "state-snapshots" / snapshot / "manifest.json").read_text())["files"]
+        assert "state.db" not in files and not [rel for rel in files if rel.startswith("sessions/")]
+    from hermes_cli.backup_restore import ZipSessionUnit
+
+    unit = ZipSessionUnit(home)
+    unit._copied.add("")
+    assert any("HALF-CHANGED" in line for line in unit.why(print))
+
+
+def test_status_and_purge_say_what_is_set_aside(home, capsys):
+    from hermes_cli import sessions_cmd_files
+
+    _heat_2_over_an_archive_of_heat_1(home)
+    door = _opened(home)[1]
+    sessions_cmd_files._status(door, types.SimpleNamespace())
+    sessions_cmd_files._purge(door, types.SimpleNamespace(dry_run=True))
+    out = capsys.readouterr().out
+    assert "set aside in sessions/.trash: 1 file(s)" in out and "half-changed: no" in out
+    assert "there because a fold or a newer heat left it behind\twould delete" in out and len(_trash(home)) == 1
+    sessions_cmd_files._purge(door, types.SimpleNamespace(dry_run=False))
+    assert "1 file(s) set aside: deleted 1" in capsys.readouterr().out and _trash(home) == []
+
+
+def test_a_home_with_no_session_file_to_bring_gets_the_write_of_state_db_as_it_was_before_session_files(home):
+    """Every home goes through ``change_unit``, the default provider's too. With no session file to bring it adds
+    nothing: what the write of ``state.db`` answers is passed on, what it raises is raised as it is, and no
+    record is written (the differential against main, card t_7a997dfd round 5)."""
+    from hermes_cli import backup_restore
+
+    def full():
+        assert _unfinished(home) is None
+        raise OSError(28, "No space left on device")
+
+    assert backup_restore.change_unit(home, None, [], lambda: False).value is False
+    with pytest.raises(OSError) as raised:
+        backup_restore.change_unit(home, None, [], full)
+    assert not isinstance(raised.value, backup_restore.UnitError) and raised.value.errno == 28
+    assert _unfinished(home) is None
+
+
+def test_the_record_of_a_session_file_equals_the_registry_row_that_names_it(home):
+    """The first reader's rig compares the two whole (``fullback f9``): with the file's version and mark made
+    part of the record, 19 of 20 whole restores read as "restored over a half unit"."""
+    _heated(home, "in heat 1")
+    (named,) = _opened(home)[1].session_file_registry()
+    assert _record(home) == named and _record(home).version is not None and named.version is None
+
+
+def _damaged(home, byte: bytes) -> None:
+    """The root page of ``messages`` in the home's ``state.db`` is garbage."""
+    persistence_assembly.close_all_stores()
+    with closing(sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True)) as conn:
+        page = conn.execute("SELECT rootpage FROM sqlite_schema WHERE name = 'messages'").fetchone()[0]
+        size = conn.execute("PRAGMA page_size").fetchone()[0]
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    with open(home / "state.db", "r+b") as handle:
+        handle.seek((page - 1) * size)
+        handle.write(byte * size)
+
+
+@pytest.mark.platforms("posix")
+def test_a_state_db_that_cannot_be_read_is_never_taken_for_the_one_a_restore_brought(home):
+    from hermes_cli import backup_restore
+
+    _import_killed_before_state_db(home, _heat_2_over_an_archive_of_heat_1(home))
+    path = home / backup_restore.UNIT_RECORD
+    path.write_text(json.dumps({**json.loads(path.read_text()), "hash_incoming": backup_restore.UNREADABLE}))
+    _damaged(home, b"\xff")
+    with pytest.raises(backup_restore.UnitError, match="HALF-CHANGED"):
+        backup_restore.finish_unit(home)
+    assert _unfinished(home) is not None
+
+
+def test_an_update_restore_that_failed_over_a_damaged_state_db_is_undone_and_the_next_one_runs(home, monkeypatch, capsys):
+    """The update guard replaces a ``state.db`` that cannot be read. When its write failed (a full disk) the
+    restore's own cleanup changed bytes of that file, and the home stayed half-changed for good: no digest of a
+    damaged file equals another. Two unreadable ``state.db`` are the same side."""
+    from hermes_cli import backup_restore, update_cmd_maint
+
+    _heated(home, "in heat 1")
+    snap_state = home / "state-snapshots" / create_quick_snapshot(hermes_home=home) / "state.db"
+    assert _opened(home)[1].fold_session("one").status == "folded"
+    _heated(home, "only in heat 2")  # another heat is live: the restore moves its file aside
+    _damaged(home, b"\xff")
+    assert backup_restore._state_hash(home / "state.db") == backup_restore.UNREADABLE
+
+    def full(src, dst):
+        _damaged(home, b"\xfe")  # what the failed write's cleanup does: other bytes, as unreadable
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backup_restore, "_safe_restore_db", full)
+        assert update_cmd_maint._restore_state_db_from_snapshot(home / "state.db", snap_state) is False
+    assert "cannot be read as a store, as before" in capsys.readouterr().out and _unfinished(home) is None
+    assert _file_texts(home)[-1] == "only in heat 2"  # back at its place
+    assert update_cmd_maint._restore_state_db_from_snapshot(home / "state.db", snap_state) is True
+    persistence_assembly.close_all_stores()
+    assert _whole(home) and _file_texts(home) == ["before the heat", "in heat 1"] and _unfinished(home) is None
+    assert sorted(_texts_of(path)[-1] for path in _trash(home, ".replaced"))[-1] == "only in heat 2"
 

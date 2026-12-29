@@ -291,7 +291,12 @@ def test_a_file_of_another_heat_that_was_given_the_same_block_is_never_swept(at,
     with pytest.raises(SessionFileRefused) as refused:
         at.door.heat_session("one")
     assert refused.value.reason == "differs" and at.shards() == ["one.db"] and at.state() is None
-    assert at.door.remove_session_files(["one"]) == 0 and at.shards() == ["one.db"]
+    # A delete of the session sets it aside, and nothing deletes it from there: the purge keeps it and says why.
+    assert at.door.remove_session_files(["one"]) == 1 and at.shards() == []
+    at.door.sweep_session_files(now=time.time() + 40 * session_file.TRASH_KEEP_S)
+    (entry,) = [entry for entry in at.door.purge_session_files(dry_run=True) if entry["path"].endswith(".deleted")]
+    assert not entry["deleted"] and "neither state.db nor the session's file holds" in entry["kept"]
+    assert Path(entry["path"]).name in at.trash()
 
 
 def test_a_fold_does_not_bring_home_the_file_of_another_heat_with_the_registered_block(at):
@@ -306,7 +311,7 @@ def test_a_fold_does_not_bring_home_the_file_of_another_heat_with_the_registered
     assert at.state() == "file" and at.texts() == ["before the heat"] and at.shards() == ["one.db"]
 
 
-def test_a_delete_by_the_restored_state_db_does_not_trash_the_only_copy(at, caplog, tmp_path):
+def test_a_delete_by_the_restored_state_db_sets_the_only_copy_aside_and_nothing_deletes_it(at, tmp_path):
     """Prism 939136cda597: to the restored ``state.db`` the session is old, open and empty, so the automatic prune
     deletes it, and the cleanup after a delete moved its file to the trash, where the sweep deleted it a day
     later. The sweep's own check never saw it."""
@@ -318,14 +323,13 @@ def test_a_delete_by_the_restored_state_db_does_not_trash_the_only_copy(at, capl
     at.write_file(2, "fresh")
     at.put_back(before)
     removed = at.store.sessions.delete("fresh", media_root=str(tmp_path))
-    with caplog.at_level(logging.ERROR, logger="hermes_state"):
-        after_sessions_removed(at.store, at.home, removed, reason="prune", primary="fresh",
-                               sessions_dir=at.home / "sessions")
-    assert at.shards() == ["fresh.db"] and at.trash() == []
-    assert len(said := _kept_pages(caplog)) == 1 and "2 message(s)" in said[0] and "its only copy" in said[0]
-    old = time.time() - 2 * session_file.TRASH_KEEP_S
-    os.utime(at.file("fresh"), (old, old))
-    assert at.door.sweep_session_files(now=time.time() + 40 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0, "kept": 1}
+    after_sessions_removed(at.store, at.home, removed, reason="prune", primary="fresh", sessions_dir=at.home / "sessions")
+    (name,) = at.trash()
+    assert at.shards() == [] and name.endswith(".deleted")
+    assert at.door.sweep_session_files(now=time.time() + 40 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0, "kept": 0}
+    (entry,) = at.door.purge_session_files()
+    assert not entry["deleted"] and "2 message(s)" in entry["kept"] and "no such session" in entry["kept"]
+    assert at.trash() == [name] and _trashed_texts(at, name)[-1] == "since the heat 1"
 
 
 def test_the_only_copy_of_a_session_made_after_the_backup_is_kept(at, caplog):
@@ -364,7 +368,9 @@ def test_a_fold_left_file_that_holds_a_row_state_db_no_longer_has_is_kept(at):
     with pytest.raises(Stop):
         at.door.heat_session("one", on_step=die)
     assert at.shards() == [] and at.state() is None and not list((at.home / "sessions").glob("??/.*"))
-    assert at.door.heat_session("one").status == "heated" and len(at.trash()) == 1
+    # In the trash: the file the fold left (the row state.db dropped since is taken for a rewind: the heat does not
+    # bring it back, and sets the file aside), and the copy the stopped heat made (it holds messages).
+    assert at.door.heat_session("one").status == "heated" and len(at.trash()) == 2
 
 
 # ── declined (d): a release and the file's WAL ──
@@ -523,6 +529,8 @@ def _what_a_heat_killed_after_its_copy_left(at: _Home) -> Path:
     with pytest.raises(_Died):
         at.door.heat_session("one", on_step=killed)
     made, data = left[0]
+    for aside in (at.home / "sessions" / ".trash").glob(".one.db.*.unfinished*"):
+        aside.unlink()  # a heat that raised set its copy aside; one that was killed did nothing
     made.write_bytes(data)
     old = time.time() - 2 * session_file.TRASH_KEEP_S
     os.utime(made, (old, old))
@@ -536,19 +544,35 @@ def test_what_a_killed_heat_left_is_kept_when_state_db_was_put_back_from_before_
     seed_messages(at.store, "one", {"role": "user", "content": "after the copy of state.db"})
     made = _what_a_heat_killed_after_its_copy_left(at)
     at.put_back(before)
-    with caplog.at_level(logging.ERROR, logger="hermes_state"):
+    with caplog.at_level(logging.WARNING, logger="hermes_state"):
         for days in (2, 4):
             assert at.door.sweep_session_files(now=time.time() + days * session_file.TRASH_KEEP_S)["deleted"] == 0
     (kept,) = (at.home / "sessions" / ".trash").glob("*.unfinished")
     with closing(sqlite3.connect(kept)) as conn:
         assert [row[0] for row in conn.execute("SELECT content FROM messages ORDER BY id")] == [
             "before the heat", "after the copy of state.db"]
-    assert not made.exists() and sum("left unfinished" in record.getMessage() for record in caplog.records) == 1
+    # Said twice: by the heat that raised (the helper) and by the sweep.
+    assert not made.exists() and sum("left unfinished" in record.getMessage() for record in caplog.records) == 2
 
 
-def test_what_a_killed_heat_left_is_deleted_when_state_db_holds_all_of_it(at):
+def test_what_a_killed_heat_left_is_set_aside_by_the_sweep_and_deleted_by_the_purge_when_state_db_holds_all_of_it(at):
     made = _what_a_heat_killed_after_its_copy_left(at)
     seed_messages(at.store, "one", {"role": "user", "content": "state.db went on"})
+    assert at.door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)["deleted"] == 0
+    (name,) = at.trash()
+    assert not made.exists() and name.endswith(".unfinished")
+    (entry,) = at.door.purge_session_files()
+    assert entry["deleted"] and entry["why"] == "a heat that did not finish left it" and at.trash() == []
+
+
+def test_the_sweep_deletes_what_a_killed_heat_left_only_when_it_holds_no_message(at):
+    """The one thing the sweep deletes: a heat's staging file that holds no message."""
+    made = _what_a_heat_killed_after_its_copy_left(at)
+    with closing(sqlite3.connect(made)) as conn:
+        conn.execute("DROP TRIGGER IF EXISTS session_file_block_delete")
+        conn.execute("DELETE FROM tool_attempts")
+        conn.execute("DELETE FROM messages")
+        conn.commit()
     assert at.door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)["deleted"] == 1
     assert not made.exists() and at.trash() == []
 
@@ -562,38 +586,13 @@ def test_what_a_killed_heat_left_is_kept_when_only_it_holds_the_later_session_ro
         conn.commit()
     made = _what_a_heat_killed_after_its_copy_left(at)
     at.put_back(before)
-    with caplog.at_level(logging.ERROR, logger="hermes_state"):
+    with caplog.at_level(logging.WARNING, logger="hermes_state"):
         assert at.door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)["deleted"] == 0
     (kept,) = (at.home / "sessions" / ".trash").glob("*.unfinished")
     with closing(sqlite3.connect(kept)) as conn:
         assert conn.execute("SELECT title FROM sessions").fetchall() == [("the later title",)]
-    assert not made.exists() and sum("left unfinished" in record.getMessage() for record in caplog.records) == 1
-
-
-def test_what_a_killed_heat_left_is_kept_when_state_db_is_put_back_while_it_is_gone_through(at, caplog):
-    """Prism c1c2a3ee27b5: the copy's messages were counted against a read of ``state.db`` made before the read
-    that compared the two. With ``state.db`` put back between them to one that has the heat's record and not a
-    message the heat copied, the count said none and the copy, the only file with that message, was deleted."""
-    made = _what_a_heat_killed_after_its_copy_left(at)
-    put_back = []
-
-    def read(fn):
-        with at.door._reader() as reader:
-            got = reader._read_retrying_ioerr(fn)
-        if isinstance(got, dict) and not put_back:  # state.db's messages were read: now it is put back
-            with closing(sqlite3.connect(at.home / "state.db")) as live:
-                live.execute("DELETE FROM messages WHERE session_id = 'one'")
-                live.commit()
-            put_back.append(True)
-        return got
-
-    with caplog.at_level(logging.ERROR, logger="hermes_state"):
-        assert session_move._unfinished(read, made, "one") is False
-    assert put_back and at.texts() == []
-    (kept,) = (at.home / "sessions" / ".trash").glob("*.unfinished")
-    with closing(sqlite3.connect(kept)) as conn:
-        assert [row[0] for row in conn.execute("SELECT content FROM messages ORDER BY id")] == ["before the heat"]
-    assert not made.exists()
+    # Said twice: by the heat that raised (the helper) and by the sweep.
+    assert not made.exists() and sum("left unfinished" in record.getMessage() for record in caplog.records) == 2
 
 
 def test_a_heat_refused_because_state_db_was_put_back_keeps_the_copy_it_made(at, caplog):
@@ -608,7 +607,7 @@ def test_a_heat_refused_because_state_db_was_put_back_keeps_the_copy_it_made(at,
             with closing(sqlite3.connect(before)) as source, closing(sqlite3.connect(at.home / "state.db")) as live:
                 source.backup(live)
 
-    with caplog.at_level(logging.ERROR, logger="hermes_state"), pytest.raises(SessionFileRefused):
+    with caplog.at_level(logging.WARNING, logger="hermes_state"), pytest.raises(SessionFileRefused):
         at.door.heat_session("one", on_step=put_back)
     assert at.texts() == ["before the heat"] and at.shards() == [] and not list(at.file().parent.glob(".*.heating"))
     (kept,) = (at.home / "sessions" / ".trash").glob("*.unfinished")
@@ -620,17 +619,21 @@ def test_a_heat_refused_because_state_db_was_put_back_keeps_the_copy_it_made(at,
     assert kept.exists()
 
 
-def test_a_heat_refused_because_the_session_was_written_meanwhile_leaves_no_copy(at):
-    """The same refusal with ``state.db`` gone on, not put back: it holds everything the copy holds, and the
-    record of this heat says it is the file the heat copied from."""
+def test_a_heat_refused_because_the_session_was_written_meanwhile_leaves_a_copy_the_purge_deletes(at):
+    """The same refusal with ``state.db`` gone on, not put back. The heat cannot tell the two apart without a
+    record, and a record decides nothing: the copy is set aside, and the purge, which goes through it, deletes
+    it because ``state.db`` holds every message of it."""
     def written(step: str) -> None:
         if step == "heat:2":
             seed_messages(at.store, "one", {"role": "user", "content": "written during the heat"})
 
     with pytest.raises(SessionFileRefused):
         at.door.heat_session("one", on_step=written)
-    assert at.trash() == [] and not list(at.file().parent.glob(".*.heating"))
+    (name,) = at.trash()
+    assert name.endswith(".unfinished") and not list(at.file().parent.glob(".*.heating"))
     assert at.texts() == ["before the heat", "written during the heat"]
+    assert [entry["deleted"] for entry in at.door.purge_session_files(dry_run=True)] == [True] and at.trash() == [name]
+    assert [entry["deleted"] for entry in at.door.purge_session_files()] == [True] and at.trash() == []
 
 
 def test_the_sweep_leaves_a_hidden_heating_file_no_heat_of_this_store_made(at):
@@ -900,12 +903,36 @@ def test_what_no_sweep_deletes_is_counted_and_said_in_the_maintenance_pass(at, c
     _restored_before_the_heat(at)
     with caplog.at_level(logging.INFO, logger="hermes_state"):
         sweep_session_stores(at.store)
-    assert at.door.kept_session_files() == {"kept": 1, "files": 0, "bytes": 0, "unfinished": 0}
+    assert at.door.kept_session_files() == {**dict.fromkeys(session_move.KEPT_KEYS, 0), "kept": 1}
     assert any("1 kept in the shards" in record.getMessage() and record.levelno == logging.WARNING
                for record in caplog.records)
     assert at.door.release_session_file("one", discard_file=True).rows == 1
     held = at.door.kept_session_files()
     assert held["kept"] == 0 and held["files"] == 1 and held["bytes"] > 0
+
+
+def test_what_is_set_aside_is_never_removed_and_is_warned_of_once_it_passes_the_size(at, caplog, monkeypatch):
+    """Reader N11, N12: nothing bounds the set-aside files, the staging files of killed runs or the ``state.db``
+    copies of killed imports. Nothing is removed for them: they are counted, and warned of past a size."""
+    import session_retention
+
+    at.door.heat_session("one")
+    assert at.door.release_session_file("one", discard_file=True).rows == 1  # one file set aside
+    copy = at.home / ".state.db.left.dbimport"
+    copy.write_bytes(b"x" * 4096)  # what an import killed while it staged state.db leaves
+    held = at.door.kept_session_files()
+    assert held["files"] == 1 and held["state_copies"] == 1 and held["state_copy_bytes"] == 4096 and not held["kept"]
+
+    def warned() -> bool:
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="hermes_state"):
+            session_retention.sweep_session_stores(at.store)
+        return any("session files nothing deletes" in record.getMessage() and record.levelno == logging.WARNING
+                   for record in caplog.records)
+
+    assert not warned()
+    monkeypatch.setattr(session_retention, "SET_ASIDE_WARN_BYTES", held["bytes"] + 4095)
+    assert warned() and copy.exists() and len(at.trash()) == 1
 
 
 def test_a_fold_refuses_the_file_of_another_heat_that_was_made_long_after(at, monkeypatch):
@@ -966,29 +993,48 @@ def _trashed_texts(at: _Home, name: str) -> list[str]:
         return [row[0] for row in conn.execute("SELECT content FROM messages ORDER BY id")]
 
 
-def test_the_sweep_deletes_a_trashed_file_once_state_db_holds_every_message_of_it(at):
-    _folded_and_trashed(at)
-    assert at.door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 1, "kept": 0}
-    assert at.trash() == []
+def test_no_sweep_deletes_a_set_aside_file_and_the_purge_does_once_state_db_holds_every_message_of_it(at):
+    """Operator ruling S1: nothing deletes a file that holds messages on its own, whatever its name and age."""
+    name = _folded_and_trashed(at)
+    for days in (2, 400):
+        assert at.door.sweep_session_files(now=time.time() + days * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0, "kept": 0}
+    assert at.trash() == [name]
+    (entry,) = at.door.purge_session_files()
+    assert entry["deleted"] and entry["why"] == "a fold or a newer heat left it behind" and at.trash() == []
 
 
-def test_the_sweep_keeps_a_trashed_file_that_holds_turns_a_put_back_state_db_lacks(at, caplog):
+@pytest.mark.parametrize("name", ["one.db", "one.db.bak", "one.db.17.old", "notes.txt"])
+def test_a_file_in_the_trash_under_a_name_hermes_does_not_give_is_never_opened_or_deleted(at, name):
+    """Reader N3: a kept file someone moved into the trash by hand under another name was deleted by the sweep a
+    day later with no compare."""
+    at.door.heat_session("one")
+    at.write_file(2)
+    with closing(sqlite3.connect(at.file())) as live, closing(sqlite3.connect(at.home / "sessions" / ".trash" / name)) as copy:
+        live.backup(copy)
+    old = time.time() - 400 * session_file.TRASH_KEEP_S
+    os.utime(at.home / "sessions" / ".trash" / name, (old, old))
+    at.door.sweep_session_files()
+    (entry,) = at.door.purge_session_files()
+    assert not entry["deleted"] and "not a file Hermes set aside" in entry["kept"] and at.trash() == [name]
+
+
+def test_the_purge_keeps_a_set_aside_file_that_holds_turns_a_put_back_state_db_lacks(at):
     """Reader fault 4 (the 67 and the 18 of the history runs): fold, sweep to the trash, then ``state.db`` put
     back from before the turns. The trash held their last copy and the sweep deleted it a day later on its
     name and age."""
     before = at.backup()
     name = _folded_and_trashed(at)
     at.put_back(before)
-    with caplog.at_level(logging.ERROR, logger="hermes_state"):
-        assert at.door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0, "kept": 1}
-        assert at.door.sweep_session_files(now=time.time() + 4 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0, "kept": 0}
-    assert at.trash() == [name + ".kept"]
-    assert _trashed_texts(at, name + ".kept") == ["before the heat", "since the heat 0", "since the heat 1"]
-    assert sum("neither state.db nor the session's file holds" in record.getMessage() for record in caplog.records) == 1
+    for days in (2, 4):
+        assert at.door.sweep_session_files(now=time.time() + days * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0, "kept": 0}
+    (entry,) = at.door.purge_session_files()
+    assert not entry["deleted"] and "2 message(s) of session one that neither state.db nor the session's file holds" in entry["kept"]
+    assert at.trash() == [name]
+    assert _trashed_texts(at, name) == ["before the heat", "since the heat 0", "since the heat 1"]
     assert at.door.kept_session_files()["files"] == 1
 
 
-def test_the_sweep_deletes_a_trashed_copy_whose_turns_the_sessions_live_file_holds(at):
+def test_the_purge_deletes_a_set_aside_copy_whose_turns_the_sessions_live_file_holds(at):
     """``state.db`` lacks every turn of a session that is in its file: an older copy of that file in the trash
     (what a restore's undo leaves) is held by the live file, and one with a turn of its own is not."""
     at.door.heat_session("one")
@@ -1002,14 +1048,16 @@ def test_the_sweep_deletes_a_trashed_copy_whose_turns_the_sessions_live_file_hol
                 copy.commit()
         old = time.time() - 2 * session_file.TRASH_KEEP_S
         os.utime(trash / name, (old, old))
-    assert at.door.sweep_session_files()["deleted"] == 1 and at.trash() == ["one.db.2.kept"]
+    assert at.door.sweep_session_files()["deleted"] == 0 and at.trash() == ["one.db.1", "one.db.2"]
+    first, second = at.door.purge_session_files()
+    assert first["deleted"] and not second["deleted"] and "1 message(s)" in second["kept"] and at.trash() == ["one.db.2"]
 
 
 @pytest.mark.parametrize("put_back", [False, True])
-def test_a_deleted_sessions_file_is_swept_unless_state_db_holds_the_session_again(at, tmp_path, put_back):
-    """The owner's delete is the one thing that lets a file go whose messages ``state.db`` does not hold, and only
-    while the delete stands: after a ``state.db`` put back from before it the session is there again, without the
-    turns the file holds."""
+def test_a_deleted_sessions_file_is_set_aside_and_no_sweep_or_purge_deletes_it(at, tmp_path, put_back):
+    """Reader N1: the delete renamed the file ``*.deleted`` and the sweep then deleted it on that name, also when
+    the session only LOOKED empty to a ``state.db`` put back from before its turns. Now the name only says why
+    the file is there."""
     from session_retention import after_sessions_removed
 
     before = at.backup()
@@ -1021,19 +1069,21 @@ def test_a_deleted_sessions_file_is_swept_unless_state_db_holds_the_session_agai
     assert name.endswith(".deleted") and at.shards() == []
     if put_back:
         at.put_back(before)
-    done = at.door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)
-    assert done == {"trashed": 0, "deleted": int(not put_back), "kept": int(put_back)}
-    assert at.trash() == ([name + ".kept"] if put_back else [])
+    done = at.door.sweep_session_files(now=time.time() + 400 * session_file.TRASH_KEEP_S)
+    assert done == {"trashed": 0, "deleted": 0, "kept": 0}
+    (entry,) = at.door.purge_session_files()
+    assert not entry["deleted"] and entry["why"] == "its session was deleted" and at.trash() == [name]
 
 
-def test_a_file_a_fold_left_in_the_trash_goes_with_its_deleted_session(at, tmp_path):
+def test_a_file_a_fold_left_in_the_trash_stays_when_its_session_is_deleted(at, tmp_path):
     from session_retention import after_sessions_removed
 
     name = _folded_and_trashed(at)
     removed = at.store.sessions.delete("one", media_root=str(tmp_path))
     after_sessions_removed(at.store, at.home, removed, reason="delete", primary="one", sessions_dir=at.home / "sessions")
-    assert at.trash() == [name + ".deleted"]
-    assert at.door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)["deleted"] == 1 and at.trash() == []
+    assert at.trash() == [name]  # not renamed: no name makes a file deletable
+    assert at.door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)["deleted"] == 0
+    assert [entry["deleted"] for entry in at.door.purge_session_files()] == [False] and at.trash() == [name]
 
 
 _HOLD_THE_WRITE_LOCK = ("import sqlite3, sys\nconn = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
@@ -1086,31 +1136,5 @@ def test_the_sweep_only_unlinks_the_second_name_of_a_file_a_killed_heat_had_regi
     assert at.door.fold_session("one").status == "folded" and at.texts() == ["before the heat", "since the heat 0"]
 
 
-def test_what_a_killed_heat_left_is_judged_by_one_snapshot_of_state_db(at, monkeypatch):
-    """The reader's mutation: with the BEGIN of ``_unfinished`` taken out, every test passed. Its three reads of
-    ``state.db`` are then three snapshots. Here ``state.db`` lacks a message of the copy and the heat's record
-    when the two are compared, and has both back an instant later: read apart, "they differ", "no message is
-    only in the copy" and "this state.db began the heat" add up to delete, of a copy that ``state.db`` as it was
-    compared did not hold."""
-    before = shutil.copy(at.backup(), at.home / "state.without")
-    seed_messages(at.store, "one", {"role": "user", "content": "after the copy of state.db"})
-    made = _what_a_heat_killed_after_its_copy_left(at)
-    later = shutil.copy(at.backup(), at.home / "state.with")
-    at.put_back(Path(before))
-    differences = session_move.differences
 
-    def compared_then_state_db_gets_the_rows_back(conn, file, session_id, **kwargs):
-        found = differences(conn, file, session_id, **kwargs)
-        with closing(sqlite3.connect(at.home / "state.db")) as live:
-            live.execute("ATTACH ? AS later", (str(later),))
-            live.execute("INSERT INTO messages SELECT * FROM later.messages WHERE id NOT IN (SELECT id FROM messages)")
-            live.execute("INSERT OR REPLACE INTO session_id_blocks SELECT * FROM later.session_id_blocks")
-            live.commit()
-        return found
-
-    monkeypatch.setattr(session_move, "differences", compared_then_state_db_gets_the_rows_back)
-    with at.door._reader() as reader:
-        assert session_move._unfinished(reader._read_retrying_ioerr, made, "one") is False
-    assert at.texts() == ["before the heat", "after the copy of state.db"]  # it did get them back
-    assert not made.exists() and len(list((at.home / "sessions" / ".trash").glob("*.unfinished"))) == 1
 
