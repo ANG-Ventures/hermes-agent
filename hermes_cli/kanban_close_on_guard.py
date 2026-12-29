@@ -98,6 +98,24 @@ def violations(body: str, lib: ModuleType) -> list[tuple[str, str]]:
     return out
 
 
+def without_followup_answers(conn, task_id: Optional[str], body: str) -> str:
+    """``body`` without its lines that answer a recorded follow-up of the card (t_c2cebe14).
+
+    ``kanban complete`` wants each follow-up repeated word for word, so a follow-up that quotes the token could never
+    be answered. The fleet's ``close_on.without_answers`` decides, and its release readers skip the same lines: what
+    passes here is never read as a gate. A fleet library without that function exempts nothing."""
+    if task_id is None or not TOKEN_RE.search(body or ""):
+        return body
+    strip = getattr(_load("close_on"), "without_answers", None)
+    if strip is None:
+        return body
+    try:
+        return strip(conn, task_id, body)
+    except Exception:  # unreadable: judge the whole body, as before
+        logger.warning("follow-up answers of %s not read", task_id, exc_info=True)
+        return body
+
+
 def check_comment(author: str, body: str) -> None:
     """Raise :class:`CloseOnLineRefused` when ``body`` would be read as a bad close gate."""
     if not TOKEN_RE.search(body or ""):
@@ -160,7 +178,8 @@ def newer_release_comment(conn, task_id: str, comment_id: int, new_body: str = "
     line_re = getattr(lib, "LINE_RE", None) or _LINE_RE_FALLBACK
 
     def release_bearing(author_, body) -> bool:
-        return gate_setter(author_, body) and bool(line_re.search(str(body or "")))
+        return gate_setter(author_, body) and bool(
+            line_re.search(without_followup_answers(conn, task_id, str(body or ""))))
 
     if not release_bearing(row[2], row[3]):
         return f"comment {comment_id} ({row[2]}) is not a release-bearing comment"
