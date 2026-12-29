@@ -468,6 +468,9 @@ def _operator_gateway_pids(name: str) -> frozenset[int]:
     root = Path(get_default_hermes_root())
     if is_root_profile(v):
         home = root
+    elif v in _ROOT_PROFILE_LABELS:
+        # A rejected root claim must not fall through to a named gateway.
+        return frozenset()
     else:
         from hermes_cli.kanban_db import OPERATOR_PROFILES
 

@@ -6,7 +6,7 @@ from contextlib import closing
 import pytest
 
 from gateway import kanban_boomerang_wake as wake, kanban_notify_suppress as notify
-from hermes_cli import kanban_close_on_guard as guard, kanban_identity as ident, kanban_worker_policy as policy
+from hermes_cli import kanban_close_on_guard as guard, kanban_db as kb, kanban_identity as ident, kanban_worker_policy as policy
 from tests.hermes_cli import kanban_records_board as rec
 from tools import kanban_tools as tools
 
@@ -69,11 +69,30 @@ def test_readers(home, monkeypatch):
             assert ident.is_operator_label(label) == (label.startswith("human:") or label in {
                 "default", "apollo", "aegis", "ace", "user"}), label
             assert policy.is_placeholder_assignee(label) == (not machine), label
+    assert not tools._skip_midrun_author("unverified:kanban")
+    assert not wake._moved_noise(("session", "commented", '{"author":"pr-only-ci-reds"}'), None)
     assert policy.is_placeholder_assignee("tbd")
     assert not policy.is_placeholder_assignee("coder")
     assert noise("unverified:coder")
     with pytest.raises(guard.HoldAuthorRefused):
         guard.check_hold_author("task", "unverified:kanban", "deadman: hold example")
+
+
+def test_quoted_hold_on_scratch_board(home, monkeypatch):
+    monkeypatch.setattr(guard, "_load", lambda name: None)
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="actor reader probe")
+        for mode in ("off", "shadow", "on"):
+            rec.switch(home, actors=mode)
+            for name in ("pr-only-ci-reds", "sendback-pr-state"):
+                if mode != "on":
+                    with pytest.raises(guard.HoldAuthorRefused):
+                        kb.add_comment(conn, tid, name, "deadman: hold example")
+                else:
+                    cid = kb.add_comment(conn, tid, name, "deadman: hold example")
+                    row = conn.execute("SELECT actor_id, actor_kind FROM task_comments WHERE id=?", (cid,)).fetchone()
+                    assert tuple(row) == (name, "automation")
 
 
 def test_switch_and_failed_read(home, caplog):

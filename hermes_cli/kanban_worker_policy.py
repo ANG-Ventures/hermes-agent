@@ -291,9 +291,10 @@ def find_ruled_parent(conn, parents) -> Optional[dict]:
             while proven is not None and not kanban_actors.may_rule(
                     kanban_actors.resolve(proven["author"]), proven["actor_proof"]):
                 proven = comments.fetchone()
-            first_id = actor_answer("ruling", pid, ruling["id"], proven["id"] if proven else None, mode)
-            if first_id != ruling["id"]:
+            if mode == "on":
                 ruling = proven
+            else:
+                actor_answer("ruling", pid, ruling["id"], proven["id"] if proven else None, mode)
         base = {"parent": row["id"], "parent_status": row["status"],
                 "parent_assignee": row["assignee"]}
         if ruling is not None:
