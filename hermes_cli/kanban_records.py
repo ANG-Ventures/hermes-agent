@@ -65,7 +65,7 @@ def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable
     conn.execute(f"PRAGMA busy_timeout = {_WAIT_MS}")   # the board write is done: its caller does not wait long for us
     try:
         conn.execute("BEGIN IMMEDIATE")
-        if journals:   # the lines of ``fn`` wait for the commit and go with a rollback, as in ``write_txn``
+        if journals:   # the lines of ``fn`` wait for the commit and go with a rollback
             dbc._post_commit_open(conn)
             dbc._POST_COMMIT[id(conn)][2].extend(boards)
         fn()

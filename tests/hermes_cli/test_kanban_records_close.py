@@ -6,7 +6,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_identity as ident, kanban_records as records
 from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo
-from hermes_cli import kanban_journal as journal, kanban_sign_grants as grants
+from hermes_cli import kanban_journal as journal, kanban_records_close as close, kanban_sign_grants as grants
 from tests.hermes_cli import kanban_records_board as rec, test_kanban_linear_transport as wire
 from tests.hermes_cli.test_kanban_records_prs import _cli
 from tests.hermes_cli.test_kanban_records_reviews import _linear
@@ -451,8 +451,10 @@ def test_a_gate_after_the_replay_still_counts(conn, monkeypatch, tmp_path):
     assert (close_condition(tid).kind, close_condition(tid).state) == ("manual", "open")
 
 
-def test_rolled_back_shadow_row_leaves_no_line(conn, home, monkeypatch):
+@pytest.mark.parametrize("journal_mode", ["wal", "delete"])
+def test_rolled_back_shadow_row_leaves_no_line(conn, home, monkeypatch, journal_mode):
     rec.switch(home, close="shadow")
+    assert conn.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0] == journal_mode
 
     def full(*a):
         raise sqlite3.OperationalError("almost full")
@@ -523,3 +525,50 @@ def test_off_writes_no_row_and_no_line(conn, home, monkeypatch):
     assert _cli("records", "close", "met", tid, "read") == 1
     assert not conn.execute("SELECT 1 FROM close_conditions").fetchone()
     assert [r["kind"] for r in journal.read_entries("default")] == ["created", "commented", "comment_body"]
+
+
+@pytest.mark.parametrize("journal_mode", ["wal", "delete"])
+def test_refused_verb_leaves_no_line(conn, monkeypatch, journal_mode):
+    assert conn.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0] == journal_mode
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    with pytest.raises(RuntimeError), kb.write_txn(conn):
+        close._journal(conn, tid)
+        raise RuntimeError("refused")
+    with kb.write_txn(conn):
+        close._journal(conn, tid)
+    lines = [r["payload"]["seq"] for r in journal.read_entries("default") if r["kind"] == close.JOURNAL_KIND]
+    assert len(lines) == 2 and lines[-1] == close.close_condition(tid).seq
+
+
+def test_replay_keeps_a_snapshot_row_newer_than_the_journal(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="evidence: page loads")
+    monkeypatch.setattr(records, "caller_proof", lambda: ("worker", "worker_run"))
+    monkeypatch.setattr(records, "own_run", lambda c, t: 10)
+    with monkeypatch.context() as m:
+        m.setenv(journal.JOURNAL_DISABLED_ENV, "off")
+        assert _cli("records", "close", "met", tid, "HTTP 200") != 0
+    before = close.close_condition(tid)
+    assert before.evidence == "HTTP 200"
+    # The line of the create is in the snapshot's last second, so the watermark lets it through.
+    assert _recover(conn, _snapshot(conn, tmp_path)).closes_restored == 0
+    assert close.close_condition(tid) == before
+    assert _cli("records", "close", "met", tid, "HTTP 204") != 0
+    assert close.close_condition(tid).seq > before.seq
+
+
+def test_replayed_close_event_covers_a_comment_journaled_after_it(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    newer = kb.create_task(conn, title="after the snapshot")
+    kb.add_comment(conn, newer, "worker", "lost")
+    kb.add_comment(conn, tid, "apollo", "covered")
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    assert _cli("records", "close", "waive", tid, "cancelled") == 0
+    kb.add_comment(conn, tid, "apollo", "later")
+    entries = list(journal.read_entries("default"))   # request_changes journals its comment after its commit
+    late = [r for r in entries if r["kind"] == "comment_body" and r["payload"]["body"] == "covered"]
+    monkeypatch.setattr(journal, "read_entries", lambda board: [r for r in entries if r not in late] + late)
+    _recover(conn, snapshot)
+    ids = {c.body: c.id for c in kb.list_comments(conn, tid)}
+    payload = conn.execute("SELECT payload FROM task_events WHERE kind='close_record'").fetchone()[0]
+    assert json.loads(payload)["through_comment"] == ids["covered"]

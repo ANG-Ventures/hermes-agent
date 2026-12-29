@@ -34,6 +34,7 @@ class CloseCondition:
     settled_by: str | None
     settled_at: int | None
     comment_id: int | None
+    seq: int | None
     board: str
 
 
@@ -138,12 +139,19 @@ def _set(conn, tid, gate, now, cid=None):
 
 
 def _journal(conn, tid):
-    """The row as this transaction leaves it: no event or comment carries all of it, and a restored board needs it."""
+    """The row as this transaction leaves it: no event or comment carries all of it, and a restored board needs it.
+    ``seq`` is stamped with the journal off, too: replay must know a snapshot row newer than the last line. The line
+    waits for the commit on a rollback-journal board as well: replay installs it, so it must not outlive a rollback."""
     from hermes_cli import kanban_db as kb
 
+    conn.execute("UPDATE close_conditions SET seq=max(?, coalesce(seq, 0) + 1) WHERE task_id=?", (time.time_ns(), tid))
     cur = conn.execute("SELECT * FROM close_conditions WHERE task_id=?", (tid,))
     row = dict(zip([c[0] for c in cur.description], cur.fetchone()))
-    kb._journal_append(conn, tid, JOURNAL_KIND, row, seq=time.time_ns())
+    at_commit = rec._AT_COMMIT.set(True)
+    try:
+        kb._journal_append(conn, tid, JOURNAL_KIND, row, seq=row["seq"])
+    finally:
+        rec._AT_COMMIT.reset(at_commit)
 
 
 class Replay:
@@ -156,6 +164,10 @@ class Replay:
         self._kept = conn.execute("SELECT coalesce(max(id), 0) FROM task_comments").fetchone()[0]
         self._ids: dict[int, int] = {}   # journaled comment id -> id on this board
         self._rows: dict[str, dict] = {}
+        self._events: list[tuple[int, str, int]] = []
+        # Read before the replay adds anything: a line is compared with what the snapshot had.
+        self._had = dict(conn.execute("SELECT task_id, seq FROM close_conditions WHERE seq IS NOT NULL").fetchall()
+                         if "seq" in self._columns else ())
 
     def comment(self, payload: dict, cid: int | None) -> None:
         if cid and payload.get("comment_id"):
@@ -168,24 +180,35 @@ class Replay:
             self._rows[tid] = payload   # a line has the whole row: the last one is what was lost
         return True
 
-    def newest_comment(self, tid: str) -> int:
-        return self._conn.execute("SELECT coalesce(max(id), 0) FROM task_comments WHERE task_id=?", (tid,)).fetchone()[0]
+    def event(self, kind: str, eid: int | None, tid: str, payload: dict) -> None:
+        if eid and kind == "close_record" and isinstance(payload.get("through_comment"), int):
+            self._events.append((eid, tid, payload["through_comment"]))
+
+    def _translate_events(self) -> None:
+        """A comment id of the lost board would outrank the comments still to come."""
+        was = {new: old for old, new in self._ids.items()}
+        for eid, tid, through in self._events:
+            ids = [r[0] for r in self._conn.execute("SELECT id FROM task_comments WHERE task_id=?", (tid,))]
+            self._conn.execute("UPDATE task_events SET payload=json_set(payload, '$.through_comment', ?) WHERE id=?",
+                               (max((i for i in ids if was.get(i, i) <= through), default=0), eid))
 
     def finish(self) -> tuple[int, int]:
         """``(restored, dropped)``. A snapshot from before the table has no place for the rows."""
+        self._translate_events()
         if not self._columns:
             if self._rows:
                 logging.getLogger(__name__).warning(
                     "journal replay: %d close condition(s) lost (snapshot predates close_conditions)", len(self._rows))
             return 0, len(self._rows)
-        for tid, row in self._rows.items():
+        newer = {tid: row for tid, row in self._rows.items() if tid not in self._had or row["seq"] > self._had[tid]}
+        for tid, row in newer.items():
             cid = row.get("comment_id")
             # A comment that did not come back leaves no id: a later one must not lose to a number of the lost board.
             cid = self._ids.get(cid, cid if cid and cid <= self._kept else None)
             self._conn.execute(f"INSERT OR REPLACE INTO close_conditions({', '.join(self._columns)}) "
                                f"VALUES({', '.join('?' * len(self._columns))})",
                                [{**row, "task_id": tid, "comment_id": cid}.get(c) for c in self._columns])
-        return len(self._rows), 0
+        return len(newer), 0
 
 
 def created(conn, tid, gate, now):

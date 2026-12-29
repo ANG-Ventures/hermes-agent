@@ -116,15 +116,6 @@ def _snapshot_watermark(conn: sqlite3.Connection) -> float:
     return newest
 
 
-def _event_payload(kind: str, payload: dict, closes: kanban_records_close.Replay, task_id: str) -> dict:
-    if kind == "commented":
-        # Even with stamping off, later backfill must recognize copied evidence.
-        return {**payload, "replayed": True}
-    if kind == "close_record":   # a comment id of the lost board would outrank the comments still to come
-        return {**payload, "through_comment": closes.newest_comment(task_id)}
-    return payload
-
-
 def replay_into(
     board: Optional[str],
     snapshot: Path,
@@ -302,7 +293,9 @@ def replay_into(
                 continue
             import json as _json
 
-            payload = _event_payload(kind, payload, closes, task_id)
+            if kind == "commented":
+                # Even with stamping off, later backfill must recognize copied evidence.
+                payload = {**payload, "replayed": True}
             pl = _json.dumps(payload, ensure_ascii=False) if payload else None
             run_id = record.get("run_id")
             if kind in ("placement", "allocation") and run_id is not None:
@@ -334,11 +327,12 @@ def replay_into(
             ).fetchone()
             if dupe:
                 continue
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (task_id, record.get("run_id"), kind, pl, int(ts)),
             )
+            closes.event(kind, cur.lastrowid, task_id, payload)
             result.events_restored += 1
 
         result.closes_restored, result.closes_dropped = closes.finish()
