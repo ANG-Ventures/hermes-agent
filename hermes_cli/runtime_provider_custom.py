@@ -1108,7 +1108,8 @@ def alias_provider(name: str, alias: Any, config: dict[str, Any]) -> str:
     provider, or a ``custom`` that no entry has as its name."""
     from hermes_cli.model_switch_providers import user_alias_table
     row = user_alias_table(config).get(_clean(name).lower(), ("", None))[1]
-    if isinstance(row, dict) and not _clean(row.get("provider")):
+    named = row.get("provider") if isinstance(row, dict) else row.rpartition("/")[0] if isinstance(row, str) else alias.provider
+    if not _clean(named):
         return ""
     if alias.provider.lower() == "custom" and not named_custom_provider_config_path("custom", config):
         return ""
@@ -1320,13 +1321,15 @@ def is_alias_pick(model_cfg: Any) -> bool:
 
 def _saved_route_beats_entry(entry: dict[str, Any], target_model: Optional[str], config: dict[str, Any]) -> bool:
     """Whether bare ``custom`` means the saved ``model:`` block, not the entry literally named ``custom``: the block is
-    a ``custom`` route for this model on another URL, or a saved alias pick on the entry's. Any other key beside the
-    entry's own URL is a leftover, and the entry's wins."""
+    a ``custom`` route for this model (or for the id its default alias renames it to) on another URL, or a saved alias
+    pick on the entry's. Any other key beside the entry's own URL is a leftover, and the entry's wins."""
     model_cfg = config.get("model")
     if not isinstance(model_cfg, dict) or _clean(model_cfg.get("provider")).lower() != "custom":
         return False
     url = _clean(model_cfg.get("base_url"))
-    if not url or _clean(target_model).lower() not in ("", configured_default(config).lower()):
+    asked = _clean(target_model)
+    if not url or (asked.lower() not in ("", configured_default(config).lower())
+                   and _endpointless_default(config) != ("", asked)):
         return False
     return _route_key(url) != _route_key(entry.get("base_url")) or alias_holds_model_key(model_cfg)
 

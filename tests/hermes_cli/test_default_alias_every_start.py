@@ -88,6 +88,72 @@ def test_a_renamed_model_keeps_the_configured_endpoint_and_key(monkeypatch, star
     assert _route(start, monkeypatch) == ("long-id", OTHER_URL, "sk-other")
 
 
+RENAMES = pytest.mark.parametrize("section, row", [
+    ("model_aliases", {"model": "long-id"}), ("model_aliases", {"model": "long-id", "provider": ""}),
+    ("model.aliases", {"model": "long-id"}), ("model.aliases", "long-id")])
+
+
+def _write_default(section, row, block, **sections):
+    """A profile whose default is the alias ``short``."""
+    nested = section == "model.aliases"
+    _write({"default": "short", **block, **({"aliases": {"short": row}} if nested else {})},
+           {"unrelated": {"model": "x", "provider": "openrouter"}} if nested else {"short": row}, **sections)
+
+
+@STARTS
+@RENAMES
+def test_a_renamed_model_does_not_start_on_the_entry_named_custom(monkeypatch, start, section, row):
+    """The prompt and the key stay with the host the model block names, as they do for the plain model id."""
+    block = {"provider": "custom", "base_url": ALIAS_URL, "api_key": "${T6FDE_KEY}"}
+    _write({**block, "default": "long-id"}, providers=ENTRY)
+    assert _route(start, monkeypatch) == ("long-id", ALIAS_URL, "sk-own")
+    _write_default(section, row, block, providers=ENTRY)
+    assert _route(start, monkeypatch) == ("long-id", ALIAS_URL, "sk-own")
+
+
+def _agent(**route):
+    from run_agent import AIAgent
+    return AIAgent(quiet_mode=True, skip_context_files=True, skip_memory=True, enabled_toolsets=[], **route)
+
+
+@pytest.mark.parametrize("start", [_chat, _tui, _cron])
+@RENAMES
+def test_a_renamed_model_keeps_the_profiles_window(monkeypatch, start, section, row):
+    _write_default(section, row, {"provider": "box", "context_length": 128000}, providers=BOX)
+    model, url, key = _route(start, monkeypatch)
+    agent = _agent(model=model, provider="custom", base_url=url, api_key=key)
+    assert (agent.model, agent.context_compressor.context_length) == ("long-id", 128000)
+
+
+def test_the_profiles_window_does_not_follow_an_alias_to_another_provider():
+    boxes = {**BOX, "boxb": {"base_url": ALIAS_URL, "api_key": "${T6FDE_KEY}"}}
+    _write({"default": "short", "provider": "box", "context_length": 128000},
+           {"short": {"model": "long-id", "provider": "boxb"}}, providers=boxes)
+    agent = _agent(model="long-id", provider="custom", base_url=ALIAS_URL, api_key="sk-own")
+    assert agent.context_compressor.context_length != 128000
+    assert _agent(model="x/other", provider="custom", base_url=OTHER_URL, api_key="sk-other"
+                  ).context_compressor.context_length != 128000
+
+
+@pytest.mark.parametrize("reader", ["status", "hygiene", "references"])
+def test_the_gateways_own_budgets_keep_the_profiles_window(monkeypatch, reader):
+    import asyncio
+    from gateway import run
+    monkeypatch.setattr(run, "_hermes_home", get_hermes_home())
+    _write({"default": "short", "provider": "custom", "base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}", "context_length": 128000},
+           {"short": {"model": "long-id"}})
+    runner = object.__new__(run.GatewayRunner)
+    runtime = {"provider": "custom", "base_url": OTHER_URL, "api_key": "sk-other"}
+    monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_kw: ("long-id", runtime), raising=False)
+    if reader == "status":
+        context = run._resolve_gateway_model_context()
+        assert (context.context_length, context.context_source) == (128000, "config")
+    elif reader == "hygiene":
+        assert asyncio.run(runner._hmwa_hygiene_settings(None, "s")).config_context_length == 128000
+    else:
+        assert asyncio.run(runner._inbound_model_context_length(None, "s")) == 128000
+
+
 @STARTS
 def test_the_fleets_string_alias_asks_for_what_it_asked_before(monkeypatch, start):
     """``fable: claude-alr/fable`` under ``provider: claude-alr``: the alias's name is its model id."""

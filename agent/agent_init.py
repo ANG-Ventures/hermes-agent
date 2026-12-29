@@ -1669,15 +1669,18 @@ def _scope_context_length_to_default_runtime(
     It describes the configured default model; a ``--model`` launch has already replaced
     ``agent.model``, so carrying the default's window into that runtime is stale. Live
     switch/fallback paths already clear it — direct-start stays consistent with them.
+    A default alias without an endpoint stands for its model id, and leaves the window behind
+    when it moves to another provider.
     """
+    from hermes_cli.runtime_provider_custom import default_model_block
+    _model_cfg = default_model_block({**_agent_cfg, "model": _model_cfg})
     _default = _model_cfg.get("default")
     if isinstance(_default, dict):
         from hermes_cli.config import split_model_config_default
         _default, _ = split_model_config_default(_default)
-    _configured_default_model = str(_default or "").strip()
     # A slot default (``sol``) describes whatever id the slot resolves to now.
     from hermes_cli.model_registry import slot_resolve
-    _configured_default_model = str(slot_resolve(_configured_default_model)[0] or "")
+    _configured_default_model = str(slot_resolve(str(_default or "").strip())[0] or "")
     _configured_default_runtime_model = _configured_default_model
     _active_runtime_model = agent.model
     if _configured_default_model:
@@ -1693,11 +1696,8 @@ def _scope_context_length_to_default_runtime(
         _configured_base_url, _active_base_url, str(_model_cfg.get("provider") or "").strip(),
         agent.provider, already_normalized=True,
     )
-    _model_mismatch = bool(
-        _configured_default_runtime_model
-        and _configured_default_runtime_model != _active_runtime_model
-    )
-    if _model_mismatch or _route_mismatch:
+    _model_mismatch = _configured_default_runtime_model not in ("", _active_runtime_model)
+    if _model_mismatch or _route_mismatch or "context_length" not in _model_cfg:
         _ra().logger.debug(
             "Ignoring model.context_length=%s for startup runtime %s at %s "
             "(configured default is %s at %s)",

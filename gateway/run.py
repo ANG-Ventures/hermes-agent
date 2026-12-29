@@ -2413,13 +2413,13 @@ def _resolve_gateway_model_context(
         data = _load_gateway_config()
         if not data:
             return
-        model_cfg = data.get("model", {})
+        from hermes_cli.runtime_provider_custom import default_model_block
+        model_cfg = default_model_block(data)
         if isinstance(model_cfg, dict):
             configured_model = model_cfg.get("default") or model_cfg.get("model")
-            raw_ctx = model_cfg.get("context_length")
-            if raw_ctx is not None:
+            if model_cfg.get("context_length") is not None:
                 with suppress(TypeError, ValueError):
-                    config_context_length = int(raw_ctx)
+                    config_context_length = int(model_cfg["context_length"])
             configured_provider = provider = model_cfg.get("provider") or None
             configured_base_url = base_url = model_cfg.get("base_url") or None
         try:
@@ -2452,7 +2452,7 @@ def _resolve_gateway_model_context(
     def _custom_ctx() -> Optional[int]:
         from hermes_cli.config_providers import get_custom_provider_context_length
         return get_custom_provider_context_length(
-            model=resolved_model, base_url=base_url, custom_providers=custom_providers)
+            model=resolved_model, base_url=base_url or "", custom_providers=custom_providers)
 
     _best_effort(_read_config)
     _best_effort(_read_runtime)
