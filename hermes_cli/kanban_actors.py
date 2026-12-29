@@ -1,0 +1,249 @@
+"""Comment attribution (D2 C2). Registry format and answers mirror hermes-home scripts/lib/actors.py.
+
+Resolution describes a claim, not authority. Only the existing kernel checks supply proof.
+Run python -m hermes_cli.kanban_actors [--apply] on the selected board for open-card backfill.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import json
+import re
+import sqlite3
+from dataclasses import dataclass, replace
+from functools import lru_cache
+from typing import NamedTuple, Optional
+
+from hermes_constants import named_profile_is_live
+from hermes_cli import kanban_records as records, record_switch
+
+SCHEMA = 1
+KINDS = ("person", "operator_agent", "worker", "automation", "external", "unknown")
+PROOFS = ("token", "gateway", "run", "cron", "grant", "none")
+RULING_PROOFS = ("token", "gateway", "grant")
+LISTED_KINDS = ("person", "operator_agent", "automation")   # the other kinds are derived, never listed
+FIELDS = frozenset({"id", "kind", "operator", "spawnable", "aliases", "assignee_label"})
+
+
+@dataclass(frozen=True)
+class Actor:
+    id: str
+    kind: str
+    operator: bool
+    spawnable: bool
+    assignee_label: Optional[str]   # what tasks.assignee holds for this actor; None = no card is assigned to it
+
+
+class RegistryError(ValueError):
+    """config/actors.json is missing, unreadable or malformed."""
+
+
+class Registry(NamedTuple):
+    by_label: dict             # id or alias -> Actor
+    external_prefixes: tuple
+
+
+def _index(rows, prefixes=()) -> Registry:
+    """[(Actor, aliases)] -> Registry; RegistryError when two rows claim one label."""
+    by = {}
+    for actor, aliases in rows:
+        for label in (actor.id, *aliases):
+            if label in by:
+                raise RegistryError(f"label {label!r} is claimed twice ({by[label].id}, {actor.id})")
+            by[label] = actor
+    for actor, _ in rows:
+        if actor.assignee_label is not None and by.get(actor.assignee_label) is not actor:
+            raise RegistryError(f"{actor.id}: assignee_label {actor.assignee_label!r} is not one of its own labels")
+    return Registry(by, tuple(prefixes))
+
+
+FALLBACK = _index([
+    (Actor("ace", "person", True, False, "human:ace"), ("human:ace",)),
+    (Actor("apollo", "operator_agent", True, False, "human:apollo"),
+     ("default", "human:apollo", "user", "apollo/operator")),
+    (Actor("aegis", "operator_agent", True, False, "human:aegis"), ("human:aegis", "aegis/operator")),
+])
+
+_GRANT = re.compile(r"\[grant:[^\]]*\]\s*")
+_UNVERIFIED = "unverified:"
+_SUBAGENT = "(subagent)"
+
+
+def _split(label) -> tuple:
+    """-> (bare lower-case label, whether the kernel's decorations leave its authority standing)."""
+    s = label.strip().lower() if isinstance(label, str) else ""
+    grant = _GRANT.match(s)
+    if grant:
+        s = s[grant.end():]
+    unverified = s.startswith(_UNVERIFIED)
+    if unverified:
+        s = s[len(_UNVERIFIED):].strip()
+    child = s.endswith(_SUBAGENT)
+    if child:
+        s = s[:-len(_SUBAGENT)].strip()
+    return s, not unverified and (bool(grant) or not child)
+
+
+def _is_label(x) -> bool:
+    return isinstance(x, str) and bool(x) and _split(x) == (x, True)
+
+
+def _row(row) -> tuple:
+    if not isinstance(row, dict) or set(row) != FIELDS:
+        raise RegistryError("a row needs exactly the fields {}: {!r}".format(", ".join(sorted(FIELDS)), row))
+    aid, kind, aliases = row["id"], row["kind"], row["aliases"]
+    if not isinstance(aliases, list) or not all(_is_label(x) for x in [aid, *aliases]):
+        raise RegistryError(f"{aid!r}: id and aliases must be lower-case labels with no kernel decoration")
+    if kind not in LISTED_KINDS:
+        raise RegistryError("{}: kind {!r} is not one of {} (a worker is an installed profile)".format(aid, kind, ", ".join(LISTED_KINDS)))
+    if type(row["operator"]) is not bool or type(row["spawnable"]) is not bool:
+        raise RegistryError(f"{aid}: operator and spawnable must be true or false")
+    if kind == "automation" and row["operator"]:
+        raise RegistryError(f"{aid}: automation can not be an operator")
+    if kind != "operator_agent" and row["spawnable"]:
+        raise RegistryError(f"{aid}: a {kind} can not be spawnable")
+    if row["assignee_label"] is not None and not _is_label(row["assignee_label"]):
+        raise RegistryError(f"{aid}: assignee_label must be a label or null")
+    return Actor(aid, kind, row["operator"], row["spawnable"], row["assignee_label"]), aliases
+
+
+def load(path) -> Registry:
+    """The registry file, fully checked; RegistryError on any fault (one bad row voids the file)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError, RecursionError) as e:   # RecursionError: JSON nested too deep
+        raise RegistryError(f"cannot read the actor registry: {e}") from e
+    if not isinstance(doc, dict) or doc.get("schema") != SCHEMA:
+        raise RegistryError("schema must be %d" % SCHEMA)
+    rows, prefixes = doc.get("actors"), doc.get("external_prefixes")
+    if not isinstance(rows, list) or not rows:
+        raise RegistryError("actors must be a non-empty list")
+    if not isinstance(prefixes, list) or not all(_is_label(p) and p.endswith(":") for p in prefixes):
+        raise RegistryError("external_prefixes must be a list of lower-case prefixes ending in ':'")
+    return _index([_row(r) for r in rows], prefixes)
+
+
+@lru_cache(maxsize=4)
+def _cached(path, stamp):
+    return load(path)
+
+
+def resolve(label) -> Actor:
+    from hermes_cli.kanban_db import kanban_home
+
+    root = kanban_home()
+    path = root / "config" / "actors.json"
+    try:
+        st = path.stat()
+        registry = _cached(path, (st.st_mtime_ns, st.st_size, st.st_ino))
+    except (OSError, RegistryError):
+        registry = None
+    bare, authority = _split(label)
+    actor = (registry or FALLBACK).by_label.get(bare)
+    if actor is not None:
+        return actor if authority else replace(actor, operator=False)
+    if registry is not None:
+        if any(bare.startswith(p) and bare != p for p in registry.external_prefixes):
+            return Actor(bare, "external", False, False, None)
+        if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", bare) and named_profile_is_live(root / "profiles" / bare):
+            return Actor(bare, "worker", False, True, bare)
+    return Actor(bare, "unknown", False, False, None)
+
+
+def may_rule(actor: Actor, proof: str) -> bool:
+    """True when a comment by `actor` with this actor_proof may be read as a ruling."""
+    return actor.operator and proof in RULING_PROOFS
+
+
+def _proof(author, run_id, grant_id, cron_job):
+    from hermes_cli import kanban_db as kb
+
+    if cron_job:
+        return "cron"
+    # A session fingerprint alone is not evidence of a gateway. Reuse the kernel's
+    # worker fence and operator check, not the spelling of a label or grant prefix.
+    source = records.comment_proof(author, run_id=run_id, grant_id=grant_id)
+    if source == "operator":
+        return "token" if kb._operator_token_state() == "ok" else "gateway"
+    return {"worker_run": "run", "grant": "grant"}.get(source, "none")
+
+
+def _fields(author, proof):
+    actor = resolve(author)
+    return actor.id, actor.kind, proof, int(author.strip().lower().endswith(_SUBAGENT))
+
+
+_UPDATE = "UPDATE task_comments SET actor_id=?, actor_kind=?, actor_proof=?, via_child=? WHERE id=?"
+
+
+def stamp_comment(conn, comment_id, *, author, run_id=None, session_ref=None, grant_id=None,
+                  cron_job=None, proof=None):
+    """Stamp this INSERT, including savepoint probes. Replay passes an explicit 'none'.
+
+    These are fields of the inserted row itself, not a side table: deferring a shadow
+    write past commit would expose unstamped comments and outlive a rolled-back probe.
+    """
+    mode = record_switch.mode("actors")
+    if mode == "off":
+        return
+    try:
+        fields = _fields(author, proof or _proof(author, run_id, grant_id, cron_job))
+        conn.execute(_UPDATE, (*fields, comment_id))
+    except Exception as exc:
+        if mode == "on" or not conn.in_transaction:
+            raise
+        records.failed("actors", exc)
+
+
+def _historical_proof(payload, run_id, author, grant_id, cron_job):
+    # Never attest old labels using the backfill process. A retained event has to
+    # identify this exact comment; no nearest-time or author-only matches.
+    if not isinstance(payload, dict) or payload.get("author", "").strip() != author:
+        return "none"
+    if grant_id and payload.get("grant_id") == grant_id:
+        return "grant"
+    if cron_job and payload.get("cron_job") == cron_job:
+        return "cron"
+    return "run" if run_id else "none"
+
+
+def backfill(conn, *, apply=False):
+    """Count or fill missing stamps only. Already stamped rows (including replay) stand."""
+    from hermes_cli import kanban_db as kb
+
+    if apply and record_switch.mode("actors") == "off":
+        raise ValueError("enable records.actors before applying")
+    counts = Counter()
+    with records._reading("comment attribution"), kb.write_txn(conn):
+        for table in ("tasks", "task_comments", "task_events"):
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                raise records.RecordsAbsent(table)
+        events = {}
+        for tid, run, raw in conn.execute(
+                "SELECT e.task_id,e.run_id,e.payload FROM task_events e JOIN tasks t ON t.id=e.task_id "
+                "WHERE e.kind='commented' AND t.status NOT IN ('done','archived')"):
+            payload = kb._json_dict(raw)
+            cid = payload.get("comment_id")
+            if type(cid) is int:
+                events[tid, cid] = payload, run
+        for tid, cid, author, grant, job in conn.execute(
+                "SELECT c.task_id,c.id,c.author,c.grant_id,c.cron_job FROM task_comments c JOIN tasks t ON t.id=c.task_id "
+                "WHERE t.status NOT IN ('done','archived') AND c.actor_proof IS NULL"):
+            payload, run = events.get((tid, cid), ({}, None))
+            proof = _historical_proof(payload, run, author, grant, job)
+            fields = _fields(author, proof)
+            counts[f"{fields[1]}/{proof}"] += 1
+            if apply:
+                conn.execute(_UPDATE, (*fields, cid))
+    return dict(counts)
+
+
+if __name__ == "__main__":
+    from hermes_cli import kanban_db as kb
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply", action="store_true", help="write the missing stamps (default: dry run)")
+    args = parser.parse_args()
+    with kb.connect_closing() as conn:
+        print("apply" if args.apply else "dry run", json.dumps(backfill(conn, apply=args.apply), sort_keys=True))

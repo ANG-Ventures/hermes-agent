@@ -78,6 +78,7 @@ from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli import kanban_event_status as _kes
 from hermes_cli import kanban_orphan_scan
 from hermes_cli.kanban_lifecycle_guards import install_session
+from hermes_cli import kanban_actors as _actors
 from hermes_cli import kanban_records as _krec
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
@@ -9350,6 +9351,8 @@ def _add_comment_txn(
         if grant_id is None and not _is_delegated_child():
             receipt = _persist_cron_receipt(
                 conn, task_id, int(cur.lastrowid or 0), author.strip(), body.strip(), now)
+        _actors.stamp_comment(conn, cur.lastrowid, author=author.strip(), run_id=run_id, session_ref=session_ref,
+                              grant_id=grant_id, cron_job=receipt[0] if receipt else None)
         _append_event(
             conn,
             task_id,
@@ -9692,6 +9695,7 @@ def _insert_comment(
         "INSERT INTO task_comments (task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)", (task_id, author, body, run_id, session_ref, created_at),
     )
+    _actors.stamp_comment(conn, cur.lastrowid, author=author, run_id=run_id, session_ref=session_ref)
     _krp.record_comment(conn, task_id, body, run_id=run_id)
     _krv.record_comment(conn, task_id, _krv.read_comment(author, body, run_id=run_id), cur.lastrowid)
 
@@ -16696,6 +16700,7 @@ def request_changes(
                 "VALUES (?, ?, ?, ?, NULL, ?)",
                 (task_id, comment_author, coverage_body, int(current_run_id), now),
             )
+            _actors.stamp_comment(conn, comment_cur.lastrowid, author=comment_author, run_id=int(current_run_id))
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
             _append_event(
                 conn, task_id, "commented",
@@ -17898,6 +17903,7 @@ def triage_resolve_task(
                     _run_id, _sess_ref, now,
                 ),
             )
+            _actors.stamp_comment(conn, cur.lastrowid, author=actor.strip(), run_id=_run_id, session_ref=_sess_ref)
             _krp.record_comment(conn, task_id, reason, run_id=_run_id)
             _krv.record_comment(conn, task_id, said, cur.lastrowid)
         _append_event(
@@ -22906,12 +22912,13 @@ def _insert_dispatcher_comment(
     body: str,
 ) -> None:
     now = int(time.time())
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO task_comments "
         "(task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, 'kanban-dispatcher', ?, NULL, NULL, ?)",
         (task_id, body, now),
     )
+    _actors.stamp_comment(conn, cur.lastrowid, author="kanban-dispatcher", proof="none")
     _append_event(
         conn,
         task_id,

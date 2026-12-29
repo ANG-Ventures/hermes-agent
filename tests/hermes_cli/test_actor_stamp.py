@@ -189,15 +189,16 @@ def test_linear_rebuild(home, monkeypatch):
     tid = reviews._card(a, 'alpha card')
     assert lo.flush(a, tid, transport).status == lo.CONFIRMED
     remote = wire._rid(a, 'card', tid)
-    fake.person_comment(remote, '8192a3b4-c5d6-4be2-93a4-7f8091a2b3c4', 'from Linear')
-    lin.poll(a, enr, transport)
     kb.add_comment(a, tid, 'kanban', 'from our app')
-    assert lo.flush(a, tid, transport).status == lo.CONFIRMED
+    outcome = lo.flush(a, tid, transport)
+    assert any(c['user'] == wire.ME for c in fake.comments.values()), outcome
+    fake.person_comment(remote, '8192a3b4-c5d6-4be2-93a4-7f8091a2b3c4', 'from Linear')
     fake.person_edit(remote)
+    lin.poll(a, enr, transport)
     b, transport, enr = reviews._linear(home, 'b.db', fake)
     lin.rebuild(b, enr, transport)
-    local, rebuilt = [ [r[1:] for r in rows(c)] for c in (a, b)]
-    assert len(rebuilt) == 1 and rebuilt[0][1:] == ('external', 'none', 0)
-    assert local == rebuilt + [('kanban', 'automation', 'none', 0)]
+    local, rebuilt = [[r[1:] for r in rows(c)] for c in (a, b)]
+    assert rebuilt == [(f'linear:{wire.PERSON.lower()}', 'external', 'none', 0)]
+    assert local == [('kanban', 'automation', 'none', 0)] + rebuilt
     a.close()
     b.close()

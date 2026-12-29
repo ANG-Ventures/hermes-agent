@@ -135,10 +135,9 @@ def replay_into(
         watermark = _snapshot_watermark(conn) if since is None else float(since)
         result.snapshot_ts = watermark
 
-        has_grant_col = any(
-            r[1] == "grant_id"
-            for r in conn.execute("PRAGMA table_info(task_comments)").fetchall()
-        )
+        comment_cols = {r[1] for r in conn.execute("PRAGMA table_info(task_comments)")}
+        has_grant_col = "grant_id" in comment_cols
+        has_actors = {"actor_id", "actor_kind", "actor_proof", "via_child"} <= comment_cols
 
         has_grants_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sign_grants'"
@@ -235,11 +234,15 @@ def replay_into(
                         "(snapshot predates task_comments.grant_id)",
                         task_id, author, created, grant_id,
                     )
-                conn.execute(
+                cur = conn.execute(
                     "INSERT INTO task_comments (" + ", ".join(cols) + ") VALUES ("
                     + ", ".join("?" * len(cols)) + ")",
                     vals,
                 )
+                if has_actors:  # a snapshot can predate the actor columns
+                    from hermes_cli.kanban_actors import stamp_comment
+
+                    stamp_comment(conn, cur.lastrowid, author=author, proof="none")
                 result.comments_restored += 1
                 continue
 
