@@ -26,7 +26,8 @@ With ``gateway.owner_inbox.reach`` the default profile's gateway also times the 
 ledger (``<root>/scripts/approvals/approve.py``), each from its filing or, when it was filed before
 this process listened, from the moment it did: after a restart an open ask gets a new silent window. Whatever he did, and
 any text or call by hand, since the filing still cancels it. One that was texted
-or that something other than an "unknown" ended (his event, a hand call) stays ended. The ledger is read on every tick
+or that something other than an "unknown" ended (his event, a hand call) stays ended. One that a call
+read out before its text still gets the text, but no call of its own. The ledger is read on every tick
 and says which are open; ``approve.py text`` words and sends the text, and one call reads out every open blocking ask
 that is still timed.
 """
@@ -368,7 +369,7 @@ class OwnerReach:
                 return f"hand {row.get('kind')} since the question"
         return ""
 
-    def _reserve(self, kind: str, q: _Question, text: str, send: str) -> str:
+    def _reserve(self, kind: str, q: _Question, text: str, send: str, asks: Sequence[_Question] = ()) -> str:
         """Write the send down first, under today's text cap across gateways. Returns why not, or ``""``."""
         from pm.filesystem import lock_fd
         fd = os.open(self.dir / "lock", os.O_CREAT | os.O_RDWR, 0o600)
@@ -379,7 +380,8 @@ class OwnerReach:
             events = [r["event"] for r in _rows(self.ledger) if r["local"].startswith(today)]
             if kind == "text" and events.count("would_text") - events.count("text_refused") >= TEXTS_A_DAY:
                 return f"cap of {TEXTS_A_DAY} texts a day"
-            self._append(f"would_{kind}", q.key, question=text, where=q.where, send=send)
+            self._append(f"would_{kind}", q.key, question=text, where=q.where, send=send,
+                         asks=[ask.key for ask in asks])
             return ""
         finally:
             os.close(fd)
@@ -396,12 +398,12 @@ class OwnerReach:
                 listening = self.listening_since
                 new = sorted(open_ids - self._inbox_seen)  # what ``list`` leaves out never changes
                 if new and listening is not None:  # while deaf they wait for a later tick
-                    ended = await asyncio.to_thread(self._ended)
+                    ended, called = await asyncio.to_thread(self._ended)
                     for ask_id in new:
                         ask = json.loads(await self._approve("show", "--id", ask_id))
                         self._inbox_seen.add(ask_id)
                         if ask["blocking"] and f"inbox-{ask_id}" not in ended:
-                            await self._time_ask(ask, listening)
+                            await self._time_ask(ask, listening, f"inbox-{ask_id}" in called)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):  # TimeoutError is an OSError
             if not self._inbox_down:
                 logger.warning("owner reach: the filed asks could not be read; none is sent until they can", exc_info=True)
@@ -413,10 +415,10 @@ class OwnerReach:
                 await self._drop(q, "the ask is no longer open")
         return True
 
-    def _ended(self) -> set[str]:
+    def _ended(self) -> tuple[set[str], set[str]]:
         """The questions that no restart times again: texted (or maybe, when the process died in the send), or cancelled
-        for a known reason."""
-        ended, sends = set(), []
+        for a known reason. And those that a call read out, or maybe did."""
+        ended, sends, calls = set(), [], {}
         for row in _rows(self.ledger):
             if row["event"] == "cancelled" and not row["why"].startswith("unknown"):
                 ended.add(row["id"])
@@ -424,14 +426,19 @@ class OwnerReach:
                 sends.append(row["id"])
             elif row["event"] == "text_refused" and row["id"] in sends:
                 sends.remove(row["id"])
-        return ended.union(sends)
+            elif row["event"] == "would_call":
+                calls[row["id"]] = row.get("asks", ())  # a row from before this field names none
+            elif row["event"] == "call_refused":
+                calls.pop(row["id"], None)
+        return ended.union(sends), set().union(*calls.values())
 
-    async def _time_ask(self, ask: dict, listening: float) -> None:
+    async def _time_ask(self, ask: dict, listening: float, called: bool) -> None:
         since = float(ask["at"])
         heard_from = max(since, listening)
         key, link = f"inbox-{ask['id']}", (ask["surfaces"].get("forum") or {}).get("url") or ""
+        # The session key is one of its own: ``close`` is for a chat's questions.
         q = _Question(key, ask["problem"], "the owner's inbox", link, since, heard_from + TEXT_AFTER_S,
-                      session_key=key, ask_id=ask["id"], heard_from=heard_from)  # a key of its own: ``close`` is for a chat's questions
+                      session_key=key, ask_id=ask["id"], called=called, heard_from=heard_from)
         self.questions[key] = q
         await self._log("asked", key, where=q.where, link=link)
 
@@ -495,7 +502,7 @@ class OwnerReach:
                 if not words:
                     return  # the next tick reads the ledger again and decides
             send = uuid.uuid4().hex
-            why = await asyncio.to_thread(self._reserve, kind, q, _one_line(words or q.text, MAX_CHARS[kind]), send)
+            why = await asyncio.to_thread(self._reserve, kind, q, _one_line(words or q.text, MAX_CHARS[kind]), send, asks)
             if why:
                 await self._drop(q, why)
                 return
