@@ -1024,9 +1024,12 @@ def credit_seat_ok(provider, seat) -> bool:
     return bool(rx) and isinstance(seat, str) and bool(rx.fullmatch(seat))
 
 
-def lane_may_name_seat(provider, seat) -> bool:
-    """Whether a seat receipt on ``provider`` may name ``seat``: gemini-bridge only a Google account's key."""
-    return provider != GEMINI_BRIDGE_LANE or bool(_GEMINI_SEAT_RE.fullmatch(seat))
+def seat_receipt_ok(provider, seat) -> bool:
+    """``seat`` is one a ``seat`` receipt on ``provider``'s lane may name: a Google account's key on gemini-bridge,
+    else what a fork may name there (a pool sub key)."""
+    if provider == GEMINI_BRIDGE_LANE:
+        return isinstance(seat, str) and bool(_GEMINI_SEAT_RE.fullmatch(seat))
+    return fork_lane_seat_ok(provider, seat)
 
 
 def credit_receipt_trusted(provider, base_url=None) -> bool:

@@ -80,7 +80,6 @@ from agent.fork_ext.relay_headers import (
     _pool_lane_src,
     call_id_of,
     consume_first_request_headers,
-    fork_lane_seat_ok,
     merge_pool_capability_headers,
     messages_call_keeps_receipt,
     names_its_seat,
@@ -97,9 +96,9 @@ from agent.fork_ext.relay_headers import (
     POOL_HEADER_NAMES,
     cpa_trace_fields,
     credit_seat_ok,
-    lane_may_name_seat,
     receipt_relay_class,
     route_id_of,
+    seat_receipt_ok,
     stamp_call_id,
     stamp_correlation_headers,
     stamp_bridge_lane,
@@ -399,11 +398,7 @@ def _route_identity(
                 _note_api_call_recording_failure(agent)
             logger.warning("invalid or wrong-role credit x-pool-served-by; recording NULL identity")
             return None, "wire"
-        if (receipt_class == RECEIPT_SEAT and served_by and _POOL_SUB_KEY_RE.fullmatch(served_by)
-                and lane_may_name_seat(provider, served_by)):
-            return served_by, "wire"
-        # t_dc360cbd: the credit relay names its key ``credit:<persona>``; record it verbatim on that lane only.
-        if receipt_class == RECEIPT_SEAT and provider == "claude-elr" and fork_lane_seat_ok(provider, served_by):
+        if receipt_class == RECEIPT_SEAT and seat_receipt_ok(provider, served_by):
             return served_by, "wire"
         # An opaque relay token is no sub key: NULL here, the raw value rides served_by_receipt.
         if receipt_class == RECEIPT_OPAQUE and served_by and (
