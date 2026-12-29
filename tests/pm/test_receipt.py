@@ -75,13 +75,20 @@ def test_begin_record_finalize_roundtrip(homed, outcome, exit_code):
     assert json.loads(path.read_text(encoding="utf-8-sig")) == data
 
 
-def test_receipt_names_its_caller_without_argument_values(homed, monkeypatch):
-    monkeypatch.setattr("sys.argv", ["/x/hermes", "config", "set", "sk-live-abc", "--api-key", "hunter", "--token=abc",
-                                     "-z", "my private prompt", "--yes", "-psecret"])
+@pytest.mark.parametrize("argv,recorded", [
+    (["/x/hermes", "dashboard"], ["/x/hermes", "dashboard"]),
+    (["/x/hermes_cli/main.py", "--profile", "work", "gateway", "run"], ["/x/hermes_cli/main.py", "gateway", "..."]),
+    (["/x/hermes", "send", "--to", "telegram", "rosebud"], ["/x/hermes", "send", "..."]),
+    (["/x/hermes", "-z", "rosebud"], ["/x/hermes", "..."]),
+    (["/x/hermes", "--", "rosebud"], ["/x/hermes", "..."]),
+    (["/x/other.py", "rosebud"], ["/x/other.py", "..."]),
+    (["/x/hermes"], ["/x/hermes"]),
+])
+def test_receipt_names_its_caller_without_argument_values(homed, monkeypatch, argv, recorded):
+    monkeypatch.setattr("sys.argv", argv)
     receipt.begin("sync")
     receipt.finalize("ok")
-    assert receipt.latest()["caller"]["argv"] == [
-        "/x/hermes", "config", "set", "...", "--api-key", "...", "--token", "-z", "...", "--yes", "..."]
+    assert receipt.latest()["caller"]["argv"] == recorded
 
 
 def test_bare_python_can_report_a_failed_bootstrap(tmp_path, monkeypatch):

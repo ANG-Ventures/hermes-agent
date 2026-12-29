@@ -63,7 +63,6 @@ LATEST_FILENAME = "latest.json"
 LATEST_UPDATE_FILENAME = "latest-update.json"
 LOCK_FILENAME = ".pm-write.lock"
 _LOCK_HELD = threading.local()
-_OPTION = re.compile(r"-[A-Za-z](=|$)|--[a-z][a-z0-9-]*(=|$)")
 _COMMAND_WORD = re.compile(r"[a-z][a-z-]{0,30}")
 
 # Scoped current receipt — per-context (threads get their own via
@@ -100,23 +99,21 @@ def current_caller() -> dict[str, Any]:
 
 
 def _argv_shape(argv: Sequence[str]) -> list[str]:
-    """*argv* without its data: the program, option names, and the command and subcommand words.
+    """The program and, for the ``hermes`` CLI, its command; ``...`` stands for every other argument.
 
-    Any other argument can be a prompt or a credential, and a receipt stays on disk, so it reads ``...``.
+    Any other argument can be a prompt or a credential, and a receipt stays on disk.
     """
+    from hermes_cli._parser import command_argv
+
+    args = list(argv[1:])
     shape = list(argv[:1])
-    words = 0
-    after_option = False
-    for token in argv[1:]:
-        if token.startswith("-"):
-            shape.append(token.split("=", 1)[0] if _OPTION.match(token) else "...")
-            after_option = "=" not in token
-            continue
-        keep = not after_option and words < 2 and _COMMAND_WORD.fullmatch(token)
-        shape.append(token if keep else "...")
-        words += not after_option
-        after_option = False
-    return shape
+    program = Path(shape[0]) if shape else Path()
+    if program.stem == "hermes" or program.parts[-2:] == ("hermes_cli", "main.py"):
+        command = command_argv(args)
+        # Past a bare ``--`` a word is data, not a command.
+        if command and "--" not in args[:len(args) - len(command)] and _COMMAND_WORD.fullmatch(command[0]):
+            shape.append(command[0])
+    return [*shape, "..."] if len(args) >= len(shape) else shape
 
 
 @contextmanager
