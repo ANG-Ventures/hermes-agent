@@ -68,8 +68,9 @@ def entry_origin(name) -> str:
         return ""
     for path, key, entry in entries:
         if path != "model" and rh._own_name(key) == name and is_provider_enabled(entry) and (
-                origin := rh._relay_origin(_entry_url(entry))):
-            return origin if rh._is_loopback_literal(urlsplit(origin).hostname) else ""
+                origin := rh._relay_origin(url := _entry_url(entry))):
+            # The host as written: an origin has lost the root dot that makes ``localhost.`` a DNS name.
+            return origin if rh._is_loopback_literal(urlsplit(url).hostname) else ""
     return ""
 
 

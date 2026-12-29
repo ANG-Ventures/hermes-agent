@@ -70,6 +70,7 @@ def test_the_plan_lane_gets_its_relay_headers_and_the_credit_lane_none(configure
     ({"my_proxy": PLAN}, PLAN),                                              # a name that is no lane
     ({"claude_alr": "http://localhost:9999/anthropic"}, PLAN),               # the lane, at another address
     ({"claude_alr": "https://relay.example/anthropic"}, "https://relay.example/anthropic"),   # not on this machine
+    ({"claude_alr": "http://localhost.:18818/anthropic"}, PLAN),             # a DNS name, not this machine
     ({"claude_alr": {"base_url": PLAN, "enabled": False}}, PLAN),
 ])
 def test_any_other_entry_vouches_for_no_account(configure, providers, url):
