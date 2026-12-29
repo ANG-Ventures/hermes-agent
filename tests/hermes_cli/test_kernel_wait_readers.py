@@ -129,3 +129,39 @@ def test_existing_event(c):
     waits.open_wait(c, t, scope='park', kind='event', target='answer')
     assert kb.schedule_task(c, t)
     assert not waits.pending_repairs(c)
+
+
+def test_loop_question_survives_triage_and_backfill(c):
+    t = card(c)
+    for i in range(kb.BLOCK_RECURRENCE_LIMIT):
+        if i:
+            assert kb.unblock_task(c, t)
+        assert kb.block_task(c, t, kind='needs_input', reason='unblock_when: ruling:choice')
+    assert kb.get_task(c, t).status == 'triage'
+    assert [r['task_id'] for r in kb.needs_input_page_candidates(c)] == [t]
+    c.execute('DELETE FROM task_waits')
+    waits.reconcile(c)
+    assert [r['task_id'] for r in kb.needs_input_page_candidates(c)] == [t]
+
+
+def test_schedule_preopens_body_event(c):
+    t = card(c, body='unblock_when: event:ready')
+    c.execute("""CREATE TEMP TRIGGER check_order BEFORE UPDATE OF status ON tasks
+                 WHEN NEW.status='scheduled' AND NOT EXISTS (
+                     SELECT 1 FROM task_waits WHERE task_id=NEW.id AND kind='event' AND state='open')
+                 BEGIN SELECT RAISE(ABORT, 'wait is late'); END""")
+    assert not kb.schedule_task(c, t, expected_run_id=999)
+    assert not waits.park(c, t)
+    assert kb.schedule_task(c, t)
+    assert waits.park(c, t)[0].opened_event_id is not None
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow'])
+def test_bodyless_gate_rollout(c, home, mode):
+    rec.switch(home, waits=mode)
+    t = card(c)
+    waits.open_wait(c, t, scope='park', kind='event', target='answer')
+    with pytest.raises(ValueError, match='wake'):
+        kb.schedule_task(c, t)
+    with kb.connect_closing() as other, pytest.raises(sqlite3.IntegrityError, match='wake'):
+        other.execute("UPDATE tasks SET status='scheduled' WHERE id=?", (t,))

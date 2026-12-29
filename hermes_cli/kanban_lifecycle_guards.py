@@ -7,10 +7,15 @@ import weakref
 from typing import Optional
 
 
+def body_event(body: str | None) -> str | None:
+    match = re.search(r"(?m)^unblock_when:[ \t]*event:([A-Za-z0-9_.:-]+)[ \t]*$", body or "")
+    return match[1] if match else None
+
+
 def has_event_gate(body: str | None, conn=None, task_id=None) -> bool:
     from hermes_cli import kanban_db_waits as waits
 
-    legacy = bool(re.search(r"(?m)^unblock_when:[ \t]*event:[A-Za-z0-9_.:-]+[ \t]*$", body or ""))
+    legacy = body_event(body) is not None
     if conn is None or task_id is None:
         return legacy
     return waits.answer('event', task_id, lambda: legacy,

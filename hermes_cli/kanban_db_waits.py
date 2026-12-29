@@ -183,9 +183,9 @@ def open_waits(conn: sqlite3.Connection, task_id: str, *, scope: Optional[str] =
 
 
 PARKED = ('blocked', 'scheduled')
-OPENERS = (*PARKED, 'gave_up', 'schedule_wake_set')
+OPENERS = (*PARKED, 'gave_up', 'schedule_wake_set', 'block_loop_detected')
 _EXITS = {'unblocked', 'promoted', 'promoted_manual', 'requeued', 'claimed', 'archived', 'completed',
-          'block_loop_detected', 'dependency_wait', 'review_requested', 'reopened', 'demoted', 'changes_requested'}
+          'dependency_wait', 'review_requested', 'reopened', 'demoted', 'changes_requested'}
 _LINE = re.compile(r'^[ \t]*unblock_when:[ \t]*(\S[^\r\n]*)$', re.M | re.I)
 _UNKNOWN = [('unknown', None, None)]
 _OPERATOR = {'start_hold', 'breaker', 'unknown', 'ruling', 'person_step', 'external', 'capability'}
@@ -212,6 +212,8 @@ def _predicate(spec, at):
 def _specs(kind, data, body, at):
     if data.get('waits'):
         return [(name, _target(name, target), None) for name, target in data['waits']]
+    if kind == 'block_loop_detected':
+        return [spec for spec in _text_specs(at, data.get('reason')) if spec[0] in ('ruling', 'person_step')]
     if data.get('source') == 'initial_status':
         return [('start_hold', None, None)]
     if kind == 'blocked' and data.get('kind') == 'transient' and HOST_TRANSIENT_REASON_RE.search(data.get('reason') or ''):
@@ -293,7 +295,7 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         status = status or row[0]
     if kind == 'assigned' and data.get('assignee') and data.get('assignee') != data.get('from'):
         close_waits(conn, task_id, scope='park', kind='breaker', state='released', closed_by='assigned')
-    if status not in PARKED:
+    if status not in PARKED and status != 'triage':
         close_waits(conn, task_id, scope='park', state='released')
     elif kind in OPENERS:
         at = conn.execute('SELECT created_at FROM task_events WHERE id=?', (event_id,)).fetchone()[0]
@@ -331,7 +333,7 @@ def _current(conn, task_id, audit):
                 return sticky[0], kind, data, sticky[3], sticky[4]
             return sticky
         status = data.get('status_after')
-        if (status not in PARKED if status else kind in _EXITS):
+        if (status not in (*PARKED, 'triage') if status else kind in _EXITS):
             break
         if kind in OPENERS:
             if audit and (at < audit[0] or (at == audit[0] and audit[1] == 'unknown')):
@@ -354,7 +356,10 @@ def _repair(conn, task_id, status, body, waits, *, apply):
                 'SELECT 1 FROM task_events WHERE id=?', (origin,)).fetchone()
             for _, _, origin, opened, *_ in waits):
         return False
-    specs = _specs(kind, data, body, at) if eid else _UNKNOWN
+    if status == 'triage' and kind != 'block_loop_detected':
+        specs = []
+    else:
+        specs = _specs(kind, data, body, at) if eid else _UNKNOWN
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []
     missing = set(specs)
@@ -364,7 +369,7 @@ def _repair(conn, task_id, status, body, waits, *, apply):
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
             if closer != 'wait_reconcile' and not stale and (origin is not None or (eid is None and audit)):
                 missing.discard((name, target, due))
-        elif stale or ((name == 'unknown' or (eid and writer in ('event', 'backfill')))
+        elif stale or (status == 'triage' and not specs) or ((name == 'unknown' or (eid and writer in ('event', 'backfill')))
                        and (name, target, due) not in specs):
             replace.append(wid)
         elif not known:
@@ -386,7 +391,7 @@ def reconcile(conn, candidates=None, *, apply=True):
     args = (json.dumps(candidates) if candidates is not None else None,)
     stale = [tid for tid, in conn.execute(
         "SELECT DISTINCT task_id FROM task_waits WHERE state='open' AND scope='park' "
-        "AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=task_id AND status IN ('blocked','scheduled')) "
+        "AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=task_id AND status IN ('blocked','scheduled','triage')) "
         " AND (?1 IS NULL OR task_id IN (SELECT value FROM json_each(?1))) ORDER BY task_id", args)]
     if apply:
         for tid in stale:
@@ -396,11 +401,11 @@ def reconcile(conn, candidates=None, *, apply=True):
     for tid, *wait in conn.execute(
             "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,w.closed_by "
             "FROM task_waits w JOIN tasks t ON t.id=w.task_id "
-            "WHERE w.scope='park' AND t.status IN ('blocked','scheduled')"
+            "WHERE w.scope='park' AND t.status IN ('blocked','scheduled','triage')"
             " AND (?1 IS NULL OR w.task_id IN (SELECT value FROM json_each(?1)))", args):
         by_card.setdefault(tid, []).append(wait)
     return stale + [tid for tid, status, body in conn.execute(
-        "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled')"
+        "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled','triage')"
         " AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args)
         if _repair(conn, tid, status, body, by_card.get(tid, ()), apply=apply)]
 

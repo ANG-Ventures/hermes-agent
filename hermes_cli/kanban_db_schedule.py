@@ -194,7 +194,7 @@ def schedule_task(
     wake it. Raises ``ValueError`` before any write, also for an ``until`` or a marker
     that does not parse."""
     from hermes_cli import kanban_db as _kb
-    from hermes_cli.kanban_lifecycle_guards import has_event_gate
+    from hermes_cli.kanban_lifecycle_guards import body_event, has_event_gate
     from hermes_cli import kanban_db_waits as waits
 
     if wake_at is None:
@@ -228,7 +228,7 @@ def schedule_task(
                     expected_run_id is not None and row['current_run_id'] != int(expected_run_id)):
                 return False
             if event is None:
-                event = next((w.target for w in waits.park(conn, task_id) if w.kind == 'event'), None)
+                event = next((w.target for w in waits.park(conn, task_id) if w.kind == 'event'), body_event(row['body']))
             if event is not None:
                 waits.open_wait(conn, task_id, scope='park', kind='event', target=event,
                                 reason=reason, resume_status=parked_from)
