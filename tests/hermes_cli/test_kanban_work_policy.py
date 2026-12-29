@@ -41,7 +41,8 @@ def test_rename_old_connection_and_backfill(home):
         assert [r[0] for r in conn.execute("SELECT card_kind FROM tasks")] == ["delegation_unit"] * 2
 
 
-def test_mixed_board_crash_and_capacity(home, monkeypatch):
+@pytest.mark.parametrize("sweep", [dispatch.detect_crashed_workers, dispatch._reclaim_dead_workers])
+def test_mixed_board_crash_and_capacity(home, monkeypatch, sweep):
     monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
     with kb.connect_closing(board=OTHER) as conn:
         conn.execute("INSERT INTO tasks(id,title,assignee,status,created_at,card_kind) "
@@ -52,7 +53,8 @@ def test_mixed_board_crash_and_capacity(home, monkeypatch):
             dispatch._set_worker_pid(conn, tid, pid)
         assert dispatch.count_running_tasks(conn) == 1
         assert kb.count_running_tasks_host() == 1
-        dispatch.detect_crashed_workers(conn, board=OTHER)
+        assert kb.count_running_by_placement(kb.list_boards())[OTHER][0] == 1
+        sweep(conn, board=OTHER)
         kb.recompute_ready(conn)
         assert kb.get_task(conn, "t_unit").status == "blocked"
         assert kb.get_task(conn, ordinary).status == "ready"
