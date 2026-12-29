@@ -75,7 +75,7 @@ def _request_agent_overrides(
     return overrides
 
 
-def _foreign_chat_refusal(runner: Any, session_key: str) -> str:
+def foreign_chat_refusal(runner: Any, session_key: str) -> str:
     """Why this request may not use the chat *session_key* names, "" when it may: under multiplexing the key's
     profile must be the request's own, which both the direct and the durable path bind as the active home. A key
     that names no profile, and a gateway that serves one, are not judged."""
@@ -102,7 +102,7 @@ def chat_model_override(session_key: str) -> Optional[dict[str, Any]]:
     runner = _gateway_runner_ref()
     if runner is None:
         return None
-    if refusal := _foreign_chat_refusal(runner, session_key):
+    if refusal := foreign_chat_refusal(runner, session_key):
         raise _ProviderAuthResolutionError(refusal) from SessionRouteUnavailableError(refusal)
     entry = runner.session_store.entry_for(session_key)
     if entry is not None and ignores_pick(runner, entry.origin, session_key):

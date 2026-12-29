@@ -534,7 +534,8 @@ behind anyone else's turn, behind a non-API turn, or for image input they fall b
 and a steer the running turn cannot take yet (it is still building its agent) stays `queued`.
 A steer hands the running turn the text only, so a run that carries something that turn lacks
 (its own `instructions`, `model`, `conversation_history`, author or options) also stays `queued`
-and runs as its own turn with them.
+and runs as its own turn with them. A run whose `X-Hermes-Session-Key` names another profile's
+chat also stays `queued`: that run fails for its key, so it does not touch the running turn.
 
 `delivery` always says where the run actually is: if the running turn ends before the steer or
 stop lands, the run reports `started` once the queue has already picked it up, and a storage
