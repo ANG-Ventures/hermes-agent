@@ -14,22 +14,21 @@ import logging
 import time
 from typing import Any, Optional
 
+from persistence.conversation.sessions import AFTER_TURN_ROWS_PREFIX
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._last_active import _bump_effective_last_active_for_message
 from persistence.sqlite.conversation._store.compression import _compression_tip_on, _session_turn_lease_key_on_conn
 from persistence.sqlite.conversation._store.messages import (
-    _bump_session_counters, _check_transcript_write_guards, _message_row_params,
+    _bump_session_counters, _check_transcript_write_guards, _mask_served_secrets, _message_row_params,
 )
 from persistence.sqlite.conversation._store.messages_sql import _INSERT_MESSAGE_SQL, _TURN_LEASE_ROW_SQL, _stale_holder
 from session_rules.turns import stamp_message_uid
 
 logger = logging.getLogger("hermes_state")
 
-_KEY_PREFIX = "after_turn_rows:"
-
 
 def _waiting(conn, conversation_id: str) -> list[dict[str, Any]]:
-    row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (_KEY_PREFIX + conversation_id,)).fetchone()
+    row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (AFTER_TURN_ROWS_PREFIX + conversation_id,)).fetchone()
     return json.loads(row[0]) if row else []
 
 
@@ -53,7 +52,7 @@ def _append_waiting(holder: StoreHolder, conn, session_id: str, conversation_id:
             tip = _compression_tip_on(holder, conn, session_id)
             for row in rows:
                 _insert(holder, conn, tip, row)
-            conn.execute("DELETE FROM state_meta WHERE key = ?", (_KEY_PREFIX + conversation_id,))
+            conn.execute("DELETE FROM state_meta WHERE key = ?", (AFTER_TURN_ROWS_PREFIX + conversation_id,))
     except Exception:  # health: allow BLE001 -- the release (or the caller's own row) matters more
         conn.execute("ROLLBACK TO after_turn_rows")
         logger.warning("Rows waiting for the turn of %s to end were not appended; still waiting", session_id, exc_info=True)
@@ -70,8 +69,10 @@ def append_outside_turn(holder: StoreHolder, session_id: str, role: str, content
         lease = conn.execute(_TURN_LEASE_ROW_SQL, (conversation_id,)).fetchone()
         exists = conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
         if exists and lease is not None and not _stale_holder(lease, time.time()):
+            if role == "assistant":  # masked before it is first stored, for the session it was written to
+                _mask_served_secrets(holder, session_id, entry)
             rows = [*_waiting(conn, conversation_id), entry]
-            holder.set_meta(_KEY_PREFIX + conversation_id, json.dumps(rows), cursor=conn.cursor())
+            holder.set_meta(AFTER_TURN_ROWS_PREFIX + conversation_id, json.dumps(rows), cursor=conn.cursor())
             return None
         _append_waiting(holder, conn, session_id, conversation_id)
         return _insert(holder, conn, session_id, entry)
