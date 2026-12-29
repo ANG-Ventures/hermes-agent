@@ -243,6 +243,9 @@ def replay_into(
                     from hermes_cli.kanban_actors import stamp_comment
 
                     stamp_comment(conn, cur.lastrowid, author=author, proof="none")
+                from hermes_cli.kanban_records_rebuild import restored
+
+                restored(conn, cur.lastrowid)
                 result.comments_restored += 1
                 continue
 
