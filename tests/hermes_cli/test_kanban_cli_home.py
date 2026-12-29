@@ -62,6 +62,36 @@ def test_missing_conversation_uses_owning_profile(board, capsys, kind, profile):
     assert run(capsys, "list").count("telegram:55") == 2
 
 
+@pytest.mark.parametrize("nested", [True, False], ids=["nested-sandbox", "bad-provider"])
+def test_legacy_profile_isolation(board, capsys, monkeypatch, nested):
+    moved, _, _ = board
+    root = kb.kanban_home()
+    if nested:
+        home = root / "cache" / "drill"
+        home.mkdir(parents=True)
+        monkeypatch.setattr(kb, "_LIVE_KANBAN_ROOT_MEMO", (root.resolve(),))
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        assert kb.kanban_home() == home
+        kb.init_db()
+        with kb.connect_closing() as conn:
+            moved = cards.card(conn, "home-session")
+    else:
+        bad = root / "profiles" / "broken"
+        bad.mkdir(parents=True)
+        (bad / "state.db").touch()
+        (bad / "config.yaml").write_text("persistence:\n  provider: unknown\n")
+        home = root / "profiles" / "other"
+        home.mkdir()
+    with cards.open_persistence(cards.profile_scope(home=home)) as store:
+        store.sessions.create(cards.NewSession(session_id="home-session", source="telegram",
+                                               origin={"platform": "telegram", "chat_id": "55"}))
+    with kb.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET home_kind=NULL, home_conversation_id=NULL")
+        conn.commit()
+    assert json.loads(run(capsys, "show", moved, "--json"))["task"]["home_chat"] == "telegram:55"
+    assert "telegram:55" in run(capsys, "list")
+
+
 def test_show_before_schema_upgrade(board, capsys):
     moved, _, _ = board
     cards.rec.switch(cards.profile_scope().profile_dir, card_homes="off")

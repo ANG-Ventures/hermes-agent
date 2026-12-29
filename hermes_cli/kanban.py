@@ -1407,15 +1407,22 @@ def _session_labels(sids):
     """Same profile order as home backfill, but only one reader per profile per listing."""
     from gateway.kanban_home_route import home_from_row
     from hermes_cli.profiles import get_profile_dir, list_profile_names
+    from hermes_constants import get_hermes_home, profile_layout_root
     from persistence.core.errors import STORE_FAILURES
     from persistence_assembly import open_persistence_reader
 
     labels = {}
-    for name in list_profile_names():
+    # Profile management maps nested drill homes back to the native installation.
+    # Never search that installation for a scratch board's sessions.
+    active = get_hermes_home()
+    if profile_layout_root(active).resolve() != get_profile_dir("default").resolve():
+        homes = (active,)
+    else:
+        homes = map(get_profile_dir, list_profile_names())
+    for home in homes:
         missing = sids - labels.keys()
         if not missing:
             break
-        home = get_profile_dir(name)
         if not (home / "state.db").is_file():
             continue
         try:
@@ -1424,7 +1431,7 @@ def _session_labels(sids):
                     record = store.sessions.get(sid)
                     if record is not None:
                         labels[sid] = _chat_label(home_from_row(sid, record.as_session_row()).target)
-        except (OSError, *STORE_FAILURES):
+        except (OSError, ValueError, *STORE_FAILURES):
             continue  # A missing label must not prevent reading the board.
     return labels
 
