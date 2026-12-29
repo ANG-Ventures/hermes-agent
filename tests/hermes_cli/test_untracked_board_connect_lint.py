@@ -34,7 +34,6 @@ KNOWN_UNTRACKED: dict[tuple[str, str], int] = {
     ("hermes_cli/kanban_budget.py", "_ledger_card_costs"): 1,  # o: cost ledger
     ("hermes_cli/kanban_db.py", "_board_db_is_empty._read"): 1,  # B (list_boards)
     ("hermes_cli/kanban_db.py", "_home_lineage_query"): 1,  # o: state.db
-    ("hermes_cli/kanban_db.py", "connect_readonly"): 1,  # B
     ("hermes_cli/kanban_db.py", "session_owner_profile"): 1,  # o: state.db
     ("hermes_cli/kanban_db_board_registry.py", "board_of_task"): 1,  # B
     ("hermes_cli/kanban_db_connect.py", "_schema_sql_columns"): 1,  # o: :memory:

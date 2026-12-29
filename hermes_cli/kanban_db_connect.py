@@ -24,6 +24,7 @@ import time
 import socket
 from dataclasses import dataclass, field
 from agent.deadline import poll_until
+from hermes_cli.kanban_board_ref import BoardRef, check_pin
 from hermes_cli.kanban_db_busy_cap import capped_ms, capped_seconds
 from hermes_cli.kanban_slow_write import TimedConnection, TxnClock
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing, is_busy_error
@@ -110,6 +111,7 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
         # Explicit PRAGMA (besides connect(timeout=)) so it is observable and
         # survives wrapper changes; PRAGMA assignments can't bind parameters.
         conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+        check_pin(conn, path)
         # Register on every supported writer, including connections already open at opt-in.
         from hermes_cli.kanban_linear_checkpoint import bind_writer, operational_path
         bind_writer(conn, operational_path(path))
@@ -1316,6 +1318,14 @@ def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
         raise ValueError(f"kanban board {slug!r} does not exist; create it with `hermes kanban boards create {slug}`")
 
 
+def board_id_at(path: Path) -> str | None:
+    """Read the identity without initializing a legacy file or creating a missing one."""
+    from hermes_cli.kanban_board_ref import identity
+
+    with contextlib.closing(_kb._open_board_reader(path, worker=False)) as conn:
+        return identity(conn)
+
+
 def _connect_readonly(path):
     from hermes_cli.sqlite_safe_read import connect_tracked
 
@@ -1327,6 +1337,7 @@ def _connect_readonly(path):
         conn.row_factory = sqlite3.Row
         conn.text_factory = _kb._lossy_text
         conn.execute(f"PRAGMA busy_timeout={_resolve_busy_timeout_ms()}")
+        check_pin(conn, path)
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA cell_size_check=ON")
         if not _schema_is_present(conn):
@@ -1337,10 +1348,21 @@ def _connect_readonly(path):
         raise
 
 
+def _unwrap_ref(db_path, board):
+    if not isinstance(db_path, BoardRef) and not isinstance(board, BoardRef):
+        return db_path, board
+    if board is not None and db_path is not None:
+        raise ValueError('pass a board handle alone')
+    ref = board if isinstance(board, BoardRef) else db_path
+    if not ref.db_path.exists():
+        raise FileNotFoundError(ref.db_path)
+    return ref.db_path, None
+
+
 def connect(
-    db_path: Optional[Path] = None,
+    db_path: Path | BoardRef | None = None,
     *,
-    board: Optional[str] = None,
+    board: str | BoardRef | None = None,
     readonly: bool = False,
 ) -> sqlite3.Connection:
     """Open (and initialize if needed) the kanban DB.
@@ -1355,16 +1377,15 @@ def connect(
 
     Path resolution:
 
+    * A BoardRef in either slot names its existing file without another slug lookup.
     * ``db_path`` explicit → used as-is (legacy callers, tests).
     * ``board`` explicit → resolves to that board's DB.
     * Neither → :func:`kanban_db_path` resolves via
       ``HERMES_KANBAN_DB`` env → the context board → ``default`` (S7: no
       current-board file, no board env var).
     """
-    if db_path is not None:
-        path = db_path
-    else:
-        path = _kb.kanban_db_path(board=board)
+    db_path, board = _unwrap_ref(db_path, board)
+    path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
     # Structural live-board guard. Placed BEFORE the mkdir so a refused open
     # cannot create board directories, and before every cache fast-path so a
     # second connect() in the same process cannot skip it. It covers an
@@ -1491,7 +1512,8 @@ def board_db_has_no_runs(path: Path) -> bool:
 
 
 @contextlib.contextmanager
-def connect_closing(db_path: Optional[Path] = None, *, board: Optional[str] = None, readonly: bool = False):
+def connect_closing(db_path: Path | BoardRef | None = None, *, board: str | BoardRef | None = None,
+                    readonly: bool = False):
     """Open a kanban DB connection and guarantee it is closed on exit. Use
     instead of ``with kb.connect() as conn:`` — sqlite3's context manager only
     commits/rolls back, it does NOT close the fd, so long-lived processes
@@ -1499,6 +1521,7 @@ def connect_closing(db_path: Optional[Path] = None, *, board: Optional[str] = No
 
     See #33159 for the production incident.
     """
+    db_path, board = _unwrap_ref(db_path, board)
     conn = connect(db_path=db_path, board=board, **({"readonly": True} if readonly else {}))
     try:
         yield conn
