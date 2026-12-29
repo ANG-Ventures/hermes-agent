@@ -51,17 +51,18 @@ def _default_grace() -> float:
 def _default_cleanup_timeout() -> float:
     if _kill_deadline is not None:
         return max(0.0, _kill_deadline - time.monotonic())
-    if all(write.done() for write in _transcript_writes):
+    if all(write.done() for write in _shutdown_writes()):
         return POST_TEARDOWN_CLEANUP_TIMEOUT_S
-    # No supervisor's clock: a transcript still being written has what the stop's own watchdog had left.
-    return max(POST_TEARDOWN_CLEANUP_TIMEOUT_S, _transcript_deadline + _AFTER_TURN_RECORDS_S - time.monotonic())
+    # No supervisor's clock: a write still running has what the stop's own watchdog had left.
+    return max(POST_TEARDOWN_CLEANUP_TIMEOUT_S, _writes_deadline + _AFTER_TURN_RECORDS_S - time.monotonic())
 
 
 # The stop's write of the rows of turns still in flight, and what names the turns it has not written yet.
 _turn_records: Optional[tuple[Future, Callable[[], list[str]]]] = None
-# The stop's transcript writes (or their recovery snapshots), and until when an exit with no kill deadline waits.
+# The stop's transcript writes (or their recovery snapshots).
 _transcript_writes: list[Future] = []
-_transcript_deadline: float = 0.0
+# Until when an exit with no kill deadline waits for either kind of write.
+_writes_deadline: float = 0.0
 # Kept back from the exit's cleanup bound for the log drain that follows the wait.
 _AFTER_TURN_RECORDS_S = 1.0
 
@@ -78,10 +79,14 @@ def exit_after_transcripts(writes: list[Future]) -> None:
     _transcript_writes.extend(writes)
 
 
-def transcripts_may_run_until(deadline: float) -> None:
+def shutdown_writes_may_run_until(deadline: float) -> None:
     """``deadline``: when the stop's watchdog would have ended the process, not the earlier one of a stop phase."""
-    global _transcript_deadline
-    _transcript_deadline = deadline
+    global _writes_deadline
+    _writes_deadline = deadline
+
+
+def _shutdown_writes() -> list[Future]:
+    return [*_transcript_writes, *([] if _turn_records is None else [_turn_records[0]])]
 
 
 def wait_for_shutdown_writes() -> None:
@@ -89,9 +94,8 @@ def wait_for_shutdown_writes() -> None:
     transcripts are still being written, and how many turns' rows nothing has acknowledged: the write is still
     running, it failed, or it finished without an answer for them. A late retry may still have written such a row."""
     started = time.monotonic()
-    rows = [] if _turn_records is None else [_turn_records[0]]
     bound = max(0.0, _default_cleanup_timeout() - _AFTER_TURN_RECORDS_S)
-    not_done = wait([*_transcript_writes, *rows], timeout=bound).not_done
+    not_done = wait(_shutdown_writes(), timeout=bound).not_done
     if unwritten := len(not_done.intersection(_transcript_writes)):
         logger.warning("Exiting with %d transcript write(s) still running after a last %.1fs wait",
                        unwritten, time.monotonic() - started)
