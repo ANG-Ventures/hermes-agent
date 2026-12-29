@@ -5,6 +5,7 @@ root placement switch is deliberately independent of the capability switch.
 """
 from __future__ import annotations
 
+from hermes_cli import kanban_studio_capability as placement
 import json
 import time
 from typing import Optional
@@ -91,13 +92,17 @@ def clear_lost_state(conn, task_id: str, host: str) -> bool:
     return True
 
 
-def origin_hard_refusal(conn, row, pool, host: str, caps=None) -> Optional[str]:
+def origin_hard_refusal(conn, row, pool, host: str, caps=None, *, requirements=None) -> Optional[str]:
     """Why the card's state on ``host`` cannot run there, or None: registry, assignee, hard capabilities,
     Studio-only access, split brain. Pure over the probe: shared by :func:`origin_route` and the fleet pause
     resume pin (Prism 904f143f5a38), which must keep these checks without letting an empty probe clear the origin."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_worker_hosts as kwh
     tid = row["id"]
+    try:
+        req = requirements if requirements is not None else placement.placement_requirements(conn, row=row)
+    except placement.records.RecordsUnreadable:
+        return "attrs_unreadable"
     reason = None
     target = next((h for h in pool.pool_hosts if h.name.lower() == host.lower()), None)
     if target is None:
@@ -107,7 +112,7 @@ def origin_hard_refusal(conn, row, pool, host: str, caps=None) -> Optional[str]:
     elif caps is not None:
         from hermes_cli import kanban_host_capabilities as khc
         skills = kb._json_or(row["skills"]) or []
-        requirements, _none = khc.derive(row["body"], skills, caps.cmap)
+        requirements, _none = khc.derive(row["body"], skills, caps.cmap, requirements=req)
         # Hard requirements must hold on origin even when ordinary routing
         # only warns about capabilities.
         missing = [r.cap for r in requirements if r.strength == "hard"
@@ -116,7 +121,7 @@ def origin_hard_refusal(conn, row, pool, host: str, caps=None) -> Optional[str]:
             reason = f"needs {', '.join(sorted(set(missing)))}; state is on {host}"
     if reason is None and caps is None:
         from hermes_cli import kanban_host_capabilities as khc
-        words = khc.declared_words(row['body'])
+        words = req.hard if req is not None else khc.declared_words(row['body'])
         if any(w != 'none' for w in words):
             reason = f'cannot verify hard requirements on origin {host}: capability map unavailable'
     if reason is None:
@@ -127,7 +132,11 @@ def origin_hard_refusal(conn, row, pool, host: str, caps=None) -> Optional[str]:
         from hermes_cli import kanban_worker_pool as kwp
         from hermes_cli import kanban_host_capabilities as khc
         # A served ssh-root (t_79c2259b) was checked above as a hard capability on ``host``.
-        access = kwp.access_bound_for(row["body"], pool, served=khc.served_ssh_root(caps))
+        if req is None:
+            access = kwp.access_bound_for(row["body"], pool, served=khc.served_ssh_root(caps))
+        else:
+            from hermes_cli.kanban_placement_reasons import ACCESS_CONTROL_PLANE_READ
+            access = ACCESS_CONTROL_PLANE_READ if ACCESS_CONTROL_PLANE_READ in req.hard else None
         if access is not None:
             reason = f"access {access} is Studio-only; state is on {host}"
     if reason is None:

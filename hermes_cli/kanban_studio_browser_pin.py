@@ -24,6 +24,7 @@ default).
 """
 from __future__ import annotations
 
+from hermes_cli import kanban_studio_capability as placement
 import re
 from typing import Optional
 
@@ -125,6 +126,15 @@ def refusal(body: Optional[str]) -> Optional[str]:
 def record_override(conn, task_id: str, body: Optional[str], reason: str, *,
                     actor: Optional[str] = None) -> Optional[dict]:
     """One :data:`OVERRIDE_EVENT` when the body really would have been refused; else nothing."""
+    try:
+        req = placement.placement_requirements(conn, task_id)
+    except placement.records.RecordsUnreadable:
+        return None
+    if req is not None:
+        # Create/edit preflight still validates the proposed text, before rows exist.
+        if studio_step(body) and any(word in req.hard for word in BROWSER_WORDS):
+            return None
+        body = placement.attrs.placement_lines(req)
     rule = verdict(body)
     if rule is None:
         return None

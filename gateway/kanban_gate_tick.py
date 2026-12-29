@@ -10,6 +10,7 @@ the board loop.
 
 from __future__ import annotations
 
+from hermes_cli import kanban_studio_capability as placement
 import logging
 import subprocess
 import sys
@@ -175,10 +176,18 @@ def any_origin(boards, connect) -> bool:
 def any_remote_pin(boards, connect, known_hosts=(), aliases=None) -> bool:
     """A ready card on any board pins a KNOWN pool host (``host:<id>`` or a
     registry alias of one, t_cb2b888d)."""
-    return _any_board(boards, connect, lambda conn: any(
-        (pin := kwp.resolve_pin(body, known_hosts, aliases)[0]) is not None
-        and pin not in (kwp.PIN_ANY, kwp.PIN_STUDIO)
-        for (body,) in conn.execute(_REMOTE_PIN_SQL).fetchall()))
+    def pinned(conn):
+        if placement.record_switch.mode("placement") == "on":
+            ids = conn.execute("SELECT id FROM tasks WHERE status='ready' AND claim_lock IS NULL")
+            batch = placement.attrs.batch_requirements(conn, (r[0] for r in ids))
+            pins = (kwp.effective_pin(None, known_hosts, aliases, requirements=req)[0]
+                    for req in batch.values())
+        else:
+            pins = (kwp.resolve_pin(body, known_hosts, aliases)[0]
+                    for (body,) in conn.execute(_REMOTE_PIN_SQL).fetchall())
+        return any(pin not in (None, kwp.PIN_ANY, kwp.PIN_STUDIO) for pin in pins)
+
+    return _any_board(boards, connect, pinned)
 
 
 def origin_workspaces(boards, connect) -> Dict[str, list]:
@@ -662,4 +671,3 @@ def format_tick_line(gate, tick: GateTick, local: int, placed: list) -> str:
     hosts = ",".join(sorted({h for _t, h in placed})) or "-"
     return (f"kanban load gate: {tick.band} ({tick.spill_reason or '-'}: cpu {cpu}, load {load}) "
             f"local={local} remote={len(placed)} -> {hosts}")
-

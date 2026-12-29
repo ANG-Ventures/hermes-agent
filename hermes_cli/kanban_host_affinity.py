@@ -28,6 +28,7 @@ rarely. Everything fails OPEN (no binding): the pool sidecar's
 
 from __future__ import annotations
 
+from hermes_cli import kanban_studio_capability as placement
 import json
 import logging
 import re
@@ -254,7 +255,7 @@ def manifest_affinity_safe(skills, assignee) -> Dict[str, str]:
         return {}
 
 
-def studio_affinity_unplanned(rows, default_assignee: Optional[str], result) -> None:
+def studio_affinity_unplanned(rows, default_assignee: Optional[str], result, *, conn=None) -> None:
     """Dry-run view with no pool plan: which ready cards ARE Studio-bound, so
     ``kanban dispatch --dry-run`` shows the binding before a spill ever happens."""
     from hermes_cli import kanban_db as _kb
@@ -274,7 +275,11 @@ def studio_affinity_unplanned(rows, default_assignee: Optional[str], result) -> 
     for r in rows:
         # Same pin rule as the planned path: only a REAL pin (any/studio/a known
         # host) is the operator's call; a prose ``host: example.com`` line is not.
-        pin, _ignored = _kwp.resolve_pin(r["body"], known, aliases)
+        try:
+            req = placement.placement_requirements(conn, row=r)
+        except placement.records.RecordsUnreadable:
+            continue
+        pin, _ignored, _ = _kwp.effective_pin(r["body"], known, aliases, requirements=req)
         if pin is not None:
             continue
         try:
@@ -283,7 +288,8 @@ def studio_affinity_unplanned(rows, default_assignee: Optional[str], result) -> 
             skills = ()
         assignee = r["assignee"] or default_assignee
         manifest = manifest_affinity_safe(skills, assignee) if skills and assignee else {}
-        hit = _kwp.studio_affinity(r["body"], skills, cfg, manifest=manifest, prose_advisory=prose)
+        hit = _kwp.studio_affinity(r["body"], skills, cfg, manifest=manifest, prose_advisory=prose,
+                                   requirements=req)
         if hit is not None:
             result.placement_affinity[r["id"]] = {
                 "host": _kwp.STUDIO_HOST, "rule": hit[0], "matched_by": hit[1]}

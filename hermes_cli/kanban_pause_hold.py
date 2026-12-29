@@ -64,6 +64,7 @@ resume pin lapses at
 
 from __future__ import annotations
 
+from hermes_cli import kanban_studio_capability as placement
 import json
 import logging
 import os
@@ -459,7 +460,11 @@ def hard_need(body: Optional[str], host: str, cache: dict, conn=None, task_id: s
     """What the card itself names on ``host``, or None (a soft affinity). Hard: a ``host:`` pin naming ``host``;
     ``--workspace-of X`` (the card works in X's directory); a ``--continues`` transfer of state on ``host``. The two
     state needs are read from ``conn`` only; with no ``conn`` only the pin counts."""
-    if pinned_to(body, host, cache):
+    try:
+        req = placement.placement_requirements(conn, task_id, cache=cache) if task_id else None
+    except placement.records.RecordsUnreadable as exc:
+        return f"an unreadable need ({type(exc).__name__})"
+    if pinned_to(body, host, cache, requirements=req):
         return f"the host: pin {host}"
     if conn is None or not task_id:
         return None
@@ -503,14 +508,14 @@ def _pin_words(cache: dict):
     return cache[key]
 
 
-def pinned_to(body: Optional[str], host: str, cache: dict) -> bool:
+def pinned_to(body: Optional[str], host: str, cache: dict, *, requirements=None) -> bool:
     """Whether the card's effective ``host:`` pin names ``host`` (by id, registry alias or fwa registry name;
     ``host: studio`` names ``mac-studio``). No pin, ``host: any`` or a pin to another host is NOT pinned: such a card
     is placed by the allocator, so a hold on its last host does not freeze it (t_72362742)."""
     from hermes_cli import kanban_worker_pool as _kwp
     names = _host_names(str(host), cache)
     known, aliases = _pin_words(cache)
-    pin, ignored = _kwp.resolve_pin(body, (*known, *names), aliases)
+    pin, ignored, _ = _kwp.effective_pin(body, (*known, *names), aliases, requirements=requirements)
     word = pin if pin is not None else ignored
     if not word or word == _kwp.PIN_ANY:
         return False
@@ -690,7 +695,11 @@ def _decide(origin_host, task_id, cache, body=None, conn=None):
             if need is _NOT_READ:
                 need = hard_need(body, host, cache, conn, task_id)
             return legacy if need is None else ("wait", f"{fwa[1][:-1]} needs {need})")
-        if not pinned_to(body, host, cache):
+        try:
+            req = placement.placement_requirements(conn, task_id, cache=cache)
+        except placement.records.RecordsUnreadable:
+            return fwa
+        if not pinned_to(body, host, cache, requirements=req):
             return legacy                                   # unpinned: the allocator re-places it (t_72362742)
     return fwa or legacy
 
@@ -822,13 +831,15 @@ def held_routes(rows, cache: dict, conn=None) -> dict:
         return {}
     out = {}
     for r in rows:
+        if getattr(r, "requirements", None) is not None:
+            cache[("placement", r["id"])] = r.requirements
         verdict = decide(_row(r, "origin_host"), r["id"], cache, body=_row(r, "body"), conn=conn)
         if verdict is not None and verdict[0] == "wait":
             out[r["id"]] = verdict
     return out
 
 
-def _pin_conflict(r, current, host: str, conn=None, pool=None, caps=None) -> Optional[str]:
+def _pin_conflict(r, current, host: str, conn=None, pool=None, caps=None, cache=None) -> Optional[str]:
     """Why a resume pin to ``host`` must WAIT instead of being applied, or None:
 
     * an explicit ``host: studio`` pin, or a ``local`` route carrying a rule (access-bound, studio affinity,
@@ -839,8 +850,12 @@ def _pin_conflict(r, current, host: str, conn=None, pool=None, caps=None) -> Opt
       of a held/resuming card (Prism 904f143f5a38). Needs a pool plan; the caller waits planless anyway."""
     from hermes_cli import kanban_worker_pool as _kwp
     body = _row(r, "body")
-    if body:
-        pin, _ignored = _kwp.resolve_pin(body, ())
+    try:
+        req = placement.placement_requirements(conn, row=r, cache=cache)
+    except placement.records.RecordsUnreadable:
+        return "attrs_unreadable"
+    if body or req is not None:
+        pin, _ignored, _ = _kwp.effective_pin(body, (), requirements=req)
         if pin == _kwp.PIN_STUDIO:
             return "host_studio"
     if current and current[0] == "local" and current[1]:
@@ -849,7 +864,7 @@ def _pin_conflict(r, current, host: str, conn=None, pool=None, caps=None) -> Opt
         return f"routed_to:{current[1]}"
     if conn is not None and pool is not None:
         from hermes_cli import kanban_continuation as _kcont
-        why = _kcont.origin_hard_refusal(conn, r, pool, host, caps)
+        why = _kcont.origin_hard_refusal(conn, r, pool, host, caps, requirements=req)
         if why:
             return f"origin_refused:{why}"
     return None
@@ -916,8 +931,8 @@ def gate_rows(conn, rows, result, row_route: dict, dry_run: bool, cache: dict, *
             kept.append(r)
             continue
         current = row_route.get(r["id"]) if lane == "ready" else None
-        conflict = _pin_conflict(r, current, verdict[1], conn, pool, caps)
-        if conflict is not None and _pin_conflict_expired(verdict[1], cache):
+        conflict = _pin_conflict(r, current, verdict[1], conn, pool, caps, cache)
+        if conflict not in (None, "attrs_unreadable") and _pin_conflict_expired(verdict[1], cache):
             # The pin can never be honoured (the card's own route forbids the origin) and the card can never earn
             # the first run that would retire the pin: past the grace it routes ordinarily (t_0c5a95ab).
             kept.append(r)

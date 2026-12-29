@@ -42,6 +42,7 @@ rule is also inert whenever t_9965b8d5's rule is off (its kill switch, Studio no
 """
 from __future__ import annotations
 
+from hermes_cli import kanban_studio_capability as placement
 import json
 import os
 import re
@@ -270,11 +271,14 @@ def unrouted_hold(conn, row, caps, *, studio_on: bool, kcfg: Optional[Mapping], 
     enabled, allow = config(kcfg)
     if not enabled or not studio_on:
         return None
-    why = resolved_capability(row, caps, stand_in)
+    try:
+        why = resolved_capability(row, caps, stand_in, conn=conn)
+    except placement.records.RecordsUnreadable:
+        return "attrs_unreadable"
     return decide(conn, row, why, enabled=enabled, allow=allow, assignee=row["assignee"] or default_assignee)
 
 
-def resolved_capability(row, caps, stand_in: str) -> dict:
+def resolved_capability(row, caps, stand_in: str, *, conn=None) -> dict:
     """The capability :func:`unrouted_hold` judges a local start by: the card's declared or attached-skill
     Studio-only capability, else ``stand_in``. The review lane records it in its placement event (Prism
     c-0d4f28b3daf38893), so the replay reads what the gate would have resolved instead of assuming the stand-in."""
@@ -284,7 +288,9 @@ def resolved_capability(row, caps, stand_in: str) -> dict:
         skills = tuple(s for s in (json.loads(row["skills"] or "[]") or []) if isinstance(s, str))
     except (TypeError, ValueError):
         skills = ()
-    why = _ksc.studio_capability(_khc.declared_words(row["body"]), skills, getattr(caps, "cmap", None))
+    req = placement.placement_requirements(conn, row=row)
+    words = req.hard if req is not None else _khc.declared_words(row["body"])
+    why = _ksc.studio_capability(words, skills, getattr(caps, "cmap", None))
     if why is None:
         why = {"capability": stand_in, "source": "dispatch", "evidence": _STAND_IN_EVIDENCE.get(stand_in, stand_in)}
     return why
