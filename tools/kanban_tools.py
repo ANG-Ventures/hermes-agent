@@ -824,8 +824,10 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     # when the dispatcher did not pin HERMES_PROFILE (echoed notes would otherwise
     # re-enter the live turn as fake operator steering).
     own = _persisted_identity()
-    fresh = [c for c in rows if (c.author or "").strip() != own and (c.body or "").strip()
-             and not _skip_midrun_author(c.author)]
+    from hermes_cli.kanban_identity import actor_evaluation
+    with actor_evaluation():
+        fresh = [c for c in rows if (c.author or "").strip() != own and (c.body or "").strip()
+                 and not _skip_midrun_author(c.author)]
     if not fresh:
         return False
     lines = [

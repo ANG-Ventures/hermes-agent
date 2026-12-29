@@ -25,8 +25,8 @@ import json
 import re
 from typing import Optional
 
-from hermes_cli import kanban_actors, record_switch
-from hermes_cli.kanban_identity import actor_answer, inherited_card
+from hermes_cli import kanban_actors
+from hermes_cli.kanban_identity import actor_answer, actor_evaluation, actor_mode, inherited_card
 
 # Statuses whose creation intent is "queue this for work". Only these are
 # overridden — an explicit ``blocked`` (the human-ops/R3 gate) or an already
@@ -129,6 +129,7 @@ def configured_default_assignee() -> str:
     return value.strip()
 
 
+@actor_evaluation()
 def resolve_worker_assignee(
     assignee: str, *, parent_lane: Optional[str] = None,
 ) -> tuple[str, Optional[dict], Optional[str]]:
@@ -215,7 +216,7 @@ def is_placeholder_assignee(name: Optional[str]) -> bool:
     if not value:
         return True
     old = value in PLACEHOLDER_ASSIGNEES or value.startswith("human:")
-    mode = record_switch.mode("actors")
+    mode = actor_mode()
     if mode == "off" or old:
         return old
     actor = kanban_actors.resolve(value)
@@ -272,7 +273,7 @@ def find_ruled_parent(conn, parents) -> Optional[dict]:
     # The historical SQL allowlist is an authority ceiling, not an actor registry.
     # In particular neither aegis nor agora can release triage, even with proof.
     authors = sorted(RULING_AUTHORS)
-    mode = record_switch.mode("actors")
+    mode = actor_mode()
     for pid in parents or ():
         row = conn.execute(
             "SELECT id, status, assignee FROM tasks WHERE id = ?", (pid,),

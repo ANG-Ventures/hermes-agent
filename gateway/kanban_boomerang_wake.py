@@ -1785,7 +1785,9 @@ def _moved(entry: dict, kb: Any, conn: Any, action: Optional[str] = None) -> Opt
         rows = [r for r in rows if r[1] != "commented"]
     if rows and _moved_noise_filter_on():
         episode = _review_entry_id(kb, conn, entry["task_id"], cursor)
-        rows = [r for r in rows if not _moved_noise(r, episode, action=action, conn=conn, task_id=entry["task_id"])]
+        from hermes_cli.kanban_identity import actor_evaluation
+        with actor_evaluation():
+            rows = [r for r in rows if not _moved_noise(r, episode, action=action, conn=conn, task_id=entry["task_id"])]
     if any(not child or (r[0] or "") != child for r in rows):
         return "state moved"
     task = kb.get_task(conn, entry["task_id"])

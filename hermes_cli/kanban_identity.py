@@ -13,6 +13,7 @@ Two concerns live here:
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 import logging
 import os
@@ -370,6 +371,29 @@ def worker_ancestor_profile() -> Optional[str]:
     return None
 
 
+_actor_read: contextvars.ContextVar[Optional[Callable[[], record_switch.Mode]]] = contextvars.ContextVar(
+    "actor_read", default=None,
+)
+
+
+@contextlib.contextmanager
+def actor_evaluation() -> Iterator[None]:
+    """Share one lazy switch read across a synchronous scan, never across ticks."""
+    if _actor_read.get() is not None:
+        yield
+        return
+    token = _actor_read.set(functools.cache(lambda: record_switch.mode("actors")))
+    try:
+        yield
+    finally:
+        _actor_read.reset(token)
+
+
+def actor_mode() -> record_switch.Mode:
+    read = _actor_read.get()
+    return read() if read else record_switch.mode("actors")
+
+
 def actor_answer(reader, label, legacy, candidate, mode):
     if mode == "shadow" and legacy != candidate:
         _log.warning("records.actors %s label=%r legacy=%r candidate=%r", reader, label, legacy, candidate)
@@ -402,7 +426,7 @@ def is_machine_author(label: str) -> bool:
 
     label = label.strip().lower()
     old = label in MACHINE_AUTHORS
-    mode = record_switch.mode("actors")
+    mode = actor_mode()
     if mode == "off":
         return old
     return actor_answer("machine", label, old, _machine_id(label) is not None, mode)
@@ -410,7 +434,7 @@ def is_machine_author(label: str) -> bool:
 
 def skip_midrun_note(label: str) -> bool:
     old = label in _MIDRUN_SKIP_AUTHORS
-    mode = record_switch.mode("actors")
+    mode = actor_mode()
     if mode == "off" or label.startswith("unverified:"):
         return old
     return actor_answer("midrun", label, old, _machine_id(label) in _MIDRUN_SKIP_AUTHORS, mode)
@@ -440,13 +464,14 @@ _ROOT_PROFILE_LABELS = frozenset({"default", "apollo"})
 
 
 def is_root_profile(label: str) -> bool:
-    old = label in _ROOT_PROFILE_LABELS
-    mode = record_switch.mode("actors")
-    if mode == "off" or not old:
-        return old
+    if label not in _ROOT_PROFILE_LABELS:
+        return False
+    mode = actor_mode()
+    if mode == "off":
+        return True
     # Other Apollo aliases (notably user) do not name a gateway home.
     actor = kanban_actors.resolve(label)
-    return actor_answer("root", label, old, actor.operator and actor.id == "apollo", mode)
+    return actor_answer("root", label, True, actor.operator and actor.id == "apollo", mode)
 
 
 def _operator_gateway_pids(name: str) -> frozenset[int]:

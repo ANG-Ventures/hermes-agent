@@ -55,6 +55,33 @@ def noise(label):
     return wake._moved_noise((None, "commented", json.dumps({"author": label})), None)
 
 
+def test_off_reads_once_per_evaluation(home):
+    from unittest.mock import patch
+    from gateway import kanban_wake_defer as defer
+    from hermes_cli import record_switch
+
+    rec.switch(home, actors="off")
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("CREATE TABLE tasks(id, status, assignee)")
+        db.execute("CREATE TABLE task_events(id, task_id, kind, payload, actor_profile, actor_session_id, created_at)")
+        db.executemany("INSERT INTO task_events VALUES (?, 'p', 'started', '{}', 'coder', NULL, 0)",
+                       [(i,) for i in range(1, 51)])
+        with patch.object(record_switch, "mode", wraps=record_switch.mode) as read:
+            assert defer.owner_acted(db, {"task_id": "p", "owner": "human:apollo"}) is None
+            assert read.call_count == 1
+            read.reset_mock()
+            with ident.actor_evaluation():
+                for _ in range(50):
+                    assert not noise("pr-only-ci-reds")
+                    assert notify.same_operator("apollo", "default")
+                    assert policy.find_ruled_parent(db, ["missing"]) is None
+                    assert not policy.is_placeholder_assignee("coder")
+            assert read.call_count == 1
+        rec.switch(home, actors="on")
+        assert noise("pr-only-ci-reds")
+
+
 def test_readers(home, monkeypatch):
     monkeypatch.setattr(guard, "_load", lambda name: None)
     for entry in MACHINES + PEOPLE + OPERATORS:
