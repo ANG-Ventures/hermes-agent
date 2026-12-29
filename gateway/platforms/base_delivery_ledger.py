@@ -146,8 +146,10 @@ async def record_final_obligation(adapter: Any, event: Any, session_key: str, te
         _ledger_id = getattr(event, "ledger_message_id", None)
         if _ledger_id is None:
             _ledger_id = getattr(event, "message_id", "")
+        attachment = (routing_metadata or {}).get("attachment")
+        from gateway.platforms.base_attachment_ledger import attachment_ref
         obligation_id = compute_obligation_id(
-            session_key, str(_ledger_id or ""), text_content)
+            session_key, str(_ledger_id or ""), attachment_ref(attachment) if attachment else text_content)
         await asyncio.to_thread(
             record_obligation, obligation_id=obligation_id, session_key=session_key,
             platform=str(getattr(source.platform, "value", source.platform)),
@@ -155,7 +157,7 @@ async def record_final_obligation(adapter: Any, event: Any, session_key: str, te
             content=text_content,
             adapter_profile=getattr(delivery_adapter, "_owner_profile", None),
             routing_metadata=routing_metadata)
-        if "attachment" not in (routing_metadata or {}):  # one waits its turn (``base_attachment_ledger``)
+        if not attachment:  # one waits its turn (``base_attachment_ledger``)
             await asyncio.to_thread(mark_attempting, obligation_id)
         return obligation_id
     except Exception:

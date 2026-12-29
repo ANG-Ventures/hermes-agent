@@ -856,7 +856,8 @@ class GatewaySlashCommandsMixin(
         session_key = session_entry.session_key
         # A turn the app started while the chat was elsewhere still runs on its own key (/resume).
         run_key = chat_running_key(self, session_key, session_entry)
-        await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None))
+        # Its sender can have ended before this command answers: only the cancel itself knows there was one.
+        reply_cut = await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None)) is True
 
         async def _stop(key: str, invalidation_reason: str) -> None:
             note_running_stop(self, 'user_stop', lambda live: live.route == key)  # a sibling key's turn too
@@ -964,7 +965,7 @@ class GatewaySlashCommandsMixin(
         await self._await_stop_durable_targets(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             self._schedule_stop_durable_targets(idle_targets))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         # revoked: a pending slash confirmation of this chat was cancelled
-        if revoked or reply_still_sending(self._delivery_adapter_for(source), session_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        if revoked or reply_cut or reply_still_sending(self._delivery_adapter_for(source), session_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return EphemeralReply(t("gateway.stop.stopped") + _queue_suffix())
 
         # No running agent for this scope. A status indicator can still be stuck: Slack's persistent

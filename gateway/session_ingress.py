@@ -182,11 +182,11 @@ async def previous_reply_out(authority, ref, live):
 def waits_out_external_drain(authority, ref, row):
     """A person's message, which an operator's external drain keeps queued: claimed, the turn gate in
     ``_handle_message`` would answer it with the maintenance notice and settle it. That gate lets internal and API
-    turns run, and managed workers never reach it. A finite prompt (``chat -q``) still gets the notice: its caller
+    turns run (an automation row is restored as an internal event), and managed workers never reach it. A finite prompt (``chat -q``) still gets the notice: its caller
     waits for a verdict."""
     payload = row['payload']
     if 'native_text_v1' in payload:
-        return True
+        return 'automation' not in payload['native_text_v1']
     from gateway.config import Platform
     from gateway.session_managed_worker import managed_policy
     from gateway.session_operator import is_viewer_input
@@ -215,13 +215,15 @@ def resume_paused_drains(runner):
 
 def cancel_owed_reply(authority, route):
     """/stop and /new: the reply still being sent to *route* is not sent any more. The chat's next turn
-    waits for the sender to end, not for the command."""
-    for released, sender, source in _registry(authority, 'replies_owed').get(route, ()):
-        if not (released.is_set() or sender.cancelling()):  # a second cancel would cut its cleanup short
+    waits for the sender to end, not for the command. Returns whether there was one."""
+    sending = [reply for reply in _registry(authority, 'replies_owed').get(route, ()) if not reply[0].is_set()]
+    for _released, sender, source in sending:
+        if not sender.cancelling():  # a second cancel would cut its cleanup short
             expected = getattr(authority.runner._adapter_for_source(source), '_expected_cancelled_tasks', set())
             expected.add(sender)  # reported as cancelled, not failed
             sender.add_done_callback(expected.discard)
             sender.cancel(USER_STOP)  # nothing is owed: the next boot does not send it either
+    return bool(sending)
 
 
 def _marker_adopters(authority):

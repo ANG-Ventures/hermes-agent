@@ -4,15 +4,18 @@ A reply's text has its own row (``base_delivery_ledger``). Each attachment gets 
 goes out: a restart that cuts the reply between its text and its last file leaves the unsent ones owed to the next
 boot, which sends each once (``attachment_resend``). A row whose send had begun is resent with the
 may-be-a-duplicate marker, as a cut text is. Only a cut leaves a row owed: a send that was refused has already told
-the chat so.
+the chat so. The row pins the file's size and hash: a file that changed at its path since is not sent.
 """
 import asyncio
 import contextlib
+import hashlib
 import logging
+import os
+import sys
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, BinaryIO, Callable, Iterable, Optional
 from urllib.parse import quote, unquote
 
 from gateway.platforms.base_delivery_ledger import USER_STOP
@@ -40,6 +43,36 @@ def _file_url(path: str) -> str:
     return f"file://{quote(path)}"
 
 
+def _pin(file: BinaryIO) -> dict:
+    """What a row keeps to know its file again."""
+    return {"size": os.fstat(file.fileno()).st_size, "sha256": hashlib.file_digest(file, "sha256").hexdigest()}
+
+
+def _pin_of_sent(path: str) -> Optional[dict]:
+    """The pin of the file being sent; None (it cannot be read here) never matches at a resend."""
+    try:
+        with open(path, "rb") as file:
+            return _pin(file)
+    except OSError:
+        return None
+
+
+def _still_pinned(path: str, pin: Optional[dict]) -> bool:
+    """Whether *path* holds the pinned file. A sandbox file is opened as its send opens it (``_stage_file``)."""
+    from gateway.platforms.base import _docker_env_active
+    from terminal_backends.docker import find_docker
+    from terminal_backends.docker_ownership import open_sandbox_media
+    try:
+        sandboxed = _docker_env_active() and sys.platform == "linux"
+        file = open_sandbox_media(path, find_docker) if sandboxed else open(path, "rb")
+        if file is None:
+            return False
+        with file:
+            return pin is not None and os.fstat(file.fileno()).st_size == pin["size"] and _pin(file) == pin
+    except OSError:
+        return False
+
+
 class _OwedAttachments:
     """One reply's rows, keyed by what the adapter is handed: an image's URL or a file's path."""
 
@@ -51,24 +84,32 @@ class _OwedAttachments:
         origins = extracted.staged_from
         images, others = _split(extracted.media_files, extracted.local_files, extracted.force_document_attachments)
         self.items: dict[str, dict] = {}
+        self._local: dict[str, str] = {}  # key -> the file that is sent
         for url, alt in [*extracted.images, *((_file_url(p), "") for p in images)]:
             path = unquote(url.removeprefix("file://")) if url.startswith("file://") else None
             source = url if path is None else _file_url(origins.get(path, path))
             self.items[url] = {"image": source, "alt": str(alt or "")}
+            if path is not None:
+                self._local[url] = path
         for path, is_voice, media_tag in others:
             self.items[path] = {"path": origins.get(path, path), "voice": bool(is_voice), "media_tag": media_tag}
+            self._local[path] = path
 
     async def save(self) -> None:
         if self._ids is not None:
             return
         self._ids = {}
+        from gateway.platforms.base import _media_failure_text
         source = self._event.source
         live = self._adapter._final_delivery_adapter(source)
         routing = live._final_delivery_metadata(source, self._metadata or {})
         for key, item in self.items.items():
+            if (path := self._local.get(key)) is not None:
+                item["pin"] = await asyncio.to_thread(_pin_of_sent, path)
+            # The content is what a build that does not know attachment rows posts: never the path.
             oid = await self._adapter._record_delivery_obligation(
-                self._event, self._session_key, "MEDIA:" + (item.get("path") or item["image"]), live, self._ephemeral,
-                routing_metadata={**routing, "attachment": item})
+                self._event, self._session_key, _media_failure_text("file", attachment_name(item)), live,
+                self._ephemeral, routing_metadata={**routing, "attachment": item})
             if oid is not None:
                 self._ids[key] = oid
 
@@ -188,6 +229,11 @@ def _local_path(item: dict) -> Optional[str]:
     return unquote(image.removeprefix("file://")) if image.startswith("file://") else None
 
 
+def attachment_ref(item: dict) -> str:
+    """Which attachment of its reply a row is for: two files can share a name."""
+    return "MEDIA:" + (item.get("path") or item["image"])
+
+
 def attachment_name(item: dict) -> str:
     """The file name to show in the chat, never its path."""
     return Path(_local_path(item) or "image").name
@@ -195,7 +241,7 @@ def attachment_name(item: dict) -> str:
 
 async def attachment_resend(runner: Any, adapter: Any, row: dict, item: dict, marker: str) -> Optional[Callable]:
     """``send(metadata)`` for the owed attachment of a claimed row, *marker* as its caption, or None when its file can
-    no longer be sent (the path is judged again: a restart lies between)."""
+    no longer be sent (the path is judged again, and must hold the same file: a restart lies between)."""
     chat_id, session_key, path = row["chat_id"], row.get("session_key") or "", _local_path(item)
     caption = "\n".join(part for part in (marker.strip().removesuffix(":"), item.get("alt")) if part) or None
     if path is None:
@@ -207,6 +253,10 @@ async def attachment_resend(runner: Any, adapter: Any, row: dict, item: dict, ma
         safe = await asyncio.to_thread(
             adapter.filter_media_delivery_paths, [(path, bool(item.get("voice")))], session_key=session_key)
     if not safe:
+        return None
+    # A row of a build before the pin has no key: sent as that build sent it.
+    if "pin" in item and not await asyncio.to_thread(_still_pinned, safe[0][0], item["pin"]):
+        logger.warning("obligation %s: its file changed since the reply; not sent", row["obligation_id"])
         return None
     method, path_kw, extra = ((adapter.send_image_file, "image_path", {}) if item.get("image") else
                               _file_send(adapter, *safe[0], bool(item.get("media_tag"))))
