@@ -262,6 +262,18 @@ def test_dispatch_writes_kanban_block_and_route_and_spawns_one_card(monkeypatch,
     assert rec["state"] == "running", "no terminal write by the gateway"
 
 
+def test_the_launcher_makes_a_unit_on_a_renamed_board(monkeypatch, tmp_path, spawner):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_delegations_board import unit_evidence
+
+    kb.create_board("moved")
+    kb.board_aliases_path().write_text('{"delegations":"moved"}')
+    _dispatch(monkeypatch, tmp_path, spawn_fn=spawner)
+    with kb.connect_closing(board="moved") as conn:
+        rows = conn.execute(f"SELECT status, card_kind, {unit_evidence()} FROM tasks").fetchall()
+    assert [tuple(r) for r in rows] == [("running", "delegation_unit", 1)]
+
+
 def test_spawn_failure_runs_once_in_process_under_the_new_attempt(monkeypatch, tmp_path):
     handle, calls = _dispatch(monkeypatch, tmp_path, spawn_fn=Spawner(fail=True))
     did = handle["delegation_id"]

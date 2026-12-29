@@ -142,7 +142,8 @@ def parse_temporal_window(
     in the reference zone). ``tz_name`` is the calendar-day zone (default PT).
     ``pad_days`` widens the resolved window by that many reference-zone days on
     each side (a row written 22:07 PT on the 20th is the 21st in UTC, so the
-    person's "the 21st" can name a row stamped on the 20th).
+    person's "the 21st" can name a row stamped on the 20th). "last week" is never
+    widened: Hindsight reads those words as exactly Monday to Sunday.
     """
     if not query:
         return None
@@ -152,9 +153,17 @@ def parse_temporal_window(
     window = _resolve_window(query, reference_date, tz)
     if window is None or pad_days <= 0:
         return window
+    if _RE_LAST_WEEK.search(query) and window == _last_week(reference_date, tz):
+        return window
     first = window[0].astimezone(tz).date() - timedelta(days=pad_days)
     last = window[1].astimezone(tz).date() - timedelta(days=1) + timedelta(days=pad_days)
     return _span_window(first, last, tz)
+
+
+def _last_week(ref: date, tz: ZoneInfo) -> UTCWindow:
+    """The calendar week before the one ``ref`` is in, Monday to Sunday."""
+    monday = ref - timedelta(days=ref.weekday() + 7)
+    return _span_window(monday, monday + timedelta(days=6), tz)
 
 
 def _past_year(month: int, day: int, ref: date, year: Optional[str] = None) -> int:
@@ -284,9 +293,10 @@ def _resolve_window(query: str, ref: date, tz: ZoneInfo) -> Optional[UTCWindow]:
         if n >= 1:
             return _span_window(ref - timedelta(days=n), ref - timedelta(days=1), tz)
 
-    # 8. "last week" — the prior 7 full days (excludes today)
+    # 8. "last week" — the calendar week before this one, Monday to Sunday. Hindsight reads the
+    #    words so wherever no window is sent to it (the automatic recall); "last 7 days" is rule 7.
     if _RE_LAST_WEEK.search(query):
-        return _span_window(ref - timedelta(days=7), ref - timedelta(days=1), tz)
+        return _last_week(ref, tz)
 
     # 9. "last month" — the previous calendar month
     if _RE_LAST_MONTH.search(query):
@@ -308,6 +318,16 @@ def _parse_utc(stamp: Optional[str]) -> Optional[datetime]:
         return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
     except (ValueError, OverflowError):
         return None
+
+
+def local_now(tz_name: str) -> str:
+    """This moment in ``tz_name`` as ISO-8601 with its offset; in UTC when the zone is unknown."""
+    now = datetime.now(timezone.utc)
+    try:
+        now = now.astimezone(ZoneInfo(tz_name))
+    except (KeyError, ValueError, OSError):
+        pass
+    return now.isoformat(timespec="seconds")
 
 
 def local_date(stamp: Optional[str], tz_name: str) -> str:

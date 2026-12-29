@@ -268,7 +268,10 @@ def send_message_tool(args, **kw):
     if action != "send":
         return tool_error(f"Unknown action '{action}': send_message only sends. "
                           "List targets with `hermes send --list`.")
-    return _handle_send(args)
+    try:
+        return _handle_send(args)
+    except attachments.UnquotablePath as e:
+        return tool_error(str(e))
 
 
 def _resolve_tool_target(target: str, *, pass_unresolved_references: bool = False):

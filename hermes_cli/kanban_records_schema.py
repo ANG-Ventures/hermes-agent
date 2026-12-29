@@ -354,21 +354,24 @@ def migrate(conn: sqlite3.Connection) -> None:
 
 
 def _install_card_kind(conn: sqlite3.Connection) -> None:
-    from hermes_cli.kanban_delegations_board import DELEGATIONS_BOARD, conn_is_delegations
+    from hermes_cli.kanban_delegations_board import DELEGATIONS_BOARD, conn_is_delegations, unit_evidence
 
     conn.execute("""CREATE TRIGGER IF NOT EXISTS trg_tasks_kind_fixed BEFORE UPDATE OF card_kind ON tasks
                     WHEN OLD.card_kind IS NOT NULL AND NEW.card_kind IS NOT OLD.card_kind
                     BEGIN SELECT RAISE(ABORT, 'immutable card_kind'); END""")
     # The trigger travels with the file on rename. It also marks the backfill complete;
     # both changes commit together in the additive migration's BEGIN IMMEDIATE.
-    # A pre-upgrade rename retains the original database identity. An alias
-    # alone is not evidence that an ordinary board's old cards were units.
+    # A pre-upgrade rename retains the original database identity, but older code
+    # may have added ordinary cards under the new name: there each row, old or
+    # still to come from older code, must show that it is a unit. The rest stay NULL.
     original = _columns(conn, "board_identity") and conn.execute(
         "SELECT 1 FROM board_identity WHERE singleton=1 AND slug=?", (DELEGATIONS_BOARD,)).fetchone()
-    if (original or conn_is_delegations(conn)) and not conn.execute(
+    here = conn_is_delegations(conn)
+    if (original or here) and not conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='trg_tasks_unit_insert'").fetchone():
-        conn.execute("UPDATE tasks SET card_kind='delegation_unit' WHERE card_kind IS NULL")
-        conn.execute("""CREATE TRIGGER trg_tasks_unit_insert AFTER INSERT ON tasks WHEN NEW.card_kind IS NULL
+        old, new = ("", "") if here else (f" AND {unit_evidence()}", f" AND {unit_evidence('NEW.')}")
+        conn.execute(f"UPDATE tasks SET card_kind='delegation_unit' WHERE card_kind IS NULL{old}")
+        conn.execute(f"""CREATE TRIGGER trg_tasks_unit_insert AFTER INSERT ON tasks WHEN NEW.card_kind IS NULL{new}
                         BEGIN UPDATE tasks SET card_kind='delegation_unit' WHERE id=NEW.id; END""")
 
 
@@ -486,15 +489,15 @@ def archived_board_id(db_path: Path) -> Optional[str]:
 
 def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional[str]) -> None:
     """An archive is untrusted: no imported row may still claim a proof, and the copy is a new board. The tables
-    exist: ``import_board`` runs ``init_db`` on the copy first."""
-    from hermes_cli.kanban_delegations_board import DELEGATIONS_BOARD
+    exist: ``import_board`` runs ``init_db`` on the copy first.
 
-    # The copied identity is still the source's here. Match its id so that an
-    # archive without identity cannot inherit the fresh destination's slug.
-    source_unit = conn.execute("SELECT 1 FROM board_identity WHERE singleton=1 AND board_id=? AND slug=?",
-                               (source_board_id, DELEGATIONS_BOARD)).fetchone()
-    conn.execute("UPDATE tasks SET card_kind=? WHERE card_kind IS NULL",
-                 ("delegation_unit" if source_unit else "card",))
+    A row without a kind is a unit only by its own evidence. No name says it: not the one the archive is restored
+    under, and not the archive's own, since an export through the retired alias of a renamed board, which can hold
+    ordinary cards, is also called ``delegations``."""
+    from hermes_cli.kanban_delegations_board import unit_evidence
+
+    conn.execute(f"UPDATE tasks SET card_kind = CASE WHEN {unit_evidence()} THEN 'delegation_unit' ELSE 'card' END "
+                 "WHERE card_kind IS NULL")
     for table in ("pr_verdicts", "decisions", "close_conditions"):
         conn.execute(f"UPDATE {table} SET proof = 'imported'")
     conn.execute("UPDATE pr_holds SET set_proof = 'imported'")

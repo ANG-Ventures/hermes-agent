@@ -266,6 +266,7 @@ class HindsightClient(_DirectRestMem0Client):
                 # without "HTTP <code>" and "refused": the drain gives up on a row for either.
                 error = RuntimeError(f"Hindsight {method} not accepted: auth or route problem ({e.code})")
                 error.no_route = e.code == 404   # ty: ignore[unresolved-attribute]
+                error.no_bank = self._detail(e) == f"Bank '{self.bank}' not found"   # ty: ignore[unresolved-attribute]
             else:   # No response body: a 422 echoes the text it rejected.
                 error = RuntimeError(f"Hindsight {method} failed: HTTP {e.code} {e.reason}")
                 if e.code == 503 and all(isinstance(self._answer(e).get(k), list) for k in ("changed", "unknown")):   # /ext/fleet/retire
@@ -332,6 +333,8 @@ class HindsightClient(_DirectRestMem0Client):
         answer it (its ``skip_legs``; ``use_rerank`` / ``use_keywords`` would give up all of the fleet's own legs).
         ``filters``: agent_id and write_kind; any other key raises, a dropped filter would widen the answer.
         ``rerank_deadline_ms`` bounds the whole exchange, since it cannot bound the rerank alone.
+        ``reference_date``: the user's own time with its UTC offset; Hindsight reads "yesterday" and "last week" from
+        that day. Without it the day is the UTC one.
         ``answer_by`` (time.monotonic()): when the caller stops waiting. The store is told, and may then answer
         from keywords in time (its ``fleet_late_keywords_ms``); such an answer has ``late``.
         ``shown``: how many of the documents an agent will see (None = ``top_k``, 0 = no recall: the duplicate lookup of a save). The store's
@@ -367,14 +370,21 @@ class HindsightClient(_DirectRestMem0Client):
                                       named=self._curate), **({"late": str(late)} if late else {})}
 
     def search_meta_filtered(self, query, meta_filters, top_k=5):
-        """The two metadata lookups the plugin makes: one row per live fact, id = document id."""
+        """The two metadata lookups the plugin makes: one row per live fact, id = document id.
+        A bank that does not exist yet holds none: the first write creates it, so the queue's look before a
+        write must not wait for it."""
         filters = dict(meta_filters or {})
-        if set(filters) == {"capture_idem"}:
-            facts, _ = self._facts(document_id=filters["capture_idem"])
-        elif set(filters) == {"dedup_hash"}:
-            facts, _ = self._facts(tags=f"dedup_hash:{filters['dedup_hash']}", tags_match="any_strict")
-        else:
-            raise ValueError(f"unsupported metadata lookup: {sorted(filters)}")
+        try:
+            if set(filters) == {"capture_idem"}:
+                facts, _ = self._facts(document_id=filters["capture_idem"])
+            elif set(filters) == {"dedup_hash"}:
+                facts, _ = self._facts(tags=f"dedup_hash:{filters['dedup_hash']}", tags_match="any_strict")
+            else:
+                raise ValueError(f"unsupported metadata lookup: {sorted(filters)}")
+        except RuntimeError as e:
+            if not getattr(e, "no_bank", False):
+                raise
+            facts = []
         return {"results": [_fact_rows([f])[0] for f in facts[:top_k]]}
 
     def _profile(self, **params):
@@ -503,7 +513,9 @@ class HindsightClient(_DirectRestMem0Client):
         turn = meta.get("capture_idem")
         wait = bool(turn or wait)
         if turn:
-            content = "\n\n".join(f"{m['role']}: {m['content']}" for m in messages if m.get("content"))
+            # The one system message is the attribution line (attribution.py): it opens the text as it is.
+            content = "\n\n".join(m["content"] if m["role"] == "system" else f"{m['role']}: {m['content']}"
+                                  for m in messages if m.get("content"))
         else:
             content = "\n".join(m["content"] for m in messages)
         # A document id is the key the same write has in the capture queue: a retry replaces the
@@ -959,13 +971,14 @@ class RecallClient(_DirectRestMem0Client):
         self._turn_try_s = min(_RECALL_TRY_S, 0.6 * turn_wait_s)
         self._breaker = RecallBreaker()
 
-    def search(self, *, deadline=None, temporal_window=None, **kwargs):
+    def search(self, *, deadline=None, temporal_window=None, reference_date=None, **kwargs):  # mem0 refuses a reference_date
         if not self._breaker._is_breaker_open():
             # ``deadline`` = a turn is waiting: leave mem0 a part of that wait.
             own = time.monotonic() + (_RECALL_TRY_S if deadline is None else self._turn_try_s)
             try:
                 response = self.hindsight.search(
-                    deadline=own if deadline is None else min(own, deadline), temporal_window=temporal_window, **kwargs)
+                    deadline=own if deadline is None else min(own, deadline), temporal_window=temporal_window,
+                    reference_date=reference_date, **kwargs)
                 self._breaker._record_success()
                 for row in response["results"]:
                     row["id"] = row["metadata"].get("mem_id") or f"{self._ONLY}{row['id']}"

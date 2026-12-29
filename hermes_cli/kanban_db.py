@@ -6587,7 +6587,7 @@ def create_task(
     signature: Optional[str] = None,
     signature_reuse: bool = True,
     started_by: Optional[str] = None,
-    owner_notices: Optional[str] = None,
+    owner_notices: Optional[str] = None, delegation_unit: bool = False,  # kanban_delegations_board.creation_kind
     _fixed_id: Optional[_FixedTaskId] = None,
     _native_intake_grant: Optional[object] = None,
 ) -> str:
@@ -6733,7 +6733,7 @@ def create_task(
     )
     if not keep_literal_model:
         model_override = _store_slot(model_override, provider_override, force_model_reason)
-    card_kind = _kdb.creation_kind(conn, board)
+    card_kind = _kdb.creation_kind(conn, delegation_unit, board, door=require_home)
     policy = _kdb.work_policy({"card_kind": card_kind})
     if policy.check_mint:
         from hermes_cli.kanban_ruling_citation import validate_fields
