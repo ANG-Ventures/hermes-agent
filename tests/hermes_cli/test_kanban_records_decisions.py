@@ -1,0 +1,128 @@
+"""D1 A3: the grammar runs at the comment write, not in a reader."""
+import contextlib
+import sqlite3
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_identity as ident, kanban_linear_in as lin, kanban_linear_out as lo
+from tests.hermes_cli import kanban_records_board as rec, test_kanban_linear_transport as wire
+from tests.hermes_cli.test_kanban_records_reviews import _linear
+
+CAP = "OPERATOR OVERRIDE: round cap"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    path = rec.isolate(tmp_path, monkeypatch)
+    rec.switch(path, decisions="shadow")
+    kb.init_db()
+    return path
+
+
+@pytest.fixture
+def conn(home):
+    with kb.connect_closing() as c:
+        yield c
+
+
+def rows(conn):
+    return [tuple(r) for r in conn.execute("SELECT kind, subject, value, proof, source_msg FROM decisions ORDER BY id")]
+
+
+def test_only_prose_at_line_start(conn):
+    tid = kb.create_task(conn, title="round cap")
+    for body in (f"say {CAP}", f"> {CAP}", f"`{CAP}`", f"    {CAP}", f"```text\n{CAP}\n```",
+                 f"~~~~\n~~~\n{CAP}\n~~~~", f"changes requested (review): ```\n{CAP}\n```",
+                 "prism-verdict: abc fixed\nprism-ruling: out of scope\nprism-scope: pr", "APOLLO NEEDS A RULING"):
+        kb.add_comment(conn, tid, "bot", body)
+    assert rows(conn) == []
+    for body in (f"first\n{CAP}", f"changes requested (operator send-back, apollo): {CAP}"):
+        kb.add_comment(conn, tid, "bot", body)
+    assert rows(conn) == [("round_cap", "card", "lifted", "machine", None)] * 2
+
+
+def test_ruling_waivers_and_proof(conn):
+    tid = kb.create_task(conn, title="question")
+    assert kb.claim_task(conn, tid)
+    run = kb.get_task(conn, tid).current_run_id
+    assert kb.block_task(conn, tid, kind="needs_input", reason="waiting")
+    block = conn.execute("SELECT max(id) FROM task_events WHERE kind='blocked'").fetchone()[0]
+    cid = kb.add_comment(conn, tid, "apollo", "APOLLO ANSWERED (Discord msg 1585327520876728400): yes\n"
+                         "OPERATOR CUT RULING: yes\nOPERATOR OVERRIDE: proceed\nfixes-main-red: gate\n"
+                         "ungraded-run: job\nnever-run-list-add: step", run_id=run)
+    assert rows(conn) == [("ruling", str(block), "answered", "worker_run", msg)
+                          for msg in ("1585327520876728400", None, None)] + [
+        ("waiver", step, "waived", "worker_run", None) for step in ("gate", "job", "step")]
+    assert [tuple(r) for r in conn.execute("SELECT DISTINCT comment_id, run_id FROM decisions")] == [(cid, run)]
+
+
+def test_model_comments_and_refusal(conn, monkeypatch):
+    from hermes_cli import model_registry
+
+    monkeypatch.setattr(model_registry, "_fetch_catalog", lambda *a, **kw: ("claude-alr/claude-sonnet-5-5",))
+    model = "claude-sonnet-4-8"
+    tid = kb.create_task(conn, title="forced", assignee="w", model_override=model, provider_override="claude-alr",
+                         force_model_reason="lag")
+    other = kb.create_task(conn, title="another")
+    assert kb.set_model_override(conn, other, model, "claude-alr", force_model_reason="lag")
+    third = kb.create_task(conn, title="third")
+    assert kb.set_task_model(conn, third, "claude-alr/" + model, force_model_reason="lag")
+    with pytest.raises(kb.FlagshipAssigneeRefused):
+        kb.add_comment(conn, tid, "worker", "flagship override: no")
+    # The edit verb keeps the whole model with an unknown provider. Preserve the exact dispatch token.
+    tokens = ["claude-alr/" + model, "claude-alr/" + model, "?/claude-alr/" + model]
+    assert [r[:3] for r in rows(conn)] == [("model_route", token, "allowed") for token in tokens]
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: name == "apollo")
+    kb.authorize_flagship(conn, tid, "apollo", "approved")
+    assert rows(conn)[-1] == ("model_route", "flagship", "allowed", "operator", None)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_failure_boundary(home, conn, mode, caplog):
+    rec.switch(home, decisions=mode)
+    tid = kb.create_task(conn, title="atomicity")
+    conn.execute("CREATE TRIGGER reject_second BEFORE INSERT ON decisions WHEN NEW.kind='waiver' "
+                 "BEGIN SELECT RAISE(ABORT, 'no waiver'); END")
+    with pytest.raises(sqlite3.IntegrityError) if mode == "on" else contextlib.nullcontext():
+        kb.add_comment(conn, tid, "bot", CAP + "\nungraded-run: step")
+    assert rows(conn) == []
+    assert len(kb.list_comments(conn, tid)) == int(mode != "on")
+    assert caplog.text.count("decisions failed in shadow") == int(mode == "shadow")
+
+
+def test_newest_across_boards_and_reopened(conn):
+    from hermes_cli.kanban_records_decisions import decision, decisions
+
+    tid = kb.create_task(conn, title="first")
+    kb.add_comment(conn, tid, "bot", CAP)
+    conn.execute("UPDATE decisions SET created_at=1")
+    kb.create_board("other")
+    with kb.connect_closing(board="other") as other:
+        second = kb.create_task(other, title="copy", board="other")
+        other.execute("UPDATE tasks SET id=? WHERE id=?", (tid, second))
+        kb.add_comment(other, tid, "bot", CAP)
+        assert decision(tid, "round_cap", "card").board == "other"
+        assert decision(tid, "round_cap", "card", conn=conn).board == "default"
+        other.execute("UPDATE decisions SET value='reopened'")
+        assert decision(tid, "round_cap", "card") is None
+        assert [r.value for r in decisions(task_id=tid, kind="round_cap")] == ["reopened", "lifted"]
+
+
+def test_linear_rebuild(home, monkeypatch):
+    monkeypatch.setattr(wire.lt, "READ_DELAYS", (0.0,))
+    fake = wire.FakeLinear()
+    a, transport, enr = _linear(home, "a.db", fake)
+    with contextlib.closing(a):
+        tid = kb.create_task(a, title="alpha card", assignee="worker")
+        assert lo.flush(a, tid, transport).status == lo.CONFIRMED
+        rid = wire._rid(a, "card", tid)
+        fake.person_comment(rid, "8192a3b4-c5d6-4be2-93a4-7f8091a2b3c4", CAP)
+        lin.poll(a, enr, transport)
+        kb.add_comment(a, tid, "bot", "ungraded-run: local")
+        lo.flush(a, tid, transport)
+        fake.person_edit(rid)
+        b, transport, enr = _linear(home, "b.db", fake)
+        with contextlib.closing(b):
+            lin.rebuild(b, enr, transport)
+            assert rows(b) == rows(a)[:1] == [("round_cap", "card", "lifted", "machine", None)]
+            assert rows(a)[1:] == [("waiver", "local", "waived", "machine", None)]

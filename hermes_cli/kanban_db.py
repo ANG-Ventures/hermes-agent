@@ -79,6 +79,7 @@ from hermes_cli import kanban_event_status as _kes
 from hermes_cli import kanban_orphan_scan
 from hermes_cli.kanban_lifecycle_guards import install_session
 from hermes_cli import kanban_records as _krec
+from hermes_cli import kanban_records_decisions as _krd
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
@@ -9301,6 +9302,7 @@ def _add_comment_txn(
     # compose comment writes under one outer commit.
     signer = author.strip()
     said = _krv.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
+    rulings = _krd.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
     with write_txn(conn, allow_nested=True, journals=True):
         if grant_id is not None:
             # A grant's expiry is judged when the write lock is held, not when the caller asked
@@ -9346,6 +9348,7 @@ def _add_comment_txn(
             )
         _krp.record_comment(conn, task_id, body, run_id=run_id)  # may refuse: before the journal, which keeps its lines
         _krv.record_comment(conn, task_id, said, cur.lastrowid)
+        _krd.record_comment(conn, task_id, rulings, cur.lastrowid, now)
         receipt = None
         if grant_id is None and not _is_delegated_child():
             receipt = _persist_cron_receipt(

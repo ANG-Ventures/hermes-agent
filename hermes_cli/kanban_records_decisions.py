@@ -1,0 +1,139 @@
+"""Card decisions (D1 A3). Record what was said; readers decide whose proof suffices."""
+from __future__ import annotations
+
+import re
+import sqlite3
+from dataclasses import dataclass
+
+from hermes_cli import kanban_records as rec
+
+
+@dataclass(frozen=True)
+class Decision:
+    id: int
+    task_id: str
+    kind: str
+    subject: str
+    value: str
+    target: str | None
+    reason: str | None
+    repo: str | None
+    number: int | None
+    head_sha: str | None
+    by_actor: str
+    proof: str
+    source_msg: str | None
+    answers_wait_id: int | None
+    comment_id: int | None
+    grant_id: str | None
+    run_id: int | None
+    created_at: int
+    board: str | None
+
+
+def decisions(*, repo: str | None = None, number: int | None = None, task_id: str | None = None,
+              kind: str | None = None, subject: str | None = None, conn: sqlite3.Connection | None = None) -> list[Decision]:
+    """History including withdrawals, newest first across boards unless given an open board."""
+    filters = dict(repo=repo.lower() if repo else repo, number=number, task_id=task_id, kind=kind, subject=subject)
+    given = {k: v for k, v in filters.items() if v is not None}
+    where = "WHERE " + " AND ".join(f"{k} = ?" for k in given) if given else ""
+    args = tuple(given.values())
+    if conn is None:
+        rows = rec.read_everywhere(Decision, "decisions", where, args)
+    else:
+        from hermes_cli.kanban_db_board_registry import board_for_conn
+
+        with rec._reading("decisions"):
+            board = board_for_conn(conn)
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").fetchone():
+                raise rec.RecordsAbsent("no table decisions")
+            cur = conn.execute(f"SELECT * FROM decisions {where}", args)
+            columns = [c[0] for c in cur.description]
+            rows = [Decision(**dict(zip(columns, row)), board=board) for row in cur]
+    # Shadow callbacks can commit out of order. Within one second use the source comment, then line order.
+    return sorted(rows, key=lambda d: (d.created_at, d.comment_id or d.id, d.id), reverse=True)
+
+
+def decision(task_id: str, kind: str, subject: str, *, conn: sqlite3.Connection | None = None) -> Decision | None:
+    rows = decisions(task_id=task_id, kind=kind, subject=subject, conn=conn)
+    return rows[0] if rows and rows[0].value != "reopened" else None
+
+
+_SEND_BACK = re.compile(r"^ {0,3}changes requested \([^)\n]*\):[ \t]*")
+_OVERRIDE = re.compile(r"OPERATOR (?:CUT RULING|OVERRIDE)\b(?!\s*:\s*(?i:round cap))")
+_WAIVER = re.compile(r"(?:fixes-main-red|ungraded-run|never-run-list-add):\s*(\S+)")
+_DISCORD = re.compile(r"\b(?:discord(?:\.com/channels/\d+/\d+/|\s+(?:msg|message(?: id)?)?)|msg)[: #]*(\d{17,20})\b", re.I)
+
+
+@dataclass(frozen=True)
+class Comment:
+    author: str
+    proof: str
+    run_id: int | None
+    grant_id: str | None
+    lines: list[tuple[str, str, str, str]]
+
+
+def _parse(line: str) -> tuple[str, str, str] | None:
+    from hermes_cli.kanban_db import MODEL_FORCE_COMMENT_PREFIX, _is_ruling_answer
+    from hermes_cli.model_policy import FLAGSHIP_OVERRIDE_COMMENT_PREFIX
+
+    if line == "OPERATOR OVERRIDE: round cap":
+        return "round_cap", "card", "lifted"
+    if _OVERRIDE.match(line) or _is_ruling_answer(line):
+        return "ruling", "card", "answered"
+    if line.casefold().startswith(FLAGSHIP_OVERRIDE_COMMENT_PREFIX):
+        return "model_route", "flagship", "allowed"
+    if line.startswith(MODEL_FORCE_COMMENT_PREFIX):
+        words = line[len(MODEL_FORCE_COMMENT_PREFIX):].split()
+        if words:
+            return "model_route", words[0], "allowed"
+    if match := _WAIVER.match(line):
+        return "waiver", match[1], "waived"
+    return None
+
+
+def read_comment(author: str, body: str, *, run_id: int | None, grant_id: str | None) -> Comment | None:
+    """Preserve indentation before storage strips it. Resolve caller proof before taking the board lock."""
+    def read() -> Comment | None:
+        lines = [_SEND_BACK.sub("", line) for line in body.splitlines()]
+        prose = rec._prose(lines)
+        found = []
+        for i, raw in enumerate(lines):
+            if i in prose and (parsed := _parse(raw.strip())):
+                found.append((*parsed, raw.strip()))
+        if not found:
+            return None
+        proof = rec.comment_proof(author, run_id=run_id, grant_id=grant_id)
+        return Comment(author, proof, run_id, grant_id, found)
+
+    return rec.prepare("decisions", read)
+
+
+def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | None, comment_id: int, now: int) -> None:
+    if comment is None:
+        return
+
+    def subject_at_write() -> str:
+        from hermes_cli.kanban_db import _BLOCK_REASON_EVENTS
+
+        if any(kind == "ruling" for kind, *_ in comment.lines):
+            block = conn.execute("SELECT MAX(id) FROM task_events WHERE task_id=? AND kind IN (?,?)",
+                                 (task_id, *_BLOCK_REASON_EVENTS)).fetchone()[0]
+            if block is not None:
+                return str(block)
+        return "card"
+
+    block = rec.prepare("decisions", subject_at_write)
+    if block is None:
+        return
+
+    def write() -> None:
+        for kind, subject, value, reason in comment.lines:
+            citation = _DISCORD.search(reason)
+            conn.execute("INSERT INTO decisions (task_id, kind, subject, value, reason, by_actor, proof, source_msg, "
+                         "comment_id, grant_id, run_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (task_id, kind, block if kind == "ruling" else subject, value, reason, comment.author,
+                          comment.proof, citation[1] if citation else None, comment_id, comment.grant_id, comment.run_id, now))
+
+    rec.write(conn, "decisions", write)

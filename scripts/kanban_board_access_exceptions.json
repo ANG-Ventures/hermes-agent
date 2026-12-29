@@ -63,6 +63,10 @@
    "reason": "the SQLite store: read and write helpers of the typed card records",
    "approved": "t_a8509367"
   },
+  "hermes_cli/kanban_records_decisions.py": {
+   "reason": "the SQLite store: decisions and the block event a ruling answers",
+   "approved": "t_1798345c"
+  },
   "hermes_cli/kanban_records_prs.py": {
    "reason": "the SQLite store: card_prs",
    "approved": "t_a8509367"
