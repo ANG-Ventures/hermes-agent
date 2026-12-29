@@ -43,6 +43,10 @@ def test_only_prose_at_line_start(conn):
 
 
 @pytest.mark.parametrize("body, count", [
+    (f"changes requested (review):     {CAP}", 0),
+    (f"- Example:\n  ```\n  sample\n```\n{CAP}\n```", 0),
+    (f"> ```text\n> example\n> ```\n\n{CAP}", 1),
+    (f"Edited in Linear: {CAP}", 0),
     (f"```text\nexample\n  ```\n{CAP}", 1),
     (f"   ~~~~\n  ~~~\n{CAP}\n ~~~~~\n{CAP}", 1),
     (f"changes requested (operator send-back, apollo: retry (CI)): ```text\n{CAP}\n```", 0),
@@ -121,6 +125,34 @@ def test_newest_across_boards_and_reopened(conn):
         other.execute("UPDATE decisions SET value='reopened'")
         assert decision(tid, "round_cap", "card") is None
         assert [r.value for r in decisions(task_id=tid, kind="round_cap")] == ["reopened", "lifted"]
+
+
+def test_human_sendback_run_is_context_not_worker_proof(conn, monkeypatch):
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review, _send_back
+
+    tid = _in_review(conn)
+    _send_back(conn, tid)
+    run = kb.latest_run(conn, tid).id
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: name == "apollo")
+    kb.add_comment(conn, tid, "apollo", f"changes requested (human review lane): {CAP}", run_id=run)
+    monkeypatch.setattr(ident, "worker_ancestor_profile", lambda: "worker")
+    kb.add_comment(conn, tid, "apollo", CAP, run_id=run)
+    assert [tuple(r) for r in conn.execute("SELECT proof, run_id FROM decisions ORDER BY id")] == [
+        ("operator", run), ("worker_run", run)]
+
+
+def test_linear_edit(tmp_path, monkeypatch, all_assignees_spawnable):
+    from tests.hermes_cli.test_kanban_linear_person_edits import Board, CID
+
+    board = Board(tmp_path, monkeypatch)
+    with (kb.kanban_home() / "config.yaml").open("a") as config:
+        config.write("\nrecords:\n  decisions: shadow\n")
+    board.fake.person_comment(board.iid, CID, "pending")
+    assert board.sync()["exit"] == 0
+    board.fake.person_comment_edit(CID, CAP)
+    assert board.sync()["exit"] == 0
+    assert board.notes()[-1][1] == "Edited in Linear: " + CAP
+    assert board.rows("SELECT kind, value FROM decisions") == [("round_cap", "lifted")]
 
 
 def test_linear_rebuild(home, monkeypatch):

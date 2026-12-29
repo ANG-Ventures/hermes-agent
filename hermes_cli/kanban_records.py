@@ -228,20 +228,19 @@ _FENCE_ELSEWHERE = re.compile(r"[ \t>*+\-\d.)]*(?:`{3,}|~{3,})")
 _INDENTED_FENCE = re.compile(r" {1,3}(?:`{3,}|~{3,})")
 
 
-def _prose(lines: list[str], *, markdown_indent: bool = False) -> set[int]:
+def _prose(lines: list[str]) -> set[int]:
     """Which lines of a comment are outside its code blocks, as the landing gate reads it (hermes-home
     scripts/review_of_record.py, ``prose_index``). Only a fence at column 0 is followed to its end. One inside a list
     item or a quote ends the read: where it closes depends on its container, and a quoted approval must never pass for
-    the writer's own. Decisions allow up to three spaces before either fence; coverage keeps gate parity."""
+    the writer's own."""
     out: set[int] = set()
     fence = ""
     for i, line in enumerate(lines):
-        candidate = line.lstrip(" ") if markdown_indent and not line.startswith("    ") else line
-        m = _TOP_FENCE.match(candidate)
+        m = _TOP_FENCE.match(line)
         if fence:
             if m and m[1].startswith(fence) and not m[2].strip():
                 fence = ""
-            elif not markdown_indent and _INDENTED_FENCE.match(line):
+            elif _INDENTED_FENCE.match(line):
                 break
         elif m and not (m[1][0] == "`" and "`" in m[2]):
             fence = m[1]

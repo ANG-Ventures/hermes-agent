@@ -72,6 +72,7 @@ class Comment:
     run_id: int | None
     grant_id: str | None
     lines: list[tuple[str, str, str, str]]
+    edit: str | None
 
 
 def _unwrap(line: str) -> str:
@@ -85,7 +86,7 @@ def _unwrap(line: str) -> str:
                 depth -= 1
                 if not depth:
                     if line.startswith("):", i):
-                        return line[i + 2:].lstrip(" \t")
+                        return line[i + 2:].removeprefix(" ")
                     break
     return line
 
@@ -109,23 +110,40 @@ def _parse(line: str) -> tuple[str, str, str] | None:
     return None
 
 
+def _lines(body: str) -> list[tuple[str, str, str, str]]:
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines[0] = _unwrap(lines[0])
+    # Use CommonMark block boundaries, not the landing gate's stop-at-first-container rule.
+    excluded = set()
+    if any(marker in body for marker in ("```", "~~~", ">")):
+        from markdown_it import MarkdownIt
+
+        for token in MarkdownIt().disable("inline").parse("\n".join(lines)):
+            if token.type in ("fence", "code_block", "blockquote_open") and token.map:
+                excluded.update(range(*token.map))
+    found = []
+    for i, raw in enumerate(lines):
+        line = raw if i == 0 else _unwrap(raw)
+        if i in excluded or line.expandtabs(4).startswith("    "):
+            continue
+        if parsed := _parse(line.strip()):
+            found.append((*parsed, line.strip()))
+    return found
+
+
 def read_comment(author: str, body: str, *, run_id: int | None, grant_id: str | None) -> Comment | None:
     """Preserve indentation before storage strips it. Resolve caller proof before taking the board lock."""
     def read() -> Comment | None:
-        lines = body.splitlines()
-        # The send-back wrapper precedes the whole body. Never rewrite a fence inside quoted code.
-        if lines:
-            lines[0] = _unwrap(lines[0])
-        prose = rec._prose(lines, markdown_indent=True)
-        found = []
-        for i, raw in enumerate(lines):
-            line = raw if i == 0 else _unwrap(raw)
-            if i in prose and (parsed := _parse(line.strip())):
-                found.append((*parsed, line.strip()))
-        if not found:
+        found = _lines(body)
+        prefix = "Edited in Linear: "
+        edit = body[len(prefix):] if body.startswith(prefix) else None
+        if not found and edit is None:
             return None
-        proof = rec.comment_proof(author, run_id=run_id, grant_id=grant_id)
-        return Comment(author, proof, run_id, grant_id, found)
+        # Human send-backs link to the review run too. Only independent operator proof can supersede that link.
+        proof = rec.comment_proof(author, run_id=None, grant_id=grant_id)
+        if run_id is not None and proof not in ("operator", "grant"):
+            proof = "worker_run"
+        return Comment(author, proof, run_id, grant_id, found, edit)
 
     return rec.prepare("decisions", read)
 
@@ -134,10 +152,24 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | No
     if comment is None:
         return
 
+    def source_lines():
+        # note_changes maps edits as <remote id>:<sequence>:<digest>. A pasted annotation isn't an edit.
+        if comment.edit is not None and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='linear_in_comments'").fetchone():
+            row = conn.execute("SELECT comment_id FROM linear_in_comments WHERE task_id=? AND local_id=? AND external=1",
+                               (task_id, comment_id)).fetchone()
+            if row and re.fullmatch(r"[^:]+:[0-9]+:[0-9a-f]{32}", row[0]):
+                return _lines(comment.edit)
+        return comment.lines
+
+    lines = rec.prepare("decisions", source_lines) if comment.edit is not None else comment.lines
+    if not lines:
+        return
+
     def subject_at_write() -> str:
         from hermes_cli.kanban_db import _BLOCK_REASON_EVENTS
 
-        if any(kind == "ruling" for kind, *_ in comment.lines):
+        if any(kind == "ruling" for kind, *_ in lines):
             block = conn.execute("SELECT MAX(id) FROM task_events WHERE task_id=? AND kind IN (?,?)",
                                  (task_id, *_BLOCK_REASON_EVENTS)).fetchone()[0]
             if block is not None:
@@ -149,7 +181,7 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | No
         return
 
     def write() -> None:
-        for kind, subject, value, reason in comment.lines:
+        for kind, subject, value, reason in lines:
             citation = _DISCORD.search(reason)
             conn.execute("INSERT INTO decisions (task_id, kind, subject, value, reason, by_actor, proof, source_msg, "
                          "comment_id, grant_id, run_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
