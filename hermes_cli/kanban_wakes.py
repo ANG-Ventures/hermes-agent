@@ -105,6 +105,25 @@ def attempts(conn: sqlite3.Connection, *, task_id: str, trigger: str) -> int:
                      (task_id, trigger)).fetchone()[0])
 
 
+def _pending_rows(profile):
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+
+    result = []
+    for meta in kb.enumerating_each(kb.sweep_boards()):
+        if not kb.kanban_db_path(meta["slug"]).exists():
+            continue
+        with db.connect_closing(board=meta["slug"], readonly=True) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owed_wakes'").fetchone():
+                continue
+            for detail, in conn.execute(
+                "SELECT detail FROM owed_wakes WHERE state IN ('deferred','claimed') AND detail IS NOT NULL"
+            ):
+                data = json.loads(detail)
+                if isinstance(data, dict) and data.get("gateway_profile") == profile and "pending" in data:
+                    result.append(data["pending"])
+    return result
+
+
 def gateway_op(action, board=None, **args):
     """Run the same transaction on the authoritative board for local and away gateways."""
     from hermes_cli import kanban_coordinator as coordinator, kanban_db as kb, kanban_db_connect as db
@@ -120,23 +139,16 @@ def gateway_op(action, board=None, **args):
         owner.scan(state, args["now"], owner.default_pr_health() if args["health"] else None)
         return dict(json.loads(state._serialize()), row_failures=state.row_failures)
     if action == "pending":
-        result = []
-        for meta in kb.enumerating_each(kb.sweep_boards()):
-            if not kb.kanban_db_path(meta["slug"]).exists():
-                continue
-            with db.connect_closing(board=meta["slug"], readonly=True) as conn:
-                if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owed_wakes'").fetchone():
-                    continue
-                for detail, in conn.execute(
-                    "SELECT detail FROM owed_wakes WHERE state IN ('deferred','claimed') AND detail IS NOT NULL"
-                ):
-                    data = json.loads(detail)
-                    if isinstance(data, dict) and data.get("gateway_profile") == args["profile"] and "pending" in data:
-                        result.append(data["pending"])
-        return result
+        return _pending_rows(args["profile"])
     if action == "card":
-        from gateway.kanban_owner_wake import read_card
-        return read_card(kb, board, args["task_id"], typed=True)
+        from hermes_cli import kanban_db_notify
+        with db.connect_closing(board=board, readonly=True) as conn:
+            task_id = args["task_id"]
+            row = conn.execute("SELECT session_id, body, title, status, home_conversation_id "
+                               "FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row and kanban_db_notify.homes_mode() == "on":
+                return {**dict(row), **kanban_db_notify.inherited_home(conn, task_id)}
+            return dict(row) if row else None
     with kb.pin_first_board_resolution(), db.connect_closing(board=board or None) as conn, kb.write_txn(conn):
         if action == "evaluate":
             return pending.evaluate(conn, args["row"])

@@ -2,8 +2,40 @@
 import asyncio
 
 from gateway import kanban_owner_wake as owner, kanban_wake_defer as defer
-from tests.gateway.test_kanban_notifier_conversation import rig  # noqa: F401
+import pytest
+from tests.gateway import test_kanban_notifier_conversation as notifier_tests
 from tests.hermes_cli import kanban_records_board as rec
+
+
+rig = notifier_tests.rig
+
+
+@pytest.mark.parametrize("mode,profile", [("off", "default"), ("on", "other")])
+def test_unavailable_home_not_held(rig, monkeypatch, mode, profile):
+    from dataclasses import replace
+    from hermes_cli import conversations
+
+    block(rig)
+    rec.switch(rig.home, owed_wakes=mode, card_homes="on")
+    chat = replace(conversations.get(rig.cid), profile=profile)
+    monkeypatch.setattr(conversations, "get", lambda cid: chat)
+    monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None)
+    assert scan(rig) == 0
+    assert not owner.WakeState(owner.state_path()).pending
+
+
+def test_loading_local_home_expires(rig, monkeypatch):
+    block(rig)
+    monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None)
+    state = owner.WakeState(owner.state_path())
+    for now, pending in [(10000, True), (10001 + owner.PENDING_MAX_AGE_SECONDS, False)]:
+        asyncio.run(owner.tick(rig.runner(), state=state, now=now, use_default_pr_health=False))
+        assert bool(state.pending) is pending
+
+
+def test_legacy_operator_home(rig):
+    rec.switch(rig.home, owed_wakes="off", card_homes="on")
+    assert owner.resolve_owner(rig.store, "operator:old", None, rig.cid) is None
 
 
 def block(rig):

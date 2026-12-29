@@ -2211,6 +2211,7 @@ class GatewayKanbanWatchersMixin:
         from gateway import kanban_home_route as _hr
         from gateway import kanban_notify_suppress as _ns
         from gateway import kanban_notifier_settle as _settle, kanban_alerts_home as _alh
+        from gateway import kanban_owner_wake as _owner
         from gateway import kanban_wake_defer as _defer
         from gateway import kanban_wake_queue as _wake_queue
 
@@ -2441,16 +2442,8 @@ class GatewayKanbanWatchersMixin:
                                if recorded and platform_str == "discord" else {}),
                         )
                         if _alerts_entry is not None:
-                            _alerts_ids = {
-                                ev.id for ev in d["events"]
-                                if ev.kind in _NOTIFIER_WAKE_KINDS and ev.id not in (d.get("auto") or {})
-                            }
-                            _alerts_own_ids = _alh.own_event_ids(
-                                d, _alerts_ids, _alh.own_session_ids(_alerts_entry, _alerts_home_sid))
-                            # Prism P2 07f3aaae5246: self-echo was judged against the subscriber;
-                            # the recipient is the home, so only the home's own events stay echoes.
-                            for _eid in (_alerts_ids & set(d.get("self_event_ids") or ())) - _alerts_own_ids:
-                                (d.get("suppressed") or {}).pop(_eid, None)
+                            _alerts_ids, _alerts_own_ids = _alh.redirect_ids(
+                                d, _alerts_entry, _alerts_home_sid, _NOTIFIER_WAKE_KINDS)
                     # Worker handoff carried into the synthetic wake turn below
                     # (#70752): without it the woken creator only sees
                     # "Task X completed" and re-decomposes work that already
@@ -3070,15 +3063,7 @@ class GatewayKanbanWatchersMixin:
                                     _fresh.log_dropped(sub["task_id"], _k, _ev_ts.get(_k),
                                                        "notifier", _now_status)
                                     _wake_kinds.discard(_k)
-                        if d.get("held"):
-                            handled = {i for i, why in d["suppressed"].items() if why == "boomerang-claimed"}
-                            await finish_wakes(d, "handled", handled)
-                            live_ids = {i for i, kind in _wake_evs.items() if kind in _wake_kinds}
-                            if recorded and wake_downgrade and not _defer_pending:
-                                # A passive line is not a turn. Leave the owner's fallback claimable,
-                                # without replaying the notifier's downgraded batch every poll.
-                                await finish_wakes(d, "deferred", d["held"].keys() - live_ids, reason="owner-only")
-                            await finish_wakes(d, "dropped", d["held"].keys() - live_ids)
+                        await _defer.settle_filtered(d, _wake_evs, _wake_kinds, recorded, wake_downgrade, _defer_pending)
                         if wake_agent and (_self_ids or _suppressed_ids) and not _wake_kinds:
                             logger.info(
                                 "kanban notifier: wake skipped for %s on %s/%s: %s",
@@ -3092,23 +3077,7 @@ class GatewayKanbanWatchersMixin:
                         _synth = ""
                         _red_ids: list = []
 
-                        def _mark_red_carried() -> None:
-                            # t_b1d26df7: only after a DELIVERED wake; the owner-wake
-                            # then drops its separate red_handback turn for these ids.
-                            if _red_ids:
-                                from gateway import kanban_owner_wake as _owner_wake_mod
 
-                                if not recorded:
-                                    _owner_wake_mod.mark_carried(
-                                        self, board_slug, sub["task_id"], _red_ids,
-                                        sub.get("platform"), sub.get("chat_id"), sub.get("thread_id"),
-                                        who=(sub.get("user_id"), sub.get("user_id_alt")),
-                                        profile=sub.get("notifier_profile"),
-                                    )
-                                # S5: this (card, PR, head, red-set) has now woken its owner.
-                                _seen = _owner_wake_mod.runner_state(self).red_seen
-                                for _rid in _red_ids:
-                                    _ns.note_red_seen(_seen, (d.get("red_keys") or {}).get(_rid) or (), time.time())
                         if _wake_kinds:
                             if _is_push_adapter:
                                 _session_key = getattr(task, "session_id", None) or ""
@@ -3298,7 +3267,7 @@ class GatewayKanbanWatchersMixin:
                                         profile=_served_profile,
                                         wake_kind="kanban",
                                     )
-                                _mark_red_carried()
+                                _owner.mark_red_carried(self, board_slug, sub, _red_ids, recorded, d)
                                 logger.info(
                                     "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
                                     sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
@@ -3388,7 +3357,7 @@ class GatewayKanbanWatchersMixin:
                                     diagnostic_event(ev) for ev in d["events"] if ev.kind in _wake_kinds
                                 ) else "result",
                             )
-                            _mark_red_carried()
+                            _owner.mark_red_carried(self, board_slug, sub, _red_ids, recorded, d)
                             logger.info(
                                 "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
                                 sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,

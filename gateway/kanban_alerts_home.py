@@ -75,6 +75,16 @@ def own_session_ids(entry: Any, home_sid: Optional[str]) -> set[str]:
     return {str(home_sid or ""), str(getattr(entry, "session_id", "") or "")} - {""}
 
 
+def redirect_ids(delivery, entry, home_sid, wake_kinds):
+    ids = {ev.id for ev in delivery["events"]
+           if ev.kind in wake_kinds and ev.id not in (delivery.get("auto") or {})}
+    own = own_event_ids(delivery, ids, own_session_ids(entry, home_sid))
+    # Self-echo was judged against the subscriber; only the home's own events stay echoes.
+    for event_id in (ids & set(delivery.get("self_event_ids") or ())) - own:
+        (delivery.get("suppressed") or {}).pop(event_id, None)
+    return ids, own
+
+
 class HomeLeased(RuntimeError):
     """Another delivery owns the home; no send was attempted."""
 
