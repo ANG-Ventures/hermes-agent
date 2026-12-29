@@ -52,6 +52,8 @@ def save_disabled_skills(config: dict, disabled: set[str], platform: Optional[st
         config["skills"].setdefault("platform_disabled", {})
         config["skills"]["platform_disabled"][platform] = sorted(disabled)
     save_config(config)
+    from agent import skills_refresh
+    skills_refresh.expire()  # a session started from this process now must not take the index kept from before
 
 
 def _list_all_skills() -> list[dict]:
