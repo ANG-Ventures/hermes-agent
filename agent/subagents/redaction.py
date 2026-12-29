@@ -58,14 +58,9 @@ _RESULT_METADATA = frozenset(
 )
 
 
-#: A URL up to the quote it was opened with, else up to whitespace. A raw quote inside a query value must not end it
-#: early, so the closing quote is one that no more of the URL can follow. Before its query, a URL also ends where
-#: another one begins.
-_URL_RE = re.compile(
-    r"""(?i)(?P<quote>["'`])(?P<scheme>https?://)(?P<rest>(?:(?!https?://)\S)*?)"""
-    r"""(?=(?P=quote)(?:[,:;.)\]}>"'`]{0,8}(?:\s|\Z)|[,:;.)\]}>]{1,8}["'`{\[(]))"""
-    r"""|(?P<bare_scheme>https?://)(?P<bare_rest>(?:(?!https?://)[^\s?#])*(?:[?#]\S*)?)"""
-)
+#: A URL up to whitespace, or before its query up to the next URL. A quote does not end it: a credential may hold one,
+#: so text joined to a query without a space goes with the query.
+_URL_RE = re.compile(r"(?i)(?P<scheme>https?://)(?P<rest>(?:(?!https?://)[^\s?#])*(?:[?#]\S*)?)")
 #: Host and optional port, with a bracket the surrounding text may close right after it. Not ``user:pa`` of a
 #: password that holds a raw ``/``, ``?`` or ``#``.
 _HOST_RE = re.compile(r"(?:\[[^\]@]*\]|[^:@\[]*)(?::\d*)?[\])}]*")
@@ -73,17 +68,18 @@ _UNPARSEABLE_URL = "(unparseable url)"
 
 
 def _bare_url(match: re.Match[str]) -> str:
-    rest = match["rest"] if match["quote"] else match["bare_rest"]
-    body = rest if match["quote"] else rest.rstrip("\"'`>,.;:)}")
+    rest = match["rest"]
+    body = rest.rstrip("\"'`>,.;:)}")
     address = re.split(r"[?#]", body, maxsplit=1)[0]
     authority, slash, path = address.partition("/")
     host = authority.rpartition("@")[2]
-    shown = (match["scheme"] or match["bare_scheme"]) + host + slash + path
-    # ``alice:1234/secret@host`` reads as a host and port with an ``@`` further on: it may be a password.
-    maybe_password = ":" in host and not host.startswith("[") and "@" in body[len(authority):]
+    shown = match["scheme"] + host + slash + path
+    # ``alice:1234/secret@host`` and ``alice:p@ss/word@host`` have an ``@`` after what reads as the host: it may be
+    # inside a password.
+    maybe_password = ":" in authority and not authority.startswith("[") and "@" in body[len(authority):]
     if maybe_password or not _HOST_RE.fullmatch(host) or _URL_RE.search(path):
         shown = _UNPARSEABLE_URL
-    return (match["quote"] or "") + shown + rest[len(body):]
+    return shown + rest[len(body):]
 
 
 def stored_error(error: Any) -> Any:
