@@ -872,7 +872,8 @@ def lines_of(r: dict) -> list:
         e = r["earlier"]
         lines.insert(1, f"enrolled before: cards={e['cards']} comments={e['comments']} links={e['links']} are in Linear, "
                         f"{e['most_comments']} comments on one issue; {e['made_up_texts']} card(s) with a made-up earlier text; "
-                        f"{e['unconfirmed']} id(s) never confirmed, taken as not there; could not be made: {_ids(e['not_made']) or 'none'}")
+                        f"{e['unconfirmed']} id(s) never confirmed, taken as not there, uncertain (a send was begun, no reply kept): "
+                        f"{_ids(e['uncertain']) or 'none'}; could not be made: {_ids(e['not_made']) or 'none'}")
     if r["error"]:
         return [*lines, f"STOPPED: {r['error']}", "FAIL  the board did not enrol"]
     count = lambda d: ", ".join(f"{k}={n}" for k, n in sorted(d.items())) or "none"  # noqa: E731

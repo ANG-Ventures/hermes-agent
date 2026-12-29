@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_secret_release as sr, kanban_linear_transport as lt
+from tests.hermes_cli import linear_fake
 from tests.hermes_cli.linear_fake import MeteredLinear
 from tests.waiting import wait_until
 
@@ -472,14 +473,15 @@ def test_a_rolled_back_copy_whose_closed_card_is_out_of_scope_fails_and_is_named
     done, report = _rehearse(copy, "--board", "side-board")
     (board,) = report["boards"]
     assert done.returncode == 0 and all(board["checks"].values()) and board["left_behind"] == [], done.stdout + done.stderr
-    assert board["earlier"] == {"cards": 2, "comments": 3, "links": 1, "made_up_texts": 1, "unconfirmed": 0, "not_made": [],
-                                "most_comments": 3}
+    assert board["earlier"] == {"cards": 2, "comments": 3, "links": 1, "made_up_texts": 1, "unconfirmed": 0, "uncertain": [],
+                                "not_made": [], "most_comments": 3}
     assert board["sent"] == {"card": 2, "comment": 3, "link": 1}
 
 
-def _rolled_back(home, monkeypatch, unread, refused=False):
+def _rolled_back(home, monkeypatch, unread, refused=False, stateless=False):
     """The side board, enrolled and rolled back; the read-back of the last send of card ``unread(parent, child)`` never
     came. ``refused``: the parent was never sent, its title was too long until now.
+    ``stateless``: its send was begun and refused, the team had no such workflow state then.
     ``(parent, child, its table of what was confirmed)``."""
     config = (home / "config.yaml").read_text(encoding="utf-8")
     (home / "config.yaml").write_text(config.replace("namespace: rehearsal-side\n", "namespace: rehearsal-side\n"
@@ -491,14 +493,20 @@ def _rolled_back(home, monkeypatch, unread, refused=False):
     if refused:
         with contextlib.closing(kb.connect(board="side-board")) as conn, kb.write_txn(conn):
             conn.execute("UPDATE tasks SET title = ? WHERE id = ?", (MARK + "x" * 512, parent))
-    assert _script().verb("--board", "side-board", "linear-sync")[0] == (3 if refused else 0)
-    assert _script().verb("--board", "side-board", "linear-unenrol", *(["--name", parent] if refused else []))[0] == 0
+    if stateless:
+        with contextlib.closing(kb.connect(board="side-board")) as conn, kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (parent,))
+            conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (child,))
+        monkeypatch.setattr(linear_fake, "STATES", tuple(s for s in linear_fake.STATES if s != "Ready"))
+    unsent = refused or stateless
+    assert _script().verb("--board", "side-board", "linear-sync")[0] == (3 if unsent else 0)
+    assert _script().verb("--board", "side-board", "linear-unenrol", *(["--name", parent] if unsent else []))[0] == 0
     card = unread(parent, child)
     with contextlib.closing(kb.connect(board="side-board")) as conn:
         (confirmed,), = conn.execute("SELECT name FROM sqlite_master WHERE name GLOB 'kanban_linear_out_unenrolled_*_confirmed'")
         with kb.write_txn(conn):
             conn.execute(f'DELETE FROM "{confirmed}" WHERE kind = \'card\' AND key = ?', (card,))
-            conn.execute("UPDATE kanban_linear_out_text SET sent_hash = hash, hash = NULL WHERE card = ?", (card,))
+            conn.execute("UPDATE kanban_linear_out_text SET sent_hash = hash, hash = NULL WHERE card = ? AND hash IS NOT NULL", (card,))
     return parent, child, confirmed
 
 
@@ -527,6 +535,21 @@ def test_a_confirmed_link_whose_parent_was_refused(home, monkeypatch):
     (board,) = report["boards"]
     assert (board["earlier"]["cards"], board["earlier"]["links"], board["earlier"]["not_made"]) == (1, 1, []), done.stdout
     assert done.returncode == 0 and all(board["checks"].values()) and board["sent"] == {"card": 2, "comment": 3}, done.stdout
+
+
+def test_a_confirmed_link_whose_parent_was_begun_and_never_created(home, monkeypatch):
+    """Prism 5723ff04abe1: the hash of a text is stored before its send, so it is no proof of an issue. The rehearsal
+    creates the parent for the first time, and its report names it."""
+    parent, _, _ = _rolled_back(home, monkeypatch, lambda parent, child: parent, stateless=True)
+    with contextlib.closing(kb.connect(board="side-board")) as conn:
+        assert conn.execute("SELECT COUNT(sent_hash), COUNT(hash) FROM kanban_linear_out_text WHERE card = ?",
+                            (parent,)).fetchone()[:] == (3, 0)
+    done, report = _rehearse(home, "--board", "side-board")
+    (board,) = report["boards"]
+    earlier = board["earlier"]
+    assert (earlier["cards"], earlier["links"], earlier["uncertain"], earlier["not_made"]) == (1, 1, [parent], []), done.stdout
+    assert f"no reply kept): {parent};" in done.stdout
+    assert done.returncode == 0 and all(board["checks"].values()), done.stdout + done.stderr
 
 
 def test_a_confirmed_comment_of_a_card_that_was_sent_and_never_confirmed(home, monkeypatch):
