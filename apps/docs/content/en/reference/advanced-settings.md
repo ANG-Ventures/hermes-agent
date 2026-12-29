@@ -113,6 +113,7 @@ The second command changes the number of saved output files per job. Use `hermes
 | `gateway.restart_loop_guard.window_seconds` | `60` | Minimum window in seconds for grouping consecutive restarts. |
 | `gateway.restart_loop_guard.max_gap_seconds` | `300` | Maximum gap between chained restarts, floored by the window. Repeated restarts can suspend automatic resume, not inbound messages. |
 | `gateway.scale_to_zero.idle_timeout_minutes` | `2` | Minutes of inactivity before an eligible on-demand gateway exits. Nonpositive or non-finite values use the default. |
+| `gateway.gc_full_collection_threshold` | `10` | How rarely the gateway process runs a full garbage collection, which stops all its work while it runs. `10` is Python's own setting. A higher value (1 to 1000000) gives fewer pauses; memory held in reference cycles is freed later. Read at gateway start. |
 | `dashboard.compute_host_heartbeat_secs` | `15` | Heartbeat interval in seconds for an isolated dashboard compute process. |
 | `dashboard.compute_host_respawn_max` | `3` | Restart allowance for the isolated compute process. |
 
