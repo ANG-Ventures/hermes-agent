@@ -12,12 +12,14 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_secret_release as sr, kanban_linear_transport as lt
+from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_out as lo, kanban_linear_quota as lq
+from hermes_cli import kanban_linear_secret_release as sr, kanban_linear_transport as lt
 from tests.hermes_cli import linear_fake
 from tests.hermes_cli.linear_fake import MeteredLinear
 from tests.waiting import wait_until
@@ -378,25 +380,57 @@ def test_what_was_measured_still_fails_a_board_that_is_not_finished(home):
     assert failing() == [script.WAITED, script.NO_CHECKPOINT]
 
 
-@pytest.mark.parametrize("error, known", [("LinearError", False), ("QuotaPaced", True)])
-def test_a_send_of_unknown_outcome_fails_a_board_that_is_not_finished(home, monkeypatch, error, known):
-    """In the last sync, beside a quota pause. What the pacer held back was not sent, so nothing is unknown of it."""
+@pytest.mark.parametrize("syncs, at, landed, lost, after, known", [
+    (1, "WriteBatch:1", False, True, 0, False),    # the quota is gone too: the sync cannot read back, and names no such send
+    (1, "WriteBatch:1", True, True, 0, False),
+    (2, "WriteBatch:1", False, True, 5000, False),   # the first sync names it, the second only waits
+    (2, "WriteBatch:1", True, True, 5000, True),   # read back in Linear; what is written later is a new send
+    (3, "WriteBatch:1", False, True, 5000, True),   # sent again by the second sync
+    (1, "WriteBatch:1", False, False, 0, True),   # refused for the quota: not sent
+])
+def test_a_send_of_unknown_outcome_fails_a_board_that_is_not_finished(home, monkeypatch, syncs, at, landed, lost, after, known):
+    """Request ``at`` gets no reply (``lost``; ``landed``: Linear did it) and leaves ``after`` requests of the quota. The last
+    sync finds none left."""
     script, fake, build = _script(), MeteredLinear(), lt.build
-    real, more = script.verb, f"pending t_01: send_uncertain: {error}\nquota: 1 card(s) wait for a later run\n"
+    real_verb, post, asked, runs = script.verb, fake.post, [], []
+
+    def cut(url, body, headers, timeout):
+        op = json.loads(body)["operationName"]
+        asked.append(op)
+        if f"{op}:{asked.count(op)}" != at:
+            return post(url, body, headers, timeout)
+        if landed or not lost:
+            fake.drain(5000 if landed else 0)
+            reply = post(url, body, headers, timeout)
+        fake.drain(after)
+        if lost:
+            raise ConnectionResetError
+        return reply
 
     def verb(*argv):
-        rc, out, err = real(*argv)
-        return rc, out + more, err
+        runs.append(argv)
+        if len(runs) == syncs > 1:
+            lq.Quota(script.Login()).file.change(wait_until=lq.now() + 300)
+        done = real_verb(*argv)
+        with contextlib.closing(kb.connect()) as conn:   # the card waits again, with a comment
+            kb.edit_task(conn, card, title=f"{MARK} card after sync {len(runs)}")
+            kb.add_comment(conn, card, "lane-a", f"{MARK} after sync {len(runs)}")
+        return done
 
     with contextlib.closing(kb.connect()) as conn:
-        kb.create_task(conn, title=f"{MARK} card")
+        card = kb.create_task(conn, title=f"{MARK} card")
     fake.org, probe = "space-one", script.Probe()
-    monkeypatch.setattr(lt, "build", lambda e, **_kw: build(e, post=fake.post, token_source=script.Login()))
+    for module, name in ((lo, "_refusal"), (lo, "_confirm"), (lo, "enroll"), (cp, "publish"), (lt.LinearTransport, "send_batch")):
+        monkeypatch.setattr(module, name, getattr(module, name))   # put back after the test: ``install`` replaces them
+    probe.install()
+    monkeypatch.setattr(lq, "now", lambda: time.time() + fake.skipped)
+    monkeypatch.setattr(lt, "build", lambda e, **_kw: build(e, post=cut, token_source=script.Login()))
     monkeypatch.setattr(script, "verb", verb)
-    monkeypatch.setattr(script, "MAX_SYNCS", 1)
+    monkeypatch.setattr(script, "MAX_SYNCS", syncs)
     settings = script.boards_of(home, ["default"], [])["default"]
     report = script.rehearse("default", settings, fake, probe, home, home.parent)
-    assert "not_finished" in report and report["checks"] == {script.KNOWN_OUTCOME: known}
+    assert "not_finished" in report and report["checks"] == {script.KNOWN_OUTCOME: known}, (report, asked)
+    assert report["syncs"][-1]["uncertain"] == ([] if known else [card])
 
 
 def test_the_waits_of_claims_refused_for_unsent_changes(home):

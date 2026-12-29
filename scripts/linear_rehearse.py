@@ -163,16 +163,17 @@ class Probe:
 
     def __init__(self) -> None:
         self.refused: dict = {}
+        self.unknown: set = set()   # (kind, key) sent with no reply, until Linear shows it
         self.seconds: dict = {}
         self.aside = 0   # checkpoints written on another thread than the syncs': by a claim
         self.writers: Writers | None = None
 
     def reset(self) -> None:
-        self.refused, self.seconds, self.aside = {}, {"enrol": [], "publish": []}, 0
+        self.refused, self.unknown, self.seconds, self.aside = {}, set(), {"enrol": [], "publish": []}, 0
 
     def install(self) -> None:
         from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo, kanban_linear_transport as lt
-        judge, send = lo._refusal, lt.LinearTransport.send_batch
+        judge, send, confirm = lo._refusal, lt.LinearTransport.send_batch, lo._confirm
 
         def refusal(conn, transport, rev):
             reason = judge(conn, transport, rev)
@@ -181,13 +182,44 @@ class Probe:
             return reason
 
         def send_batch(transport, revs):
-            failed, alias_error = send(transport, revs)
+            with self._replies(transport, {(rev.kind, rev.key) for rev in revs}):
+                failed, alias_error = send(transport, revs)
             self.refused.update({(revs[i].kind, revs[i].key): reason for i, reason in failed.items()})
             return failed, alias_error
 
+        def confirmed(conn, rev, remote=None):
+            confirm(conn, rev, remote)
+            self.unknown.discard((rev.kind, rev.key))
+
         lo._refusal, lt.LinearTransport.send_batch = refusal, send_batch
+        lo._confirm = confirmed   # ty: ignore[invalid-assignment]
         lo.enroll = self._timed("enrol", lo.enroll)
         cp.publish = self._after_a_write(self._timed("publish", cp.publish))
+
+    @contextlib.contextmanager
+    def _replies(self, transport, refs: set):
+        """One send of ``refs``: are they ``unknown`` after it? Asked at the request, because ``linear-sync`` names no such
+        send when the quota stops the read-back: it only counts the card as waiting."""
+        from hermes_cli.kanban_linear_request import LinearError, QuotaPaced
+        from hermes_cli.kanban_linear_transport import is_mutation
+        request, lost = transport._request, []
+
+        def asked(op, doc, variables):
+            try:
+                return request(op, doc, variables)
+            except QuotaPaced:   # not sent, or refused as a whole: known
+                raise
+            except LinearError:
+                lost.extend([op] * is_mutation(doc))
+                raise
+
+        transport._request = asked
+        try:
+            yield
+        finally:
+            del transport._request
+            if lost:
+                self.unknown |= refs
 
     def _timed(self, step: str, real):
         def call(*args, **kwargs):
@@ -830,10 +862,13 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
             "ended_by_claim": claims is not None and "checkpoint: pending: a send " in out,
             "quota_paused": quota,
             # a request the pacer held back was not sent: that outcome is known
-            "uncertain": sorted(re.findall(r"^pending (\S+): send_uncertain(?!: QuotaPaced)", out, re.M))})
+            "uncertain": re.findall(r"^pending (\S+): send_uncertain(?!: QuotaPaced)", out, re.M)})
         with kbc.connect_closing(board=board) as conn:
             enrolled = lo._owner_row(conn) is not None
             pending = unsent(conn, settings, probe) if enrolled else {}
+        # and what this sync does not name, or an earlier one sent
+        report["syncs"][-1]["uncertain"] = sorted({*report["syncs"][-1]["uncertain"],
+                                                   *(pending[ref][0] for ref in pending.keys() & probe.unknown.copy())})
         if rc in (1, 2) or not enrolled or said(err).startswith("kanban: checkpoint refused"):
             report["error"] = said(err) or f"linear-sync exit {rc}"
             return report
