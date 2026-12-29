@@ -88,6 +88,14 @@ def _requested(text: str, base_dir: str) -> list[re.Match]:
     return [match for match, start in zip(tags, starts) if masked[start] != " "]
 
 
+def _reads_back(path: str, read: set[str]) -> bool:
+    """True when ``extract_media`` read ``path`` as written. It resolves some paths, so a file is compared resolved; only
+    a missing one may lose its closing punctuation, to be reported as not found."""
+    if _is_file(path, ""):
+        return os.path.realpath(os.path.expanduser(path)) in map(os.path.realpath, read)
+    return bool(read & {os.path.expanduser(name) for name in (path, normalize_media_tag_path(_quoted(path)))})
+
+
 def _bind_line_tags(message: str, base_dir: str) -> str:
     """``message`` with the path of every tag that begins a line in quotes, absolute under ``base_dir``. Unquoted, the
     path is the whole rest of the line: ``quarterly`` is not sent for a missing ``quarterly report.pdf``.
@@ -114,7 +122,7 @@ def _bind_line_tags(message: str, base_dir: str) -> str:
         paths.append(path)
     read = {path for path, _ in BasePlatformAdapter.extract_media(message)[0]} if paths else set()
     for path in paths:
-        if not read & {os.path.expanduser(name) for name in (path, normalize_media_tag_path(_quoted(path)))}:
+        if not _reads_back(path, read):
             raise UnquotablePath(f"Nothing was sent: cannot attach {path} (the quotes or backticks on its line hide where "
                                  "it ends). Rename the file, or put a caption on another line.")
     return message
