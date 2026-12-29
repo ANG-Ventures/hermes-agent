@@ -326,7 +326,7 @@ async def test_a_transcript_may_be_written_until_the_watchdog_would_have_fired(m
     from gateway.run_shutdown import GatewayShutdownMixin
 
     for name, value in (("_kill_deadline", None), ("_turn_records", None), ("_transcript_writes", []),
-                        ("_transcript_deadline", 0.0)):
+                        ("_writes_deadline", 0.0)):
         monkeypatch.setattr(backstop, name, value)
     release, waits, agent = threading.Event(), [], _RecordingAgent("s")
     agent._flush_messages_to_session_db = lambda _messages: release.wait(30.0)
@@ -426,6 +426,7 @@ def test_the_exit_says_how_many_turns_it_leaves_unacknowledged(monkeypatch, capl
     monkeypatch.setattr(backstop, "_kill_deadline", None)
     monkeypatch.setattr(backstop, "_AFTER_TURN_RECORDS_S", backstop.POST_TEARDOWN_CLEANUP_TIMEOUT_S)  # no wait
     monkeypatch.setattr(backstop, "_turn_records", None)
+    monkeypatch.setattr(backstop, "_writes_deadline", 0.0)
     writing: Future = Future()
     backstop.exit_after_turn_records(writing, lambda: ["s1:t:a", "s2:t:b"])
     if ending == "over":
@@ -457,11 +458,11 @@ def test_the_exit_names_the_transcripts_it_leaves_unwritten(monkeypatch, caplog)
     from gateway import run_exit_backstop as backstop
 
     for name, value in (("_kill_deadline", None), ("_turn_records", None), ("_transcript_writes", []),
-                        ("_transcript_deadline", 0.0)):
+                        ("_writes_deadline", 0.0)):
         monkeypatch.setattr(backstop, name, value)
     written, writing = Future(), Future()
     written.set_result(None)
-    backstop.transcripts_may_run_until(backstop.time.monotonic() + 30.0)
+    backstop.shutdown_writes_may_run_until(backstop.time.monotonic() + 30.0)
     backstop.exit_after_transcripts([written])
     assert backstop._default_cleanup_timeout() == backstop.POST_TEARDOWN_CLEANUP_TIMEOUT_S, "nothing to wait for"
     backstop.exit_after_transcripts([writing])
@@ -469,6 +470,25 @@ def test_the_exit_names_the_transcripts_it_leaves_unwritten(monkeypatch, caplog)
     monkeypatch.setattr(backstop, "_AFTER_TURN_RECORDS_S", 60.0)  # no wait
     backstop.wait_for_shutdown_writes()
     assert "Exiting with 1 transcript write(s) still running" in caplog.text
+
+
+def test_the_exit_gives_unwritten_turn_rows_what_the_watchdog_had_left(monkeypatch):
+    """Prism b0df195e1279 on 2208: every transcript is written, the rows are not, and a later phase of the stop raised."""
+    from concurrent.futures import Future
+
+    from gateway import run_exit_backstop as backstop
+
+    for name, value in (("_kill_deadline", None), ("_turn_records", None), ("_transcript_writes", []),
+                        ("_writes_deadline", 0.0)):
+        monkeypatch.setattr(backstop, name, value)
+    transcript, rows = Future(), Future()
+    transcript.set_result(None)
+    backstop.exit_after_transcripts([transcript])
+    backstop.exit_after_turn_records(rows, list)
+    backstop.shutdown_writes_may_run_until(backstop.time.monotonic() + 30.0)
+    assert 20.0 < backstop._default_cleanup_timeout() - backstop._AFTER_TURN_RECORDS_S <= 30.0
+    rows.set_result(1)
+    assert backstop._default_cleanup_timeout() == backstop.POST_TEARDOWN_CLEANUP_TIMEOUT_S, "nothing to wait for"
 
 
 def test_a_turn_that_wrote_its_own_row_is_not_reported_missing(monkeypatch):
@@ -513,6 +533,7 @@ def test_the_post_teardown_grace_ends_by_the_stop_deadline(monkeypatch):
 
     monkeypatch.setattr(backstop, "_exit_deadline", None)
     monkeypatch.setattr(backstop, "_kill_deadline", None)
+    monkeypatch.setattr(backstop, "_writes_deadline", 0.0)
     assert backstop._default_grace() == backstop.POST_TEARDOWN_EXIT_GRACE_S
     backstop.exit_no_later_than(backstop.time.monotonic() + 3.0)
     assert 2.0 < backstop._default_grace() <= 3.0
