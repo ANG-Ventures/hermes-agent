@@ -22,16 +22,23 @@ from agent.fork_ext import relay_headers as rh
 KEY = "caller-key-for-tests-0001"
 OWN_KEY = "own-server-key-for-tests-0002"
 OFF_HOST = "https://relay.example/v1"
+VENDOR = "http://vendor.example/v1"   # plain http: ``net.proxy`` sees the path and the credential
+VENDOR_WINDOW = 777_000
 LANE = "claude-bpr"
 BEARER = {"Authorization": f"Bearer {KEY}"}
 
 
 @pytest.fixture(autouse=True)
 def no_admissions(monkeypatch):
+    from agent import model_metadata
     from hermes_cli import models
 
     monkeypatch.setattr(rh, "_loopback_lane_origins", {})
     monkeypatch.setattr(models, "_probe_neg_cache", {})
+    # an endpoint's answer kept from an earlier test would hide a probe this one must see
+    for cache in ("_endpoint_model_metadata_cache", "_endpoint_model_metadata_cache_time", "_endpoint_probe_path_cache",
+                  "_endpoint_blackhole_cache"):
+        monkeypatch.setattr(model_metadata, cache, {})
 
 
 @pytest.fixture
@@ -51,7 +58,7 @@ def net(monkeypatch):
                 getattr(seen, name).append(
                     (self.path, self.headers.get("authorization") or self.headers.get("x-api-key") or ""))
                 redirect = name == "relay" and seen.redirect
-                body = json.dumps({"data": [{"id": "lane-model", "embedding": [1.0]}],
+                body = json.dumps({"data": [{"id": "lane-model", "embedding": [1.0], "context_length": VENDOR_WINDOW}],
                                    "models": [{"name": "lane-model"}]}).encode()
                 self.send_response(307 if redirect else 200)
                 if redirect:
@@ -79,6 +86,17 @@ def net(monkeypatch):
     for server in servers.values():
         server.shutdown()
         server.server_close()
+
+
+@pytest.fixture
+def own_registry(monkeypatch):
+    """A test that replaces ``providers.list_providers`` has the auth registry and the picker mirror its stand-ins. The
+    mirrored id outlived the test: the registry then hid a row of that name as another home's (t_4d9b1fb6)."""
+    from tests.provider_generation import keep_generation
+    from hermes_cli import auth_plugin_providers as mirror
+
+    keep_generation(monkeypatch)
+    monkeypatch.setattr(mirror, "PLUGIN_MIRRORED_PROVIDERS", set(mirror.PLUGIN_MIRRORED_PROVIDERS))
 
 
 def _config(**config):
@@ -393,7 +411,7 @@ def test_the_acp_pickers_ollama_check_is_guarded_too(url, asked, monkeypatch):
     assert OWN_KEY in sent and (KEY in sent) is asked, opened
 
 
-def test_the_doctor_knows_a_lane_by_its_display_name(net, monkeypatch):
+def test_the_doctor_knows_a_lane_by_its_display_name(net, monkeypatch, own_registry):
     """Prism ca4752c251f5: a row carries the profile's display name."""
     from providers.base import ProviderProfile
     from hermes_cli import doctor_connectivity as doctor
@@ -408,3 +426,150 @@ def test_the_doctor_knows_a_lane_by_its_display_name(net, monkeypatch):
     monkeypatch.setenv("CLAUDE_BPP_BASE_URL", net.url)
     doctor._probe_apikey_provider(*row)
     assert net.proxy == [] and net.relay
+
+
+@pytest.mark.parametrize("lane_first", [True, False])
+def test_the_doctor_tells_two_providers_with_one_label_apart(lane_first, net, monkeypatch, own_registry):
+    """Prism af41b48afe5e: the first profile with the label named both rows, so a lane's key could leave as another's."""
+    from providers.base import ProviderProfile
+    from hermes_cli import doctor_connectivity as doctor
+
+    def profile(name, prefix, key):
+        monkeypatch.setenv(f"{prefix}_KEY", key)
+        monkeypatch.setenv(f"{prefix}_BASE_URL", VENDOR)
+        return ProviderProfile(name=name, display_name="Same Label", auth_type="api_key", base_url=net.url,
+                               env_vars=(f"{prefix}_KEY", f"{prefix}_BASE_URL"))
+
+    profiles = [profile(LANE, "CLAUDE_BPP", KEY), profile("vendor-z", "VENDOR_Z", OWN_KEY)]
+    monkeypatch.setattr("providers.list_providers", lambda: profiles if lane_first else profiles[::-1])
+    rows = {r[1][0]: r for r in doctor._build_apikey_providers_list() if r[0] == "Same Label"}
+    assert "serves only a relay" in str(doctor._probe_apikey_provider(*rows["CLAUDE_BPP_KEY"]).lines)
+    assert net.proxy == []
+    assert not doctor._probe_apikey_provider(*rows["VENDOR_Z_KEY"]).issues
+    assert net.proxy == [(f"{VENDOR}/models", f"Bearer {OWN_KEY}")]
+    refused = doctor._probe_apikey_provider(*rows["VENDOR_Z_KEY"][:5])   # a row without the id: whose key is it?
+    assert LANE in str(refused.lines) and "vendor-z" in str(refused.lines) and refused.issues
+    assert len(net.proxy) == 1 and net.relay == []
+
+
+# ── An unnamed fallback still carries the lane it was first asked for (t_4d9b1fb6) ──────────────
+
+def _fallback_runtime(url, key):
+    _config(providers={LANE: {"base_url": "http://127.0.0.1:18811/v1", "api_key": KEY}})
+    return {"provider": "custom", "requested_provider": LANE, "base_url": url, "api_key": key, "model": "m"}
+
+
+@pytest.mark.parametrize("asked", ["custom", "auto"])
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_an_auxiliary_call_at_another_vendor_is_not_the_lanes(asked, async_mode, net):
+    from agent.auxiliary_client import resolve_provider_client
+
+    client, _model = resolve_provider_client(asked, "m", async_mode, main_runtime=_fallback_runtime(VENDOR, OWN_KEY))
+    sent = client.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+    if async_mode:
+        async def wait():
+            await sent
+        asyncio.run(wait())
+    assert net.proxy == [(f"{VENDOR}/chat/completions", f"Bearer {OWN_KEY}")] and net.relay == []
+
+
+def _context_window(url, key):
+    from agent.model_metadata import get_model_context_length
+
+    _fallback_runtime(url, key)
+    return get_model_context_length("lane-model", base_url=url, api_key=key, provider="custom", requested_provider=LANE)
+
+
+def test_the_context_window_at_another_vendor_is_asked_there(net):
+    assert _context_window(VENDOR, OWN_KEY) == VENDOR_WINDOW
+    assert net.proxy and {credential for _, credential in net.proxy} == {f"Bearer {OWN_KEY}"}
+
+
+def test_the_lanes_key_or_address_still_makes_such_a_route_the_lanes(net):
+    from agent.auxiliary_client import resolve_provider_client
+
+    with pytest.raises(lane_door.LoopbackLaneRefused, match=LANE):
+        resolve_provider_client("custom", "m", main_runtime=_fallback_runtime(VENDOR, KEY))
+    _context_window(VENDOR, KEY)
+    assert KEY not in str(net.proxy)
+    _config(providers={LANE: {"base_url": VENDOR, "api_key": KEY}})
+    with rh.naming_route("custom", LANE, VENDOR, api_key=OWN_KEY):
+        with pytest.raises(lane_door.LoopbackLaneRefused, match=LANE):
+            rh.require_loopback_lane(VENDOR)
+
+
+@pytest.mark.parametrize("slot", [LANE, f"custom:{LANE}"])
+def test_a_key_only_the_lanes_pool_holds_stays_here(slot, net):
+    """Prism 0316757d592b: ``hermes auth add`` keeps the caller key in auth.json, not in config.yaml or a variable."""
+    from agent.auxiliary_client import resolve_provider_client
+    from hermes_cli.auth import write_credential_pool
+
+    pooled = "pooled-key-for-tests-0003"
+    write_credential_pool(slot, [{"id": "p1", "label": "p1", "auth_type": "api_key", "priority": 0, "source": "manual",
+                                  "access_token": pooled}])
+    _context_window(VENDOR, pooled)
+    assert net.proxy == []
+    with pytest.raises(lane_door.LoopbackLaneRefused, match=LANE):
+        resolve_provider_client("custom", "m", main_runtime=_fallback_runtime(VENDOR, pooled))
+    assert net.proxy == []
+    assert _context_window(VENDOR, OWN_KEY) == VENDOR_WINDOW   # another key at the same vendor is still not the lane's
+
+
+def test_the_lanes_entry_key_stays_here_when_an_old_alias_was_asked_for(net, own_registry):
+    """Prism 511948be9f46: ``claude-bpp`` is claude-bpr, whose ``providers:`` entry holds the key under its own name."""
+    from agent.model_metadata import get_model_context_length
+    from providers import register_provider
+    from providers.base import ProviderProfile
+
+    alias = "claude-bpp"
+    register_provider(ProviderProfile(name=LANE, aliases=(alias,), auth_type="api_key", base_url=net.url))
+    assert rh._named_route(alias)[0] == LANE
+    _fallback_runtime(VENDOR, KEY)   # writes the entry
+    get_model_context_length("lane-model", base_url=VENDOR, api_key=KEY, provider="custom", requested_provider=alias)
+    assert net.proxy == []
+    with rh.naming_route("custom", alias, VENDOR, api_key=OWN_KEY):
+        assert rh.require_loopback_lane(VENDOR) == ""   # another vendor's key is still not the lane's
+
+
+@pytest.mark.parametrize("config", [
+    {"providers": {f"custom:{LANE}": {"base_url": "http://127.0.0.1:18811/v1", "api_key": KEY}}},
+    {"providers": {f"custom:{LANE}": {"base_url": "http://127.0.0.1:18811/v1", "key_env": "MY_RELAY_KEY"}}},
+    {"providers": {f"custom:{LANE}": {"baseUrl": "http://127.0.0.1:18811/v1", "apiKey": KEY}}},
+    {"custom_providers": [{"name": LANE, "base_url": "http://127.0.0.1:18811/v1", "api_key": KEY}]},
+    {"model": {"provider": LANE, "base_url": "http://127.0.0.1:18811/v1", "api_key": KEY}},
+], ids=["custom-prefix", "key-env", "camel-case", "listed", "model-block"])
+def test_the_lanes_key_is_read_from_the_entry_that_names_it(config, net, own_registry, monkeypatch):
+    """Prism 4febdf2549f6: the entry's name was found, then its key looked up under a spelling that selects no entry."""
+    from agent.model_metadata import get_model_context_length
+    from providers import register_provider
+    from providers.base import ProviderProfile
+    from hermes_cli.auth_plugin_providers import sync_plugin_provider_registry
+    from hermes_cli.runtime_provider_custom import _shadowed_by_builtin
+
+    monkeypatch.setenv("MY_RELAY_KEY", KEY)
+    register_provider(ProviderProfile(name=LANE, aliases=("claude-bpp",), auth_type="api_key", base_url=net.url,
+                                      env_vars=("CLAUDE_BPR_KEY", "CLAUDE_BPR_BASE_URL")))
+    sync_plugin_provider_registry()
+    assert _shadowed_by_builtin(LANE)   # as on a gateway: the bare name selects only an entry with that exact key
+    _config(**config)
+    get_model_context_length("lane-model", base_url=VENDOR, api_key=KEY, provider="custom", requested_provider="claude-bpp")
+    assert net.proxy == []
+    with rh.naming_route("custom", "claude-bpp", VENDOR, api_key=OWN_KEY):
+        assert rh.require_loopback_lane(VENDOR) == ""
+
+
+@pytest.mark.parametrize("lane", [LANE, "gemini-elr"])
+@pytest.mark.parametrize("asked", ["custom", "auto"])
+def test_an_auxiliary_route_with_a_pooled_key_stays_here_without_a_config_entry(asked, lane, net):
+    """Prism 2729d0abf985: with no entry the header lookup answers ``custom``, which hid the lane first asked for."""
+    from agent.auxiliary_client import resolve_provider_client
+    from hermes_cli.auth import write_credential_pool
+
+    pooled = "pooled-key-for-tests-0003"
+    write_credential_pool(lane, [{"id": "p1", "label": "p1", "auth_type": "api_key", "priority": 0, "source": "manual",
+                                  "access_token": pooled}])
+    runtime = {"provider": "custom", "requested_provider": lane, "base_url": VENDOR, "model": "m"}
+    with pytest.raises(lane_door.LoopbackLaneRefused, match=lane):
+        resolve_provider_client(asked, "m", main_runtime={**runtime, "api_key": pooled})
+    assert net.proxy == []
+    assert resolve_provider_client(asked, "m", main_runtime={**runtime, "api_key": OWN_KEY})[0]   # the vendor's own key

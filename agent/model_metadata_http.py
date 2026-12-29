@@ -77,7 +77,7 @@ def names_its_route(lookup):
               requested_provider=""):
         from agent.fork_ext.relay_headers import naming_route
 
-        with naming_route(provider, requested_provider, base_url):
+        with naming_route(provider, requested_provider, base_url, api_key=api_key):
             return lookup(model, base_url, api_key, config_context_length, provider, custom_providers, requested_provider)
 
     return named
