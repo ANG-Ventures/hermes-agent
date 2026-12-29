@@ -84,6 +84,8 @@ SYSTEMD_TIMEOUT_STOP_SEC_FLOOR = 60.0
 LAUNCHD_GUI_EXIT_TIMEOUT_CLAMP_S = 60
 LAUNCHD_STOP_CLEANUP_RESERVE_S = 15.0
 LAUNCHD_HARD_EXIT_RESERVE_S = 10.0
+# Time a launchd-timed stop plans to leave unused before its watchdog (see planned_stop_end_s).
+LAUNCHD_STOP_SPARE_S = 15.0
 
 # Fallback reserve for a live ``ExitTimeOut`` too small to afford the fixed
 # ``LAUNCHD_HARD_EXIT_RESERVE_S``. Subtracting the fixed reserve from such a
@@ -621,6 +623,24 @@ def effective_stop_drain_timeout(runner: object) -> float:
         getattr(runner, "_launchd_exit_timeout_s", None),
         last_teardown_s=getattr(runner, "_last_shutdown_teardown_s", None),
     )
+
+
+def planned_stop_end_s(runner: object, armed_s: float) -> float:
+    """When the stop in progress on ``runner`` plans to be over, ``armed_s`` being its watchdog's deadline
+    (both in seconds from the start of ``stop()``).
+
+    The drain waits its whole budget while a turn runs, and the phases after it use what is left, however
+    early the drain ended. Planned against the watchdog itself, every busy stop ended 1 to 4 s before the
+    hard exit (12-27 to 12-28: five of five, 46.3 to 49.3 s of 50 s), so one slow step more cut it off. The
+    watchdog stays where it is. The spare is at most half of what the drain has, so a short ``ExitTimeOut``
+    or a slow last teardown does not end the drain at once. A stop launchd does not time keeps ``armed_s``.
+    """
+    budget = getattr(runner, "_launchd_exit_timeout_s", None)
+    if not getattr(runner, "_stop_requested_by_signal", False) or not budget:
+        return armed_s
+    reserve = resolve_stop_teardown_reserve_s(
+        budget, last_teardown_s=getattr(runner, "_last_shutdown_teardown_s", None))
+    return armed_s - min(LAUNCHD_STOP_SPARE_S, max(armed_s - reserve, 0.0) / 2)
 
 
 _LAUNCHD_EXIT_TIMEOUT_RE = re.compile(r"^\s*exit timeout\s*=\s*(\d+)\s*$", re.MULTILINE)

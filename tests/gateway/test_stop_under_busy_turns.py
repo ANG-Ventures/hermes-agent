@@ -239,6 +239,37 @@ def test_a_stop_with_busy_turns_ends_before_the_watchdog(tmp_path):
 
 
 @pytest.mark.platforms("linux", "macos")
+def test_a_busy_stop_leaves_15_s_before_the_watchdog(tmp_path):
+    """12-27 to 12-28, default gateway: five of five busy stops ended 1 to 4 s before the 50 s watchdog. This is that
+    gateway's own budget (launchd 60 s, drain 30 s) with turns, a sweep and cleanups that use all they are given."""
+    log, code, marks = _stop_in_child(tmp_path, exit_timeout_s=60.0, drain_s=30.0, busy=[0, 0.0])
+
+    assert code == 0, log
+    assert f"with {TURNS} active agent(s)" in log, "precondition: the turns outlived the drain\n" + log
+    assert marks["stop"] <= 50.0 - 15.0, log
+    assert _resume_marks(tmp_path) == TURNS
+    assert _recorded_rows(tmp_path) == sorted(marks["stop_turn_ids"]), log
+
+
+@pytest.mark.parametrize(("exit_timeout_s", "last_teardown_s", "by_signal", "armed_s", "planned_s"), [
+    (60.0, None, True, 50.0, 35.0),
+    (60.0, 16.0, True, 50.0, 35.0),
+    (60.0, 40.0, True, 50.0, 45.0),  # a slow last teardown keeps half of the 10 s its drain had
+    (30.0, None, True, 20.0, 17.5),  # so does a short ExitTimeOut
+    (60.0, None, False, 90.0, 90.0),  # an in-band restart, and a host without launchd: no supervisor's clock
+    (None, None, True, 90.0, 90.0),
+])
+def test_the_planned_end_of_a_stop(exit_timeout_s, last_teardown_s, by_signal, armed_s, planned_s):
+    from types import SimpleNamespace
+
+    from gateway.restart import planned_stop_end_s
+
+    runner = SimpleNamespace(_launchd_exit_timeout_s=exit_timeout_s, _last_shutdown_teardown_s=last_teardown_s,
+                             _stop_requested_by_signal=by_signal)
+    assert planned_stop_end_s(runner, armed_s) == planned_s
+
+
+@pytest.mark.platforms("linux", "macos")
 def test_a_stop_during_a_compaction_commit_ends_before_the_watchdog(tmp_path):
     """12-27 09:16:55: the interrupt after the drain waited on the event loop for one chat's compaction commit, until
     the watchdog ended the process. The commit here outlives the watchdog."""
@@ -320,11 +351,11 @@ async def test_a_transcript_may_be_written_until_the_watchdog_would_have_fired(m
 def test_a_stop_with_many_turns_cuts_its_drain(tmp_path):
     """12-25 14:42: 13 turns at the drain's start, none finished in its last 16 s, 2 s left before the watchdog."""
     log, code, marks = _stop_in_child(
-        tmp_path, exit_timeout_s=60.0, drain_s=30.0, api_grace_s=1, memory_s=0.0, sweep_hangs=False,
+        tmp_path, exit_timeout_s=60.0, drain_s=15.0, api_grace_s=1, memory_s=0.0, sweep_hangs=False,
         busy=[TURNS, 1.0])
 
     assert code == 0, log
-    assert log.count(f"Shutdown drain cut to 1.0s (from 30.0s): {TURNS} turn(s) running at its start") == 1, log
+    assert log.count(f"Shutdown drain cut to 1.0s (from 15.0s): {TURNS} turn(s) running at its start") == 1, log
     assert f"with {TURNS} active agent(s)" in log, "the turns are interrupted as after a full drain\n" + log
     assert marks["stop"] < 30.0, log
     assert _resume_marks(tmp_path) == TURNS
