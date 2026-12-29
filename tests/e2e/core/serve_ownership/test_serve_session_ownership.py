@@ -83,7 +83,14 @@ class _Model(FakeLLMServer):
         return Text(REPLY)
 
     def _owner(self, port: int) -> str:
-        """Label of the started process (or a descendant) holding the client end of ``port``."""
+        """Label of the started process (or a descendant) holding the client end of ``port``. Asked again for a while:
+        one read of /proc can miss a socket or a process that is there, and the caller waits for our reply anyway."""
+        end = time.monotonic() + 5
+        while (label := self._owner_now(port)).startswith("unknown") and time.monotonic() < end:
+            time.sleep(0.1)
+        return label
+
+    def _owner_now(self, port: int) -> str:
         # The whole 4-tuple: Linux shares a connect()-assigned local port across remotes, so another
         # process's socket can carry the same local address and sort first.
         local, remote = f"0100007F:{port:04X}", f"0100007F:{self.port:04X}"

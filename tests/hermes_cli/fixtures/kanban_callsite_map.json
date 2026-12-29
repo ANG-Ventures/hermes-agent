@@ -38,6 +38,7 @@
    "hermes_cli.kanban_linear_out.status_hold",
    "hermes_cli.kanban_linear_out.unrecoverable_cards",
    "hermes_cli.kanban_linear_panel.sync",
+   "hermes_cli.kanban_linear_person.keep_proof",
    "hermes_cli.kanban_linear_rebuild.unconfirmed",
    "hermes_cli.kanban_linear_rebuild.unenrol",
    "hermes_cli.kanban_linear_relations.remove",
@@ -362,6 +363,7 @@
   "hermes_cli.kanban_linear_out.status_hold": "admin",
   "hermes_cli.kanban_linear_out.unrecoverable_cards": "admin",
   "hermes_cli.kanban_linear_panel.sync": "admin",
+  "hermes_cli.kanban_linear_person.keep_proof": "admin",
   "hermes_cli.kanban_linear_rebuild.unconfirmed": "admin",
   "hermes_cli.kanban_linear_rebuild.unenrol": "admin",
   "hermes_cli.kanban_linear_relations.remove": "admin",
@@ -2415,6 +2417,12 @@
     },
     {
      "callee": "hermes_cli.kanban_linear_panel.sync",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_person.keep_proof",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

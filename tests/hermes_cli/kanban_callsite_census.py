@@ -179,6 +179,7 @@ _cls("admin", "hermes_cli.kanban_linear_out.", "enrolling")
 _cls("admin", "hermes_cli.kanban_linear_say.", "intake_report")
 _cls("admin", "hermes_cli.kanban_linear_moves.", "settle", "reconcile_status_requests")   # a person's status moves, in linear-sync (t_4ddd96ba)
 _cls("admin", "hermes_cli.kanban_linear_out.", "status_hold")
+_cls("admin", "hermes_cli.kanban_linear_person.", "keep_proof")   # linear-sync stores what it read of the team (t_003374ba)
 # linear-sync builds its transport the gate's way: kanban_linear_transport.build(...).bind(conn) (t_c373b737)
 _cls("admin", "hermes_cli.kanban.", "<dynamic:unbound.bind>")
 # linear-unenrol / linear-release (t_87c7b92b): the drained unenrol with its poll run under the same sync lock hold,
