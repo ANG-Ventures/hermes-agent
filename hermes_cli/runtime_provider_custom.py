@@ -495,9 +495,10 @@ def dispatched_entry_key(requested_provider: Any, base_url: Any, api_mode: Any) 
     """The configured entry a bare ``custom`` dispatch runs on, by the name it was requested under: its
     ``providers:`` key (a legacy ``custom_providers:`` entry has only its name). None when nothing proves
     it: no name was requested, no entry has it, or the route dials another address than the entry's.
-    Never looked up by URL. None too for a key that is a built-in provider's id, or a vendor's price name on
-    a host that is not that vendor's: Blackbox reprices a stored row by name alone, so ``openrouter`` or
-    ``refuseless`` would be read and priced as that vendor, and the entry stays ``custom``.
+    Never looked up by URL. None too for a key that is a built-in provider's id, a vendor's price name on
+    a host that is not that vendor's, or a subscription lane's name (``claude-bridge``, ``cpa``) on a host
+    that is neither its vendor's nor this machine: Blackbox reprices a stored row by name alone, so
+    ``openrouter`` or ``refuseless`` would be read and priced as that vendor, and the entry stays ``custom``.
     Reads no credential."""
     from agent import usage_pricing as up
     requested = _clean(requested_provider).lower()
@@ -514,7 +515,7 @@ def dispatched_entry_key(requested_provider: Any, base_url: Any, api_mode: Any) 
                *(provider for provider, _model in up._OFFICIAL_DOCS_PRICING)}
     if key in vendors and up.resolve_billing_route("", "custom", _clean(base_url)).provider != key:
         return None
-    return key
+    return None if up.lane_name_on_foreign_host(key, _clean(base_url)) else key
 
 
 # ── identity recovery (bare "custom" -> durable ``custom:<name>``) ─────────────────────────
