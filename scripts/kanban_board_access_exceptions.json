@@ -289,7 +289,7 @@
   "hermes_cli/kanban_board_read.py::board_tasks": {"approved": "t_6557a390: board first load; the dashboard's read-only board queries moved from plugin_api.py into kanban_board_read.py and take filters and card ids as bound parameters; held for apollo/operator review on #1361", "findings": {"dynamic": 3, "read:task_runs": 1, "read:tasks": 3}},
   "hermes_cli/kanban_boards.py::_board_task_counts": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "exec": 1, "read:tasks": 1}},
   "hermes_cli/kanban_boomerang_default.py::wake_route": {"approved": "legacy-baseline", "findings": {"read:tasks": 1}},
-  "hermes_cli/kanban_branch_base.py::_task_scope": {"approved": "legacy-baseline", "findings": {"connect:connect": 1}},
+  "hermes_cli/kanban_branch_base.py::_task_scope": {"approved": "t_4f8c892d: base-check --task reads the scope_path rows on the handle it already opened (hermes-agent#2226, D2 P6); kanban_db_attrs.read_attrs is the only reader of those rows and is not one of the core store modules, so no public store function returns them; read only", "findings": {"connect:connect": 1, "escape:read_attrs": 1}},
   "hermes_cli/kanban_browser_gate.py::minted_by_of": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "read:task_events": 1}},
   "hermes_cli/kanban_budget.py::_board_task_ids": {"approved": "legacy-baseline", "findings": {"connect:sqlite3": 1, "exec": 1, "read:tasks": 1}},
   "hermes_cli/kanban_budget.py::_ledger_card_costs": {"approved": "legacy-baseline", "findings": {"connect:sqlite3": 1, "exec": 1}},
