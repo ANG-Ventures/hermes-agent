@@ -309,6 +309,8 @@ def _reopen_after_restart(runner, what: str) -> None:
         descriptor.pop("drain_reason")
     if not getattr(runner, "_external_drain_active", False):  # an operator's drain still holds
         runner._scale_to_zero_status(runner._serving_state(), f"{what}: status restore failed")
+    from gateway.session_ingress import resume_paused_drains
+    resume_paused_drains(runner)
 
 
 def request_restart(runner, *, detached: bool, via_service: bool, requester: str = "unknown") -> bool:

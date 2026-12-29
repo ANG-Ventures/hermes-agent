@@ -228,6 +228,7 @@ class SessionAuthority:
         self.pending_results = {}
         # Replies of recovered no-waiter turns, sent only once their terminal outcome commits.
         self.pending_deliveries = {}
+        self.paused_by_drain = {}  # session -> ref: its drain exited because the gateway was draining
         # Stops accepted for a running generation whose agent does not exist yet
         # (first-turn construction); consumed by adopt_agent, keyed session -> generation.
         self.pending_stops = {}
@@ -783,6 +784,8 @@ class SessionAuthority:
         ``session_busy`` is transient (a registered worker finishes and wakes the FIFO), so only
         the messaging delivery waiters are released for it; an API/webhook/Bot observer keeps
         waiting for the answer instead of reporting accepted work as a conflict."""
+        if reason == 'runtime_draining':
+            self.paused_by_drain[ref.session_id] = ref  # a restart that is called off resumes it
         for row in authority_persistence(self).admissions.list(session_id=ref.session_id):
             admission_id = row.admission_id
             if reason == 'session_busy' and admission_id not in self.native_waiters:
@@ -1928,22 +1931,19 @@ class SessionAuthority:
                 logging.getLogger(__name__).exception('Deferred auto-reset of %s failed', route)
 
     async def _resolve_settled_waiter(self, admission_id, response):
-        """Hand the settled reply to its waiter. The adapter sending it adopted the turn's crash marker and
-        releases it once the reply is ledgered; a follower claimed before that replaces the one-slot marker,
-        so a kill in between would lose the persisted reply, and one claimed before the send ends can be
-        answered first: the drain waits here for the reply to be out. This runs in the tracked settlement, so
-        a shutdown that begins meanwhile counts the send as work (its drain budget bounds it)."""
+        """Hand the settled reply to its waiter, whose adapter adopted the turn's one-slot crash marker, and wait
+        until that reply is out: a follower claimed sooner would replace the marker (a kill then loses the reply)
+        or be answered first. Runs in the tracked settlement: a restart counts the send as work, in its budget."""
         from gateway.session_ingress import owe_reply
         adopter = getattr(self, 'marker_adopters', {}).get(admission_id)
         waiter = self.waiters.pop(admission_id, None)
         if waiter is None or waiter.done():
             return
-        draining = self.runner._draining
         waiter.set_result(response)
         # An input merged into another's turn has neither: nothing is sent for it.
         if adopter is not None and (response or getattr(adopter, '_gateway_active_turn_token', None)):
             released = owe_reply(self, adopter)
-            while not (draining or self.retiring or released.is_set()):
+            while not (self.retiring or released.is_set()):
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(released.wait(), 1.0)
 

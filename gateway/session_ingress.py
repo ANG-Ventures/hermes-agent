@@ -155,6 +155,17 @@ async def previous_reply_out(authority, ref, live):
     return True
 
 
+def resume_paused_drains(runner):
+    """A restart was called off: messages whose drain exited for it are answered now, not at the chat's next
+    message. No-op for a profile that is being retired."""
+    from gateway.session_authorities import serving_authorities
+    for authority in serving_authorities(runner):
+        paused, authority.paused_by_drain = authority.paused_by_drain, {}
+        for session_id, ref in paused.items():
+            if session_id in authority.sessions:
+                authority._schedule(ref)
+
+
 def cancel_owed_reply(authority, route):
     """/stop and /new: the reply still being sent to *route* is not sent any more. The chat's next turn
     waits for the sender to end, not for the command."""

@@ -297,9 +297,16 @@ async def test_no_turn_starts_behind_a_held_reply_when_the_gateway_drains(monkey
     await _answered(chat, 'one', 'two', 'three')
 
 
+async def _drain_exited(chat):
+    [live] = [live for live in chat.authority.sessions.values() if 'chat-a' in live.route]
+    await async_wait_until(lambda: live.task.done(), what='the drain to exit without a claim')
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize('cancelled', ['during the send', 'after the send'])
 @pytest.mark.parametrize('held', ['one', 'two'], ids=['first', 'follow-up'])
-async def test_a_restart_waits_for_the_send_and_a_cancelled_one_strands_nothing(monkeypatch, durable_chat_queue, held):
+async def test_a_restart_waits_for_the_send_and_a_cancelled_one_strands_nothing(
+        monkeypatch, durable_chat_queue, held, cancelled):
     from gateway.restart_when_idle import _reopen_after_restart
     from gateway.run_runtime import managed_turn_count
     chat = await _chat(monkeypatch)
@@ -308,29 +315,41 @@ async def test_a_restart_waits_for_the_send_and_a_cancelled_one_strands_nothing(
     await async_wait_until(lambda: managed_turn_count(chat.runner) <= 1, what='the second chat to settle')
     chat.runner._draining = True
     assert managed_turn_count(chat.runner) == 1, 'the shutdown would cut the send off as if nothing ran'
+    if cancelled == 'after the send':
+        chat.adapter.release('reply to ' + held)
+        await _drain_exited(chat)
+        assert _statuses(chat.authority)['three'] == 'queued'
     _reopen_after_restart(chat.runner, 'test')
     chat.adapter.release('reply to ' + held)
     await _answered(chat, 'one', 'two', 'three')  # with no further message to wake the queue
 
 
 @pytest.mark.asyncio
-async def test_a_reply_handed_over_during_a_drain_still_holds_the_reopened_queue(monkeypatch, durable_chat_queue):
+@pytest.mark.parametrize('held', ['one', 'two'], ids=['first', 'follow-up'])
+async def test_a_reply_handed_over_during_a_restart_wait_is_waited_for(monkeypatch, durable_chat_queue, held):
+    """The turn ends after the restart was requested: its send is still work the restart waits for."""
     from gateway.restart_when_idle import _reopen_after_restart
+    from gateway.run_runtime import managed_turn_count
     chat = await _chat(monkeypatch)
-    chat.turns['one'] = asyncio.Event()
-    chat.adapter.hold('reply to one')
+    chat.turns.update(one=asyncio.Event(), two=asyncio.Event())
+    chat.adapter.hold('reply to ' + held)
     await chat.say('one')
     await async_wait_until(lambda: chat.ran == ['one'], what='the first turn')
     await chat.say('two')
+    await chat.say('three')
+    if held == 'two':
+        chat.turns['one'].set()
+        await async_wait_until(lambda: 'two' in chat.ran, what='the second turn')
     chat.runner._draining = True
     chat.turns['one'].set()
-    await asyncio.wait_for(chat.adapter.entered['reply to one'].wait(), 15)
-    [live] = chat.authority.sessions.values()
-    await async_wait_until(lambda: live.task.done(), what='the drain to exit without a claim')
-    assert _statuses(chat.authority)['two'] == 'queued'
+    chat.turns['two'].set()
+    await asyncio.wait_for(chat.adapter.entered['reply to ' + held].wait(), 15)
+    await chat.say('elsewhere', chat='chat-b')  # refused by the drain; its notice takes a loop round trip
+    await async_wait_until(lambda: any('elsewhere' not in text and not text.startswith('reply to')
+                                       for text in chat.adapter.sent), what='the drain notice')
+    assert managed_turn_count(chat.runner) == 1, 'the restart would cut the send off as if nothing ran'
+    chat.adapter.release('reply to ' + held)
+    await _drain_exited(chat)
+    assert 'three' not in chat.ran
     _reopen_after_restart(chat.runner, 'test')
-    await chat.say('three')
-    await _another_chat_is_answered(chat)
-    assert chat.ran == ['one', 'elsewhere']
-    chat.adapter.release('reply to one')
     await _answered(chat, 'one', 'two', 'three')
