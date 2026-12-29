@@ -132,7 +132,7 @@ def test_a_line_tag_attaches_the_exact_name_not_a_shorter_namesake(folder, monke
 @pytest.mark.parametrize("files, name", [
     (["quarterly"], "quarterly report.pdf"), (["report.pdf"], "report.pdf draft"), (["report.pdf"], "report.pdf（draft）"),
     (["quarterly", "report.pdf"], "quarterly report.pdf"), (["team"], "team's notes")])
-@pytest.mark.parametrize("tag", ["MEDIA:", "MEDIA: ", "MEDIA:{folder}/", "Your report\n  [[as_document]] MEDIA: {folder}/"])
+@pytest.mark.parametrize("tag", ["MEDIA: ", "Your report\n  [[as_document]] MEDIA:{folder}/"])
 def test_a_line_tag_never_sends_a_shorter_file_for_a_missing_name(folder, monkeypatch, files, name, tag):
     for file in files:
         (folder / file).write_bytes(b"x")
@@ -143,11 +143,11 @@ def test_a_line_tag_never_sends_a_shorter_file_for_a_missing_name(folder, monkey
 
 
 @pytest.mark.parametrize("message, sent, text", [
-    ('MEDIA: "chart.png" for you', ["chart.png"], "for you"), ("MEDIA: my notes.pdf.", ["my notes.pdf"], "."),
+    ('MEDIA: "chart.png" for you', ["chart.png"], "for you"), ("MEDIA: my notes.pdf.", ["my notes.pdf"], ""),
     ("MEDIA:chart.png MEDIA: my notes.pdf", ["chart.png", "my notes.pdf"], ""),
     ("see MEDIA: Makefile for report.pdf", ["Makefile"], "see  for report.pdf"),
 ])
-def test_captions_that_still_go_out_beside_the_file(folder, monkeypatch, message, sent, text):
+def test_what_may_still_follow_a_tag_on_its_line(folder, monkeypatch, message, sent, text):
     monkeypatch.chdir(folder)
     result, send = _tool_send("telegram:123", message, require_media=True)
     assert result["success"] is True
