@@ -214,7 +214,22 @@ def changes_stdin_refusal(args, *, in_slash: bool = False) -> Optional[str]:
             problems.append(error or REASON_MISSING)
     elif inline:
         problems.append(f"text given twice (--body-file and {' and '.join(inline)}); pass it ONE way, not both")
-    return "; ".join(problems + _lens_states(getattr(args, "lens", None))[1]) or None
+    return "; ".join(problems + _lens_states(getattr(args, "lens", None) or [])[1]) or None
+
+
+def changes_text(args, *, in_slash: bool) -> tuple[Optional[str], Optional[str]]:
+    """:func:`resolve_text` for ``request-changes``. A call refused already drops its ``--json``, so that nothing
+    waits for stdin to say so."""
+    refusal = changes_stdin_refusal(args, in_slash=in_slash)
+    text, error = (None, refusal) if refusal else resolve_text(args, "request-changes", words_attr="reason")
+    if refusal or ((error or not text) and getattr(args, "json_input", None) in STDIN_TOKENS):
+        args.json_input = None
+    return text, error
+
+
+def names_source(value: Optional[str]) -> bool:
+    """Whether :func:`resolve_json` reads ``value`` from a file or stdin, not as the JSON itself."""
+    return value is not None and (value in STDIN_TOKENS or value.startswith("@"))
 
 
 def metadata_object(raw: Optional[str]) -> Optional[dict]:
