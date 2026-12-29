@@ -855,7 +855,7 @@ async def test_a_new_reply_waits_one_deadline_behind_three_hung_last_attempts(ri
         waited += 10
     assert rig.wire.sent == ["X4"]
     assert waited <= DEADLINE + 10, f"the new reply waited {waited} s"
-    await attempts_are(2, *older)  # none of them lost its last attempt
+    await attempts_are(2, "X1", "X3")  # none lost its last attempt; X2 is being sent again already
     rig.release()
     await rig.sent("X4", "X2", "X3")
     await rig.sweep()
@@ -1043,3 +1043,15 @@ async def test_an_attempt_is_spent_once_its_request_has_started(rig, tells):
     rig.sweep()
     await rig.begun("X1")
     await attempts_are(3, "X1")
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_refused_at_once_is_spent(rig, monkeypatch):
+    """The refusal is in before the note that the request started."""
+    from gateway.obligation_resend import ChatResends
+    monkeypatch.setattr(ChatResends, "_spend_at_start", staticmethod(lambda row, progress: asyncio.sleep(0)))
+    failed("X1", "X")
+    rig.wire.refuse["X1"] = "http 502"
+    rig.sweep()
+    await rig.state("X1", "failed")
+    await attempts_are(1, "X1")
