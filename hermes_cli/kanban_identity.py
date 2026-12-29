@@ -423,13 +423,9 @@ def is_operator_label(name: Optional[str]) -> bool:
     from hermes_cli.kanban_worker_policy import RULING_AUTHORS
 
     v = (name or "").strip().lower()
-    old = v in RULING_AUTHORS or v in OPERATOR_PROFILES or v.startswith("human:")
-    mode = record_switch.mode("actors")
-    if mode == "off" or v.startswith("human:"):
-        return old
-    # This predicate also gates proof checks. Never promote a new operator alias.
-    actor = kanban_actors.resolve(v)
-    return actor_answer("operator", v, old, old and actor.operator, mode)
+    # This is the kernel proof requirement, not the registry's description of
+    # the actor. Omitting a row must never let a bare operator label through.
+    return v in RULING_AUTHORS or v in OPERATOR_PROFILES or v.startswith("human:")
 
 
 # Prefix on an operator label the caller could not prove it holds (t_3b9dbdb1).

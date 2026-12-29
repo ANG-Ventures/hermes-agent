@@ -288,8 +288,12 @@ def find_ruled_parent(conn, parents) -> Optional[dict]:
         ruling = comments.fetchone()
         if ruling is not None and mode != "off":
             proven = ruling
-            while proven is not None and not kanban_actors.may_rule(
-                    kanban_actors.resolve(proven["author"]), proven["actor_proof"]):
+            # Only direct proof counts here. A scoped signing grant never
+            # authorized dispatch, even if its signer is a ruling author.
+            while proven is not None and not (
+                proven["actor_proof"] in ("gateway", "token")
+                and kanban_actors.may_rule(kanban_actors.resolve(proven["author"]), proven["actor_proof"])
+            ):
                 proven = comments.fetchone()
             if mode == "on":
                 ruling = proven

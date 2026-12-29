@@ -7,6 +7,7 @@ import pytest
 
 from gateway import kanban_boomerang_wake as wake, kanban_notify_suppress as notify
 from hermes_cli import kanban_close_on_guard as guard, kanban_db as kb, kanban_identity as ident, kanban_worker_policy as policy
+from hermes_cli import kanban_actors, kanban_sign_grants
 from tests.hermes_cli import kanban_records_board as rec
 from tools import kanban_tools as tools
 
@@ -113,7 +114,19 @@ def test_switch_and_failed_read(home, caplog):
         assert not noise("coder")
 
 
-def test_ruling_needs_both_old_label_and_proof(home, caplog):
+def test_incomplete_registry_cannot_remove_proof_requirement(home, monkeypatch):
+    path = home / "config/actors.json"
+    doc = json.loads(path.read_text())
+    doc["actors"] = [row for row in doc["actors"] if row["kind"] == "automation"]
+    path.write_text(json.dumps(doc))
+    assert not kanban_actors.resolve("default").operator
+    monkeypatch.setattr(ident, "worker_ancestor_profile", lambda: None)
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: False)
+    for label in policy.RULING_AUTHORS | kb.OPERATOR_PROFILES:
+        assert ident.verified_profile_author(label) == f"unverified:{label}"
+
+
+def test_ruling_needs_both_old_label_and_proof(home, caplog, monkeypatch):
     with closing(sqlite3.connect(":memory:")) as db:
         db.row_factory = sqlite3.Row
         db.executescript("""
@@ -130,9 +143,15 @@ def test_ruling_needs_both_old_label_and_proof(home, caplog):
         assert ruling()["comment_id"] == 1
         assert "ruling" in caplog.text
         rec.switch(home, actors="on")
-        for proof in (None, "none", "run", "cron"):
-            db.execute("UPDATE task_comments SET actor_proof=?", (proof,))
-            assert ruling() is None
+        marked = kanban_sign_grants.granted_author("default", "g-0123456789abcdef")
+        db.execute("UPDATE task_comments SET author=?,actor_proof='grant'", (marked,))
+        assert ruling() is None  # A delegated review cannot authorize worker dispatch.
+        db.execute("UPDATE task_comments SET author='default'")
+        with monkeypatch.context() as patch:
+            patch.setattr(kanban_actors, "resolve", lambda author: pytest.fail(author))
+            for proof in (None, "none", "run", "cron", "grant"):
+                db.execute("UPDATE task_comments SET actor_proof=?", (proof,))
+                assert ruling() is None
         for entry in MACHINES + PEOPLE + OPERATORS:
             for label in entry.split(","):
                 db.execute("UPDATE task_comments SET author=?,actor_proof='gateway'", (label,))
