@@ -398,17 +398,16 @@ def _fsync_dir(directory: Path) -> None:
         os.close(descriptor)
 
 
-def to_trash(path: Path, *, suffix: str = "", to: Optional[Path] = None) -> Path:
+def to_trash(path: Path, *, suffix: str = "") -> Path:
     """Rename a file, with its WAL and shared memory, into ``sessions/.trash/``. The registry row was changed first,
     but for the file a release keeps (``session_move.release``).
-    Never a file this process has open, and refused with nothing moved when ``.trash/`` is not there. ``to``: the
-    name in the trash, for a caller that wrote it down before the move (a restore's record of what it began)."""
+    Never a file this process has open, and refused with nothing moved when ``.trash/`` is not there."""
     if has_live_connection(path):
         raise SessionFileRefused("in_use", f"{path} is open in this process")
     trash = path.parent.parent / ".trash"
     if not made(trash):
         raise SessionFileRefused("unprepared", f"{trash} is not there, so {path} was not moved: run `hermes sessions prepare`")
-    target = trash / f"{path.name}.{time.time_ns()}{suffix}" if to is None else to
+    target = trash / f"{path.name}.{time.time_ns()}{suffix}"
     for side in ("", "-wal", "-shm"):
         with suppress(FileNotFoundError):
             os.rename(f"{path}{side}", f"{target}{side}")

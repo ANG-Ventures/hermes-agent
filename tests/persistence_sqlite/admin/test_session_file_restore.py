@@ -657,31 +657,6 @@ def test_the_sweep_leaves_a_hidden_heating_file_no_heat_of_this_store_made(at):
     assert all(path.exists() for path in theirs) and at.trash() == []
 
 
-def test_a_file_that_no_longer_keeps_the_copys_mark_is_gone_through_message_by_message(at):
-    """``session_file_continues`` past the marks a file keeps: a later version of the copy holds each of its
-    messages as the copy has it, and a file that lost one of them does not continue it."""
-    at.door.heat_session("one")
-    at.write_file(2)
-    persistence_assembly.close_all_stores()
-    at.open()
-    copy = at.home / "copy.db"
-    with closing(sqlite3.connect(at.file())) as source, closing(sqlite3.connect(copy)) as target:
-        source.backup(target)
-        version = source.execute("SELECT version FROM session_copy_clock").fetchone()[0]
-    with closing(sqlite3.connect(at.file())) as conn:
-        conn.execute("INSERT INTO tool_attempts SELECT MAX(id), 'call', 'attempt' FROM messages")
-        conn.execute("DELETE FROM session_copy_marks WHERE version = ?", (version,))
-        conn.commit()
-    assert at.door.session_file_continues(at.file(), copy, "one") is True
-    # The copy is the earlier one. Its messages are the file's: only its version says it lacks the attempt.
-    assert at.door.session_file_continues(copy, at.file(), "one") is False
-    with closing(sqlite3.connect(at.file())) as conn:
-        conn.execute("DELETE FROM messages WHERE content = 'since the heat 0'")
-        conn.execute("DELETE FROM session_copy_marks WHERE version = ?", (version,))
-        conn.commit()
-    assert at.door.session_file_continues(at.file(), copy, "one") is False
-
-
 def test_a_kept_file_someone_moved_out_of_its_shard_is_no_longer_counted(at):
     _restored_before_the_heat(at)
     at.door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)
@@ -912,16 +887,14 @@ def test_what_no_sweep_deletes_is_counted_and_said_in_the_maintenance_pass(at, c
 
 
 def test_what_is_set_aside_is_never_removed_and_is_warned_of_once_it_passes_the_size(at, caplog, monkeypatch):
-    """Reader N11, N12: nothing bounds the set-aside files, the staging files of killed runs or the ``state.db``
-    copies of killed imports. Nothing is removed for them: they are counted, and warned of past a size."""
+    """Reader N11: nothing bounds the set-aside files or the staging files of killed heats. Nothing is removed
+    for them: they are counted, and warned of past a size."""
     import session_retention
 
     at.door.heat_session("one")
     assert at.door.release_session_file("one", discard_file=True).rows == 1  # one file set aside
-    copy = at.home / ".state.db.left.dbimport"
-    copy.write_bytes(b"x" * 4096)  # what an import killed while it staged state.db leaves
     held = at.door.kept_session_files()
-    assert held["files"] == 1 and held["state_copies"] == 1 and held["state_copy_bytes"] == 4096 and not held["kept"]
+    assert held["files"] == 1 and held["bytes"] > 0 and not held["kept"]
 
     def warned() -> bool:
         caplog.clear()
@@ -931,8 +904,8 @@ def test_what_is_set_aside_is_never_removed_and_is_warned_of_once_it_passes_the_
                    for record in caplog.records)
 
     assert not warned()
-    monkeypatch.setattr(session_retention, "SET_ASIDE_WARN_BYTES", held["bytes"] + 4095)
-    assert warned() and copy.exists() and len(at.trash()) == 1
+    monkeypatch.setattr(session_retention, "SET_ASIDE_WARN_BYTES", held["bytes"] - 1)
+    assert warned() and len(at.trash()) == 1
 
 
 def test_a_fold_refuses_the_file_of_another_heat_that_was_made_long_after(at, monkeypatch):
@@ -1138,3 +1111,139 @@ def test_the_sweep_only_unlinks_the_second_name_of_a_file_a_killed_heat_had_regi
 
 
 
+
+
+# ── Round 6, rule 3: what the purge never deletes, and the locks it holds ──
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("side", ["-wal", "-journal"])
+def test_the_purge_keeps_a_set_aside_file_that_has_a_wal_or_journal_beside_it(at, side, empty):
+    """Third reader A9: a file of 0 bytes with a WAL beside it counted as holding no message and was deleted with
+    the WAL. A file state.db holds every message of is kept the same way: what its WAL holds was not compared."""
+    name = _folded_and_trashed(at)
+    path = at.home / "sessions" / ".trash" / name
+    if empty:
+        path.write_bytes(b"")
+    beside = path.with_name(name + side)
+    beside.write_bytes(b"x" * 4096)
+    for dry_run in (True, False):
+        (entry,) = at.door.purge_session_files(dry_run=dry_run)
+        assert not entry["deleted"] and f"{name}{side} is beside it" in entry["kept"]
+    assert path.exists() and beside.stat().st_size == 4096
+    beside.unlink()
+    assert [entry["deleted"] for entry in at.door.purge_session_files()] == [True] and at.trash() == []
+
+
+def test_the_purge_keeps_a_file_whose_wal_was_left_in_its_shard(at):
+    """Third reader A10: a move to the trash killed between its two renames leaves the WAL at the session's place
+    and the file in the trash without it; the purge deleted that half."""
+    name = _folded_and_trashed(at)
+    wal = Path(f"{at.file()}-wal")
+    wal.write_bytes(b"x" * 4096)
+    (entry,) = at.door.purge_session_files()
+    assert not entry["deleted"] and "one.db-wal, which it was written with, is still in its shard" in entry["kept"]
+    assert at.trash() == [name] and wal.stat().st_size == 4096
+
+
+def test_a_deleted_sessions_file_goes_to_the_trash_with_its_wal_brought_in(at, tmp_path):
+    """Third reader A10, at its source: the delete moved the file and its WAL one after the other with turns
+    still in the WAL."""
+    from session_retention import after_sessions_removed
+
+    at.door.heat_session("one")
+    writer = sqlite3.connect(at.file())
+    writer.execute("PRAGMA wal_autocheckpoint = 0")
+    writer.execute(INSERT, ("one", "only in the WAL", "wal-1"))
+    writer.commit()
+    assert Path(f"{at.file()}-wal").stat().st_size > 0
+    keep_open = sqlite3.connect(at.file())  # the WAL outlives the writer's close
+    keep_open.execute("SELECT COUNT(*) FROM messages").fetchone()
+    writer.close()
+    removed = at.store.sessions.delete("one", media_root=str(tmp_path))
+    after_sessions_removed(at.store, at.home, removed, reason="delete", primary="one", sessions_dir=at.home / "sessions")
+    keep_open.close()
+    (name,) = at.trash()
+    assert name.endswith(".deleted")
+    with closing(sqlite3.connect(f"file:{at.home / 'sessions' / '.trash' / name}?mode=ro&immutable=1", uri=True)) as conn:
+        assert "only in the WAL" in [row[0] for row in conn.execute("SELECT content FROM messages")]
+
+
+def test_the_purge_keeps_a_file_that_does_not_read_whole(at):
+    """Rule 3: every message of the file is in state.db, and a page of another table of it is damaged."""
+    name = _folded_and_trashed(at)
+    path = at.home / "sessions" / ".trash" / name
+    with closing(sqlite3.connect(path)) as conn:
+        size = conn.execute("PRAGMA page_size").fetchone()[0]
+        root = conn.execute("SELECT rootpage FROM sqlite_master WHERE name = 'session_model_usage'").fetchone()[0]
+    with open(path, "r+b") as raw:
+        raw.seek((root - 1) * size)
+        raw.write(b"\xff" * size)
+    (entry,) = at.door.purge_session_files()
+    assert not entry["deleted"] and at.trash() == [name]
+    assert "does not read whole" in entry["kept"] or "cannot be read" in entry["kept"]
+
+
+def test_a_purge_leaves_no_wal_or_shm_beside_a_file_it_keeps(at):
+    """Third reader A12: a dry run left ``-wal`` and ``-shm`` beside a set-aside file that had none."""
+    before = at.backup()
+    name = _folded_and_trashed(at)
+    at.put_back(before)
+    for side in ("-wal", "-shm"):
+        (at.home / "sessions" / ".trash" / (name + side)).unlink(missing_ok=True)
+    for dry_run in (True, False):
+        assert [entry["deleted"] for entry in at.door.purge_session_files(dry_run=dry_run)] == [False]
+        assert sorted(entry.name for entry in (at.home / "sessions" / ".trash").iterdir()) == [name]
+
+
+def test_the_purge_compares_and_deletes_under_the_write_lock_of_state_db_and_a_dry_run_takes_none(at):
+    """Rule 3: a heat and a fold change what state.db holds only under its write lock, so the purge holds that
+    lock from a file's compare to its unlink."""
+    name = _folded_and_trashed(at)
+    holder = sqlite3.connect(at.home / "state.db", timeout=0)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        assert [entry["deleted"] for entry in at.door.purge_session_files(dry_run=True)] == [True]
+        done: list = []
+        purge = threading.Thread(target=lambda: done.append(at.door.purge_session_files()))
+        purge.start()
+        purge.join(1.0)
+        assert purge.is_alive() and at.trash() == [name]  # waiting for the lock, nothing deleted
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    purge.join(60)
+    assert [entry["deleted"] for entry in done[0]] == [True] and at.trash() == []
+
+
+def test_a_second_purge_at_once_does_not_stop_on_a_file_the_first_took(at):
+    """Third reader A12: the purge stopped with an exception when a file vanished between its two looks."""
+    name = _folded_and_trashed(at)
+    path = at.home / "sessions" / ".trash" / name
+    looked = session_move._beside
+
+    def gone_after_the_look(found: Path) -> str:
+        said = looked(found)
+        path.unlink(missing_ok=True)
+        return said
+
+    session_move._beside = gone_after_the_look
+    try:
+        (entry,) = at.door.purge_session_files()
+    finally:
+        session_move._beside = looked
+    assert at.trash() == [] and entry["path"] == str(path)
+
+
+def test_what_a_killed_heat_left_goes_to_the_trash_with_its_wal_brought_in(at):
+    """A heat that was killed leaves its staging file with a WAL that holds bytes. Moved aside with that WAL beside
+    it, the purge would keep the file for good and a backup would stay refused, though state.db holds all of it."""
+    made = _what_a_heat_killed_after_its_copy_left(at)
+    write = ("import os, sqlite3, sys; conn = sqlite3.connect(sys.argv[1]); conn.execute('PRAGMA wal_autocheckpoint = 0'); "
+             "conn.execute('UPDATE messages SET content = content'); conn.commit(); os._exit(0)")
+    subprocess.run([sys.executable, "-c", write, str(made)], check=True)
+    assert Path(f"{made}-wal").stat().st_size > 0
+    at.door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)
+    (name,) = at.trash()
+    assert name.endswith(".unfinished") and not made.exists()
+    assert [entry["deleted"] for entry in at.door.purge_session_files()] == [True] and at.trash() == []

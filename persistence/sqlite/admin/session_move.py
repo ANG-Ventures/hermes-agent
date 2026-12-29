@@ -13,10 +13,10 @@ Nothing calls them but ``hermes sessions heat`` and ``fold``.
 NOTHING here deletes a file that holds a message on its own: not the sweep, not a heat, not the cleanup after a
 session was deleted, on any record, name or age. Such a file is SET ASIDE in ``sessions/.trash`` (or kept in its
 shard, ``_note``) and stays until a person runs ``purge``, which goes through each set-aside file and deletes those
-whose every message ``state.db`` or the session's live file holds (``_held_elsewhere``). A named limit of ``purge``:
-that compare is ONE read, and the unlink comes after it with no lock on the home file held across the two, so a
-``state.db`` put back from a backup between the two is not seen. The sweep and a heat delete one thing: a heat's own
-staging file that holds no message (``_unfinished``).
+whose every message ``state.db`` or the session's live file holds (``_why_kept``), each inside one write transaction of ``state.db`` and
+under the home's maintenance reservation. The sweep and a heat delete one thing: a heat's own staging file that holds
+no message (``_unfinished``). A backup, a snapshot, an import and a restore of ``state.db`` do not handle session
+files at all: each refuses on a home where ``state.db`` is not the whole home (``in_the_way``).
 """
 
 from __future__ import annotations
@@ -30,14 +30,13 @@ import secrets
 import sqlite3
 import stat
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, TypeVar
 
-from persistence.core.admin import (SESSION_ID_BLOCK, SESSION_RESTORE_RECORD, SESSION_STATE_COPIES, SessionFileMove,
-                                    SessionFileRecord, SessionFileRelease)
-from persistence.core.errors import NotFound, SessionFileDamaged, SessionFileMissing, SessionFileRefused
+from persistence.core.admin import SESSION_ID_BLOCK, SessionFileMove, SessionFileRecord, SessionFileRelease
+from persistence.core.errors import NotFound, PersistenceError, SessionFileDamaged, SessionFileMissing, SessionFileRefused
 from storage_errors import is_sqlite_lock_error
 
 from .._last_active import _recompute_effective_last_active_for_session
@@ -70,15 +69,15 @@ _KEPT_KEY = "session_file.kept.v1."
 REPLACED, UNFINISHED, DELETED = ".replaced", ".unfinished", ".deleted"
 _WHY_ASIDE = {
     "": "a fold or a newer heat left it behind",
-    REPLACED: "a restore, an import or `hermes sessions settle` put another file in its place",
+    REPLACED: "a restore put another file in its place",
     ".released": "`hermes sessions release --discard-file` gave the session back to state.db without it",
     UNFINISHED: "a heat that did not finish left it",
     ".damaged": "it could not be read as a session's file",
     DELETED: "its session was deleted",
     ".kept": "the sweep of an earlier release kept it",
 }
-#: A name in ``.trash/``: a session's file (``to_trash``), a heat's staging file or a restore's staged copy.
-_ASIDE = re.compile(r"(?:\.(?P<staged>.+)\.db\.(?:\d+\.heating|[0-9a-f]+\.restoring)|(?P<session>.+)\.db)\.\d+"
+#: A name in ``.trash/``: a session's file (``to_trash``) or a heat's staging file.
+_ASIDE = re.compile(r"(?:\.(?P<staged>.+)\.db\.\d+\.heating|(?P<session>.+)\.db)\.\d+"
                     r"(?:\.[a-z]+)*?(?P<why>\.[a-z]+)?", re.DOTALL)
 _WAY_OUT = ("`hermes sessions release {0} --discard-file` prints what each side holds; with `--accept-loss` it gives "
             "the session back to state.db with what state.db holds and keeps the file in sessions/.trash")
@@ -142,64 +141,26 @@ def registry(admin: AdminFile) -> list[SessionFileRecord]:
         return holder._read_retrying_ioerr(named)
 
 
-def record_of(path: Path, session_id: Optional[str] = None) -> Optional[SessionFileRecord]:
+def record_of(path: Path) -> Optional[SessionFileRecord]:
     """Which heat's file is at ``path``, by the file's own word, wherever it lies (a home, a snapshot); None when
-    nothing there can be read as the file of ``session_id``: the session it is named for, when not given (a copy
-    staged under another name gives it)."""
-    session_id = path.stem if session_id is None else session_id
+    nothing there can be read as the file of the session it is named for."""
     try:
-        with closing(session_file.open_reader(path, session_id)) as reader:
-            seen = _seen(reader)
-            return SessionFileRecord(session_id, seen.generation, seen.heat, seen.version, seen.mark)
+        with closing(session_file.open_reader(path, path.stem)) as reader:
+            return SessionFileRecord(path.stem, session_file.block_of(reader), session_file.heat_of(reader))
     except (sqlite3.Error, SessionFileMissing, SessionFileDamaged, SessionFileRefused):
         return None
 
 
-def aside_name(home: Path, session_id: str) -> Path:
-    """A ``REPLACED`` name in ``.trash/`` for ``set_aside`` to move a session's file to, for a caller that writes
-    it down before the move."""
-    path = session_file.path_for(home, session_id)
-    return path.parent.parent / ".trash" / f"{path.name}.{time.time_ns()}{REPLACED}"
-
-
-def set_aside(home: Path, session_id: str, to: Optional[Path] = None) -> Optional[Path]:
-    """Move whatever is at a session's path into ``.trash/`` as ``REPLACED`` and say
-    where it went (``to``, when given: ``aside_name``); None when nothing is there. For a restore that is about to
-    put another heat's file at the path:
+def set_aside(home: Path, session_id: str) -> Optional[Path]:
+    """Move whatever is at a session's path into ``.trash/`` as ``REPLACED`` and say where it went; None when
+    nothing is there. For a restore that is about to put another heat's file at the path:
     the caller holds the home's maintenance reservation. The file's WAL is brought into it first, and the move is
     refused (``in_use``) while it cannot be."""
     path = session_file.path_for(home, session_id)
     if session_file.look(path) is None:
         return None
-    # A home an import made has no ``.trash/`` (a zip holds no empty directory). The file is there, so its shard
-    # and ``sessions/`` are: without the place to keep it the caller could only write over it or stop half-way.
-    os.makedirs(path.parent.parent / ".trash", mode=0o700, exist_ok=True)
     _checkpointed(path, session_id)
-    return session_file.to_trash(path, suffix=REPLACED, to=to)
-
-
-def continues(path: Path, earlier: Path, session_id: Optional[str] = None) -> bool:
-    """Whether the file at ``path`` is the copy at ``earlier`` (a snapshot's) or a later version of it, so that it
-    holds everything the copy holds: the same heat, a version not below the copy's, and for the copy's version the
-    copy's own mark. A file that no longer keeps a mark that old is gone through instead: every message of the
-    copy must be in it as the copy has it. The heat and a clean integrity check do not say this: a file put back
-    from an older snapshot is the same heat's and reads whole. False for whatever cannot be read."""
-    session_id = path.stem if session_id is None else session_id
-    try:
-        with closing(session_file.open_reader(path, session_id)) as live, \
-                closing(session_file.open_reader(earlier, session_id)) as copy:
-            live.execute("BEGIN")
-            copy.execute("BEGIN")
-            now, then = _seen(live), _seen(copy)
-            if (now.generation, now.heat) != (then.generation, then.heat) or now.version < then.version:
-                return False
-            kept = live.execute("SELECT mark FROM session_copy_marks WHERE version = ?", (then.version,)).fetchone()
-            if kept is not None and then.mark is not None:
-                return kept[0] == then.mark
-            names = _fold_columns(live, copy)
-            return not _only_in_file(_messages(copy, session_id, names), _messages(live, session_id, names))
-    except (sqlite3.Error, SessionFileMissing, SessionFileDamaged, SessionFileRefused):
-        return False
+    return session_file.to_trash(path, suffix=REPLACED)
 
 
 def _prompt_hashes(session: sqlite3.Row) -> list[str]:
@@ -992,7 +953,7 @@ def _checkpointed(path: Path, session_id: str) -> None:
         conn.close()
     if busy:
         raise SessionFileRefused("in_use", f"another connection is reading or writing {path}, so its WAL could not be "
-                                           "brought into it; nothing was changed: run the release again")
+                                           "brought into it; nothing was changed: run it again")
 
 
 def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
@@ -1092,6 +1053,9 @@ def trash_removed(admin: AdminFile, session_ids: Iterable[str]) -> int:
     def unnamed(conn: sqlite3.Connection, session_id: str, path: Path) -> int:
         if _named(conn, home, session_id) or session_file.look(path) is None:
             return 0
+        # The file and its WAL are renamed one after the other: a kill between the two would leave the set-aside
+        # file without what was only in its WAL.
+        _checkpointed(path, session_id)
         session_file.to_trash(path, suffix=DELETED)
         conn.execute("DELETE FROM state_meta WHERE key = ?", (_KEPT_KEY + session_id,))
         return 1
@@ -1131,6 +1095,7 @@ def _unfinished(made: Path, session_id: str) -> bool:
         session_file.discard(made)
         return True
     os.makedirs(made.parent.parent / ".trash", mode=0o700, exist_ok=True)
+    _checkpointed(made, session_id)  # with its WAL beside it the purge would keep it for good
     kept = session_file.to_trash(made, suffix=UNFINISHED)
     logger.warning("%s, which a heat of session %s left unfinished, holds messages and is set aside as %s; "
                    "`hermes sessions purge` deletes it once state.db or the session's file holds them all", made,
@@ -1170,12 +1135,13 @@ def _held_elsewhere(read: Callable[[Callable[[sqlite3.Connection], Any]], Any], 
     return read(compared)
 
 
-KEPT_KEYS = ("kept", "files", "bytes", "staging", "staging_bytes", "state_copies", "state_copy_bytes", "unfinished")
+KEPT_KEYS = ("kept", "files", "bytes", "staging", "staging_bytes")
+_SIDES = ("-wal", "-shm", "-journal")
 
 
 def _aside_size(path: Path) -> int:
     size = 0
-    for side in ("", "-wal", "-shm"):
+    for side in ("", *_SIDES):
         try:
             size += os.lstat(f"{path}{side}").st_size
         except OSError:
@@ -1184,17 +1150,14 @@ def _aside_size(path: Path) -> int:
 
 
 def _staging(home: Path) -> list[Path]:
-    """What a killed heat or a killed restore left under a hidden name of its own in the shards."""
-    return [path for pattern in (".*.heating", ".*.restoring")
-            for path in (home / "sessions").glob(f"[0-9a-f][0-9a-f]/{pattern}")]
+    """What a killed heat left under a hidden name of its own in the shards."""
+    return list((home / "sessions").glob("[0-9a-f][0-9a-f]/.*.heating"))
 
 
 def kept_files(admin: AdminFile) -> dict[str, int]:
     """What nothing deletes on its own, for a person to see: ``kept`` files in the shards that hold messages the
     home file lacks or cannot be said to hold (``_note``); the ``files`` and ``bytes`` set aside in
-    ``sessions/.trash``; the ``staging`` files (and ``staging_bytes``) killed heats and restores left in the
-    shards; the ``state_copies`` (and ``state_copy_bytes``) of ``state.db`` killed imports left beside it; and
-    ``unfinished``: 1 while a restore that began has not ended (``SESSION_RESTORE_RECORD``)."""
+    ``sessions/.trash``; and the ``staging`` files (and ``staging_bytes``) killed heats left in the shards."""
     def noted(conn: sqlite3.Connection) -> int:
         kept = 0
         for (value,) in conn.execute("SELECT value FROM state_meta WHERE key GLOB ?", (_KEPT_KEY + "*",)):
@@ -1208,67 +1171,189 @@ def kept_files(admin: AdminFile) -> dict[str, int]:
     home = admin.db_path.parent
     trash = home / "sessions" / ".trash"
     aside = [_aside_size(path) for path in (trash.iterdir() if session_file.made(trash) else ())
-             if not path.name.endswith(("-wal", "-shm"))]
+             if not path.name.endswith(_SIDES)]
     staging = [_aside_size(path) for path in _staging(home)]
-    copies = [_aside_size(path) for path in home.glob(SESSION_STATE_COPIES)]
     with admin._reader() as holder:
         return {"kept": holder._read_retrying_ioerr(noted), "files": len(aside), "bytes": sum(aside),
-                "staging": len(staging), "staging_bytes": sum(staging), "state_copies": len(copies),
-                "state_copy_bytes": sum(copies),
-                "unfinished": int(session_file.look(home / SESSION_RESTORE_RECORD) is not None)}
+                "staging": len(staging), "staging_bytes": sum(staging)}
+
+
+def _beside(path: Path) -> str:
+    """The WAL or rollback journal beside ``path`` that holds bytes, by its ending; "" when there is none. What
+    cannot be looked at counts as there."""
+    for side in ("-wal", "-journal"):
+        try:
+            if os.lstat(f"{path}{side}").st_size:
+                return side
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return side
+    return ""
+
+
+Read = Callable[[Callable[[sqlite3.Connection], Any]], Any]
+
+
+def _why_kept(read: Optional[Read], home: Path, path: Path, session_id: str, *, aside: bool) -> str:
+    """Why the file at ``path``, which no registry row names, is not shown to be a copy: "" only when it holds no
+    message, or reads whole (``quick_check``) and ``state.db`` or the session's live file holds every one of its
+    messages alike (``_held_elsewhere``, one read through ``read``; None: ``state.db`` cannot be read, so nothing
+    is shown). For ``purge``, which deletes on "", and ``in_the_way``. ``aside``: the file is in ``.trash/``,
+    where no connection writes it, so a WAL or journal that holds bytes is not expected and nothing is shown of a
+    file that has one: beside it, or left at the session's place when the file was moved from there without it (a
+    kill between the two renames of ``to_trash``). The ``-wal`` and ``-shm`` this read itself made beside such a
+    file are taken away again. In a shard a WAL is read through; only a file of 0 bytes with one is not shown to
+    hold nothing."""
+    if aside:
+        if side := _beside(path):
+            return f"{path.name}{side} is beside it and may hold what the file does not"
+        try:
+            place = session_file.path_for(home, session_id)
+            if session_file.look(place) is None and (side := _beside(place)):
+                return f"{place.name}{side}, which it was written with, is still in its shard without it"
+        except SessionFileRefused as exc:
+            return str(exc)
+    made: list[str] = []
+    try:
+        made = [side for side in ("-wal", "-shm") if aside and session_file.look(Path(f"{path}{side}")) is None]
+        seen = _examine(path, session_id)
+        if seen is None:
+            return f"it holds 0 bytes and {path.name}{side} is beside it" if (side := _beside(path)) else ""
+        if isinstance(seen, _Damaged):
+            return f"it cannot be read as a session's file ({seen.detail})"
+        with closing(session_file.open_reader(path, session_id)) as reader:
+            if (health := reader.execute("PRAGMA quick_check").fetchone()[0]) != "ok":
+                return f"it does not read whole ({health})"
+        if read is None:
+            return "state.db cannot be read, so nothing shows that it holds the file's messages"
+        only, known = _held_elsewhere(read, home, path, session_id)
+    except SessionFileMissing:
+        return "it is no longer there: another purge took it"
+    except (SessionFileRefused, SessionFileDamaged) as exc:
+        return str(exc)
+    except sqlite3.Error as exc:
+        return f"it cannot be read through ({exc})"
+    finally:
+        if not _beside(path):  # nothing was written to it: what the read left holds nothing
+            for side in made:
+                with suppress(OSError):
+                    os.unlink(f"{path}{side}")
+    if only:
+        return (f"it holds {only} message(s) of session {session_id} that neither state.db nor the session's "
+                "file holds" + ("" if known else ", and state.db holds no such session"))
+    return ""
+
+
+def _set_aside(trash: Path) -> Iterable[tuple[Path, Optional[str], str]]:
+    """``(path, the session it is of, why it is there)`` for each file in ``sessions/.trash``. The session is None
+    for a file under a name this module does not give, or that is not a plain file: it is not opened."""
+    for path in sorted(trash.iterdir()):
+        if path.name.endswith(_SIDES):
+            continue
+        match = _ASIDE.fullmatch(path.name)
+        try:
+            plain = stat.S_ISREG(os.lstat(path).st_mode)
+        except OSError:
+            plain = False
+        why = _WHY_ASIDE.get(match["why"] or "") if match is not None and plain else None
+        if match is None or why is None:
+            yield path, None, "not a name Hermes gives a file"
+        else:
+            yield path, match["staged"] or match["session"], why
 
 
 def purge(admin: AdminFile, *, dry_run: bool = False) -> list[dict[str, Any]]:
-    """Go through every file set aside in ``sessions/.trash`` and delete those whose every message ``state.db`` or
-    the session's live file holds alike (``_held_elsewhere``, one read) or that hold none: the ONE place a file
-    that holds messages is deleted, and only a person runs it (``hermes sessions purge``). One entry for each
-    file: its ``path``, ``bytes``, ``why`` it is there (``_WHY_ASIDE``), whether it was ``deleted`` (with
-    ``dry_run``: would be) and, when not, why it was ``kept``. A file under a name this module does not give is
-    not opened and is kept."""
+    """Go through every file set aside in ``sessions/.trash`` and delete those ``_why_kept`` shows to be a copy:
+    the ONE place a file that holds messages is deleted, and only a person runs it (``hermes sessions purge``,
+    which holds the home's maintenance reservation, so no import or restore replaces ``state.db`` meanwhile).
+    Each file is gone through and unlinked inside ONE write transaction of ``state.db``, the lock every step of a
+    heat and a fold takes: neither changes what ``state.db`` holds between the compare and the unlink. With
+    ``dry_run`` nothing is deleted and no write lock is taken. One entry for each file: its ``path``, ``bytes``,
+    ``why`` it is there (``_WHY_ASIDE``), whether it was ``deleted`` (with ``dry_run``: would be) and, when not,
+    why it was ``kept``. A file under a name this module does not give is not opened and is kept."""
     home = admin.db_path.parent
     trash = home / "sessions" / ".trash"
     listed: list[dict[str, Any]] = []
     if not session_file.made(trash):
         return listed
 
-    def only_copy(read: Callable[[Callable[[sqlite3.Connection], Any]], Any], path: Path, session_id: str) -> str:
-        try:
-            seen = _examine(path, session_id)
-            if seen is None:
-                return ""
-            if isinstance(seen, _Damaged):
-                return f"it cannot be read as a session's file ({seen.detail})"
-            only, known = _held_elsewhere(read, home, path, session_id)
-        except SessionFileRefused as exc:
-            return str(exc)
-        except sqlite3.Error as exc:
-            return f"it cannot be read through ({exc})"
-        if only:
-            return (f"it holds {only} message(s) of session {session_id} that neither state.db nor the session's "
-                    "file holds" + ("" if known else ", and state.db holds no such session"))
-        return ""
+    def judged(conn: sqlite3.Connection, path: Path, session_id: str) -> str:
+        kept = _why_kept(lambda step: step(conn), home, path, session_id, aside=True)
+        if not kept and not dry_run:
+            for side in ("", *_SIDES):
+                path.with_name(path.name + side).unlink(missing_ok=True)
+        return kept
 
-    with admin._reader() as holder:
-        for path in sorted(trash.iterdir()):
-            if path.name.endswith(("-wal", "-shm")):
-                continue
-            match = _ASIDE.fullmatch(path.name)
-            try:
-                plain = stat.S_ISREG(os.lstat(path).st_mode)
-            except OSError:
-                plain = False
-            why = _WHY_ASIDE.get(match["why"] or "") if match is not None and plain else None
-            entry = {"path": str(path), "bytes": _aside_size(path), "why": why or "not a name Hermes gives a file",
-                     "deleted": False, "kept": "it is not a file Hermes set aside, so it was not opened"}
-            if match is not None and why is not None:
-                entry["kept"] = only_copy(holder._read_retrying_ioerr, path, match["staged"] or match["session"])
-            if not entry["kept"]:
-                entry["deleted"] = True
-                if not dry_run:
-                    for side in ("", "-wal", "-shm"):
-                        path.with_name(path.name + side).unlink(missing_ok=True)
+    with (admin._reader() if dry_run else admin._writer("purge_session_files")) as holder:
+        run = holder._read_retrying_ioerr if dry_run else holder._execute_write
+        for path, session_id, why in _set_aside(trash):
+            entry = {"path": str(path), "bytes": _aside_size(path), "why": why, "deleted": False,
+                     "kept": "it is not a file Hermes set aside, so it was not opened"}
+            if session_id is not None:
+                entry["kept"] = run(lambda conn, path=path, session_id=session_id: judged(conn, path, session_id))
+                entry["deleted"] = not entry["kept"]
             listed.append(entry)
     return listed
+
+
+def in_the_way(admin: AdminFile) -> list[str]:
+    """Why ``state.db`` of this home is not the whole home, one line each; none on a home that never had a
+    session file. A backup, a snapshot, an import and a restore of ``state.db`` do not handle session files: each
+    asks this first and refuses on any line. The lines: the sessions the registry names in a file of their own;
+    then each file ``_why_kept`` does not show to be a copy, among the files at a session's place that no
+    registry row names, the staging files of heats and the files set aside in ``sessions/.trash``. So a file a
+    fold left behind is not in the way, and one that holds a message ``state.db`` lacks is. A ``state.db`` that
+    is not there or cannot be read names no session, and then no file is shown to be a copy.
+
+    A home with no ``sessions/.trash`` (never prepared) and no file that reads as a session's file in a shard is
+    answered from the names under ``sessions/`` alone: ``state.db`` is not opened (a read leaves a ``-wal`` and a
+    ``-shm`` beside it), and a database at a session's place there is another program's. So a registry row that
+    names a file in a home with no trace of one is not looked for."""
+    home = admin.db_path.parent
+    sessions = home / "sessions"
+    places: list[tuple[Path, str]] = []
+    try:
+        prepared = session_file.made(sessions / ".trash")
+        for path in sorted(sessions.glob("[0-9a-f][0-9a-f]/*.db")):
+            try:
+                if session_file.path_for(home, path.stem) == path and (prepared or record_of(path) is not None):
+                    places.append((path, path.stem))
+            except SessionFileRefused:
+                continue
+        places += [(path, heated) for path in sorted(_staging(home))
+                   if (heated := session_file.heated_session(path)) is not None]
+        if not prepared and not places:
+            return []
+        aside = [(path, session_id) for path, session_id, _ in (_set_aside(sessions / ".trash") if prepared else ())
+                 if session_id is not None]
+    except (SessionFileRefused, OSError) as exc:  # not shown to have none
+        return [f"{sessions} cannot be looked through for session files ({exc})"]
+
+    def named(conn: sqlite3.Connection) -> list[str]:
+        if "file_state" not in _columns(conn, "sessions"):
+            return []
+        return [row[0] for row in conn.execute("SELECT id FROM sessions WHERE file_state IS NOT NULL ORDER BY id")]
+
+    def lines(read: Optional[Read], registered: list[str]) -> list[str]:
+        found = []
+        if registered:
+            found.append(f"{len(registered)} session(s) are in a file of their own: " + ", ".join(registered[:5])
+                         + (" ..." if len(registered) > 5 else ""))
+        for where, is_aside in ((places, False), (aside, True)):
+            for path, session_id in where:
+                if (is_aside or session_id not in registered) and (
+                        why := _why_kept(read, home, path, session_id, aside=is_aside)):
+                    found.append(f"{path}: {why}")
+        return found
+
+    try:
+        if session_file.look(admin.db_path) is not None:
+            with admin._reader() as holder:
+                return lines(holder._read_retrying_ioerr, holder._read_retrying_ioerr(named))
+    except (sqlite3.Error, PersistenceError, OSError) as exc:
+        logger.warning("%s cannot be read to say which sessions are in a file of their own (%s)", admin.db_path, exc)
+    return lines(None, [])
 
 
 def sweep(admin: AdminFile, *, now: Optional[float] = None) -> dict[str, int]:

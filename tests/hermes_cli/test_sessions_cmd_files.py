@@ -167,7 +167,8 @@ def test_a_fold_of_a_damaged_file_says_the_file_was_set_aside_and_the_store_hold
     _run(capsys, "heat", session_id="b")
     next((home / "sessions").glob("??/a.db")).write_bytes(b"not a database, and long enough to be read as a header" * 4)
     code, out = _run(capsys, "fold", all=True)
-    assert code == 1 and [line.split("\t")[0] for line in out] == ["a", "b"]
+    assert code == 1 and [line.split("\t")[0] for line in out[:2]] == ["a", "b"]
+    assert "still keep a backup" in out[2] and ".damaged: it cannot be read as a session's file" in out[3]
     assert "damaged" in out[0] and "sessions/.trash" in out[0] and "state.db holds the session again" in out[0]
     assert "refused" not in out[0] and out[1].split("\t")[::3] == ["b", "folded"]
     assert _states(home) == {"a": None, "b": None, "c": None} and _files(home) == ["b.db"]  # b's goes at the sweep
@@ -206,7 +207,8 @@ def test_fold_all_goes_on_past_a_session_whose_file_fails_with_a_raw_sqlite_erro
     finally:
         for side in path.parent.glob("b.db*"):  # SQLite gave the sidecars it made the file's mode
             os.chmod(side, 0o600)
-    assert code == 1 and [line.split("\t")[0] for line in out] == ["a", "b", "c"] and "refused" in out[1]
+    assert code == 1 and [line.split("\t")[0] for line in out[:3]] == ["a", "b", "c"] and "refused" in out[1]
+    assert "1 session(s) are in a file of their own: b" in out[4]
     assert _states(home) == {"a": None, "b": "file", "c": None}
     assert _run(capsys, "fold", all=True)[0] == 0 and _states(home)["b"] is None
 
@@ -245,3 +247,76 @@ def test_the_command_line_itself_takes_discard_file_and_offline(home, capsys):
             if entry.name.endswith(".released")] == ["a"]
     assert cmd_sessions(_parsed("fold", "--all", "--offline")) == 0 and _states(home)["b"] is None
     capsys.readouterr()
+
+
+# ── status, purge and what a fold --all leaves in the way of a backup (card t_7a997dfd, round 6) ──
+
+
+def _trash(home) -> list:
+    return sorted(path for path in (home / "sessions" / ".trash").iterdir() if not path.name.endswith(("-wal", "-shm")))
+
+
+def _released(home, capsys, session_id: str, *, turn: str | None = None) -> None:
+    """Heat a session and release it without its file, which is then set aside: a copy of what state.db holds,
+    or with ``turn`` the only place that message is."""
+    _run(capsys, "prepare")
+    assert _run(capsys, "heat", session_id=session_id)[0] == 0
+    if turn is not None:
+        (path,) = (home / "sessions").glob(f"??/{session_id}.db")
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES (?, 'user', ?, 9.0, ?)",
+                         (session_id, turn, turn))
+            conn.commit()
+    assert _run(capsys, "release", session_id=session_id, discard_file=True, accept_loss=True)[0] == 0
+
+
+def test_fold_all_says_which_file_still_keeps_a_backup_from_running_and_why(home, capsys):
+    """Ruling 1: a backup refuses and names ``fold --all``; when that cannot clear the way it says what is left."""
+    _released(home, capsys, "a", turn="only in the file")
+    assert _run(capsys, "heat", session_id="b")[0] == 0
+    code, lines = _run(capsys, "fold", all=True)
+    (aside,) = _trash(home)
+    assert code == 0 and lines[0].endswith("folded") and _states(home)["b"] is None
+    assert "still keep a backup" in lines[1] and str(aside) in lines[2] and "1 message(s) of session a" in lines[2]
+    aside.unlink()
+    assert _run(capsys, "fold", all=True) == (0, [])
+
+
+def test_status_says_whether_a_backup_runs_on_this_home(home, capsys):
+    _released(home, capsys, "a", turn="only in the file")
+    code, lines = _run(capsys, "status")
+    (aside,) = _trash(home)
+    assert code == 0 and any("REFUSED on this home, 1 reason(s)" in line for line in lines) and str(aside) in lines[-1]
+    aside.unlink()
+    assert _run(capsys, "status")[1][-1] == "backup, import, snapshot and restore: run on this home"
+
+
+def test_purge_is_refused_while_the_home_is_reserved_and_a_dry_run_is_not(home, capsys):
+    """Ruling 3: the purge holds the reservation an import and a restore hold, so neither replaces state.db
+    between a file's compare and its unlink."""
+    import threading
+
+    from gateway.runtime_ownership import exclusive_maintenance
+
+    _released(home, capsys, "c")
+    (aside,) = _trash(home)
+    reserved, done = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with exclusive_maintenance([home.absolute(), home.resolve()]):
+            reserved.set()
+            done.wait(60)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert reserved.wait(60)
+        code, lines = _run(capsys, "purge", dry_run=False)
+        assert code == 1 and "Nothing was deleted" in lines[0] and aside.exists()
+        code, lines = _run(capsys, "purge", dry_run=True)
+        assert code == 0 and lines[0].endswith("would delete") and aside.exists()
+    finally:
+        done.set()
+        holder.join(60)
+    code, lines = _run(capsys, "purge", dry_run=False)
+    assert code == 0 and lines[0].endswith("deleted") and not aside.exists()

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from hermes_startup_watchdog import report_startup_progress
-from persistence.core.admin import SESSION_RESTORE_RECORD, AdminUnsupported, StoreAdmin
+from persistence.core.admin import AdminUnsupported, StoreAdmin
 from persistence.core.artifacts import SessionArtifacts
 from persistence.core.identity import SessionId
 from persistence.housekeeping.maintenance import AUTO_PRUNE_STALE_OPEN_SOURCES, PruneCriteria
@@ -98,7 +98,7 @@ def session_gone(store, gone, *, primary: Optional[str] = None) -> None:
         remove_session_stores(store, gone.session_ids)
 
 
-#: Above this many bytes of set-aside session files, staging files and state.db copies, each maintenance pass (one a day) logs one WARNING.
+#: Above this many bytes of set-aside session files and staging files, each maintenance pass (one a day) logs one WARNING.
 SET_ASIDE_WARN_BYTES = 1 << 30
 
 
@@ -110,11 +110,9 @@ def sweep_session_stores(store) -> None:
         if any((done := door.sweep_session_files()).values()):
             logger.info("state.db auto-maintenance: session files: %d set aside in sessions/.trash, %d empty staging file(s) deleted, %d kept in their shards (they hold messages state.db lacks)", done["trashed"], done["deleted"], done["kept"])
         held = door.kept_session_files()
-        if held["unfinished"]:
-            logger.error("state.db auto-maintenance: this home is HALF-CHANGED: a restore or import began to replace state.db and its session files and did not end (%s); `hermes sessions settle --keep-current` or `--take-archive` settles it", SESSION_RESTORE_RECORD)
-        waiting = held["bytes"] + held["staging_bytes"] + held["state_copy_bytes"]
+        waiting = held["bytes"] + held["staging_bytes"]
         if held["kept"] or waiting > SET_ASIDE_WARN_BYTES:
-            logger.warning("state.db auto-maintenance: session files nothing deletes: %d kept in the shards, %d set aside (%.1f MB), %d staging file(s) of killed runs (%.1f MB), %d state.db cop(ies) of killed imports (%.1f MB). `hermes sessions status` lists them; `hermes sessions purge` deletes the set-aside ones whose messages are all held elsewhere", held["kept"], held["files"], held["bytes"] / 1e6, held["staging"], held["staging_bytes"] / 1e6, held["state_copies"], held["state_copy_bytes"] / 1e6)
+            logger.warning("state.db auto-maintenance: session files nothing deletes: %d kept in the shards, %d set aside (%.1f MB), %d staging file(s) of killed heats (%.1f MB). `hermes sessions status` lists them; `hermes sessions purge` deletes the set-aside ones whose messages are all held elsewhere", held["kept"], held["files"], held["bytes"] / 1e6, held["staging"], held["staging_bytes"] / 1e6)
     except Exception as exc:  # health: allow BLE001 -- a failing sweep never blocks the pass
         logger.warning("the session-file sweep failed: %s", exc)
 

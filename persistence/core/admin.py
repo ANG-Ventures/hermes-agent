@@ -32,11 +32,6 @@ BROWSE_RECONCILE_PURPOSE = "browse_schema_reconcile"
 
 # How many message ids one block of ``ProfileRepairAdmin.take_session_id_block`` holds.
 SESSION_ID_BLOCK = 16_777_216
-# Where, relative to a profile home, a restore writes down that it began to replace ``state.db`` and the session
-# files it names (``hermes_cli.backup_restore.change_unit``): there until the restore ended whole.
-SESSION_RESTORE_RECORD = "sessions/.restore-unfinished.json"
-# The copies of ``state.db`` an import stages beside it, as a glob relative to the home: a killed import leaves one.
-SESSION_STATE_COPIES = ".state.db.*.dbimport"
 
 
 class SessionCopyUnprepared(PermanentStoreError):
@@ -126,10 +121,6 @@ class SessionFileRecord:
     session_id: str
     generation: Optional[int]
     heat: Optional[int]
-    # How far the file itself has been written, when it was the file that was asked (``session_file_record``). Not
-    # part of which file it is: a file's record still equals the registry row that names it.
-    version: Optional[int] = field(default=None, compare=False)
-    mark: Optional[int] = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -467,28 +458,12 @@ class ProfileRepairAdmin(Protocol):
         """``sessions_in_files`` with the file the store names for each: its block and its heat."""
         ...
 
-    def session_file_record(self, path: Path, session_id: Optional[str] = None) -> Optional[SessionFileRecord]:
-        """Which heat's file is at ``path``, by the file's own word, wherever it lies (this home, a snapshot); None when nothing there can be read as the file of ``session_id`` (when not given, the session the file is named for). A read."""
+    def session_file_record(self, path: Path) -> Optional[SessionFileRecord]:
+        """Which heat's file is at ``path``, by the file's own word, wherever it lies (this home, a snapshot); None when nothing there can be read as the file of the session it is named for. A read."""
         ...
 
-    def set_session_file_aside(self, session_id: str, to: Optional[Path] = None) -> Optional[Path]:
-        """Move whatever is at the session's path into the trash as ``*.replaced`` and return where it went; None when nothing is there. ``to``: the name in the trash, for a caller that wrote it down before the move (``session_file_aside_name``). No row of the store changes. For a restore about to put another file at that path, under the home's maintenance reservation. The trash is made when it is missing (a home an import made has none). ``SessionFileRefused`` (``in_use``) with nothing moved."""
-        ...
-
-    def session_file_aside_name(self, session_id: str) -> Path:
-        """A new ``*.replaced`` name in the trash for ``set_session_file_aside``."""
-        ...
-
-    def state_content_hash(self) -> str:
-        """A digest of everything the store file holds, read in one snapshot: its schema and every row of every table. Two store files with the same digest hold the same content, whatever their pages look like; a write of any row changes it. It reads the whole store."""
-        ...
-
-    def session_file_path(self, session_id: str) -> Path:
-        """Where the store keeps the file of ``session_id``, whether or not one is there: the one place a session's file is opened from. A file of the session's name in another shard is not its file. ``SessionFileRefused`` (``name``) for an id that cannot name a file."""
-        ...
-
-    def session_file_continues(self, path: Path, earlier: Path, session_id: Optional[str] = None) -> bool:
-        """Whether the session file at ``path`` is the copy at ``earlier`` or a later version of it, so that it holds every turn the copy holds: the same heat, a version not below the copy's and the copy's mark for that version (where the file no longer keeps that mark, every message of the copy as the copy has it). False when either cannot be read. A read."""
+    def set_session_file_aside(self, session_id: str) -> Optional[Path]:
+        """Move whatever is at the session's path into the trash as ``*.replaced``, which no sweep deletes, and return where it went; None when nothing is there. No row of the store changes. For a restore about to put another heat's file at that path, under the home's maintenance reservation. ``SessionFileRefused`` (``in_use``, ``unprepared``) with nothing moved."""
         ...
 
     def heat_session(self, session_id: str, *, source: Optional[str] = None,
@@ -511,11 +486,15 @@ class ProfileRepairAdmin(Protocol):
         ...
 
     def kept_session_files(self) -> dict[str, int]:
-        """What nothing deletes on its own: ``kept`` session files in the shards that hold messages state.db lacks; the ``files`` and ``bytes`` set aside in ``sessions/.trash``; ``staging`` files (``staging_bytes``) killed heats and restores left in the shards; ``state_copies`` (``state_copy_bytes``) of state.db killed imports left beside it; and ``unfinished``: 1 while a restore that began to replace state.db and its session files has not ended (``SESSION_RESTORE_RECORD``)."""
+        """What nothing deletes on its own: ``kept`` session files in the shards that hold messages state.db lacks; the ``files`` and ``bytes`` set aside in ``sessions/.trash``; and the ``staging`` files (``staging_bytes``) killed heats left in the shards. A read."""
         ...
 
     def purge_session_files(self, *, dry_run: bool = False) -> list[dict[str, Any]]:
-        """Go through every file set aside in ``sessions/.trash`` and delete those that hold no message, or whose every message the store or the session's live file holds: the one place a session file that holds messages is deleted, run by a person (``hermes sessions purge``). One entry per file: ``path``, ``bytes``, ``why`` it is there, ``deleted`` (with ``dry_run``: would be) and why it was ``kept``."""
+        """Go through every file set aside in ``sessions/.trash`` and delete those that hold no message, or that read whole and whose every message the store or the session's live file holds: the one place a session file that holds messages is deleted, run by a person (``hermes sessions purge``, under the home's maintenance reservation). Each file is compared and unlinked inside one write transaction of the store, so no heat or fold changes what the store holds in between. A file with a WAL or journal that holds bytes (beside it, or left in its shard without it) is kept, at 0 bytes too. One entry per file: ``path``, ``bytes``, ``why`` it is there, ``deleted`` (with ``dry_run``: would be; no write lock is taken) and why it was ``kept``. A file under a name the store does not give is not opened."""
+        ...
+
+    def session_files_in_the_way(self) -> list[str]:
+        """Why the store file is not the whole home, one line each; empty on a home that never had a session file. The sessions the store names in a file of their own, then each file that is not shown to be a copy of what the store holds (the test ``purge_session_files`` deletes on): among the files at a session's place that no registry row names, the staging files of heats and the files set aside in ``sessions/.trash``. A store file that is absent or unreadable names no session and shows no file to be a copy. A backup, a snapshot, an import and a restore of the store file do not handle session files: each asks this before it touches anything and refuses on any line (``persistence_assembly.session_files_in_the_way``). A read."""
         ...
 
     def remove_session_files(self, session_ids: Iterable[str]) -> int:

@@ -43,6 +43,7 @@ __all__ = [
     "production_state_roots",
     "profile_scope",
     "session_file_settings",
+    "session_files_in_the_way",
     "state_guard_bypass",
     "storage_health",
     "store_exists",
@@ -434,6 +435,16 @@ def open_profile_repair(scope: ProfileScope, *, read_only: bool) -> ProfileRepai
     has no physical admin capability."""
     return _admin_door(_provider_for_home(scope.profile_dir), {scope.hermes_home_key: _state_db(scope)}, read_only,
                        lambda backend: backend.open_profile_repair(scope, read_only=read_only))
+
+
+def session_files_in_the_way(home: Path) -> list[str]:
+    """Why ``state.db`` is not the whole of the profile home ``home``, one line each
+    (``ProfileRepairAdmin.session_files_in_the_way``); empty on a home that never had a session file. Reads no
+    configuration: a session file is SQLite's whatever provider the home names now, and a home whose provider was
+    set back with sessions still in files has them all the same."""
+    scope = profile_scope(home=home)
+    return _admin_door("sqlite", {scope.hermes_home_key: _state_db(scope)}, True,
+                       lambda backend: backend.open_profile_repair(scope, read_only=True)).session_files_in_the_way()
 
 
 def store_home_key(store: Any) -> Optional[str]:
