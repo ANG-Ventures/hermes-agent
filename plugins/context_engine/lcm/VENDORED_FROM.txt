@@ -117,6 +117,8 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     `_rows_the_text_matcher_reads`; `_store_id_map_by_host_uid` in front of the text map; `_emit_row`, called where
     engine.py `_assemble_context` and `_sanitize_tool_pairs` write a row of their own. A refresh that drops it leaves
     old sessions on text for ever; canary tests/context_engine/test_lcm_host_uid_bind.py fails.
+    Its cost (t_378b8346, 2026-12-29): user rows are looked up by reconcile.py `_user_row_lookup_key` (the whole text, not
+    the first paragraph), and a resume waits `_BIND_BUSY_MS` for the write lock, not the connection's 30 s.
     Origin (t_5204e295, 2026-12-28): compaction.py `CompactionMixin._emit_row` runs before reconcile.py's and puts the
     host's `origin` on a user row the engine writes: `summary`, or `context_note` for a kept objective or a note. A
     refresh that drops it leaves those rows without one; canary tests/agent/test_origin_producers.py fails.

@@ -25,7 +25,7 @@ from itertools import accumulate, islice, pairwise
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, TypeGuard, Unpack, cast
 
 from .config import REPLAY_IDENTITY_MODES as MODES
-from .sqlite_util import GuardedConnection, StoreClosed
+from .sqlite_util import GuardedConnection, StoreClosed, _temporary_sqlite_busy_timeout
 from .store import MessageStore
 
 if TYPE_CHECKING:
@@ -44,6 +44,8 @@ _MERGE_WINDOW = 5_000  # newest rows of a session searched for merged ids: every
 _MAX_REPORTED = 50_000
 _BIND_ROWS = 20_000  # a session with more rows no summary has replaced is not bound and stays on text: each of them has
 #                      to be read and compared (about 40 us), or a second copy of a text would go unseen
+_BIND_BUSY_MS = 250  # how long the binding of a resume waits for another process's write. The first message waits with it,
+#                      and a binding that gave up costs nothing: the next resume tries again
 
 _reported: set[tuple[str, ...]] = set()
 _reported_lock = threading.Lock()
@@ -283,19 +285,21 @@ def _chain(store: MessageStore, session_id: str, seen: Seen | None = None) -> li
 
 
 @contextlib.contextmanager
-def _own_transaction(store: MessageStore) -> Iterator[GuardedConnection]:
+def _own_transaction(store: MessageStore, busy_ms: int | None = None) -> Iterator[GuardedConnection]:
     """For a write that commits. The connection's lock keeps another thread's transaction (``/lcm doctor clean apply``
     takes no store lock) from starting halfway, and one that is already open is left alone: this commit would make it
-    permanent. A write that fails halfway is rolled back, or it would keep the file locked for every writer."""
+    permanent. A write that fails halfway is rolled back, or it would keep the file locked for every writer.
+    ``busy_ms``: wait only this long for another process's write, not the connection's own 30 s."""
     conn = cast(GuardedConnection, _connection(store))
     with store._write_lock, conn._guard_lock:
         if conn.in_transaction:
             raise sqlite3.OperationalError("another transaction is open on this connection")
-        try:
-            yield conn
-        finally:
-            if conn.in_transaction:
-                conn.rollback()
+        with contextlib.nullcontext() if busy_ms is None else _temporary_sqlite_busy_timeout([_connection(store)], busy_ms):
+            try:
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
 
 
 def extend_chain(store: MessageStore, parent: str, child: str) -> None:
@@ -343,7 +347,8 @@ def _unproven_key(session_id: str) -> str:
     return f"host_uid_unproven:{session_id}"
 
 
-def bind(store: MessageStore, session_id: str, pairs: Iterable[tuple[int, Unpack[tuple[str, ...]]]]) -> int:
+def bind(store: MessageStore, session_id: str, pairs: Iterable[tuple[int, Unpack[tuple[str, ...]]]],
+         busy_ms: int | None = None) -> int:
     """Give rows stored before the ids theirs: ``(store_id, uid, *ids merged into it)`` each. Fills NULL only, and
     never puts an id on a second row of the session. The rows are listed under ``host_uid_bound:<session>`` in ``metadata``, in the same
     transaction, so the change can be undone:
@@ -353,7 +358,7 @@ def bind(store: MessageStore, session_id: str, pairs: Iterable[tuple[int, Unpack
         DELETE FROM metadata WHERE key LIKE 'host_uid_bound:%' OR key LIKE 'host_uid_unproven:%';
     """
     key = f"host_uid_bound:{session_id}"
-    with _own_transaction(store) as conn:
+    with _own_transaction(store, busy_ms) as conn:
         bound = [store_id for store_id, uid, *merged in pairs if conn.execute(
             "UPDATE messages SET host_uid = ?, host_absorbed_uids = ? WHERE store_id = ? AND session_id = ? "
             "AND host_uid IS NULL AND host_absorbed_uids IS NULL "
@@ -553,7 +558,7 @@ class HostUidMixin:
                 if first_time(self._store, "too long to bind", self._session_id):
                     logger.info("LCM did not bind stored rows, too many: session=%s rows=%d", self._session_id, rows_after)
                 return
-            self._write_binding(live, self._proven_rows(live, compared, text_start))
+            self._write_binding(live, self._proven_rows(live, compared, text_start), _BIND_BUSY_MS)
 
     def _count_rows_after_frontier(self: LCMEngine) -> int:
         rows, = _connection(self._store).execute(
@@ -592,31 +597,35 @@ class HostUidMixin:
         with self._replay_identity_memo_scope():
             host_texts = [strip(self._message_replay_identity(compared[idx])) for idx in rows]
             stored_texts = [strip(self._message_replay_identity(row, stored_row=True)) for row in stored]
+        host_stamps, stored_stamps = ([self._user_row_stamp(text[1]) if text[0] == "user" else "" for text in texts]
+                                      for texts in (host_texts, stored_texts))
 
         def alike(at: int, pos: int) -> bool:
             own, owned_by = uids.get(rows[at]), owner.get(stored[pos]["store_id"])
             if own and own[0] != owned_by and (owned_by or own[0] in found):
                 return False  # one of the two has an id, and not the other's
             host, text = host_texts[at], stored_texts[pos]
-            return host == text or (
-                host[0] == text[0] == "user" and self._user_row_rerenders_stored(host[1], text[1])
-                and not self._user_row_stamps_differ(host[1], text[1])
-            )
+            if host == text or not host[0] == text[0] == "user":
+                return host == text
+            sent, saved = host_stamps[at], stored_stamps[pos]  # first ``_user_row_stamps_differ``: it is cheap here
+            return not (sent and saved and sent != saved) and self._user_row_rerenders_stored(host[1], text[1])
 
-        def key(text: tuple[Any, ...]) -> Hashable:  # a re-rendered user row keeps its first paragraph
-            return self._user_row_rerender_key(text[1]).partition("\n\n")[0] if text[0] == "user" else text
+        def key(text: tuple[Any, ...]) -> Hashable:
+            # The whole text: thousands of rows can share their first paragraph, as every typed /skill command does.
+            return self._user_row_lookup_key(text[1]) if text[0] == "user" else text
 
         fixed = {at: kept[idx] for at, idx in enumerate(rows) if idx in kept}
         pairs = proven_pairs([*map(key, host_texts)], [*map(key, stored_texts)], fixed, alike)
         return [(stored[pos]["store_id"], live.wanted[rows[at]]) for at, pos in sorted(pairs.items())
                 if rows[at] in live.wanted]
 
-    def _write_binding(self: LCMEngine, live: LiveRows, pairs: list[tuple[int, tuple[str, ...]]]) -> int:
+    def _write_binding(self: LCMEngine, live: LiveRows, pairs: list[tuple[int, tuple[str, ...]]],
+                       busy_ms: int | None = None) -> int:
         """Bind ``pairs`` and list the wanted ids that no stored row has now."""
-        bound = bind(self._store, self._session_id, [(store_id, *own) for store_id, own in pairs])
+        bound = bind(self._store, self._session_id, [(store_id, *own) for store_id, own in pairs], busy_ms)
         wanted = {own[0] for own in live.wanted.values()}
         if unproven := sorted(wanted.difference(stored_ids(self._store, self._session_id).values())):
-            with _own_transaction(self._store):
+            with _own_transaction(self._store, busy_ms):
                 self._store.write_metadata_json([_unproven_key(self._session_id)], json.dumps(unproven))
         logger.info("LCM bound stored rows to host ids: session=%s bound=%d unproven=%d",
                     self._session_id, bound, len(wanted) - bound)
