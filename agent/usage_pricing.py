@@ -3433,7 +3433,6 @@ def _pricing_entry_from_metadata(
     )
 
 
-
 def _trusted_models_dev_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     """models.dev list price for a direct first-party route (see ``_MODELS_DEV_DIRECT_HOSTS``)."""
     domain = _MODELS_DEV_DIRECT_HOSTS.get(route.provider)
@@ -3522,10 +3521,11 @@ def _vendor_named_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
 
     prefix, _, bare = route.model.partition("/")
     local = route.provider in {"custom", "local"} or base_url_hostname(route.base_url) in ("", "localhost", "127.0.0.1")
-    if route.billing_mode != "unknown" or local or not bare or "/" in bare or detect_vendor(bare) != prefix.lower():
+    vendor = "xai" if (slug := detect_vendor(bare)) == "x-ai" else slug  # as the snapshot is keyed
+    if route.billing_mode != "unknown" or local or not vendor or "/" in bare or prefix.lower() not in {slug, vendor}:
         return None
-    bare_route = replace(route, model=bare)
-    return _registry_pricing_entry(bare_route) or _lookup_official_docs_pricing(bare_route)
+    route = replace(route, provider=vendor, model=_normalize_kimi_membership_model(bare) if vendor == "moonshotai" else bare)
+    return _registry_pricing_entry(route) or _lookup_official_docs_pricing(route)
 
 
 def get_pricing_entry(

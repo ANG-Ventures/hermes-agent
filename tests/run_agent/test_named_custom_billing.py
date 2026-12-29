@@ -5,6 +5,7 @@ does: config.yaml -> ``resolve_runtime_provider`` -> ``AIAgent`` -> ``run_conver
 Blackbox hook and store. The billing name is never passed in (t_494e219f, Prism b9610d28b2ae).
 """
 import json
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -162,6 +163,32 @@ def test_only_the_vendors_own_prefix_on_a_remote_named_entry_takes_its_rate(home
     from agent.usage_pricing import get_pricing_entry
 
     assert (get_pricing_entry(model, provider, url) is not None) is priced
+
+
+# Snapshot keys that are a host's own tariff, not the model vendor's; every other key is a vendor.
+RESELLERS = {"bedrock", "fireworks", "minimax-cn", "openrouter", "refuseless"}
+
+
+def test_every_vendor_in_the_bundled_snapshot_prices_its_own_ids_on_a_named_entry(home):
+    from agent.usage_pricing import _OFFICIAL_DOCS_PRICING, get_pricing_entry
+    from hermes_cli.model_normalize import detect_vendor
+
+    wrong = []
+    for (key, model), row in _OFFICIAL_DOCS_PRICING.items():
+        if key in RESELLERS:
+            continue
+        at = datetime(2026, 1, 1, tzinfo=UTC)  # before any announced rate change: the row itself
+        for prefix in {key, detect_vendor(model)}:
+            if get_pricing_entry(f"{prefix}/{model}", "team-box", "https://relay.example/v1", at=at) != row:
+                wrong.append(f"{prefix}/{model}")
+    assert wrong == []
+
+
+def test_a_deepseek_id_on_a_named_entry_takes_deepseeks_rate(home):
+    from agent.usage_pricing import get_pricing_entry
+
+    entry = get_pricing_entry("deepseek/deepseek-v4-pro", "team-box", "https://relay.example/v1")
+    assert entry and (float(entry.input_cost_per_million), float(entry.output_cost_per_million)) == (0.66, 1.98)
 
 
 def test_a_reprice_leaves_a_turn_its_localhost_entry_could_not_price(home):

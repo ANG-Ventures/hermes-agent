@@ -945,8 +945,12 @@ def test_roundtrip_script_dead_pid_writes_no_breadcrumb(tmp_path, monkeypatch):
 
     runner, _adapter = _runner(tmp_path, monkeypatch)
     sk = _entry(runner, "rtdead").session_key
-    # a pid that is almost certainly dead
-    state = {"pid": 2, "boot_id": "2:1.0", "gateway_state": "running"}
+    # PID 2 is live in the Linux test sandbox. Reap a real child instead.
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+        assert child.wait(timeout=10) == 0
+    with pytest.raises(ProcessLookupError):
+        _os.kill(child.pid, 0)
+    state = {"pid": child.pid, "boot_id": f"{child.pid}:1.0", "gateway_state": "running"}
     (tmp_path / "gateway_state.json").write_text(json.dumps(state), encoding="utf-8")
 
     env = dict(_os.environ)
@@ -1102,7 +1106,9 @@ def test_startup_restore_drain_timeout_bridged_and_read(monkeypatch):
         _startup_restore_drain_timeout_secs as _drain,
         _STARTUP_RESTORE_DRAIN_TIMEOUT_SECS_DEFAULT as _DEFAULT,
     )
-    monkeypatch.delenv("HERMES_STARTUP_RESTORE_DRAIN_TIMEOUT", raising=False)
+    # Register the original value even when absent: the bridge writes directly to os.environ.
+    monkeypatch.setenv("HERMES_STARTUP_RESTORE_DRAIN_TIMEOUT", "")
+    monkeypatch.delenv("HERMES_STARTUP_RESTORE_DRAIN_TIMEOUT")
     # default when unset
     assert _drain() == float(_DEFAULT)
     # config value bridged and read back
