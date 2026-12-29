@@ -93,6 +93,8 @@ CLAIM_THREADS, CLAIMS_AFTER_SYNC = 4, 40   # 40: about the ready cards of the bo
 CLAIM_SECONDS, SYNC_SECONDS = 10.0, 60.0   # the most one claim, and one sync beside the claims, may take
 AFTER_SYNC = f"{CLAIMS_AFTER_SYNC} claims or more came after their card's sync"
 CONFIRMED_ALL = "every sync confirmed the checkpoint while the board was written"
+KNOWN_OUTCOME, NO_CHECKPOINT = "no send of unknown outcome", "no claim wrote the checkpoint"
+WAITED = f"no claim waited over {CLAIM_SECONDS:.0f} s"
 NOT_PENDING = "no ready card refused linear_pending after its sync"
 SYNTHETIC = """kanban:
   backend: {boards: {default: linear}}
@@ -370,21 +372,22 @@ class Claims:
 
 def claim_checks(claims: dict, finished: bool = True) -> dict:
     """The verdicts on :meth:`Claims.report`. Nothing measured is no pass. A board that is not ``finished`` may have left
-    too few cards with nothing to send: that alone is no fault."""
+    too few cards with nothing to send, or none ready: that alone is no fault, and what was not measured has no verdict."""
     checks = {
-        f"no claim waited over {CLAIM_SECONDS:.0f} s": (
+        WAITED: (
             claims["tried"] > 0 and not claims["failed"] and claims["wait_max"] <= CLAIM_SECONDS),
         f"no sync ran over {SYNC_SECONDS:.0f} s while claims ran": (
             bool(claims["sync_seconds"]) and max(claims["sync_seconds"]) <= SYNC_SECONDS),
         NOT_PENDING: claims["after_its_sync"] > 0 and not claims["pending_after_its_sync"],
-        "no claim wrote the checkpoint": claims["tried"] > 0 and not claims["checkpoints"],
+        NO_CHECKPOINT: claims["tried"] > 0 and not claims["checkpoints"],
         # the syncs may run out first: a small board syncs fast
         AFTER_SYNC: claims["after_its_sync"] >= CLAIMS_AFTER_SYNC}
-    if not finished:
-        del checks[AFTER_SYNC]
-        if not claims["after_its_sync"]:
-            del checks[NOT_PENDING]
-    return checks
+    if finished:
+        return checks
+    idle = not (claims["tried"] or claims["failed"] or claims["checkpoints"])   # no card was ready
+    unmeasured = {AFTER_SYNC} | ({NOT_PENDING} if not claims["after_its_sync"] else set()) | (
+        {WAITED, NO_CHECKPOINT} if idle else set())
+    return {name: ok for name, ok in checks.items() if name not in unmeasured}
 
 
 def make_synthetic(home: Path, comments: int, launched: list, cards: int = 120) -> None:
@@ -791,7 +794,7 @@ def not_finished(board: str, settings: dict, report: dict, probe: Probe, writers
     """The report of a board whose last sync still paused for the quota: what waits to be sent, and the verdicts on what was
     measured on the way. Its records are not compared: they differ because they were not sent."""
     from hermes_cli import kanban_db_connect as kbc
-    report["checks"] = {}
+    report["checks"] = {KNOWN_OUTCOME: not report["syncs"][-1]["uncertain"]}
     if writers:
         writers.stop()
         report["writers"] = writers.report(report["syncs"])
@@ -826,7 +829,8 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
             "requests": len(fake.http) - requests, "confirmed": "checkpoint: confirmed" in out, "paced": paced,
             "ended_by_claim": claims is not None and "checkpoint: pending: a send " in out,
             "quota_paused": quota,
-            "uncertain": sorted(re.findall(r"^pending (\S+): send_uncertain", out, re.M))})
+            # a request the pacer held back was not sent: that outcome is known
+            "uncertain": sorted(re.findall(r"^pending (\S+): send_uncertain(?!: QuotaPaced)", out, re.M))})
         with kbc.connect_closing(board=board) as conn:
             enrolled = lo._owner_row(conn) is not None
             pending = unsent(conn, settings, probe) if enrolled else {}
@@ -894,7 +898,7 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
         "readback exact": not differ and not conflicts and not report["still_moving"],
         f"cold rebuild {whole}": (report["cold"]["completeness"] == whole and report["cold"]["staged"]
                                        == included - len(not_rebuilt(pending, remote, witness))),
-        "no send of unknown outcome": not report["syncs"][-1]["uncertain"],
+        KNOWN_OUTCOME: not report["syncs"][-1]["uncertain"],
         "every refused text named by the rebuild": (
             report["cold"]["named"] == report["refused"] and report["cold"]["behind"]
             == {card: [len(waits["comment"]), len(waits["link"])] for card, waits in behind.items()}),

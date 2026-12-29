@@ -262,7 +262,7 @@ def test_a_paused_poll_with_nothing_to_send_is_no_end(home, hourly, drained):
     (board,) = report["boards"]
     paused = [s["quota_paused"] for s in board["syncs"]]
     assert paused[0] and paused[-1] != drained and len(paused) <= _script().MAX_SYNCS, done.stdout + done.stderr
-    assert board["checks"] == {} if not drained else board["checks"]["readback exact"], done.stdout
+    assert board["checks"]["readback exact"] if drained else board["checks"] == {"no send of unknown outcome": True}, done.stdout
     assert done.returncode == (1 if drained else 3) and report["provider"]["over_quota"] == 0, done.stdout
 
 
@@ -372,6 +372,31 @@ def test_what_was_measured_still_fails_a_board_that_is_not_finished(home):
     assert failing(("t_01", False, 0.2, "linear_quota_paced", False)) == [] == failing(FINE[0])
     assert failing(("t_01", False, 10.1, "", False)) == ["no claim waited over 10 s"]
     assert failing(("t_01", True, 0.2, "linear_pending", False)) == [script.NOT_PENDING]
+    assert failing() == []   # no card was ready
+    assert not script.claim_checks(claims.report(1), finished=False)[script.NO_CHECKPOINT]
+    claims.failed = "OperationalError"
+    assert failing() == [script.WAITED, script.NO_CHECKPOINT]
+
+
+@pytest.mark.parametrize("error, known", [("LinearError", False), ("QuotaPaced", True)])
+def test_a_send_of_unknown_outcome_fails_a_board_that_is_not_finished(home, monkeypatch, error, known):
+    """In the last sync, beside a quota pause. What the pacer held back was not sent, so nothing is unknown of it."""
+    script, fake, build = _script(), MeteredLinear(), lt.build
+    real, more = script.verb, f"pending t_01: send_uncertain: {error}\nquota: 1 card(s) wait for a later run\n"
+
+    def verb(*argv):
+        rc, out, err = real(*argv)
+        return rc, out + more, err
+
+    with contextlib.closing(kb.connect()) as conn:
+        kb.create_task(conn, title=f"{MARK} card")
+    fake.org, probe = "space-one", script.Probe()
+    monkeypatch.setattr(lt, "build", lambda e, **_kw: build(e, post=fake.post, token_source=script.Login()))
+    monkeypatch.setattr(script, "verb", verb)
+    monkeypatch.setattr(script, "MAX_SYNCS", 1)
+    settings = script.boards_of(home, ["default"], [])["default"]
+    report = script.rehearse("default", settings, fake, probe, home, home.parent)
+    assert "not_finished" in report and report["checks"] == {script.KNOWN_OUTCOME: known}
 
 
 def test_the_waits_of_claims_refused_for_unsent_changes(home):
