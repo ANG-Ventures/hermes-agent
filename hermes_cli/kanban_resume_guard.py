@@ -16,8 +16,9 @@ a resumed session WRITE-CAPABLE asks this guard before loading history:
 Detection is persisted provenance (``sessions.is_kanban_owned``, or a store client's
 ``is_kanban_owned_session``: the session row's ``kanban`` source, checked across the compression
 lineage a resume would materialize) plus
-the execution record for the exemption: a process that itself runs under a card is a
-dispatcher-owned run — the one legitimate supervised continuation — and may proceed.
+the execution record for the exemption: a process that owns its card is a dispatcher-owned
+run — the one legitimate supervised continuation — and may proceed. One that only runs under a
+card (it inherited the variables, or was started by hand with them) is not.
 """
 
 import logging
@@ -28,10 +29,10 @@ logger = logging.getLogger(__name__)
 
 
 def _dispatcher_owned_run() -> bool:
-    """This process runs under a card the dispatcher granted. That is the grant boundary: only a
+    """This process owns the card the dispatcher granted. That is the grant boundary: only a
     run the dispatcher owns — task, run id, claim, heartbeat — may continue a worker
     transcript, so it is exempt from the guard."""
-    return execution.current().task_id is not None
+    return execution.current().owns_card
 
 
 def kanban_resume_refusal(db, session_id: str, *, persistence=None):

@@ -5,12 +5,14 @@ CLI resume surfaces it protects: startup `--resume` (`_preload_resumed_session`)
 `/resume`. The gateway surface is covered in `tests/tui_gateway/test_kanban_resume_guard.py`.
 """
 
+import os
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from agent.delegation_context import KANBAN_OWNER_PID_ENV
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import storage_handle
@@ -70,11 +72,13 @@ def _refusal(db, sid):
     return kanban_resume_refusal(db, sid)
 
 
-def test_guard_exempts_dispatcher_owned_run(tmp_path, monkeypatch):
-    """A process holding HERMES_KANBAN_TASK is a dispatcher-owned run — the supervised
-    continuation — and may resume (env beats no other signal)."""
+def test_guard_exempts_only_the_run_that_owns_its_card(tmp_path, monkeypatch):
+    """The dispatcher's stamped worker is the supervised continuation and may resume. A process that
+    only carries HERMES_KANBAN_TASK is one more writer the board cannot see."""
     db = _db(tmp_path, source="kanban", session_id="worker-1")
     monkeypatch.setenv("HERMES_KANBAN_TASK", "task-42")
+    assert "Kanban" in _refusal(db, "worker-1")
+    monkeypatch.setenv(KANBAN_OWNER_PID_ENV, str(os.getpid()))
     assert _refusal(db, "worker-1") is None
 
 
