@@ -537,11 +537,12 @@ def _open_unchanged(path: Path) -> sqlite3.Connection:
 
 
 @contextlib.contextmanager
-def reading(cron_dir: Path, *, settle: bool = False,
-            file_gen: Optional[str] = None) -> Iterator[Optional[sqlite3.Connection]]:
+def reading(cron_dir: Path, *, settle: bool = False, file_gen: Optional[str] = None,
+            drop_unreadable: bool = False) -> Iterator[Optional[sqlite3.Connection]]:
     """``connect`` for a decision that may be a refusal: the database is not created, migrated or recovered.
     ``None`` when there is none. An older schema is brought up in an in-memory copy, and so, with *settle*, is
-    every committed generation (published, or *file_gen*, the one jobs.json names) applied."""
+    every committed generation (published, or *file_gen*, the one jobs.json names) applied; *drop_unreadable*:
+    without the staged entries nobody can read (``drop_unreadable_pending``, in that copy only)."""
     path = db_path(cron_dir)
     if not path.exists():
         yield None
@@ -555,6 +556,8 @@ def reading(cron_dir: Path, *, settle: bool = False,
             conn.backup(copied)
             _bring_up_schema(copied)
             if settle:
+                if drop_unreadable:
+                    drop_unreadable_pending(copied, path)
                 for gen in dict.fromkeys([*published_gens(copied), *([file_gen] if file_gen else [])]):
                     apply_pending(copied, gen)
             yield copied
@@ -769,6 +772,7 @@ def merge3(ours: Dict[str, Any], current: Dict[str, Any],
 
 _NO_ROW = "null"  # pending_runtime.base for a job that had no row at stage time
 _RECORDS_ENTRY = ""  # pending_runtime.job_id of a generation's record changes (no job has this id)
+_PLAN_KEYS = {"actor", "retire", "supersede", "local", "clear"}  # what ``plan_replacement`` returns
 
 
 def _resolve_pending(staged: Dict[str, Any], base_text: Optional[str],
@@ -816,20 +820,27 @@ def pending_gens(conn: sqlite3.Connection) -> List[str]:
 
 
 def _unreadable_pending(conn: sqlite3.Connection) -> List[tuple]:
-    """``(gen, job_id)`` of every staged entry whose row, or the row it was computed from, is not readable JSON:
-    applying its generation raises. A database without the table (or its later columns) has none to name."""
+    """``(gen, job_id)`` of every staged entry with a text that ``apply_pending`` reads and nobody can: the row, and
+    for a row that is not a deletion the one it was computed from. A database without the table (or its later
+    columns) has none to name."""
     bad = []
     cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
     if not cols:
         return bad
     base_col = "base" if "base" in cols else "NULL"
-    for gen, job_id, fields, base in conn.execute(f"SELECT gen, job_id, fields, {base_col} FROM pending_runtime"):
+    # As blobs: sqlite3 refuses to return a text that is not UTF-8, which would hide every other entry too.
+    for gen, job_id, fields, base in conn.execute(
+            f"SELECT gen, job_id, CAST(fields AS BLOB), CAST({base_col} AS BLOB) FROM pending_runtime"):
+        if fields is None and job_id != _RECORDS_ENTRY:
+            continue
         try:
-            if fields is not None:
-                _json_object(fields, "a staged row")
-            if base is not None:
-                json.loads(base)
-        except (TypeError, ValueError):
+            staged = _json_object((fields or b"").decode(), "a staged row")
+            if job_id == _RECORDS_ENTRY:
+                if not ("restored" in staged or staged.get("json_restore") or _PLAN_KEYS <= staged.keys()):
+                    raise ValueError("not a plan_replacement")
+            elif base is not None:
+                json.loads(base.decode())
+        except (ValueError, RecursionError):
             bad.append((gen, job_id))
     return bad
 
@@ -1535,8 +1546,9 @@ def fold_records(conn: sqlite3.Connection, ids: Iterable[str], records: Records)
 
 
 def retirement_rows(db_file: Path, file_gen: Optional[str]) -> Dict[str, List[tuple]]:
-    """Include the live file's committed replacement, replayed only in memory (not into rollback)."""
-    with reading(db_file.parent, settle=True, file_gen=file_gen) as conn:
+    """Include the live file's committed replacement, replayed only in memory (not into rollback). For a restore or
+    removal: a staged entry nobody can read is left out, by name, and stays in the file."""
+    with reading(db_file.parent, settle=True, file_gen=file_gen, drop_unreadable=True) as conn:
         if conn is None:
             raise sqlite3.OperationalError("missing cron database")
         return {"job_retired": conn.execute("SELECT * FROM job_retired").fetchall(),

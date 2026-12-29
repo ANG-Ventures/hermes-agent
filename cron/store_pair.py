@@ -404,13 +404,10 @@ def _salvage(db_file: Path, file_gen: Optional[str], dest: Path) -> None:
 
 
 def _set_aside(cj, db_file: Path, rollback: Path) -> bool:
-    """Copy the live database to *rollback*, once no other process keeps it locked and without the staged rows nobody
-    can read. True when it is damaged: *rollback* is then a new database that holds
+    """Copy the live database to *rollback*, once no other process keeps it locked. True when it is damaged:
+    *rollback* is then a new database that holds
     what could still be read (``_salvage``), to go on from instead of the live one."""
     _refuse_held_db(db_file)
-    if _rs.has_unreadable_pending(db_file) and not _damaged(db_file):
-        with cj._runtime_txn() as conn:
-            _rs.drop_unreadable_pending(conn, db_file)
     copied = _copy_db(db_file, rollback)
     if not _damaged(rollback if copied else db_file):
         if not copied:
@@ -436,7 +433,7 @@ def _stage_restore(cj, live: Path, db_src: Path, rollback: Path, data):
     """``(database, generation)`` to restore: the database shows the rows and records in *live* until jobs.json
     names the generation, which commits *db_src*'s. A kill before that rename leaves the old store, one after it
     the restored one (the next load applies the generation)."""
-    kept = _rs.retirement_rows(rollback, cj._file_runtime_gen()) if rollback.exists() else {}
+    kept = _rs.retirement_rows(live / DB_NAME, cj._file_runtime_gen()) if rollback.exists() else {}
     stage = rollback.parent / "incoming"
     stage.mkdir()
     if not _copy_db(db_src, stage / DB_NAME):
@@ -561,6 +558,9 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                         if not _restore_db(rollback, db_file):
                             raise PairRefused(f"could not replace the damaged {db_file}; nothing restored")
                         swapped = True
+                    if had_db and _rs.has_unreadable_pending(db_file):
+                        with cj._runtime_txn() as conn:  # after the copy: a failure below puts the entry back
+                            _rs.drop_unreadable_pending(conn, db_file)
                     if replaces_rows and not has_db:
                         # Don't let the new generation displace a retirement the old file committed.
                         cj._recover_pending_now()
@@ -671,9 +671,6 @@ def remove(home: Path) -> None:
                 with contextlib.closing(sqlite3.connect(
                         f"{(live / DB_NAME).resolve().as_uri()}?mode=rw", uri=True, timeout=1)) as check:
                     check.execute("BEGIN IMMEDIATE")
-                    if _rs.drop_unreadable_pending(check, live / DB_NAME):
-                        check.commit()
-                        check.execute("BEGIN IMMEDIATE")
                     kept = _rs.retirement_rows(live / DB_NAME, cj._file_runtime_gen())
             except sqlite3.Error as exc:
                 try:

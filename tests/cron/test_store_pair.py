@@ -1414,12 +1414,27 @@ def test_a_restore_refuses_a_database_another_process_keeps_locked(home, tmp_pat
 
 def _stage(db, entries, gen="torn", published=1.0):
     with contextlib.closing(sqlite3.connect(db)) as con:
-        con.executemany("INSERT INTO pending_runtime(gen, job_id, fields, staged_at, published_at) VALUES (?,?,?,1.0,?)",
+        con.executemany("INSERT INTO pending_runtime(gen, job_id, fields, staged_at, published_at)"
+                        " VALUES (?,?,CAST(? AS TEXT),1.0,?)",
                         [(gen, jid, text, published) for jid, text in entries.items()])
         con.commit()
 
 
-@pytest.mark.parametrize("text", ["{bad", "[1]"])
+def test_a_lock_refusal_does_not_need_the_name_of_the_holder(home, tmp_path, monkeypatch):
+    from cron import jobs as cj
+    from cron import runtime_state as rs
+    from cron import store_pair
+
+    monkeypatch.setattr(rs, "BUSY_TIMEOUT_S", 0.2)
+    _job(cj, "a", 1)
+    store_pair.capture(home, tmp_path / "snap")
+    (home / "config.yaml").write_text("persistence:\n  provider: nope\n")
+    with _held_by_another_process(home / "cron/runtime_state.db", "wal", "BEGIN IMMEDIATE"):
+        with pytest.raises(store_pair.PairRefused, match="could not be named"):
+            store_pair.restore(tmp_path / "snap", home)
+
+
+@pytest.mark.parametrize("text", ["{bad", "[1]", b"\xff", '{"a":' * 200_000], ids=["bad", "list", "not_utf8", "deep"])
 @pytest.mark.parametrize("leg", ["restore", "json_only", "db_failed", "backup_too", "paused_import", "remove"])
 def test_an_unreadable_staged_row_is_dropped_alone(home, tmp_path, monkeypatch, caplog, leg, text):
     from cron import jobs as cj
@@ -1451,8 +1466,67 @@ def test_an_unreadable_staged_row_is_dropped_alone(home, tmp_path, monkeypatch, 
     assert {j["name"]: j["repeat"]["completed"] for j in cj.load_jobs()} == want.get(leg, {"torn": 1, "good": 7})
 
 
+def _pending(db):
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        return sorted(con.execute("SELECT gen, job_id, fields, published_at FROM pending_runtime"))
+
+
+@pytest.mark.parametrize("fails", ["copy", "publish"])
+@pytest.mark.parametrize("leg", ["restore", "json_only", "db_failed", "remove"])
+def test_a_refused_restore_keeps_the_unreadable_staged_entry(home, tmp_path, monkeypatch, leg, fails):
+    """The entry is what makes a load refuse the store: a pause or a removal can be behind it."""
+    from cron import jobs as cj
+    from cron import store_pair
+
+    jid = _job(cj, "a", 1)
+    db, jobs, snap = home / "cron/runtime_state.db", home / "cron/jobs.json", tmp_path / "snap"
+    store_pair.capture(home, snap)
+    if leg != "restore":
+        (snap / "runtime_state.db").unlink()
+    _stage(db, {"": "{bad", jid: json.dumps(_rows(home / "cron")[jid])})
+    with contextlib.closing(sqlite3.connect(db)) as con:  # what makes a removal go through a restore
+        con.execute("INSERT INTO job_retired(job_id, actor, at, reason) VALUES ('gone', 'ace', '2026-12-29', 'w')")
+        con.commit()
+    jobs.write_text(json.dumps({**json.loads(jobs.read_text()), "runtime_gen": "torn"}))
+    before = _pending(db), jobs.read_bytes()
+
+    def refuse(*_a):
+        raise PermissionError("read-only")
+
+    with monkeypatch.context() as m:
+        if fails == "copy":
+            m.setattr(store_pair, "_copy_db", lambda *_a: False)
+        else:
+            m.setattr(store_pair, "_publish_jobs", refuse)
+        with pytest.raises((store_pair.PairRefused, PermissionError)):
+            store_pair.remove(home) if leg == "remove" else store_pair.restore(snap, home, db_failed=leg == "db_failed")
+    assert (_pending(db), jobs.read_bytes()) == before
+
+
+def test_an_unreadable_base_nobody_reads_does_not_drop_its_entry(home, tmp_path, caplog):
+    """Only a staged row is merged with its base; a retirement and a deletion are not."""
+    from cron import jobs as cj
+    from cron import store_pair
+
+    kept, gone, deleted = _job(cj, "kept", 1), _job(cj, "gone", 1), _job(cj, "deleted", 1)
+    db, jobs = home / "cron/runtime_state.db", home / "cron/jobs.json"
+    store_pair.capture(home, tmp_path / "snap")
+    plan = {"actor": "ace", "retire": {gone: cj.get_job(gone)}, "supersede": [], "local": {}, "clear": []}
+    _stage(db, {"": json.dumps(plan), deleted: None})
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        con.execute("UPDATE pending_runtime SET base='{bad'")
+        con.commit()
+    jobs.write_text(json.dumps({**json.loads(jobs.read_text()), "runtime_gen": "torn"}))
+    store_pair.restore(tmp_path / "snap", home)
+    assert "dropped the unreadable" not in caplog.text
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        assert con.execute("SELECT job_id FROM job_retired").fetchall() == [(gone,)]
+    assert kept in _rows(home / "cron")
+
+
+@pytest.mark.parametrize("text", ["{bad", "{}", None])
 @pytest.mark.parametrize("named", [True, False])
-def test_dropping_unreadable_record_changes_commits_nothing_new(home, tmp_path, caplog, named):
+def test_dropping_unreadable_record_changes_commits_nothing_new(home, tmp_path, caplog, named, text):
     """The commit marker of a save with record changes does not count, only the jobs.json that names it."""
     from cron import jobs as cj
     from cron import store_pair
@@ -1460,7 +1534,7 @@ def test_dropping_unreadable_record_changes_commits_nothing_new(home, tmp_path, 
     jid = _job(cj, "a", 1)
     store_pair.capture_definitions(home, tmp_path / "snap")
     row = {**_rows(home / "cron")[jid], "repeat.completed": 7}
-    _stage(home / "cron/runtime_state.db", {"": "{bad", jid: json.dumps(row)})
+    _stage(home / "cron/runtime_state.db", {"": text, jid: json.dumps(row)})
     if named:
         jobs = home / "cron/jobs.json"
         jobs.write_text(json.dumps({**json.loads(jobs.read_text()), "runtime_gen": "torn"}))

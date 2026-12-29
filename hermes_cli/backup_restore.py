@@ -208,8 +208,12 @@ def held_db_message(db: Path, waited_seconds: float) -> str:
     """Why *db* could not be written for *waited_seconds*, naming the processes that have it open and what to do."""
     from sqlite_support import describe_holder_pid
 
-    admin = open_store_admin(db)
-    holders = [] if isinstance(admin, AdminUnsupported) else admin.foreign_holders()
+    try:
+        admin = open_store_admin(db)
+        holders = [] if isinstance(admin, AdminUnsupported) else admin.foreign_holders()
+    except Exception as exc:  # health: allow BLE001 -- who holds it is extra; failing to find out must not replace the refusal
+        logger.warning("Could not look up what holds %s: %s", db, exc)
+        holders = []
     named = ", ".join(describe_holder_pid(pid) for pid in sorted({pid for pid, _ in holders if pid > 0}))
     who = f"another process holds the database: {named}" if named else "a process that could not be named holds the database"
     return (f"{db} stayed locked for {waited_seconds:g} s: {who}. Stop it (a gateway: `hermes gateway stop`) "
