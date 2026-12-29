@@ -342,7 +342,7 @@ def test_a_second_not_checked_refusal_in_a_row_names_the_way_out(kanban_home, tm
 
 
 @pytest.mark.parametrize("goal_mode", [False, True])
-def test_the_block_call_a_refusal_names_is_accepted_as_written(kanban_home, tmp_path, monkeypatch, goal_mode):
+def test_the_block_call_a_refusal_names_is_accepted_as_written(kanban_home, tmp_path, monkeypatch, goal_mode, kanban_worker):
     """Prism 73328670ec8a: the text said to call kanban_block "with the cause", which kanban_block refuses. Prism
     9ad4da18b56d: the second such block goes to triage, and that ends the row like any other block."""
     import ast
@@ -356,8 +356,7 @@ def test_the_block_call_a_refusal_names_is_accepted_as_written(kanban_home, tmp_
     _stub(tmp_path, monkeypatch, 0)
     monkeypatch.setattr(shell_hook_spawner, "run", run)
     monkeypatch.setenv("HERMES_PROFILE", "daedalus")
-    for var in ("HERMES_SESSION_ID", "HERMES_KANBAN_OWNER_PID"):  # set when a worker runs this file
-        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     with kb.connect() as conn:
         tid = kb.create_task(conn, title="impl", assignee="daedalus", goal_mode=goal_mode)
         monkeypatch.setenv("HERMES_KANBAN_TASK", tid)

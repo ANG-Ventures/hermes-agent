@@ -1848,10 +1848,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             # intended primary only, every turn (t_470c9456): any route with ``origin.fallback`` refuses
             # inside the resolver, before any agent, title call, notice or route change.
             _route_kw = {"refuse_fallback": True} if self._session_is_persistent() else {}
-            model, runtime_kwargs, origin = runner._resolve_session_agent_runtime(
+            from gateway.session_api_turn import api_base_route, prepare_api_runtime
+            model, runtime_kwargs, origin = api_base_route(lambda: runner._resolve_session_agent_runtime(
                 source=ctx.source, session_key=ctx.session_key, user_config=ctx.user_config,
-                with_origin=True, **_route_kw,
-            )
+                with_origin=True, **_route_kw))
             # Stashed turn-locally by _resolve_session_agent_runtime when the primary's credentials failed and
             # a fallback was resolved before any agent exists (#74349); one-shot per turn.
             from agent.primary_auth_fallback import (
@@ -1860,7 +1860,6 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             pending_primary_auth = take_pending_primary_auth_failure()
             resolved_model, resolved_route = model, route_snapshot(runtime_kwargs)
             resolved_runtime = runtime_kwargs
-            from gateway.session_api_turn import prepare_api_runtime
             model, runtime_kwargs = prepare_api_runtime(model, runtime_kwargs)
             if policy and policy.model and not pending_fallback_notice:
                 # The frozen route's model, unless resolution just fell back: the fallback entry's

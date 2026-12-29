@@ -573,3 +573,75 @@ def test_an_auxiliary_route_with_a_pooled_key_stays_here_without_a_config_entry(
         resolve_provider_client(asked, "m", main_runtime={**runtime, "api_key": pooled})
     assert net.proxy == []
     assert resolve_provider_client(asked, "m", main_runtime={**runtime, "api_key": OWN_KEY})[0]   # the vendor's own key
+
+
+# ── The main turn asks the pool too (t_fbab8ff7) ────────────────────────────────────────────────
+
+POOLED = "pooled-key-for-tests-0003"
+
+
+@pytest.fixture
+def main_turn(net, monkeypatch):
+    """``build(url, key)``: the client of a main turn on a ``custom`` route that was first asked for the lane, whose key
+    only the pool holds. ``reads``: one item per read of the pool."""
+    from agent.agent_runtime_helpers import create_openai_client
+    from hermes_cli import auth
+    from run_agent import AIAgent
+
+    def build(url, key, slot=LANE):
+        auth.write_credential_pool(slot, [{"id": "p1", "label": "p1", "auth_type": "api_key", "priority": 0,
+                                           "source": "manual", "access_token": POOLED}])
+        reads.clear()
+        agent = SimpleNamespace(provider="custom", requested_provider=LANE, _client_log_context=lambda: "",
+                                _build_keepalive_http_client=AIAgent._build_keepalive_http_client)
+        return create_openai_client(agent, {"api_key": key, "base_url": url}, reason="t", shared=False)
+
+    reads, read = [], auth.read_credential_pool
+    monkeypatch.setattr(auth, "read_credential_pool", lambda *a: reads.append(a) or read(*a))
+    return SimpleNamespace(build=build, reads=reads)
+
+
+def _say_hi(client):
+    client.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+
+
+@pytest.mark.parametrize("slot", [LANE, f"custom:{LANE}"])
+def test_a_main_turn_never_sends_a_pooled_lane_key_to_another_vendor(slot, net, main_turn):
+    from agent.anthropic_adapter import build_anthropic_client
+
+    with pytest.raises(lane_door.LoopbackLaneRefused, match=LANE):
+        _say_hi(main_turn.build(VENDOR, POOLED, slot))
+    with pytest.raises(lane_door.LoopbackLaneRefused, match=LANE):   # the Messages wire's client has the same guard
+        build_anthropic_client(POOLED, VENDOR, provider="custom", requested_provider=LANE)
+    assert net.proxy == []
+    _say_hi(main_turn.build(VENDOR, OWN_KEY, slot))   # a fallback with the vendor's own key still runs
+    assert net.proxy == [(f"{VENDOR}/chat/completions", f"Bearer {OWN_KEY}")]
+
+
+def test_a_main_turn_at_the_lanes_own_address_never_reads_the_pool(net, main_turn):
+    _config(model={"provider": LANE, "base_url": net.url})
+    client = main_turn.build(net.url, POOLED)
+    assert loopback_transport.is_pinned(client._client) and main_turn.reads == []
+    _say_hi(client)
+    assert net.relay == [("/v1/chat/completions", f"Bearer {POOLED}")] and net.proxy == []
+
+
+def test_a_pooled_lane_key_at_an_unlisted_local_address_skips_the_proxy(net, main_turn):
+    """Nothing names this port as a lane's: only the key does. An ordinary client would hand it to the proxy."""
+    _say_hi(main_turn.build(net.url, POOLED))
+    assert net.relay == [("/v1/chat/completions", f"Bearer {POOLED}")] and net.proxy == []
+    main_turn.build(net.url, POOLED)
+    assert main_turn.reads == []   # admitted by the first call
+
+
+def test_a_pool_that_cannot_be_read_counts_as_the_lanes_on_a_main_turn(net, main_turn, monkeypatch):
+    from hermes_cli import auth
+
+    def unreadable(*_a):
+        raise OSError("too many open files")
+
+    monkeypatch.setattr(auth, "read_credential_pool", unreadable)
+    with pytest.raises(lane_door.LoopbackLaneRefused, match=LANE):
+        main_turn.build(VENDOR, OWN_KEY)
+    _config(model={"provider": LANE, "base_url": net.url})
+    assert main_turn.build(net.url, POOLED)   # the lane's own turn does not depend on the file

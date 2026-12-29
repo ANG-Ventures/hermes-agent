@@ -92,10 +92,10 @@ def test_grant_binds_to_exactly_one_process(monkeypatch):
         owns_kanban_worker_authority,
     )
 
-    # Absent marker fails OPEN: hand-driven workers / older dispatchers.
+    # A hand-started worker must opt in.
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_grant")
     monkeypatch.delenv(KANBAN_OWNER_PID_ENV, raising=False)
-    assert owns_kanban_worker_authority() is True
+    assert owns_kanban_worker_authority() is False
 
     # An issued-but-unclaimed grant belongs to nobody yet.
     monkeypatch.setenv(KANBAN_OWNER_PID_ENV, KANBAN_OWNER_PID_PENDING)
@@ -229,7 +229,7 @@ def test_nested_process_cannot_see_or_mutate_the_parents_card(monkeypatch, tmp_p
     assert not any("SENTINEL" in (r.summary or "") for r in runs)
 
 
-def test_genuine_dispatcher_worker_remains_authorized(monkeypatch, tmp_path):
+def test_genuine_dispatcher_worker_remains_authorized(monkeypatch, tmp_path, execution_from_env):
     """Positive control: the fix must not lock out the real worker."""
     kb, tid = _make_running_kanban_task(monkeypatch, tmp_path)
     _become_the_worker()
@@ -257,12 +257,8 @@ def test_genuine_dispatcher_worker_remains_authorized(monkeypatch, tmp_path):
     assert any("GENUINE-WORKER-HANDOFF" in (r.summary or "") for r in runs)
 
 
-def test_worker_without_grant_is_unaffected(monkeypatch, tmp_path):
-    """Back-compat: no grant in env ⇒ legacy behaviour, still authorized.
-
-    Covers hand-driven ``HERMES_KANBAN_TASK=... hermes chat`` runs and any
-    dispatcher older than the stamp.
-    """
+def test_worker_without_grant_is_refused(monkeypatch, tmp_path, execution_from_env):
+    import pytest
     from agent.delegation_context import KANBAN_OWNER_PID_ENV
 
     kb, tid = _make_running_kanban_task(monkeypatch, tmp_path)
@@ -270,9 +266,10 @@ def test_worker_without_grant_is_unaffected(monkeypatch, tmp_path):
 
     import tools.kanban_tools as kt
 
-    assert kt._check_kanban_mode() is True
-    assert kt._default_task_id(None) == tid
-    assert kt._enforce_worker_task_ownership(tid) is None
+    assert kt._check_kanban_mode() is False
+    assert kt._default_task_id(None) is None
+    with pytest.raises(kt._Reject, match="does not own"):
+        kt._enforce_worker_task_ownership(tid)
 
 
 # --------------------------------------------------------------------------

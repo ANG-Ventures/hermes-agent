@@ -5,7 +5,7 @@ from copy import deepcopy
 import pytest
 from tests.agent.test_iteration_budget_warning import _agent
 
-pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
 
 
 @pytest.mark.parametrize("ratio,scope,expected,kanban_notice", [

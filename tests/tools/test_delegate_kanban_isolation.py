@@ -179,6 +179,7 @@ def test_delegate_child_execute_code_env_bridges_contextvar_and_scrubs_kanban(
 
 @pytest.mark.parametrize("uptime", [None, 5.0], ids=["long-running-host", "just-booted-host"])
 def test_auto_heartbeat_reports_failure_without_mutating_fenced_child_board(
+    kanban_worker,
     monkeypatch,
     tmp_path,
     caplog,

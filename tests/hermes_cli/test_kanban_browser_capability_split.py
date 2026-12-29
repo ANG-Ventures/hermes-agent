@@ -55,13 +55,12 @@ def _split_doc() -> dict:
 
 
 @pytest.fixture
-def board(tmp_path, monkeypatch):
+def board(tmp_path, monkeypatch, kanban_worker):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
-    monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
     monkeypatch.delenv("BROWSER_CDP_URL", raising=False)
     monkeypatch.delenv(khc.CAPS_ENV, raising=False)
     monkeypatch.setattr(kwh, "BOOT_PLACED_HOST", None)

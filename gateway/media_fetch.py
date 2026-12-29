@@ -28,6 +28,7 @@ from typing import Optional
 from agent.file_safety import is_project_env_basename
 from gateway.platforms.base import (
     _MEDIA_DELIVERY_DENIED_HOME_SUBPATHS, _MEDIA_DELIVERY_DENIED_PREFIXES, _ROOT_CREDENTIAL_PATHS)
+from gateway.platforms.media_tag_names import normalize_media_tag_path
 
 logger = logging.getLogger(__name__)
 
@@ -98,12 +99,12 @@ def fetch_remote_media(path: str) -> Optional[str]:
     env = _active_remote_env()
     if env is None:
         return None
-    from gateway.platforms.base import DOCUMENT_CACHE_DIR, _normalize_media_tag_path, validate_media_delivery_path
+    from gateway.platforms.base import DOCUMENT_CACHE_DIR, validate_media_delivery_path
     from gateway.platforms.base_log_safety import _log_safe_path
     from terminal_backends.environment import FileFetchError
 
     remote_home = getattr(env, "_remote_home", None)
-    candidate = posixpath.normpath(_normalize_media_tag_path(str(path)) or "")
+    candidate = posixpath.normpath(normalize_media_tag_path(str(path)) or "")
     if candidate == "~" or candidate.startswith("~/"):
         if not remote_home:
             return None

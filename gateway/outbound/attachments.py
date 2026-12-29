@@ -7,9 +7,8 @@ the text, because a model's relative path has no known base. A command has one, 
 import os
 import re
 
-from gateway.platforms.base import (
-    _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text, _normalize_media_tag_path,
-)
+from gateway.platforms.base import _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text
+from gateway.platforms.media_tag_names import MEDIA_CJK_TERMINATORS, media_path_readings, normalize_media_tag_path
 
 # Upper case only, as documented: "media: see a.png" is prose.
 _TAG_RE = re.compile(r"""(?<![\w/])MEDIA:(?P<gap>[^\S\n]*)(?P<quote>[`"']?)"""
@@ -19,6 +18,8 @@ _DOT_PATH_RE = re.compile(r"\.\.?[/\\]")
 _URL_RE = re.compile(r"\w+://")
 _KNOWN_FILE_RE = re.compile(rf"(?:(?!MEDIA:)[^`\"])+?\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
 _KNOWN_EXT_RE = re.compile(rf"\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
+_WORD_END_RE = re.compile(rf"\S(?=[\s{MEDIA_CJK_TERMINATORS}]|$)")
+_MAX_PATH_CHARS = 4096
 _ANY_EXT_RE = re.compile(r"\w\.[A-Za-z]\w{0,9}$")
 
 # How the bundled senders word an attachment they did not deliver beside text that they did.
@@ -27,20 +28,30 @@ _UNDELIVERED_WARNINGS = (
     "Signal rate-limited", "Discord did not confirm all attachments", "MEDIA attachments were omitted")
 
 
+def _existing_name(match: re.Match, base_dir: str) -> str:
+    """The longest text from the tag's path on that names a file on disk, "" when none does. Unquoted, the name may
+    have spaces and a caption may follow it, so every place it can end is tried. A name is tried as written before
+    its closing punctuation is dropped, as the delivery check does."""
+    line = (match["token"] + match["rest"])[:_MAX_PATH_CHARS]
+    ends = [len(line.partition(match["quote"])[0])] if match["quote"] else sorted(
+        {end.end() for pattern in (_KNOWN_EXT_RE, _WORD_END_RE) for end in pattern.finditer(line)}, reverse=True)
+    names = (name for end in ends for name in media_path_readings(line[:end]))
+    return next((name for name in names if os.path.isfile(os.path.join(base_dir, name))), "")
+
+
 def _names_file(match: re.Match, base_dir: str) -> bool:
     """True when the tag names a file, False for text such as ``/mnt/MEDIA:92% full``."""
     token, line = match["token"], match["token"] + match["rest"]
-    name = _normalize_media_tag_path(line.partition(match["quote"])[0] if match["quote"] else token)
+    name = normalize_media_tag_path(line.partition(match["quote"])[0] if match["quote"] else token)
     absolute, has_ext = _ABSOLUTE_RE.match(token) is not None, _ANY_EXT_RE.search(name) is not None
     if _DOT_PATH_RE.match(token) or _KNOWN_FILE_RE.fullmatch(name):
         return True
     url = _URL_RE.match(token)
     if match["gap"]:  # "MEDIA: /mnt/media 92%" and "MEDIA: https://example.com is down" are labels
-        names = (name, *(line[:end.end()] for end in _KNOWN_EXT_RE.finditer(line)))
-        return (absolute and has_ext or url is not None and not match["rest"].strip(" \t`\"'")
-                or any(os.path.isfile(os.path.join(base_dir, _normalize_media_tag_path(text))) for text in names))
-    return bool(absolute or has_ext or match["quote"] or url or _KNOWN_FILE_RE.match(line)
-                or os.path.isfile(os.path.join(base_dir, name)))
+        asks = absolute and has_ext or url is not None and not match["rest"].strip(" \t`\"'")
+    else:
+        asks = absolute or has_ext or match["quote"] or url or _KNOWN_FILE_RE.match(line)
+    return bool(asks or _existing_name(match, base_dir))
 
 
 def _requested(text: str, base_dir: str) -> list[re.Match]:
@@ -61,11 +72,15 @@ def _requested(text: str, base_dir: str) -> list[re.Match]:
 
 
 def bind_relative_media_tags(message: str, base_dir: str) -> str:
-    """``message`` with every relative ``MEDIA:`` path made absolute under ``base_dir``."""
+    """``message`` with every relative ``MEDIA:`` path made absolute under ``base_dir``, and in quotes when the file
+    exists: ``extract_media`` would otherwise guess again where an unquoted name with spaces ends."""
     for match in reversed(_requested(message, base_dir)):
         if not _ABSOLUTE_RE.match(match["token"]) and not _URL_RE.match(match["token"]):
             start = match.start("token")
-            message = message[:start] + os.path.join(base_dir, "") + message[start:]
+            name = "" if match["quote"] else _existing_name(match, base_dir)
+            path = os.path.join(base_dir, name)
+            quote = next((mark for mark in "\"'`" if name and mark not in path), "")
+            message = message[:start] + quote + path + quote + message[start + len(name):]
     return message
 
 
@@ -78,7 +93,7 @@ def unsent_media_tags(cleaned: str) -> list[str]:
     """The tags ``extract_media`` left in ``cleaned`` that ask for a file: they would go out as text."""
     if "MEDIA:" not in cleaned:
         return []
-    return [_normalize_media_tag_path(match["token"]) for match in _requested(cleaned, os.getcwd())]
+    return [normalize_media_tag_path(match["token"]) for match in _requested(cleaned, os.getcwd())]
 
 
 def refusal(platform_name: str, media_files: list, dropped: list[dict], cleaned: str, *,

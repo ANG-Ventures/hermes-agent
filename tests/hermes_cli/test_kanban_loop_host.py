@@ -36,7 +36,7 @@ from hermes_cli import studio_agent_pause
 from hermes_cli.kanban_worker_pool import PoolHost
 
 from tests.hermes_cli.test_agent_start_line import _starts, load  # noqa: F401  (fixture)
-from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, _plan, home  # noqa: F401  (fixtures)
+from tests.hermes_cli.test_kanban_pause_hold import GONE_PID, _no_real_spawn, _plan, home  # noqa: F401  (fixtures)
 from tests.waiting import wait_until
 
 pytestmark = [pytest.mark.platforms("linux", "macos"), pytest.mark.usefixtures("execution_from_env")]
@@ -52,6 +52,8 @@ from hermes_cli import kanban_loop_remote as r
 link = r.Spool(sys.argv[1])
 start = link.read_start()
 os.environ.update(start["env"], HERMES_KANBAN_OWNER_PID=str(os.getpid()), HERMES_KANBAN_DB=r.NO_BOARD)
+from agent.execution import enter_process_from_env
+enter_process_from_env()
 link.watch(on_close=lambda: None)
 seen = {"env": sorted(os.environ)}
 def save():
@@ -95,7 +97,7 @@ def _profile(root, name="alpha", config=None, env="RIG_KEY=sk-rig-0123456789abcd
 
 
 @pytest.fixture
-def card(home, monkeypatch, tmp_path):
+def card(home, monkeypatch, tmp_path, execution_from_env):
     """A claimed card, with this process as its worker: what the dispatcher hands the stub."""
     monkeypatch.setattr(stub_mod, "runtime_commit", lambda: COMMIT)
     _profile(home)
@@ -423,7 +425,7 @@ def studio(card, tmp_path, monkeypatch):
                "RIG_ATTACH": attach_argv(loop, tmp_path)[2],
                "TERMINAL_ENV": "ssh", "TERMINAL_SSH_HOST": "pool-1.test", "TERMINAL_SSH_USER": "worker",
                "HOME": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}
-        env.pop("HERMES_KANBAN_OWNER_PID")
+        env["HERMES_KANBAN_OWNER_PID"] = "pending"
         log = tmp_path / "stub.log"
         with open(log, "wb") as sink:
             python = stub_mod.stub_argv([])[:2]
@@ -1246,7 +1248,7 @@ def _capture(spawn, monkeypatch, tmp_path, body, placed=True):
     got = {}
 
     class FakeProc:
-        pid = 4242
+        pid = GONE_PID
 
     def popen(cmd, *a, **kw):
         got.update(cmd=list(cmd), kw={k: v for k, v in kw.items() if k != "stdout"})
@@ -1310,7 +1312,7 @@ def test_the_start_line_holds_every_card_but_a_host_loop(home, load, monkeypatch
 
     def spawn(task, workspace, *, board=None, placement=None):
         spawned.append((task.id, placement.name if placement else "studio"))
-        return 4242
+        return GONE_PID
 
     with kb.connect_closing() as conn:
         plain = kb.create_task(conn, title="p", assignee="alpha", body="do it")
@@ -1420,7 +1422,7 @@ def _refuse(conn, tid, monkeypatch, tmp_path, host="ace-ai"):
         code = _serve(tmp_path, "sys.exit(96)")[0]
     monkeypatch.setattr(kb, "_recorded_worker_alive", lambda *a, **k: False)
     monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
-    monkeypatch.setitem(kb._recent_worker_exits, 4242, (code, time.time()))
+    monkeypatch.setitem(kb._recent_worker_exits, GONE_PID, (code, time.time()))
 
 
 def _hosts(tid, kind=loop_host.BOOKED):
@@ -1650,7 +1652,7 @@ def _held_dispatch(conn, plan=None, **kw):
     def spawn(task, workspace, *, board=None, placement=None):
         stub = placement is not None and kbd._book_host_loop(task, board, placement)
         spawned.append((task.id, stub))
-        return 4242
+        return GONE_PID
 
     plan = plan or _plan()
     plan.default_remote = True
@@ -1669,8 +1671,7 @@ def test_the_start_line_lets_default_host_loops_through_up_to_the_cap(root, load
         assert kanban_db_graph.running_host_loops(conn) == 2
         assert all(res.placement_waits[t].startswith("studio_load ") for t in (out, cards[2]))
         assert _held_dispatch(conn)[1] == []                    # counted from the board, not from the tick
-        # force: the made-up worker pid 4242 can be a live process of the test host, and then a plain close is refused.
-        kb.complete_task(conn, cards[0], summary="done", force=True)
+        kb.complete_task(conn, cards[0], summary="done")
         assert _held_dispatch(conn)[1] == [(cards[2], True)]    # an ended run gives its place back
         load1[0] = 10.0
         assert _held_dispatch(conn)[1] == [(out, False)]
@@ -1689,7 +1690,7 @@ def _held_admit(conn, tid, host, **kw):
 
     def spawn(task, workspace, *, board=None, placement=None):
         spawned.append((task.id, placement is not None and kbd._book_host_loop(task, board, placement)))
-        return 4242
+        return GONE_PID
 
     res = kbd.admit_once(conn, tid, host, spawn_fn=spawn, spillover=_plan(), **kw)
     return res.placement_waits.get(tid), spawned

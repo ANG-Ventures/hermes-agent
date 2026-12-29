@@ -17,11 +17,11 @@ TARGET = LENSES[-1]
 
 
 @pytest.fixture
-def review(tmp_path, monkeypatch):
+def review(tmp_path, monkeypatch, kanban_worker):
     home = tmp_path / 'hermes'
     home.mkdir()
     for key in list(__import__('os').environ):
-        if key.startswith('HERMES_KANBAN'):
+        if key.startswith('HERMES_KANBAN') and key != 'HERMES_KANBAN_OWNER_PID':
             monkeypatch.delenv(key)
     monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
@@ -161,7 +161,7 @@ def test_real_cli_process_refuses_then_persists(review):
     env = {k: v for k, v in os.environ.items() if not k.startswith('HERMES_KANBAN')}
     with kb.connect() as conn:
         run_id = kb.get_task(conn, review).current_run_id
-    env.update(HERMES_KANBAN_TASK=review, HERMES_KANBAN_RUN_ID=str(run_id))
+    env.update(HERMES_KANBAN_TASK=review, HERMES_KANBAN_RUN_ID=str(run_id), HERMES_KANBAN_OWNER_PID='pending')
     command = [sys.executable, '-m', 'hermes_cli.main', 'kanban',
                'request-changes', review, 'BEHAVIOUR: fix guard']
     refused = subprocess.run(command, env=env, capture_output=True, text=True,

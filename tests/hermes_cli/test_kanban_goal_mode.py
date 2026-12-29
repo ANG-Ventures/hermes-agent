@@ -23,7 +23,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli.goals import kanban_loop as kanban_goal_loop
 from hermes_cli.goals import manager as goal_manager
 
-pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
@@ -425,7 +425,6 @@ def test_cli_owned_worker_judge_500_retries_then_blocks_transient(kanban_home, m
 
     with kb.connect() as conn:
         tid, run_id = _cli_goal_card(conn, title="Verified artifact")
-    monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
     monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
     assert cli._worker_run_id_for(tid) == run_id
@@ -524,6 +523,7 @@ def test_goal_handoff_predicate_is_defined_exactly_once():
     surface wrapper delegates to it instead of re-implementing it."""
     import ast
 
+    asks, wrapper = "completion_handoff", "_goal_mode_handoff_rejection"
     root = Path(goals.__file__).resolve().parents[2]
     definers = []
     delegating = {}
@@ -533,16 +533,19 @@ def test_goal_handoff_predicate_is_defined_exactly_once():
             continue
         for path in base.rglob("*.py"):
             try:
-                tree = ast.parse(path.read_text(encoding="utf-8"))
+                source = path.read_text(encoding="utf-8")
+                if asks not in source and wrapper not in source:
+                    continue  # neither name below can be in it: skip the parse
+                tree = ast.parse(source)
             except (SyntaxError, UnicodeDecodeError):
                 continue
             for fn in ast.walk(tree):
                 if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
                 calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
-                if any(k.arg == "completion_handoff" for c in calls for k in c.keywords):
+                if any(k.arg == asks for c in calls for k in c.keywords):
                     definers.append((path.relative_to(root).as_posix(), fn.name))
-                if fn.name == "_goal_mode_handoff_rejection":
+                if fn.name == wrapper:
                     names = {
                         getattr(c.func, "attr", None) or getattr(c.func, "id", None)
                         for c in calls

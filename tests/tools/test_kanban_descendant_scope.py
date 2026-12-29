@@ -35,7 +35,7 @@ def _worker_board(tmp_path, monkeypatch):
 
 
 @pytest.mark.usefixtures("kanban_pins")  # pins a tmp board for real child processes (t_65791cd2)
-def test_terminal_descendants_cannot_mutate_even_after_task_is_removed(tmp_path, monkeypatch):
+def test_terminal_descendants_cannot_mutate_even_after_task_is_removed(tmp_path, monkeypatch, kanban_worker):
     conn, own, foreign = _worker_board(tmp_path, monkeypatch)
     script = tmp_path / "descendant.py"
     script.write_text(
@@ -112,12 +112,14 @@ def test_task_shell_does_not_inherit_the_workers_kanban_source(tmp_path, monkeyp
 
 
 @pytest.mark.usefixtures("kanban_pins")  # pins a tmp board for real child processes (t_65791cd2)
-def test_worker_cli_cannot_use_foreign_task_to_drop_run_scope(tmp_path, monkeypatch):
+def test_worker_cli_cannot_use_foreign_task_to_drop_run_scope(tmp_path, monkeypatch, kanban_worker):
     conn, own, foreign = _worker_board(tmp_path, monkeypatch)
     assert "error" in json.loads(kanban_tools._handle_complete({"task_id": foreign, "summary": "no"}))
+    # Each CLI under test starts as a dispatched worker, not an ordinary child process.
+    worker_env = dict(os.environ, HERMES_KANBAN_OWNER_PID="pending")
     proc = subprocess.run(
         [sys.executable, "-m", "hermes_cli.main", "kanban", "complete", foreign, "--result", "no"],
-        cwd=ROOT, env=dict(os.environ), stdin=subprocess.DEVNULL,
+        cwd=ROOT, env=worker_env, stdin=subprocess.DEVNULL,
         capture_output=True, text=True, timeout=45,
         check=False,
     )
@@ -128,7 +130,7 @@ def test_worker_cli_cannot_use_foreign_task_to_drop_run_scope(tmp_path, monkeypa
     assert kb.block_task(conn, foreign, reason="fixture awaiting orchestrator", kind="needs_input")
     for arguments in (["attach", foreign, str(attachment)], ["unblock", foreign]):
         proc = subprocess.run([sys.executable, "-m", "hermes_cli.main", "kanban", *arguments],
-                              cwd=ROOT, env=dict(os.environ), stdin=subprocess.DEVNULL,
+                              cwd=ROOT, env=worker_env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=45, check=False)
         assert proc.returncode != 0, (arguments, proc.stdout, proc.stderr)
     assert not kb.list_attachments(conn, foreign)

@@ -361,7 +361,12 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
         return _err(f"kanban: {refusal}")
 
     refusal = _non_owner_lifecycle_refusal(args)
-    if refusal:
+    gated_flags = [
+        flag for flag, dest in (("--takeover", "foreign_ok"), ("--operator", "operator"))
+        if getattr(args, dest, None)
+    ]
+    # Only unstamped flag attempts need to defer refusal for the board-scoped audit.
+    if refusal and (not gated_flags or os.environ.get("HERMES_KANBAN_OWNER_PID")):
         _record_refused_block(args, refusal)
         return _err(f"kanban: {refusal}")
 
@@ -479,10 +484,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
         handler = _HANDLERS.get(action)
         if not handler:
             return _err(f"kanban: unknown action {action!r}", 2)
-        gated_flags = [
-            flag for flag, dest in (("--takeover", "foreign_ok"), ("--operator", "operator"))
-            if getattr(args, dest, None)
-        ]
+
         if gated_flags and (
             action in kb.OPERATOR_FLAG_GATED_ACTIONS
             or action in kb.OPERATOR_ONLY_GATED_ACTIONS
@@ -494,7 +496,11 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
                         flags=gated_flags,
                     )
             except kb.OperatorTokenRequiredError as exc:
-                return _err(f"kanban: {exc}")
+                if not refusal:
+                    return _err(f"kanban: {exc}")
+        if refusal:  # Even a valid operator token is not a worker grant.
+            _record_refused_block(args, refusal)
+            return _err(f"kanban: {refusal}")
         actor_scope = contextlib.nullcontext()
         caller_sid = _caller_session_id() if action in _HOME_GUARDED_ACTIONS else None
         if action in _HOME_GUARDED_ACTIONS and not caller_sid:
@@ -786,8 +792,8 @@ def _non_owner_lifecycle_refusal(args: argparse.Namespace) -> Optional[str]:
     (2026-08-12, t_09b90233: a nested process closed its parent's card).
 
     Scope is the card the inherited env names. A shell with no worker env is an
-    operator and is unaffected; so is the owning worker, and a hand-driven
-    worker with no owner marker (``owns_kanban_worker_authority`` fails open).
+    operator and is unaffected; hand-started workers need the explicit
+    ``hermes chat --kanban-worker`` grant.
     """
     if getattr(args, "kanban_action", None) not in _WORKER_LIFECYCLE_ACTIONS:
         return None
@@ -805,7 +811,7 @@ def _non_owner_lifecycle_refusal(args: argparse.Namespace) -> Optional[str]:
         f"this process inherited worker env for {ambient} but does not hold "
         f"its owner grant; only the dispatcher's worker may "
         f"{args.kanban_action} that card (run it from a shell without the "
-        f"worker env to act as an operator)"
+        f"worker env to act as an operator). For a hand-started worker use hermes chat --kanban-worker."
     )
 
 

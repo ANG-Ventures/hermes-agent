@@ -164,7 +164,7 @@ def test_decomposing_or_unstamped_worker_gets_the_full_text(monkeypatch, stamp):
 
 
 @pytest.mark.parametrize("stamp, has_block", [("0", False), ("1", True)])
-def test_both_prompt_paths_follow_the_stamp(monkeypatch, stamp, has_block):
+def test_both_prompt_paths_follow_the_stamp(monkeypatch, stamp, has_block, kanban_worker):
     import model_tools
     from agent.agent_init import _load_tools
     from agent.system_prompt import _tool_guidance_block

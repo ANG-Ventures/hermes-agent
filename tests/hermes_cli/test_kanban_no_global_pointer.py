@@ -59,8 +59,11 @@ def test_no_runtime_module_names_the_board_env_key():
     for path, rel in _runtime_py_files():
         if rel.as_posix() in _STRIPS_ONLY:
             continue
+        source = path.read_bytes()
+        if BOARD_KEY.encode() not in source:
+            continue  # the file does not spell the key: skip the parse
         try:
-            tree = ast.parse(path.read_bytes())
+            tree = ast.parse(source)
         except (SyntaxError, ValueError):
             continue
         for node in ast.walk(tree):

@@ -10,12 +10,18 @@ import pytest
 from scripts.code_health.config import RULES_BY_ID, _matches
 from scripts.code_health.gitio import tracked_files
 from scripts.code_health.py_rules import CHECKERS, Ctx
-from scripts.code_health.py_rules_model_client import SDK_CLIENTS
+from scripts.code_health.py_rules_model_client import _SDKS, SDK_CLIENTS
 
 ROOT = Path(__file__).resolve().parents[2]
+# Every flagged call has one of these words in its file: a client class or loader is named after its SDK (or
+# imported from it), and the third shape is ``create_client``. The tree walk parses only those files.
+CLIENT_WORDS = (*_SDKS, "create_client")   # compared in lower case
 
 
 def _lines(source: str) -> list[int]:
+    lowered = source.lower()
+    if not any(word in lowered for word in CLIENT_WORDS):
+        return []
     return sorted(CHECKERS["HX019"](ast.parse(source), Ctx()))
 
 

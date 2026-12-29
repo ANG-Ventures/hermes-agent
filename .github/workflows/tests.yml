@@ -151,6 +151,11 @@ jobs:
         uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           ref: ${{ inputs.commit }}
+        env:
+          # A fetch under 1 MB/s for 60 s is dropped and the action tries again (3 tries). 16 of 3687 slice
+          # checkouts took 554 to 2364 s; the rest took 35 s at most, so 60 s cannot hit a normal one.
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
 
       - name: Install ripgrep (prebuilt binary)
         run: bash .github/scripts/install-ci-tool.sh ripgrep

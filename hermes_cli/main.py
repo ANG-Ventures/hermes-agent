@@ -760,8 +760,10 @@ from hermes_cli.main_web_build import (  # frozen updater surface: update_cmd*.p
 )
 from hermes_cli.main_tui_launch import (
     _bypass_chat_launch,
+    _claim_card_for_chat,
     _launch_tui,
     _refuse_unforwarded_tui_flags,
+    _refuse_worker_transport,
     _resolve_use_tui,
     _sync_bundled_skills_quietly,
 )
@@ -1462,6 +1464,7 @@ _CHAT_PASSTHROUGH = (
 
 def cmd_chat(args):
     """Run interactive chat CLI."""
+    _claim_card_for_chat(args)
     _rewrite_retired_cli_model(args)  # fork: before the transport branch, so every launch path gets it
     from hermes_cli.stream_json import stream_json_requested
     # stream-json and the --safe-mode / --ignore-user-config bypass keep the transport client; the
@@ -2536,7 +2539,7 @@ _AGENT_SUBCOMMANDS = {"cron": ("cron_command", {"run", "tick"}), "gateway": ("ga
 
 
 def _is_tui_chat_launch(args) -> bool:
-    if _bypass_chat_launch(args):
+    if _bypass_chat_launch(args) or getattr(args, "kanban_worker", False):
         return False
     if getattr(args, "tui", False) or os.environ.get("HERMES_TUI") == "1":
         return True
@@ -2724,6 +2727,7 @@ def _run_oneshot_from_args(args) -> None:
 
     Bypasses cli.py entirely; the transport launcher never returns.
     """
+    _refuse_worker_transport(args)
     _rewrite_retired_cli_model(args)
     from hermes_cli.gateway_chat_startup import launch_gateway_chat
     sys.exit(launch_gateway_chat(args))

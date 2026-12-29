@@ -22,7 +22,7 @@ from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_worker_route as kwr
 
-pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
 
 
 @pytest.fixture
@@ -33,7 +33,6 @@ def kanban_home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
-    monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
     kb.init_db()
     (home / "config.yaml").write_text(
         "providers:\n"

@@ -17,7 +17,7 @@ import pytest
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def worker_env(monkeypatch, tmp_path):
+def worker_env(monkeypatch, tmp_path, kanban_worker):
     """Isolated HERMES_HOME with a running task; returns the task id."""
     home = tmp_path / ".hermes"
     home.mkdir()

@@ -52,10 +52,35 @@ def test_a_tag_left_in_the_text_is_reported(tag):
     assert len(unsent_media_tags(f"see {tag}")) == 1
 
 
-def test_a_spaced_name_with_an_extension_inside_is_not_taken_for_prose(folder):
-    (folder / "my draft.pdf final.pdf").write_bytes(b"x")
-    assert bind_relative_media_tags("see MEDIA: my draft.pdf final.pdf", str(folder)) \
-        == f"see MEDIA: {folder}/my draft.pdf final.pdf"
+@pytest.mark.parametrize("files, tag, caption", [
+    (["build output.log"], "MEDIA: build output.log", ""),
+    (["build output.log"], "MEDIA:build output.log", ""),
+    (["build output.log"], "MEDIA: build output.log for details", "for details"),
+    (["build output.log"], "MEDIA: build output.log for comparison with report.pdf", "for comparison with report.pdf"),
+    (["build output nightly.log", "build output"], "MEDIA: build output nightly.log", ""),
+    (["my draft.pdf final.pdf", "my draft.pdf"], "MEDIA: my draft.pdf final.pdf", ""),
+    (['the "new" plan.log'], 'MEDIA: the "new" plan.log', ""),
+    (["build output.log"], "MEDIA: build output.log（详见 report.pdf）", "（详见 report.pdf）"),
+    (['the plan Bob\'s "new".log', "the plan"], 'MEDIA: the plan Bob\'s "new".log', ""),
+])
+def test_an_unquoted_spaced_name_attaches_exactly_the_longest_existing_file(folder, files, tag, caption):
+    from gateway.platforms.base import BasePlatformAdapter
+    for name in files:
+        (folder / name).write_bytes(b"x")
+    media, cleaned = BasePlatformAdapter.extract_media(bind_relative_media_tags(f"see {tag}", str(folder)))
+    assert [path for path, _ in BasePlatformAdapter.filter_media_delivery_paths(media)] == [str((folder / files[0]).resolve())]
+    assert cleaned.split() == ["see", *caption.split()]
+
+
+@pytest.mark.parametrize("namesake", [[], ["Build checklist [final"]])
+@pytest.mark.parametrize("end", ["", "."])
+def test_a_file_whose_name_ends_in_a_bracket_is_attached(folder, namesake, end):
+    for name in ["Build checklist [final]", *namesake]:
+        (folder / name).write_bytes(b"x")
+    message = bind_relative_media_tags(f"Ready MEDIA: Build checklist [final]{end}", str(folder))
+    result, send = _tool_send("telegram:123", message, require_media=True)
+    assert result["success"] is True
+    assert [path for path, _ in send.await_args.kwargs["media_files"]] == [str((folder / "Build checklist [final]").resolve())]
 
 
 def _tool_send(target, message, *, send_result=None, **args):

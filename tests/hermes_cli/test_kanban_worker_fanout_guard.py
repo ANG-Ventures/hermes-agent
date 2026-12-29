@@ -23,7 +23,7 @@ KT = "HERMES_KANBAN_TASK"
 
 
 @pytest.fixture
-def worker_env(tmp_path, monkeypatch):
+def worker_env(tmp_path, monkeypatch, kanban_worker):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -144,7 +144,7 @@ def test_every_guarded_cli_verb_shares_the_exemption(worker_env, verb):
 
 
 @pytest.fixture
-def family_env(tmp_path, monkeypatch):
+def family_env(tmp_path, monkeypatch, kanban_worker):
     """ROOT -> {W, S}; U unrelated. All share the human home and are created
     with NO worker identity, so only the task_links walk can own anything.
     The worker is dispatched for W."""

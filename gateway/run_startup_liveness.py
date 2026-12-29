@@ -9,6 +9,7 @@ from gateway.shutdown_watchdog import (
     DEFAULT_LOOP_WATCHDOG_INTERVAL_S, DEFAULT_LOOP_WATCHDOG_MAX_STRIKES,
     DEFAULT_LOOP_WATCHDOG_TIMEOUT_S,
 )
+from hermes_cli.mem_trim import DEFAULT_FULL_COLLECTION_THRESHOLD, set_full_collection_threshold
 
 logger = logging.getLogger("gateway.run")
 
@@ -19,6 +20,8 @@ def start_loop_liveness_guards(self, loop: asyncio.AbstractEventLoop) -> None:
 
     See #69089.
     """
+    set_full_collection_threshold(getattr(
+        getattr(self, "config", None), "gc_full_collection_threshold", DEFAULT_FULL_COLLECTION_THRESHOLD))
     from gateway.shutdown_watchdog import _arm_loop_floor_timer, start_loop_liveness_watchdog
     from gateway.run import _load_gateway_config
     from hermes_state_loop_guard import install_from_config
