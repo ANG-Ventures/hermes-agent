@@ -415,3 +415,21 @@ def test_a_project_env_keeps_a_name_a_source_stops_supplying(root, monkeypatch, 
     env_loader.reset_secret_source_cache(home)
     env_loader.load_hermes_dotenv(hermes_home=home, project_env=project)
     assert env["OPENROUTER_API_KEY"] == "project"
+
+
+def test_one_scope_build_walks_the_plugin_directories_once_however_many_names_are_listed(root, monkeypatch):
+    """Every walk is dozens of file reads, and a gateway builds these scopes all the time (t_2df41ecd)."""
+    from hermes_cli import config
+
+    walks, walk = [], config._platform_manifest_paths
+    monkeypatch.setattr(config, "_platform_manifest_paths", lambda *a, **k: walks.append(a) or walk(*a, **k))
+    (root / ".env").write_text("".join(f"VENDOR{n}_API_KEY=v{n}\n" for n in range(30)))
+    one, many = _profile(root, "one", "[VENDOR1_API_KEY]"), _profile(root, "many", '["VENDOR*"]')
+    _scope(one), _scope(many)  # the first read of a home also parses its manifests
+
+    walks.clear()
+    assert len(_scope(one).as_env()) == 1
+    for_one = len(walks)
+    walks.clear()
+    assert len(_scope(many).as_env()) == 30
+    assert len(walks) == for_one

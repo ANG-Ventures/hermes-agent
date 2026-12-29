@@ -39,7 +39,7 @@ import time
 import weakref
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Collection, Optional
 
 from gateway.platforms.helpers import carry_inbound_dedup, hand_over_held_inbound
 from gateway.run_shutdown import _log_suppressed
@@ -1150,17 +1150,17 @@ class GatewayPlatformReconcileMixin:
         print changed; ``_start_one_profile_adapters`` then builds whatever is missing (the restart's
         second half). A retired adapter's claims leave ``claimed``: its own rebuild is not a duplicate.
         Returns the live adapters a rebuild is about to replace, by platform."""
-        from contextvars import copy_context
         from gateway.run import _platform_has_bot_credential, _profile_runtime_scope
         profile_map = self._profile_adapters.get(profile_name) or {}
         queued = (getattr(self, "_profile_failed_platforms", None) or {}).get(profile_name) or {}
         built = (getattr(self, "_profile_build_prints", None) or {}).setdefault(profile_name, {})
-        with _profile_runtime_scope(profile_home, hydrate_secrets=False):
-            wanted_cfg = {p: c for p, c in current.platforms.items()
-                          if c.enabled and _platform_has_bot_credential(p, c)}
-            ctx = copy_context()
-        wanted = await asyncio.to_thread(
-            ctx.run, lambda: {p: self._secondary_build_print(profile_home, p, c) for p, c in wanted_cfg.items()})
+
+        def wanted_prints() -> dict:
+            with _profile_runtime_scope(profile_home, hydrate_secrets=False):  # reads the profile's files
+                return {p: self._secondary_build_print(profile_home, p, c) for p, c in current.platforms.items()
+                        if c.enabled and _platform_has_bot_credential(p, c)}
+
+        wanted = await asyncio.to_thread(wanted_prints)
         plan = plan_platform_changes(wanted, built, {*profile_map, *queued})
         for platform in plan.forget:
             built.pop(platform, None)
@@ -1292,24 +1292,61 @@ class GatewayPlatformReconcileMixin:
             states.setdefault(name, "unavailable")
         return states
 
-    def _secondary_platform_states(self, profile_name: str) -> dict:
+    def _secondary_states_in_memory(self, profile_name: str) -> tuple[dict, dict]:
+        """``(states, undecided)`` of one served profile without reading a file: *undecided* (platform ->
+        its config) are the ones only the profile's own secrets can tell (:func:`_credential_states`)."""
         from gateway.config import SHARED_LISTENER_MIRROR_PLATFORMS, Platform
-        from gateway.run import _platform_has_bot_credential, _profile_runtime_scope
         cfg = (getattr(self, "_profile_configs", None) or {}).get(profile_name)
         home = (self._served_profile_homes or {}).get(profile_name)
         live = self._profile_adapters.get(profile_name) or {}
         queued = (getattr(self, "_profile_failed_platforms", None) or {}).get(profile_name) or {}
-        states = {}
+        states, undecided = {}, {}
         if cfg is None or home is None:
-            return states
-        with _profile_runtime_scope(home, hydrate_secrets=False):
-            for p, c in cfg.platforms.items():
-                states[p.value] = (
-                    "connected" if p in live else "retrying" if p in queued else "disabled" if not c.enabled
-                    # Served through the default profile's listener / shared ingress (startup's skips).
-                    else "shared" if p is Platform.RELAY or p.value in SHARED_LISTENER_MIRROR_PLATFORMS
-                    else "unavailable" if _platform_has_bot_credential(p, c) else "not_configured")
+            return states, undecided
+        for p, c in cfg.platforms.items():
+            state = ("connected" if p in live else "retrying" if p in queued else "disabled" if not c.enabled
+                     # Served through the default profile's listener / shared ingress (startup's skips).
+                     else "shared" if p is Platform.RELAY or p.value in SHARED_LISTENER_MIRROR_PLATFORMS else None)
+            if state is None:
+                undecided[p] = c
+            else:
+                states[p.value] = state
+        return states, undecided
+
+    def _secondary_platform_states(self, profile_name: str) -> dict:
+        states, undecided = self._secondary_states_in_memory(profile_name)
+        if undecided:
+            states |= _credential_states(self._served_profile_homes[profile_name], undecided)
         return states
+
+    async def _secondary_states_off_loop(self, profile_names: Collection[str], only: Collection[str]) -> list[dict]:
+        """:meth:`_secondary_platform_states` of each profile, for the platforms named in *only*, for a caller
+        that asks on a timer: entering a profile's scope reads its files, so that part runs in a worker thread,
+        and only for a profile that needs it. The in-memory part is read after it, so all states are of one moment."""
+        asked = {}
+        for name in profile_names:
+            undecided = {p: c for p, c in self._secondary_states_in_memory(name)[1].items() if p.value in only}
+            if undecided:
+                asked[name] = (self._served_profile_homes[name], undecided)
+        answers = await asyncio.to_thread(
+            lambda: {name: _credential_states(*ask) for name, ask in asked.items()}) if asked else {}
+        result = []
+        for name in profile_names:
+            states, undecided = self._secondary_states_in_memory(name)
+            answer = answers.get(name, {})
+            # One that went down while the thread read has no answer yet: it was wanted a moment ago.
+            states |= {p.value: answer.get(p.value, "unavailable") for p in undecided if p.value in only}
+            result.append({platform: state for platform, state in states.items() if platform in only})
+        return result
+
+
+def _credential_states(profile_home: Path, platforms: dict) -> dict:
+    """``unavailable`` or ``not_configured`` for each of *platforms* that neither runs nor is queued, by whether
+    the profile holds its bot credential. Blocking: it reads the profile's files."""
+    from gateway.run import _platform_has_bot_credential, _profile_runtime_scope
+    with _profile_runtime_scope(profile_home, hydrate_secrets=False):
+        return {p.value: "unavailable" if _platform_has_bot_credential(p, c) else "not_configured"
+                for p, c in platforms.items()}
 
 
 def reconcile_platforms_verb(runner: Any, loop: asyncio.AbstractEventLoop):

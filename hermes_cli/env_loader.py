@@ -974,8 +974,9 @@ def _listed_root_env(home: Path, *, elsewhere: bool | None = None) -> dict[str, 
         warn_once(f"{home}: cannot read {root_env} ({type(exc).__name__}); nothing is inherited for its "
                   f"{len(patterns)} secrets.inherit_env name pattern(s)")
         return {}
+    kept_back = never_inherited((root, home))
     raw = {name: value for name, value in load_env_file(root_env).items()
-           if any(fnmatchcase(name, pattern) for pattern in patterns) and not never_inherited(name, (root, home))}
+           if any(fnmatchcase(name, pattern) for pattern in patterns) and not kept_back(name)}
     if any("${" in value for value in raw.values()):
         resolved = resolve_home_dotenv_layers(root, include_managed=False, process_home=False)[0]
         raw = {name: resolved.get(name, "") for name in raw}
