@@ -28,13 +28,15 @@ rarely. Everything fails OPEN (no binding): the pool sidecar's
 
 from __future__ import annotations
 
-from hermes_cli import kanban_studio_capability as placement
 import json
 import logging
 import re
 import time
 from pathlib import Path
 from typing import Dict, Iterable, Mapping, Optional, Tuple
+
+from hermes_cli.kanban_studio_capability import placement_requirements
+from hermes_cli.kanban_records import RecordsUnreadable
 
 _log = logging.getLogger(__name__)
 
@@ -276,8 +278,8 @@ def studio_affinity_unplanned(rows, default_assignee: Optional[str], result, *, 
         # Same pin rule as the planned path: only a REAL pin (any/studio/a known
         # host) is the operator's call; a prose ``host: example.com`` line is not.
         try:
-            req = placement.placement_requirements(conn, row=r)
-        except placement.records.RecordsUnreadable:
+            req = placement_requirements(conn, row=r)
+        except RecordsUnreadable:
             continue
         pin, _ignored, _ = _kwp.effective_pin(r["body"], known, aliases, requirements=req)
         if pin is not None:

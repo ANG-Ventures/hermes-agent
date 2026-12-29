@@ -10,7 +10,6 @@ the board loop.
 
 from __future__ import annotations
 
-from hermes_cli import kanban_studio_capability as placement
 import logging
 import subprocess
 import sys
@@ -18,6 +17,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Tuple
 
+from hermes_cli import kanban_db_attrs as attrs, record_switch
 from hermes_cli import kanban_load_gate as klg
 from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli import placement_ledger as pledger
@@ -177,9 +177,9 @@ def any_remote_pin(boards, connect, known_hosts=(), aliases=None) -> bool:
     """A ready card on any board pins a KNOWN pool host (``host:<id>`` or a
     registry alias of one, t_cb2b888d)."""
     def pinned(conn):
-        if placement.record_switch.mode("placement") == "on":
+        if record_switch.mode("placement") == "on":
             ids = conn.execute("SELECT id FROM tasks WHERE status='ready' AND claim_lock IS NULL")
-            batch = placement.attrs.batch_requirements(conn, (r[0] for r in ids))
+            batch = attrs.batch_requirements(conn, (r[0] for r in ids))
             pins = (kwp.effective_pin(None, known_hosts, aliases, requirements=req)[0]
                     for req in batch.values())
         else:
@@ -671,3 +671,4 @@ def format_tick_line(gate, tick: GateTick, local: int, placed: list) -> str:
     hosts = ",".join(sorted({h for _t, h in placed})) or "-"
     return (f"kanban load gate: {tick.band} ({tick.spill_reason or '-'}: cpu {cpu}, load {load}) "
             f"local={local} remote={len(placed)} -> {hosts}")
+

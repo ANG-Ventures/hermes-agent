@@ -24,9 +24,11 @@ default).
 """
 from __future__ import annotations
 
-from hermes_cli import kanban_studio_capability as placement
 import re
 from typing import Optional
+
+from hermes_cli.kanban_studio_capability import placement_requirements
+from hermes_cli.kanban_records import RecordsUnreadable
 
 SWITCH = "studio_pin_guard"
 OVERRIDE_EVENT = "studio_pin_override"
@@ -75,30 +77,33 @@ def studio_step(body: Optional[str]) -> Optional[str]:
     return None
 
 
-def studio_pins(body: Optional[str]) -> list:
+def studio_pins(body: Optional[str], *, requirements=None) -> list:
     """How the body pins the Studio: ``host: studio``, ``requires: studio-host``, prose. ``[]`` = no pin."""
     from hermes_cli import kanban_host_capabilities as khc
     from hermes_cli import kanban_worker_pool as kwp
     pins = []
-    if kwp.card_pin(body) is not None:
+    host = requirements.host if requirements is not None else kwp.card_pin(body)
+    if host is not None:
         from hermes_cli import kanban_db as kb
         fleet = kb.kanban_home() / "fleet"     # the dispatcher's registry: `host: mac-studio-m3u` is the Studio
-        if kwp.resolve_pin(body, kwp.known_host_ids(fleet), kwp.pin_aliases(fleet))[0] == kwp.PIN_STUDIO:
+        if kwp.effective_pin(body, kwp.known_host_ids(fleet), kwp.pin_aliases(fleet),
+                             requirements=requirements)[0] == kwp.PIN_STUDIO:
             pins.append("host: studio")
-    if STUDIO_HOST_WORD in khc.declared_words(body):
+    words = requirements.hard if requirements is not None else khc.declared_words(body)
+    if STUDIO_HOST_WORD in words:
         pins.append(f"requires: {STUDIO_HOST_WORD}")
     if _PROSE_PIN_RE.search(body or ""):
         pins.append('"must run on the Studio"')
     return pins
 
 
-def verdict(body: Optional[str]) -> Optional[str]:
+def verdict(body: Optional[str], *, requirements=None) -> Optional[str]:
     """``browser`` | ``studio-host`` (the rule that refuses) or None. Ignores the switch."""
-    if not body:
+    if not body and requirements is None:
         return None
     from hermes_cli import kanban_host_capabilities as khc
-    words = khc.declared_words(body)
-    pins = studio_pins(body)
+    words = requirements.hard if requirements is not None else khc.declared_words(body)
+    pins = studio_pins(body, requirements=requirements)
     if pins and any(w in words for w in BROWSER_WORDS):
         return None if studio_step(body) else "browser"
     if STUDIO_HOST_WORD in words:
@@ -127,19 +132,15 @@ def record_override(conn, task_id: str, body: Optional[str], reason: str, *,
                     actor: Optional[str] = None) -> Optional[dict]:
     """One :data:`OVERRIDE_EVENT` when the body really would have been refused; else nothing."""
     try:
-        req = placement.placement_requirements(conn, task_id)
-    except placement.records.RecordsUnreadable:
+        req = placement_requirements(conn, task_id)
+    except RecordsUnreadable:
         return None
-    if req is not None:
-        # Create/edit preflight still validates the proposed text, before rows exist.
-        if studio_step(body) and any(word in req.hard for word in BROWSER_WORDS):
-            return None
-        body = placement.attrs.placement_lines(req)
-    rule = verdict(body)
+    rule = verdict(body, requirements=req)
     if rule is None:
         return None
     from hermes_cli import kanban_db as kb
-    payload = {"rule": rule, "pins": studio_pins(body), "reason": reason.strip(), "by": actor or "operator"}
+    payload = {"rule": rule, "pins": studio_pins(body, requirements=req),
+               "reason": reason.strip(), "by": actor or "operator"}
     with kb.write_txn(conn):
         kb._append_event(conn, task_id, OVERRIDE_EVENT, payload)
     return payload

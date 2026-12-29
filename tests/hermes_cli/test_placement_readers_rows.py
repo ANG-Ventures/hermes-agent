@@ -100,6 +100,18 @@ def test_browser(subject):
     assert event["pins"] == ["requires: studio-host"]
 
 
+def test_browser_keeps_prose_evidence_and_step(subject):
+    conn, row, _ = subject
+    tid = row["id"]
+    attrs.remove_attr(conn, tid, "requires")
+    attrs.set_attr(conn, tid, "requires", "browser-session", source="operator")
+    body = "Must run on the Studio"
+    event = browser.record_override(conn, tid, body, "local tools")
+    assert event["pins"] == ['"must run on the Studio"']
+    assert event["rule"] == "browser"
+    assert browser.record_override(conn, tid, body + ": first sign-in", "local tools") is None
+
+
 def test_gap(subject):
     conn, row, _ = subject
     assert gap._body_needs(conn, row["id"]) == "requires: studio-host"
@@ -112,6 +124,13 @@ def test_unreadable(subject):
     assert "unreadable" in pause.hard_need("", "ci-a", {}, conn, tid)
     assert pause._pin_conflict(row, None, "ci-a", conn) == "attrs_unreadable"
     assert origin(*subject) == hold(*subject) == "attrs_unreadable"
+    row["origin_host"] = "ci-a"
+    assert cont.origin_route(conn, row, SimpleNamespace(pool_hosts=()),
+                             config={"placement": {"continuation": "enforce"}},
+                             states={}, caps=caps, dry_run=True) == ("wait", "attrs_unreadable")
+    result = SimpleNamespace(placement_affinity={})
+    affinity.studio_affinity_unplanned([row], None, result, conn=conn)
+    assert not result.placement_affinity
     assert port.hard_missing(row, caps, "ci-a", conn=conn) == []
     # A regular kb.connect would repair the dropped table on opening the board.
     import sqlite3

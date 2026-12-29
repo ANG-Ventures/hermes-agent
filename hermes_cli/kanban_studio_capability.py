@@ -37,7 +37,7 @@ from typing import Mapping, Optional
 from hermes_cli import kanban_db_attrs as attrs, kanban_records as records, record_switch
 
 
-def placement_requirements(conn=None, task_id="", *, row=None, cache=None):
+def placement_requirements(conn=None, task_id="", *, row=None, cache=None) -> Optional[attrs.Requirements]:
     """Reuse a dispatch view, or fetch one persisted card. None means parse the
     legacy body (also used before create); unreadable rows never mean no needs.
     """

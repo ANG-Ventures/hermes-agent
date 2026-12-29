@@ -5,11 +5,12 @@ root placement switch is deliberately independent of the capability switch.
 """
 from __future__ import annotations
 
-from hermes_cli import kanban_studio_capability as placement
 import json
 import time
 from typing import Optional
 
+from hermes_cli.kanban_studio_capability import placement_requirements
+from hermes_cli.kanban_records import RecordsUnreadable
 from hermes_cli import kanban_workspaces as _kws
 
 STUDIO = "studio"
@@ -100,8 +101,8 @@ def origin_hard_refusal(conn, row, pool, host: str, caps=None, *, requirements=N
     from hermes_cli import kanban_worker_hosts as kwh
     tid = row["id"]
     try:
-        req = requirements if requirements is not None else placement.placement_requirements(conn, row=row)
-    except placement.records.RecordsUnreadable:
+        req = requirements if requirements is not None else placement_requirements(conn, row=row)
+    except RecordsUnreadable:
         return "attrs_unreadable"
     reason = None
     target = next((h for h in pool.pool_hosts if h.name.lower() == host.lower()), None)
@@ -188,6 +189,8 @@ def origin_route(conn, row, pool, *, config: dict, states: dict, caps=None,
     target = next((h for h in pool.pool_hosts if h.name.lower() == host.lower()), None)
     reason = "origin host re-imaged? host-key mismatch" if state == "host_key_mismatch" else \
         origin_hard_refusal(conn, row, pool, host, caps)
+    if reason == "attrs_unreadable":
+        return "wait", reason
     now = int(time.time()) if now is None else now
     if reason is None and state == "unknown":
         from hermes_cli import kanban_placement_reasons as _pr

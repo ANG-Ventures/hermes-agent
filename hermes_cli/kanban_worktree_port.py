@@ -53,7 +53,6 @@ The reasons a GitHub worktree card may still stay on the Studio are
 
 from __future__ import annotations
 
-from hermes_cli import kanban_studio_capability as placement
 import hashlib
 import json
 import logging
@@ -67,6 +66,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
+
+from hermes_cli.kanban_studio_capability import placement_requirements
+from hermes_cli.kanban_records import RecordsUnreadable
 
 try:
     import fcntl
@@ -1700,8 +1702,8 @@ def hard_missing(row, caps, host: str, *, conn=None) -> List[str]:
     from hermes_cli import kanban_host_capabilities as _khc
     skills = [s for s in (_kb._json_or(row["skills"]) or []) if isinstance(s, str)]
     try:
-        req = placement.placement_requirements(conn, row=row)
-    except placement.records.RecordsUnreadable:
+        req = placement_requirements(conn, row=row)
+    except RecordsUnreadable:
         return []  # keep the bind; never hand over on an unknown requirement
     reqs, _none = _khc.derive(row["body"], skills, caps.cmap, requirements=req)
     pool = tuple(getattr(caps, "pool_hosts", ()) or ()) + (host,)

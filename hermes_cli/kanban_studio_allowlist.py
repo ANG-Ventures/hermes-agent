@@ -42,13 +42,15 @@ rule is also inert whenever t_9965b8d5's rule is off (its kill switch, Studio no
 """
 from __future__ import annotations
 
-from hermes_cli import kanban_studio_capability as placement
 import json
 import os
 import re
 import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
+
+from hermes_cli.kanban_studio_capability import placement_requirements
+from hermes_cli.kanban_records import RecordsUnreadable
 
 KNOB = "studio_default_deny"
 WAIT_PREFIX = "studio_default_deny"
@@ -273,7 +275,7 @@ def unrouted_hold(conn, row, caps, *, studio_on: bool, kcfg: Optional[Mapping], 
         return None
     try:
         why = resolved_capability(row, caps, stand_in, conn=conn)
-    except placement.records.RecordsUnreadable:
+    except RecordsUnreadable:
         return "attrs_unreadable"
     return decide(conn, row, why, enabled=enabled, allow=allow, assignee=row["assignee"] or default_assignee)
 
@@ -288,7 +290,7 @@ def resolved_capability(row, caps, stand_in: str, *, conn=None) -> dict:
         skills = tuple(s for s in (json.loads(row["skills"] or "[]") or []) if isinstance(s, str))
     except (TypeError, ValueError):
         skills = ()
-    req = placement.placement_requirements(conn, row=row)
+    req = placement_requirements(conn, row=row)
     words = req.hard if req is not None else _khc.declared_words(row["body"])
     why = _ksc.studio_capability(words, skills, getattr(caps, "cmap", None))
     if why is None:

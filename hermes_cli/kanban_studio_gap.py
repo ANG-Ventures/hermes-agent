@@ -45,11 +45,13 @@ override behaves exactly as before this module. Cost: one sqlite read per gap ov
 """
 from __future__ import annotations
 
-from hermes_cli import kanban_studio_capability as placement
 import math
 import re
 from pathlib import Path
 from typing import Iterable, Optional
+
+from hermes_cli.kanban_studio_capability import placement_requirements
+from hermes_cli.kanban_records import RecordsUnreadable
 
 KILL_FILE = ("state", "studio-capability-gap", "gap-gate.off")
 STAND_INS = frozenset({"operator_admit", "pool_unavailable", "review_lane", "browser_join"})
@@ -211,8 +213,8 @@ def _after_closure(reg: tuple, done_reg: tuple, completed: Optional[int], done_e
 def _body_needs(conn, task_id: str) -> str:
     from hermes_cli import kanban_host_capabilities as khc
     try:
-        req = placement.placement_requirements(conn, task_id)
-    except placement.records.RecordsUnreadable:
+        req = placement_requirements(conn, task_id)
+    except RecordsUnreadable:
         return "attrs_unreadable"
     if req is not None:
         words = req.hard + (("none",) if req.none_declared else ())

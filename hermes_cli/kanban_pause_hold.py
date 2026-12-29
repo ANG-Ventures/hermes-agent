@@ -64,13 +64,15 @@ resume pin lapses at
 
 from __future__ import annotations
 
-from hermes_cli import kanban_studio_capability as placement
 import json
 import logging
 import os
 import time
 from pathlib import Path
 from typing import Optional
+
+from hermes_cli.kanban_studio_capability import placement_requirements
+from hermes_cli.kanban_records import RecordsUnreadable
 
 _log = logging.getLogger(__name__)
 
@@ -461,8 +463,8 @@ def hard_need(body: Optional[str], host: str, cache: dict, conn=None, task_id: s
     ``--workspace-of X`` (the card works in X's directory); a ``--continues`` transfer of state on ``host``. The two
     state needs are read from ``conn`` only; with no ``conn`` only the pin counts."""
     try:
-        req = placement.placement_requirements(conn, task_id, cache=cache) if task_id else None
-    except placement.records.RecordsUnreadable as exc:
+        req = placement_requirements(conn, task_id, cache=cache) if task_id else None
+    except RecordsUnreadable as exc:
         return f"an unreadable need ({type(exc).__name__})"
     if pinned_to(body, host, cache, requirements=req):
         return f"the host: pin {host}"
@@ -696,8 +698,8 @@ def _decide(origin_host, task_id, cache, body=None, conn=None):
                 need = hard_need(body, host, cache, conn, task_id)
             return legacy if need is None else ("wait", f"{fwa[1][:-1]} needs {need})")
         try:
-            req = placement.placement_requirements(conn, task_id, cache=cache)
-        except placement.records.RecordsUnreadable:
+            req = placement_requirements(conn, task_id, cache=cache)
+        except RecordsUnreadable:
             return fwa
         if not pinned_to(body, host, cache, requirements=req):
             return legacy                                   # unpinned: the allocator re-places it (t_72362742)
@@ -851,8 +853,8 @@ def _pin_conflict(r, current, host: str, conn=None, pool=None, caps=None, cache=
     from hermes_cli import kanban_worker_pool as _kwp
     body = _row(r, "body")
     try:
-        req = placement.placement_requirements(conn, row=r, cache=cache)
-    except placement.records.RecordsUnreadable:
+        req = placement_requirements(conn, row=r, cache=cache)
+    except RecordsUnreadable:
         return "attrs_unreadable"
     if body or req is not None:
         pin, _ignored, _ = _kwp.effective_pin(body, (), requirements=req)
