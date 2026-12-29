@@ -16,7 +16,7 @@ HOLD = "_review-hold"
 OPERATOR = "operator:apollo"
 
 
-def _lines(env):
+def _lines(env):  # health: allow F811 -- a pytest fixture
     return [s for s in env["adapter"].sent if s["text"].startswith("📌")]
 
 
@@ -26,7 +26,7 @@ def _switch_off():
     path.touch()
 
 
-def _parked_card(env, **kw):
+def _parked_card(env, **kw):  # health: allow F811 -- a pytest fixture
     tid = _operator_card(**kw)
     _parked(tid, "blocked")
     _tick(env)   # the first tick only sets the comment floor
@@ -40,7 +40,7 @@ def _hand_back(tid, reviewer=HOLD):
 
 
 @pytest.mark.parametrize("card", [{}, {"mode": "notify"}, {"chat": OTHER_CHAT}, {"assignee": "human:apollo"}])
-def test_each_foreign_comment_is_one_line_and_no_turn(env, gate, card):
+def test_each_foreign_comment_is_one_line_and_no_turn(env, gate, card):  # health: allow F811 -- a pytest fixture
     tid = _parked_card(env, **card)
     _comment(env, tid, "ruling: take B\nand land it")
     _comment(env, tid, "second ruling, the same minute")
@@ -52,13 +52,13 @@ def test_each_foreign_comment_is_one_line_and_no_turn(env, gate, card):
     assert "second ruling" in second["text"]
 
 
-def test_the_subscribed_sessions_own_comment_is_no_news(env, gate):
+def test_the_subscribed_sessions_own_comment_is_no_news(env, gate):  # health: allow F811 -- a pytest fixture
     tid = _parked_card(env)
     _comment(env, tid, "note to self", session=env["owner"].session_id)
     assert _tick(env) == [] and _lines(env) == []
 
 
-def test_a_home_moved_to_the_operator_is_one_line(env, gate):
+def test_a_home_moved_to_the_operator_is_one_line(env, gate):  # health: allow F811 -- a pytest fixture
     tid = _parked_card(env)
     _home_moved(env, tid, actor=SENDER, previous=SENDER, to=OPERATOR)
     _tick(env)
@@ -70,7 +70,7 @@ def test_a_home_moved_to_the_operator_is_one_line(env, gate):
 
 @pytest.mark.parametrize("why", [BUSY, None])
 @pytest.mark.parametrize("reviewer", [HOLD, None])
-def test_a_handback_is_one_turn_on_the_hold_lane_and_under_host_load(env, gate, why, reviewer):
+def test_a_handback_is_one_turn_on_the_hold_lane_and_under_host_load(env, gate, why, reviewer):  # health: allow F811 -- a pytest fixture
     gate["why"] = why
     tid = _operator_card()
     _hand_back(tid, reviewer)
@@ -82,7 +82,7 @@ def test_a_handback_is_one_turn_on_the_hold_lane_and_under_host_load(env, gate, 
         assert not [e for e in kb.list_events(conn, tid) if e.kind == "notify_suppressed"]
 
 
-def test_a_line_whose_send_failed_is_sent_on_a_later_tick(env, gate, monkeypatch):
+def test_a_line_whose_send_failed_is_sent_on_a_later_tick(env, gate, monkeypatch):  # health: allow F811 -- a pytest fixture
     tid = _parked_card(env)
     _comment(env, tid, "ruling")
     send = env["adapter"].send
@@ -98,7 +98,7 @@ def test_a_line_whose_send_failed_is_sent_on_a_later_tick(env, gate, monkeypatch
     assert len(_lines(env)) == 1
 
 
-def test_the_switch_file_is_read_per_event(env, gate):
+def test_the_switch_file_is_read_per_event(env, gate):  # health: allow F811 -- a pytest fixture
     tid = _parked_card(env)
     _switch_off()
     _comment(env, tid, "ruling")

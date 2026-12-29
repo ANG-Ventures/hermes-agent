@@ -1195,6 +1195,22 @@ def routed_recipient(item: dict) -> str:
     return str(p.get("recipient_session_key") or "").strip()
 
 
+def _classify_handback(kb: Any, conn: Any, r: Any, item: dict, pr_health: Optional[PrHealthFn],
+                       memo: dict) -> Optional[dict]:
+    payload = item["payload"] or {}
+    if _oph.is_handback(item["actor_profile"], r["home_sid"]):
+        return {**item, "trigger": TRIGGER_HANDBACK, "reason": _clip(payload.get("summary"), 400)}
+    # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the
+    # operator writes a fresh review_requested that wakes as usual.
+    if kb.is_review_hold_assignee(payload.get("reviewer")):
+        return None
+    verdict = handback_pr_verdict(kb, conn, {"id": r["task_id"], "result": r["result"]}, payload,
+                                  r["run_id"], pr_health, memo)
+    if not verdict["state"]:
+        return None
+    return {**item, "trigger": TRIGGER_RED_HANDBACK, "pr_state": verdict["state"], "red_keys": verdict["keys"]}
+
+
 def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
                   memo: dict, assess: bool) -> Optional[dict]:
     if wake_off(r["body"]):
@@ -1254,19 +1270,8 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
         item.update(trigger=TRIGGER_WOKE_NONSPAWNABLE, assignee=str(r["assignee"]))
         if r["assignee"] == "human:apollo":
             item.update(idle_todo=bool((payload or {}).get("idle_todo")), **park_facts(conn, r["task_id"], r["id"]))
-    elif _oph.is_handback(kind, item["actor_profile"], r["home_sid"]):
-        item.update(trigger=TRIGGER_HANDBACK, reason=_clip((payload or {}).get("summary"), 400))
     elif kind == "review_requested":
-        # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the
-        # operator writes a fresh review_requested that wakes as usual.
-        if kb.is_review_hold_assignee((payload or {}).get("reviewer")):
-            return None
-        verdict = handback_pr_verdict(kb, conn, {"id": r["task_id"], "result": r["result"]}, payload,
-                                      r["run_id"], pr_health, memo)
-        if not verdict["state"]:
-            return None
-        item.update(trigger=TRIGGER_RED_HANDBACK, pr_state=verdict["state"],
-                    red_keys=verdict["keys"])
+        return _classify_handback(kb, conn, r, item, pr_health, memo)
     elif kind == "review_deadman":
         # t_1e0ffee4: the review deadman's tier-1 page as an event (hermes-home kanban-review-deadman.py)
         item.update(trigger=TRIGGER_REVIEW_DEADMAN, waiting_min=(payload or {}).get("waiting_min"))
@@ -1429,8 +1434,9 @@ def subscription_entry(runner: Any, sub: dict) -> Any:
 def resolve_card_owner(kb: Any, runner: Any, card: dict, current: dict,
                        read_row: Callable[[str], Optional[dict]]):
     """:func:`resolve_owner`, and for a needs_input block or a handback (t_f4e8ecde) of an ``operator:<name>`` card the
-    live session of the chat that is subscribed to be woken (t_9d1c4129). Such a card has no session of its own, so when the contention
-    gate sent the subscription's wake as a notify, the block reached nobody (t_b8cc2b1e, 2026-12-28 11:37, 2 h 20).
+    live session of the chat that is subscribed to be woken (t_9d1c4129). Such a card has no session of its own, so
+    when the contention gate sent the subscription's wake as a notify, the block reached nobody (t_b8cc2b1e,
+    2026-12-28 11:37, 2 h 20).
     A human-owned card is left out: the notifier defers that wake itself (``kanban_wake_defer``)."""
     from types import SimpleNamespace
 
@@ -1465,6 +1471,13 @@ def is_chat_origin(entry: Any) -> bool:
         return False
     plat = str(getattr(getattr(origin, "platform", None), "value", getattr(origin, "platform", "")))
     return plat.lower() not in _NON_CHAT_PLATFORMS
+
+
+def sub_wake_kinds(task: Any) -> frozenset:
+    """:data:`SUB_WAKE_KINDS`, and on an operator-homed card every handback: the owner-wake gives each one a turn too."""
+    from hermes_cli.kanban_db import is_operator_home
+
+    return SUB_WAKE_KINDS | {"review_requested"} if is_operator_home(getattr(task, "session_id", None)) else SUB_WAKE_KINDS
 
 
 def _log_needs_input_cut(key: str, before: list[dict], after: list[dict], why: str) -> None:
@@ -1718,13 +1731,17 @@ def _expire_held(state, key, now):
         state.pending.pop(key, None)
 
 
-async def _post_operator_lines(runner, state, key, card, current, now):
+async def _posted_as_lines(runner, state, key, card, current, now):
+    """Whether these are the lines of an operator-homed card. Not any more, once the card has a session for its home
+    or the switch is off: then they take the owner path. A line whose send failed stays in ``card``."""
+    if not key.endswith(_oph.LINE_KEY) or current.get("home_conversation_id") or not _oph.routes(card["home_sid"]):
+        return False
     owed = await _oph.post_lines(runner, card, current)
     for i in card["items"]:
         if i["trigger"] == TRIGGER_HOME_MOVED and i not in owed:
             state.moves_woken[f"{card['board']}|{i['event_id']}"] = now
     card["items"] = owed
-    _expire_held(state, key, now)
+    return True
 
 
 async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_on, finish):
@@ -1833,17 +1850,13 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         if current is None or wake_off(current.get("body")):
             state.pending.pop(key, None)  # card gone, or opted out while held
             continue
-        live = _live_items(card, current, now)
-        if not live:
-            state.pending.pop(key, None)
-            continue
-        card["items"] = live
+        card["items"] = _live_items(card, current, now)
         # t_3151f3fd: a routed review_deadman keeps the recipient the producer resolved
         card["home_sid"] = card.get("recipient") or str(current.get("session_id") or "")
         card["title"] = current.get("title") or card.get("title") or ""
-        if key.endswith(_oph.LINE_KEY) and not current.get("home_conversation_id") and _oph.routes(card["home_sid"]):
-            await _post_operator_lines(runner, state, key, card, current, now)
-            continue   # re-homed to a session since, or switched off: the owner path below
+        if not card["items"] or await _posted_as_lines(runner, state, key, card, current, now):
+            _expire_held(state, key, now)
+            continue
         try:
             entry = await asyncio.to_thread(resolve_card_owner, kb, runner, card, current, _hr.read_session_row)
             cid = None if card.get("recipient") else current.get("home_conversation_id")

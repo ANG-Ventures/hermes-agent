@@ -38,12 +38,12 @@ def is_line(kind: Any) -> bool:
     return kind not in TERMINAL_KINDS
 
 
-def is_handback(kind: Any, actor_profile: Any, home_sid: Any) -> bool:
-    """A ``review_requested`` the operator did not write itself."""
+def is_handback(actor_profile: Any, home_sid: Any) -> bool:
+    """Whether a ``review_requested`` of this card is a turn: any the operator did not write itself."""
     from gateway.kanban_notify_suppress import is_operator_own_echo
 
-    return kind == "review_requested" and routes(home_sid) and not is_operator_own_echo(
-        {"kind": kind, "actor_profile": actor_profile}, home_sid, str(home_sid).partition(":")[2])
+    return routes(home_sid) and not is_operator_own_echo(
+        {"kind": "review_requested", "actor_profile": actor_profile}, home_sid, str(home_sid).partition(":")[2])
 
 
 def newest_first(subs: Optional[Iterable[dict]]) -> list[dict]:
