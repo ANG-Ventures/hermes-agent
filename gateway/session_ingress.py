@@ -787,6 +787,7 @@ async def deliver_response(adapter, event, session_key, response):
     """Send a turn's reply; whether it was delivered (``_process_message_background``'s verdict:
     nothing to send, or at least one send that succeeded)."""
     from gateway.platforms.base import _thread_metadata_for_event, _mark_notify_metadata
+    from gateway.platforms.base_attachment_ledger import owing_attachments
     from gateway.profile_scope_prefetch import prefetched_delivery_scopes
     text, ttl = adapter._unwrap_ephemeral(response)
     if not text:
@@ -798,11 +799,12 @@ async def deliver_response(adapter, event, session_key, response):
     async with prefetched_delivery_scopes(adapter, event), AsyncExitStack() as cleanup:
         extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0, cleanup=cleanup)
         metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
-        if extracted.text_content and not voice_only:
-            await adapter._send_final_text(event, session_key, extracted.text_content,
-                                           metadata, ttl > 0, ttl, results.append)
-        await adapter._deliver_attachments(event, extracted, metadata, anything_sent=bool(results) or voice_only,
-                                           record_delivery=results.append)
+        async with owing_attachments(adapter, event, session_key, extracted, metadata, ephemeral=ttl > 0):
+            if extracted.text_content and not voice_only:
+                await adapter._send_final_text(event, session_key, extracted.text_content,
+                                               metadata, ttl > 0, ttl, results.append)
+            await adapter._deliver_attachments(event, extracted, metadata, anything_sent=bool(results) or voice_only,
+                                               record_delivery=results.append)
     if voice_only and not results:
         return True  # the voice delivered it
     return any(getattr(result, 'success', False) for result in results if result is not None)

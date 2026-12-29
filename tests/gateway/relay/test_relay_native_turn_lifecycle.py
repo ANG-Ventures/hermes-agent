@@ -28,13 +28,13 @@ EYES, OK, FAIL = '👀', '✅', '❌'
 
 
 @asynccontextmanager
-async def _relay(runner, *, refusing_chats=(), reconnect=False, post=None):
+async def _relay(runner, *, refusing_chats=(), reconnect=False, post=None, ops=()):
     """A real relay transport + adapter fronting Slack (``react`` advertised) against a fixture
     connector that answers every outbound frame; every ``send`` to a chat in ``refusing_chats`` is
     refused. With *reconnect* the transport dials again when its link ends, and the connector writes
     again, in order, what it sent with a ``bufferId`` and has no ACK for (``send.links`` counts the
     links). *post* (async, gets the action) is the connector's platform send: each frame then runs in its own
-    task, as the real connector's do, and is answered once *post* returns. Yields ``(send, outgoing, adapter)``."""
+    task, as the real connector's do, and is answered once *post* returns. *ops* are advertised too. Yields ``(send, outgoing, adapter)``."""
     from gateway.relay.adapter import RelayAdapter
     from gateway.relay.descriptor import CapabilityDescriptor
     from gateway.relay.ws_transport import WebSocketRelayTransport
@@ -42,7 +42,7 @@ async def _relay(runner, *, refusing_chats=(), reconnect=False, post=None):
     outgoing, ready, links, owed, described = [], asyncio.Queue(), [], {}, asyncio.Event()
     described.set()  # cleared by a test: the next link is up and its descriptor waits
     descriptor = CapabilityDescriptor(1, 'slack', 'Fixture', 4096, False, True, True, 'plain', 'chars',
-                                      supported_ops=('send', 'edit', 'typing', 'react'))
+                                      supported_ops=('send', 'edit', 'typing', 'react', *ops))
 
     posting = set()
 

@@ -468,3 +468,30 @@ async def test_a_hung_send_does_not_hold_a_restart_past_its_drain_budget(monkeyp
     assert _stored('session_admissions', 'status')[-1] == 'queued'
     assert 'three' not in chat.ran
     assert 'attempting' in _ledger_states(), 'the cut reply is not owed to the next boot'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ended_by', ['/stop', 'teardown'])
+async def test_a_file_cut_after_its_text_is_owed_unless_the_user_stopped_it(monkeypatch, tmp_path, queue, ended_by):
+    from gateway import delivery_ledger
+    monkeypatch.setenv('HERMES_MEDIA_ALLOW_DIRS', str(tmp_path))
+    file, uploading = tmp_path / 'report.pdf', asyncio.Event()
+    file.write_bytes(b'content')
+
+    class Uploading(HeldAdapter):
+        async def send_document(self, *_args, **_kwargs):
+            uploading.set()
+            await asyncio.Event().wait()
+    chat = await _chat(monkeypatch, adapter=Uploading())
+    await chat.say(f'here MEDIA:{file}')
+    await asyncio.wait_for(uploading.wait(), 15)
+    if ended_by == 'teardown':
+        await chat.adapter.cancel_background_tasks()
+    else:
+        await chat.say(ended_by)
+        await async_wait_until(lambda: not chat.adapter._background_tasks, what='every sender to end')
+    pid, _started = delivery_ledger._owner_stamp()
+    monkeypatch.setattr(delivery_ledger, '_owner_stamp', lambda: (pid + 1, 1))  # the next boot
+    monkeypatch.setattr(delivery_ledger, '_owner_alive', lambda pid, started: False)
+    owed = [row['routing_metadata']['attachment']['path'] for row in delivery_ledger.sweep_recoverable()]
+    assert owed == ([str(file)] if ended_by == 'teardown' else [])
