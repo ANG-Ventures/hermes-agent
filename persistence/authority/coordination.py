@@ -672,6 +672,10 @@ class CoordinationRepository(SubagentLedger, UndeliveredChatReads, Protocol):
         """An ``attempting`` row stamped exactly to ``owner`` returns to ``failed`` with one attempt refunded (not below 0) and the error; ``owner.started_at`` None is False with no store access."""
         ...
 
+    def change_obligation_attempts(self, *, obligation_id: str, delta: int, owner: OwnerStamp) -> bool:
+        """``attempts`` plus ``delta`` (not below 0) on an ``attempting`` row stamped exactly to ``owner``, nothing else; a ``failed`` one can only gain; ``owner.started_at`` None is False with no store access."""
+        ...
+
     def sweep_recoverable_obligations(self, *, now: Optional[float] = None, deliverable_platforms: Optional[frozenset[str]] = None, deliverable_targets: Optional[frozenset[tuple[str, str]]] = None, owner: OwnerStamp, dead_owners: frozenset[RecordedOwner]) -> tuple[ClaimedObligation, ...]:
         """One write: the sweep loop, with ``dead_owners`` as the owner probe (a stamp not in the set counts as live); exhausted rows abandoned, a flood row inside its wait adopted, else a claim guarded on the previous owner."""
         ...

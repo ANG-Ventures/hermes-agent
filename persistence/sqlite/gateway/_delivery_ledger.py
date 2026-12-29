@@ -222,6 +222,18 @@ class DeliveryObligationVerbs:
         with translated():
             return self._obligation_write(_do)
 
+    def change_obligation_attempts(self, *, obligation_id: str, delta: int, owner: OwnerStamp) -> bool:
+        if owner.started_at is None:
+            return False
+        def _do(conn):
+            return bool(conn.execute(
+                """UPDATE delivery_obligations SET attempts=MAX(0, attempts + ?)
+                    WHERE obligation_id=? AND (state='attempting' OR (state='failed' AND ? > 0))
+                      AND owner_pid IS ? AND owner_started_at IS ?""",
+                (delta, obligation_id, delta, owner.pid, owner.started_at)).rowcount)
+        with translated():
+            return self._obligation_write(_do)
+
     # The caller probes owner liveness and passes the dead owners as ``dead_owners``.
     def sweep_recoverable_obligations(self, *, now: Optional[float] = None,
                                       deliverable_platforms: Optional[frozenset[str]] = None,

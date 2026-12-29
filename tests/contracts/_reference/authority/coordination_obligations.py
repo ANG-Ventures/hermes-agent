@@ -136,6 +136,15 @@ class ObligationLedger:
         row.update(state="failed", attempts=max(0, row["attempts"] - 1), updated_at=time.time(), last_error=error[:500] if error else None)
         return True
 
+    def change_obligation_attempts(self, *, obligation_id: str, delta: int, owner: OwnerStamp) -> bool:
+        row = self._obligations().get(obligation_id)
+        if owner.started_at is None or row is None or not _stamped(row, owner):
+            return False
+        if row["state"] != "attempting" and not (row["state"] == "failed" and delta > 0):
+            return False
+        row.update(attempts=max(0, row["attempts"] + delta))
+        return True
+
     def sweep_recoverable_obligations(self, *, now: Optional[float] = None, deliverable_platforms: Optional[frozenset[str]] = None, deliverable_targets: Optional[frozenset[tuple[str, str]]] = None, owner: OwnerStamp, dead_owners: frozenset[RecordedOwner]) -> tuple[ClaimedObligation, ...]:
         now = now if now is not None else time.time()
         claimed: list[ClaimedObligation] = []

@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from gateway.platforms._shared import note_send, request_never_left, thread_archived
+from gateway.platforms._shared import request_never_left, thread_archived
 from gateway.platforms.base import SendResult
 
 logger = logging.getLogger(__name__)
@@ -107,7 +107,6 @@ class DiscordSplitSendMixin:
                     await self._archived_thread_receipt(channel, target, content, reply_to, metadata)
                 break
             delivered.append(str(msg.id))
-            note_send("part")
         self._note_sent(target, delivered, prior, content, metadata)
         return failure or SendResult(
             success=True, message_id=delivered[0] if delivered else None, raw_response={"message_ids": list(delivered)})

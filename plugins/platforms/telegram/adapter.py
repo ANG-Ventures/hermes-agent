@@ -3641,7 +3641,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Send a message to a Telegram chat."""
-        note_send("waiting")
+        note_send(waiting=True)
         if not self._bot:
             live = self._replacement_telegram_adapter()
             if live is not None:
@@ -3662,7 +3662,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # One chat at a time (held only around the API calls, never across the reconnect wait above), so
         # two concurrent split replies to one chat cannot interleave their chunks (#114396).
         async with self._chat_send_lock(chat_id):
-            note_send("started")
+            note_send(waiting=False)
             result = await self._send_text_locked(chat_id, content, reply_to, metadata)
         return explain_username_chat_not_found(result, chat_id)  # live sends bypass standalone_send
 
@@ -3722,7 +3722,6 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 return self._with_partial_send(outcome, chunks[len(delivered) - prior:], delivered)
             msg, used_thread_fallback = outcome
             delivered.append(str(msg.message_id))
-            note_send("part")
             # Telegram echoes no body in ``reply_to_message``: a later quote-reply resolves only here.
             await self._record_sent_text(chat_id, msg.message_id, quotable_text(chunk, mdv2=True))
         await self._retrigger_typing(chat_id, metadata)

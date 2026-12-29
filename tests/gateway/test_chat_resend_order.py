@@ -7,7 +7,6 @@ The real runner, delivery ledger and SQLite; the adapter is a stub whose sends b
 
 import asyncio
 import sqlite3
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -509,10 +508,11 @@ async def test_hung_chats_are_parked_and_starve_nobody(rig, monkeypatch):
     await rig.sent("Y1", "H0-new")
     await live
     from gateway.delivery_ledger import pending_retries
-    for oid in (*hung, "H0-next"):
+    for oid in hung:
         await rig.state(oid, "failed")
+    await rig.sent("H0-next")
     assert rig.wire.open == 0
-    assert "H0-next" not in rig.wire.begun, "the rest of a hung chat waits with it"
+    assert rig.wire.sent.index("H0-new") < rig.wire.sent.index("H0-next")
     assert [r["platform"] for r in await asyncio.to_thread(pending_retries)] == ["telegram"], "a timer owns them"
     assert ("telegram", "default") in rig.runner._flood_redelivery_tasks
 
@@ -715,23 +715,18 @@ DEADLINE = 120
 
 
 class Telling(Wire):
-    """A wire that reports its steps as an adapter does. ``locked``: chats whose send lock is taken.
-    ``parts[text]``: one event per message of a split reply."""
+    """A wire that says when its request starts, as Telegram does. ``locked``: chats whose send lock is taken."""
 
     def __init__(self, runner=None):
         super().__init__(runner)
-        self.locked, self.parts, self.part_out = {}, {}, []
+        self.locked = {}
 
     async def send(self, chat_id, content, reply_to=None, metadata=None):
         from gateway.platforms._shared import note_send
-        note_send("waiting")
+        note_send(waiting=True)
         if chat_id in self.locked:
             await self.locked[chat_id].wait()
-        note_send("started")
-        for gate in self.parts.get(text := content.split("\n")[-1], ()):
-            await gate.wait()
-            self.part_out.append(text)
-            note_send("part")
+        note_send(waiting=False)
         return await super().send(chat_id, content, reply_to, metadata)
 
 
@@ -782,16 +777,17 @@ async def test_a_last_attempt_behind_a_long_telegram_upload_is_sent_when_the_upl
 
 @pytest.mark.asyncio
 async def test_a_wait_for_the_lock_spends_no_attempt(rig, pass_time):
-    """Not on its last attempt: the row goes back to the retry timer as if it had not been claimed."""
+    """Not on its last attempt: the row stays queued as if it had not been claimed."""
     telling(rig).locked["X"] = asyncio.Event()
     failed("X1", "X")
     rig.sweep()
     await rig.state("X1", "attempting")
     await rig.quiet()
     await pass_time(DEADLINE + 1)
-    await rig.state("X1", "failed")
     assert attempts("X1") == 0
     rig.wire.locked["X"].set()
+    await rig.state("X1", "delivered")
+    assert rig.wire.begun == ["X1"]
 
 
 @pytest.mark.asyncio
@@ -832,91 +828,13 @@ async def test_chats_that_wait_for_their_lock_starve_no_other_chat(rig, pass_tim
     assert sorted(wire.begun) == ["L0", "L1", "Y1"]
 
 
-# ---- a split reply -------------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_a_split_reply_that_keeps_going_out_is_not_cut(rig, pass_time):
-    """Three messages, 110 s apart. A new reply that has waited its two minutes lets it finish too."""
-    wire = telling(rig)
-    gates = wire.parts["X1"] = [asyncio.Event() for _ in range(3)]
-    failed("X1", "X")
-    rig.sweep()
-    await rig.state("X1", "attempting")
-    await rig.quiet()
-    live = rig.live("X2")
-    for gate in gates:
-        await rig.quiet()
-        await pass_time(DEADLINE - 10)
-        gate.set()
-        await rig.quiet()
-    await live
-    assert wire.part_out == ["X1"] * 3
-    assert wire.sent == ["X1", "X2"]
-
-
-@pytest.mark.asyncio
-async def test_a_split_reply_that_stops_is_cut(rig, pass_time):
-    wire = telling(rig)
-    gates = wire.parts["X1"] = [asyncio.Event() for _ in range(3)]
-    gates[0].set()
-    failed("X1", "X")
-    rig.sweep()
-    await async_wait_until(lambda: wire.part_out == ["X1"])
-    await pass_time(DEADLINE + 1)
-    await rig.state("X1", "failed")
-    assert attempts("X1") == 1, "part of it is out: this attempt was made"
-
-
-async def _parts_noted(send):
-    from gateway.platforms._shared import SendProgress, send_progress
-    progress = SendProgress(at=0.0)
-
-    async def noted():
-        send_progress.set(progress)
-        return await send()
-    assert (await asyncio.create_task(noted())).success
-    return progress
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("rich", [False, True], ids=["markdown", "rich"])
-async def test_telegram_tells_each_message_of_a_split_reply(monkeypatch, rich):
-    from gateway.platforms.base import SendResult
-    from plugins.platforms.telegram import rich_parts
-    from plugins.platforms.telegram.adapter import TelegramAdapter
-    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="test-token"))
-    adapter._bot = MagicMock(send_message=AsyncMock(return_value=MagicMock(message_id=1)))
-    adapter.truncate_message = lambda content, max_len, **kw: ["one", "two", "three"]
-    if rich:
-        monkeypatch.setattr(adapter, "_should_attempt_rich", lambda *a, **kw: False)
-        monkeypatch.setattr(adapter, "_needs_rich_rendering", lambda *a: True)
-        monkeypatch.setattr(adapter, "_rich_delivery_enabled", lambda: True)
-        monkeypatch.setattr(adapter, "_rich_content_ok", lambda *a, **kw: True)
-        monkeypatch.setattr(adapter, "_try_send_rich", AsyncMock(return_value=SendResult(success=True, message_id="1")))
-        monkeypatch.setattr(rich_parts, "_fitting_parts", lambda *a: ["one", "two", "three"])
-    progress = await _parts_noted(lambda: adapter.send("12345", "long"))
-    assert (progress.parts, progress.waiting) == (3, False)
-    assert adapter._bot.send_message.await_count == (0 if rich else 3)
-
-
-@pytest.mark.asyncio
-async def test_discord_tells_each_message_of_a_split_reply(monkeypatch):
-    from plugins.platforms.discord.adapter import DiscordAdapter
-    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
-    channel = SimpleNamespace(id=5, send=AsyncMock(return_value=SimpleNamespace(id=1)))
-    adapter._client = SimpleNamespace(get_channel=lambda _id: channel, fetch_channel=AsyncMock(return_value=channel))
-    monkeypatch.setattr(adapter, "_is_forum_parent", lambda _channel: False)
-    adapter.truncate_message = lambda content, max_len, **kw: ["one", "two", "three"]
-    assert (await _parts_noted(lambda: adapter.send("5", "long"))).parts == 3
-    assert channel.send.await_count == 3
-
-
 # ---- a new reply behind older ones ---------------------------------------------------------------
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("resending_for", [0, 60], ids=["same-time", "resend-began-first"])
+@pytest.mark.parametrize("resending_for", [0, 30], ids=["same-time", "resend-began-first"])
 async def test_a_new_reply_waits_one_deadline_behind_three_hung_last_attempts(rig, pass_time, resending_for):
-    """The person sees the new reply first; the older ones follow in their own order at the next reconnect."""
+    """The person sees the new reply first, then the older ones in their order. The one that was hanging was cut,
+    so it comes last: at the next reconnect or start, since it was on its last attempt."""
     older = ["X1", "X2", "X3"]
     for oid in older:
         failed(oid, "X")
@@ -932,28 +850,121 @@ async def test_a_new_reply_waits_one_deadline_behind_three_hung_last_attempts(ri
         waited += 10
     assert rig.wire.sent == ["X4"]
     assert waited <= DEADLINE + 10, f"the new reply waited {waited} s"
-    for oid in older:
-        await rig.state(oid, "failed")
-        assert attempts(oid) == 2, "none of them lost its last attempt"
+    assert [attempts(oid) for oid in older] == [2, 2, 2], "none of them lost its last attempt"
     rig.release()
+    await rig.sent("X4", "X2", "X3")
     await rig.sweep()
     await rig.sent(*older)
-    assert rig.wire.sent == ["X4", *older]
+    assert rig.wire.sent == ["X4", "X2", "X3", "X1"]
 
 
 @pytest.mark.asyncio
-async def test_no_resend_starts_just_before_a_new_reply_stops_waiting(rig, pass_time):
+async def test_no_resend_starts_just_before_a_new_reply_stops_waiting(rig, pass_time, monkeypatch):
     """It would be cut at once and arrive twice."""
     failed("X1", "X")
     failed("X2", "X")
     rig.block("X1", "X2")
     rig.sweep()
     await rig.begun("X1")
-    live = rig.live("X3")
-    await rig.quiet()
+    live = await rig.live_waiting("X3", monkeypatch)
     await pass_time(DEADLINE - 10)
     rig.release("X1")
     await live
+    await rig.begun("X2")
+    assert rig.wire.begun == ["X1", "X3", "X2"]
+
+
+# ---- rows a new reply went past: kept by this process, saved for the next one ----------------------
+
+DAY = 24 * 3600
+
+
+def age(oid, *, created, refused):
+    """The reply is ``created`` seconds old and the platform refused it ``refused`` seconds ago."""
+    execute("UPDATE delivery_obligations SET created_at = created_at - ?, updated_at = updated_at - ?"
+            " WHERE obligation_id = ?", created, refused, oid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spent, older_ends", [(2, False), (0, True)], ids=["last-attempt", "first-attempt"])
+async def test_a_served_flood_wait_is_not_served_again_behind_a_new_reply(
+        rig, pass_time, monkeypatch, spent, older_ends):
+    """X2 has ten minutes left of its 24 hours and has waited out its hour. A second hour would drop it."""
+    failed("X1", "X")
+    failed("X2", "X", error="flood_control:3600")
+    age("X1", created=DAY - 300, refused=0)
+    age("X2", created=DAY - 600, refused=3700)
+    set_attempts("X2", spent)
+    rig.block("X1")
+    rig.sweep()
+    await rig.begun("X1")
+    live = await rig.live_waiting("X3", monkeypatch)
+    await pass_time(DEADLINE - 20)
+    if older_ends:
+        rig.release()
+    await pass_time(21)
+    await live
+    await rig.state("X2", "delivered")
+    assert rig.wire.sent == [*(["X1"] if older_ends else []), "X3", "X2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["sent", "stopped", "hung"])
+async def test_an_older_reply_does_not_overtake_the_new_one_that_went_past_it(rig, pass_time, monkeypatch, ends):
+    """It waits until the new one is out or stopped, for one deadline at most."""
+    import gateway.delivery_ledger as ledger
+    monkeypatch.setattr(ledger, "_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    monkeypatch.setattr(ledger, "FLOOD_RETRY_SLACK_SECONDS", 0.0)
+    failed("X1", "X")
+    failed("X2", "X", error="http 502")
+    rig.block("X1", "X3")
+    rig.sweep()
+    await rig.begun("X1")
+    live = await rig.live_waiting("X3", monkeypatch)
+    await pass_time(DEADLINE - 20)
+    rig.release("X1")
+    await rig.begun("X3")
+    await pass_time(DEADLINE - 20)
     assert rig.wire.begun == ["X1", "X3"]
-    await rig.state("X2", "failed")
-    assert attempts("X2") == 0
+    if ends == "sent":
+        rig.release("X3")
+    elif ends == "stopped":
+        live.cancel()
+    else:
+        await pass_time(21)
+    await rig.sent("X2")
+    assert rig.wire.sent == ["X1", *(["X3"] if ends == "sent" else []), "X2"]
+
+
+@pytest.mark.asyncio
+async def test_a_crash_while_a_last_attempt_waits_for_the_lock_loses_nothing(rig, pass_time):
+    """The gateway dies 150 s into the wait, so the next boot has only the ledger."""
+    from gateway.delivery_ledger import sweep_recoverable
+    telling(rig).locked["X"] = asyncio.Event()
+    failed("X1", "X")
+    set_attempts("X1", 2)
+    rig.sweep()
+    await rig.state("X1", "attempting")
+    await rig.quiet()
+    await pass_time(DEADLINE + 1)
+    await pass_time(29)
+    assert rig.wire.begun == []
+    execute("UPDATE delivery_obligations SET owner_pid = NULL, owner_started_at = NULL")
+    assert [row["obligation_id"] for row in sweep_recoverable()] == ["X1"]
+
+
+@pytest.mark.asyncio
+async def test_a_last_attempt_that_waited_and_was_then_refused_is_spent(rig, pass_time):
+    wire = telling(rig)
+    wire.locked["X"] = asyncio.Event()
+    failed("X1", "X", error="flood_control:0.01")
+    execute("UPDATE delivery_obligations SET updated_at = updated_at - 60")
+    set_attempts("X1", 2)
+    rig.sweep()
+    await rig.state("X1", "attempting")
+    for _ in range(3):
+        await pass_time(DEADLINE + 1)
+    wire.refuse["X1"] = "http 502"
+    wire.locked["X"].set()
+    await rig.state("X1", "failed")
+    assert attempts("X1") == 3

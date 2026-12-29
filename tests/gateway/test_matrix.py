@@ -7,7 +7,6 @@ import pytest
 from unittest.mock import MagicMock, patch, AsyncMock
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms._shared import SendProgress, send_progress
 from gateway.platforms.event import MessageType
 
 
@@ -588,14 +587,16 @@ class TestMatrixRenderingPayloads:
         # size (configurable since #53026) so send() must split it.
         repeats = (self.adapter.max_message_length // 15) + 200
         long_text = "Intro\n```python\n" + ("print('hello')\n" * repeats) + "```\nDone"
-        send_progress.set(progress := SendProgress(at=0.0))
 
-        result = await self.adapter.send("!room:example.org", long_text, metadata={"thread_id": "$root"})
+        result = await self.adapter.send(
+            "!room:example.org",
+            long_text,
+            metadata={"thread_id": "$root"},
+        )
 
         assert result.success is True
         contents = self._sent_contents()
         assert len(contents) > 1
-        assert progress.parts == len(contents), "a resend's deadline starts again at each message"
         for content in contents:
             assert content["m.relates_to"]["rel_type"] == "m.thread"
             assert content["m.relates_to"]["event_id"] == "$root"

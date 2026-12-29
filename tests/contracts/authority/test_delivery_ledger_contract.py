@@ -132,6 +132,27 @@ def test_release_runtime_claim_refunds_only_this_owners_attempting_row(backend, 
     assert coord.release_runtime_obligation_claim(obligation_id="o-run", owner=ME) is False
 
 
+def test_change_attempts_touches_only_this_owners_open_row(backend, scope_a, clock):
+    coord = backend.open(scope_a).coordination
+    record(coord, "o-run", owner=ME)
+
+    def change(delta, owner=ME):
+        return coord.change_obligation_attempts(obligation_id="o-run", delta=delta, owner=owner)
+    assert change(1) is False, "pending: no claim"
+    coord.mark_obligation_attempting(obligation_id="o-run")
+    assert change(3) is True
+    assert change(-1) is True
+    assert change(1, OLD) is False
+    assert change(1, OwnerStamp(pid=22, started_at=None)) is False
+    coord.mark_obligation_failed(obligation_id="o-run", error="boom")
+    assert change(-1) is False, "no claim to give back"
+    assert change(1) is True
+    row = coord.list_owned_failed_obligations(owner=ME)[0]
+    assert (row.attempts, row.last_error) == (3, "boom")
+    coord.mark_obligation_delivered(obligation_id="o-run")
+    assert change(1) is False
+
+
 def test_recoverable_sweep_claims_dead_owners_rows(backend, scope_a, clock):
     # CONTRACT: ``sweep_recoverable_obligations`` with the probe as data: a live owner's row is skipped; a never-claimed pending row is claimed plainly; others carry the marker; the claim moves to attempting, +1 attempt, stamped to the sweeper.
     coord = backend.open(scope_a).coordination

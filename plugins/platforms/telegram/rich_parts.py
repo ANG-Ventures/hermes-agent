@@ -23,7 +23,6 @@ import logging
 import re
 from typing import Any, Optional, Sequence
 
-from gateway.platforms._shared import note_send
 from gateway.platforms.base import SendResult
 from gateway.platforms.helpers import TABLE_SEPARATOR_RE
 from plugins.platforms.telegram.rich_markdown import closes_fence, fence_opener
@@ -304,7 +303,6 @@ async def _deliver_parts(
                 return result  # nothing landed: the caller's normal retry still owns the message
             return _partial_failure(result, sent, total, rest=parts[index:])
         sent.append(result)
-        note_send("part")
     logger.info("Telegram: delivered an oversized rich message in %d parts", total)
     return SendResult(
         success=True, message_id=sent[0].message_id,

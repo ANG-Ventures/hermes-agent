@@ -32,6 +32,8 @@ _DB_LOCK = threading.Lock()
 # A restart authorizes the reserved attempt even when boot must defer it.
 # Only this process can claim its adoptions; another restart re-adopts them.
 _deferred_boot_claims: set[str] = set()
+# Claims this process still holds whose attempt is given back in the store (``refund_held_claims``).
+_refunded_claims: set[str] = set()
 
 # Redelivery policy knobs (deliberately not config — the ledger is gated by
 # ``gateway.delivery_ledger`` and these only matter in the rare recovery path).
@@ -291,6 +293,7 @@ def mark_delivered(obligation_id: str) -> None:
     with _DB_LOCK, _store() as store:
         store.coordination.mark_obligation_delivered(obligation_id=obligation_id)
         _deferred_boot_claims.discard(obligation_id)
+        _refunded_claims.discard(obligation_id)
 
 
 def mark_failed(obligation_id: str, error: str = "", *, error_kind: Optional[str] = None,
@@ -299,6 +302,7 @@ def mark_failed(obligation_id: str, error: str = "", *, error_kind: Optional[str
         store.coordination.mark_obligation_failed(
             obligation_id=obligation_id, error=error, error_kind=error_kind, retry_after=retry_after)
         _deferred_boot_claims.discard(obligation_id)
+        _spend_refunded_claim(store, obligation_id)
     try:
         report_failed_day()
     except Exception as exc:  # visibility only: never let it touch the send path
@@ -358,8 +362,29 @@ def release_runtime_claim(obligation_id: str, error: str = "") -> bool:
     if started is None:
         return False
     with _DB_LOCK, _store() as store:
-        return store.coordination.release_runtime_obligation_claim(
+        released = store.coordination.release_runtime_obligation_claim(
             obligation_id=obligation_id, error=error, owner=OwnerStamp(pid=pid, started_at=started))
+        _spend_refunded_claim(store, obligation_id)  # the release gave the same attempt back again
+        return released
+
+
+def refund_held_claims(obligation_ids: list[str]) -> None:
+    """Give back the attempt of claims that were not sent yet and that this process keeps to send later. If it dies
+    first, the next boot sends them, a last attempt too. The attempt is spent again when the send is refused."""
+    pid, started = _owner_stamp()
+    with _DB_LOCK, _store() as store:
+        for oid in obligation_ids:
+            if oid not in _refunded_claims and store.coordination.change_obligation_attempts(
+                    obligation_id=oid, delta=-1, owner=OwnerStamp(pid=pid, started_at=started)):
+                _refunded_claims.add(oid)
+
+
+def _spend_refunded_claim(store, obligation_id: str) -> None:
+    if obligation_id in _refunded_claims:
+        _refunded_claims.discard(obligation_id)
+        pid, started = _owner_stamp()
+        store.coordination.change_obligation_attempts(
+            obligation_id=obligation_id, delta=1, owner=OwnerStamp(pid=pid, started_at=started))
 
 
 def _routing_snapshot(metadata: Optional[dict]) -> dict[str, str]:

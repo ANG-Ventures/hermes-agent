@@ -53,7 +53,7 @@ from agent.i18n import t
 from agent.secret_scope import get_secret
 from gateway.platforms._shared import (
     apply_yaml_bridge as _apply_yaml_bridge, extra_or_secret as _extra_or_secret,
-    get_scoped_secret as _get_scoped_secret, note_send, send_error, undelivered_error)
+    get_scoped_secret as _get_scoped_secret, send_error, undelivered_error)
 
 try:
     from mautrix.types import (
@@ -1514,7 +1514,6 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
                 except Exception as retry_exc:
                     logger.error("Matrix: failed to send to %s after retry: %s", chat_id, retry_exc)
                     return SendResult(success=False, error=str(retry_exc))
-            note_send("part")
         return SendResult(success=True, message_id=last_event_id)
 
     async def _send_room_message(self, chat_id: str, msg_content: dict[str, Any]) -> str:
