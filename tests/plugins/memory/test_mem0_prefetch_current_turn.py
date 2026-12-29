@@ -71,8 +71,8 @@ def test_each_message_gets_its_own_block(monkeypatch, tmp_path):
     monkeypatch.setattr(p, "_get_client", lambda: c)
     a = _turn(p, "where is the backup schedule for the nas")
     b = _turn(p, "what did we decide about the deploy pipeline")
-    assert a == "## Mem0 Memory\n- row for <where is the backup schedule for the nas>"
-    assert b == "## Mem0 Memory\n- row for <what did we decide about the deploy pipeline>"
+    assert a == "## Fleet Memory\n- row for <where is the backup schedule for the nas>"
+    assert b == "## Fleet Memory\n- row for <what did we decide about the deploy pipeline>"
     assert [k["query"] for k in c.calls] == ["where is the backup schedule for the nas",
                                               "what did we decide about the deploy pipeline"]
 
@@ -116,7 +116,7 @@ def test_over_budget_injects_nothing_and_the_next_turn_never_gets_it(monkeypatch
     release.set()  # the late result lands now...
     time.sleep(0.1)
     nxt = _turn(p, "what did we decide about the deploy pipeline")
-    assert nxt == "## Mem0 Memory\n- row for <what did we decide about the deploy pipeline>"
+    assert nxt == "## Fleet Memory\n- row for <what did we decide about the deploy pipeline>"
     assert slow_q[:20] not in nxt  # ...and is never injected
 
 
@@ -141,7 +141,7 @@ def test_search_finished_during_prompt_assembly_costs_no_wait(monkeypatch, tmp_p
     h = p.on_turn_start(1, q)
     time.sleep(0.1)
     t0 = time.monotonic()
-    assert p.prefetch(q, turn_handle=h).startswith("## Mem0 Memory")
+    assert p.prefetch(q, turn_handle=h).startswith("## Fleet Memory")
     assert time.monotonic() - t0 < 0.05
 
 
@@ -167,7 +167,7 @@ def test_documents_are_the_previous_message_warm_with_a_label(monkeypatch, tmp_p
     p._prefetch_future.result(timeout=5)
     out = _turn(p, "what did we decide about the deploy pipeline", session_id="s1")
     mem0_part, docs_part = out.split("\n\n")
-    assert mem0_part == "## Mem0 Memory\n- row for <what did we decide about the deploy pipeline>"
+    assert mem0_part == "## Fleet Memory\n- row for <what did we decide about the deploy pipeline>"
     assert docs_part.splitlines()[:2] == ["## Local Docs (gbrain)", mem0_mod._DOCS_PREVIOUS_LABEL]
     assert seen == ["where is the local dns split documented"]
 
@@ -286,7 +286,7 @@ def test_forgotten_rows_are_dropped(monkeypatch, tmp_path):
                                 {"memory": "gone", "score": 1.0, "metadata": {"forgotten": True}}]}
 
     monkeypatch.setattr(p, "_get_client", lambda: _C())
-    assert _turn(p, "where is the backup schedule for the nas") == "## Mem0 Memory\n- kept"
+    assert _turn(p, "where is the backup schedule for the nas") == "## Fleet Memory\n- kept"
 
 
 # ---- 5. query cap ------------------------------------------------------------------------------
@@ -296,7 +296,7 @@ def test_a_250k_message_makes_one_capped_search(monkeypatch, tmp_path):
     monkeypatch.setattr(p, "_get_client", lambda: c)
     msg = "where is the nas backup " + "x" * 250_000 + " tail words"
     out = _turn(p, msg)
-    assert out.startswith("## Mem0 Memory")
+    assert out.startswith("## Fleet Memory")
     assert len(c.calls) == 1
     sent = c.calls[0]["query"]
     assert len(sent) == 4000 and sent == msg[:2000] + msg[-2000:]
@@ -326,7 +326,7 @@ def test_kill_switch_restores_the_previous_message_lookup(monkeypatch, tmp_path)
     p.queue_prefetch("where is the backup schedule for the nas")  # end of the previous turn
     out = p.prefetch("what did we decide about the deploy pipeline")
     # Today's behaviour: the block answers the PREVIOUS message.
-    assert out == "## Mem0 Memory\n- row for <where is the backup schedule for the nas>"
+    assert out == "## Fleet Memory\n- row for <where is the backup schedule for the nas>"
     assert [k["query"] for k in c.calls] == ["where is the backup schedule for the nas"]
 
 
@@ -349,7 +349,7 @@ def test_current_turn_lookup_ships_off_when_the_key_is_absent(monkeypatch, tmp_p
     assert c.calls == []  # no turn-start search, no handle
     p.queue_prefetch("where is the backup schedule for the nas")
     out = p.prefetch("what did we decide about the deploy pipeline")
-    assert out == "## Mem0 Memory\n- row for <where is the backup schedule for the nas>"
+    assert out == "## Fleet Memory\n- row for <where is the backup schedule for the nas>"
     assert [k["query"] for k in c.calls] == ["where is the backup schedule for the nas"]
 
 
@@ -397,7 +397,7 @@ def test_prefetch_query_chars_cuts_what_the_automatic_search_sends(monkeypatch, 
     p = _provider(monkeypatch, tmp_path, **({} if chars is None else {"prefetch_query_chars": chars}))
     c = _Client()
     monkeypatch.setattr(p, "_get_client", lambda: c)
-    assert _turn(p, _LONG).startswith("## Mem0 Memory")
+    assert _turn(p, _LONG).startswith("## Fleet Memory")
     assert [k["query"] for k in c.calls] == [sent]
 
 
@@ -491,7 +491,7 @@ def test_two_overlapping_turns_of_one_agent_and_session_same_text(monkeypatch, t
     q = "where is the backup schedule for the nas"
     agent = _agent_on(p, "session-A")
     out = _overlapping_builds(monkeypatch, c, agent, agent, q, q, release_first=release_first)
-    assert out == {"a": "## Mem0 Memory\n- row-1", "b": "## Mem0 Memory\n- row-2"}
+    assert out == {"a": "## Fleet Memory\n- row-1", "b": "## Fleet Memory\n- row-2"}
 
 
 @pytest.mark.parametrize("sid_a,sid_b", [
@@ -509,7 +509,7 @@ def test_two_agents_sharing_a_provider_same_count_each_get_their_own_row(
     aa, bb = _agent_on(p, sid_a), _agent_on(p, sid_b)
     out = _overlapping_builds(monkeypatch, c, aa, bb, qa, qb)
     assert aa._user_turn_count == bb._user_turn_count == 1
-    assert out == {"a": "## Mem0 Memory\n- row-1", "b": "## Mem0 Memory\n- row-2"}
+    assert out == {"a": "## Fleet Memory\n- row-1", "b": "## Fleet Memory\n- row-2"}
 
 
 def test_session_id_rotating_between_start_and_consume_keeps_the_turns_own_row(monkeypatch, tmp_path):
@@ -525,7 +525,7 @@ def test_session_id_rotating_between_start_and_consume_keeps_the_turns_own_row(m
         agent.session_id = "session-B" if who == "a" else "session-A"   # swap mid-prologue
 
     out = _overlapping_builds(monkeypatch, c, aa, bb, q, q, between=rotate)
-    assert out == {"a": "## Mem0 Memory\n- row-1", "b": "## Mem0 Memory\n- row-2"}
+    assert out == {"a": "## Fleet Memory\n- row-1", "b": "## Fleet Memory\n- row-2"}
 
 
 def test_resume_with_a_reused_turn_count_never_gets_the_aborted_turns_search(monkeypatch, tmp_path):
@@ -558,7 +558,7 @@ def test_resume_with_a_reused_turn_count_never_gets_the_aborted_turns_search(mon
     agent._user_turn_count = 0            # resume: the count is reused
     out = _build(agent, user_message=q).ext_prefetch_cache
     assert agent._user_turn_count == 1
-    assert out == "## Mem0 Memory\n- row-2"
+    assert out == "## Fleet Memory\n- row-2"
 
 
 def test_a_handle_is_consumed_once_and_a_caller_without_one_gets_nothing(monkeypatch, tmp_path):
@@ -573,7 +573,7 @@ def test_a_handle_is_consumed_once_and_a_caller_without_one_gets_nothing(monkeyp
     assert p.prefetch(q, session_id="s", turn_handle=object()) == ""   # not a handle of ours
     other = _provider(monkeypatch, tmp_path)
     assert other.prefetch(q, session_id="s", turn_handle=h) == ""      # another provider's handle
-    assert p.prefetch(q, session_id="s", turn_handle=h) == "## Mem0 Memory\n- row-1"
+    assert p.prefetch(q, session_id="s", turn_handle=h) == "## Fleet Memory\n- row-1"
     assert p.prefetch(q, session_id="s", turn_handle=h) == ""          # consumed once
     assert not hasattr(p, "_turn_jobs")                                # no lookup table at all
 
@@ -674,7 +674,7 @@ def test_a_document_is_injected_only_into_the_session_that_warmed_it(monkeypatch
     p._prefetch_future.result(timeout=5)
     assert "session-A" in p._docs_ready
     out = _build(agent, user_message=q).ext_prefetch_cache
-    assert out == "## Mem0 Memory\n- row-1"                     # own row survives the rotation
+    assert out == "## Fleet Memory\n- row-1"                     # own row survives the rotation
     assert "DOC_SESSION_A" not in out and "Local Docs" not in out
 
     rotate["on"] = False                                          # control: same id at consume
@@ -682,7 +682,7 @@ def test_a_document_is_injected_only_into_the_session_that_warmed_it(monkeypatch
     p.queue_prefetch("where is the local dns split documented", session_id="session-A")
     p._prefetch_future.result(timeout=5)
     own = _build(agent, user_message=q).ext_prefetch_cache
-    assert own.startswith("## Mem0 Memory\n- row-") and "DOC_SESSION_A" in own
+    assert own.startswith("## Fleet Memory\n- row-") and "DOC_SESSION_A" in own
 
 
 def test_a_turn_that_found_the_cap_full_injects_no_documents(monkeypatch, tmp_path, caplog):
@@ -823,7 +823,7 @@ def test_four_trickling_responses_free_all_four_slots_by_the_deadline(monkeypatc
         q = "what did we decide about the deploy pipeline"
         h = p.on_turn_start(4, q, session_id="n")
         assert h.status == "started" and h.done.wait(timeout=20)
-        assert p.prefetch(q, session_id="n", turn_handle=h) == f"## Mem0 Memory\n- row for <{q}>"
+        assert p.prefetch(q, session_id="n", turn_handle=h) == f"## Fleet Memory\n- row for <{q}>"
     finally:
         srv.close()
 
@@ -907,7 +907,7 @@ def test_the_current_turn_success_line_carries_length_and_hash_never_text(monkey
     monkeypatch.setattr(p, "_get_client", lambda: _Client())
     caplog.set_level(logging.DEBUG, logger=mem0_mod.__name__)
     q = "where is the backup schedule for the nas QUERY_CANARY"
-    assert _turn(p, q).startswith("## Mem0 Memory")
+    assert _turn(p, q).startswith("## Fleet Memory")
     lines = [r.getMessage() for r in caplog.records]
     ok = [l for l in lines if l.startswith("mem0.prefetch injected=")]
     assert len(ok) == 1 and f"qlen={len(q)}" in ok[0] and "qtext=" not in ok[0]
@@ -981,5 +981,5 @@ def test_overlapping_consumers_on_one_manager_each_get_their_own_result(monkeypa
     assert time.monotonic() - t0 < 0.3
     release.set()
     ta.join(5)
-    assert out["b"] == f"## Mem0 Memory\n- row for <{qb}>"
-    assert out["a"] == f"## Mem0 Memory\n- row for <{qa}>"
+    assert out["b"] == f"## Fleet Memory\n- row for <{qb}>"
+    assert out["a"] == f"## Fleet Memory\n- row for <{qa}>"
