@@ -333,6 +333,8 @@ class HindsightClient(_DirectRestMem0Client):
         answer it (its ``skip_legs``; ``use_rerank`` / ``use_keywords`` would give up all of the fleet's own legs).
         ``filters``: agent_id and write_kind; any other key raises, a dropped filter would widen the answer.
         ``rerank_deadline_ms`` bounds the whole exchange, since it cannot bound the rerank alone.
+        ``reference_date``: the user's own time with its UTC offset; Hindsight reads "yesterday" and "last week" from
+        that day. Without it the day is the UTC one.
         ``answer_by`` (time.monotonic()): when the caller stops waiting. The store is told, and may then answer
         from keywords in time (its ``fleet_late_keywords_ms``); such an answer has ``late``.
         ``shown``: how many of the documents an agent will see (None = ``top_k``, 0 = no recall: the duplicate lookup of a save). The store's
@@ -967,13 +969,14 @@ class RecallClient(_DirectRestMem0Client):
         self._turn_try_s = min(_RECALL_TRY_S, 0.6 * turn_wait_s)
         self._breaker = RecallBreaker()
 
-    def search(self, *, deadline=None, temporal_window=None, **kwargs):
+    def search(self, *, deadline=None, temporal_window=None, reference_date=None, **kwargs):  # mem0 refuses a reference_date
         if not self._breaker._is_breaker_open():
             # ``deadline`` = a turn is waiting: leave mem0 a part of that wait.
             own = time.monotonic() + (_RECALL_TRY_S if deadline is None else self._turn_try_s)
             try:
                 response = self.hindsight.search(
-                    deadline=own if deadline is None else min(own, deadline), temporal_window=temporal_window, **kwargs)
+                    deadline=own if deadline is None else min(own, deadline), temporal_window=temporal_window,
+                    reference_date=reference_date, **kwargs)
                 self._breaker._record_success()
                 for row in response["results"]:
                     row["id"] = row["metadata"].get("mem_id") or f"{self._ONLY}{row['id']}"

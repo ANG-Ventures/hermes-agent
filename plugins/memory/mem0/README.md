@@ -309,7 +309,8 @@ The following destructive-tool behavior applies with `hindsight_atomic_delete` *
   turns are queued.
 - **Recall** is `POST /ext/fleet/recall`, one result per document with up to 3 of its facts joined. `rerank_deadline_ms`
   bounds the whole request. The `temporal_search` window is sent as `temporal_window`; it ranks,
-  it does not filter. `top_k` above 10 is sent, and up to 50 documents come back; a search with an `agent_id` or
+  it does not filter. Each search also sends the time in `temporal_tz` as `query_timestamp`, so where no window is sent (the
+  automatic recall) Hindsight reads "yesterday" and "last week" from the user's day, not the UTC one. `top_k` above 10 is sent, and up to 50 documents come back; a search with an `agent_id` or
   `write_kind` filter scores at most 60 facts, so there documents with several facts can leave fewer than 50. Other
   filters raise an error. Reranking and keyword matching are always on, whatever `rerank` and `keyword_search` say;
   `"hindsight_kill": {"rerank": true}` (or `"keyword"`) turns one off, from the next search on, without a restart.

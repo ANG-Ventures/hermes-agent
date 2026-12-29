@@ -117,6 +117,15 @@ def test_last_week_is_the_calendar_week_before_as_hindsight_reads_it(asked, mond
     assert _pt_days(win) == (monday, sunday)
 
 
+@pytest.mark.parametrize("query,first,last", [
+    ("what did we change last week", date(2026, 6, 15), date(2026, 6, 21)),
+    ("last week, on June 10th", date(2026, 6, 9), date(2026, 6, 11)),   # the 10th is what resolved
+    ("what did we change yesterday", date(2026, 6, 22), date(2026, 6, 24)),
+])
+def test_padding_leaves_last_week_alone(query, first, last):
+    assert _pt_days(parse_temporal_window(query, reference_date=REF, pad_days=1)) == (first, last)
+
+
 def test_last_month_spans_previous_calendar_month():
     win = parse_temporal_window("what was decided last month", reference_date=REF)
     start, end = win
