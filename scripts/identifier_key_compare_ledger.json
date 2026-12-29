@@ -726,6 +726,11 @@
    "verdict": "kept",
    "why": "SQLite GLOB is case-sensitive and compares exact bytes (unlike LIKE); the pattern is this module's own table name kanban_capture_unenrolled_<id>_retained with one wildcard for the enrollment id, read from sqlite_master, so no identifier is folded.",
    "where": "hermes_cli/kanban_linear_checkpoint.py:589 retained_before"
+  },
+  "hermes_cli/kanban_db_waits.py::_text_specs::fold::repo::checks = _deploy_checks([PrRef(repo.lower(), int(number))], reason=prose, body=body)": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive. The folded PrRef only asks _deploy_checks whether the repo has a deploy tree, and deploy_tree_for looks it up in DEPLOY_TREES by the same lower-case key; the wait target itself keeps `ref` as written.",
+   "where": "hermes_cli/kanban_db_waits.py:213 _text_specs"
   }
  }
 }
