@@ -27,13 +27,13 @@ def captured(request, staff_chat):
     """The document text one turn leaves in the store."""
     (_, store, _), new_provider = request.getfixturevalue("stores"), request.getfixturevalue("make")
 
-    def run(lane, author, cfg=None, **kwargs):
+    def run(lane, author, cfg=None, user_text="the spare key is in the blue box", **kwargs):
         provider = new_provider("hindsight", **({"attribute_turns": True} if cfg is None else cfg))
         # The session was opened by somebody else: the line must name the sender of the turn.
         provider.initialize("s", platform=lane, user_id="opener", user_name="Session Opener")
         manager = MemoryManager()
         manager.add_provider(provider)
-        manager.sync_all("the spare key is in the blue box", "Noted.", session_id="s", turn_author=author, **kwargs)
+        manager.sync_all(user_text, "Noted.", session_id="s", turn_author=author, **kwargs)
         assert manager.flush_pending(timeout=10)
         _drain(provider._get_capture_pipeline())
         [doc] = store.docs.values()
@@ -71,6 +71,18 @@ def test_a_secret_in_the_senders_name_is_masked_before_the_queue(captured, field
     value = f"{label} {key}"
     first_line = captured("staffchat", {field: [value] if field == "names" else value}).split("\n")[0]
     assert first_line.startswith(f"Example staff chat, sender {label} ") and key not in first_line
+
+
+@pytest.mark.parametrize("where", ["turn", "transcript"])   # where the key is recognizable as one
+@pytest.mark.parametrize("label", ["Dana ", "data:", "data:text/plain,"])
+@pytest.mark.parametrize("field", ["name", "id", "names"])
+def test_a_key_recognized_elsewhere_in_the_turn_is_masked_in_the_senders_name(captured, field, label, where):
+    key = "".join(("Ab8RN6J", "x2kq9Zs", "0VwT4yL", "m3PbQe7", "HcUfGdA", "1nX5oIr"))   # bare, it looks like no credential
+    config = '{"api_key":"%s"}' % key
+    said = {"user_text": config} if where == "turn" else {"messages": [{"role": "tool", "content": config}]}
+    value = f"{label}{key}"
+    text = captured("staffchat", {field: [value] if field == "names" else value}, **said)
+    assert text.startswith(f"Example staff chat, sender {label}") and key not in text
 
 
 @pytest.mark.parametrize("cfg", [{}, {"attribute_turns": False}])

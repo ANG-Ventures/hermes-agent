@@ -15,10 +15,13 @@ from gateway.queue_mgmt import merge_user_events
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource
 from gateway.session_api_turn import api_execution, prepare_api_execution
+from gateway.session_authority import admission_row
 from gateway.session_context import scoped_turn_actor
-from gateway.session_ingress import admission_author
+from gateway.session_contract import SessionRef
+from gateway.session_ingress import admission_author, execute_admission
 from gateway.turn_context import TurnContext
 from plugins.memory.mem0.attribution import header
+from tests.gateway.test_automation_notification_category import _native_owner
 
 DANA = {"id": "U1", "name": "Dana Example", "is_bot": False}
 
@@ -80,6 +83,34 @@ def test_a_bots_delivery_is_authored_and_a_notice_in_its_session_is_not():
     bot = {"id": "bot:relay", "name": "relay", "is_bot": True}
     assert _handed_to_agent(_event(internal=True, metadata={"turn_author": bot}), stamped=bot) == (bot, True)
     assert _handed_to_agent(_event(internal=True), stamped=bot) == (bot, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("durable_chat_queue")
+@pytest.mark.parametrize("stamped", [True, False])
+async def test_a_bots_delivery_to_a_handed_off_chat_keeps_its_author_through_the_native_row(tmp_path, monkeypatch, stamped):
+    """The Bot Chat was handed to a messaging chat: the delivery is stored on that chat's native route and run from it."""
+    bot = {"id": "bot:relay", "name": "Relay", "is_bot": True}
+    runner, authority, adapter, source, metadata = await _native_owner(tmp_path, monkeypatch, "human-1")
+    ran = []
+
+    async def run_turn(event):
+        ran.append(_handed_to_agent(event, stamped=admission_author.get()))
+        return ""
+
+    try:
+        event = MessageEvent(text="I ordered gloves", source=source, internal=True,
+                             metadata={**metadata, **({"turn_author": bot} if stamped else {})})
+        receipt = await authority.admit_automation(adapter, event, "bot:1")
+        row = admission_row(authority.persistence.admissions.get(admission_id=receipt.admission_id))
+        assert "native_text_v1" in row["payload"]
+        monkeypatch.setattr(runner, "_handle_message", run_turn)
+        ref = SessionRef(authority.profile_id, authority.logical_owner(metadata["gateway_session_id"]))
+        await execute_admission(authority, ref, {**row, "owner_epoch": authority.epoch, "generation": 1})
+    finally:
+        runner.session_store.close_all_db_handles()
+    [(author, authored)] = ran
+    assert authored is stamped and (author == bot) is stamped
 
 
 def test_an_observed_group_keeps_the_sender_the_event_knows():

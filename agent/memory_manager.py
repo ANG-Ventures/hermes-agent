@@ -114,23 +114,13 @@ def _scrub(text: str, *, urls: bool = True) -> str:
     return redact_for_egress(text, urls=urls, keep_phone_numbers=True)
 
 
-def _scrub_data_labels(value: Any) -> Any:
-    """A turn author's name or id that begins with ``data:`` is a label, not the inline media
-    ``_redact_for_provider`` lets through, so it is scrubbed here."""
-    if isinstance(value, dict):
-        return {k: _scrub_data_labels(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_scrub_data_labels(v) for v in value]
-    return _scrub(value) if isinstance(value, str) and value.startswith("data:") else value
-
-
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")
 # Searching the outgoing tokens for each transcript token costs more the longer they are. On a 3.9M-character
 # transcript with 52k distinct tokens it took 390 ms at 31k characters and 600 ms at 48k; scrubbing it all took 648 ms.
 _SENT_SEARCH_MAX = 32_000
 
 
-def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) -> Any:
+def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None, labels: tuple = ()) -> Any:
     """Copies of ``values`` with every string scrubbed before it reaches a memory provider.
 
     Providers archive whatever they are handed (#115104), so each manager fan-out (turn sync, recall
@@ -148,17 +138,20 @@ def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) ->
     occurs in the scrubbed ``values`` can change them, so only the strings holding one are scrubbed (all of them
     when ``values`` are too long to search, ``_SENT_SEARCH_MAX``). Scrubbing
     whole transcripts nobody received was 18% of the gateway's GIL time.
+
+    ``labels`` are values without inline media (a turn author's name and id), returned after ``values``: one that
+    begins with ``data:`` is scrubbed like any other text, in every pass.
     """
     learned: set = set()
 
-    def walk(value: Any, fix) -> Any:
+    def walk(value: Any, fix, media: bool = True) -> Any:
         if isinstance(value, str):
-            return value if not value or value.startswith("data:") else fix(value)
+            return value if not value or (media and value.startswith("data:")) else fix(value)
         if isinstance(value, dict):
-            out = {k: walk(v, fix) for k, v in value.items()}
+            out = {k: walk(v, fix, media) for k, v in value.items()}
             return value if all(out[k] is value[k] for k in value) else out
         if isinstance(value, (list, tuple)):
-            items = [walk(v, fix) for v in value]
+            items = [walk(v, fix, media) for v in value]
             if all(new is old for new, old in zip(items, value)):
                 return value
             return tuple(items) if isinstance(value, tuple) else items
@@ -170,12 +163,15 @@ def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) ->
             learned.update(set(_TOKEN_RE.findall(text)) - set(_TOKEN_RE.findall(out)))
         return out
 
+    def walk_all(items, fix) -> list:
+        return [walk(v, fix, media=n < len(values)) for n, v in enumerate(items)]
+
     def scrub_all() -> list:
-        scrubbed = [walk(v, scrub) for v in values]
+        scrubbed = walk_all((*values, *labels), scrub)
         if unsent is not None:
             # The scrubbed text, not the original: the second pass below runs on it, and a mask can form a new token.
             runs: list = []
-            walk(scrubbed, lambda t: runs.extend(_TOKEN_RE.findall(t)) or t)  # text parts in lists and dicts too
+            walk_all(scrubbed, lambda t: runs.extend(_TOKEN_RE.findall(t)) or t)  # text parts in lists and dicts too
             sent = "\n".join(runs)
             if len(sent) > _SENT_SEARCH_MAX:
                 walk(unsent, scrub)
@@ -186,7 +182,7 @@ def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) ->
     scrubbed = on_one_reading(scrub_all)
     if learned:
         pattern = re.compile("|".join(re.escape(t) for t in sorted(learned, key=len, reverse=True)))
-        scrubbed = [walk(v, lambda t: pattern.sub("[redacted]", t) if pattern.search(t) else t) for v in scrubbed]
+        scrubbed = walk_all(scrubbed, lambda t: pattern.sub("[redacted]", t) if pattern.search(t) else t)
     return scrubbed[0] if len(scrubbed) == 1 else tuple(scrubbed)
 
 
@@ -636,14 +632,13 @@ class MemoryManager:
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
         if not clean_user_content or not self._owner_allows("sync_turn") or self._group_chat_kept_out():
             return
-        turn_author = _scrub_data_labels(turn_author)
         redacted_messages = None  # never the raw transcript
         if messages is not None and any(self._may_take_messages(p) for p in providers):
-            clean_user_content, assistant_content, turn_author, redacted_messages = _redact_for_provider(
-                clean_user_content, assistant_content, turn_author, messages)
+            clean_user_content, assistant_content, redacted_messages, turn_author = _redact_for_provider(
+                clean_user_content, assistant_content, messages, labels=(turn_author,))
         else:
             clean_user_content, assistant_content, turn_author = _redact_for_provider(
-                clean_user_content, assistant_content, turn_author, unsent=messages)
+                clean_user_content, assistant_content, unsent=messages, labels=(turn_author,))
         optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author, "turn_user_at": turn_user_at,
                            "turn_is_machinery": turn_is_machinery}
 
