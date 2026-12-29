@@ -144,6 +144,31 @@ def test_a_lookup_that_names_no_board_is_made_again(conn, monkeypatch):
     assert [kind for _, kind in _lines(conn)][-1] == "kept"
 
 
+def _while_it_waits(monkeypatch, happens):
+    """``happens`` once, when the next write asks for the lock and does not have it yet."""
+    run, todo = kbc._execute_boundary_with_retry, [happens]
+
+    def boundary(conn, sql, *args, **kw):
+        if sql == "BEGIN IMMEDIATE" and todo:
+            todo.pop()()
+        return run(conn, sql, *args, **kw)
+    monkeypatch.setattr(kbc, "_execute_boundary_with_retry", boundary)
+
+
+def test_a_board_re_pointed_while_the_write_waits_gets_none_of_its_lines(conn, monkeypatch):
+    kb.create_board("other")
+    file = kb.board_dir("other") / "kanban.db"
+    with kbc.connect_closing(board="other") as other:
+        card = kb.create_task(other, title="card", assignee="alpha")
+        before = list(kanban_journal.read_entries("other"))
+        assert before
+        file.with_name("new.db").write_bytes(b"another board")
+        _while_it_waits(monkeypatch, lambda: os.replace(file.with_name("new.db"), file))
+        kb.add_comment(other, card, "alpha", "for the old file")
+        assert [c.body for c in kb.list_comments(other, card)] == ["for the old file"]
+    assert list(kanban_journal.read_entries("other")) == before
+
+
 @pytest.fixture
 def gateway(conn, monkeypatch):
     """This process is the operator's gateway. ``looks``: was the lock free at each look through every board?"""

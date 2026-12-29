@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
+from pathlib import Path
 from typing import Optional
 
 from hermes_cli import kanban_db_connect as kbc, kanban_journal
+from hermes_cli.kanban_db_board_registry import PINNED_SLUG, raw_db_pin
 from hermes_cli.kanban_slow_write import TimedConnection, TxnClock, journal_step
 
 
@@ -27,15 +29,21 @@ def _open_journal(conn: sqlite3.Connection, board: Optional[str]) -> Optional[ka
 def journal_board(conn: sqlite3.Connection, known: Optional[list] = None):
     """The board of the journal lines on ``conn``, looked up once per ``write_txn``, which keeps it in ``known``. The
     lookup goes through every board's directory: in a busy gateway one took up to 1.8 s of the write lock
-    (t_de07374d). One that names no board is made again at the next line."""
+    (t_de07374d). It is made again when it named no board, and when the file it named is no longer the one ``conn`` has
+    open: a board can be re-pointed while the write waits for the lock. That check is one ``stat`` per line."""
     if known is None:
         entry = kbc._POST_COMMIT.get(id(conn))
         known = entry[2] if entry is not None and entry[0] is conn else []
+    opened = getattr(conn, "_hermes_open_identity", None)
     if known:
-        return known[0]
+        board, file = known[0]
+        if kbc._kb._path_identity(file) == opened:
+            return board
+        known.clear()
     board = kbc._kb._journal_board_slug(conn)
-    if isinstance(board, str):
-        known.append(board)
+    if isinstance(board, str) and opened is not None:
+        known.append((board, Path(raw_db_pin()).expanduser() if board == PINNED_SLUG
+                      else kbc._kb._board_db_path_ignoring_pin(board)))
     return board
 
 
