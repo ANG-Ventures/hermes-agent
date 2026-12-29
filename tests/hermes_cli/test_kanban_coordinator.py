@@ -1172,7 +1172,8 @@ def test_a_corrupt_a_busy_and_an_unreadable_board_each_cost_their_own_notices_on
         [("busy", busy_1), ("busy", busy_2), ("default", healthy)])
     assert [(row["i"], [ev["kind"] for ev in row["events"]]) for row in got] == [(4, ["review_requested"])]
     assert [task for task, _wait in tried] == [garbled, busy_1, healthy]       # the busy board is not waited for twice
-    assert sorted(claimed["left_out"]) == ["broken", "busy", "garbled"]
+    # a board that will not open or is held costs itself; a subscription that cannot be read costs that card only
+    assert sorted(claimed["left_out"]) == ["broken", "busy", f"garbled: card {garbled}"]
     later = kwn.home_claim(_claim_items(("busy", busy_1), ("busy", busy_2)))["rows"]
     assert [row["i"] for row in later] == [0, 1]                               # the writer is done: nothing was lost
 
