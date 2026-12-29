@@ -454,8 +454,7 @@ def _stage_restore(cj, live: Path, db_src: Path, rollback: Path, data):
     with _rs.reading(live, settle=True, file_gen=cj._file_runtime_gen(), drop_unreadable=True) as conn:
         shown = _rs.restorable_rows(conn) if conn else {}
     with _rs.reading(live) as conn:  # settled: only what nobody can read is left of it
-        unreadable = _rs.pending_entries_raw(conn, cj._file_runtime_gen()) if conn and rollback.exists() \
-            and _rs.has_unreadable_pending(rollback) else []
+        unreadable = _rs.unreadable_entries(conn) if conn else []
     gen = os.urandom(16).hex()
     try:
         with _rs.transaction(stage) as conn:
@@ -470,7 +469,7 @@ def _stage_restore(cj, live: Path, db_src: Path, rollback: Path, data):
                 if any(kept.values()):
                     _rs.put_retirement_rows(conn, kept)
                 _rs.stage_restored_rows(conn, gen, shown)
-                _rs.put_pending_raw(conn, unreadable)  # until the rename a load must still refuse the old store
+                _rs.put_unreadable_entries(conn, unreadable)  # until the rename a load must still refuse the old store
             else:
                 raise PairRefused("lost cron lock staging restore")
     finally:
