@@ -42,7 +42,8 @@ def test_before_backfill_uses_session_origin_and_creation_event(board, capsys):
                      "creator_class=NULL WHERE id=?", (moved,))
         conn.commit()
     line = next(line for line in run(capsys, "list").splitlines() if moved in line)
-    assert "telegram:55/7" in line and "creator: origin-session" in line
+    assert "telegram:55/7" not in line and "creator: origin-session" in line
+    assert "telegram:55/7" in run(capsys, "show", moved)
 
 
 @pytest.mark.parametrize("kind,profile", [(None, "other"), ("conversation", "default")])
@@ -59,7 +60,7 @@ def test_missing_conversation_uses_owning_profile(board, capsys, kind, profile):
         conn.execute("UPDATE tasks SET home_kind=?, home_conversation_id=NULL", (kind,))
         conn.commit()
     assert "telegram:55" in run(capsys, "show", moved)
-    assert run(capsys, "list").count("telegram:55") == 2
+    assert all(row["home_chat"] is None for row in json.loads(run(capsys, "list", "--json")))
 
 
 @pytest.mark.parametrize("nested", [True, False], ids=["nested-sandbox", "bad-provider"])
@@ -89,7 +90,7 @@ def test_legacy_profile_isolation(board, capsys, monkeypatch, nested):
         conn.execute("UPDATE tasks SET home_kind=NULL, home_conversation_id=NULL")
         conn.commit()
     assert json.loads(run(capsys, "show", moved, "--json"))["task"]["home_chat"] == "telegram:55"
-    assert "telegram:55" in run(capsys, "list")
+    assert "telegram:55" not in run(capsys, "list")
 
 
 def test_show_before_schema_upgrade(board, capsys):
@@ -170,3 +171,30 @@ def test_json_adds_home_without_replacing_session_or_ownership(board, capsys, mo
         assert row["home_conversation_id"] == cid
         assert row["home_chat"] == "discord:room-42"
         assert row["creator_session_id"] == "origin-session"
+
+def test_list_never_searches_profiles_and_show_bounds_a_stalled_reader(board, capsys, monkeypatch):
+    from threading import Event
+    import persistence_assembly
+
+    moved, _, _ = board
+    with cards.open_persistence(cards.profile_scope()) as store:
+        store.sessions.create(cards.NewSession(session_id="home-session", source="cli"))
+    with kb.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET home_kind=NULL, home_conversation_id=NULL")
+        conn.commit()
+    entered, release, expired = Event(), Event(), Event()
+
+    def stalled(*args, **kwargs):
+        entered.set()
+        if not release.wait(5):
+            expired.set()
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", stalled)
+    try:
+        assert json.loads(run(capsys, "list", "--json"))[0]["home_chat"] is None
+        assert not entered.is_set()
+        assert json.loads(run(capsys, "show", moved, "--json"))["task"]["home_chat"] is None
+        assert entered.is_set() and not expired.is_set()
+    finally:
+        release.set()

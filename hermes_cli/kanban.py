@@ -1403,15 +1403,13 @@ def _chat_label(chat):
     return f"{chat.platform}:{chat.chat_id}{topic}"
 
 
-def _session_labels(sids):
-    """Same profile order as home backfill, but only one reader per profile per listing."""
+def _find_session_label(sid, deadline):
     from gateway.kanban_home_route import home_from_row
     from hermes_cli.profiles import get_profile_dir, list_profile_names
     from hermes_constants import get_hermes_home, profile_layout_root
     from persistence.core.errors import STORE_FAILURES
     from persistence_assembly import open_persistence_reader
 
-    labels = {}
     # Profile management maps nested drill homes back to the native installation.
     # Never search that installation for a scratch board's sessions.
     active = get_hermes_home()
@@ -1420,20 +1418,35 @@ def _session_labels(sids):
     else:
         homes = map(get_profile_dir, list_profile_names())
     for home in homes:
-        missing = sids - labels.keys()
-        if not missing:
+        if time.monotonic() >= deadline:
             break
         if not (home / "state.db").is_file():
             continue
         try:
             with open_persistence_reader(home, record_init_error=False) as store:
-                for sid in missing:
-                    record = store.sessions.get(sid)
-                    if record is not None:
-                        labels[sid] = _chat_label(home_from_row(sid, record.as_session_row()).target)
+                record = store.sessions.get(sid)
+                if record is not None:
+                    return _chat_label(home_from_row(sid, record.as_session_row()).target)
         except (OSError, ValueError, *STORE_FAILURES):
             continue  # A missing label must not prevent reading the board.
-    return labels
+    return None
+
+
+def _session_label(sid):
+    # A single slow reader can exceed the whole budget. Don't wait for it on CLI exit.
+    from threading import Thread
+
+    deadline = time.monotonic() + 2.0
+    label = None
+
+    def lookup():
+        nonlocal label
+        label = _find_session_label(sid, deadline)
+
+    worker = Thread(target=contextvars.copy_context().run, args=(lookup,), daemon=True)
+    worker.start()
+    worker.join(max(0, deadline - time.monotonic()))
+    return label
 
 
 def _conversation_labels(cids):
@@ -1451,15 +1464,17 @@ def _conversation_labels(cids):
     return labels
 
 
-def _card_homes(homes, tasks):
-    # A recorded conversation wins even if its session has since moved elsewhere.
+def _card_homes(homes, *, detail=None):
     chats = _conversation_labels({h["home_conversation_id"] for h in homes.values() if h["home_conversation_id"]})
-    legacy = {t.id: t.session_id for t in tasks if not homes[t.id]["home_conversation_id"]
-              and homes[t.id]["home_kind"] in (None, "conversation") and t.session_id
-              and not kb.is_unhomed(t.session_id) and not kb.is_operator_home(t.session_id)}
-    sessions = _session_labels(set(legacy.values())) if legacy else {}
-    for tid, home in homes.items():
-        home["home_chat"] = chats.get(home["home_conversation_id"]) or sessions.get(legacy.get(tid))
+    for home in homes.values():
+        home["home_chat"] = chats.get(home["home_conversation_id"])
+    # Only show may search profiles, and never override a recorded conversation.
+    if detail is not None:
+        home = homes[detail.id]
+        sid = detail.session_id
+        if (not home["home_conversation_id"] and home["home_kind"] in (None, "conversation")
+                and sid and not kb.is_unhomed(sid) and not kb.is_operator_home(sid)):
+            home["home_chat"] = _session_label(sid)
     return homes
 
 
@@ -1539,7 +1554,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         except Exception:
             refusals = {}
         held = klh.holds(conn, tasks)
-        homes = _card_homes(kb.card_home_fields(conn, tasks), tasks)
+        homes = _card_homes(kb.card_home_fields(conn, tasks))
         origins = _krs.card_origins(conn) if getattr(args, "json", False) else {}
     if _json_out(args, [{**_task_to_dict(t), **homes[t.id], **klh.field(held.get(t.id)),
                          **({"card_origin": origins[t.id]} if t.id in origins else {})} for t in tasks]):
@@ -1836,7 +1851,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
         except kb.sqlite3.Error:  # older/minimal board schema
             placement = None
         level = kbn.card_level(task.boomerang_wake, kbn.list_notify_subs(conn, task.id))
-        home = _card_homes(kb.card_home_fields(conn, [task]), [task])[task.id]
+        home = _card_homes(kb.card_home_fields(conn, [task]), detail=task)[task.id]
         card_origin = _krs.card_origin(conn, task.id)
         try:
             from hermes_cli import kanban_pr_owner as kpo

@@ -4,7 +4,8 @@ A card's `session_id` is its **home session**. A card can move to a different
 chat without changing who created it. `kanban show` and `kanban list` display
 the home chat as `platform:chat_id` (with `/thread_id` for a topic) and the
 creator session when it differs from the home session. Without a recorded
-conversation ID, the CLI looks up the home session’s origin across profiles.
+conversation ID, `list` omits the chat (`home_chat: null` in JSON). Only
+`show` searches profiles for the home session’s origin, for up to two seconds.
 A recorded conversation takes precedence, even if the session has moved.
 If the chat has no address or cannot be resolved, the CLI omits the label.
 
