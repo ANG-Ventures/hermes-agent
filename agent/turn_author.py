@@ -81,6 +81,9 @@ def parse_turn_author(raw: Any) -> Optional[dict[str, Any]]:
         names = raw.get("names")
         if isinstance(names, list) and (names := [name for n in names if (name := _clean_text(n))]):
             author["names"] = names
+            senders = raw.get("senders")   # the same people as ``(id, name)``, before ``names`` told them apart
+            if isinstance(senders, (list, tuple)) and all(isinstance(s, (list, tuple)) and len(s) == 2 for s in senders):
+                author["senders"] = [(_clean_text(i), _clean_text(n)) for i, n in senders]
         # Runtime-written chain fields of a bot-to-bot delivery (agent/bot_chain.py); never model input.
         hops = raw.get("hops")
         if isinstance(hops, int) and not isinstance(hops, bool) and 0 < hops <= _MAX_CHAIN_HOPS:
@@ -117,7 +120,7 @@ def turn_speakers(author: Optional[dict[str, Any]], words: Any, *, machinery: bo
     if not joined or (not machinery and author.get("id") and all(len(w) == 1 and w[0][0] == author["id"] for w in joined)):
         return None
 
-    batch = tuple((None, name) for name in author.get("names") or ())
+    batch = author.get("senders") or [(None, name) for name in author.get("names") or ()]
     opener = ((None, MACHINERY_SENDER),) if machinery else batch or ((author.get("id"), author.get("name")),)
     first, *others = sender_names([opener, *(who or ((None, None),) for who, _text in words[1:])])
     if author.get("is_bot") and not machinery:

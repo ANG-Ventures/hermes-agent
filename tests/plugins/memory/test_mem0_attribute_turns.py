@@ -28,13 +28,13 @@ def captured(request, staff_chat):
     """The document text one turn leaves in the store."""
     (_, store, _), new_provider = request.getfixturevalue("stores"), request.getfixturevalue("make")
 
-    def run(lane, author, cfg=None, user_text="the spare key is in the blue box", **kwargs):
+    def run(lane, author, cfg=None, user_text="the spare key is in the blue box", reply="Noted.", **kwargs):
         provider = new_provider("hindsight", **({"attribute_turns": True} if cfg is None else cfg))
         # The session was opened by somebody else: the line must name the sender of the turn.
         provider.initialize("s", platform=lane, user_id="opener", user_name="Session Opener")
         manager = MemoryManager()
         manager.add_provider(provider)
-        manager.sync_all(user_text, "Noted.", session_id="s", turn_author=author, **kwargs)
+        manager.sync_all(user_text, reply, session_id="s", turn_author=author, **kwargs)
         assert manager.flush_pending(timeout=10)
         _drain(provider._get_capture_pipeline())
         [doc] = store.docs.values()
@@ -84,6 +84,22 @@ def test_names_that_push_a_turn_over_the_size_cap_do_not_drop_it(captured):
     first, _, rest = text.partition("\n\n")
     assert first.startswith("Example staff chat, sender Dana ") and first.endswith("Lee")
     assert rest.startswith(f"user: {words}\n\nassistant: ")
+
+
+@pytest.mark.parametrize("user, reply", [(15_957, "Noted."), (15_950, "Noted." * 50)])
+def test_names_that_would_erase_the_reply_stay_in_the_first_line(captured, user, reply):
+    words = "x" * user + "\n\nUser correction during the turn: masks"
+    speakers = [{"names": ["Dana Example"], "text": "x" * user}, {"names": ["Lee, " * 4], "text": "masks"}]
+    text = captured("staffchat", DANA, user_text=words, reply=reply, turn_speakers=speakers)
+    assert text.startswith("Example staff chat, sender Dana Example and Lee,")
+    assert text.endswith(f"\n\nuser: {words}\n\nassistant: {reply[:16_000 - len(words)]}")
+
+
+def test_a_reply_too_long_either_way_does_not_cost_the_names(captured):
+    speakers = [{"names": ["Dana Example"], "text": "gloves"}, {"names": ["Lee"], "text": "masks"}]
+    text = captured("staffchat", DANA, user_text="gloves\n\nUser correction during the turn: masks", reply="y" * 20_000,
+                    turn_speakers=speakers)
+    assert "\n\nuser: Dana Example: gloves\n\nLee, during the turn: masks\n\nassistant: yyy" in text
 
 
 def test_a_key_in_a_correction_or_its_senders_name_is_masked_before_the_queue(captured):

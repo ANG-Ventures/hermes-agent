@@ -42,7 +42,8 @@ def _reply(text):
 
 @pytest.fixture
 def documents(monkeypatch, tmp_path, request):
-    """``await documents(mode, *others)``: the stored texts, oldest first, when *others* write into Dana's turn."""
+    """``await documents(mode, *others)``: the stored texts, oldest first, when *others* write into Dana's turn, and
+    *then* corrects the turn after it."""
     import run_agent
     real_agent = run_agent.AIAgent
     (_, store, _), new_provider = request.getfixturevalue("stores"), request.getfixturevalue("make")
@@ -53,7 +54,7 @@ def documents(monkeypatch, tmp_path, request):
     monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {
         "api_key": "fake", "base_url": "http://127.0.0.1:1/v1", "provider": "openai-compat"})
 
-    async def run(mode, *others, attribute=True, rounds=1):
+    async def run(mode, *others, attribute=True, rounds=1, then=()):
         provider = new_provider("hindsight", attribute_turns=attribute)
         provider.initialize("s", platform="telegram", user_id="U1", user_name="Dana Example")
         manager = MemoryManager()
@@ -68,14 +69,15 @@ def documents(monkeypatch, tmp_path, request):
 
             def _interruptible_api_call(self, *_a, **_k):
                 calls.append(1)
-                if len(calls) <= rounds and others:
+                writers, how = (then, "interrupt") if len(calls) == rounds + 1 else (others, mode)
+                if len(calls) <= rounds + bool(then) and writers:
                     self._model_request_active.set()
                     runner._session_state(KEY).turn.agent = self
-                    for event in others:
+                    for event in writers:
                         out = asyncio.run_coroutine_threadsafe(
-                            runner._resolve_busy_steer_or_redirect(event, KEY, mode, self), loop).result(20)
-                        assert out.steered if mode == "steer" else out.redirected
-                    if mode == "interrupt":
+                            runner._resolve_busy_steer_or_redirect(event, KEY, how, self), loop).result(20)
+                        assert out.steered if how == "steer" else out.redirected
+                    if how == "interrupt":
                         raise InterruptedError("Agent interrupted during API call")
                 return _reply(f"Noted {len(calls)}.")
 
@@ -174,6 +176,16 @@ async def test_two_accounts_with_one_name_are_told_apart(documents):
     first, user = _parts(document)
     assert first == "Telegram, sender Dana Example (U1) and Dana Example (U2)"
     assert user.startswith("user: Dana Example (U1): I ordered gloves\n\nDana Example (U2), during the turn: ")
+
+
+@pytest.mark.asyncio
+async def test_a_namesake_of_one_of_a_batchs_senders_is_told_apart(documents):
+    """Unread steers of Lee and Sam open the next turn; another Sam corrects it."""
+    _, document = await documents("steer", _event(*LEE), _event("U3", "Sam", "and gowns", "m3"),
+                                  then=[_event("U4", "Sam", "large ones", "m4")])
+    first, user = _parts(document)
+    assert first == "Telegram, sender Lee and Sam (U3) and Sam (U4)"
+    assert user.startswith("user: Lee and Sam (U3): ") and "\n\nSam (U4), during the turn: " in user
 
 
 @pytest.mark.asyncio

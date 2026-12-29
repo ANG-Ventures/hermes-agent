@@ -41,13 +41,16 @@ def spoken(speakers: list[dict[str, Any]]) -> str:
     return "\n\n".join([f"{first[0]}: {first[1]}", *(f"{name}, during the turn: {text}" for name, text in joined)])
 
 
-def user_side(lane: Optional[str], text: str, speakers: Optional[list[dict[str, Any]]], cap: int) -> str:
-    """*text*, or ``spoken`` of the turn's *speakers*. The names never cost a turn its place: when they push it over
-    *cap* it keeps *text*, and its ``header`` still names everybody."""
+def user_side(lane: Optional[str], text: str, speakers: Optional[list[dict[str, Any]]], reply: str,
+              cap: int) -> str:
+    """*text*, or ``spoken`` of the turn's *speakers*. The names never cost a turn its place or its *reply*: when they
+    push the turn over *cap*, or cut a reply that fits behind *text*, it keeps *text*, and its ``header`` still names
+    everybody. A reply too long either way is only cut a little sooner."""
     if not (lane and speakers):
         return text
     named = spoken(speakers)
-    return named if len(named) <= cap else text
+    cut_anyway = len(text) + len(reply) > cap
+    return named if (len(named) < cap if cut_anyway else len(named) + len(reply) <= cap) else text
 
 
 def header(lane: str, author: Optional[dict[str, Any]], *, machinery: bool = False,

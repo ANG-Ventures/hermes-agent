@@ -152,7 +152,7 @@ def turn_author(api: Any, source: Any) -> tuple:
     """``(author, authored)`` of the turn this context runs, for memory attribution only. ``authored``: the text is
     somebody's although the turn is ``internal`` (that flag is dispatch trust: an API request and a bot's delivery
     carry it too), so it is no notice of the gateway's. A batch of several senders is nobody's alone: it has every
-    name (``names``) and no id."""
+    name (``names``), everyone's ``(id, name)`` (``senders``) and no ``id``."""
     from gateway.session_context import _SESSION_TURN_EVENT
     from gateway.session_ingress import admission_author
     if api is not None:
@@ -165,7 +165,8 @@ def turn_author(api: Any, source: Any) -> tuple:
     is_bot = bool(getattr(source, "is_bot", False)) and any(source.user_id in (None, i) for i, _n in senders)
     if len(senders) > 1:
         [names] = sender_names([senders])
-        return {"id": None, "name": " and ".join(names), "names": names, "is_bot": is_bot}, False
+        return {"id": None, "name": " and ".join(names), "names": names, "senders": list(senders),
+                "is_bot": is_bot}, False
     sender_id, name = senders[0]
     return {"id": sender_id, "name": name, "is_bot": is_bot}, False
 

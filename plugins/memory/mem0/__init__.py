@@ -2767,7 +2767,7 @@ class Mem0MemoryProvider(MemoryProvider):
         #   - if the USER side alone exceeds the cap -> skip (true poison prompt, can't succeed), else
         #   - keep the turn but TRUNCATE the assistant side to the remaining budget, preserving the
         #     user fact while staying under the provider's malformed-payload ceiling.
-        user_content = attribution.user_side(self._attribute_lane, user_content or "", turn_speakers, _CAPTURE_MAX_TURN_CHARS)
+        user_content = attribution.user_side(self._attribute_lane, user_content or "", turn_speakers, assistant_content or "", _CAPTURE_MAX_TURN_CHARS)
         assistant_content = assistant_content or ""
         if len(user_content) > _CAPTURE_MAX_TURN_CHARS:
             logger.debug("mem0 sync_turn: user content exceeds capture size cap (%d chars) — skipped",
