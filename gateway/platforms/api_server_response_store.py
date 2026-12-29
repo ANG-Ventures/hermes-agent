@@ -8,11 +8,12 @@ import sqlite3
 import stat
 import threading
 import time
-from contextlib import suppress
+from collections.abc import Iterable
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any, Optional
 
-from sqlite_support import add_column_if_missing, apply_wal_with_fallback, secure_db_files
+from sqlite_support import add_column_if_missing, apply_wal_with_fallback, open_db, secure_db_files
 
 # Logger parity with the origin module (moved log records keep their name).
 logger = logging.getLogger("gateway.platforms.api_server")
@@ -41,6 +42,43 @@ def _without_live_turn_keys(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(data, dict):
         return data
     return {k: without_live_turn_keys(v) if isinstance(v, list) else v for k, v in data.items()}
+
+
+def _replays_of(conn: sqlite3.Connection, home: Path, deleted: set[str]) -> list[str]:
+    """The keys of the replay records of *deleted* sessions: by the session header an answer went out with (the
+    transcript tip of a compressed chat), else by the session its admission was made on (the lineage root)."""
+    from persistence import STORE_FAILURES
+    from persistence_assembly import open_persistence_reader
+    rows = conn.execute(
+        "SELECT r.response_id, a.admission_id, json_extract(CASE WHEN json_valid(r.data) THEN r.data END, "
+        "'$.headers.\"X-Hermes-Session-Id\"') FROM responses r LEFT JOIN response_admissions a "
+        "ON a.request_key=r.response_id WHERE r.response_id LIKE 'idem:%'").fetchall()
+    keys = [key for key, _admission, session_id in rows if session_id in deleted]
+    admitted = [(key, admission) for key, admission, session_id in rows if admission and session_id not in deleted]
+    if admitted:
+        try:
+            with open_persistence_reader(home) as canon:
+                keys += [key for key, admission in admitted if (row := canon.admissions.get(admission_id=admission))
+                         is not None and row.target_session_id in deleted]
+        except STORE_FAILURES:
+            logger.warning("Replay records of a deleted compressed chat may remain: state.db is unreadable", exc_info=True)
+    return keys
+
+
+def forget_session_replays(home: Path, session_ids: Iterable[str]) -> int:
+    """Drop the Idempotency-Key replay records of deleted sessions from *home*'s response store; how many went.
+
+    The key's compact identity stays, so an exact retry finds its retired admission and is refused with
+    ``session_deleted``. A connection of its own: the delete may run in another process than the gateway's."""
+    path = home / "response_store.db"
+    if not path.exists():
+        return 0
+    with closing(open_db(path, db_label="response_store.db", row_factory=None)) as conn:
+        conn.execute("PRAGMA secure_delete=ON")  # zero the freed pages: the answer must not stay in the file
+        keys = _replays_of(conn, home, set(session_ids))
+        with conn:
+            conn.executemany("DELETE FROM responses WHERE response_id=?", [(key,) for key in keys])
+    return len(keys)
 
 
 class ResponseStore:

@@ -135,8 +135,10 @@ hourly, also with `sessions.auto_prune` off); until then the key behaves as belo
   retry gets the same code in its error event): nothing runs again and the session is
   not recreated. The key sent to any other session is refused as
   a conflict. Once the tombstones are removed, the key can name new work on a valid new target.
-- **Responses:** an exact retry replays the answer while the response store still holds
-  its replay record, and is refused with 409 `session_deleted` after that. The response
+- **Responses:** the delete also drops the session's replay records from the response
+  store, so an exact retry is refused with 409 `session_deleted` in the same way. Stored
+  responses stay: `GET /v1/responses/{id}` and `previous_response_id` chaining still work
+  until `DELETE /v1/responses/{id}` or eviction removes them. The response
   store also has to keep the key's identity: settled identities are retained in a bounded
   number, and `DELETE /v1/responses/{id}` removes one at once. A key whose identity is
   gone answers 409 `admission_conflict`, even on a live session. Once its identity is

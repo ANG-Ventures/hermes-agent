@@ -53,6 +53,7 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
             invoke_hook("on_session_delete", **payload)
             if reason == "delete":
                 _forget_in_context_engine(ids)
+                _forget_in_response_store(home, ids)
         finally:
             if token is not None:
                 reset_hermes_home_override(token)
@@ -67,6 +68,15 @@ def _forget_in_context_engine(ids: list[str]) -> None:
         forget_sessions(ids)
     except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
         logger.warning("the context engine still holds the text of %d deleted session(s): %s", len(ids), exc)
+
+
+def _forget_in_response_store(store_home: str, ids: list[str]) -> None:
+    """A chat the user deleted also takes the API server's stored answers to its ``Idempotency-Key`` requests."""
+    try:
+        from gateway.platforms.api_server_response_store import forget_session_replays
+        forget_session_replays(Path(store_home), ids)
+    except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
+        logger.warning("response_store.db still holds replayable answers of %d deleted session(s): %s", len(ids), exc)
 
 
 def remove_session_files(sessions_dir: Optional[Path], session_ids: Sequence[str]) -> None:
