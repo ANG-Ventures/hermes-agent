@@ -66,6 +66,24 @@ def test_into_isolated_and_live_target_default(board, tmp_path):
     assert not c.execute('SELECT * FROM pr_verdicts').fetchall()
 
 
+def test_copy_preserves_grant_and_run_not_rebuilder(board, tmp_path):
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+
+    c, tid = board
+    (kb.kanban_home() / 'config.yaml').write_text("kanban: {sign_grants: 'on'}\n")
+    gid = grants._mint(tid)['grant_id']
+    grants._child_comment(tid, stamp(), gid)
+    post(c, tid, stamp(B), 'worker')
+    c.execute("UPDATE task_comments SET run_id=9 WHERE author='worker'")
+    post(c, tid, stamp(), 'unverified:apollo')
+    path = tmp_path / 'offline'
+    with closing(sqlite3.connect(path)) as copy:
+        c.backup(copy)
+        assert rebuild('--into', str(path), '--apply') == 0
+        assert copy.execute('SELECT proof,grant_id,run_id FROM pr_verdicts ORDER BY id').fetchall() == [
+            ('grant', gid, None), ('worker_run', None, 9), ('unverified', None, None)]
+
+
 def test_named_links_are_counted_on_default(board, capsys):
     c, _ = board
     kb.create_board('other')
