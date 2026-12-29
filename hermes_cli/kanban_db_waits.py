@@ -267,33 +267,58 @@ def _review_claim(conn, task_id):
         "THEN json_extract(e.payload,'$.source_status')='review' END LIMIT 1", (task_id,)).fetchone()
 
 
-def _review_spec(conn, task_id, reviewer):
+def _review_prs(conn, args):
+    # Only open PRs are indexed by card. Read merged history once per repair pass.
+    first = {}
+    for tid, repo, number, ended in conn.execute(
+            "SELECT task_id,repo,number,ended_at FROM card_prs WHERE role='implements' "
+            "AND (ended_at IS NULL OR end_reason='merged') "
+            "AND (?1 IS NULL OR task_id IN (SELECT value FROM json_each(?1))) "
+            "ORDER BY ended_at IS NOT NULL,id", args):
+        first.setdefault(tid, (repo, number, ended))
+    return first
+
+
+def _approved(conn, task_id, repo, number):
+    from hermes_cli import kanban_records_reviews as reviews
+
+    # D1 clears the head when an approval is invalidated by its own comment.
+    verdict = conn.execute(
+        "SELECT v.verdict,v.head_sha,c.id,c.open_event,c.opened_at FROM pr_verdicts v "
+        "JOIN review_cycles c ON c.id=v.cycle_id AND c.task_id=v.task_id "
+        "WHERE v.task_id=? AND c.closed_at IS NULL AND v.verdict IN ('approve','changes_requested') "
+        "AND (? IS NULL OR (v.repo IS NULL AND v.number IS NULL) OR (v.repo=? AND v.number=?)) "
+        "ORDER BY v.id DESC LIMIT 1", (task_id, repo, repo, number)).fetchone()
+    if not verdict or verdict[0] != 'approve' or not verdict[1]:
+        return False
+    # A switch-off or raw exit can leave D1's cycle open. Use its read-only
+    # episode checks, never its mutating cycle repair during a preview.
+    seen = reviews._seen(conn, task_id)
+    after = verdict[3] or 0
+    return not (reviews._ended_by_event(conn, task_id, after, seen.event)
+                or reviews._entered_again(conn, task_id, after, seen.event)
+                or reviews._ended_raw(conn, task_id, verdict[2:], seen))
+
+
+def _review_spec(conn, task_id, reviewer, prs):
     from hermes_cli.kanban_db import is_review_hold_assignee
 
-    # One turn per card. Prefer a still-open PR as its target; corrections that
-    # retired an old PR do not count as pending merges.
-    prs = conn.execute(
-        "SELECT repo,number,ended_at FROM card_prs WHERE task_id=? AND role='implements' "
-        "AND (ended_at IS NULL OR end_reason='merged') ORDER BY ended_at IS NOT NULL,id", (task_id,)).fetchall()
-    target = f'{prs[0][0]}#{prs[0][1]}' if prs else None
-    if prs and prs[0][2] is not None and conn.execute(
+    repo, number, ended = prs.get(task_id, (None, None, None))
+    target = f'{repo}#{number}' if repo else None
+    if ended is not None and conn.execute(
             "SELECT 1 FROM close_conditions WHERE task_id=? AND kind='evidence' AND state='open'",
             (task_id,)).fetchone():
         return 'live_evidence', target, None
-    verdict = conn.execute(
-        "SELECT v.verdict FROM pr_verdicts v JOIN review_cycles c ON c.id=v.cycle_id AND c.task_id=v.task_id "
-        "WHERE v.task_id=? AND c.closed_at IS NULL AND v.verdict IN ('approve','changes_requested') "
-        "ORDER BY v.id DESC LIMIT 1", (task_id,)).fetchone()
-    if verdict and verdict[0] == 'approve':
+    if _approved(conn, task_id, repo, number):
         return 'land', target, None
     if is_review_hold_assignee(reviewer):
         return 'checks', target, None
     return 'verdict', target, reviewer
 
 
-def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewer=None):
+def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewer=None, prs=None):
     current = open_waits(conn, task_id, scope='review')
-    if status != 'review' and not (status == 'running' and current and _review_claim(conn, task_id)):
+    if status != 'review' and not (status == 'running' and _review_claim(conn, task_id)):
         if not current:
             return False
         if apply:
@@ -301,7 +326,9 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
         return True
     if reviewer is None:
         reviewer = conn.execute('SELECT assignee FROM tasks WHERE id=?', (task_id,)).fetchone()[0]
-    spec = _review_spec(conn, task_id, reviewer)
+    if prs is None:
+        prs = _review_prs(conn, (json.dumps([task_id]),))
+    spec = _review_spec(conn, task_id, reviewer, prs)
     if len(current) == 1 and (current[0].kind, current[0].target, current[0].on_actor) == spec:
         return False
     if apply:
@@ -314,11 +341,12 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
 
 
 def _repair_reviews(conn, args, apply):
-    return [tid for tid, status in conn.execute(
-        "SELECT id,status FROM tasks WHERE (status='review' OR id IN "
+    cards = conn.execute(
+        "SELECT id,status FROM tasks WHERE (status IN ('review','running') OR id IN "
         "(SELECT task_id FROM task_waits WHERE scope='review' AND state='open')) "
-        "AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args)
-        if _review(conn, tid, status, apply=apply)]
+        "AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args).fetchall()
+    prs = _review_prs(conn, (json.dumps([tid for tid, _ in cards]),)) if cards else {}
+    return [tid for tid, status in cards if _review(conn, tid, status, apply=apply, prs=prs)]
 
 
 def _project(conn, fn, *args):
