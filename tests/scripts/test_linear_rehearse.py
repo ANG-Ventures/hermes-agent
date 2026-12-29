@@ -25,10 +25,11 @@ REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "linear_rehearse.py"
 MARK = "zebrafinch"                                       # in every text: none of it may be printed
 FAKE_SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"   # a made-up token shape the redactor knows
-# The script with another request quota at the fake: how many an hour, and how many are left when it starts.
+# The script with another request quota at the fake: how many an hour, how many are left when it starts, and with which
+# request the rest of it is gone (operation:number).
 LOW_QUOTA = """
-import runpy, sys
-_, repo, hourly, left, *sys.argv = sys.argv
+import json, runpy, sys
+_, repo, hourly, left, last, *sys.argv = sys.argv
 sys.path.insert(0, repo)
 from tests.hermes_cli.linear_fake import MeteredLinear
 start = MeteredLinear.__init__
@@ -36,6 +37,13 @@ def low(self):
     start(self)
     self.drain(int(left))
 MeteredLinear.hourly, MeteredLinear.__init__ = int(hourly), low
+answer, asked = MeteredLinear._answer, []
+def cut(self, url, body, headers, timeout):
+    asked.append(json.loads(body)["operationName"])
+    if f"{asked[-1]}:{asked.count(asked[-1])}" == last:
+        self.drain(0)
+    return answer(self, url, body, headers, timeout)
+MeteredLinear._answer = cut
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
 CONFIG = """kanban:
@@ -82,7 +90,7 @@ def _run(home, *argv, quota=(), **launch):
     """The script in a shell whose own home is not the copy, unless ``launch`` says so. ``quota``: of :data:`LOW_QUOTA`."""
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | {
         "PYTHONDONTWRITEBYTECODE": "1", "HERMES_HOME": str(home.parent / "operator")} | launch
-    start = ["-c", LOW_QUOTA, str(REPO), *map(str, quota)] if quota else []
+    start = ["-c", LOW_QUOTA, str(REPO), *map(str, (*quota, "")[:3])] if quota else []
     return subprocess.run([sys.executable, *start, str(SCRIPT), str(home), "--json", str(home.parent / "report.json"), *argv],
                           cwd=home.parent, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240)
 
@@ -224,6 +232,45 @@ def test_the_syncs_go_on_through_a_quota_pause(home):
     paused = [s["quota_paused"] for s in board["syncs"]]
     assert paused.count(True) > 1 and paused[0] and not paused[-1] and report["provider"]["hourly_quota"] == 120, done.stdout
     assert f"request quota: {paused.count(True)} sync(s) paused for it; drained in " in done.stdout
+
+
+def test_a_poll_the_quota_cut_short_fails_no_rehearsal(home):
+    """t_60cb3448: such a sync writes no checkpoint, by design; every other sync has to. Here the
+    second sync's poll reads the first of its two pages, and others have taken the rest."""
+    (home / "config.yaml").write_text(_script().SYNTHETIC, encoding="utf-8")
+    with contextlib.closing(kb.connect()) as conn:
+        for n in range(60):
+            kb.create_task(conn, title=f"{MARK} card {n}")
+    done, report = _rehearse(home, "--write-every", "3600", quota=(5000, 5000, "Issues:2"))
+    (board,) = report["boards"]
+    assert [(s["quota_paused"], s["confirmed"]) for s in board["syncs"]][:2] == [(False, True), (True, False)], done.stdout
+    assert done.returncode == 0 and all(board["checks"].values()), done.stdout + done.stderr
+    assert all(s["confirmed"] for s in board["syncs"] if not s["quota_paused"]) and not board["syncs"][-1]["quota_paused"]
+
+
+@pytest.mark.parametrize("hourly, drained", [(600, True), (1, False)])
+def test_a_paused_poll_with_nothing_to_send_is_no_end(home, hourly, drained):
+    """t_60cb3448: the first request takes the last of the quota, so the poll waits, and no card is in scope. (A board with
+    no card in scope never passes: its checkpoint stays pending.)"""
+    with contextlib.closing(kb.connect()) as conn:
+        card = kb.create_task(conn, title=f"{MARK} closed")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (card,))
+    done, report = _rehearse(home, "--board", "default", quota=(hourly, 1))
+    (board,) = report["boards"]
+    paused = [s["quota_paused"] for s in board["syncs"]]
+    assert paused == ([True, False] if drained else [True] * _script().MAX_SYNCS), done.stdout + done.stderr
+    assert board["checks"]["readback exact"] == drained, done.stdout
+
+
+def test_each_board_has_its_own_quota(home):
+    """t_60cb3448: what the checks of the first board spent is not taken from the second. Its cold rebuild takes
+    all there is, as that of a large board may."""
+    _clean_board("default")
+    _clean_board("side-board")
+    done, report = _rehearse(home, quota=(5000, 5000, "RecoveryIssues:1"))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [board["syncs"][0]["quota_paused"] for board in report["boards"]] == [False, False], done.stdout
 
 
 def test_every_text_the_board_remembers_as_refused_is_counted(home):
@@ -430,9 +477,10 @@ def test_a_rolled_back_copy_whose_closed_card_is_out_of_scope_fails_and_is_named
     assert board["sent"] == {"card": 2, "comment": 3, "link": 1}
 
 
-@pytest.mark.parametrize("retitled", [False, True])
-def test_a_confirmed_link_whose_child_was_sent_and_never_confirmed(home, monkeypatch, retitled):
-    """t_a15419c4: the link is on the child's issue, so Linear has both, and the link's removal since then goes through."""
+def _rolled_back(home, monkeypatch, unread, refused=False):
+    """The side board, enrolled and rolled back; the read-back of the last send of card ``unread(parent, child)`` never
+    came. ``refused``: the parent was never sent, its title was too long until now.
+    ``(parent, child, its table of what was confirmed)``."""
     config = (home / "config.yaml").read_text(encoding="utf-8")
     (home / "config.yaml").write_text(config.replace("namespace: rehearsal-side\n", "namespace: rehearsal-side\n"
                                                      "        reenrol_continues: true\n"), encoding="utf-8")
@@ -440,21 +488,58 @@ def test_a_confirmed_link_whose_child_was_sent_and_never_confirmed(home, monkeyp
     fake, build = MeteredLinear(), lt.build
     fake.org = "space-one"
     monkeypatch.setattr(lt, "build", lambda e, **_kw: build(e, post=fake.post, token_source=lambda: "synthetic"))
-    for verb in ("linear-sync", "linear-unenrol"):
-        assert _script().verb("--board", "side-board", verb)[0] == 0
+    if refused:
+        with contextlib.closing(kb.connect(board="side-board")) as conn, kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET title = ? WHERE id = ?", (MARK + "x" * 512, parent))
+    assert _script().verb("--board", "side-board", "linear-sync")[0] == (3 if refused else 0)
+    assert _script().verb("--board", "side-board", "linear-unenrol", *(["--name", parent] if refused else []))[0] == 0
+    card = unread(parent, child)
     with contextlib.closing(kb.connect(board="side-board")) as conn:
         (confirmed,), = conn.execute("SELECT name FROM sqlite_master WHERE name GLOB 'kanban_linear_out_unenrolled_*_confirmed'")
-        with kb.write_txn(conn):   # the read-back of the child's own last send never came
-            conn.execute(f'DELETE FROM "{confirmed}" WHERE kind = \'card\' AND key = ?', (child,))
-            conn.execute("UPDATE kanban_linear_out_text SET sent_hash = hash, hash = NULL WHERE card = ?", (child,))
+        with kb.write_txn(conn):
+            conn.execute(f'DELETE FROM "{confirmed}" WHERE kind = \'card\' AND key = ?', (card,))
+            conn.execute("UPDATE kanban_linear_out_text SET sent_hash = hash, hash = NULL WHERE card = ?", (card,))
+    return parent, child, confirmed
+
+
+@pytest.mark.parametrize("end, retitled", [("child", False), ("child", True), ("parent", False), ("parent", True)])
+def test_a_confirmed_link_with_a_card_that_was_sent_and_never_confirmed(home, monkeypatch, end, retitled):
+    """t_a15419c4, t_60cb3448: Linear has the link, so it has both cards, and the link's removal since then goes through."""
+    parent, child, _ = _rolled_back(home, monkeypatch, lambda parent, child: child if end == "child" else parent)
+    with contextlib.closing(kb.connect(board="side-board")) as conn:
         kb.unlink_tasks(conn, parent, child)
         if retitled:
-            kb.edit_task(conn, child, title=f"{MARK} another title")
+            kb.edit_task(conn, child if end == "child" else parent, title=f"{MARK} another title")
     done, report = _rehearse(home, "--board", "side-board")
     (board,) = report["boards"]
     assert board["earlier"]["links"] == 1 and board["earlier"]["not_made"] == [], done.stdout
     assert done.returncode == 0 and all(board["checks"].values()) and board["refused"] == [], done.stdout + done.stderr
     assert board["sent"] == {"card": 2, "comment": 3}
+
+
+def test_a_confirmed_link_whose_parent_was_refused(home, monkeypatch):
+    """t_60cb3448: the parent has a reserved id and no issue. Linear has the link all the same, and no such card."""
+    parent, child, _ = _rolled_back(home, monkeypatch, lambda parent, child: parent, refused=True)
+    with contextlib.closing(kb.connect(board="side-board")) as conn:
+        kb.unlink_tasks(conn, parent, child)
+        kb.edit_task(conn, parent, title=f"{MARK} short enough")
+    done, report = _rehearse(home, "--board", "side-board")
+    (board,) = report["boards"]
+    assert (board["earlier"]["cards"], board["earlier"]["links"], board["earlier"]["not_made"]) == (1, 1, []), done.stdout
+    assert done.returncode == 0 and all(board["checks"].values()) and board["sent"] == {"card": 2, "comment": 3}, done.stdout
+
+
+def test_a_confirmed_comment_of_a_card_that_was_sent_and_never_confirmed(home, monkeypatch):
+    """t_60cb3448: the link is not confirmed either, only the comments tell that Linear has the card."""
+    _, child, confirmed = _rolled_back(home, monkeypatch, lambda parent, child: child)
+    with contextlib.closing(kb.connect(board="side-board")) as conn, kb.write_txn(conn):
+        conn.execute(f'DELETE FROM "{confirmed}" WHERE kind = \'link\'')
+        comments = conn.execute(f'SELECT COUNT(*) FROM "{confirmed}" WHERE kind = \'comment\'').fetchone()[0]
+    done, report = _rehearse(home, "--board", "side-board")
+    (board,) = report["boards"]
+    earlier = board["earlier"]
+    assert (earlier["cards"], earlier["comments"], earlier["not_made"]) == (2, comments, []) and comments == 3, done.stdout
+    assert done.returncode == 0 and all(board["checks"].values()), done.stdout + done.stderr
 
 
 def test_refuses_an_enrolled_copy_and_a_linked_file(home):

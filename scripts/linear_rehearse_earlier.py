@@ -5,7 +5,9 @@
 over a second copy that holds only what was confirmed in Linear, so each keeps its id. The board knows today's text of a card and
 only a hash of the text Linear has: where the two differ the fake gets a made-up text, and the rehearsed copy's hashes are
 set to it. The same for a status: a card that is closed now was ``ready``. A revision with an id that Linear never
-confirmed is taken as not there, except the child card of a confirmed link: it was sent, and the link is on its issue.
+confirmed is taken as not there, except the card of a confirmed comment, the child of a confirmed link (both are on its
+issue) and the parent of one when its text was sent. The parent of a confirmed link may never have been sent, a refused card
+say: the link is there, the parent's issue is not.
 Comments people wrote in Linear are not made.
 
 :func:`enrol_and_roll_back` gives a made-up board such an earlier enrolment.
@@ -19,6 +21,7 @@ import sys
 from pathlib import Path
 
 CLOSED = ("done", "archived", "cancelled")
+NOT_SENT = "a card Linear never got " + "x" * 512   # over the cap of a title: the send filter refuses it
 _LIMITS = ("LARGE_MAX_CARDS", "LARGE_MAX_COMMENTS", "COMPACT_MAX_CARDS", "COMPACT_MAX_COMMENTS", "SPLIT_MAX_CARDS",
            "SPLIT_MAX_COMMENTS", "NEW_COMMENTS_PER_RUN")
 
@@ -62,12 +65,21 @@ def _sync(board: str, verb) -> None:
 
 def _confirmed(conn) -> tuple[set, set]:
     """``(kind, key)`` of everything a rolled-back enrolment read back from Linear, and those of its cards that were sent
-    and never confirmed themselves: a confirmed link is on its child's issue, so that issue is there."""
-    names = [n for n, in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-             if re.fullmatch(r"kanban_linear_out_unenrolled_[0-9a-f]{32}_confirmed", n)]
+    and never confirmed themselves: a confirmed comment is on its card's issue and a confirmed link on its child's, so
+    those issues are there. The link says nothing of its parent's: that one counts when its text went out."""
+    tables = [n for n, in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    names = [n for n in tables if re.fullmatch(r"kanban_linear_out_unenrolled_[0-9a-f]{32}_confirmed", n)]
+    card_of = {str(cid): card for cid, card in conn.execute("SELECT id, task_id FROM task_comments")}
+    for name in tables:   # comments deleted on the board since they were sent
+        if re.fullmatch(r"kanban_capture_unenrolled_[0-9a-f]{32}_retained", name):
+            card_of |= {str(cid): card for cid, card in conn.execute(f'SELECT comment_id, task_id FROM "{name}"')}
     sent = {tuple(r) for r in conn.execute("SELECT kind, key FROM kanban_linear_out_sent")}
     got = {tuple(r) for n in names for r in conn.execute(f'SELECT kind, key FROM "{n}"')} & sent
-    unread = {("card", key.partition(">")[2]) for kind, key in got if kind == "link"} & sent - got
+    went = {card for card, in conn.execute(   # an id alone is reserved for a refused card too
+        "SELECT card FROM kanban_linear_out_text WHERE COALESCE(hash, sent_hash) IS NOT NULL")}
+    links = [key.split(">") for kind, key in got if kind == "link"]
+    held = {card_of.get(key) for kind, key in got if kind == "comment"} | {child for _, child in links}
+    unread = {("card", card) for card in held | {parent for parent, _ in links if parent in went}} & sent - got
     return got | unread, unread
 
 
@@ -79,7 +91,7 @@ def _as_it_was(conn, there: set) -> tuple[list, int]:
     links = {f"{p}>{c}": f"active:{kind or kb.DEFAULT_LINK_KIND}" for p, c, kind in conn.execute(
         "SELECT parent_id, child_id, kind FROM task_links")} | stamps
     links = {key: links[key].partition(":") for kind, key in there if kind == "link" and key in links}
-    links = {key: (mode, kind) for key, (mode, _, kind) in links.items() if kind and set(key.split(">")) <= cards}
+    links = {key: (mode, kind) for key, (mode, _, kind) in links.items() if kind and key.partition(">")[2] in cards}
     guards = {(card, field): value for card, field, value in conn.execute(
         "SELECT card, field, COALESCE(hash, sent_hash) FROM kanban_linear_out_text")}
     tables = [n for n, in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
@@ -107,6 +119,8 @@ def _as_it_was(conn, there: set) -> tuple[list, int]:
                 priority = {str(b): p for p, b in lo.PRIORITY_OUT}.get(bucket, 0)
             conn.execute("UPDATE tasks SET title = ?, body = ?, status = ?, priority = ? WHERE id = ?",
                          (old_title, old_body, "ready" if status in CLOSED else status, priority, card))
+        for card in {key.partition(">")[0] for key in links} - cards:   # its link is in Linear, itself is not: refused again
+            kb._insert_task_row(conn, {"id": card, "title": NOT_SENT, "status": "ready", "created_at": 0})
         conn.executemany("INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?)",
                          [(*key.split(">"), kind) for key, (_, kind) in links.items()])
         for name in tables:   # it was never enrolled, but the ids are there and say whose they are
