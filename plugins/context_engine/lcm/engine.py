@@ -114,6 +114,7 @@ from .schemas import (
 from .sanitize import (
     _clean_active_assistant_message,
     _should_drop_active_assistant_message,
+    strip_unbound_thinking,
 )
 from .session_patterns import (
     build_session_match_keys,
@@ -203,17 +204,6 @@ class LCMFailOpenRecoveryError(RuntimeError):
     compression_exhausted = True
 
 
-_VISIBLE_TEXT_PART_TYPES = {"text", "input_text", "output_text"}
-_INTERNAL_ASSISTANT_PART_TYPES = {
-    "analysis",
-    "chain_of_thought",
-    "internal",
-    "reasoning",
-    "redacted_thinking",
-    "scratchpad",
-    "thought",
-    "thinking",
-}
 _ASSERTION_EXTRACTION_PROCESS_SLOT = threading.BoundedSemaphore(1)
 
 class _RollupMaintenanceScheduler:
@@ -2402,7 +2392,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
         self._mark_compression_not_degraded()
         self._last_compression_made_progress = self._last_compression_status == "compacted"
-        return compressed
+        return strip_unbound_thinking(messages, compressed, self.provider, self.base_url)
 
     def _compress_lossless(self, messages: List[Dict[str, Any]],
                            current_tokens: Optional[int] = None,

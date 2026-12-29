@@ -94,7 +94,13 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     is degraded, and the default cap is 16,000 (upstream main 6d5b946: 2,000, no finish-reason check). schemas.py states
     the same default. escalation.py `SUMMARY_MIN_MAX_TOKENS` = 16,000 is the least `_call_llm_for_summary` sends as
     max_tokens (upstream sends twice the summary budget, so 2,000 for a small condensation).
+    A reply that ended in `schema_enforcement_failed` is a failed one for both (t_e46cb4ed).
     Canaries: tests/context_engine/test_lcm_expand_query_truncated.py, test_lcm_summary_truncated.py.
+  - Kept turns lose the thinking a compaction made worthless (t_e46cb4ed, 2026-12-29): sanitize.py `strip_unbound_thinking`,
+    called at the end of engine.py `compress`, uses the host's agent/preserved_thinking.py (route check and strip), as the
+    built-in compressor does. Only on routes that replay signed thinking to Anthropic, a host concept upstream lacks.
+    engine.py's unused copies of two sanitize.py part-type sets are gone.
+    Canary: tests/context_engine/test_lcm_strip_kept_thinking.py.
   - Lone surrogates are stored as U+FFFD (t_18e89bb6): message_content.py `scrub_surrogates` (dict keys too; one already
     taken gets `#2`), used by `normalize_content_value`, ingest_protection.py and reconcile.py. Canary: tests/context_engine/test_lcm_surrogate_text.py.
   - MessageStore connection `PRAGMA temp_store = MEMORY` (store.py _init_db; t_ba5a93d0, 2026-11-17).
