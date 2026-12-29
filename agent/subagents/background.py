@@ -52,7 +52,7 @@ from agent.subagents.worker_ledger import worker_ledger, require_ledger_owner
 from agent.subagents.progress import SUBAGENT_FAILURE_STATUSES
 from agent.subagents.receipts import mark_shared_workspace
 from agent.subagents import runner_output as _output
-from agent.subagents.redaction import redact_child_result, redact_completion_event, unwrap_parent_copies
+from agent.subagents.redaction import redact_child_result, redact_completion_event, unwrap_parent_copies, with_stored_errors
 
 logger = logging.getLogger(__name__)
 
@@ -433,9 +433,9 @@ def _canonical_evidence(registry: dict[str, Any], mirrored, invalid_ids: Optiona
             # No envelope means no delivery or acceptance to synthesize: only a row without an event takes these.
             result = metadata.get("result")
             if result is None and metadata.get("error"):
-                result = {"status": metadata["status"], "error": metadata.get("error")}
+                result = {"status": metadata["status"], "error": metadata["error"]}
             undeliverable.append(UndeliverableTerminal(delegation_id=delegation_id, status=metadata["status"],
-                                                       completed_at=metadata["completed_at"], result=result))
+                                                       completed_at=metadata["completed_at"], result=with_stored_errors(result)))
             continue
         # Recovery sweeps every ~30 s; nothing changes this record until it is pruned.
         (logger.debug if delegation_id in _NO_EVIDENCE_WARNED else logger.warning)(

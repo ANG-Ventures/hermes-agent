@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, Optional
 
 from agent.execution import enter_process_from_env
 from agent.subagents.auth_lock_retry import with_auth_lock_retry
+from agent.subagents.redaction import stored_error
 from tools.delegation_store import spill
 from hermes_cli.env_loader import launch_environ
 
@@ -475,7 +476,8 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         if beat.cancelled.is_set():
             _log(f"{delegation_id} cancelled (card archived) during {type(exc).__name__}")
             return 0
-        tail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-2000:]
+        # Cleaned before the cut, which can take the scheme off a URL (``stored_error``).
+        tail = stored_error("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))[-2000:]
         _log(f"unit crashed: {tail}")
         status = "error"
         exit_code = _fail(store, delegation_id, attempt_id, f"{type(exc).__name__}: {exc}\n{tail}", home)
