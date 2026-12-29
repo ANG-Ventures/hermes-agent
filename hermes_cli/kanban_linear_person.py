@@ -15,6 +15,7 @@ without the first only :func:`edits`, the collision check, runs.
 * **Proven first** (t_003374ba). A person who deletes the mark of a masked text would delete the hidden rest from the card.
   So the first ``linear-sync`` with the switch on reads the whole team for a mark (:func:`prove`), once for each enrollment.
   Until that is on record nothing else is bound or claimed (:func:`refusal`).
+* **Not with an issue a person created** (t_f96b8f73). A board with a card of one is refused by the same function.
 """
 from __future__ import annotations
 
@@ -52,6 +53,7 @@ _NAMES = {"title": "title", "body": "description"}   # as Linear calls them
 PROOF = "kanban_linear_out_person_proof"  # the enrollments for which :func:`prove` found no mark
 UNPROVEN = "person_edits_unproven"
 CLAIM_UNPROVEN = f"linear_{UNPROVEN}"     # every refusal of the claim door begins with ``linear_``
+NATIVE = "person_edits_native"            # + ":" + a card that was taken in from a person's issue
 
 
 @dataclass(frozen=True)
@@ -64,33 +66,39 @@ class CommentChanges:
         return bool(self.withdrawn or self.ours)
 
 
-# --- the proof that this board never had a mask -----------------------------------------------------------------------
+# --- the boards that cannot have it, and the proof that this one never had a mask ----------------------------------------
 
 def refusal(conn: sqlite3.Connection, entry: dict) -> str:
-    """Why the board with the settings ``entry`` may not be synced or claimed from yet, '' when it may: it has no
-    ``person_edits``, or :func:`prove` found no mark for this enrollment and no mask was made here since. Local only."""
+    """Why the board with the settings ``entry`` may not be synced or claimed from yet, led by :data:`NATIVE` or
+    :data:`UNPROVEN`, '' when it may: it has no ``person_edits``, or no card of a person's issue, :func:`prove` found no mark
+    for this enrollment and no mask was made here since. Local only."""
     if not entry.get(settings.PERSON_EDITS_KEY):
         return ""
+    if sr._has(conn, "linear_intake_receipts") and sr._has(conn, "kanban_linear_out_sent") and (native := conn.execute(
+            "SELECT r.task_id FROM linear_intake_receipts r JOIN kanban_linear_out_sent s ON s.kind = 'card' "
+            "AND s.key = r.task_id AND s.remote_id = r.issue_id WHERE r.purged_at IS NULL ORDER BY r.task_id").fetchone()):
+        return (f"{NATIVE}:{native[0]}: a person created the issue of this card in Linear, and a board with such a card cannot "
+                f"have {settings.PERSON_EDITS_KEY}. Remove {settings.PERSON_EDITS_KEY} from its entry")
     if sr._has(conn, km.TABLE):
-        return (f"this board has had masked texts (table {km.TABLE}), and a person who deletes a mark in Linear would delete "
-                f"what it hides here. Remove {settings.PERSON_EDITS_KEY} from its entry")
+        return (f"{UNPROVEN}: this board has had masked texts (table {km.TABLE}), and a person who deletes a mark in Linear "
+                f"would delete what it hides here. Remove {settings.PERSON_EDITS_KEY} from its entry")
     enr = cap.enrollment(conn)
     if enr and sr._has(conn, PROOF) and conn.execute(
             f"SELECT 1 FROM {PROOF} WHERE enrollment_id = ?", (enr.enrollment_id,)).fetchone():
         return ""
-    return ("no linear-sync has read the team yet for a mark of a masked text. Run linear-sync, or remove "
+    return (f"{UNPROVEN}: no linear-sync has read the team yet for a mark of a masked text. Run linear-sync, or remove "
             f"{settings.PERSON_EDITS_KEY} from the board's entry")
 
 
 def bound(conn: Optional[sqlite3.Connection], entry: dict, proves: bool, make: Callable[[], Any]) -> Any:
     """The transport ``make`` gives for the board with the settings ``entry``. While that has a :func:`refusal` there is one
     for ``linear-sync`` alone (``proves``), and only once :func:`prove` has read the team; before a request for any other
-    caller, and for every caller on a board that has had masked texts."""
+    caller, and for every caller on a board that has had masked texts or has a card of a person's issue."""
     from hermes_cli.kanban_linear_transport import TransportRefused
     if conn is None or not (why := refusal(conn, entry)):
         return make()
-    if not proves or sr._has(conn, km.TABLE):
-        raise TransportRefused(f"{UNPROVEN}: {why}")
+    if not proves or why.startswith(NATIVE) or sr._has(conn, km.TABLE):
+        raise TransportRefused(why)
     transport = make()
     prove(transport)
     return transport
@@ -99,7 +107,8 @@ def bound(conn: Optional[sqlite3.Connection], entry: dict, proves: bool, make: C
 def refuse_claim(conn: sqlite3.Connection, entry: dict) -> None:
     """:func:`refusal` as the claim door and an inline verb say it."""
     if why := refusal(conn, entry):
-        raise lo.LinearOutRefused(CLAIM_UNPROVEN, f"refused ({CLAIM_UNPROVEN}): {why}")
+        code, _, why = why.partition(":")
+        raise lo.LinearOutRefused(f"linear_{code}", f"refused (linear_{code}): {why.strip()}")
 
 
 def prove(transport: Any) -> None:

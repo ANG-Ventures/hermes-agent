@@ -1,6 +1,7 @@
 """t_f96b8f73: ``person_edits`` covers the title and the description. Priority goes as on a board without the switch: the poll
 imports a person's, a collision and an unconfirmed send are held until a release, and it waits while a text is held. Real verbs
-against the recorded GraphQL fake; made-up text, no network."""
+against the recorded GraphQL fake; made-up text, no network. An issue a person created cannot be on such a board
+(``test_kanban_linear_person_edits_alone``)."""
 from __future__ import annotations
 
 import contextlib
@@ -14,21 +15,16 @@ import pytest
 from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_person as person
 from tests.hermes_cli.linear_fake import PERSON
 from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, OLD, Board, _new_card_unread
-from tests.hermes_cli.test_kanban_linear_person_edits_alone import _drop, _native_card
+from tests.hermes_cli.test_kanban_linear_person_edits_alone import _drop
 from tests.hermes_cli.test_kanban_linear_person_edits_one_rule import _deaf
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
-OURS_OR_NATIVE = pytest.mark.parametrize("native", [False, True], ids=["ours", "a_persons_issue"])
 OFF_AND_ON = pytest.mark.parametrize("on", [False, True], ids=["off", "on"])
 
 
 @pytest.fixture
 def b(tmp_path, monkeypatch, all_assignees_spawnable):
     return Board(tmp_path, monkeypatch)
-
-
-def _card(tmp_path, monkeypatch, native, on=True):
-    return (_native_card if native else Board)(tmp_path, monkeypatch, on=on)
 
 
 def _release(b, stands):
@@ -106,14 +102,13 @@ def _walk(b, seed, rounds=10):
     return log
 
 
-@OURS_OR_NATIVE
 @pytest.mark.parametrize("seed", [20, 22, 28])
-def test_a_priority_goes_as_on_a_board_without_the_switch(tmp_path, monkeypatch, all_assignees_spawnable, native, seed):
+def test_a_priority_goes_as_on_a_board_without_the_switch(tmp_path, monkeypatch, all_assignees_spawnable, seed):
     logs = []
     for on in (False, True):
         with monkeypatch.context() as m:
             (home := tmp_path / str(on)).mkdir()
-            logs.append(_walk(_card(home, m, native, on), seed))
+            logs.append(_walk(Board(home, m, on=on), seed))
     for n, (off, on) in enumerate(zip(*logs, strict=True)):
         assert on == off, [op for op, _ in logs[0][:n + 1]]
     assert all(any(hold in seen for _, seen in logs[0]) for hold in ("person_edit priority", person.MISMATCH))
@@ -129,11 +124,9 @@ def test_a_priority_only_the_person_changed_is_imported(b):
         assert b.sync()["exit"] == 0 and b.local == (AGENT, "alpha note", local) and b.issue == (AGENT, "alpha note", 3)
 
 
-@OURS_OR_NATIVE
 @pytest.mark.parametrize("stands,both", [("person", (90, 1)), ("agent", (10, 4))])
-def test_a_priority_both_changed_is_held_until_a_release(tmp_path, monkeypatch, all_assignees_spawnable, native, stands, both):
+def test_a_priority_both_changed_is_held_until_a_release(b, stands, both):
     """The person's text beside it waits too: a hold is one for the whole card."""
-    b = _card(tmp_path, monkeypatch, native)
     b.edit("--priority", "10")
     b.fake.person_edit(b.iid, priority=1)
     for title in (b.issue[0], HUMAN):
@@ -215,11 +208,9 @@ def test_a_priority_waits_while_a_text_is_held_and_the_release_decides_it_too(tm
 
 
 @OFF_AND_ON
-@OURS_OR_NATIVE
-def test_a_priority_beside_a_text_the_board_cannot_take_is_not_imported(tmp_path, monkeypatch, all_assignees_spawnable, native,
-                                                                        on):
+def test_a_priority_beside_a_text_the_board_cannot_take_is_not_imported(tmp_path, monkeypatch, all_assignees_spawnable, on):
     """Also not one the person sets later: the text is still there."""
-    b = _card(tmp_path, monkeypatch, native, on)
+    b = Board(tmp_path, monkeypatch, on=on)
     was = b.local
     for edit in ({"description": "origin: bravo", "priority": 1}, {"priority": 3}):
         b.fake.person_edit(b.iid, **edit)
@@ -228,9 +219,7 @@ def test_a_priority_beside_a_text_the_board_cannot_take_is_not_imported(tmp_path
             assert b.held == ["person_edit body untaken" if on else lo.ORIGIN_LINE]
 
 
-@OURS_OR_NATIVE
-def test_a_priority_that_waited_is_imported_once_the_text_is_corrected(tmp_path, monkeypatch, all_assignees_spawnable, native):
-    b = _card(tmp_path, monkeypatch, native)
+def test_a_priority_that_waited_is_imported_once_the_text_is_corrected(b):
     b.fake.person_edit(b.iid, description="origin: bravo", priority=1)
     assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"]
     b.fake.person_edit(b.iid, description="bravo step")
@@ -253,19 +242,6 @@ def test_a_text_hold_that_ends_by_itself_settles_no_priority(b, mine):
 
 # --- what Prism found open in the rule this one replaced (#2163) -----------------------------------------------------------
 
-@OFF_AND_ON
-def test_a_first_priority_nobody_moved_stays_one_after_our_record_was_lost(tmp_path, monkeypatch, all_assignees_spawnable, on):
-    """Prism e9385f34fc35: the record written again no longer had it, so it was imported as a person's edit."""
-    b = _native_card(tmp_path, monkeypatch, on=on)
-    b.fake.issues[b.iid]["attachments"].clear()
-    b.edit("--priority", "10")
-    b.sync()
-    b.edit("--priority", "0")
-    for _ in range(3):
-        assert b.sync()["exit"] == 0 and b.held == [] and (b.local[2], b.issue[2]) == (0, 0)   # the board's own, sent
-    assert b.events("reprioritized") == []
-
-
 def test_a_priority_write_that_shows_late_is_not_a_persons(b):
     """Prism 8bcdc01f2f32: a read of the older one took away the record of that send."""
     late = _drop(b, "_IssueUpdate", "_AttachmentCreate")
@@ -284,30 +260,17 @@ def test_a_priority_write_that_shows_late_is_not_a_persons(b):
         assert b.sync()["exit"] == 0 and b.local == b.issue[:2] + (75,) and b.issue[2] == 2
 
 
-def test_the_boards_priority_after_a_hold_is_not_replaced_by_linears_older_one(tmp_path, monkeypatch, all_assignees_spawnable):
-    """Prism c4e492f052ac: the send left out a priority equal to our old record, said it had sent it, and then imported
-    Linear's. Nothing imports one beside a held text any more, so no confirmed one is newer than the record."""
-    b = _native_card(tmp_path, monkeypatch)
-    b.fake.person_edit(b.iid, description="origin: bravo", priority=1)
-    assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"] and b.local[2] == 0
-    b.edit("--priority", "90")
-    b.edit("--priority", "0")
-    _release(b, "agent")
-    for _ in range(3):
-        b.sync()
-        assert b.local[2] == 0 and (b.issue[2] == 0 or b.held == [person.MISMATCH])   # never confirmed with two
+# --- and in the one that took its place (#2282) -----------------------------------------------------------------------------
 
-
-def test_a_priority_taken_back_after_its_record_failed_is_not_imported(tmp_path, monkeypatch, all_assignees_spawnable):
-    """Prism 50fbf851b3c7: the read-back of our record alone took away the proof that Linear's was the board's own."""
-    b = _native_card(tmp_path, monkeypatch)
-    b.edit("--priority", "90")
-    assert b.sync()["exit"] == 0 and (b.local[2], b.issue[2]) == (90, 1)
-    with monkeypatch.context() as m:
-        m.setattr(b.fake, "_AttachmentCreate", lambda v: ({"attachmentCreate": None}, "synthetic failure"))
-        b.edit("--priority", "10")
-        assert b.sync()["exit"] == 3 and b.issue[2] == 4 and b.held == [person.MISMATCH]
-    b.fake.issues[b.iid]["attachments"].clear()
-    b.edit("--priority", "90")
-    for _ in range(3):
-        assert b.sync()["exit"] == 3 and b.held == [person.MISMATCH] and b.local[2] == 90
+@OFF_AND_ON
+def test_a_priority_taken_back_after_an_unread_send_comes_back_as_on_any_other_board(tmp_path, monkeypatch,
+                                                                                     all_assignees_spawnable, on):
+    """Prism 6e872cd593ad. The board's own older send is imported. Known, and the plain path's to settle, not the switch's."""
+    b = Board(tmp_path, monkeypatch, on=on)
+    up = _deaf(b)
+    b.edit("--priority", "10")
+    assert b.sync()["exit"] == 3 and b.state == lo.PENDING and b.issue[2] == 4
+    up()
+    b.edit("--priority", "75")
+    for local in (75, 10, 10):
+        assert b.sync()["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (local, 4)

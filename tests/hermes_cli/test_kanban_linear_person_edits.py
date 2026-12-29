@@ -29,9 +29,9 @@ HOLD = "On hold: "
 
 
 def lift(monkeypatch):
-    """``person_edits`` is refused beside an enrollment profile and beside masked texts (t_9ff7880c), and on a board that has had
-    masks (t_003374ba). The code for both is still there, and so are its tests: this is what turning them on together again
-    would do."""
+    """``person_edits`` is refused beside an enrollment profile and beside masked texts (t_9ff7880c), on a board that has had
+    masks (t_003374ba), and beside the intake of people's issues (t_f96b8f73). The code for these is still there, and so are
+    its tests: this is what turning them on together again would do."""
     monkeypatch.setattr(settings, "person_edits", lambda entry: settings._switch(entry, settings.PERSON_EDITS_KEY))
     monkeypatch.setattr(person, "refusal", lambda conn, entry: "")
 
@@ -957,6 +957,7 @@ def test_the_claim_door_merges_too(b):
 
 
 def test_an_issue_the_person_created_merges_like_any_other(tmp_path, monkeypatch, all_assignees_spawnable):
+    lift(monkeypatch)
     fake = FakeLinear()
     _inject(monkeypatch, fake)
     _native_board(tmp_path, monkeypatch, creators=[PERSON])
