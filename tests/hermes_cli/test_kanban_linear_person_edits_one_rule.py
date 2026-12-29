@@ -373,9 +373,8 @@ def test_a_priority_only_the_person_changed_is_imported(b):
     b.fake.person_edit(b.iid, priority=1)
     assert b.sync()["exit"] == 0 and (b.local[2], b.issue[2]) == (90, 1)
     assert b.events("reprioritized")[-1] == ({"priority": 90}, f"linear:{PERSON}")
-    b.edit("--title", AGENT)                                       # and beside an edit of the agent's, one sync later
+    b.edit("--title", AGENT)                                       # and beside an edit of the agent's
     b.fake.person_edit(b.iid, priority=3)
-    b.sync()
     assert b.sync()["exit"] == 0 and b.local == (AGENT, "alpha note", 40) and b.issue == (AGENT, "alpha note", 3)
     assert b.events(person.PRIORITY_EVENT) == []
 
@@ -406,3 +405,109 @@ def test_a_priority_beside_a_description_the_board_cannot_take_is_imported(tmp_p
         assert b.local == (*mine[:2], 90) and b.issue == (OLD, "origin: bravo", 1)
     b.fake.person_edit(b.iid, description="bravo step")
     assert b.sync()["exit"] == 0 and b.held == [] and b.local == (mine[0], "bravo step", 90) and b.issue == (OLD, "bravo step", 1)
+
+
+def _down(b, landed=False):
+    """No write reaches Linear, or (``landed``) one does and nothing of it is heard. Returns what ends that."""
+    write, read = b.fake._write_batch, b.fake._ReadBatch
+
+    def lost(*args):
+        raise OSError("synthetic outage")
+
+    def down(query, v):
+        if landed:
+            write(query, v)
+            b.monkeypatch.setattr(b.fake, "_ReadBatch", lost)
+        lost()
+
+    def up():
+        b.monkeypatch.setattr(b.fake, "_write_batch", write)
+        b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+    b.monkeypatch.setattr(b.fake, "_write_batch", down)
+    return up
+
+
+OURS_OR_NATIVE = pytest.mark.parametrize("native", [False, True], ids=["ours", "a_persons_issue"])
+
+
+@OURS_OR_NATIVE
+def test_a_priority_the_board_took_back_after_a_send_that_failed_is_not_sent(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                                             native):
+    """Prism 6e3de43763eb: the failed send had made the person's the baseline, so the old one looked like a new edit."""
+    b = _native_card(tmp_path, monkeypatch) if native else Board(tmp_path, monkeypatch)
+    before, up = b.local[2], _down(b)
+    b.edit("--priority", "10")
+    b.fake.person_edit(b.iid, priority=1)
+    assert b.sync()["exit"] == 3 and b.held == []
+    up()
+    b.edit("--priority", str(before))
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.held == [] and (b.local[2], b.issue[2]) == (90, 1)
+
+
+@OURS_OR_NATIVE
+def test_a_priority_that_landed_unheard_is_the_boards_own(tmp_path, monkeypatch, all_assignees_spawnable, native):
+    """The board takes it back: that goes out, and what Linear has is not imported as a person's."""
+    b = _native_card(tmp_path, monkeypatch) if native else Board(tmp_path, monkeypatch)
+    before, up = b.local[2], _down(b, landed=True)
+    b.edit("--priority", "10")
+    assert b.sync()["exit"] == 3 and b.issue[2] == 4
+    up()
+    b.edit("--priority", str(before))
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.held == [] and b.events(person.PRIORITY_EVENT) == []
+        assert (b.local[2], b.issue[2]) == (before, lo.priority_bucket(before))
+
+
+@OURS_OR_NATIVE
+def test_an_overwritten_priority_is_told_once_for_each_time_it_is_overwritten(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                                              native):
+    b = _native_card(tmp_path, monkeypatch) if native else Board(tmp_path, monkeypatch)
+    up = _down(b)
+    b.edit("--priority", "10")
+    b.fake.person_edit(b.iid, priority=1)
+    assert b.sync()["exit"] == 3
+    b.edit("--title", AGENT)                                       # the card is another one, the priority is not
+    assert b.sync()["exit"] == 3
+    up()
+    assert b.sync()["exit"] == 0 and b.issue[2] == 4 and len(b.events(person.PRIORITY_EVENT)) == 1
+    b.edit("--priority", "50")
+    assert b.sync()["exit"] == 0
+    b.edit("--priority", "10")
+    b.fake.person_edit(b.iid, priority=1)
+    assert b.sync()["exit"] == 0 and (b.local[2], b.issue[2]) == (10, 4) and len(b.events(person.PRIORITY_EVENT)) == 2
+
+
+@OURS_OR_NATIVE
+@pytest.mark.parametrize("stands", [None, "agent"], ids=["corrected", "released"])
+def test_every_priority_a_person_sets_while_the_card_is_held_is_taken(tmp_path, monkeypatch, all_assignees_spawnable, native,
+                                                                      stands):
+    """Prism 449d2d242852: on an issue they created only the first one was, and the card then stayed pending for good."""
+    b = _native_card(tmp_path, monkeypatch) if native else Board(tmp_path, monkeypatch)
+    b.fake.person_edit(b.iid, description="origin: bravo", priority=1)
+    assert b.sync()["exit"] == 3 and b.local[2] == 90
+    b.fake.person_edit(b.iid, priority=3)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"] and (b.local[2], b.issue[2]) == (40, 3)
+    assert b.events("reprioritized")[-1] == ({"priority": 40}, f"linear:{PERSON}")
+    if stands:
+        assert b.run("linear-release", b.card, "--stands", stands)["exit"] == 0
+    else:
+        b.fake.person_edit(b.iid, description="bravo step")
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (40, 3)
+    assert b.events(person.PRIORITY_EVENT) == []
+
+
+def test_a_priority_the_board_refuses_is_not_told_as_overwritten(b):
+    """Only the person changed it: the send of the agent's title leaves it alone."""
+    edit = kb.edit_task
+
+    def refuses(conn, card, **fields):
+        if "priority" in fields:
+            raise ValueError("synthetic rule")
+        return edit(conn, card, **fields)
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, priority=1)
+    b.monkeypatch.setattr(kb, "edit_task", refuses)
+    b.sync()
+    assert b.held == [] and b.events(person.PRIORITY_EVENT) == [] and b.issue == (AGENT, "alpha note", 1) and b.local[2] == 75

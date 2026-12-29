@@ -6,7 +6,7 @@ without the first only :func:`edits`, the collision check, runs.
   goes into the card (:func:`merge`), or is held when the board cannot take it (:data:`UNTAKEN`) until they correct it in
   Linear (:func:`take_corrected`). Both changed it: held, until both have the same or a release (:func:`release`).
 * **Priority is never held.** Where both changed it the board's goes over the person's, and the event
-  :data:`PRIORITY_EVENT` has both. One that only the person changed is imported by the poll, as without the key.
+  :data:`PRIORITY_EVENT` has both. One that only the person changed goes into the card, also while its texts are held.
 * **A hold is said in Linear**, in one comment on the issue (:func:`announce`). Its id is stored before the send, so a
   lost reply is sent again under the same id and there is never a second one.
 * **Comments** (``person_comments``). A person's edit or deletion of their own comment becomes a note on the card (:func:`note_changes`). Our
@@ -218,12 +218,12 @@ def _adopt_first_send(conn: sqlite3.Connection, transport: Any, rev: lo.Revision
 def _take(conn: sqlite3.Connection, card: str, seen: dict, values: dict, editor: Optional[str] = None) -> bool:
     """Write a person's ``values`` to ``card`` by the verb an import uses, if the card still is as ``seen``. False: it
     changed since. ValueError: a rule of the board refuses the text. ``editor``: who wrote it, where no operator decided."""
-    conn.execute("CREATE TEMP TABLE IF NOT EXISTS linear_person_seen (title, body)")
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS linear_person_seen (title, body, priority)")
     conn.execute("DELETE FROM temp.linear_person_seen")
-    conn.execute("INSERT INTO temp.linear_person_seen VALUES (?, ?)", tuple(seen[f] for f in lo.TEXT_FIELDS))
+    conn.execute("INSERT INTO temp.linear_person_seen VALUES (?, ?, ?)", tuple(seen[f] for f in lo.GUARDED))
     conn.execute("CREATE TEMP TRIGGER linear_person_t BEFORE UPDATE ON main.tasks "
                  f"WHEN OLD.id = '{card}' BEGIN SELECT RAISE(ABORT, 'linear_person_moved') WHERE NOT EXISTS (SELECT 1 FROM "
-                 "linear_person_seen s WHERE s.title IS OLD.title AND s.body IS OLD.body); END")
+                 "linear_person_seen s WHERE s.title IS OLD.title AND s.body IS OLD.body AND s.priority IS OLD.priority); END")
     try:
         with kb.event_actor(f"linear:{editor}") if editor else contextlib.nullcontext():
             return kb.edit_task(conn, card, **values)
@@ -257,10 +257,10 @@ def decide(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: O
             rev, remote, verdict = merge(conn, transport, rev, remote)
         except TransportRefused as exc:
             return rev, remote, (lo.PENDING, exc.code)
-        overwritten = _priority_overwritten(conn, rev, remote)   # asked first: ``_before_send`` moves the baseline
+        theirs, both = _persons_priority(conn, rev, remote)
         decision = lo._before_send(conn, rev, remote, comments, verdict)
-        if decision is None and overwritten:
-            _board_priority_stands(conn, rev, overwritten)
+        if decision is None and both:
+            _tell_overwritten(conn, rev, theirs)
         return rev, remote, decision
     return rev, remote, lo._before_send(conn, rev, remote, comments)
 
@@ -289,26 +289,26 @@ def _revision(conn: sqlite3.Connection, card: str, rid: str) -> Optional[lo.Revi
     return lo.Revision("card", card, generation, rid, payload)
 
 
-def _priority_overwritten(conn: sqlite3.Connection, rev: lo.Revision, remote: Optional[dict]) -> Optional[dict]:
-    """Both changed the priority, so a send of ``rev`` puts the board's over the person's: the event that has both."""
+def _persons_priority(conn: sqlite3.Connection, rev: lo.Revision, remote: Optional[dict]) -> tuple[Any, bool]:
+    """``(the priority a person set in Linear, whether the board changed it too)``; ``(None, False)``: they set none."""
     if remote is None or (found := lo._guarded(remote)) is None:
-        return None
-    (conf, sent), mine, theirs = _stored(conn, rev.key), rev.payload["state"]["priority"], found["priority"]
-    ours, live = lo._guard("priority", mine), lo._guard("priority", theirs)
-    if conf["priority"] is None or ours in (conf["priority"], live) or live in (_priority_base(conf, remote), sent["priority"]):
-        return None
-    return {"person": theirs, "agent": mine, "generation": rev.generation}
+        return None, False
+    conf = _stored(conn, rev.key)[0]
+    ours, live = (lo._guard("priority", p) for p in (rev.payload["state"]["priority"], found["priority"]))
+    if conf["priority"] is None or live in (ours, _priority_base(conf, remote)):
+        return None, False
+    return found["priority"], ours != conf["priority"]
 
 
-def _board_priority_stands(conn: sqlite3.Connection, rev: lo.Revision, event: dict) -> None:
-    """``rev`` is about to be sent, not before: a hold may outlive the board's priority. What the person set becomes the
-    baseline: on an issue they created the send asks for it. One event for a send that has to be tried again: on such an
-    issue the record's own first priority still says that it moved."""
-    told = any(e.kind == PRIORITY_EVENT and e.payload == event for e in kb.list_events(conn, rev.key))
-    with kb.write_txn(conn):
-        lo._set_texts(conn, rev.key, {"priority": event["person"]}, "hash")
-        lo._set_texts(conn, rev.key, {"priority": event["agent"]}, "sent_hash")
-        if not told:
+def _tell_overwritten(conn: sqlite3.Connection, rev: lo.Revision, theirs: Any) -> None:
+    """``rev`` is about to be sent, not before: a hold may outlive the board's priority. One event for a send that has to be
+    tried again: until one is confirmed the baseline stays what both last had, so a board that takes its own back gets the
+    person's."""
+    done = conn.execute("SELECT generation FROM kanban_linear_out_confirmed WHERE kind = 'card' AND key = ?", (rev.key,)).fetchone()
+    event = {"person": theirs, "agent": rev.payload["state"]["priority"], "generation": rev.generation}
+    told = [e.payload for e in kb.list_events(conn, rev.key) if e.kind == PRIORITY_EVENT and e.payload]
+    if not any(t["generation"] > (done[0] if done else 0) and {**t, "generation": rev.generation} == event for t in told):
+        with kb.write_txn(conn):
             kb._append_event(conn, rev.key, PRIORITY_EVENT, event)
 
 
@@ -325,17 +325,24 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     doubt = () if _adopt_first_send(conn, transport, rev, remote, live["body"]) else ("body",)
     with kb.write_txn(conn):   # the same on both sides is no edit, whoever wrote it
         lo._set_texts(conn, rev.key, {f: live[f] for f in lo.TEXT_FIELDS if mine[f] == live[f]}, "hash")
+        conf, sent = (guards["priority"] for guards in _stored(conn, rev.key))
+        if lo._guard("priority", live["priority"]) == sent != conf:   # our own send, whose reply was lost
+            lo._set_texts(conn, rev.key, {"priority": live["priority"]}, "hash")
     verdict = judge(conn, transport, rev, remote, doubt)
+    theirs, both = _persons_priority(conn, rev, remote)
+    if theirs is not None and not both:   # the poll cannot take it while the card has something unsent
+        verdict = replace(verdict, take={**verdict.take, "priority": theirs})
     if verdict.take:
         editor, bad = getattr(transport, "editors", {}).get(rev.remote_id, "unknown"), []
-        for f, text in verdict.take.items():
+        for f, value in verdict.take.items():
             try:
-                if not _take(conn, rev.key, state, {f: text}, editor):
+                if not _take(conn, rev.key, state, {f: value}, editor):
                     raise TransportRefused(MOVED)
             except ValueError:   # a rule of ``kb.edit_task`` that :func:`takeable` does not ask
-                bad.append(f)
+                if f in lo.TEXT_FIELDS:
+                    bad.append(f)
                 continue
-            state = {**state, f: text}
+            state = {**state, f: value}
             with kb.write_txn(conn):
                 lo._set_texts(conn, rev.key, {f: live[f]}, "hash")
         if bad and (not verdict.held or UNTAKEN in verdict.held):   # a collision goes first, as in :func:`judge`

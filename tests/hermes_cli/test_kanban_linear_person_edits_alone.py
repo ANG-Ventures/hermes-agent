@@ -216,15 +216,14 @@ def test_the_text_only_the_person_can_correct_is_held_once_the_collision_is_rele
 
 @pytest.mark.parametrize("agent", [(), ("--body", "alpha step"), ("--priority", "95")], ids=["clean", "body", "priority"])
 def test_a_priority_beside_a_text_a_rule_refuses_is_not_lost(b, agent):
-    """Prism a1f1943a3708. Taken at once where nothing of the board's is unsent; else it waits in Linear for the end of the
-    hold, and the board's own goes over it then."""
+    """Prism a1f1943a3708. Taken at once, unless the board changed its own too: then that one goes over it when the hold ends."""
     _rule(b.monkeypatch, HUMAN)
     if agent:
         b.edit(*agent)
     b.fake.person_edit(b.iid, title=HUMAN, priority=4)
     for _ in range(3):
         assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"] and b.local[0] == OLD
-        assert b.issue[2] == 4 and b.local[2] == {(): 10, ("--priority", "95"): 95}.get(agent, 75) and len(b.said()) == 1
+        assert b.issue[2] == 4 and b.local[2] == {("--priority", "95"): 95}.get(agent, 10) and len(b.said()) == 1
     b.fake.person_edit(b.iid, title="alpha card three")
     for _ in range(2):
         assert b.sync()["exit"] == 0 and b.held == []

@@ -158,8 +158,7 @@ class Walk:
                           self.unreadable), (6, 6, 4, 2, 1, 1, 8 if collision else 1, 1))[0]()
 
     def settle(self, idle: int = 5) -> None:
-        for _ in range(2):   # the person's priority beside a text of the agent's comes with the second
-            self.do("linear-sync")
+        self.do("linear-sync")
         after = self.look()
         for _ in range(idle):
             self.do("linear-sync")

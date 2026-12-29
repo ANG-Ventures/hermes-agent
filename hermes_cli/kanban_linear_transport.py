@@ -1534,8 +1534,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                     fields[wire] = keep_wire
                     unsent.discard(field)
                     continue
-                if ack is None and live not in (kept[field], target) and not (
-                        field == "priority" and str(live) == lo.confirmed_guard(self.conn, rev.key, field)):
+                if ack is None and live not in (kept[field], target) and not (field == "priority" and (   # ``merge`` judged it
+                        self.person_edits or str(live) == lo.confirmed_guard(self.conn, rev.key, field))):
                     raise TransportRefused(f"native_{field}_changed")
                 if live == target:
                     fields.pop(wire)

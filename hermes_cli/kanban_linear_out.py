@@ -992,8 +992,9 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
                 # The pair in Linear was recognised above (the confirmed pair or our own last send). Keep it as the
                 # baseline, so a send that never writes cannot make it look like a person's edit on the next flush.
                 baseline = _text_values(found, local, remote=True)
-                if "initial_priority" in remote:
-                    # The native record owns the provider's initial bucket; keep the distinct local guard.
+                if "initial_priority" in remote or verdict is not None:
+                    # The native record owns the provider's initial bucket; keep the distinct local guard. A
+                    # ``person_edits`` board has judged Linear's, and a send that fails must not make it the baseline.
                     baseline.pop("priority", None)
                 _set_texts(conn, rev.key, baseline, "hash")
             _set_texts(conn, rev.key, sending, "sent_hash")
