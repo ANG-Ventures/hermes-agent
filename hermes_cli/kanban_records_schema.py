@@ -367,16 +367,12 @@ def _install_card_kind(conn: sqlite3.Connection) -> None:
     original = _columns(conn, "board_identity") and conn.execute(
         "SELECT 1 FROM board_identity WHERE singleton=1 AND slug=?", (DELEGATIONS_BOARD,)).fetchone()
     here = conn_is_delegations(conn)
-    if (original or here) and not _units_marked(conn):
+    if (original or here) and not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='trg_tasks_unit_insert'").fetchone():
         old, new = ("", "") if here else (f" AND {unit_evidence()}", f" AND {unit_evidence('NEW.')}")
         conn.execute(f"UPDATE tasks SET card_kind='delegation_unit' WHERE card_kind IS NULL{old}")
         conn.execute(f"""CREATE TRIGGER trg_tasks_unit_insert AFTER INSERT ON tasks WHEN NEW.card_kind IS NULL{new}
                         BEGIN UPDATE tasks SET card_kind='delegation_unit' WHERE id=NEW.id; END""")
-
-
-def _units_marked(conn: sqlite3.Connection) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='trg_tasks_unit_insert'").fetchone() is not None
 
 
 # The claim, on the open run and mirrored on its card (ontology D3-04).
@@ -491,29 +487,17 @@ def archived_board_id(db_path: Path) -> Optional[str]:
     return row[0] if row else None
 
 
-def archive_is_units(db_path: Path, exported_as: Optional[str]) -> bool:
-    """Every row without a kind in this archive is a unit, as when the board is opened in place: it was exported
-    under the name ``delegations`` (the manifest; never the name it is restored under), its identity, when it has
-    one, says the same, and it was not migrated yet (a NULL that the migration left is an ordinary card). Read it
-    before ``init_db``."""
-    from hermes_cli.kanban_delegations_board import DELEGATIONS_BOARD
-    from hermes_cli.sqlite_safe_read import connect_tracked
-
-    if exported_as != DELEGATIONS_BOARD:
-        return False
-    with contextlib.closing(connect_tracked(db_path)) as conn:
-        named = conn.execute("SELECT slug FROM board_identity").fetchone() if _columns(conn, "board_identity") else None
-        return (named is None or named[0] == DELEGATIONS_BOARD) and not _units_marked(conn)
-
-
-def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional[str], units: bool = False) -> None:
+def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional[str]) -> None:
     """An archive is untrusted: no imported row may still claim a proof, and the copy is a new board. The tables
-    exist: ``import_board`` runs ``init_db`` on the copy first. ``units``: :func:`archive_is_units`; without it a
-    row is a unit only by its own evidence."""
+    exist: ``import_board`` runs ``init_db`` on the copy first.
+
+    A row without a kind is a unit only by its own evidence. No name says it: not the one the archive is restored
+    under, and not the archive's own, since an export through the retired alias of a renamed board, which can hold
+    ordinary cards, is also called ``delegations``."""
     from hermes_cli.kanban_delegations_board import unit_evidence
 
-    conn.execute("UPDATE tasks SET card_kind = CASE WHEN ? OR "
-                 f"{unit_evidence()} THEN 'delegation_unit' ELSE 'card' END WHERE card_kind IS NULL", (units,))
+    conn.execute(f"UPDATE tasks SET card_kind = CASE WHEN {unit_evidence()} THEN 'delegation_unit' ELSE 'card' END "
+                 "WHERE card_kind IS NULL")
     for table in ("pr_verdicts", "decisions", "close_conditions"):
         conn.execute(f"UPDATE {table} SET proof = 'imported'")
     conn.execute("UPDATE pr_holds SET set_proof = 'imported'")

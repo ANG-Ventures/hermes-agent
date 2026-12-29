@@ -48,13 +48,15 @@ def creation_kind(conn: sqlite3.Connection, delegation_unit: bool, board: Option
     units only (its insert trigger says the same for older code).
 
     ``door``: a person or an agent creates the card (``hermes kanban create``, ``kanban_create``). Refused on the
-    internal board, and where ``board`` names it as the alias of a renamed one: the unit runner needs a delegation
-    record that such a card does not have, and the wake sweeps skip that board, so an ordinary card there would
-    end without anybody hearing of it."""
+    internal board, and where the caller names it (``board``, else the board the verb is scoped to) as the alias
+    of a renamed one: the unit runner needs a delegation record that such a card does not have, and the wake
+    sweeps skip that board, so an ordinary card there would end without anybody hearing of it."""
+    from hermes_cli import kanban_db as kb
+
     if delegation_unit:
         return "delegation_unit"
     here = conn_is_delegations(conn)
-    if door and (here or is_delegations_board(board)):
+    if door and (here or is_delegations_board(board or kb.get_current_board())):
         raise ValueError(f"the {DELEGATIONS_BOARD!r} board is internal: only delegate_task puts work on it; "
                          "create the card on another board")
     return "delegation_unit" if here else "card"

@@ -192,8 +192,7 @@ def export_board(
         manifest = {
             "format": ARCHIVE_FORMAT,
             "format_version": ARCHIVE_FORMAT_VERSION,
-            # The board's own name: a retired alias (``delegations`` of a renamed board) says what it was.
-            "board": kb.resolve_board_alias(slug),
+            "board": slug,
             "board_name": meta.get("name") or slug,
             "exported_at": int(time.time()),
             "hermes_version": get_version_info().base_version,
@@ -331,7 +330,7 @@ def _copy_archive_rows(conn: sqlite3.Connection) -> None:
 
 
 def _relocate_imported_rows(conn: sqlite3.Connection, slug: str,
-                            source_board_id: Optional[str], units: bool) -> tuple[dict[str, int], list[str]]:
+                            source_board_id: Optional[str]) -> tuple[dict[str, int], list[str]]:
     """Fill an imported board from the attached ``archive`` DB and re-anchor
     its rows to this machine, in one transaction; returns ``(stats, warnings)``.
 
@@ -351,7 +350,7 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str,
     with kb.write_txn(conn):
         _copy_archive_rows(conn)
         _scrub_local_state(conn)
-        krs.mark_imported(conn, slug, source_board_id, units)
+        krs.mark_imported(conn, slug, source_board_id)
 
         dropped = rehomed = 0
         for row in conn.execute("SELECT id, task_id, stored_path FROM task_attachments").fetchall():
@@ -422,7 +421,6 @@ def import_board(
         # Before the database is published under any slug (Prism 5287aa206aa9).
         kb.scrub_archive_cron_receipts(staged_db)
         source_board_id = krs.archived_board_id(staged_db)
-        units = krs.archive_is_units(staged_db, manifest.get("board"))
 
         requested = kb._normalize_board_slug(slug or manifest.get("board") or archive_root)
         if not requested:
@@ -472,7 +470,7 @@ def import_board(
         with kbc.connect_closing(board=target) as conn:
             conn.execute("ATTACH DATABASE ? AS archive", (str(staged_db),))
             try:
-                stats, warnings = _relocate_imported_rows(conn, target, source_board_id, units)
+                stats, warnings = _relocate_imported_rows(conn, target, source_board_id)
             finally:
                 conn.execute("DETACH DATABASE archive")
             counts = _count_rows(conn)

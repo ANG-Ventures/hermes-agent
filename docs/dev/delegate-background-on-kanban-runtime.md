@@ -522,9 +522,9 @@ is not consulted, so writing keys into another board's `board.json` changes noth
 - **K4 Budget isolation.** The `delegations` board is excluded from
   `count_running_tasks_other_boards` and from the load gate's admission count, so background units
   never consume kanban card capacity (capacity is `delegation.max_concurrent_children`, enforced
-  before the card exists). The same holds for a tick on the `delegations` board itself: a ready unit
-  starts whatever `max_spawn`, `max_in_progress` or the per-profile cap says, because running units are
-  not counted against them (RD-7).
+  before the card exists). The same holds for a tick on the `delegations` board itself: running units
+  are not counted against `max_spawn`, `max_in_progress` or the per-profile cap, so they never hold back
+  a ready unit (RD-7).
 - **K5 Create without the overlap gate.** `create_task` on the `delegations` board skips
   `kanban_overlap.find_overlaps` (no OVERLAPS comments, no 10-minute `overlap_hold`).
 - **K6 Lineage tag for escapee reaping.** `_default_spawn` sets

@@ -49,27 +49,31 @@ def as_before_identity(board):
     db.close()
 
 
-@pytest.mark.parametrize("source,name,plain", [
-    (BOARD, BOARD, "delegation_unit"),  # exported as delegations: every card there ran as a unit
-    ("moved", BOARD, "card"), ("moved", "elsewhere", "card"), (OTHER, BOARD, "card")])
-def test_archive_without_identity(home, source, name, plain):
-    if source == "moved":
-        kb.board_dir(BOARD).rename(kb.board_dir("moved"))
-    with kb.connect_closing(board=source) as conn:
+@pytest.mark.parametrize("identity", [False, True])
+@pytest.mark.parametrize("source,name", [
+    (BOARD, BOARD), ("moved", BOARD), ("alias", BOARD), ("alias", "copy"), (OTHER, BOARD)])
+def test_archive_not_migrated(home, source, name, identity):
+    """Neither name of an archive makes a unit; "alias" is a renamed board exported by its retired name."""
+    board = source if source == OTHER else BOARD
+    with kb.connect_closing(board=board) as conn:
         conn.execute("DROP TRIGGER IF EXISTS trg_tasks_unit_insert")
         legacy_insert(conn, "t_plain")
         legacy_quote(conn, "t_quote")
-        if source != OTHER:
-            legacy_unit(conn, "t_unit")
-    as_before_identity(source)
+        legacy_unit(conn, "t_unit")
+    if not identity:
+        as_before_identity(board)
+    if source in ("moved", "alias"):
+        kb.board_dir(BOARD).rename(kb.board_dir("moved"))
+    if source == "alias":
+        kb.board_aliases_path().write_text('{"delegations":"moved"}')
     archive = str(home / "old.tar.gz")
-    kanban_transfer.export_board(source, archive)
-    if source != "moved":
+    kanban_transfer.export_board(BOARD if source == "alias" else source, archive)
+    kb.board_aliases_path().unlink(missing_ok=True)
+    if source in (BOARD, OTHER):
         kb.board_dir(BOARD).rename(kb.board_dir("saved"))
     kb._INITIALIZED_PATHS.clear()
     kanban_transfer.import_board(archive, slug=name)
-    want = {"t_plain": plain, "t_quote": plain}
-    assert kinds(name) == (want if source == OTHER else {**want, "t_unit": "delegation_unit"})
+    assert kinds(name) == {"t_plain": "card", "t_quote": "card", "t_unit": "delegation_unit"}
 
 
 def test_rename_before_upgrade_backfills_units_only(home):
@@ -110,8 +114,7 @@ def test_kanban_create_never_makes_a_unit(home, moved):
     said = json.loads(kanban_tools._handle_create(
         {"title": "Fix docs", "assignee": "worker", "board": BOARD, "unhomed": True}))
     assert "only delegate_task" in said["error"]
-    if not moved:
-        assert "only delegate_task" in run_slash(f"--board {BOARD} create Docs --assignee worker")
+    assert "only delegate_task" in run_slash(f"--board {BOARD} create Docs --assignee worker --unhomed")
     assert kinds("moved" if moved else BOARD) == {}
 
 
@@ -163,7 +166,7 @@ def test_same_tick_profile_capacity(home, all_assignees_spawnable, dry_run):
 def test_legacy_archive_canonical_restore(home):
     with kb.connect_closing(board=BOARD) as conn:
         conn.execute("DROP TRIGGER trg_tasks_unit_insert")
-        legacy_insert(conn, "t_legacy")
+        legacy_unit(conn, "t_legacy")
     archive = str(home / "legacy.tar.gz")
     kanban_transfer.export_board(BOARD, archive)
     kb.board_dir(BOARD).rename(kb.board_dir("saved"))
@@ -177,7 +180,7 @@ def test_legacy_archive_canonical_restore(home):
 def test_legacy_archive_uses_source_identity(home, source, target):
     with kb.connect_closing(board=source) as conn:
         conn.execute("DROP TRIGGER IF EXISTS trg_tasks_unit_insert")
-        legacy_insert(conn, "t_old")
+        (legacy_unit if source == BOARD else legacy_insert)(conn, "t_old")
     archive = str(home / "old.tar.gz")
     kanban_transfer.export_board(source, archive)
     if target == BOARD:
