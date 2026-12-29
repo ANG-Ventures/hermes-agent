@@ -99,7 +99,7 @@ def test_a_named_entry_without_a_price_keeps_its_name_and_an_unknown_cost(home):
     assert turn == ("my-box", None, "my-box") and calls == ["my-box"]
 
 
-@pytest.mark.parametrize("case", ["bare block on the entry's URL", "alias URL", *OTHER_ADDRESS, "openrouter", "openai"])
+@pytest.mark.parametrize("case", ["bare block on the entry's URL", "alias URL", *OTHER_ADDRESS, "openrouter", "openai", "moonshotai"])
 def test_a_route_no_entry_name_proves_stays_custom(home, case):
     """The first two dial the entry's URL without naming it: a URL is never evidence."""
     if case == "bare block on the entry's URL":
@@ -142,6 +142,52 @@ def test_an_entry_whose_v1_the_runtime_drops_is_still_named(home, monkeypatch):
     agent = _agent("opencode-go-bridge", model="minimax-m2.7")
     assert not agent.base_url.rstrip("/").endswith("/v1")
     assert recorded_provider(agent) == "opencode-go-bridge"
+
+
+@pytest.mark.parametrize("own, mode, dialled", [
+    ("https://relay.example/tenant", "chat_completions", "https://relay.example/tenant/v1"),
+    ("https://relay.example/tenant/v1", "anthropic_messages", "https://relay.example/tenant"),
+    ("https://relay.example/tenant", None, "https://relay.example/tenant/v1"),
+])
+def test_an_opencode_named_entry_dialled_where_the_runtime_would_not_send_it_stays_custom(home, own, mode, dialled):
+    """Prism 0251f7e6d073: a fixed ``api_mode`` is never normalized, and off opencode.ai ``/v1`` is never added."""
+    _configure(home, {"opencode-go-bridge": {"base_url": own, "api_key": "k-go-1234", **({"api_mode": mode} if mode else {})}})
+    from agent.dispatch_route import recorded_provider
+
+    agent = _agent("opencode-go-bridge", explicit_base_url=dialled)
+    assert agent.base_url.rstrip("/") == dialled
+    assert recorded_provider(agent) == "custom"
+
+
+def test_a_delegated_lane_named_after_a_vendor_is_priced_on_its_own_host():
+    """A delegated child records ``custom:<key>`` as its provider, with no dispatch lookup."""
+    from agent.usage_pricing import resolve_billing_route
+
+    def vendor(url):
+        return resolve_billing_route("kimi-k3.1-pro-abliterated", "custom:refuseless", url).provider == "refuseless"
+
+    assert (vendor("https://api.refuseless.com/v1"), vendor(None), vendor(URL)) == (True, True, False)
+
+
+REFUSELESS_MODEL = "kimi-k3.1-pro-abliterated"
+REFUSELESS_WANT = (1000 * 1.40 + 100 * 2.80) / 1e6
+
+
+@pytest.mark.parametrize("url, name, cost", [
+    ("http://127.0.0.1:8010/v1", "custom", WANT),
+    ("https://api.refuseless.com.evil.example/v1", "custom", WANT),
+    ("https://api.refuseless.com/v1", "refuseless", REFUSELESS_WANT),
+])
+def test_a_vendor_price_name_counts_only_on_the_vendors_host(home, monkeypatch, url, name, cost):
+    """Prism db59d3c313ac: elsewhere the endpoint's own /models tariff prices the turn, not the vendor's."""
+    listed = {REFUSELESS_MODEL: {"pricing": {"prompt": "0.00000025", "completion": "0.0000015"}}}
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: listed)
+    _configure(home, {"refuseless": {"base_url": url, "api_key": "k-ref-1234"}})
+    agent = _agent("custom:refuseless", model=REFUSELESS_MODEL)
+    agent.run_conversation("hello")
+    assert agent.session_estimated_cost_usd == pytest.approx(cost)
+    (turn,), calls = _rows(home)
+    assert turn == (name, pytest.approx(cost), name) and calls == [name]
 
 
 def test_a_route_returned_to_after_a_switch_keeps_its_name(home):

@@ -2989,8 +2989,8 @@ def resolve_billing_route(
         # from the same official-docs Grok snapshot as the notional xai-oauth relay.
         elif provider_name in _XAI_PROVIDER_NAMES or host("api.x.ai"):
             snapshot_provider = "xai"
-        # Refuseless (t_93bc04af): by provider name or recorded base-URL host, nothing else.
-        elif provider_name in {"refuseless", "custom:refuseless"} or host("api.refuseless.com"):
+        # Refuseless (t_93bc04af): by base-URL host; by name only when no URL was recorded (Prism db59d3c313ac).
+        elif host("api.refuseless.com") or (not url and provider_name in {"refuseless", "custom:refuseless"}):
             snapshot_provider = "refuseless"
     if snapshot_provider:
         if snapshot_provider == "openai" and (not url or host("api.openai.com")):

@@ -37,7 +37,8 @@ A `providers:` entry dispatches as provider `custom`. Its turn and call rows
 carry the entry's key instead (`spark-ds41f`), read from the name the route was
 requested under and checked against its address when the call is sent. A route no
 entry name proves stays `custom`: a bare `custom` block, an alias, an entry
-dialled at another address, and an entry named like a built-in provider or a vendor (`openai`).
+dialled at another address, an entry named like a built-in provider, and an
+entry named like a vendor (`openai`, `refuseless`) on a host that is not that vendor's.
 
 ## Seat history of a conversation
 

@@ -22,7 +22,7 @@ def _named_entry(agent: Any) -> str:
     """The named custom entry the live route runs on (``dispatched_entry_key``), else "". Looked up once
     per route, so a config edit mid-session cannot rename a route already in use. Never raises: a route
     whose entry cannot be read is billed as bare ``custom``, and asked again at the next dispatch."""
-    route = tuple(str(getattr(agent, attr, "") or "") for attr in ("provider", "requested_provider", "base_url"))
+    route = tuple(str(getattr(agent, attr, "") or "") for attr in ("provider", "requested_provider", "base_url", "api_mode"))
     if route[0] != "custom":
         return ""
     known = getattr(agent, "_named_entry_routes", None)
