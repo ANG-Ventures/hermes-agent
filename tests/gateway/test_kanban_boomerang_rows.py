@@ -69,7 +69,7 @@ def test_import_once_after_crash(rig):
     assert rig.sql("SELECT not_before > 0 FROM owed_wakes WHERE state='deferred'") == [(1,)]
     before = rig.sql('SELECT id, gen, detail FROM owed_wakes')
     assert len(before) == 4
-    state.path.write_text('{}')
+    state.path.unlink()
     fresh = bw.BoomerangWakeState()
     assert fresh.handbacks()['del-2']['turn'] == 'read'
     assert fresh.dead_letters()['gone']['turn'] == 'dead'

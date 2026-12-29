@@ -523,7 +523,7 @@ class BoomerangWakeState:
             return dict(entry)
 
     def claims(self) -> dict:
-        if not self.path.exists():
+        if not _row_mode(self) and not self.path.exists():
             return {}
         with _LOCK:
             return {k: dict(v) for k, v in self._claims_of(self._read(shared=True)).items() if isinstance(v, dict)}
@@ -578,7 +578,7 @@ class BoomerangWakeState:
                 self._write(data)
 
     def handbacks(self) -> dict:
-        if not self.path.exists():
+        if not _row_mode(self) and not self.path.exists():
             return {}
         with _LOCK:
             return {k: dict(v) for k, v in self._handbacks_of(self._read(shared=True)).items() if isinstance(v, dict)}
@@ -617,7 +617,7 @@ class BoomerangWakeState:
             self._write(data)
 
     def dead_letters(self) -> dict:
-        if not self.path.exists():
+        if not _row_mode(self) and not self.path.exists():
             return {}
         with _LOCK:
             raw = self._read(shared=True).get("dead_letters")
@@ -727,9 +727,9 @@ class _RowState(BoomerangWakeState):
             self._op('boom_write', board, changes=batches[board], boot=claimant_id(), importing=importing,
                      shadow=self.mode == 'shadow', boards=sorted(self.boards) if board == 'default' else None)
 
-    def _read(self, key=None):
+    def _read(self, key=None, *, shared=False):
         if self.mode == 'shadow':
-            data = super()._read()
+            data = super()._read(shared=shared)
             self.before = _by_event(data)
             try:
                 for event_key, item in self.before.items():
@@ -820,14 +820,6 @@ class _RowState(BoomerangWakeState):
 
     def has_claim(self, key):
         return self.get_claim(key) is not None
-
-    def claims(self):
-        with _LOCK:
-            return self._claims_of(self._read())
-
-    def handbacks(self):
-        with _LOCK:
-            return self._handbacks_of(self._read())
 
 
 import asyncio  # noqa: E402
