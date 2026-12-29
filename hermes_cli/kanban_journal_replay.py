@@ -280,6 +280,9 @@ def replay_into(
                 continue
             import json as _json
 
+            if kind == "commented":
+                # Even with stamping off, later backfill must recognize copied evidence.
+                payload = {**payload, "replayed": True}
             pl = _json.dumps(payload, ensure_ascii=False) if payload else None
             run_id = record.get("run_id")
             if kind in ("placement", "allocation") and run_id is not None:

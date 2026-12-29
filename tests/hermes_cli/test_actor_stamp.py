@@ -20,7 +20,8 @@ def home(tmp_path, monkeypatch):
     home = rec.isolate(tmp_path, monkeypatch)
     rec.switch(home, actors='shadow')
     monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: None)
-    monkeypatch.setattr(ident, 'operator_label_proven', lambda name: False)
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: False)
+    monkeypatch.delenv(kb.OPERATOR_TOKEN_ENV, raising=False)
     kb.init_db()
     return home
 
@@ -57,7 +58,7 @@ def test_switch(home, board):
 
 def test_proofs_and_child(board, monkeypatch):
     c, tid = board
-    monkeypatch.setattr(ident, 'operator_label_proven', lambda name: True)
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
     monkeypatch.setattr(kb, '_operator_token_state', lambda: 'absent')
     kb.add_comment(c, tid, 'default', 'gateway')
     monkeypatch.setattr(kb, '_operator_token_state', lambda: 'ok')
@@ -78,6 +79,58 @@ def test_grant(home, board):
     grant = grants._mint(tid)
     grants._child_comment(tid, grants._approve(), grant['grant_id'])
     assert rows(c) == [(grants._marked(grant), 'apollo', 'operator_agent', 'grant', 1)]
+
+
+def test_token_alias_cli(board, monkeypatch):
+    from hermes_cli import kanban
+    c, tid = board
+    import secrets
+    token = secrets.token_hex(32)
+    kb.operator_token_path().parent.mkdir(exist_ok=True)
+    kb.operator_token_path().write_text(token)
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, token)
+    args = SimpleNamespace(task_id=tid, text=['note'], max_len=None, author='apollo/operator')
+    assert kanban._cmd_comment(args) == 0
+    assert rows(c) == [('apollo/operator', 'apollo', 'operator_agent', 'token', 0)]
+
+
+def test_stamp_samples_token_once(board, monkeypatch):
+    c, tid = board
+    states = iter(['ok', 'absent'])
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: next(states))
+    kb.add_comment(c, tid, 'default', 'note')
+    assert rows(c)[0][3] == 'token'
+    assert next(states) == 'absent'
+
+
+@pytest.mark.parametrize('copy', ['import', 'replay'])
+def test_backfill_copied_grant(home, board, monkeypatch, copy):
+    from hermes_cli import kanban_actors as actors, kanban_transfer as transfer
+    c, tid = board
+    (home / 'config.yaml').write_text("kanban:\n  sign_grants: 'on'\n")
+    grant = grants._mint(tid)
+    with sqlite3.connect(home / 'snap') as snapshot:
+        c.backup(snapshot)
+    with kb.event_actor('apollo', session_id=grants.CHILD_SID):
+        grants._child_comment(tid, grants._approve(), grant['grant_id'])
+    assert actors.backfill(c) == {'operator_agent/grant': 1}
+    if copy == 'import':
+        archive = transfer.export_board('default', str(home / 'export'))['archive']
+        target = transfer.import_board(archive)['board']
+        restored = kb.connect_closing(board=target)
+    else:
+        payload = json.loads(c.execute("SELECT payload FROM task_events WHERE kind='commented'").fetchone()[0])
+        entries = [dict(ts=1, task_id=tid, kind='commented', payload=payload),
+                   dict(ts=2, task_id=tid, kind='comment_body', payload=dict(payload, body=grants._approve()))]
+        monkeypatch.setattr(replay.kanban_journal, 'read_entries', lambda _: entries)
+        assert replay.replay_into(None, home / 'snap', home / 'copy', since=0).comments_restored == 1
+        from contextlib import closing
+        restored = closing(sqlite3.connect(home / 'copy', isolation_level=None))
+    rec.switch(home, actors='shadow')
+    with restored as conn:
+        assert actors.backfill(conn) == {'operator_agent/none': 1}
+        actors.backfill(conn, apply=True)
+        assert rows(conn) == [(grants._marked(grant), 'apollo', 'operator_agent', 'none', 1)]
 
 
 def test_inline_dispatch_and_triage(board):
@@ -131,7 +184,7 @@ def test_backfill(home, board, monkeypatch):
         kb.add_comment(c, other, 'default', 'closed')
         c.execute('UPDATE tasks SET status=? WHERE id=?', (status, other))
     rec.switch(home, actors='shadow')
-    monkeypatch.setattr(ident, 'operator_label_proven', lambda name: True)
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
     kb.add_comment(c, tid, 'worker', 'already stamped')
     assert actors.backfill(c) == {'operator_agent/none': 1, 'operator_agent/run': 1}
     assert rows(c)[0][1:] == (None,) * 4
