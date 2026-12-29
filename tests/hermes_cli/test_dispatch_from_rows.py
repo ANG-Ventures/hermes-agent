@@ -125,3 +125,63 @@ def test_planned_shadow_does_not_replace_actual_answer(board):
 def test_dependent_switch():
     assert record_switch._parse({'placement': 'on'})['placement'] == 'off'
     assert record_switch._parse({'attrs': 'shadow', 'placement': 'on'})['placement'] == 'on'
+
+
+def test_unmirrored_body_survives_undo(board, capsys):
+    conn, modes = board
+    modes['attrs'] = modes['placement'] = 'off'
+    tid = card(conn, 'host: ci-a')
+    modes['attrs'] = 'shadow'
+    assert backfill.main(['--to-body', '--apply']) == 1
+    assert 'different=1' in capsys.readouterr().out
+    assert pool.card_pin(kb.get_task(conn, tid).body) == 'ci-a'
+
+
+def test_ignored_header_survives_undo(board):
+    conn, _ = board
+    tid = card(conn, 'Host: webserver\nhost: ci-a')
+    attrs.set_attr(conn, tid, 'host', 'ci-b', source='reroute')
+    assert backfill.main(['--to-body', '--apply']) == 0
+    body = kb.get_task(conn, tid).body
+    assert 'Host: webserver' in body and 'host: ci-a' not in body
+
+
+def test_shadow_reports_preference_becoming_binding(board, monkeypatch):
+    from dataclasses import replace
+    conn, modes = board
+    modes['placement'] = 'shadow'
+    tid = card(conn, 'ssh build-gw true')
+    attrs.set_attr(conn, tid, 'reach', 'build-gw', source='flag')
+    plan = _plan()
+    plan.config = replace(plan.config, reach_aliases=('build-gw',),
+                          reach={'ace-ai': {'build-gw': 0}, 'ace-media': {'build-gw': 255}})
+    monkeypatch.setattr(type(plan), 'take', lambda *a, **kw: None)
+    tick(conn, plan, dry=False)
+    event = conn.execute("SELECT payload FROM task_events WHERE kind='placement_diff' AND task_id=?", (tid,)).fetchone()
+    assert event and 'preferred' in event[0] and 'ace-ai' in event[0]
+
+
+def test_footprint_is_not_a_placement_declaration(board):
+    from types import SimpleNamespace
+    from hermes_cli import kanban_headroom
+    conn, _ = board
+    tid = card(conn, 'footprint: ram_gb=32 threads=8')
+    row = conn.execute('SELECT * FROM tasks WHERE id=?', (tid,)).fetchone()
+    view = dispatch._PlacementRow(row, attrs.requirements(conn, tid))
+    plan = _plan()
+    plan.signal = SimpleNamespace(placement_table={})
+    _, job = dispatch._portable_only(conn, view, 'alpha', plan, None, None, None)
+    assert job.footprint is not None and job.footprint == kanban_headroom.job_for_row(conn, row).footprint
+
+
+def test_admit_checks_live_capability(board, home, monkeypatch):
+    from tests.hermes_cli import test_kanban_studio_default_deny as deny
+    conn, _ = board
+    deny._cfg(home, True, ['studio-state'])
+    monkeypatch.setattr(dispatch, '_studio_last_resort', lambda fleet: True)
+    monkeypatch.setattr(dispatch, '_capability_tick', lambda cfg: deny._caps())
+    tid = card(conn, 'requires: studio-state')
+    attrs.remove_attr(conn, tid, 'requires')
+    result = dispatch.admit_once(conn, tid, 'studio', spillover=deny._plan(free=2),
+                                 spawn_fn=lambda *a, **kw: pytest.fail('unexpected spawn'))
+    assert result.placement_waits[tid].startswith('studio_default_deny:operator_admit')
