@@ -106,12 +106,15 @@ def test_today_relative_to_reference():
     assert end == datetime(2026, 6, 25, 7, 0, tzinfo=timezone.utc)
 
 
-def test_last_week_spans_prior_seven_days():
-    win = parse_temporal_window("what did we change last week", reference_date=REF)
-    start, end = win
-    # prior 7 full days: 06-17 .. 06-23 inclusive
-    assert start == datetime(2026, 6, 17, 7, 0, tzinfo=timezone.utc)
-    assert end == datetime(2026, 6, 24, 7, 0, tzinfo=timezone.utc)
+@pytest.mark.parametrize("asked,monday,sunday", [
+    (REF, date(2026, 6, 15), date(2026, 6, 21)),                # a Wednesday
+    (date(2026, 6, 21), date(2026, 6, 8), date(2026, 6, 14)),   # a Sunday: its own week is not over
+    (date(2026, 6, 22), date(2026, 6, 15), date(2026, 6, 21)),  # a Monday
+])
+def test_last_week_is_the_calendar_week_before_as_hindsight_reads_it(asked, monday, sunday):
+    """The days Hindsight v1.3.2's own query analyzer answers for the same question and day."""
+    win = parse_temporal_window("what did we change last week", reference_date=asked)
+    assert _pt_days(win) == (monday, sunday)
 
 
 def test_last_month_spans_previous_calendar_month():

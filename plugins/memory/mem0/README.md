@@ -158,8 +158,8 @@ there and been imported; Hindsight then holds that text twice.
 On `backend: hindsight` (`hindsight_backend.py`):
 
 - **Queue.** The same `capture_queue.db`, drain worker, retries and `capture_retention` as mem0. A row's `target` is
-  `<hindsight_host>#<bank>`, so no other store's or bank's worker takes it. A wrong key, bank or route (401/403/404) is
-  retried, not dead-lettered. Queued writes keep the date they were said on.
+  `<hindsight_host>#<bank>`, so no other store's or bank's worker takes it. A wrong key or route (401/403/404) is
+  retried, not dead-lettered. A bank that does not exist yet is created by its first write. Queued writes keep the date they were said on.
 - **Several rows at once** (`capture_drain_workers`): a turn waits for its extraction, so one worker sends about 3 turns
   a minute. Turns of one session are still sent one after the other, oldest first, because Hindsight compares a new
   turn with what it already holds (near-duplicate skip, supersession). A turn waiting out a retry does not hold back

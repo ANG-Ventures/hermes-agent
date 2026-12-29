@@ -284,9 +284,11 @@ def _resolve_window(query: str, ref: date, tz: ZoneInfo) -> Optional[UTCWindow]:
         if n >= 1:
             return _span_window(ref - timedelta(days=n), ref - timedelta(days=1), tz)
 
-    # 8. "last week" — the prior 7 full days (excludes today)
+    # 8. "last week" — the calendar week before this one, Monday to Sunday. Hindsight reads the
+    #    words so wherever no window is sent to it (the automatic recall); "last 7 days" is rule 7.
     if _RE_LAST_WEEK.search(query):
-        return _span_window(ref - timedelta(days=7), ref - timedelta(days=1), tz)
+        monday = ref - timedelta(days=ref.weekday() + 7)
+        return _span_window(monday, monday + timedelta(days=6), tz)
 
     # 9. "last month" — the previous calendar month
     if _RE_LAST_MONTH.search(query):

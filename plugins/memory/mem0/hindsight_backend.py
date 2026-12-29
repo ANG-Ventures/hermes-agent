@@ -266,6 +266,7 @@ class HindsightClient(_DirectRestMem0Client):
                 # without "HTTP <code>" and "refused": the drain gives up on a row for either.
                 error = RuntimeError(f"Hindsight {method} not accepted: auth or route problem ({e.code})")
                 error.no_route = e.code == 404   # ty: ignore[unresolved-attribute]
+                error.no_bank = self._detail(e) == f"Bank '{self.bank}' not found"   # ty: ignore[unresolved-attribute]
             else:   # No response body: a 422 echoes the text it rejected.
                 error = RuntimeError(f"Hindsight {method} failed: HTTP {e.code} {e.reason}")
                 if e.code == 503 and all(isinstance(self._answer(e).get(k), list) for k in ("changed", "unknown")):   # /ext/fleet/retire
@@ -367,14 +368,21 @@ class HindsightClient(_DirectRestMem0Client):
                                       named=self._curate), **({"late": str(late)} if late else {})}
 
     def search_meta_filtered(self, query, meta_filters, top_k=5):
-        """The two metadata lookups the plugin makes: one row per live fact, id = document id."""
+        """The two metadata lookups the plugin makes: one row per live fact, id = document id.
+        A bank that does not exist yet holds none: the first write creates it, so the queue's look before a
+        write must not wait for it."""
         filters = dict(meta_filters or {})
-        if set(filters) == {"capture_idem"}:
-            facts, _ = self._facts(document_id=filters["capture_idem"])
-        elif set(filters) == {"dedup_hash"}:
-            facts, _ = self._facts(tags=f"dedup_hash:{filters['dedup_hash']}", tags_match="any_strict")
-        else:
-            raise ValueError(f"unsupported metadata lookup: {sorted(filters)}")
+        try:
+            if set(filters) == {"capture_idem"}:
+                facts, _ = self._facts(document_id=filters["capture_idem"])
+            elif set(filters) == {"dedup_hash"}:
+                facts, _ = self._facts(tags=f"dedup_hash:{filters['dedup_hash']}", tags_match="any_strict")
+            else:
+                raise ValueError(f"unsupported metadata lookup: {sorted(filters)}")
+        except RuntimeError as e:
+            if not getattr(e, "no_bank", False):
+                raise
+            facts = []
         return {"results": [_fact_rows([f])[0] for f in facts[:top_k]]}
 
     def _profile(self, **params):
