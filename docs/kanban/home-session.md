@@ -50,6 +50,11 @@ Consumers — keep them on this one helper: `kanban list --home`, `kanban show`'
   like NULL: `backfill_notify_sub_user_ids` (`kanban notify-repair`) maps it to
   "no creator provenance", so a user-less card never adopts the lone human in
   its chat.
+- **`--home operator`** stamps the pseudo-session `operator:apollo`, which has no
+  chat and wakes nobody. Exception: with `--created-by <agent>`, where the agent is an
+  `operator_agent` with a null `assignee_label` in `config/actors.json` (it runs on
+  another host and types `create` over ssh), the card is homed on the live session
+  of `config/pipeline-owner.json`. Nothing live there: the pseudo-session.
 - **`kanban list`** with a caller session prints `THIS SESSION (n)` then
   `OTHER SESSIONS (m)`, one line each. `--this-session` (= `--home`) filters,
   `--all` gives the flat view. The `kanban_list` tool does the same: this
