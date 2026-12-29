@@ -1072,9 +1072,11 @@ def configured_request(config: dict[str, Any]) -> tuple[str, str]:
     model, default = config.get("model"), configured_default(config)
     if default_alias(config):
         return "", configured_model(config)
+    provider = _clean(model.get("provider")) if isinstance(model, dict) else ""
     if default and (alias := startup_alias_for(default, config)) and not alias.base_url:
-        return alias.provider, alias.model
-    return _clean(model.get("provider")) if isinstance(model, dict) else "", default
+        # ``custom`` without an endpoint is a row that names no provider: it only renames the model.
+        return provider if alias.provider.lower() == "custom" else alias.provider, alias.model
+    return provider, default
 
 
 def _declares_key(block: dict[str, Any]) -> bool:

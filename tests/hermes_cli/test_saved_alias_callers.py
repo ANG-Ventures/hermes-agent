@@ -292,6 +292,20 @@ def test_a_default_alias_without_an_endpoint_sends_its_model_id(monkeypatch, sta
     assert start(monkeypatch) == ("x/long", VENDOR_URL, "sk-or-vendor")
 
 
+@SIDE
+def test_a_default_alias_named_like_its_model_runs_on_its_own_provider(monkeypatch, start):
+    _write({"default": "x/long", "provider": "anthropic"}, {"x/long": {"model": "x/long", "provider": "openrouter"}})
+    assert start(monkeypatch) == ("x/long", VENDOR_URL, "sk-or-vendor")
+
+
+@SIDE
+@pytest.mark.parametrize("name", ["short", "x/long"])
+def test_a_default_alias_that_names_no_provider_stays_on_the_configured_one(monkeypatch, start, name):
+    box = {"box": {"base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}"}}
+    _write({"default": name, "provider": "box"}, {name: {"model": "x/long"}}, providers=box)
+    assert start(monkeypatch) == ("x/long", OTHER_URL, "sk-other")
+
+
 def test_a_pin_that_would_run_on_the_entry_named_custom_is_refused():
     from cron.jobs_model_pin import _main_model_pin
     _write({"default": "second", "provider": "openrouter"}, providers=ENTRY)
