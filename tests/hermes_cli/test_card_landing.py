@@ -250,3 +250,50 @@ def test_rollback_relink(board, kanban_home):
     assert kb.link_tasks(board, p, c, kind="after-merge")
     config.write_text("records: {landing: 'on'}\n")
     assert not kb._parents_satisfied(board, c)
+
+@pytest.mark.parametrize("kind", ["superseded", "external"])
+def test_historical_reason(board, kanban_home, kind):
+    cfg = kanban_home / "config.yaml"
+    cfg.write_text("records: {landing: 'off'}\n")
+    task = kb.create_task(board, title="historical", assignee="daedalus")
+    assert kb.claim_task(board, task)
+    args = (dict(superseded_by="t_0c5ac29a -> #889") if kind == "superseded" else
+            dict(external="https://example.org/issues/1", watcher="watch"))
+    assert kb.complete_task(board, task, **args)
+    assert close_kind(board, task) is None
+    cfg.write_text("records: {landing: 'on'}\n")
+    assert kb.archive_task(board, task)
+    assert close_kind(board, task) == kind
+
+
+def test_shadow_delete_failure(board, kanban_home):
+    cfg = kanban_home / "config.yaml"
+    cfg.write_text("records: {landing: shadow}\n")
+    p, c = pair(board)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    board.execute("UPDATE task_runs SET metadata=replace(metadata, '4242', '4243') WHERE task_id=?", (p,))
+    board.execute("PRAGMA max_page_count=" + str(board.execute("PRAGMA page_count").fetchone()[0] + 100))
+    kb.link_tasks(board, p, c, kind="after-merge")
+    assert board.execute("SELECT 1 FROM task_link_releases").fetchone()
+    cfg.write_text("records: {landing: 'on'}\n")
+    assert not kb._parents_satisfied(board, c)
+    assert am.release_merged_edges(board, query_fn=_oracle("OPEN")) == []
+
+
+def test_linear_overlay(board):
+    p, c = pair(board)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    kb.recompute_ready(board)
+    before = tuple(board.execute("SELECT * FROM task_link_releases").fetchone())
+    cap.enroll(board, "overlay")
+    board.execute(relations._DDL)
+    sync = relations._Run(board, None, frozenset({"person"}), False)
+    row = relations._Row(c, "issue", "P-1", "relation", "1", p)
+    assert sync._link(row, "person") == ""
+    assert kb.parent_links(board, c) == [(p, "blocks")] and not kb._parents_satisfied(board, c)
+    row, = relations._rows(board)
+    sync.rows = {(c, row.blocker): row}
+    sync._gone(row, relations.CardRelations("2", {}, True, {row.name: [("rb", "person", "2")]}))
+    assert kb.parent_links(board, c) == [(p, "after-merge")]
+    assert tuple(board.execute("SELECT * FROM task_link_releases").fetchone()) == before
+    assert kb.get_task(board, c).status == "ready"

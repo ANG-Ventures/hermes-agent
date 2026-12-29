@@ -181,6 +181,9 @@ def _release(conn, parent, child, why):
     if mode != "on":
         conn.execute("UPDATE task_links SET kind='derived-from' WHERE parent_id=? AND child_id=?",
                      (parent, child))
+    # Shadow deletes are best-effort. A shadow observation must never grant readiness.
+    if mode == "shadow":
+        why = "shadow:" + why
     at = int(time.time())
     records.write(conn, "landing", lambda: conn.execute(
         "INSERT OR REPLACE INTO task_link_releases(parent_id,child_id,released_at,released_why) "
