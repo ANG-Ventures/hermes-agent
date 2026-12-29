@@ -532,3 +532,33 @@ def test_a_look_that_ends_late_never_undoes_a_protection(root, monkeypatch, firs
     assert fresh == [set()]
     assert late == set()
     assert set(_scope(home).values) == set()
+
+
+def test_an_overlapping_look_never_discards_a_protection_it_read(root, monkeypatch):
+    """The look that started first reads the edited manifest; one that read it before the edit is recorded first."""
+    from hermes_cli import config
+
+    (root / ".env").write_text("ODD_TWO_KEY=root-secret\n")
+    manifest = _platform_plugin(root, "acme", "ODD_ONE_KEY")
+    home = _profile(root, "a", '["ODD_*"]')
+    assert set(_scope(home).values) == {"ODD_TWO_KEY"}
+    real, first, nested, after_edit = config.platform_manifest_stamp, threading.current_thread(), [], []
+
+    def stamp(of):
+        if of != root or nested or threading.current_thread() is not first:
+            return real(of)
+        nested.append(True)  # this look has begun; another begins, reads the old manifest and is recorded
+        other = threading.Thread(target=lambda: after_edit.append(set(_scope(home).values)), daemon=True)
+        other.start()
+        other.join(10)
+        manifest.write_text(manifest.read_text().replace("ODD_ONE_KEY", "ODD_ONE_KEY, ODD_TWO_KEY"))
+        monkeypatch.setattr(env_inherit, "_MANIFEST_RECHECK_S", 3600.0)
+        return real(of)
+
+    monkeypatch.setattr(config, "platform_manifest_stamp", stamp)
+    monkeypatch.setattr(env_inherit, "_MANIFEST_RECHECK_S", 0.0)
+    built = set(_scope(home).values)
+
+    assert after_edit == [{"ODD_TWO_KEY"}]  # it read before the edit
+    assert built == set()
+    assert set(_scope(home).values) == set()

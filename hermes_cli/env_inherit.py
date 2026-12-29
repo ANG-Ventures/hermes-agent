@@ -111,12 +111,11 @@ def _user_platform_env(home: Path) -> tuple[frozenset[str], tuple[str, ...]]:
 def _look_at_manifests(home: Path, key: str) -> _UserPlatformEnv:
     """Stat every plugin manifest of *home*, read them again if one changed, and record the result.
 
-    A look is recorded only when no other was since it began, so one that read a manifest before an edit never
-    replaces one that read it after. Looks take no lock: reading a manifest can run provider discovery."""
+    A look is recorded only when no other was since it began. If one was and it read something else, neither is known
+    to be the newer, so this one looks again. Looks take no lock: reading a manifest can run provider discovery."""
     from hermes_cli.config import _platform_plugin_manifests, platform_manifest_secret_envs, platform_manifest_stamp
     from hermes_cli.profile_channels import platform_env_prefixes
 
-    asked = time.monotonic()
     while True:
         cached = _USER_PLATFORM_ENV.get(key)
         dirs, now, stamp = _plugin_dirs_stamp(home), time.monotonic(), platform_manifest_stamp(home)
@@ -131,7 +130,7 @@ def _look_at_manifests(home: Path, key: str) -> _UserPlatformEnv:
             if latest is cached:
                 _USER_PLATFORM_ENV[key] = found
                 return found
-        if latest is not None and latest.checked > asked:  # that look began after this call: as good as one of its own
+        if latest is not None and latest[2:] == found[2:]:  # the same manifests, stamp and names
             return latest
 
 
