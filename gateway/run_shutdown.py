@@ -1969,8 +1969,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
         from the start of stop()), less the planned spare and the later phases' reserve. None before stop()."""
         if ctx.started_at is None:
             return None
-        if (armed := getattr(self, "_armed_shutdown_deadline_s", None)) is None:
-            armed = _armed_watchdog_delay(self)
+        armed = getattr(self, "_armed_shutdown_deadline_s", None) or _armed_watchdog_delay(self)
         return ctx.started_at + planned_stop_end_s(self, float(armed)) - _POST_ADAPTER_TEARDOWN_RESERVE_S
 
     async def _stop_finalize_agents_and_adapters(self, ctx: GatewayShutdownMixin._StopContext) -> None:
@@ -1981,7 +1980,8 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
         _deadline = GatewayShutdownMixin._adapter_teardown_deadline(self, ctx)
         if ctx.started_at is not None:  # the watchdog's own deadline: a stop that raises later has no other bound
             from gateway.run_exit_backstop import shutdown_writes_may_run_until
-            shutdown_writes_may_run_until(ctx.started_at + float(self._armed_shutdown_deadline_s or _armed_watchdog_delay(self)))
+            shutdown_writes_may_run_until(
+                ctx.started_at + float(getattr(self, "_armed_shutdown_deadline_s", None) or _armed_watchdog_delay(self)))
         _done = await self._finalize_shutdown_agents(ctx.active_agents, deadline=_deadline)
         logger.info("Shutdown phase: %s of %d agent(s) finalized at +%.2fs", _done, len(ctx.active_agents), ctx.elapsed())
         # Idle cached agents too: their MemoryProviders may never have seen on_session_end().
