@@ -601,7 +601,16 @@ def _ignore_pricing(model: Optional[str], reason: str) -> None:
     return None
 
 
-def registry_pricing(model: Optional[str]) -> Optional[dict[str, str]]:
+#: (billing provider, served name) -> the row that prices it. The DGX Spark DeepSeek serve's name is a built-in id
+#: (a context-window key), so a row under it is never read and its price has a row of its own (hermes-home
+#: ``scripts/subs_data/pricing.py`` SPARK_SERVED_ALIASES). A turn recorded as bare ``custom`` stores no URL.
+_SERVED_NAME_PRICE_ROWS = {
+    (lane, "deepseek-v4.1-flash"): "deepseek-v4.1-flash-peak"
+    for lane in ("spark-ds41f", "custom:spark-ds41f", "custom")
+}
+
+
+def registry_pricing(model: Optional[str], provider: Optional[str] = None) -> Optional[dict[str, str]]:
     """``{input, output[, cache_read, cache_write]}`` USD per million tokens as decimal strings,
     from the registry view, else None (also None when ``input`` or ``output`` is missing or any
     rate is not a non-negative number).
@@ -609,7 +618,9 @@ def registry_pricing(model: Optional[str]) -> Optional[dict[str, str]]:
     A valid ``pricing.tiers`` of one tier adds ``tier_threshold_tokens`` and ``<rate>_above`` keys. An invalid
     price (base or tier, including an explicit null ``pricing``, ``tiers`` or rate) is ignored whole with one log
     line: never base rates without the tier the row names. Omitted optional rates and ``tiers: []`` are valid.
+    ``provider`` lets a served name be priced from another id's row (``_SERVED_NAME_PRICE_ROWS``).
     """
+    model = _SERVED_NAME_PRICE_ROWS.get((provider or "", (model or "").lower()), model)
     row = _meta_row(model)
     if not row or "pricing" not in row:
         return None
