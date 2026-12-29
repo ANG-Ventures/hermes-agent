@@ -428,6 +428,12 @@ class SQLiteProfileRepairAdmin(AdminFile):
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
         return session_move.sweep(self, now=now)
 
+    def kept_session_files(self) -> dict[str, int]:
+        return dict.fromkeys(session_move.KEPT_KEYS, 0) if self._absent() else session_move.kept_files(self)
+
+    def purge_session_files(self, *, dry_run: bool = False) -> list[dict[str, Any]]:
+        return [] if self._absent() else session_move.purge(self, dry_run=dry_run)
+
     def remove_session_files(self, session_ids: Iterable[str]) -> int:
         return 0 if self._absent() else session_move.trash_removed(self, session_ids)
 

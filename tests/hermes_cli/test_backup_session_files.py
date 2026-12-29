@@ -14,7 +14,7 @@ import persistence_assembly
 from hermes_cli.backup import create_quick_snapshot, restore_quick_snapshot
 from persistence.sqlite.admin import session_file
 from tests.fixtures.storage_seed import seed_messages, seed_session
-from tests.persistence_sqlite.conftest import profile_home
+from tests.persistence_sqlite.conftest import profile_home, session_files_lab  # noqa: F401 -- autouse here too
 
 INSERT = "INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES ('one', 'user', ?, 9.0, ?)"
 
@@ -83,7 +83,7 @@ def test_a_restore_of_a_snapshot_from_before_a_heat_does_not_cost_the_turns_sinc
     old = time.time() - 2 * session_file.TRASH_KEEP_S
     os.utime(path, (old, old))
     for days in (2, 4):
-        assert door.sweep_session_files(now=time.time() + days * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0}
+        assert door.sweep_session_files(now=time.time() + days * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0, "kept": 1}
     assert path.exists() and door.heat_session("one").status == "adopted" and door.fold_session("one").status == "folded"
     assert _texts(home) == ["before the heat", "since the heat 0", "since the heat 1"]
 
