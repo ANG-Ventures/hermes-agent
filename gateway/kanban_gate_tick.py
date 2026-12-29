@@ -176,15 +176,18 @@ def any_origin(boards, connect) -> bool:
 def any_remote_pin(boards, connect, known_hosts=(), aliases=None) -> bool:
     """A ready card on any board pins a KNOWN pool host (``host:<id>`` or a
     registry alias of one, t_cb2b888d)."""
+    if record_switch.mode("placement") != "on":
+        return _any_board(boards, connect, lambda conn: any(
+            (pin := kwp.resolve_pin(body, known_hosts, aliases)[0]) is not None
+            and pin not in (kwp.PIN_ANY, kwp.PIN_STUDIO)
+            for (body,) in conn.execute(_REMOTE_PIN_SQL).fetchall()))
+
     def pinned(conn):
-        if record_switch.mode("placement") == "on":
-            ids = conn.execute("SELECT id FROM tasks WHERE status='ready' AND claim_lock IS NULL")
-            batch = attrs.batch_requirements(conn, (r[0] for r in ids))
-            pins = (kwp.effective_pin(None, known_hosts, aliases, requirements=req)[0]
-                    for req in batch.values())
-        else:
-            pins = (kwp.resolve_pin(body, known_hosts, aliases)[0]
-                    for (body,) in conn.execute(_REMOTE_PIN_SQL).fetchall())
+        from hermes_cli import kanban_db as kb
+        ready = kb.SqliteRecordStore(conn).list_tasks(status="ready")
+        batch = attrs.batch_requirements(conn, (task.id for task in ready if task.claim_lock is None))
+        pins = (kwp.effective_pin(None, known_hosts, aliases, requirements=req)[0]
+                for req in batch.values())
         return any(pin not in (None, kwp.PIN_ANY, kwp.PIN_STUDIO) for pin in pins)
 
     return _any_board(boards, connect, pinned)

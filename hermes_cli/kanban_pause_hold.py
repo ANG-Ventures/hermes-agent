@@ -857,7 +857,13 @@ def _pin_conflict(r, current, host: str, conn=None, pool=None, caps=None, cache=
     except RecordsUnreadable:
         return "attrs_unreadable"
     if body or req is not None:
-        pin, _ignored, _ = _kwp.effective_pin(body, (), requirements=req)
+        aliases = None
+        if req is not None and req.host:
+            try:
+                _, aliases = _pin_words(cache if cache is not None else {})
+            except (OSError, ValueError):
+                return "attrs_unreadable"
+        pin, _ignored, _ = _kwp.effective_pin(body, (), aliases, requirements=req)
         if pin == _kwp.PIN_STUDIO:
             return "host_studio"
     if current and current[0] == "local" and current[1]:

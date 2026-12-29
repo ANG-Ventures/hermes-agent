@@ -50,6 +50,13 @@ def test_remote_pin(subject):
     assert pause._pin_conflict(row, None, "ci-a", conn) == "host_studio"
 
 
+def test_resume_rejects_registry_studio_alias(subject, monkeypatch):
+    conn, row, _ = subject
+    monkeypatch.setattr(pause, "_pin_words", lambda cache: (("ci-a",), {"desk-alias": pool.PIN_STUDIO}))
+    attrs.set_attr(conn, row["id"], "host", "desk-alias", source="operator")
+    assert pause._pin_conflict(row, None, "ci-a", conn) == "host_studio"
+
+
 def test_affinity(subject, monkeypatch):
     conn, row, _ = subject
     row["skills"] = '["desktop"]'
