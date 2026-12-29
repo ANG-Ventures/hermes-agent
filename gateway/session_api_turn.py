@@ -461,12 +461,12 @@ def _settled_api_result(authority, admission_id):
     saved = admission_result(store, admission_id)
     if saved is None:
         current = store.admissions.get(admission_id=admission_id)
-        if current.outcome in ('cancelled', 'interrupted'):
-            # ``interrupted``: its text was steered into a turn that then did not complete.
-            return {'final_response': '', 'interrupted': True, 'completed': False}, {}
         if store.runtime.retired_session(current.target_session_id):
             # The delete took the answer; the key stays spent, so the turn never runs again.
             raise AuthorityRefusal('session_deleted')
+        if current.outcome in ('cancelled', 'interrupted'):
+            # ``interrupted``: its text was steered into a turn that then did not complete.
+            return {'final_response': '', 'interrupted': True, 'completed': False}, {}
         if current.outcome == 'steered':
             # Delivered into the running turn (``if_busy: steer``): that turn's run carries the answer.
             return {'final_response': '', 'completed': True, 'steered': True}, {}

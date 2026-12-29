@@ -33,14 +33,14 @@ def _delete(db, epoch, session_id, *, days_ago):
                           media_root=str(native_inputs_root()), owner=None)
 
 
-def _receipt_then_deleted(tmp_path, *, status, days_ago, **fields):
+def _receipt_then_deleted(tmp_path, *, status, days_ago, result=None, **fields):
     db = open_persistence(profile_scope(home=tmp_path))
     epoch = db.runtime.begin_epoch(instance_id="owner")
     seed_session(db, "botchat", "cli")
     admission, _ = db.admissions.admit(epoch=epoch, principal_id="owner", session_id="botchat",
                                        request_id="bot:" + KEY, payload={"text": "ping"})
     row = admission_row(db.admissions.claim(epoch=epoch, session_id="botchat"))
-    retain_result(db, epoch=epoch, row=row, result={"result": {"final_response": "pong"}, "usage": {}})
+    retain_result(db, epoch=epoch, row=row, result={"result": result or {"final_response": "pong"}, "usage": {}})
     record = dict(status=status, delivery_id=KEY, profile_home=str(tmp_path), session_id="botchat",
                   admission_id=admission.admission_id, principal_id="owner", message="ping")
     if status == "settled":
@@ -81,6 +81,18 @@ def test_a_failed_receipt_keeps_its_error_after_its_chat_is_deleted(tmp_path, da
         assert "not recovered" not in caplog.text  # answered, not merely skipped by the guard
         record = _receipt(tmp_path)
         assert (record["status"], record["error"], record["reason"]) == ("failed", "HTTP 401 invalid api key", "auth")
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("days_ago", [0, 8])
+def test_a_cancelled_receipt_stays_cancelled_after_its_chat_is_deleted(tmp_path, days_ago):
+    from gateway.session_bot import recover_bot_deliveries
+    db = _receipt_then_deleted(tmp_path, status="cancelled", days_ago=days_ago,
+                               result={"final_response": "", "interrupted": True, "completed": False})
+    try:
+        asyncio.run(recover_bot_deliveries(SimpleNamespace(db=db, persistence=db, waiters={})))
+        assert _receipt(tmp_path)["status"] == "cancelled"
     finally:
         db.close()
 
@@ -167,8 +179,10 @@ async def test_a_responses_key_of_a_deleted_session_never_reruns_and_never_503s(
 
 
 @pytest.mark.parametrize("deleted", [False, True])
-def test_a_steered_retry_says_when_its_session_was_deleted(tmp_path, deleted):
-    """The reply is in the turn it was steered into, so the delete took that answer too."""
+@pytest.mark.parametrize("outcome, flag", [("steered", "steered"), ("interrupted", "interrupted"),
+                                           ("cancelled", "interrupted")])
+def test_a_retry_without_a_stored_answer_says_when_its_session_was_deleted(tmp_path, deleted, outcome, flag):
+    """A live session's steered or stopped turn is told as such; after a delete each one is ``session_deleted``."""
     from gateway.session_api_turn import _settled_api_result
     from persistence.core.errors import AuthorityRefusal
     db = open_persistence(profile_scope(home=tmp_path))
@@ -178,14 +192,14 @@ def test_a_steered_retry_says_when_its_session_was_deleted(tmp_path, deleted):
         admission, _ = db.admissions.admit(epoch=epoch, principal_id="api", session_id="s", request_id="r",
                                            payload={"text": "ping"})
         raw_holder(db)._execute_write(lambda conn: conn.execute(
-            "UPDATE session_admissions SET status='terminal', outcome='steered' WHERE admission_id=?",
-            (admission.admission_id,)))
+            "UPDATE session_admissions SET status='terminal', outcome=? WHERE admission_id=?",
+            (outcome, admission.admission_id)))
         authority = SimpleNamespace(db=db, persistence=db)
         if deleted:
             _delete(db, epoch, "s", days_ago=0)
             with pytest.raises(AuthorityRefusal, match="session_deleted"):
                 _settled_api_result(authority, admission.admission_id)
         else:
-            assert _settled_api_result(authority, admission.admission_id)[0]["steered"] is True
+            assert _settled_api_result(authority, admission.admission_id)[0][flag] is True
     finally:
         db.close()
