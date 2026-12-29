@@ -112,10 +112,42 @@ def live_reasoning_effort(agent: Any) -> Optional[str]:
     return label
 
 
+def request_reasoning_effort(request: Any) -> str:
+    """The effort ``request`` itself asks for: a known level, ``none`` for an explicit off, "" when it names
+    neither (a thinking budget, a provider's own field). ``extra_body`` is merged over the body, as the SDK does."""
+    from hermes_constants import VALID_REASONING_EFFORTS, reasoning_label
+
+    if not isinstance(request, dict):
+        return ""
+    extra = request.get("extra_body")
+    body = {**request, **extra} if isinstance(extra, dict) else request
+    thinking, output = body.get("thinking"), body.get("output_config")
+    if isinstance(thinking, dict) and thinking.get("type") == "disabled":
+        return "none"
+    for asked in (body.get("reasoning_effort"), reasoning_label(body.get("reasoning")),
+                  output.get("effort") if isinstance(output, dict) else None):
+        label = asked.strip().lower() if isinstance(asked, str) else ""
+        if label == "none" or label in VALID_REASONING_EFFORTS:
+            return label
+    return ""
+
+
+def _sent_reasoning_effort(agent: Any, request: Any) -> str:
+    """The effort ``request`` carries, else the live one. Middleware can change either without the other
+    (Prism af81170661e2). An off the agent itself built is read from the live config, which tells a
+    configured off from the one-shot continuation that only turns thinking off for this call."""
+    from hermes_constants import reasoning_label
+
+    sent = request_reasoning_effort(request)
+    if sent == "none" and reasoning_label(getattr(agent, "_wire_reasoning_config", None)) == "none":
+        sent = ""
+    return sent or live_reasoning_effort(agent) or ""
+
+
 def sent_route(agent: Any, request: Any, built: tuple[Any, Any]) -> dict[str, str]:
-    """The live route with the model ``request`` carries and the effort it runs at. ``built`` is (live model,
-    request model) before any middleware: the wire form of the live model keeps the slot; a model middleware
-    put in has none."""
+    """The live route with the model and the effort ``request`` carries. ``built`` is (live model, request
+    model) before any middleware: the wire form of the live model keeps the slot; a model middleware put in
+    has none."""
     route = live_route(agent)
     sent = request.get("model") if isinstance(request, dict) else None
     if isinstance(sent, str) and sent:
@@ -123,7 +155,7 @@ def sent_route(agent: Any, request: Any, built: tuple[Any, Any]) -> dict[str, st
             route["model_slot"] = ""
         route["model"] = sent
     try:
-        route["reasoning_effort"] = live_reasoning_effort(agent) or ""
+        route["reasoning_effort"] = _sent_reasoning_effort(agent, request)
     except Exception:  # health: allow BLE001 -- a label for the ledger never stops a request
         logger.debug("reasoning effort of the dispatched route not read", exc_info=True)
     return route

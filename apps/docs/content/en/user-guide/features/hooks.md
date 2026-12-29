@@ -1057,7 +1057,7 @@ def my_callback(session_id: str, completed: bool, interrupted: bool,
 
 **Fires:** In two places:
 1. **`agent/turn_finalizer.py`** — at the end of every `run_conversation()` call (`agent/conversation_loop.py`), after all cleanup. Always fires, even if the turn errored.
-2. **`cli.py`** — in the CLI's atexit handler, but **only** if the agent was mid-turn (`_agent_running=True`) when the exit occurred. This catches Ctrl+C and `/exit` during processing. In this case, `completed=False` and `interrupted=True`, and `turn_id` names the turn that was cut short.
+2. **`cli.py`** — in the CLI's atexit handler, but **only** if the agent was mid-turn (`_agent_running=True`) when the exit occurred. This catches Ctrl+C and `/exit` during processing. In this case, `completed=False` and `interrupted=True`. When the exit cut a turn short, `turn_id` names it and `provisional=True` says the turn's own `on_session_end` may still follow. When no turn was open (a session closed between turns), neither is passed: read them with `kwargs.get(...)`.
 
 **Return value:** Ignored. Despite its name this hook fires after **every turn**, so it can't show the user anything. To show something when a session ends, return a message from [`on_session_finalize`](#on_session_finalize).
 

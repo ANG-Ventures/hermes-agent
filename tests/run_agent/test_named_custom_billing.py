@@ -573,24 +573,67 @@ def _turn_effort(home):
     return effort
 
 
-def test_the_turn_row_names_the_route_of_the_accepted_call_not_the_restored_one(home, monkeypatch):
-    """Prism 3931f89e7f03: execution middleware reroutes the one call and restores the route after it."""
+@pytest.mark.parametrize("put, sent", [({}, "low"), ({"reasoning_effort": "high"}, "high"),
+                                       ({"reasoning_effort": "xhigh"}, "xhigh"), ({"reasoning_effort": "none"}, "none")])
+def test_the_turn_row_names_the_route_of_the_accepted_call_not_the_restored_one(home, monkeypatch, put, sent):
+    """Prism 3931f89e7f03: execution middleware reroutes the one call and restores the route after it.
+    Prism af81170661e2: the effort is the one the request carries. Row 1 was built on the primary and keeps
+    its effort, whatever the rerouted agent is set to."""
     _configure(home, {**SPARK, **OTHER})
     agent = _agent("spark-ds41f")
-    agent._model_slot = "spark"
+    _use(agent, "spark-ds41f", slot="spark")
 
     def _reroute(api_kwargs, dispatch, **_k):
         _use(agent, "other", "other-model", "rung")
         try:
-            return dispatch({**api_kwargs, "model": "other-model"})
+            return dispatch({**api_kwargs, "model": "other-model", **put})
         finally:
             _use(agent, "spark-ds41f", slot="spark")
 
     monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware", _reroute)
     agent.run_conversation("hello")
     assert _turn_row(home) == ("other", "other-model", "rung", "other")
-    assert _turn_effort(home) == EFFORT["other"]
+    (call,) = agent.client.chat.completions.create.call_args_list
+    assert (call.kwargs["model"], call.kwargs["reasoning_effort"]) == ("other-model", sent)
+    assert _turn_effort(home) == sent
     assert _rows(home)[1] == ["other"]
+
+
+def test_a_one_shot_answer_without_thinking_does_not_name_the_turns_effort(home):
+    """The length continuation turns reasoning off for one request; the turn still ran at its own effort."""
+    _configure(home, SPARK)
+    agent = _agent("spark-ds41f")
+    _use(agent, "spark-ds41f")
+    sent = []
+
+    def _create(*_a, **request):
+        sent.append(request["reasoning_effort"])
+        agent._ephemeral_reasoning_off = len(sent) == 1
+        return _response(tool=len(sent) == 1)
+
+    agent.client.chat.completions.create.side_effect = _create
+    agent.run_conversation("hello")
+    assert sent == [EFFORT["spark-ds41f"], "none"]
+    assert _turn_effort(home) == EFFORT["spark-ds41f"]
+
+
+@pytest.mark.parametrize("request_, want", [
+    ({"reasoning_effort": "High "}, "high"),
+    ({"reasoning_effort": "low", "extra_body": {"reasoning_effort": "max"}}, "max"),
+    ({"extra_body": {"reasoning": {"enabled": True, "effort": "xhigh"}}}, "xhigh"),
+    ({"extra_body": {"reasoning": {"enabled": False}}}, "none"),
+    ({"reasoning": {"effort": "medium", "summary": "auto"}}, "medium"),
+    ({"thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}}, "max"),
+    ({"thinking": {"type": "disabled"}}, "none"),
+    ({"thinking": {"type": "enabled", "budget_tokens": 8000}}, ""),
+    ({"reasoning_effort": "default"}, ""),  # Groq's word for "on": not a level
+    ({"output_config": {"format": {}}, "extra_body": None}, ""),
+    (None, ""),
+])
+def test_the_effort_a_request_carries_is_read_in_every_wire_shape(request_, want):
+    from agent.dispatch_route import request_reasoning_effort
+
+    assert request_reasoning_effort(request_) == want
 
 
 @pytest.mark.parametrize("sent, slot", [("other-model", ""), ("wire/" + MODEL, "spark")])

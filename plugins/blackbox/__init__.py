@@ -856,11 +856,22 @@ _provisional_turns: dict[str, dict[str, Any]] = {}
 _provisional_lock = Lock()
 
 
-def _abandoned_record(args: dict[str, Any], cfg: dict[str, Any]) -> TurnRecord | None:
+def _ledger_usage(turn_id: str) -> dict[str, Any] | None:
+    """The usage of a turn that never folded its accumulator, from its billed calls in turn_api_calls. The row is
+    written regardless (the process may be exiting), so a ledger that could not be read yields UNKNOWN buckets,
+    never measured zeros."""
     from plugins.blackbox import store
 
+    try:
+        return store.ledger_turn_usage(turn_id, raise_on_error=True)
+    except Exception:
+        logger.warning("blackbox ledger usage read failed", exc_info=True)
+        return dict(store.LEDGER_USAGE_UNREADABLE)
+
+
+def _abandoned_record(args: dict[str, Any], cfg: dict[str, Any]) -> TurnRecord | None:
     turn_id = str(args.get("turn_id") or "")
-    usage = store.ledger_turn_usage(turn_id) or {}
+    usage = _ledger_usage(turn_id) or {}
     for key in ("parent_turn_id", "parent_platform", "parent_chat_id",
                 "parent_chat_name", "is_subagent", "depth"):
         if key in args:
@@ -893,7 +904,8 @@ def _on_turn_abandoned(turn_id: str = "", **kwargs: Any) -> Optional[bool]:
     """Provisional interrupted row for a turn the host abandons mid-flight.
 
     The gateway fires this at shutdown for turns that will never reach
-    ``on_session_end``. Usage comes from the turn's own main-lane
+    ``on_session_end``; an exit's own ``on_session_end`` (``provisional``)
+    lands here too, and adds to the row this process wrote at the signal. Usage comes from the turn's own main-lane
     ``turn_api_calls`` (authoritative for every billed call); the row never
     replaces an existing one nor the channel's latest-turn pointer, and a real
     row written later supersedes it. Returns True once the row is written,
@@ -905,10 +917,12 @@ def _on_turn_abandoned(turn_id: str = "", **kwargs: Any) -> Optional[bool]:
             return None
         from plugins.blackbox import store
 
-        args = {**kwargs, "turn_id": str(turn_id)}
         with _provisional_lock:
+            # Our own earlier row: the turn's real end, which drops the entry, has not landed.
+            ours = _provisional_turns.get(str(turn_id))
+            args = {**(ours or {}), **{k: v for k, v in kwargs.items() if v is not None}, "turn_id": str(turn_id)}
             record = _abandoned_record(args, cfg)
-            if record is not None and store.insert_turn(record, provisional=True):
+            if record is not None and store.insert_turn(record, provisional=ours is None, move_last_turn=False):
                 _provisional_turns[str(turn_id)] = args
                 return True
         return False
@@ -987,25 +1001,17 @@ def _on_session_end(
         if turn_usage is None and interrupted and not kwargs.get("turn_id"):
             # An exit that cut no turn short (a session closed between turns): a row here would be an
             # empty turn under a new id, and the chat's last turn.
-            with _lock:
-                _sessions.pop(session_id or "", None)
             return None
+        if kwargs.get("provisional"):
+            # An exit that cut a turn short: the turn may still end by itself, and then needs its start and tools.
+            return _on_turn_abandoned(
+                session_id=session_id, model=model, platform=platform, provider=provider, **kwargs)
         from plugins.blackbox import store
 
         if turn_usage is None and interrupted:
-            # A turn the process is abandoning (SIGTERM'd kanban worker,
-            # Ctrl-C) never folded its accumulator, but every billed call is
-            # already in turn_api_calls: price the row from the ledger rather
-            # than recording a 0-token turn under real spend. The row must be
-            # written regardless (the process is exiting), so a ledger that
-            # could not be read yields UNKNOWN buckets, never measured zeros.
-            try:
-                turn_usage = store.ledger_turn_usage(
-                    str(kwargs["turn_id"]), raise_on_error=True
-                )
-            except Exception:
-                logger.warning("blackbox ledger usage read failed", exc_info=True)
-                turn_usage = dict(store.LEDGER_USAGE_UNREADABLE)
+            # An interrupted turn that never folded its accumulator: price the row from the ledger rather
+            # than recording a 0-token turn under real spend.
+            turn_usage = _ledger_usage(str(kwargs["turn_id"]))
         record = _build_record(
             session_id=session_id,
             interrupted=interrupted,

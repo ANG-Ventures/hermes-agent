@@ -1387,19 +1387,21 @@ def open_turn(agent):
     ``_current_turn_id`` is never cleared, so only the emitted marker tells an open turn from a finished
     one: named by an exit, a finished turn's real row would be overwritten as interrupted (Prism P1 x2,
     #1504). Fire the hook inside the block: it holds the turn's emit lock, so the turn's own row can only
-    land after this one, and replaces it. The wait is short because a signal handler cannot afford more.
+    land after this one, and replaces it. ``provisional`` says so to the consumer, which must keep what the
+    turn's own end still needs. The wait is short because a signal handler cannot afford more.
     """
     from agent.dispatch_route import recorded_provider, turn_route
 
-    turn_id = getattr(agent, "_current_turn_id", None)
-    if not turn_id or not isinstance(turn_id, str):
-        yield {}
-        return
     lock = _session_end_lock(agent)
     if not lock.acquire(timeout=2.0):
         yield None
         return
     try:
+        # Read under the lock: the turn it named before the wait may have ended, and a newer one too.
+        turn_id = getattr(agent, "_current_turn_id", None)
+        if not turn_id or not isinstance(turn_id, str):
+            yield {}
+            return
         if getattr(agent, "_session_end_emitted_turn_id", None) == turn_id:
             yield None
             return
@@ -1408,6 +1410,7 @@ def open_turn(agent):
         yield {
             "task_id": getattr(agent, "_current_task_id", "") or "",
             "turn_id": turn_id,
+            "provisional": True,
             "api_request_id": getattr(agent, "_current_api_request_id", "") or "",
             "model": route["model"],
             "provider": route["provider"],

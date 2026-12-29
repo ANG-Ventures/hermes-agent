@@ -22,6 +22,8 @@ def hooks(tmp_path, monkeypatch):
     """The ``on_session_end`` calls, each also delivered to the real Blackbox hook and store."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(blackbox, "_config", lambda: {"enabled": True, "alerts_enabled": False, "retention_days": 3650})
+    monkeypatch.setattr(blackbox, "_provisional_turns", {})
+    monkeypatch.setattr(blackbox, "_sessions", {"sess": {"ts_start": 50.0, "tools": [], "tool_calls": []}})
     fired = []
 
     def invoke_hook(name, **kwargs):
@@ -74,6 +76,13 @@ def _quit_cli(agent):
         cli._tui_shutdown()
 
 
+def _history():
+    """What only the session buffer knows of the turn: its start, its tools and their previews."""
+    with sqlite3.connect(store._db_path()) as conn:
+        ((start, tools),) = conn.execute("SELECT ts_start, tools FROM turns").fetchall()
+        return start, tools, [n for (n,) in conn.execute("SELECT name FROM turn_tool_calls")]
+
+
 def _rows():
     with sqlite3.connect(store._db_path()) as conn:
         return conn.execute("SELECT turn_id, provider, model, model_slot, reasoning_effort, input_tokens, interrupted"
@@ -83,10 +92,62 @@ def _rows():
 @pytest.mark.parametrize("leave", [_close_tui, _quit_cli])
 def test_an_exit_mid_turn_books_that_turn(hooks, leave):
     agent = _agent()
+    blackbox._on_post_tool_call(tool_name="terminal", session_id="sess", args={"command": "ls"}, result="ok")
+    history = (50.0, '["terminal"]', ["terminal"])
     leave(agent)
     assert _rows() == [(TURN, "claude-bpr", "claude-opus-5-5", "rung", "high", 10, 1)]
-    _finish(agent)  # the turn unwinds after all: its own row replaces the interrupted one
+    assert _history() == history
+    _finish(agent)  # the turn unwinds after all: its own row replaces the interrupted one, and loses nothing
     assert [(r[0], r[-1]) for r in _rows()] == [(TURN, 0)]
+    assert _history() == history
+    assert [h["turn_id"] for h in hooks] == [TURN, TURN]  # plugins heard both ends
+
+
+def test_an_exit_after_a_signal_row_adds_to_it(hooks):
+    """A signalled one-shot run is booked at the signal, then again at its exit: the tool that finished between the
+    two is on the row, and the user's text the exit does not carry stays."""
+    from agent.turn_finalizer import open_turn
+
+    agent = _agent()
+    blackbox._on_turn_abandoned(turn_id=TURN, session_id="sess", model="m", provider="p", user_message="hi",
+                                terminal_error="signal_15")
+    blackbox._on_post_tool_call(tool_name="terminal", session_id="sess")
+    with open_turn(agent) as turn:
+        assert blackbox._on_session_end(session_id="sess", completed=False, interrupted=True, terminal_error=None, **turn)
+    assert _history()[1] == '["terminal"]'
+    with sqlite3.connect(store._db_path()) as conn:
+        assert conn.execute("SELECT user_text, terminal_error FROM turns").fetchall() == [("hi", "signal_15")]
+
+
+def test_an_exit_that_waited_for_the_emit_lock_names_no_finished_turn():
+    """Prism 719f284e0da9: while the exit waits, turn 1 ends and turn 2 runs and ends. The marker then names turn 2,
+    so a turn id read before the wait would pass for an open turn 1 and overwrite its finished row."""
+    from agent.turn_finalizer import _session_end_lock, open_turn
+
+    agent, seen = _agent(), []
+    lock = _session_end_lock(agent)
+    waiting = threading.Event()
+
+    class Lock:
+        def acquire(self, timeout):
+            waiting.set()
+            return lock.acquire(timeout=timeout)
+
+        release = lock.release
+
+    agent._session_end_emit_lock = Lock()
+
+    def leave():
+        with open_turn(agent) as turn:
+            seen.append(turn)
+
+    with lock:
+        thread = threading.Thread(target=leave)
+        thread.start()
+        assert waiting.wait(5)
+        agent._current_turn_id = agent._session_end_emitted_turn_id = "sess:task:turn2"
+    thread.join(5)
+    assert seen == [None]
 
 
 @pytest.mark.parametrize("leave", [_close_tui, _quit_cli])
