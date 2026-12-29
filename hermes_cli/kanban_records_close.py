@@ -34,8 +34,8 @@ class CloseCondition:
     settled_by: str | None
     settled_at: int | None
     comment_id: int | None
-    seq: int | None
     board: str
+    seq: int | None = None   # a board no writer has opened since the column came
 
 
 def close_condition(task_id: str) -> CloseCondition | None:

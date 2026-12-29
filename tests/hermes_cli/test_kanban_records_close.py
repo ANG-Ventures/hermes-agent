@@ -572,3 +572,16 @@ def test_replayed_close_event_covers_a_comment_journaled_after_it(conn, monkeypa
     ids = {c.body: c.id for c in kb.list_comments(conn, tid)}
     payload = conn.execute("SELECT payload FROM task_events WHERE kind='close_record'").fetchone()[0]
     assert json.loads(payload)["through_comment"] == ids["covered"]
+
+
+def test_board_from_before_the_row_version(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    conn.execute("ALTER TABLE close_conditions DROP COLUMN seq")
+    assert close.close_condition(tid).state == "open"   # a read migrates nothing
+    snapshot = _snapshot(conn, tmp_path)
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    kb.init_db()
+    assert _cli("records", "close", "met", tid, "read") == 0
+    assert close.close_condition(tid).seq
+    assert _recover(conn, snapshot).closes_restored == 1
+    assert close.close_condition(tid).state == "met"
