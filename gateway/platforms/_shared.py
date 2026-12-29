@@ -6,6 +6,7 @@ import it at module top level without cycles.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import hmac
@@ -17,7 +18,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Literal, Optional
 
 # Profile-scoped secret reader for multiplexing support (PR #50094)
 from agent.secret_scope import UnscopedSecretError as _UnscopedSecretError
@@ -31,6 +32,27 @@ logger = logging.getLogger(__name__)
 # treated as a replay. Providers retry within seconds; per-message dedup caches expire long before
 # a captured request stops verifying, so the signature alone never bounds replay.
 WEBHOOK_REPLAY_WINDOW_SECONDS = 300
+
+
+@dataclass
+class SendProgress:
+    """How far one resend has come, as its adapter tells it (``note_send``). An adapter that says nothing may have
+    sent its request at any time."""
+    at: float  # loop time of the last step
+    waiting: bool = False  # no request has started: the send waits for the adapter's own lock or connection
+    parts: int = 0  # messages of a split reply that are out
+
+
+send_progress: contextvars.ContextVar[Optional[SendProgress]] = contextvars.ContextVar("send_progress", default=None)
+
+
+def note_send(step: Literal["waiting", "started", "part"]) -> None:
+    """Called by an adapter's ``send()``: it waits and has sent nothing, its first request starts, one message is
+    out. The deadline of a resend (``gateway.obligation_resend``) starts again at each; no-op for any other send."""
+    if (progress := send_progress.get()) is not None:
+        progress.at = asyncio.get_running_loop().time()
+        progress.waiting = step == "waiting"
+        progress.parts += step == "part"
 
 
 def thread_archived(result: Any) -> bool:
