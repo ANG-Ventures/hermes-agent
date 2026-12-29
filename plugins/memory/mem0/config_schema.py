@@ -73,6 +73,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "read_only": _BOOL + _STR,  # default false; true = recall only, no save of any kind
     "capture": _STR,
     "capture_provenance": _BOOL + _STR,
+    "attribute_turns": _BOOL + _STR,  # default false; README "Whose words a captured turn holds"
     "dedup_candidate_k": _NUM,
     "dedup_cosine_threshold": _NUM,  # default 0.95; README "What a background review may save"
     "dedup_embed_model": _STR,

@@ -2973,7 +2973,7 @@ class GatewayBusySessionMixin:
             auto_skill=event.auto_skill, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
             internal=event.internal, timestamp=event.timestamp, edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
             wake_kind=getattr(event, "wake_kind", None),
-            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said,
+            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said, _senders=event._senders,
         )
 
     async def _busy_moa_command(self, event: MessageEvent, quick_key: str, source):
