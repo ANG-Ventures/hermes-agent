@@ -2844,7 +2844,7 @@ class Mem0MemoryProvider(MemoryProvider):
             left = max(0, int(side._breaker_open_until - time.monotonic()))
             store = self._host if side is self else str((self._config or {}).get("hindsight_host") or "").strip()
             return tool_error(
-                f"memory store is DOWN ({store or 'mem0 cloud'}: {side._consecutive_failures} "
+                f"memory store is DOWN ({_url_origin(store) if store else 'mem0 cloud'}: {side._consecutive_failures} "
                 f"consecutive failures; not retried for {left}s). This is NOT an empty result: "
                 f"memories exist but cannot be read now. Tell the user memory is unavailable; "
                 f"do not answer as if nothing was stored."
