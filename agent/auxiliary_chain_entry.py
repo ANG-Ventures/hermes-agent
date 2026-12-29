@@ -15,15 +15,6 @@ class _NoEndpointForKey(Exception):
     """No endpoint is known for this key; the entry is skipped."""
 
 
-def _is_stored_key(pconfig: Any, key: str) -> bool:
-    """*key* is the one the provider's own env variables hold now: the first usable one, as the router reads them."""
-    from hermes_cli.auth import has_usable_secret
-    from hermes_cli.config import get_env_value_prefer_dotenv
-
-    held = (str(get_env_value_prefer_dotenv(name) or "").strip() for name in pconfig.api_key_env_vars)
-    return key == next(filter(has_usable_secret, held), None)
-
-
 def _provider_own_url(name: str, key: str) -> Optional[str]:
     """Built-in provider *name*'s own endpoint for *key*, or None to leave it to the router."""
     from agent import auxiliary_client as aux
@@ -34,11 +25,9 @@ def _provider_own_url(name: str, key: str) -> Optional[str]:
         env_url = provider_env_base_url(pconfig)
         if name == "zai" and not env_url:
             from hermes_cli.auth_zai_kimi import detected_zai_endpoint
-            if known := detected_zai_endpoint(key):
-                return known
-            if _is_stored_key(pconfig, key):
-                return None  # the router detects the stored key's own endpoint
-            raise _NoEndpointForKey
+            if not (known := detected_zai_endpoint(key)):
+                raise _NoEndpointForKey
+            return known
         return resolve_provider_base_url(name, key, pconfig.inference_base_url, env_url)
     return {"openrouter": aux.OPENROUTER_BASE_URL, "anthropic": aux._ANTHROPIC_DEFAULT_BASE_URL}.get(name)
 
@@ -81,32 +70,22 @@ def pair_entry_key(entry: dict[str, Any], label: str) -> Optional[dict[str, Any]
     return _pair(entry, aux._fallback_entry_api_key(entry), label)
 
 
-# Stands in for a task block's key that must not be sent: no client is built for it. A string on purpose. The key
-# normalizer reads any other object as "no key", so a path that missed it would send the stored key instead.
-NO_ENDPOINT_KEY = "no-endpoint-known-for-this-key"
-
-
 def pair_task_key(task: Optional[str], provider: str, model: Optional[str], base_url: Optional[str],
                   key: Optional[str]) -> tuple[Optional[str], Optional[str]]:
-    """``(base_url, api_key)`` of an ``auxiliary.<task>`` block by the rule of :func:`pair_entry_key`; the key is
-    :data:`NO_ENDPOINT_KEY` when the block must be skipped.
+    """``(base_url, api_key)`` of an ``auxiliary.<task>`` block by the rule of :func:`pair_entry_key`.
 
     Only for the block's OWN key. Stored, pool and main-runtime keys also reach the routers without the URL of their
-    row; pairing one of those here would send a relay's key to the provider's public address. ``vision`` is left
-    alone: its resolver drops a key that has no URL.
+    row; pairing one of those here would send a relay's key to the provider's public address. Two blocks are left
+    alone: Z.AI, whose endpoint is detected per profile and not per key, and ``vision``, whose resolver drops a key
+    that has no URL.
     """
-    if not key or task == "vision":
+    from agent import auxiliary_client as aux
+
+    if not key or task == "vision" or aux._normalize_aux_provider(provider) == "zai":
         return base_url, key
-    route = pair_entry_key({"provider": provider, "model": model, "base_url": base_url, "api_key": key}, f"auxiliary.{task}")
-    return (None, NO_ENDPOINT_KEY) if route is None else (route.get("base_url"), route["api_key"])
-
-
-def no_endpoint_message(task: Optional[str], provider: str, key: Any) -> str:
-    """Why a skipped task block has no client; empty for any other key."""
-    if key is not NO_ENDPOINT_KEY:
-        return ""
-    return (f"auxiliary.{task} has its own key for '{provider}' and no base_url, and no endpoint is known for that key. "
-            f"Fix: add base_url, or add a fallback_chain entry on another provider.")
+    route = pair_entry_key({"provider": provider, "model": model, "base_url": base_url, "api_key": key},
+                           f"auxiliary.{task}")
+    return (route["base_url"] if route else base_url), key
 
 
 def own_route_entry(entry: dict[str, Any], label: str) -> Optional[dict[str, Any]]:

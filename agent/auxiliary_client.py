@@ -36,7 +36,7 @@ from agent.error_classifier import (
     is_reasoning_field_rejection,
     is_reasoning_required_rejection,
 )
-from agent.auxiliary_chain_entry import NO_ENDPOINT_KEY, no_endpoint_message, own_route_entry, pair_entry_key, pair_task_key
+from agent.auxiliary_chain_entry import own_route_entry, pair_entry_key, pair_task_key
 from agent.auxiliary_custom_credentials import (
     _normalize_api_key, declared_custom_credential_identity, declared_custom_key_for_base_url, entry_pool_key,
     fast_catalog_provider)
@@ -5896,8 +5896,6 @@ def resolve_provider_client(
     "anthropic_messages" instead of auto-detect. ``pool_choice`` (a ``PoolChoice``): a registry API-key
     provider takes its key from its credential pool the way a direct pick does, and the pick is left
     on it. Returns (client, resolved_model) or (None, None)."""
-    if explicit_api_key is NO_ENDPOINT_KEY:
-        return None, None  # a skipped task block ends as one with no credential
     _validate_proxy_env_urls()
     # Keep the pre-alias name so a custom_providers entry named like a built-in alias
     # (e.g. "kimi" → "kimi-coding") is still reachable via the named-custom branch.
@@ -6486,8 +6484,6 @@ def _get_cached_client(
     previously occurred in long-running gateways where recycled worker threads created unbounded entries
     (#10200).
     """
-    if api_key is NO_ENDPOINT_KEY:
-        return None, None  # before the cache key: it loads the provider's pool, which can probe with this very key
     # A bare llama.cpp alias keys on the live local endpoint: a restarted server (new port/key)
     # must not be served the old client, and a stopped one resolves to nothing, not a cloud client.
     from agent.auxiliary_local_runtime import bare_llamacpp_endpoint
@@ -6732,8 +6728,7 @@ def _resolve_task_provider_model(
         # vars instead of locking into "custom".
         return cfg_provider, resolved_model, cfg_base_url, None, resolved_api_mode
     if cfg_provider and cfg_provider != "auto":
-        cfg_base_url, cfg_api_key = pair_task_key(task, cfg_provider, resolved_model, cfg_base_url, cfg_api_key)
-        return cfg_provider, resolved_model, cfg_base_url, cfg_api_key, resolved_api_mode
+        return cfg_provider, resolved_model, *pair_task_key(task, cfg_provider, resolved_model, cfg_base_url, cfg_api_key), resolved_api_mode
     return "auto", resolved_model, None, None, resolved_api_mode
 
 
@@ -7966,7 +7961,8 @@ def _resolve_call_client(
     else:
         client, final_model = _get_cached_client(
             resolved_provider, resolved_model, async_mode=async_mode, base_url=resolved_base_url,
-            api_key=resolved_api_key, api_mode=resolved_api_mode, main_runtime=main_runtime, task=task)
+            api_key=resolved_api_key, api_mode=resolved_api_mode, main_runtime=main_runtime,
+            task=task)
         effective_provider = _effective_provider_for_client(client, resolved_provider)
         from agent.auxiliary_attempt import single_attempt_config
         if client is None and single_attempt_config(task) is not None:
@@ -7976,14 +7972,16 @@ def _resolve_call_client(
             # raising (fallback entries may use OAuth / credential-pool auth).
             _explicit = (resolved_provider or "").strip().lower()
             if _explicit and _explicit not in {"auto", "openrouter", "custom"}:
-                fb_client, fb_model, fb_label = _try_configured_fallback_for_unavailable_client(task, _explicit, main_runtime=main_runtime)
+                fb_client, fb_model, fb_label = _try_configured_fallback_for_unavailable_client(
+                    task, _explicit, main_runtime=main_runtime)
                 if fb_client is None:
                     nous_detail = nous_credential_failure_detail() if _explicit == "nous" else None
                     raise AuxiliaryClientUnavailable(
-                        nous_detail or no_endpoint_message(task, _explicit, resolved_api_key) or missing_provider_credentials_message(_explicit))
+                        nous_detail or missing_provider_credentials_message(_explicit))
                 client, final_model = fb_client, fb_model
                 if async_mode:
-                    client, final_model = _to_async_client(fb_client, fb_model or "", is_vision=(task == "vision"))
+                    client, final_model = _to_async_client(
+                        fb_client, fb_model or "", is_vision=(task == "vision"))
                 resolved_provider = fb_label or resolved_provider
                 effective_provider = resolved_provider
             # Auto/custom with no credentials: walk the full auto chain (not just OpenRouter).
@@ -7991,10 +7989,12 @@ def _resolve_call_client(
             if client is None and not resolved_base_url:
                 logger.info("Auxiliary %s: provider %s unavailable, trying auto-detection chain",
                             task or "call", resolved_provider)
-                client, final_model = _get_cached_client("auto", async_mode=async_mode, main_runtime=main_runtime, task=task)
+                client, final_model = _get_cached_client(
+                    "auto", async_mode=async_mode, main_runtime=main_runtime, task=task)
                 effective_provider = _effective_provider_for_client(client, "auto")
     if client is None:
-        raise AuxiliaryClientUnavailable(f"No LLM provider configured for task={task} provider={resolved_provider}. Run: hermes setup")
+        raise AuxiliaryClientUnavailable(f"No LLM provider configured for task={task} "
+                                         f"provider={resolved_provider}. Run: hermes setup")
     return _ResolvedAuxRoute(client, final_model, resolved_provider, effective_provider)
 
 
@@ -8099,8 +8099,8 @@ def _prepare_aux_request(
     _prepare_aux_media(kwargs, request_provider, client_base)
     return _PreparedAuxRequest(
         client, final_model, kwargs, resolved_provider, request_provider, resolved_model,
-        resolved_base_url, None if resolved_api_key is NO_ENDPOINT_KEY else resolved_api_key, resolved_api_mode,
-        effective_timeout, effective_extra_body, base_info)
+        resolved_base_url, resolved_api_key, resolved_api_mode, effective_timeout,
+        effective_extra_body, base_info)
 
 
 def _outcome(call: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, Optional[Exception]]:
