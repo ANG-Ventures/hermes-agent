@@ -478,6 +478,23 @@ def codex_model_provider_id(requested_provider: str) -> Optional[str]:
     return custom_provider_slug(str(entry.get("name") or ""), str(entry.get("provider_key") or "")).split(":", 1)[1] or None
 
 
+def dispatched_entry_key(provider: Any, requested_provider: Any, base_url: Any) -> Optional[str]:
+    """The configured entry a bare ``custom`` dispatch runs on, by the name it was requested under: its
+    ``providers:`` key (a legacy ``custom_providers:`` entry has only its name). None when nothing proves
+    it: no name was requested, no entry has it, or the route dials another address than the entry's.
+    Never looked up by URL. None too for a key that is a built-in provider's id: usage readers take a
+    recorded ``openrouter`` for the built-in, so that entry stays ``custom``. Reads no credential."""
+    requested = _clean(requested_provider).lower()
+    if _clean(provider).lower() != "custom" or requested in {"", "custom", "auto"}:
+        return None
+    rp = _rp()
+    entry = rp._get_named_custom_provider(requested, config=rp._FROZEN_RUNTIME_CONFIG.get(), resolve_credentials=False)
+    if not entry or _route_key(_entry_url(entry)) != _route_key(base_url):
+        return None
+    key = custom_provider_slug(str(entry.get("name") or ""), str(entry.get("provider_key") or "")).split(":", 1)[1]
+    return None if not key or key == "custom" or _shadowed_by_builtin(key) else key
+
+
 # ── identity recovery (bare "custom" -> durable ``custom:<name>``) ─────────────────────────
 
 

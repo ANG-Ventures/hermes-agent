@@ -596,6 +596,12 @@ def _adopt_context_usage(
     return compression_attempts, rearmed
 
 
+def _billing_provider(agent: Any, route: dict[str, str]) -> Optional[str]:
+    """The provider a live call is priced as: the named custom entry it was dispatched on, else as before."""
+    return route.get("billing_provider") or billing_provider_with_requested(
+        route["provider"], getattr(agent, "requested_provider", None))
+
+
 def _append_turn_call(
     agent: Any, response: Any, turn_calls: list[dict[str, Any]], *, usage: CanonicalUsage,
     usage_dict: dict[str, Any], commit: _ResponseCommit, route: dict[str, str], tier: dict[str, Any],
@@ -632,9 +638,7 @@ def _append_turn_call(
             "provider": route["provider"],
             # Pricing identity only; `provider` stays the dispatch provider. Set only when
             # it differs, so a row on any other route is byte-identical to before.
-            **({"billing_provider": _bp} if (_bp := billing_provider_with_requested(
-                route["provider"], getattr(agent, "requested_provider", None),
-            )) != route["provider"] else {}),
+            **({"billing_provider": _bp} if (_bp := _billing_provider(agent, route)) != route["provider"] else {}),
             "model": route["model"],
             "base_url": route["base_url"],
             # provider claude-duet only, any model (t_2fd76742, t_6c5b3efc): the call's x-duet-spent-usd
@@ -707,6 +711,7 @@ def record_response_usage(
     call_composition: Any = None, turn_id: Any = None, dispatched_pressure: int = 0,
     accepted: bool = True, receipt_route: tuple[str, str, str, str] | None = None,
     receipt_task: str | None = None, receipt_write_tier: str | None = None,
+    receipt_billing_provider: str | None = None,
 ) -> ResponseUsageOutcome:
     """Fold ``response.usage`` into compressor, anchors, session counters, state.db
     and the API-call log line (see module docstring). Responses without usage still count as calls,
@@ -808,8 +813,7 @@ def record_response_usage(
     # the advisors' usage folds on top.
     billed_aggregator = relay_billed_usage(_raw_usage, aggregator_usage)
     _tier = _relay_tier_basis(response, billed_aggregator, aggregator_usage)
-    _cost_provider = _route["provider"] if receipt_route is not None else billing_provider_with_requested(
-        _route["provider"], getattr(agent, "requested_provider", None))
+    _cost_provider = (receipt_billing_provider or _route["provider"]) if receipt_route is not None else _billing_provider(agent, _route)
     _agg_cost_model, _agg_cost_provider, _agg_cost_base_url, _is_moa = _resolve_aggregator_pricing_route(
         _moa_client, _route["model"], _cost_provider or None, _route["base_url"] or None,
     )

@@ -115,13 +115,14 @@ def perform_api_call(
 ) -> ApiCallVerdict:
     """Issue the request (see ``_should_stream`` for the streaming decision)."""
     response = None
-    from agent.chat_completion_helpers import _dispatch_route_snapshot, _live_route
+    from agent.chat_completion_helpers import _dispatch_route_snapshot
+    from agent.dispatch_route import live_route
     from agent.conversation_loop import _settle_unaccepted_billed_responses
 
     # Price at the route that SERVES this call: captured at dispatch, never read back from the
     # agent after the call returns (a mid-turn switch would misprice it, t_0c5c3822). The sent
     # ``model`` wins over the agent's when the request carries one.
-    _call_route = _live_route(agent)
+    _call_route = live_route(agent)
     # A response this dispatch edge does not serve (middleware short-circuit, a cached reply, a raised
     # dispatch) leaves no model a sign grant could bind: never an earlier call's (Prism e306c1d110a0).
     agent._dispatched_model = agent._answered_call = None
@@ -162,7 +163,8 @@ def perform_api_call(
                 sanitize_harmony_tokens=agent._is_codex_backend(),
             )
         # Execution middleware may have re-routed; re-read at the terminal edge.
-        _call_route.update(_live_route(agent))
+        _call_route.clear()  # a named entry's billing_provider must not outlive its route
+        _call_route.update(live_route(agent))
         _sent_model = next_api_kwargs.get("model") if isinstance(next_api_kwargs, dict) else None
         if isinstance(_sent_model, str) and _sent_model:
             _call_route["model"] = _sent_model

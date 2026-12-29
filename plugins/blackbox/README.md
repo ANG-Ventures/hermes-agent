@@ -31,6 +31,14 @@ rows are named classes in the S7 §7 reconciliation
 tokens.ace figure disagrees with a Blackbox sum, check which recorder is
 primary for that lane before treating it as a Blackbox bug.
 
+## Named custom endpoints
+
+A `providers:` entry dispatches as provider `custom`. Its turn and call rows
+carry the entry's key instead (`spark-ds41f`), read from the name the route was
+requested under and checked against its address when the call is sent. A route no
+entry name proves stays `custom`: a bare `custom` block, an alias, an entry
+dialled at another address, and an entry named like a built-in provider.
+
 ## Seat history of a conversation
 
 `/cost seats [N]` lists the newest N calls (default 40, at most 200) of the

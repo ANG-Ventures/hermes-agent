@@ -44,6 +44,7 @@ from agent.confab_notice import (
 )
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
 from agent.chat_completion_headers import _chat_completion_capturing_headers
+from agent.dispatch_route import live_route, recorded_provider
 from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
@@ -486,16 +487,6 @@ def _requested_cache_ttl(api_kwargs: dict | None) -> str | None:
     return "1h" if "1h" in found else "5m" if "5m" in found else None
 
 
-def _live_route(agent: Any) -> dict[str, str]:
-    """Snapshot of the agent's CURRENT route, safe to keep across a call."""
-    return {
-        "provider": str(getattr(agent, "provider", "") or ""),
-        "model": str(getattr(agent, "model", "") or ""),
-        "base_url": str(getattr(agent, "base_url", "") or ""),
-        "api_mode": str(getattr(agent, "api_mode", "") or ""),
-    }
-
-
 def _call_dispatch(agent: Any) -> Optional[dict]:
     """The dispatch snapshot a physical call STARTS under, held by the call.
 
@@ -525,7 +516,7 @@ def _serving_route(agent: Any, dispatch: Optional[dict] = None) -> dict[str, str
     snap = dispatch if isinstance(dispatch, dict) else getattr(agent, "_inflight_request_route", None)
     if isinstance(snap, dict):
         return {k: v for k, v in snap.items() if k != _DISPATCH_SUB_KEY}
-    return _live_route(agent)
+    return live_route(agent)
 
 
 def _accounting_session_id(agent: Any) -> Optional[str]:
@@ -593,7 +584,7 @@ def _emit_api_call_record(
             turn_id=turn_id,
             seq=seq,
             ts=ts,
-            provider=provider,
+            provider=recorded_provider(agent, route),
             model=model,
             usage=usage,
             api_mode=route["api_mode"],
