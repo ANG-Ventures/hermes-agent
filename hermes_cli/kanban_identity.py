@@ -643,6 +643,22 @@ def await_cron_comment_receipt(wait_seconds: Optional[float] = None) -> None:
         _log.debug("kanban: cron comment receipt wait failed", exc_info=True)
 
 
+@contextlib.contextmanager
+def comments_inside(comment: object) -> Iterator[None]:
+    """Around a board write that comments inside its own transaction (``comment`` is None: it will not). What
+    ``add_comment`` loads and waits for comes first, not under the write lock: in a scheduled script
+    ``cron.executions`` is 800 modules, and other writers waited up to 2.8 s for it (t_de07374d)."""
+    if comment is None:
+        yield
+        return
+    from hermes_cli.kanban_ruling_citation import checker_loaded
+
+    if os.environ.get(CRON_JOB_ID_ENV):
+        await_cron_comment_receipt()
+    with checker_loaded():
+        yield
+
+
 def _cron_comment_receipt() -> Optional[tuple[str, str]]:
     env = _cron_env_digest()
     if env is None:

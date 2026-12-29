@@ -83,7 +83,7 @@ from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
-from hermes_cli.kanban_identity import ask_once, audit_author, harness_made, harness_of
+from hermes_cli.kanban_identity import ask_once, audit_author, comments_inside as _comments_inside, harness_made, harness_of
 from hermes_cli.kanban_run_activity import run_heartbeat_stale
 from hermes_cli.kanban_comment_archive import bring_back, bring_back_parents
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
@@ -5535,7 +5535,8 @@ def _home_session_guarded(action: str, task_param: str = "task_id"):
             token = _MUTATION_ACTOR.set(None)
             pending_token = _PENDING_HOME_CHECK.set(pending)
             try:
-                result = fn(conn, *args, **kwargs)
+                with _comments_inside(override):    # an accepted override's comment is in the mutator's transaction
+                    result = fn(conn, *args, **kwargs)
             finally:
                 _PENDING_HOME_CHECK.reset(pending_token)
                 _MUTATION_ACTOR.reset(token)
@@ -17460,7 +17461,7 @@ def unblock_task(
     state) holds for the rest of this function's lifetime.
     """
     now = int(time.time())
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _comments_inside(comment), _krec.journal_at_commit(conn), write_txn(conn):
         if expect_card_text is not None:
             row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None or tuple(row) != expect_card_text:
