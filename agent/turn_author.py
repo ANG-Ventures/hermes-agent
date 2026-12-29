@@ -83,7 +83,7 @@ def parse_turn_author(raw: Any) -> Optional[dict[str, Any]]:
             author["names"] = names
             senders = raw.get("senders")   # the same people as ``(id, name)``, before ``names`` told them apart
             if isinstance(senders, (list, tuple)) and all(isinstance(s, (list, tuple)) and len(s) == 2 for s in senders):
-                author["senders"] = [(_clean_text(i), _clean_text(n)) for i, n in senders]
+                author["senders"] = [[_clean_text(i), _clean_text(n)] for i, n in senders]   # lists: the card mask skips tuples
         # Runtime-written chain fields of a bot-to-bot delivery (agent/bot_chain.py); never model input.
         hops = raw.get("hops")
         if isinstance(hops, int) and not isinstance(hops, bool) and 0 < hops <= _MAX_CHAIN_HOPS:

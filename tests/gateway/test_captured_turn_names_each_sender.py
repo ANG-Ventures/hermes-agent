@@ -196,6 +196,16 @@ async def test_a_card_number_in_a_correction_is_masked(documents):
     assert "417" not in document   # Kim's message names the code of the card in Lee's
 
 
+@pytest.mark.asyncio
+async def test_a_card_number_as_a_batch_senders_name_reaches_no_provider(documents, monkeypatch):
+    authors, sync_all = [], MemoryManager.sync_all
+    monkeypatch.setattr(MemoryManager, "sync_all", lambda self, *a, **kw: (authors.append(kw.get("turn_author")),
+                                                                         sync_all(self, *a, **kw))[1])
+    await documents("steer", _event("U2", VISA, "please order masks", "m2"), _event("U3", "Kim", "and gowns", "m3"))
+    assert [s[0] for s in authors[-1]["senders"]] == ["U2", "U3"]
+    assert VISA not in repr(authors)
+
+
 def test_a_consumed_correction_with_the_same_words_does_not_sign_an_unread_steer():
     agent = _agent()
     agent._model_request_active.set()
