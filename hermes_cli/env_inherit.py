@@ -5,11 +5,14 @@ messaging-platform identity, process-wide settings and the config backend's own 
 """
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
+import os
 import re
+import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, NamedTuple
 
 from hermes_cli.profile_env import is_global_env
 from hermes_constants import hermes_home_key
@@ -17,8 +20,18 @@ from hermes_constants import hermes_home_key
 logger = logging.getLogger(__name__)
 
 _WARNED_INHERIT: set[str] = set()  # messages about a profile's inherit_env already logged
-# home key -> (manifest stamp, names, name prefixes)
-_USER_PLATFORM_ENV: dict[str, tuple[tuple, frozenset[str], tuple[str, ...]]] = {}
+_MANIFEST_RECHECK_S = 30.0  # how long an in-place edit of a plugin manifest may go unseen
+
+
+class _UserPlatformEnv(NamedTuple):
+    dirs: tuple  # _plugin_dirs_stamp, read before the manifests
+    checked: float  # time.monotonic() of the last look at every manifest
+    stamp: tuple  # platform_manifest_stamp then
+    secrets: frozenset[str]
+    prefixes: tuple[str, ...]
+
+
+_USER_PLATFORM_ENV: dict[str, _UserPlatformEnv] = {}  # by home key
 
 
 def warn_once(message: str) -> None:
@@ -42,18 +55,47 @@ def inherit_patterns(section: object, home: Path) -> tuple[str, ...]:
     return accepted
 
 
+def _plugin_dirs_stamp(home: Path) -> tuple:
+    """Changes when a plugin is added to or removed from *home*: two stats, whatever the number of plugins."""
+    stamp = []
+    for path in (home / "plugins", home / "plugins" / "platforms"):
+        try:
+            st = os.stat(path)
+        except OSError:
+            stamp.append(None)
+        else:
+            stamp.append((st.st_ino, st.st_mtime_ns))
+    return tuple(stamp)
+
+
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 def _user_platform_env(home: Path) -> tuple[frozenset[str], tuple[str, ...]]:
-    """``(secrets, prefixes)`` of the platform plugins installed in *home*, re-read when a manifest changes."""
+    """``(secrets, prefixes)`` of the platform plugins installed in *home*.
+
+    A plugin added or removed counts at once. A manifest edited in place counts within ``_MANIFEST_RECHECK_S``,
+    and on an event loop only once a build off it has looked: a look stats every manifest, each stat gives up the
+    GIL, and on a busy gateway one look took seconds and got it killed by its liveness watchdog (t_487f7e0d)."""
     from hermes_cli.config import _platform_plugin_manifests, platform_manifest_secret_envs, platform_manifest_stamp
     from hermes_cli.profile_channels import platform_env_prefixes
 
-    key, stamp = hermes_home_key(home), platform_manifest_stamp(home)
+    key, dirs, now = hermes_home_key(home), _plugin_dirs_stamp(home), time.monotonic()
     cached = _USER_PLATFORM_ENV.get(key)
-    if cached is None or cached[0] != stamp:
+    if cached is not None and cached.dirs == dirs and (now - cached.checked < _MANIFEST_RECHECK_S or _on_event_loop()):
+        return cached.secrets, cached.prefixes
+    stamp = platform_manifest_stamp(home)
+    if cached is None or cached.stamp != stamp:
         ids = {name for name, _manifest in _platform_plugin_manifests(home, "user")}
         prefixes = tuple(sorted({prefix for pid in ids for prefix in platform_env_prefixes(pid)}))
-        cached = _USER_PLATFORM_ENV[key] = (stamp, platform_manifest_secret_envs(home, "user"), prefixes)
-    return cached[1:]
+        cached = _UserPlatformEnv(dirs, now, stamp, platform_manifest_secret_envs(home, "user"), prefixes)
+    _USER_PLATFORM_ENV[key] = cached._replace(dirs=dirs, checked=now)
+    return cached.secrets, cached.prefixes
 
 
 @functools.lru_cache(maxsize=1)
@@ -82,7 +124,7 @@ def never_inherited(homes: tuple[Path, ...]) -> Callable[[str], bool]:
     parent mints per process, and every messaging-platform name (two profiles holding one bot token fight over the
     bot). In any letter case.
 
-    The plugin directories of *homes* are read once per test made, not once per name: this runs on every build of a
+    The platform plugins of *homes* are asked for once per test made, not once per name: this runs on every build of a
     profile's secret scope, and a walk per name held the gateway's event loop for minutes (t_2df41ecd)."""
     from hermes_cli.config_backend import BACKEND_ENV, get_config_backend
     from hermes_cli.env_loader import _SPAWN_CREDENTIAL_KEYS

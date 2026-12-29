@@ -1,12 +1,13 @@
 """``secrets.inherit_env``: a named profile takes the root ``.env`` names it lists, and only those, whether the
 profile is this process's own (``load_hermes_dotenv``) or one of several a gateway serves (its secret scope)."""
+import asyncio
 import logging
 import os
 
 import pytest
 
 from agent.secret_sources.base import FetchResult
-from hermes_cli import env_loader
+from hermes_cli import env_inherit, env_loader
 from hermes_cli.config import get_env_value_prefer_dotenv, reload_env
 from hermes_cli.secret_snapshot import Layer, build_profile_secret_snapshot
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -443,3 +444,43 @@ def test_a_platform_plugin_added_between_two_builds_is_seen_by_the_second(root):
     plugin.mkdir(parents=True)
     (plugin / "plugin.yaml").write_text("name: acme\nkind: platform\nrequires_env: [ACME_CHAT_TOKEN]\n")
     assert _scope(home).as_env() == {}
+
+
+def _platform_plugin(root, name, secret):
+    plugin = root / "plugins" / name
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.yaml").write_text(f"name: {name}\nkind: platform\nrequires_env: [{secret}]\n")
+    return plugin / "plugin.yaml"
+
+
+def test_a_second_build_stats_no_plugin_manifest(root, monkeypatch):
+    """Each stat gives up the GIL: 87 of them cost a build on a busy gateway seconds (t_487f7e0d)."""
+    for name in ("acme", "zeta"):
+        _platform_plugin(root, name, f"{name.upper()}_TOKEN")
+    home = _profile(root, "a", "[OPENROUTER_API_KEY]")
+    assert set(_scope(home).values) == {"OPENROUTER_API_KEY"}
+    looks, real = [], os.stat
+    monkeypatch.setattr(os, "stat", lambda path, *a, **kw: looks.append(str(path)) or real(path, *a, **kw))
+
+    assert set(_scope(home).values) == {"OPENROUTER_API_KEY"}
+    assert looks and not [path for path in looks if path.endswith("plugin.yaml")]
+
+
+def test_a_plugin_change_protects_its_names(root, monkeypatch):
+    names = ("ODD_ONE_KEY", "ODD_TWO_KEY")
+    (root / ".env").write_text("".join(f"{name}=root-secret\n" for name in names))
+    home = _profile(root, "a", '["ODD_*"]')
+    assert set(_scope(home).values) == set(names)
+
+    manifest = _platform_plugin(root, "acme", "ODD_ONE_KEY")  # installed: at the next build
+    assert set(_scope(home).values) == {"ODD_TWO_KEY"}
+
+    manifest.write_text(manifest.read_text().replace("ODD_ONE_KEY", "ODD_ONE_KEY, ODD_TWO_KEY"))  # edited in place
+
+    async def on_loop():
+        return set(_scope(home).values)
+
+    monkeypatch.setattr(env_inherit, "_MANIFEST_RECHECK_S", 0.0)
+    assert asyncio.run(on_loop()) == {"ODD_TWO_KEY"}  # the loop never pays for the look at every manifest
+    assert _scope(home).values == {}
+    assert asyncio.run(on_loop()) == set()
