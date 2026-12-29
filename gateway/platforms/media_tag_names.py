@@ -12,7 +12,8 @@ _NOT_BRACKETS = _QUOTES + ",.;:"
 _CLOSERS = _NOT_BRACKETS + ")}]"
 _AROUND_TAG = _QUOTES + "*_"
 # What may still belong to a name after its match: the rest of the word, then up to 8 more words of the line.
-_WORD = rf"""(?:(?!MEDIA:)[^\s`"'{MEDIA_CJK_TERMINATORS}])"""
+# An apostrophe between letters (``team's``) is part of the word, not a closing quote.
+_WORD = rf"""(?:(?!MEDIA:)[^\s`"'{MEDIA_CJK_TERMINATORS}]|(?<=\w)['\u2019](?=\w))"""
 _NAME_GOES_ON_RE = re.compile(rf"({_WORD}*)(?:[^\S\n]+{_WORD}+){{0,8}}", re.IGNORECASE)
 
 
@@ -71,4 +72,4 @@ def name_may_go_on(text: str, match: re.Match[str]) -> bool:
     if match.group("path")[0] in _QUOTES or not text[end:].strip():
         return False
     rest = _NAME_GOES_ON_RE.match(text, end)
-    return rest is not None and not text[rest.end():].strip()
+    return rest is not None and text[rest.end():].strip() in ("", "'", "\u2019")

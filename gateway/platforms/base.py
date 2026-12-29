@@ -1640,14 +1640,9 @@ def _match_extensionless_path(scan_text: str, match: re.Match, ask=ask_host) -> 
 
 
 def _path_lacks_deliverable_extension(path: str) -> bool:
-    """True when ``path`` has no extension or one outside MEDIA_DELIVERY_EXTS — such paths
-    take the validated delivery pass so nonexistent / denylisted ones stay visible.
-
-    ``path`` — either the basename has no extension at all (Caddyfile, Makefile, …) or the extension is not
-    in MEDIA_DELIVERY_EXTS (.py, .log, .weirdext, …). Such paths route through the validated delivery pass
-    (``validate_media_delivery_path``) instead of the unconditional one, so every file type is deliverable
-    (#36060) while nonexistent / denylisted paths stay visible in the text.
-    """
+    """True when ``path`` has no extension (Caddyfile) or one outside MEDIA_DELIVERY_EXTS (.py, .log): such paths
+    take the validated delivery pass (``validate_media_delivery_path``) instead of the unconditional one, so every
+    file type is deliverable (#36060) while nonexistent / denylisted paths stay visible in the text."""
     return Path(path).suffix.lower() not in MEDIA_DELIVERY_EXTS
 
 
@@ -1697,16 +1692,24 @@ def _deliverable_tag_spans(text: str, ask=ask_host) -> list:
 _BACKUP_END = re.compile(r"\.(?:" + _MEDIA_EXT_ALTERNATION + r")_\S+(?=\s)", re.IGNORECASE)
 
 
+def _real_extensionless(masked: str, match: Optional[re.Match], ask) -> Optional[tuple[str, int]]:
+    if match and (path := written_media_path(match.group("path"))) and _path_lacks_deliverable_extension(path):
+        return _match_extensionless_path(masked, match, ask)
+    return None
+
+
 def _media_tag_matches(masked: str, ask=ask_host):
-    """Yield ``(match, path, end_offset)`` for every tag of ``MEDIA_TAG_CLEANUP_RE`` in ``masked``."""
-    # A spaced match can run into prose ending in a known extension. Keep a real full
-    # filename first; otherwise stop at a real backup, before the first-space fallback.
+    """Yield ``(match, path, end_offset)`` for every tag of ``MEDIA_TAG_CLEANUP_RE`` in ``masked``. A spaced match can
+    run into prose ending in a known extension: without such a file, a real backup, then any real file, wins."""
     for match in MEDIA_TAG_CLEANUP_RE.finditer(masked):
         path, end = tagged_name(masked, match, ask)
-        if (backup := _BACKUP_END.search(match.group("path"))) and not ask("exists", path):
-            shorter = MEDIA_TAG_CLEANUP_RE.match(masked, match.start(), match.start("path") + backup.end())
+        if not ask("exists", path):
+            backup = _BACKUP_END.search(match.group("path"))
+            shorter = backup and MEDIA_TAG_CLEANUP_RE.match(masked, match.start(), match.start("path") + backup.end())
             if shorter and ask("exists", (found := tagged_name(masked, shorter, ask))[0]):
                 match, (path, end) = shorter, found
+            elif _real_extensionless(masked, MEDIA_EXTENSIONLESS_TAG_RE.match(masked, match.start()), ask):
+                continue  # _extensionless_media_matches yields it
         yield match, path, max(end, match.end())
 
 
@@ -1716,11 +1719,8 @@ def _extensionless_media_matches(masked: str, ask=ask_host):
     known = [(m.start(), end) for m, path, end in _media_tag_matches(masked, ask)
              if "MEDIA:" not in m.group("path") and ask("exists", path)]
     for match in MEDIA_EXTENSIONLESS_TAG_RE.finditer(masked):
-        path = written_media_path(match.group("path"))
-        if path and _path_lacks_deliverable_extension(path) and not any(s <= match.start() < e for s, e in known):
-            resolved = _match_extensionless_path(masked, match, ask)
-            if resolved is not None:
-                yield match, resolved[0], resolved[1]
+        if not any(s <= match.start() < e for s, e in known) and (real := _real_extensionless(masked, match, ask)):
+            yield match, real[0], real[1]
 
 
 def _real_media_tag_spans(masked: str, ask=ask_host) -> list:
