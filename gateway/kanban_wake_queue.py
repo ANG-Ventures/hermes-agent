@@ -212,7 +212,7 @@ def claim_outcomes(board: Optional[str], task_id: str, event_ids: list) -> dict:
     if not event_ids or not state.path.exists():
         return {}
     with ah._LOCK:
-        claims = state._claims_of(state._read())
+        claims = state._claims_of(state._read(shared=True))
     owned = {i: claims.get(ah.claim_key(board, task_id, i)) for i in event_ids}
     return {i: claim.get("outcome") for i, claim in owned.items() if isinstance(claim, dict)}
 
