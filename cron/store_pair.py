@@ -417,6 +417,13 @@ def _set_aside(cj, db_file: Path, rollback: Path) -> bool:
     return True
 
 
+def _drop_unreadable_live(cj, db_file: Path) -> None:
+    """Drop the live staged entries nobody can read. After ``_set_aside``: a failed restore puts them back."""
+    if _rs.has_unreadable_pending(db_file):
+        with cj._runtime_txn() as conn:
+            _rs.drop_unreadable_pending(conn, db_file)
+
+
 def _sound_source_db(db_src: Path) -> bool:
     """False when the source has no database; ``PairRefused`` for a bad one. Checked before staging: opening a
     cut-to-nothing file as a store would make it a valid, empty one."""
@@ -558,9 +565,7 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                         if not _restore_db(rollback, db_file):
                             raise PairRefused(f"could not replace the damaged {db_file}; nothing restored")
                         swapped = True
-                    if had_db and _rs.has_unreadable_pending(db_file):
-                        with cj._runtime_txn() as conn:  # after the copy: a failure below puts the entry back
-                            _rs.drop_unreadable_pending(conn, db_file)
+                    _drop_unreadable_live(cj, db_file)
                     if replaces_rows and not has_db:
                         # Don't let the new generation displace a retirement the old file committed.
                         cj._recover_pending_now()
