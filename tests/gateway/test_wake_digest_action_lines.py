@@ -5,6 +5,8 @@ Replays 2026-12-28 23:38 PT: the operator-read hold on hermes-home#21825 reached
 """
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from gateway.config import Platform
@@ -82,7 +84,7 @@ def test_one_long_reason_does_not_push_the_next_one_past_the_cut(env):  # health
 
 @pytest.mark.asyncio
 async def test_a_hold_for_a_card_already_in_the_queued_digest_shows_its_pr_too(env):  # health: allow F811 -- a pytest fixture
-    tid, hold = _wake(env, HOLD)
+    tid, hold = await asyncio.to_thread(_wake, env, HOLD)   # the tick runs its own event loop
     runner, adapter, source, key = _route()
     release = await _busy(runner, adapter, source)
     runner._BUSY_QUEUE_MAX_SYSTEM = 1
