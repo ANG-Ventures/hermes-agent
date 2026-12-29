@@ -23,13 +23,13 @@ from tests.hermes_cli.test_kanban_linear_transport import FakeLinear, _rid
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
-KEY = "        person_edits: true\n"
+EDITS, KEY = "        person_edits: true\n", "        person_edits: true\n        person_comments: true\n"
 OLD, AGENT, HUMAN = "alpha card", "alpha card two", "bravo card"
 HOLD = "On hold: "
 
 
 def lift(monkeypatch):
-    """``person_edits`` is refused beside the split index and beside masked texts (t_9ff7880c). The code for both is still
+    """``person_edits`` is refused beside an enrollment profile and beside masked texts (t_9ff7880c). The code for both is still
     there, and so are its tests: this is what turning them on together again would do."""
     monkeypatch.setattr(settings, "person_edits", lambda entry: settings._switch(entry, settings.PERSON_EDITS_KEY))
 
