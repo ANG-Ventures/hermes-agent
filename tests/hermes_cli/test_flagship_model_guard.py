@@ -1463,7 +1463,7 @@ def _refuse_release_line_comments(monkeypatch):
     token is refused (CloseOnLineRefused), like a real malformed close gate."""
     from hermes_cli import kanban_close_on_guard as guard
 
-    def check(author, body):
+    def check(author, body, *_):
         if "close-on" in (body or ""):
             raise guard.CloseOnLineRefused("close-on token in prose")
 
