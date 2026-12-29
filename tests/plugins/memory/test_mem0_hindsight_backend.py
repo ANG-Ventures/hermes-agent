@@ -1714,7 +1714,7 @@ def test_both_stores_down_is_said_to_be_down(stores, make):
     for _ in range(6):
         out = _call(p, "memory_search", query="where is the NAS")
         assert "DOWN" in out["error"]
-    assert "not retried for" in out["error"]
+    assert f"DOWN ({hs.url}:" in out["error"] and "not retried for" in out["error"]   # a search asks Hindsight
 
 
 def test_kill_switch_back_to_mem0_needs_no_migration(stores, make):
