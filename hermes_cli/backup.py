@@ -42,7 +42,6 @@ from hermes_cli.home_data_layout import (
     SECRET_CACHE_FILES, external_lands_on_proxy_token, is_proxy_token_path, profile_root_entry)
 from hermes_cli.kanban_comment_archive import whole_copy
 from hermes_cli.sizefmt import format_bytes as _format_size
-from hermes_cli.session_file_gate import profile_homes, refuse_exit, refuse_false, refuse_none, refusing_session_files
 
 from hermes_cli.backup_restore import (
     ExternalPlan, external_restore_roots, left_out_record, print_left_out,
@@ -54,7 +53,7 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file, _snapshot_epochs_restorable, seal_session_unit, is_session_file, quick_snapshot_entries, _pid_alive,
+    _is_store_file, _snapshot_epochs_restorable, seal_session_unit, is_session_file, quick_snapshot_entries,
     restore_session_files, session_files_restorable,
     _print_replaced_data_warnings,
     _restore_auth_json,
@@ -1058,7 +1057,6 @@ def _worktree_bundle_meta(worktree: Path, commits: int) -> dict[str, Any]:
     return meta
 
 
-@refusing_session_files(lambda args: profile_homes(get_default_hermes_root()), refuse_exit)
 def run_backup(args) -> bool:
     """Create a zip backup of the Hermes home directory.
 
@@ -1333,7 +1331,6 @@ def _records_of_live_profiles(members: list[str], prefix: str, hermes_root: Path
     return {name for name in records if named_profile_is_live(hermes_root / "profiles" / name)}
 
 
-@refusing_session_files(lambda args: profile_homes(get_hermes_home()), refuse_exit)
 def run_import(args) -> Optional[int]:
     """Restore a Hermes backup; return 1 on damaged archives or incomplete restores."""
     require_file_tooling("`hermes import`")
@@ -1951,7 +1948,6 @@ def create_pre_migration_backup(
 # Quick state snapshots (used by /snapshot slash command and hermes backup --quick)
 # ---------------------------------------------------------------------------
 
-@refusing_session_files(lambda label=None, hermes_home=None, *a, **k: [hermes_home or get_hermes_home()], refuse_none)
 def create_quick_snapshot(
     label: Optional[str] = None,
     hermes_home: Optional[Path] = None,
@@ -2244,7 +2240,6 @@ def _is_trusted_root_auth_alias(path: Path, home: Path) -> bool:
         return False
 
 
-@refusing_session_files(lambda snapshot_id, hermes_home=None: [hermes_home or get_hermes_home()], refuse_false)
 def restore_quick_snapshot(
     snapshot_id: str,
     hermes_home: Optional[Path] = None,
@@ -2705,6 +2700,16 @@ _QUICK_PARTIAL_MAX_AGE_S = 24 * 3600
 _QUICK_PARTIAL_RE = re.compile(r"^\.(?P<id>.+)\.(?P<pid>\d+)\.partial$")
 
 
+def _pid_alive(pid: int) -> bool:
+    """True when the pid exists or cannot be checked (fail closed: keep the partial)."""
+    try:
+        import psutil
+
+        return bool(psutil.pid_exists(pid))
+    except Exception:
+        return True
+
+
 def _newest_mtime(path: Path) -> Optional[float]:
     """Newest lstat mtime over path and everything under it; None when any entry is unreadable."""
     try:
@@ -2799,7 +2804,6 @@ def cmd_backup(args) -> None:
         raise SystemExit(1)  # archive written but incomplete: never shell-success for a timer
 
 
-@refusing_session_files(lambda args: [get_hermes_home()], refuse_exit)
 def run_quick_backup(args) -> None:
     """CLI entry point for hermes backup --quick."""
     label = getattr(args, "label", None)
@@ -2827,7 +2831,6 @@ def _write_full_zip_backup(out_path: Path, hermes_root: Path, extra: list[tuple[
         return None
 
 
-@refusing_session_files(lambda out_path, hermes_root, extra: profile_homes(hermes_root), refuse_none)
 def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list[tuple[Path, Path]]) -> Optional[Path]:
     scan_started = time.monotonic()
     logger.info("automatic backup phase=scan status=started")

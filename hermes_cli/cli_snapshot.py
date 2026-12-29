@@ -31,10 +31,6 @@ def restore_snapshot_command(cli, parts):
         if not 1 <= idx <= len(snaps):
             return print(f"  {_t('snapshot.invalid_number', max=len(snaps))}")
         snap_id = snaps[idx - 1]["id"]
-    from hermes_cli.session_file_gate import session_files_refusal
-    from hermes_constants import get_hermes_home
-    if refusal := session_files_refusal([get_hermes_home()]):  # before a working gateway is taken offline for it
-        return print(f"  {refusal}")
     store = gateway_store(cli)
     chat = store is not None and getattr(cli, "_gateway_session_open", False)
     # A remote gateway's state is not on this host: its chat restores this host's own snapshot offline,

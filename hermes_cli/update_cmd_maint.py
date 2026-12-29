@@ -487,11 +487,7 @@ def _restore_state_db_from_snapshot(state_path: Path, snap_state: Path) -> bool:
     """
     from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
     from hermes_cli.backup import verify_sqlite_integrity
-    from hermes_cli.session_file_gate import session_files_refusal
 
-    if refusal := session_files_refusal([state_path.absolute().parent]):
-        print(f"  ✗ {refusal}")
-        return False
     snap_state.stat()  # Preserve the caller's OSError reporting for missing snapshots.
     snap_check = verify_sqlite_integrity(snap_state, check_header=True, run_pragma=True)
     if not snap_check.get("valid"):

@@ -6,11 +6,12 @@ The assembly opens a handle with ``open_store_admin(target, *, read_only=True)``
 from __future__ import annotations
 
 import hashlib
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Collection, ContextManager, Iterable, Literal, Mapping, Optional, Protocol, runtime_checkable
 
-from .errors import PermanentStoreError, PersistenceError
+from .errors import PermanentStoreError, PersistenceError, SessionFileRefused
 
 __all__ = [
     "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "MoveProgress", "MoveSourceUnreadable", "ProfileRepairAdmin", "RepairGuard", "SESSION_ID_BLOCK",
@@ -32,6 +33,20 @@ BROWSE_RECONCILE_PURPOSE = "browse_schema_reconcile"
 
 # How many message ids one block of ``ProfileRepairAdmin.take_session_id_block`` holds.
 SESSION_ID_BLOCK = 16_777_216
+
+# Session files are for a lab home only until a backup knows them: the one refusal, said by the assembly of the
+# ``sqlite-sessions`` provider, by every heat and by ``hermes sessions status``.
+SESSION_FILES_LAB_ENV = "HERMES_SESSION_FILES_LAB"
+SESSION_FILES_LAB_ONLY = (
+    "session files are for a lab home only: no backup, import, snapshot, restore or update guard knows session "
+    "files yet, and a backup of this home does not hold the turns of a session in its file. "
+    f"Only {SESSION_FILES_LAB_ENV}=1 in the environment lets `persistence.provider: sqlite-sessions` and a heat run")
+
+
+def require_session_files_lab() -> None:
+    """Raise ``SessionFileRefused`` (``lab``) unless this process's environment names a lab home."""
+    if os.environ.get(SESSION_FILES_LAB_ENV) != "1":
+        raise SessionFileRefused("lab", SESSION_FILES_LAB_ONLY)
 
 
 class SessionCopyUnprepared(PermanentStoreError):
@@ -466,13 +481,9 @@ class ProfileRepairAdmin(Protocol):
         """Move whatever is at the session's path into the trash as ``*.replaced``, which no sweep deletes, and return where it went; None when nothing is there. No row of the store changes. For a restore about to put another heat's file at that path, under the home's maintenance reservation. ``SessionFileRefused`` (``in_use``, ``unprepared``) with nothing moved."""
         ...
 
-    #: The profile's configured provider, read anew on each call; ``persistence_assembly.open_profile_repair``
-    #: binds it. None on a handle made without the assembly (a test's): ``heat_session`` then asks nothing.
-    session_provider: Optional[Callable[[], str]]
-
     def heat_session(self, session_id: str, *, source: Optional[str] = None,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
-        """Move a session's turn data from the store into a file of its own, the only way such a file is made. With ``source`` a session the store does not hold is created first; without, ``NotFound``. A file already at the session's path that holds messages the store has no record of (the store was put back from before the heat that made it) is never replaced: it is named as the session's file again (``adopted``) when the store holds no message of the session the file lacks. ``SessionFileRefused``: ``state`` (it already has a file), ``unprepared``, ``host``, ``name``, ``changed`` (it was written while it was copied; nothing changed), ``differs`` (such a file and the store each hold messages the other lacks, or the store gave the file's ids to another session: ``release_session_file(discard_file=True)`` keeps the file). ``on_step`` is called after each step (``heat:1`` to ``heat:3``). ``session_provider`` is asked under the store's write lock before the claim and before the registration, and anything but ``sqlite-sessions`` is refused (``provider``): ``leave_session_files`` switches under that lock."""
+        """Move a session's turn data from the store into a file of its own, the only way such a file is made. With ``source`` a session the store does not hold is created first; without, ``NotFound``. A file already at the session's path that holds messages the store has no record of (the store was put back from before the heat that made it) is never replaced: it is named as the session's file again (``adopted``) when the store holds no message of the session the file lacks. ``SessionFileRefused``: ``state`` (it already has a file), ``unprepared``, ``host``, ``name``, ``changed`` (it was written while it was copied; nothing changed), ``differs`` (such a file and the store each hold messages the other lacks, or the store gave the file's ids to another session: ``release_session_file(discard_file=True)`` keeps the file). ``on_step`` is called after each step (``heat:1`` to ``heat:3``). Outside a lab home (``require_session_files_lab``) it is refused (``lab``) before anything."""
         ...
 
     def fold_session(self, session_id: str, *, offline: bool = False,
@@ -495,10 +506,6 @@ class ProfileRepairAdmin(Protocol):
 
     def purge_session_files(self, *, dry_run: bool = False) -> list[dict[str, Any]]:
         """Go through every file set aside in ``sessions/.trash`` and delete those that hold no message, or that read whole and whose every message the store or the session's live file holds: the one place a session file that holds messages is deleted, run by a person (``hermes sessions purge``, under the home's maintenance reservation). Each file is compared and unlinked inside one write transaction of the store, so no heat or fold changes what the store holds in between. A file with a WAL or journal that holds bytes (beside it, or left in its shard without it) is kept, at 0 bytes too. One entry per file: ``path``, ``bytes``, ``why`` it is there, ``deleted`` (with ``dry_run``: would be; no write lock is taken) and why it was ``kept``. A file under a name the store does not give is not opened."""
-        ...
-
-    def leave_session_files(self, switch: Callable[[], None], *, accept_set_aside: bool = False) -> dict[str, list[str]]:
-        """The one gate out of ``sqlite-sessions``. Inside one write transaction of the store (the lock a heat registers under): when the store names no session in a file of its own, no file at a session's place holds a message the store lacks, and no file in ``sessions/.trash`` holds one that neither the store nor a person let go, ``switch`` is called (the caller sets the profile's provider back in it). ``in_the_way``: one line for each thing that kept it from switching, with what to run; ``set_aside``: the files it moved from the shards to ``sessions/.trash`` (what folds and killed heats left). Let go, and so not in the way: a file whose fold finished at the version it is at, whatever the store dropped since; a deleted session's file; a released one. With ``accept_set_aside`` the files in ``sessions/.trash`` are not looked at: they stay there. Nothing is deleted but an unfinished heat's file that holds no message."""
         ...
 
     def remove_session_files(self, session_ids: Iterable[str]) -> int:

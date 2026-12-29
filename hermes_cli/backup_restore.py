@@ -1318,13 +1318,3 @@ def _count_cron_jobs(path: Path) -> Optional[int]:
     if isinstance(data, list):
         return len(data)
     return None
-
-
-def _pid_alive(pid: int) -> bool:
-    """True when the pid exists or cannot be checked (fail closed: keep the partial)."""
-    try:
-        import psutil
-
-        return bool(psutil.pid_exists(pid))
-    except Exception:
-        return True

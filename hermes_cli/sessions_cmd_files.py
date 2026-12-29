@@ -1,4 +1,4 @@
-"""``hermes sessions prepare | heat | fold | release | status | purge | leave``: a session's own SQLite file,
+"""``hermes sessions prepare | heat | fold | release | status | purge``: a session's own SQLite file,
 by hand (``sqlite-sessions``).
 
 No turn makes or uses a session file yet. These commands are the only way one comes to be and goes away
@@ -8,10 +8,11 @@ back in, and ``release`` gives a session whose file is gone or empty back to ``s
 saying what is lost before it does; with ``--discard-file`` also one whose file is there and will not fold. Each
 prints one line per session: id, rows, seconds, result. Nothing deletes a session file that holds messages on its
 own: it is set aside in ``sessions/.trash``. ``status`` says how much is waiting there, and ``purge`` lists each
-set-aside file and deletes those whose messages are all held elsewhere. A backup, a snapshot, an import and a
-restore refuse on a profile whose provider is ``sqlite-sessions``; ``leave`` sets the provider back to ``sqlite``,
-and only when no session is left in a file. ``heat``, ``fold``, ``purge`` and ``leave`` hold the home's maintenance
-reservation (the one an import holds), so each runs alone and with the gateway stopped.
+set-aside file and deletes those whose messages are all held elsewhere. Session files are for a lab home only: no
+backup, snapshot, import, restore or update guard knows them, so the provider and every heat refuse unless the
+environment says so (``persistence.core.admin.require_session_files_lab``), and ``status`` says the same whenever
+a session is in a file. ``heat``, ``fold`` and ``purge`` hold the home's maintenance reservation (the one an import
+holds), so each runs alone and with the gateway stopped.
 """
 from __future__ import annotations
 
@@ -25,16 +26,9 @@ if TYPE_CHECKING:
 PROVIDER = "sqlite-sessions"
 #: The ways back to state.db run under any provider: a profile needs them most after its provider was set back by
 #: hand with a session still in its file.
-_ANY_PROVIDER = frozenset({"fold", "release", "status", "purge", "leave"})
+_ANY_PROVIDER = frozenset({"fold", "release", "status", "purge"})
 #: These hold the home's maintenance reservation while they run (``purge --dry-run`` does not).
-_RESERVED = frozenset({"heat", "fold", "purge", "leave"})
-
-
-def _provider_now() -> str:
-    from persistence_assembly import persistence_provider_now
-    from hermes_constants import get_hermes_home
-
-    return persistence_provider_now(get_hermes_home())
+_RESERVED = frozenset({"heat", "fold", "purge"})
 
 
 def _line(session_id: str, rows: object, seconds: float, result: str) -> None:
@@ -116,23 +110,17 @@ def _release(admin, args) -> int:
 
 
 def _status(admin, args) -> int:
+    from persistence.core.admin import SESSION_FILES_LAB_ONLY
     from hermes_cli.sizefmt import format_bytes
 
-    held, named, provider = admin.kept_session_files(), len(admin.sessions_in_files()), _provider_now()
+    held, named = admin.kept_session_files(), len(admin.sessions_in_files())
     print(f"sessions in a file of their own: {named}")
     print(f"set aside in sessions/.trash: {held['files']} file(s), {format_bytes(held['bytes'])} "
           "(`hermes sessions purge --dry-run` lists each and why it is there)")
     print(f"kept in their shards with messages state.db lacks: {held['kept']}")
     print(f"staging files left by killed heats: {held['staging']}, {format_bytes(held['staging_bytes'])}")
-    if provider == PROVIDER:
-        print(f"persistence.provider: {provider}. Backup, import, snapshot and restore REFUSE on this profile; "
-              "`hermes sessions fold --all`, then `hermes sessions leave` is the way out")
-    elif named or held["kept"]:
-        print(f"⚠ persistence.provider: {provider}, set by hand with session files still here: a backup or a "
-              f"snapshot of this profile does not hold their turns. Set it to {PROVIDER}, run `hermes sessions fold "
-              "--all`, then `hermes sessions leave`")
-    else:
-        print(f"persistence.provider: {provider}. Backup, import, snapshot and restore run on this profile")
+    if named:
+        print(f"⚠ {SESSION_FILES_LAB_ONLY}")
     return 0
 
 
@@ -151,52 +139,29 @@ def _purge(admin, args) -> int:
     return 0
 
 
-def _leave(admin, args) -> int:
-    from hermes_cli.config_store import ConfigStore
-    from hermes_cli.sizefmt import format_bytes
-
-    # Inside state.db's write transaction, after the look: a heat asks the provider under the same lock.
-    done = admin.leave_session_files(lambda: ConfigStore.active().set_key("persistence.provider", "sqlite"),
-                                     accept_set_aside=args.accept_set_aside)
-    for path in done["set_aside"]:
-        print(f"set aside in sessions/.trash: {path}")
-    if done["in_the_way"]:
-        print(f"✗ persistence.provider was not changed (it is {_provider_now()}): {len(done['in_the_way'])} thing(s) "
-              "are in the way.")
-        for line in done["in_the_way"]:
-            print(f"  {line}")
-        return 1
-    held = admin.kept_session_files()
-    print("✓ persistence.provider is sqlite: no session is in a file of its own, and backup, import, snapshot and "
-          f"restore run on this profile again. {held['files']} file(s), {format_bytes(held['bytes'])}, stay set aside "
-          "in sessions/.trash; `hermes sessions purge` deletes those whose messages state.db holds.")
-    return 0
-
-
 _ACTIONS = {"prepare": _prepare, "heat": _heat, "fold": _fold, "release": _release, "status": _status,
-            "purge": _purge, "leave": _leave}
+            "purge": _purge}
 
 
 def cmd_session_files(args) -> int:
+    from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
     from persistence import PersistenceError
     from persistence.core.admin import AdminUnsupported
     from persistence_assembly import open_profile_repair, persistence_provider, profile_scope
+    from hermes_constants import get_hermes_home
 
     scope = profile_scope()
     if args.sessions_action not in _ANY_PROVIDER and (provider := persistence_provider(scope)) != PROVIDER:
         print(f"✗ `hermes sessions {args.sessions_action}` needs `persistence.provider: {PROVIDER}` in this profile's "
               f"config.yaml (it is {provider}).")
         return 1
-    admin = open_profile_repair(scope, read_only=False)
-    if isinstance(admin, AdminUnsupported):
-        print(f"✗ This profile's store ({admin.backend_kind}) has no session files.")
-        return 1
-    from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
-    from hermes_constants import get_hermes_home
-
     home = get_hermes_home()
     reserved = args.sessions_action in _RESERVED and not getattr(args, "dry_run", False)
     try:
+        admin = open_profile_repair(scope, read_only=False)  # refused (``lab``) on the provider outside a lab home
+        if isinstance(admin, AdminUnsupported):
+            print(f"✗ This profile's store ({admin.backend_kind}) has no session files.")
+            return 1
         with exclusive_maintenance([home.absolute(), home.resolve()]) if reserved else nullcontext():
             return _ACTIONS[args.sessions_action](admin, args)
     except OwnershipConflict as exc:

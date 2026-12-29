@@ -22,6 +22,7 @@ from persistence_assembly import open_persistence, open_profile_repair, profile_
 from tests.fixtures.storage_holder import api_binding_key, policy_key
 from tests.fixtures.storage_read import session_row, transcript_rows
 from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.persistence_sqlite.conftest import session_files_lab  # noqa: F401 -- autouse: two tests heat a session
 
 ROOT_KEY = "agent:main:telegram:dm:100"
 ACME_KEY = "agent:acme:telegram:dm:200"
@@ -708,7 +709,6 @@ def test_a_child_in_a_file_of_its_own_keeps_its_parent_in_the_source(homes, monk
         _session(root, "kid", "agent:acme:telegram:dm:240", profile="acme", parent="par")
     finally:
         root.close()
-    (homes["default"] / "config.yaml").write_text("persistence:\n  provider: sqlite-sessions\n", encoding="utf-8")  # a heat asks it
     door = open_profile_repair(profile_scope(home=homes["default"]), read_only=False)
     door.prepare_session_files()
     door.heat_session("kid")
@@ -746,7 +746,6 @@ def test_a_child_in_a_file_given_another_parent_during_the_copy_keeps_that_paren
         _session(root, "kid", "agent:acme:telegram:dm:par1", profile="acme", parent="par1")
     finally:
         root.close()
-    (homes["default"] / "config.yaml").write_text("persistence:\n  provider: sqlite-sessions\n", encoding="utf-8")  # a heat asks it
     door = open_profile_repair(profile_scope(home=homes["default"]), read_only=False)
     door.prepare_session_files()
     door.heat_session("kid")

@@ -1497,7 +1497,7 @@ _PRE_DB_HANDLERS = {
     "adopt": _cmd_adopt,  # native resumes on the owner; reads its own store read-only
     # a session's own file: each opens the profile-repair door itself
     "prepare": _cmd_session_files, "heat": _cmd_session_files, "fold": _cmd_session_files, "release": _cmd_session_files,
-    "status": _cmd_session_files, "purge": _cmd_session_files, "leave": _cmd_session_files,
+    "status": _cmd_session_files, "purge": _cmd_session_files,
 }
 _OBSERVATIONAL_DB_ACTIONS = frozenset({"list", "stats", "pinned"})
 _DB_HANDLERS = {

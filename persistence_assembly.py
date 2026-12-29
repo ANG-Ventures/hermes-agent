@@ -25,7 +25,8 @@ from types import ModuleType
 from typing import Any, Callable, Iterator, Mapping, Optional
 
 from persistence import ProfileScope, StorageHealth
-from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
+from persistence.core.admin import (
+    PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin, require_session_files_lab)
 from persistence.core.backend import PersistenceStore
 from persistence.core.context import _canonical_dir
 
@@ -40,7 +41,6 @@ __all__ = [
     "open_profile_repair",
     "open_store_admin",
     "persistence_provider",
-    "persistence_provider_now",
     "production_state_roots",
     "profile_scope",
     "session_file_settings",
@@ -253,21 +253,6 @@ def persistence_provider(scope: ProfileScope) -> str:
     return _provider_for_home(scope.profile_dir)
 
 
-def persistence_provider_now(home: Path) -> str:
-    """The ``persistence.provider`` that ``home/config.yaml`` itself names at this moment, parsed again whenever
-    the file changed and nothing else read or written; ``sqlite`` when the file, the key or a readable mapping is
-    absent. For what is decided on the file alone: a heat, under the store's write lock; ``hermes sessions
-    leave``, which writes the key there; and the commands that refuse on ``sqlite-sessions``
-    (``hermes_cli.session_file_gate``), which must not load the process's config to ask."""
-    from utils import load_yaml_file_readonly
-
-    try:
-        section = load_yaml_file_readonly(Path(home) / "config.yaml").get("persistence")
-    except Exception:  # health: allow BLE001 -- absent, unreadable or not a mapping: no provider is named
-        return "sqlite"
-    return str(isinstance(section, dict) and section.get("provider") or "sqlite")
-
-
 def _provider_for_home(home: Path) -> str:
     """The configured ``persistence.provider`` for ``home``. An absent section or file means ``sqlite``."""
     section = _persistence_section(home)
@@ -291,7 +276,9 @@ def _provider_for_home(home: Path) -> str:
 def _assemble(provider: str, stores: Mapping[str, Path], *, read_only: bool = False,
               read_patience_s: Optional[float] = None, check_drift: bool = False,
               record_init_error: bool = True) -> Any:
-    """The one provider branch."""
+    """The one provider branch. ``sqlite-sessions`` is refused outside a lab home (``SessionFileRefused``, ``lab``)."""
+    if provider == "sqlite-sessions":
+        require_session_files_lab()
     if provider in _SQLITE_PROVIDERS:
         from persistence.sqlite import SQLiteBackend
 
@@ -448,12 +435,8 @@ def open_store_admin(target: ProfileScope | Path, *, read_only: bool = True,
 def open_profile_repair(scope: ProfileScope, *, read_only: bool) -> ProfileRepairAdmin | AdminUnsupported:
     """The crossed-profile repair handle bound to ``scope``'s store; ``AdminUnsupported`` when the configured backend
     has no physical admin capability."""
-    admin = _admin_door(_provider_for_home(scope.profile_dir), {scope.hermes_home_key: _state_db(scope)}, read_only,
-                        lambda backend: backend.open_profile_repair(scope, read_only=read_only))
-    if not isinstance(admin, AdminUnsupported):
-        # A heat asks this under the store's write lock: no session goes to a file on a profile that left the provider.
-        admin.session_provider = lambda: persistence_provider_now(scope.profile_dir)
-    return admin
+    return _admin_door(_provider_for_home(scope.profile_dir), {scope.hermes_home_key: _state_db(scope)}, read_only,
+                       lambda backend: backend.open_profile_repair(scope, read_only=read_only))
 
 
 def store_home_key(store: Any) -> Optional[str]:

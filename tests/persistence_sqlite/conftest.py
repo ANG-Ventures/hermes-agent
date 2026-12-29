@@ -4,6 +4,7 @@ the contract suites' two scopes, and a registry left empty after every test."""
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Iterator
 
 import pytest
 
@@ -22,6 +23,17 @@ def scope_a() -> ProfileScope:
 @pytest.fixture
 def scope_b() -> ProfileScope:
     return profile_scope("profile-b")
+
+
+@pytest.fixture(autouse=True)
+def session_files_lab() -> Iterator[None]:
+    """A test home is a lab home: ``sqlite-sessions`` and a heat are refused anywhere else
+    (``persistence.core.admin.require_session_files_lab``). A test module outside this folder that makes a session
+    file imports this fixture; the refusal's own test takes the variable away. On a MonkeyPatch of its own, so a
+    test's ``monkeypatch.undo()`` does not lift it."""
+    with pytest.MonkeyPatch.context() as own:
+        own.setenv("HERMES_SESSION_FILES_LAB", "1")
+        yield
 
 
 def store_for(scope: ProfileScope) -> Path:

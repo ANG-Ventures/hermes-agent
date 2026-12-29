@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator, Sequence
+from unittest import mock
 
 from persistence import ProfileScope
 
@@ -37,6 +38,9 @@ def _open_sqlite_backend(scopes: Sequence[ProfileScope], provider: str = "sqlite
 
     root = Path(tempfile.mkdtemp(prefix="sqlite-backend-", dir=get_hermes_home()))
     stores = {}
+    # A contract home is a lab home: ``sqlite-sessions`` is refused anywhere else (``require_session_files_lab``).
+    lab = mock.patch.dict(os.environ, {"HERMES_SESSION_FILES_LAB": "1"})
+    lab.start()
     for scope in scopes:
         home = root / "profiles" / scope.name
         home.mkdir(parents=True, exist_ok=True)
@@ -56,6 +60,7 @@ def _open_sqlite_backend(scopes: Sequence[ProfileScope], provider: str = "sqlite
     finally:
         backend.close()
         _registry.close_all()
+        lab.stop()
         if previous is None:
             os.environ.pop("HERMES_HOME", None)
         else:

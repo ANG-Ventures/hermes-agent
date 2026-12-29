@@ -886,6 +886,24 @@ def test_what_no_sweep_deletes_is_counted_and_said_in_the_maintenance_pass(at, c
     assert held["kept"] == 0 and held["files"] == 1 and held["bytes"] > 0
 
 
+def test_the_count_reads_nothing_of_a_home_that_was_never_prepared(monkeypatch):
+    """Every home on the default provider: the maintenance pass asks for the count each day, and with no
+    ``sessions/.trash`` it answers without a read of ``state.db`` or a look through ``sessions/``."""
+    from tests.persistence_sqlite.conftest import profile_home
+
+    scope = persistence_assembly.profile_scope(home=profile_home("never-prepared"))
+    with persistence_assembly.open_persistence(scope) as store:
+        seed_session(store, "one", "telegram")
+    door = persistence_assembly.open_profile_repair(scope, read_only=False)
+
+    def read(*args, **kwargs):
+        raise AssertionError("an unprepared home was read")
+
+    monkeypatch.setattr(door, "_reader", read)
+    monkeypatch.setattr(session_move, "_staging", read)
+    assert door.kept_session_files() == dict.fromkeys(session_move.KEPT_KEYS, 0)
+
+
 def test_what_is_set_aside_is_never_removed_and_is_warned_of_once_it_passes_the_size(at, caplog, monkeypatch):
     """Reader N11: nothing bounds the set-aside files or the staging files of killed heats. Nothing is removed
     for them: they are counted, and warned of past a size."""
