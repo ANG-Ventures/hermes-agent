@@ -857,6 +857,8 @@ class GatewayTurnProgressMixin:
 
     async def _edit_progress_message(self, st, message_id: str, content: str):
         ctx = self._ctx
+        if ctx.status_thread_closed():
+            return SendResult(success=False, error="thread archived")
         kwargs = {"chat_id": ctx.source.chat_id, "message_id": message_id, "content": content}
         if getattr(st.adapter, "REQUIRES_EDIT_FINALIZE", False):
             kwargs["finalize"] = True

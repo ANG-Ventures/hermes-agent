@@ -139,3 +139,44 @@ def test_the_two_status_workers_share_the_archived_thread(monkeypatch, first):
     asyncio.run(turn())
     assert len(adapter.edits) == 1
     assert len(adapter.sent) == (0 if first == "progress" else 1)
+
+
+@pytest.mark.parametrize("worker", ["progress", "heartbeat"])
+def test_a_status_line_already_posted_is_not_edited_once_the_thread_is_known_archived(monkeypatch, worker):
+    """The other worker's edit was refused: this one makes no request for its own line, which a reopened thread takes."""
+    from tests.gateway.test_wake_progress_header import _bare_runner
+
+    adapter, agent = ProgressCaptureAdapter(Platform.DISCORD), _long_call_agent(5)
+    tr, st, _ = _turn(monkeypatch, _Registry(adapter), agent)
+    ctx = tr._ctx
+    ctx.session_key = "sess"
+    monkeypatch.setenv("HERMES_AGENT_NOTIFY_INTERVAL", "0.01")
+    runner = _bare_runner()
+    runner._delivery_adapter_for = lambda _source: adapter
+    runner._agent_activity_summary = staticmethod(lambda _agent: {})
+    runner._running_agents["sess"] = agent
+    disp = MagicMock()
+    disp._display_surface_mode.return_value = "on"
+    disp._generic_status_phrase.return_value = "working"
+    refused = SendResult(success=False, error=ARCHIVED, raw_response={"thread_archived": True})
+
+    async def turn():
+        if worker == "progress":
+            assert st.progress_msg_id
+            ctx.status_thread_closed(refused)
+            tr._progress_absorb(st, "one")
+            await tr._progress_send_or_edit(st, "one")
+            return
+        send = adapter.send
+
+        async def send_then_archive(*args, **kwargs):
+            result = await send(*args, **kwargs)
+            ctx.status_thread_closed(refused)
+            return result
+
+        adapter.send = send_then_archive
+        await asyncio.wait_for(runner._run_agent_notify_long_running(disp, ctx, [None]), 2)
+
+    asyncio.run(turn())
+    assert adapter.edits == []
+    assert len(adapter.sent) == (0 if worker == "progress" else 1)
