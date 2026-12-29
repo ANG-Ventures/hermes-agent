@@ -1,6 +1,7 @@
 """The keyed forget, restore and delete tools say what the store said and what can be done next, and no state that it did not name."""
 import json
 import time
+import urllib.error
 import uuid
 
 import pytest
@@ -87,6 +88,18 @@ def test_a_restore_switched_off_halfway_keeps_the_earlier_success(curated, monke
     assert out["restored"] == 1 and hs.live("old-0") and not hs.live("old-1")
     assert [(r["outcome"], r.get("error")) for r in out["results"]] == [("restored", None), ("restore_off", OFF), ("restore_off", OFF)]
     assert "nothing was restored" not in out["error"] and "2 of 3" in out["error"] and "switched off" in out["error"]
+
+
+@pytest.mark.parametrize("hidden,restored", [(["old-0", "old-1"], 1), (["old-0"], 0)])
+def test_a_restore_switched_on_halfway_is_not_said_to_be_off_now(curated, monkeypatch, hidden, restored):
+    p, hs, _ = curated
+    assert _call(p, FORGET, memory_ids=hidden)["forgotten"] == len(hidden)
+    handle = hs.handle
+    monkeypatch.setattr(hs, "handle", lambda m, path, b, q: (404, {"detail": "Not Found"})
+                        if path == RETIRE and b["document_id"] == "old-0" else handle(m, path, b, q))
+    out = _call(p, FORGET, restore=True, memory_ids=["old-0", "old-1"])
+    assert out["restored"] == restored and out["results"][0]["outcome"] == "restore_off" and "error" not in out["results"][1]
+    assert "1 of 2" in out["error"] and "was switched off" in out["error"] and "is switched off" not in out["error"]
 
 
 # ---- 3. what a forget gives, a restore takes
@@ -213,6 +226,32 @@ def test_a_recheck_leaves_the_time_that_the_change_needs(agent, clock, monkeypat
     monkeypatch.setattr(agent._get_client(), "_request", send)
     assert _call(agent, DELETE, memory_id="turn") == {"error": WRITING}
     assert limits == pytest.approx([30, 18, 18, 18]) and agent._consecutive_failures == 0
+
+
+def _socket_timeout():
+    error = RuntimeError("Hindsight POST failed: timed out")   # as _request_once words a URLError
+    error.__cause__ = urllib.error.URLError(TimeoutError("timed out"))
+    return error
+
+
+@pytest.mark.parametrize("answer,outage", [({"queued": "0"}, True), (RuntimeError("returned invalid JSON"), True),
+                                           (ConnectionResetError(), True), (TimeoutError(), False), (_socket_timeout(), False)])
+def test_only_a_timeout_of_a_recheck_is_no_outage(agent, clock, monkeypatch, answer, outage):
+    """All of them are seen after the last moment for a recheck."""
+    asked = []
+
+    def send(method, path, *, body, deadline, **kw):
+        asked.append(body["action"])
+        if len(asked) == 1:
+            return {**atomic_delete_tests.Store().snapshot, "queued": 1}
+        clock(deadline - atomic_delete_tests.atomic_delete.time.monotonic() + .01)
+        if isinstance(answer, Exception):
+            raise answer
+        return {**atomic_delete_tests.Store().snapshot, **answer}
+
+    monkeypatch.setattr(agent._get_client(), "_request", send)
+    assert _call(agent, DELETE, memory_id="turn")["error"] == ("not applied: store inspection failed" if outage else WRITING)
+    assert asked == ["inspect"] * 2 and agent._consecutive_failures == int(outage)
 
 
 @pytest.mark.parametrize("state", ["failed", "cancelled"])
@@ -396,6 +435,19 @@ def test_a_409_whose_reason_is_no_text_is_a_plain_refusal(agent, store, answer):
     assert _call(agent, DELETE, memory_id="turn")["error"] == "not applied: store refused the request (HTTP 409)"
 
 
+@pytest.mark.parametrize("answer", [[], {}, ["changed"], 7, None])
+def test_the_legacy_delete_takes_a_409_whose_reason_is_no_text_as_not_applied(make, stores, monkeypatch, answer):
+    _, hs, _ = stores
+    hs.retain({"document_id": "turn", "content": "keep me"})
+    p = make("hindsight", hindsight_curate=True)
+    monkeypatch.setattr(hindsight_backend, "_DELETE_WAIT_S", 0)
+    handle = hs.handle
+    monkeypatch.setattr(hs, "handle", lambda m, path, b, q: (409, {"detail": "not applied", "reason": answer})
+                        if path == "/ext/fleet/memory-delete" else handle(m, path, b, q))
+    out = _call(p, DELETE, memory_id="turn")
+    assert "not applied, retry: this memory is still being written" in str(out) and hs.live("turn") == ["keep me"]
+
+
 @pytest.mark.parametrize("tool,args,path", [(DELETE, {"filter": "of old"}, SELECT), (FORGET, {"filter": "of old"}, SELECT),
                                             (DELETE, {"memory_id": "new", "delete_linked": True}, LINKED)])
 @pytest.mark.parametrize("refusal,said", [(FROZEN, "the store is read-only now"), ((401, {}), "refused this profile's access (HTTP 401)"),
@@ -410,11 +462,12 @@ def test_a_refused_lookup_says_what_a_refused_change_says(batch, monkeypatch, to
     assert not writes(hs) and p._consecutive_failures == 0
 
 
+@pytest.mark.parametrize("said", ["not answered: X", "not applied: database unavailable"])
 @pytest.mark.parametrize("path,args", [(SELECT, {"filter": "of old"}), (LINKED, {"memory_id": "new", "delete_linked": True})])
-def test_a_lookup_that_failed_for_another_reason_still_counts_as_an_outage(batch, monkeypatch, path, args):
+def test_a_lookup_that_failed_for_another_reason_still_counts_as_an_outage(batch, monkeypatch, path, args, said):
     p, hs, _ = batch
     handle = hs.handle
-    monkeypatch.setattr(hs, "handle", lambda m, at, b, q: (503, {"detail": "not answered: X"}) if at == path else handle(m, at, b, q))
+    monkeypatch.setattr(hs, "handle", lambda m, at, b, q: (503, {"detail": said}) if at == path else handle(m, at, b, q))
     assert _call(p, DELETE, **args)["error"] == "not applied: cannot read or confirm the target set" and p._consecutive_failures == 1
 
 

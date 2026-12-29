@@ -249,7 +249,8 @@ class HindsightClient(_DirectRestMem0Client):
                 return {"enabled": False}  # previous server, before the profile route
             if e.code == 404 and missing_ok and self._object_missing(e):
                 return None
-            if e.code == 409 and (why := {"live": KeptLive, "changed": Changed}.get(self._answer(e).get("reason"))):
+            reason = self._answer(e).get("reason") if e.code == 409 else None
+            if isinstance(reason, str) and (why := {"live": KeptLive, "changed": Changed}.get(reason)):
                 raise why(str(self._answer(e).get("saves") or ""), doc) from None
             if e.code == 409 and busy_ok:   # /ext/fleet/memory-delete: a worker is writing it, nothing was changed
                 return False
