@@ -62,8 +62,17 @@ def recorded_provider(agent: Any, route: Optional[dict] = None) -> str:
 def turn_route(agent: Any, turn_calls: list[dict[str, Any]]) -> dict[str, str]:
     """The route a turn is recorded under: the dispatch snapshot of its last accepted call, never the live
     route, which a later failed fallback (or a voice turn's end) has already put back on the primary. A
-    turn with no accepted call has only the live route to name (Prism 3931f89e7f03)."""
-    return next((call["route"] for call in reversed(turn_calls) if call.get("route")), None) or live_route(agent)
+    turn with no accepted call has only the live route to name (Prism 3931f89e7f03). A one-shot continuation
+    names no effort (``sent_route``): the call before it does, most often the reply cut at the length limit
+    that it continues, which is billed but not accepted (Prism 4f25acc823a6)."""
+    calls = list(turn_calls)
+    while calls and not calls[-1].get("route"):
+        calls.pop()
+    if not calls:
+        return live_route(agent)
+    efforts = ((call.get("route") or call).get("reasoning_effort") for call in reversed(calls))
+    effort = next((sent for sent in efforts if sent is not None), None)
+    return {**calls[-1]["route"], **({} if effort is None else {"reasoning_effort": effort})}
 
 
 def live_reasoning_effort(agent: Any) -> Optional[str]:
@@ -132,26 +141,23 @@ def request_reasoning_effort(request: Any) -> str:
     return ""
 
 
-def built_request(agent: Any, request: Any) -> tuple[Any, Any, str]:
+def built_request(agent: Any, request: Any) -> tuple[Any, Any, Optional[str]]:
     """What the agent itself put in ``request``, before any middleware: (live model, request model, one-shot
     effort). The last is the effort the continuation that turns thinking off for one call went out with
-    (``low`` where the model takes no off), "" on every other request."""
-    one_shot = request_reasoning_effort(request) if getattr(agent, "_wire_one_shot_off", False) is True else ""
+    (``low`` where the model takes no off, "" where the request names none), None on every other request, and on
+    a route that refused an off or a level, where the continuation goes out as an ordinary call."""
+    refused = getattr(agent, "_reasoning_disable_rejected", False) or getattr(agent, "_reasoning_effort_rejected", False)
+    one_shot = None
+    if getattr(agent, "_wire_one_shot_off", False) is True and not refused:
+        one_shot = request_reasoning_effort(request)
     return agent.model, request.get("model") if isinstance(request, dict) else None, one_shot
 
 
-def _sent_reasoning_effort(agent: Any, request: Any, one_shot: str) -> str:
-    """The effort ``request`` carries, else the live one. Middleware can change either without the other
-    (Prism af81170661e2). A one-shot off still as the agent built it does not name the turn: the live one does."""
-    sent = request_reasoning_effort(request)
-    if sent == one_shot:
-        sent = ""
-    return sent or live_reasoning_effort(agent) or ""
-
-
-def sent_route(agent: Any, request: Any, built: tuple[Any, Any, str]) -> dict[str, str]:
-    """The live route with the model and the effort ``request`` carries. ``built`` is ``built_request``: the
-    wire form of the live model keeps the slot; a model middleware put in has none."""
+def sent_route(agent: Any, request: Any, built: tuple[Any, Any, Optional[str]]) -> dict[str, str]:
+    """The live route with the model and the effort ``request`` carries, else the live effort: middleware can
+    change either without the other (Prism af81170661e2). ``built`` is ``built_request``: the wire form of the
+    live model keeps the slot; a model middleware put in has none. A one-shot off still as the agent built it
+    leaves ``reasoning_effort`` out, for ``turn_route`` to take from the call before."""
     route = live_route(agent)
     sent = request.get("model") if isinstance(request, dict) else None
     if isinstance(sent, str) and sent:
@@ -159,7 +165,9 @@ def sent_route(agent: Any, request: Any, built: tuple[Any, Any, str]) -> dict[st
             route["model_slot"] = ""
         route["model"] = sent
     try:
-        route["reasoning_effort"] = _sent_reasoning_effort(agent, request, built[2])
+        effort = request_reasoning_effort(request)
+        if effort != built[2]:
+            route["reasoning_effort"] = effort or live_reasoning_effort(agent) or ""
     except Exception:  # health: allow BLE001 -- a label for the ledger never stops a request
         logger.debug("reasoning effort of the dispatched route not read", exc_info=True)
     return route

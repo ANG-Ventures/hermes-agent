@@ -615,7 +615,7 @@ def test_a_configured_off_sent_on_a_reroute_is_recorded_as_off(home, monkeypatch
     assert call.kwargs["reasoning_effort"] == _turn_effort(home) == "none"
 
 
-@pytest.mark.parametrize("put, want", [({}, "high"), ({"output_config": {"effort": "max"}}, "max")])
+@pytest.mark.parametrize("put, want", [({}, None), ({"output_config": {"effort": "max"}}, "max")])
 def test_a_one_shot_off_sent_as_low_does_not_name_the_turns_effort(put, want):
     """Prism d28f0456a254: Opus 5.6 takes no off, so the one-shot continuation goes out at ``low``."""
     from agent.anthropic_adapter import build_anthropic_kwargs
@@ -631,7 +631,7 @@ def test_a_one_shot_off_sent_as_low_does_not_name_the_turns_effort(put, want):
 
     request = _build()
     assert request["output_config"]["effort"] == "low"
-    assert sent_route(agent, {**request, **put}, built_request(agent, request))["reasoning_effort"] == want
+    assert sent_route(agent, {**request, **put}, built_request(agent, request)).get("reasoning_effort") == want
     agent.reasoning_config = {"enabled": True, "effort": "low"}
     request = _build()  # the next request is an ordinary one: its ``low`` is the turn's, whatever the agent is set to now
     agent.reasoning_config = {"enabled": True, "effort": "high"}
@@ -654,6 +654,57 @@ def test_a_one_shot_answer_without_thinking_does_not_name_the_turns_effort(home)
     agent.run_conversation("hello")
     assert sent == [EFFORT["spark-ds41f"], "none"]
     assert _turn_effort(home) == EFFORT["spark-ds41f"]
+
+
+def _reasoning_only():
+    """A reply cut at the length limit with nothing visible: the loop arms the one-shot continuation."""
+    reply = _response()
+    reply.choices[0].message = SimpleNamespace(content="", tool_calls=None, reasoning_content="hm " * 50)
+    reply.choices[0].finish_reason = "length"
+    return reply
+
+
+@pytest.mark.parametrize("levels, start, then, sent, want", [
+    (["low", "medium"], "xhigh", "xhigh", ["medium", "none"], "medium"),  # the route clamps the level
+    (None, "low", "high", ["low", "none"], "low"),  # /reasoning changed between the two calls
+    # The route refuses an off, so the continuation goes out as an ordinary call and names the turn.
+    ("mandatory", "low", "high", ["low", "high"], "high"),
+])
+def test_a_turn_that_ends_on_the_one_shot_keeps_the_effort_of_the_call_before(home, levels, start, then, sent, want):
+    """Prism 4f25acc823a6: the row took the live effort, which no call of the turn was sent at."""
+    entry = {**SPARK["spark-ds41f"], **({"reasoning_efforts": levels} if isinstance(levels, list) else {})}
+    _configure(home, {"spark-ds41f": entry})
+    agent = _agent("spark-ds41f")
+    agent.reasoning_config = {"enabled": True, "effort": start}
+    agent._reasoning_disable_rejected = levels == "mandatory"
+    seen = []
+
+    def _create(*_a, **request):
+        seen.append(request["reasoning_effort"])
+        agent.reasoning_config = {"enabled": True, "effort": then}
+        return _reasoning_only() if len(seen) == 1 else _response()
+
+    agent.client.chat.completions.create.side_effect = _create
+    agent.run_conversation("hello")
+    assert seen == sent
+    assert _turn_effort(home) == want
+
+
+def test_a_one_shot_whose_request_names_no_effort_does_not_name_the_turn():
+    """A wire whose effort is not read (Gemini, Bedrock) is still a one-shot; with no call before it, the
+    live effort is all there is."""
+    from agent.dispatch_route import built_request, sent_route, turn_route
+    from agent.turn_finalizer import turn_reasoning_effort
+
+    agent = SimpleNamespace(provider="gemini", model="m", base_url="", api_mode="chat_completions",
+                            reasoning_config={"enabled": True, "effort": "high"}, _wire_one_shot_off=True)
+    one_shot = {"route": sent_route(agent, {}, built_request(agent, {}))}
+    before = {"route": {**one_shot["route"], "provider": "before", "reasoning_effort": "low"}}
+    cut = {"accepted": False, "reasoning_effort": "medium"}
+    for calls, want in (([before, one_shot], "low"), ([before, one_shot, one_shot], "low"), ([one_shot], "high"),
+                        ([before, cut, one_shot], "medium"), ([before, one_shot, cut], "low")):
+        route = turn_route(agent, calls)
+        assert (route["provider"], turn_reasoning_effort(agent, calls, route)) == ("gemini", want)
 
 
 @pytest.mark.parametrize("request_, want", [
