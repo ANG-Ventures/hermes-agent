@@ -169,3 +169,36 @@ def test_deploy_rollback_before_last_merge(board):
     tick(c, live=False)
     assert kb.get_task(c, tid).status == 'blocked'
     assert tick(c, live=True)[0].action == 'unblocked'
+
+@pytest.mark.parametrize('sibling', [{'state': 'OPEN'}, None])
+def test_edit_to_settled_merge(board, sibling):
+    c, _ = board
+    first = 'unblock_when: pr_merged:o/r#1'
+    tid = kb.create_task(c, title='edit', body=first + '\nunblock_when: pr_merged:o/r#2')
+    assert kb.block_task(c, tid, kind='needs_input', reason='pending')
+    tick(c, lambda r, n: merged(r, n) if n == 1 else sibling)
+    assert [w.target for w in waits.open_waits(c, tid)] == ['o/r#2']
+    assert kb.edit_task(c, tid, body=first)
+    tick(c)
+    assert kb.get_task(c, tid).status == 'ready'
+    assert not waits.open_waits(c, tid)
+
+
+@pytest.mark.parametrize('suffix', ['Apollo owns the unblock. Do not auto-unblock.', 'Wait for deploy.'])
+def test_first_tick_before_w1_repair(board, suffix):
+    c, _ = board
+    tid = block(c, 'unblock_when: pr_merged:o/r#1\n' + suffix)
+    # W1 wrote an automatic merge even for operator and deployment holds.
+    c.execute("UPDATE task_waits SET kind='pr_merged', release_by='auto', opened_by=NULL WHERE task_id=?", (tid,))
+    tick(c)
+    assert kb.get_task(c, tid).status == 'blocked'
+    waits.reconcile(c)
+    tick(c)
+    assert kb.get_task(c, tid).status == 'blocked'
+
+
+def test_deploy_in_repo_name(board):
+    c, _ = board
+    tid = block(c, 'unblock_when: pr_merged:actions/deploy-pages#1')
+    assert tick(c)[0].action == 'unblocked'
+    assert kb.get_task(c, tid).status == 'ready'

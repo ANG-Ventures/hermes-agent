@@ -88,7 +88,7 @@ def parse_spec(spec: str) -> tuple[str, Optional[str]]:
 def open_wait(conn: sqlite3.Connection, task_id: str, *, scope: str, kind: str, target: Optional[str] = None,
               on_actor: Optional[str] = None, release_by: str = "auto", due_at: Optional[int] = None,
               resume_status: Optional[str] = None, reason: Optional[str] = None, source: str = "declared",
-              event_id: Optional[int] = None, run_id: Optional[int] = None) -> int:
+              event_id: Optional[int] = None, run_id: Optional[int] = None, opened_by: Optional[str] = None) -> int:
     target = _target(kind, target)
     if scope not in SCOPES or release_by not in RELEASE_BY:
         raise WaitRefused(f"unknown scope {scope!r} or release_by {release_by!r}")
@@ -98,11 +98,11 @@ def open_wait(conn: sqlite3.Connection, task_id: str, *, scope: str, kind: str, 
         raise WaitRefused("wait kind 'time' needs due_at")
     cur = conn.execute(
         "INSERT INTO task_waits (task_id, scope, kind, target, on_actor, release_by, due_at, resume_status, reason, "
-        "source, opened_event_id, opened_run_id, opened_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+        "source, opened_event_id, opened_run_id, opened_by, opened_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
         "WHERE NOT EXISTS (SELECT 1 FROM task_waits WHERE task_id=? AND state='open' AND scope=? "
         "AND kind=? AND target IS ? AND due_at IS ? AND on_actor IS ?)",
         (task_id, scope, kind, target, on_actor, release_by, due_at, resume_status, reason, source, event_id, run_id,
-         int(time.time()), task_id, scope, kind, target, due_at, on_actor))
+         opened_by, int(time.time()), task_id, scope, kind, target, due_at, on_actor))
     if cur.rowcount:
         return cur.lastrowid
     return conn.execute("SELECT id FROM task_waits WHERE task_id=? AND state='open' AND scope=? "
@@ -200,6 +200,7 @@ def _specs(kind, data, body, at):
 def _text_specs(at, reason, body=None):
     from hermes_cli.kanban_pr_gate import _deploy_checks, _gate_ref_text, PrRef
 
+    prose = _PR_RE.sub(' ', reason or '')
     for text in (reason, body):
         matches = []
         for line in (text or '').splitlines():
@@ -209,7 +210,7 @@ def _text_specs(at, reason, body=None):
             ref = _gate_ref_text(line)
             if ref and _PR_RE.fullmatch(ref):
                 repo, number = ref.rsplit('#', 1)
-                checks = _deploy_checks([PrRef(repo.lower(), int(number))], reason=reason, body=body)
+                checks = _deploy_checks([PrRef(repo.lower(), int(number))], reason=prose, body=body)
                 matches.append(('pr_deployed:' if checks else 'pr_merged:') + ref)
             else:
                 declared = _LINE.findall(line)
@@ -234,12 +235,22 @@ def _operator_hold(name, data):
     return name in _OPERATOR or (name in ('pr_merged', 'pr_deployed') and owner_holds_unblock(data.get('reason')))
 
 
+# W1 projected merge waits without operator/deploy constraints. Only trust
+# projected rows opened by the corrected writer, never parse prose at gate time.
+_PR_WRITER = 'pr_wait_projection'
+
+
+def _legacy_pr(name, source, opener):
+    return name in ('pr_merged', 'pr_deployed') and source in ('event', 'backfill') and opener != _PR_WRITER
+
+
 def _open(conn, task_id, specs, data, event_id, run_id, source):
     for name, target, due in specs:
         open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
                   reason=data.get('reason'), resume_status=data.get('source_status'),
                   release_by='operator' if _operator_hold(name, data) else 'auto',
-                  source=source, event_id=event_id, run_id=run_id)
+                  source=source, event_id=event_id, run_id=run_id,
+                  opened_by=_PR_WRITER if name in ('pr_merged', 'pr_deployed') else None)
 
 
 def _project(conn, fn, *args):
@@ -345,22 +356,30 @@ def _repair(conn, task_id, status, body, waits, *, apply):
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []
     missing = set(specs)
-    for wid, name, origin, opened, state, target, due, writer, closer, release_by in waits:
+    settled = set()
+    for wid, name, origin, opened, state, target, due, writer, closer, release_by, opener in waits:
         stale = origin != eid if origin is not None else audit and opened < audit[0]
         if state != 'open':
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
             if closer != 'wait_reconcile' and not stale and (origin is not None or (eid is None and audit)):
                 missing.discard((name, target, due))
+                if closer == 'pr_gate' and state == 'satisfied':
+                    settled.add((name, target, due))
         elif stale or ((name == 'unknown' or (eid and writer in ('event', 'backfill')))
                        and (name, target, due) not in specs):
             replace.append(wid)
-        elif release_by == 'auto' and origin is not None and _operator_hold(name, data):
-            # Upgrade automatic rows projected before owner reservations were recorded.
+        elif release_by == 'auto' and origin is not None and (
+                _legacy_pr(name, writer, opener) or _operator_hold(name, data)):
+            # Replace W1 projections even when the predicate itself is unchanged.
             replace.append(wid)
         elif not known:
             missing.clear()
         else:
             missing.discard((name, target, due))
+    # An edit can leave only previously settled merges. Give the ordinary
+    # gate one retained predicate to recheck and perform the actual unblock.
+    if replace and set(specs) <= settled:
+        missing.add(specs[0])
     if apply:
         if replace:
             # An edited body can later restore the same predicate. This isn't a manual close.
@@ -384,7 +403,8 @@ def reconcile(conn, candidates=None, *, apply=True):
     # Only open waits are indexed. Group history once rather than scan it for each card.
     by_card = {}
     for tid, *wait in conn.execute(
-            "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,w.closed_by,w.release_by "
+            "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,"
+            "w.closed_by,w.release_by,w.opened_by "
             "FROM task_waits w JOIN tasks t ON t.id=w.task_id "
             "WHERE w.scope='park' AND t.status IN ('blocked','scheduled')"
             " AND (?1 IS NULL OR w.task_id IN (SELECT value FROM json_each(?1)))", args):
@@ -425,6 +445,8 @@ def pr_cards(conn, contexts=None):
             refs = {}
             for row in rows:
                 if row.scope == 'park' and row.release_by == 'auto' and row.kind in ('pr_merged', 'pr_deployed'):
+                    if _legacy_pr(row.kind, row.source, row.opened_by):
+                        continue  # periodic reconciliation upgrades W1 rows
                     repo, number = _target(row.kind, row.target).rsplit('#', 1)
                     refs[row.id] = gate.PrRef(repo, int(number))
             if not refs or kb._task_status(conn, tid) != 'blocked':
