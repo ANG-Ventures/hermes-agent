@@ -1167,7 +1167,8 @@ def main(argv: list | None = None) -> int:
                 try:
                     left[board] = earlier.seed(board, fake, home, Path(tmp).resolve(), verb, at_home)
                     if gone := left[board]["not_made"]:   # what follows would rehearse against less than Linear holds
-                        raise earlier.NotRepeated(f"{len(gone)} record(s) of the earlier enrolment could not be made: {_ids(gone)}")
+                        failed[board] = {"board": board, "syncs": [], "not_made": gone, "error":
+                                         f"{len(gone)} record(s) of the earlier enrolment could not be made: {_ids(gone)}"}
                 except earlier.NotRepeated as exc:
                     failed[board] = {"board": board, "syncs": [], "error": str(exc)}
                 # health: allow BLE001 -- the report names its type and place and fails; its message could quote a card
