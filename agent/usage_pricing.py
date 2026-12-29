@@ -3492,7 +3492,7 @@ def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     before the built-in snapshot tables; None (no view, no row, no input+output) falls back."""
     from hermes_cli.model_registry import registry_pricing
 
-    rates = registry_pricing(route.model, route.provider)
+    rates = registry_pricing(route.model, route.provider, route.base_url)
     if rates is None:
         return None
 

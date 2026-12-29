@@ -37,12 +37,38 @@ def test_served_name_takes_the_registry_rows_price(home, provider):
 
 @pytest.mark.parametrize("provider, model", [
     ("opencode-go", SERVED),                 # another vendor's lane bills its own tariff
-    ("custom", f"deepseek/{SERVED}"),        # an aggregator's id, not our served name
+    ("custom", f"deepseek/{SERVED}"),        # bare custom names no endpoint: an aggregator's id stays unpriced
     ("spark-ds41f", "deepseek-v4-flash"),    # not the served name
 ])
 def test_other_routes_and_names_do_not_take_it(home, provider, model):
     _registry(home)
     assert get_pricing_entry(model, provider=provider) is None
+
+
+@pytest.mark.parametrize("provider", ["spark-ds41f", "custom:spark-ds41f"])
+def test_a_prefixed_id_on_the_spark_route_is_the_served_model(home, provider):
+    """The route names the endpoint, so a vendor prefix is only a spelling, as on every named route."""
+    _registry(home)
+    entry = get_pricing_entry(f"deepseek/{SERVED}", provider=provider)
+    assert entry is not None and entry == get_pricing_entry(SERVED, provider=provider)
+
+
+def test_bare_custom_with_a_url_takes_it_only_on_the_spark_gate(home, monkeypatch):
+    _registry(home)
+    gate, other, unpriced = "http://gate.test:8010/v1", "http://127.0.0.1:8080/v1", "http://unpriced.test/v1"
+    (home / "config.yaml").write_text(json.dumps({"providers": {
+        "spark-ds41f": {"base_url": gate}, "other": {"base_url": other}}}), encoding="utf-8")
+    tariff = {SERVED: {"pricing": {"prompt": "0.000001", "completion": "0.000002"}}}
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata",
+                        lambda url, **_: tariff if url == other else {})
+
+    def rate(url):
+        entry = get_pricing_entry(SERVED, provider="custom", base_url=url)
+        return entry and float(entry.input_cost_per_million)
+
+    assert rate(gate) == rate(gate + "/") == rate(None) == RATES["input"]
+    assert rate(other) == 1.0  # the endpoint's own tariff
+    assert rate(unpriced) is None  # somebody else's endpoint: unknown, not our rate
 
 
 def test_reprice_heals_stored_turns(home):
