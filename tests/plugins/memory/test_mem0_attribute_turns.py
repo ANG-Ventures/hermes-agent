@@ -86,13 +86,13 @@ def test_names_that_push_a_turn_over_the_size_cap_do_not_drop_it(captured):
     assert rest.startswith(f"user: {words}\n\nassistant: ")
 
 
-@pytest.mark.parametrize("user, reply", [(15_957, "Noted."), (15_950, "Noted." * 50)])
+@pytest.mark.parametrize("user, reply", [(15_957, "OK."), (15_950, "Fine now."), (15_957, "Noted." * 50)])
 def test_names_that_would_erase_the_reply_stay_in_the_first_line(captured, user, reply):
     words = "x" * user + "\n\nUser correction during the turn: masks"
-    speakers = [{"names": ["Dana Example"], "text": "x" * user}, {"names": ["Lee, " * 4], "text": "masks"}]
+    speakers = [{"names": ["Dana Example"], "text": "x" * user}, {"names": ["Lee"], "text": "masks"}]
     text = captured("staffchat", DANA, user_text=words, reply=reply, turn_speakers=speakers)
-    assert text.startswith("Example staff chat, sender Dana Example and Lee,")
-    assert text.endswith(f"\n\nuser: {words}\n\nassistant: {reply[:16_000 - len(words)]}")
+    kept = reply[:16_000 - len(words)]
+    assert text == f"Example staff chat, sender Dana Example and Lee\n\nuser: {words}\n\nassistant: {kept}"
 
 
 def test_a_reply_too_long_either_way_does_not_cost_the_names(captured):
