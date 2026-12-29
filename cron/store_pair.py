@@ -417,11 +417,17 @@ def _set_aside(cj, db_file: Path, rollback: Path) -> bool:
     return True
 
 
-def _drop_unreadable_live(cj, db_file: Path) -> None:
-    """Drop the live staged entries nobody can read. After ``_set_aside``: a failed restore puts them back."""
-    if _rs.has_unreadable_pending(db_file):
-        with cj._runtime_txn() as conn:
-            _rs.drop_unreadable_pending(conn, db_file)
+def _settle_live(cj, db_file: Path, rollback: Path, *, recover: bool) -> bool:
+    """Bring the live rows up to date before a restore reads them. True when *rollback*, the copy of the live
+    database, holds staged entries nobody can read: those stay in the live one until the new jobs.json is in place."""
+    if not _rs.has_unreadable_pending(rollback):
+        if recover:
+            cj._recover_pending_now()
+        return False
+    with cj._runtime_txn() as conn:
+        _rs.warn_unreadable_pending(conn, db_file)
+        _rs.settle_around_unreadable(conn, cj._file_runtime_gen())
+    return True
 
 
 def _sound_source_db(db_src: Path) -> bool:
@@ -445,12 +451,16 @@ def _stage_restore(cj, live: Path, db_src: Path, rollback: Path, data):
     stage.mkdir()
     if not _copy_db(db_src, stage / DB_NAME):
         raise PairRefused(f"could not stage {db_src}")
-    with _rs.reading(live, settle=True, file_gen=cj._file_runtime_gen()) as conn:
+    with _rs.reading(live, settle=True, file_gen=cj._file_runtime_gen(), drop_unreadable=True) as conn:
         shown = _rs.restorable_rows(conn) if conn else {}
+    with _rs.reading(live) as conn:  # settled: only what nobody can read is left of it
+        unreadable = _rs.pending_entries_raw(conn, cj._file_runtime_gen()) if conn and rollback.exists() \
+            and _rs.has_unreadable_pending(rollback) else []
     gen = os.urandom(16).hex()
     try:
         with _rs.transaction(stage) as conn:
-            _rs.drop_unreadable_pending(conn, db_src)
+            _rs.warn_unreadable_pending(conn, db_src)
+            _rs.drop_unreadable_pending(conn)
             # A pending replacement in the backup must not clear a newer retirement.
             named = data.get("runtime_gen") if isinstance(data, dict) else None
             for pending in dict.fromkeys([*_rs.published_gens(conn), named if isinstance(named, str) else None]):
@@ -460,6 +470,7 @@ def _stage_restore(cj, live: Path, db_src: Path, rollback: Path, data):
                 if any(kept.values()):
                     _rs.put_retirement_rows(conn, kept)
                 _rs.stage_restored_rows(conn, gen, shown)
+                _rs.put_pending_raw(conn, unreadable)  # until the rename a load must still refuse the old store
             else:
                 raise PairRefused("lost cron lock staging restore")
     finally:
@@ -468,7 +479,7 @@ def _stage_restore(cj, live: Path, db_src: Path, rollback: Path, data):
 
 
 def _save_missing_history(cj, live: Path) -> None:
-    with _rs.reading(live, settle=True, file_gen=cj._file_runtime_gen()) as conn:
+    with _rs.reading(live, settle=True, file_gen=cj._file_runtime_gen(), drop_unreadable=True) as conn:
         records = _rs.read_records(conn, isolate=True) if conn else _rs.Records()
         rows = _rs._rows_of(conn) if conn else {}
     listed = cj._peek_jobs_unlocked()
@@ -484,14 +495,14 @@ def _save_missing_history(cj, live: Path) -> None:
         cj._adopt_file_runtime(missing, rows)
 
 
-def _restore_json(cj, jobs_file: Path, data) -> None:
+def _restore_json(cj, jobs_file: Path, data, settled: bool) -> None:
     gen = os.urandom(16).hex()
     doc = data if isinstance(data, dict) else {"jobs": data}
     raw = json.dumps(dict(doc, runtime_gen=gen), indent=2, ensure_ascii=False).encode()
     with cj._gen_owner_lock(gen):
         with cj._runtime_txn(lands=False) as conn:
             _rs.stage_pending(conn, gen, {}, records={"json_restore": True})
-        _publish_jobs(cj, jobs_file, raw)
+        _publish_jobs(cj, jobs_file, raw, settled)
         with cj._runtime_txn() as conn:
             _rs.apply_pending(conn, gen)
 
@@ -565,10 +576,8 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                         if not _restore_db(rollback, db_file):
                             raise PairRefused(f"could not replace the damaged {db_file}; nothing restored")
                         swapped = True
-                    _drop_unreadable_live(cj, db_file)
-                    if replaces_rows and not has_db:
-                        # Don't let the new generation displace a retirement the old file committed.
-                        cj._recover_pending_now()
+                    # Don't let the new generation displace a retirement the old file committed.
+                    unreadable = _settle_live(cj, db_file, rollback, recover=replaces_rows and not has_db)
                     gen = None
                     if old_mirror is not None or damaged:
                         # Before invalidating this cache or replacing jobs.json, preserve history the old store
@@ -586,11 +595,12 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                             raise PairRefused(f"{db_src} failed its integrity check or could not "
                                               "be restored; live store unchanged")
                     elif replaces_rows:
-                        _restore_json(cj, jobs_file, data)
+                        _restore_json(cj, jobs_file, data, unreadable)
                     if has_db or not replaces_rows:
-                        _publish_jobs(cj, jobs_file, raw)
-                    if gen:
+                        _publish_jobs(cj, jobs_file, raw, unreadable)
+                    if gen or unreadable:
                         with cj._runtime_txn() as conn:
+                            _rs.drop_unreadable_pending(conn)
                             _rs.apply_pending(conn, gen)
                 except BaseException:
                     _roll_back(cj, jobs_file, old_jobs, db_file, rollback if had_db and touches_db
@@ -612,7 +622,7 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
     return [JOBS_NAME, DB_NAME] if has_db else [JOBS_NAME]
 
 
-def _publish_jobs(cj, jobs_file: Path, raw: bytes) -> None:
+def _publish_jobs(cj, jobs_file: Path, raw: bytes, settled: bool = False) -> None:
     stat_before = None
     with contextlib.suppress(OSError):
         stat_before = os.stat(jobs_file)
@@ -620,7 +630,7 @@ def _publish_jobs(cj, jobs_file: Path, raw: bytes) -> None:
     tmp = jobs_file.with_name(f".{JOBS_NAME}.restore-{os.getpid()}.tmp")
     _private_write(tmp, raw)
     try:
-        landed = cj._publish_jobs_json(str(tmp), jobs_file)
+        landed = cj._publish_jobs_json(str(tmp), jobs_file, settled=settled)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
             tmp.unlink()
@@ -652,7 +662,8 @@ def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path, *,
             if _sound_source_db(staged / DB_NAME):  # *prepare* opens it, which makes an empty file a valid store
                 try:
                     with _rs.transaction(staged) as conn:
-                        _rs.drop_unreadable_pending(conn, staged / DB_NAME)
+                        _rs.warn_unreadable_pending(conn, staged / DB_NAME)
+                        _rs.drop_unreadable_pending(conn)
                 finally:
                     _rs.release_anchor(staged)
             prepare(Path(tmp))
@@ -677,6 +688,8 @@ def remove(home: Path) -> None:
                         f"{(live / DB_NAME).resolve().as_uri()}?mode=rw", uri=True, timeout=1)) as check:
                     check.execute("BEGIN IMMEDIATE")
                     kept = _rs.retirement_rows(live / DB_NAME, cj._file_runtime_gen())
+                    if not any(kept.values()):  # else the restore below names them
+                        _rs.warn_unreadable_pending(check, live / DB_NAME)
             except sqlite3.Error as exc:
                 try:
                     if not _is_damage(exc):
