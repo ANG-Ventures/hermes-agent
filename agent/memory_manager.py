@@ -608,13 +608,13 @@ class MemoryManager:
     def sync_all(self, user_content: str, assistant_content: str, *, session_id: str = "",
                  messages: Optional[list[dict[str, Any]]] = None,
                  turn_author: Optional[dict[str, Any]] = None,
-                 turn_user_at: Optional[float] = None) -> None:
+                 turn_user_at: Optional[float] = None, turn_is_machinery: Optional[bool] = None) -> None:
         """Sync a completed turn to all providers on the background worker.
 
         Never inline: a provider's ``sync_turn`` may block for minutes, which kept ``run_conversation``
         open after the user saw the response. The single worker also serializes writes (turn N before N+1).
-        ``turn_author`` and ``turn_user_at`` (when this turn's user message arrived) reach only providers whose
-        ``sync_turn`` accepts them.
+        ``turn_author``, ``turn_user_at`` (when this turn's user message arrived) and ``turn_is_machinery`` (the
+        runtime wrote the user side, not ``turn_author``) reach only providers whose ``sync_turn`` accepts them.
 
         Everything forwarded is provider egress: turn strings AND the ``messages`` transcript slice
         (tool outputs included) go through ``_redact_for_provider`` so secrets are never archived
@@ -633,7 +633,8 @@ class MemoryManager:
         else:
             clean_user_content, assistant_content = _redact_for_provider(
                 clean_user_content, assistant_content, unsent=messages)
-        optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author, "turn_user_at": turn_user_at}
+        optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author, "turn_user_at": turn_user_at,
+                           "turn_is_machinery": turn_is_machinery}
 
         def _sync(provider: MemoryProvider) -> None:
             kwargs: dict[str, Any] = {"session_id": session_id}

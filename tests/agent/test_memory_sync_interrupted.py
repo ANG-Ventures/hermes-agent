@@ -19,6 +19,8 @@ via ``__new__`` so the full ``run_conversation`` machinery isn't needed
 """
 from unittest.mock import MagicMock
 
+import pytest
+
 
 def _bare_agent():
     """Build an ``AIAgent`` with only the attributes
@@ -75,6 +77,15 @@ class TestSyncExternalMemoryForTurn:
             original_user_message="What changed?", final_response="Nothing.", interrupted=False,
         )
         assert agent._memory_manager.sync_all.call_args.kwargs["turn_user_at"] == 1796637600.0
+
+    @pytest.mark.parametrize("kind, sent", [("internal_notification", True), ("process_complete", True), (None, None)])
+    def test_a_turn_the_runtime_wrote_says_so(self, kind, sent):
+        agent = _bare_agent()
+        agent._turn_display_kind = kind
+        agent._sync_external_memory_for_turn(
+            original_user_message="Process 7 finished.", final_response="Good.", interrupted=False,
+        )
+        assert agent._memory_manager.sync_all.call_args.kwargs.get("turn_is_machinery") is sent
 
     def test_no_turn_user_at_sends_no_kwarg(self):
         agent = _bare_agent()
