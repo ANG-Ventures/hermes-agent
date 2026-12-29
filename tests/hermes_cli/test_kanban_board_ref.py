@@ -35,6 +35,15 @@ def test_wrong_worker(home, monkeypatch, readonly):
         assert kb.board_identity_matches(conn, actual)
 
 
+def test_public_reader_checks_pin_but_registry_can_inspect_it(home, monkeypatch):
+    from hermes_cli import kanban_board_ref as refs
+
+    pin(home, monkeypatch)
+    ref = refs.resolve('default')
+    with pytest.raises(ValueError, match=f'brd_wrong.*{ref.board_id}'):
+        kb.connect_readonly().close()
+
+
 def test_compatibility(home, monkeypatch, caplog):
     pin(home, monkeypatch, 'off')
     with kb.connect_closing():
@@ -99,7 +108,7 @@ def test_failed_list_is_not_empty(home, monkeypatch, caplog):
 
 
 def test_spawn(home, monkeypatch):
-    from hermes_cli import kanban_db_dispatch as dispatch
+    from hermes_cli import kanban_db_dispatch as dispatch, process_env_files
 
     captured = {}
 
@@ -113,6 +122,11 @@ def test_spawn(home, monkeypatch):
     task = kb.Task(id='t_abc', title='worker', body=None, assignee='teknium', status='ready',
                    priority=0, created_by='user', created_at=0, started_at=None, completed_at=None,
                    workspace_kind='scratch', workspace_path=None, claim_lock=None, claim_expires=None, tenant=None)
+    owner = home / 'owner'
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(owner))
+    monkeypatch.setitem(process_env_files._OVERLAY, 'HERMES_KANBAN_HOME', (None, str(owner)))
+    kb.init_db(board='default')
     dispatch._default_spawn(task, str(home / 'ws'), board='default')
+    assert captured.get('HERMES_KANBAN_HOME') == str(owner)
     with kb.connect_closing() as conn:
         assert kb.board_identity_matches(conn, captured['HERMES_KANBAN_BOARD_ID'])

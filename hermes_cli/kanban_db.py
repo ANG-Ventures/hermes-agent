@@ -3277,6 +3277,12 @@ def connect_readonly(
     Never creates a file, never writes schema, never migrates.
     """
     path = db_path if db_path is not None else kanban_db_path(board=board)
+    return _open_board_reader(path, worker=True)
+
+
+def _open_board_reader(path: Path, *, worker: bool) -> sqlite3.Connection:
+    from hermes_cli.kanban_board_ref import check_pin
+
     if not path.exists():
         raise FileNotFoundError(
             f"no kanban DB at {path} — nothing to read. Boards live at "
@@ -3286,6 +3292,8 @@ def connect_readonly(
     conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         assert_is_board_db(path, conn)
+        if worker:
+            check_pin(conn, path)
     except Exception:
         conn.close()
         raise

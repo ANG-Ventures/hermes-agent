@@ -1322,7 +1322,7 @@ def board_id_at(path: Path) -> str | None:
     """Read the identity without initializing a legacy file or creating a missing one."""
     from hermes_cli.kanban_board_ref import identity
 
-    with contextlib.closing(_kb.connect_readonly(path)) as conn:
+    with contextlib.closing(_kb._open_board_reader(path, worker=False)) as conn:
         return identity(conn)
 
 

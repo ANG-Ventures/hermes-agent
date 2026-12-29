@@ -10250,10 +10250,9 @@ def _default_spawn(
     # No board slug env (S7): the worker derives its board from the DB pin.
     resolved_board = _kb._normalize_board_slug(board) or _kb.get_current_board()
     delegation_unit = _kdb.work_policy(task).unit_runner
-    if delegation_unit:
-        # The runner and the gateway must agree on the kanban root (its lock
-        # directory too), even when the runner's profile home sits outside it.
-        env["HERMES_KANBAN_HOME"] = str(_kb.kanban_home())
+    # Pin the owner of the record switches and locks even when strip_overlay
+    # removed its override or the worker profile lives under another root.
+    env["HERMES_KANBAN_HOME"] = str(_kb.kanban_home())
     from hermes_cli.kanban_native_worker import worker_command as _native_worker_command
     from hermes_cli.config_backend import ConfigBackendUnavailable
     from hermes_cli.kanban_worker_preflight import ProfileConfigUnavailable
