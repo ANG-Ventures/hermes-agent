@@ -125,7 +125,7 @@ class ObligationLedger:
                                error_kind: Optional[str] = None, retry_after: Optional[float] = None) -> None:
         self._update_state(obligation_id, "failed", error, error_kind, retry_after)
 
-    def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp) -> bool:
+    def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp, refund: bool = True) -> bool:
         if owner.started_at is None:
             return False
         row = self._obligations().get(obligation_id)
@@ -133,7 +133,7 @@ class ObligationLedger:
             return False
         if row.get("error_kind") != "rate_limited":
             row.update(error_kind=None)
-        row.update(state="failed", attempts=max(0, row["attempts"] - 1), updated_at=time.time(), last_error=error[:500] if error else None)
+        row.update(state="failed", attempts=max(0, row["attempts"] - refund), updated_at=time.time(), last_error=error[:500] if error else None)
         return True
 
     def change_obligation_attempts(self, *, obligation_id: str, delta: int, owner: OwnerStamp) -> bool:

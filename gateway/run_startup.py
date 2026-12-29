@@ -581,7 +581,7 @@ class GatewayStartupMixin:
         ``_redeliver_claimed_obligations`` leaves them to the timer. Returns the rows.
         """
         try:
-            from gateway.delivery_ledger import ledger_enabled, sweep_recoverable
+            from gateway.delivery_ledger import claim_to_queue, ledger_enabled, sweep_recoverable
             if not await asyncio.to_thread(ledger_enabled):
                 return []
             # Claim only rows whose exact transport owner is connected: platform-only filtering would spend
@@ -600,7 +600,7 @@ class GatewayStartupMixin:
             for _profile, _adapters in _profile_adapters.items():
                 _deliverable_targets.update((_pval(p), _profile) for p in _adapters)
             claimed = await asyncio.to_thread(
-                sweep_recoverable, None,
+                claim_to_queue, sweep_recoverable, None,
                 deliverable_platforms={platform for platform, _ in _deliverable_targets},
                 deliverable_targets=_deliverable_targets,
             )
@@ -716,13 +716,13 @@ class GatewayStartupMixin:
         claim, owned = None, []
         try:
             try:
-                from gateway.delivery_ledger import ledger_enabled, sweep_failed_for_runtime
+                from gateway.delivery_ledger import claim_to_queue, ledger_enabled, sweep_failed_for_runtime
                 if not await asyncio.to_thread(ledger_enabled):
                     return 0
                 # Cancelling this task cannot stop the worker thread committing the claim: shield it so
                 # a stop landing mid-claim still learns which rows it now owns.
                 claim = asyncio.ensure_future(asyncio.to_thread(
-                    sweep_failed_for_runtime, platform.value, profile=profile,
+                    claim_to_queue, sweep_failed_for_runtime, platform.value, profile=profile,
                     relay_reconnected=relay_adapter is not None,
                 ))
                 claimed = await asyncio.shield(claim)

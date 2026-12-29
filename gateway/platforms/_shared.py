@@ -39,6 +39,7 @@ class SendProgress:
     """Whether one resend has started its request, as its adapter tells it (``note_send``). An adapter that says
     nothing may have sent it at any time."""
     at: float  # loop time from which the resend's deadline runs
+    started: asyncio.Event = field(default_factory=asyncio.Event)  # set when a send that waited goes on
     waiting: bool = False  # no request has started: the send waits for the adapter's own lock or connection
 
 
@@ -51,6 +52,8 @@ def note_send(*, waiting: bool) -> None:
     if (progress := send_progress.get()) is not None:
         progress.at = asyncio.get_running_loop().time()
         progress.waiting = waiting
+        if not waiting:
+            progress.started.set()
 
 
 def thread_archived(result: Any) -> bool:

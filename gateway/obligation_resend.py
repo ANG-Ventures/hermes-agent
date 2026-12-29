@@ -217,7 +217,6 @@ class ChatResends:
                 delivered = await self._resend(owed) if clock() < until and not self._gives_way(key) else None
                 if delivered is None:
                     self.owed[key] = self.owed.pop(key)  # behind the other waiting chats
-                    await self._refund(rows)
                     break
                 rows.remove(owed)
                 owed.settle(delivered)
@@ -236,15 +235,6 @@ class ChatResends:
             self.lines.pop(key, None)
             if not self._closed:
                 self.fill(key[:2])
-
-    @staticmethod
-    async def _refund(rows: list[Owed]) -> None:
-        """These rows stay queued with no request made: no attempt is spent, whatever ends this process."""
-        from gateway.delivery_ledger import refund_held_claims
-        try:
-            await asyncio.to_thread(refund_held_claims, [owed.row["obligation_id"] for owed in rows])
-        except Exception:
-            logger.warning("the attempts of %d held resends are not given back", len(rows), exc_info=True)
 
     async def _park(self, key: Chat) -> None:
         """Give the chat's unsettled rows back without spending an attempt (the ledger skips the settled ones)
@@ -284,6 +274,7 @@ class ChatResends:
         clock = asyncio.get_running_loop().time
         progress = SendProgress(clock())
         send = asyncio.create_task(self._send(adapter, row, relay, progress), name="resend-send")
+        spend = asyncio.create_task(self._spend_at_start(row, progress), name="resend-spend")
         # Only the adapter that sends may cut the send: a replaced one's teardown must not.
         if isinstance(tasks := getattr(adapter, "_background_tasks", None), set):
             runner._track_task_in(tasks, send)
@@ -297,6 +288,8 @@ class ChatResends:
             if _succeeded(send):  # the platform answered as the gateway stopped
                 await record_delivered(row["obligation_id"])
             raise
+        finally:
+            spend.cancel()  # a send that is over settles its own attempt
         if not send.done():
             await self._cut(send)
             if not _succeeded(send):
@@ -346,6 +339,18 @@ class ChatResends:
         if (row.get("session_key") or "").startswith("cron:"):
             send = recording_cron_delivery(send, partial(record_replayed_cron, row))
         return await send
+
+    @staticmethod
+    async def _spend_at_start(row: dict, progress: SendProgress) -> None:
+        """The claim's attempt is given back while it waits; it is spent once its request starts."""
+        from gateway.delivery_ledger import spend_refunded_claim
+        await asyncio.sleep(0)  # the send runs first, so an adapter that waits has said so
+        if progress.waiting:
+            await progress.started.wait()
+        try:
+            await asyncio.to_thread(spend_refunded_claim, row["obligation_id"])
+        except Exception:
+            logger.debug("delivery ledger update failed", exc_info=True)
 
     @staticmethod
     async def _cut(send: asyncio.Task) -> None:

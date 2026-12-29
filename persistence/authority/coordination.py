@@ -668,8 +668,8 @@ class CoordinationRepository(SubagentLedger, UndeliveredChatReads, Protocol):
         """State ``failed``, ``updated_at`` now, ``last_error`` ``error[:500]`` or NULL. An ``abandoned`` row is left alone."""
         ...
 
-    def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp) -> bool:
-        """An ``attempting`` row stamped exactly to ``owner`` returns to ``failed`` with one attempt refunded (not below 0) and the error; ``owner.started_at`` None is False with no store access."""
+    def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp, refund: bool = True) -> bool:
+        """An ``attempting`` row stamped exactly to ``owner`` returns to ``failed`` with the error and, with ``refund``, one attempt refunded (not below 0); ``owner.started_at`` None is False with no store access."""
         ...
 
     def change_obligation_attempts(self, *, obligation_id: str, delta: int, owner: OwnerStamp) -> bool:

@@ -19,7 +19,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from gateway.dead_targets import classify_dead_error
 from hermes_constants import get_process_hermes_home
@@ -32,7 +32,7 @@ _DB_LOCK = threading.Lock()
 # A restart authorizes the reserved attempt even when boot must defer it.
 # Only this process can claim its adoptions; another restart re-adopts them.
 _deferred_boot_claims: set[str] = set()
-# Claims this process still holds whose attempt is given back in the store (``refund_held_claims``).
+# Claims this process still holds whose attempt is given back in the store (``claim_to_queue``).
 _refunded_claims: set[str] = set()
 
 # Redelivery policy knobs (deliberately not config — the ledger is gated by
@@ -363,20 +363,32 @@ def release_runtime_claim(obligation_id: str, error: str = "") -> bool:
         return False
     with _DB_LOCK, _store() as store:
         released = store.coordination.release_runtime_obligation_claim(
-            obligation_id=obligation_id, error=error, owner=OwnerStamp(pid=pid, started_at=started))
-        _spend_refunded_claim(store, obligation_id)  # the release gave the same attempt back again
+            obligation_id=obligation_id, error=error, owner=OwnerStamp(pid=pid, started_at=started),
+            refund=obligation_id not in _refunded_claims)
+        _refunded_claims.discard(obligation_id)
         return released
 
 
-def refund_held_claims(obligation_ids: list[str]) -> None:
-    """Give back the attempt of claims that were not sent yet and that this process keeps to send later. If it dies
-    first, the next boot sends them, a last attempt too. The attempt is spent again when the send is refused."""
+def claim_to_queue(sweep: Callable[..., list[dict[str, Any]]], *args, **kwargs) -> list[dict[str, Any]]:
+    """The rows ``sweep`` claims, with the attempt each claim spent given back in the store: they may wait long for
+    their turn or for the adapter's lock, and if this process dies first the next boot must still send them, a last
+    attempt too. ``spend_refunded_claim`` takes it again when the request starts."""
+    rows = sweep(*args, **kwargs)
     pid, started = _owner_stamp()
+    try:
+        with _DB_LOCK, _store() as store:
+            for oid in (row["obligation_id"] for row in rows if not row.get("adopted")):
+                if store.coordination.change_obligation_attempts(
+                        obligation_id=oid, delta=-1, owner=OwnerStamp(pid=pid, started_at=started)):
+                    _refunded_claims.add(oid)
+    except Exception:  # the rows are claimed: they are sent all the same
+        logger.warning("the attempts of %d queued resends are not given back", len(rows), exc_info=True)
+    return rows
+
+
+def spend_refunded_claim(obligation_id: str) -> None:
     with _DB_LOCK, _store() as store:
-        for oid in obligation_ids:
-            if oid not in _refunded_claims and store.coordination.change_obligation_attempts(
-                    obligation_id=oid, delta=-1, owner=OwnerStamp(pid=pid, started_at=started)):
-                _refunded_claims.add(oid)
+        _spend_refunded_claim(store, obligation_id)
 
 
 def _spend_refunded_claim(store, obligation_id: str) -> None:

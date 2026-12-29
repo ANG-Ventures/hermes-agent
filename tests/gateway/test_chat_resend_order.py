@@ -751,6 +751,11 @@ def attempts(oid):
         return db.execute("SELECT attempts FROM delivery_obligations WHERE obligation_id = ?", (oid,)).fetchone()[0]
 
 
+async def attempts_are(count, *oids):
+    await async_wait_until(lambda: [attempts(oid) for oid in oids] == [count] * len(oids),
+                           what=f"{oids} to have spent {count}")
+
+
 # ---- a resend that started no request ------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -784,7 +789,7 @@ async def test_a_wait_for_the_lock_spends_no_attempt(rig, pass_time):
     await rig.state("X1", "attempting")
     await rig.quiet()
     await pass_time(DEADLINE + 1)
-    assert attempts("X1") == 0
+    await attempts_are(0, "X1")
     rig.wire.locked["X"].set()
     await rig.state("X1", "delivered")
     assert rig.wire.begun == ["X1"]
@@ -850,7 +855,7 @@ async def test_a_new_reply_waits_one_deadline_behind_three_hung_last_attempts(ri
         waited += 10
     assert rig.wire.sent == ["X4"]
     assert waited <= DEADLINE + 10, f"the new reply waited {waited} s"
-    assert [attempts(oid) for oid in older] == [2, 2, 2], "none of them lost its last attempt"
+    await attempts_are(2, *older)  # none of them lost its last attempt
     rig.release()
     await rig.sent("X4", "X2", "X3")
     await rig.sweep()
@@ -947,6 +952,7 @@ async def test_a_crash_while_a_last_attempt_waits_for_the_lock_loses_nothing(rig
     await rig.state("X1", "attempting")
     await rig.quiet()
     await pass_time(DEADLINE + 1)
+    await attempts_are(2, "X1")
     await pass_time(29)
     assert rig.wire.begun == []
     execute("UPDATE delivery_obligations SET owner_pid = NULL, owner_started_at = NULL")
@@ -962,8 +968,9 @@ async def test_a_last_attempt_that_waited_and_was_then_refused_is_spent(rig, pas
     set_attempts("X1", 2)
     rig.sweep()
     await rig.state("X1", "attempting")
-    for _ in range(3):
-        await pass_time(DEADLINE + 1)
+    await rig.quiet()
+    await pass_time(DEADLINE + 1)
+    await attempts_are(2, "X1")
     wire.refuse["X1"] = "http 502"
     wire.locked["X"].set()
     await rig.state("X1", "failed")
@@ -980,6 +987,59 @@ async def test_a_held_last_attempt_is_given_back_once_when_the_gateway_stops(rig
     await rig.state("X1", "attempting")
     await rig.quiet()
     await pass_time(DEADLINE + 1)
-    assert attempts("X1") == 2
+    await attempts_are(2, "X1")
     await close_resends(rig.runner)
     assert (states()["X1"], attempts("X1")) == ("failed", 2)
+
+
+@pytest.mark.asyncio
+async def test_a_held_first_attempt_is_not_charged_when_the_gateway_stops(rig, pass_time):
+    from gateway.obligation_resend import close_resends
+    telling(rig).locked["X"] = asyncio.Event()
+    failed("X1", "X")
+    rig.sweep()
+    await rig.state("X1", "attempting")
+    await rig.quiet()
+    await pass_time(DEADLINE + 1)
+    await close_resends(rig.runner)
+    assert (states()["X1"], attempts("X1")) == ("failed", 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held_by", ["lock", "new-reply"])
+async def test_a_crash_before_the_first_deadline_loses_no_unsent_last_attempt(rig, pass_time, monkeypatch, held_by):
+    """X1 waits for Telegram's lock, or is claimed while a new reply goes first. No request was made for it."""
+    from gateway.delivery_ledger import sweep_recoverable
+    if held_by == "lock":
+        telling(rig).locked["X"] = asyncio.Event()
+    else:
+        failed("X0", "X")
+        rig.block("X0", "X3")
+        rig.sweep()
+        await rig.begun("X0")
+        await rig.live_waiting("X3", monkeypatch)
+        rig.release("X0")
+        await rig.begun("X3")
+    failed("X1", "X")
+    set_attempts("X1", 2)
+    rig.sweep()
+    await rig.state("X1", "attempting")
+    await rig.quiet()
+    await pass_time(60)
+    assert "X1" not in rig.wire.begun
+    execute("UPDATE delivery_obligations SET owner_pid = NULL, owner_started_at = NULL WHERE obligation_id = 'X1'")
+    assert [row["obligation_id"] for row in sweep_recoverable()] == ["X1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tells", [True, False], ids=["telling", "silent"])
+async def test_an_attempt_is_spent_once_its_request_has_started(rig, tells):
+    """A reply whose send kills the gateway must reach the cap, not be sent again at every start."""
+    if tells:
+        telling(rig)
+    failed("X1", "X")
+    set_attempts("X1", 2)
+    rig.block("X1")
+    rig.sweep()
+    await rig.begun("X1")
+    await attempts_are(3, "X1")

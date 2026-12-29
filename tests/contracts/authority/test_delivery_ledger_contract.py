@@ -149,6 +149,9 @@ def test_change_attempts_touches_only_this_owners_open_row(backend, scope_a, clo
     assert change(1) is True
     row = coord.list_owned_failed_obligations(owner=ME)[0]
     assert (row.attempts, row.last_error) == (3, "boom")
+    coord.mark_obligation_attempting(obligation_id="o-run")
+    assert coord.release_runtime_obligation_claim(obligation_id="o-run", owner=ME, refund=False) is True
+    assert coord.list_owned_failed_obligations(owner=ME)[0].attempts == 3
     coord.mark_obligation_delivered(obligation_id="o-run")
     assert change(1) is False
 

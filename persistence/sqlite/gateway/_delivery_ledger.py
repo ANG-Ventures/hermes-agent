@@ -202,8 +202,9 @@ class DeliveryObligationVerbs:
                                error_kind: Optional[str] = None, retry_after: Optional[float] = None) -> None:
         self._update_state(obligation_id, "failed", error, error_kind, retry_after)
 
-    def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp) -> bool:
-        """Return an unsent runtime claim to ``failed`` without spending an attempt, fail-closed to the exact
+    def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp,
+                                         refund: bool = True) -> bool:
+        """Return an unsent runtime claim to ``failed``, its attempt given back with ``refund``, fail-closed to the exact
         process instance and ``attempting`` state."""
         pid, started = owner.pid, owner.started_at
         if started is None:
@@ -211,13 +212,12 @@ class DeliveryObligationVerbs:
         def _do(conn):
             cursor = conn.execute(
                 """UPDATE delivery_obligations
-                   SET state='failed', attempts=CASE
-                           WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                   SET state='failed', attempts=MAX(0, attempts - ?),
                        updated_at=?, last_error=?,
                        error_kind=CASE WHEN error_kind='rate_limited' THEN error_kind END
                    WHERE obligation_id=? AND state='attempting'
                      AND owner_pid IS ? AND owner_started_at IS ?""",
-                (time.time(), error[:500] if error else None, obligation_id, pid, started))
+                (int(refund), time.time(), error[:500] if error else None, obligation_id, pid, started))
             return bool(cursor.rowcount)
         with translated():
             return self._obligation_write(_do)
