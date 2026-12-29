@@ -1941,6 +1941,7 @@ def _handle_create(args: dict, **kw) -> str:
                 reasoning_effort=reasoning_effort,
                 goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
                 completion_contract=args.get("completion_contract"),
+                close_when=_redact_opt(args.get("close_when")),
                 # Only the caller's own choice; create_task applies the default and records which.
                 boomerang_wake=boomerang_arg,
                 initial_status=str(args.get("initial_status") or "running"),

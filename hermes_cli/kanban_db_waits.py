@@ -1,4 +1,4 @@
-"""D2: project park events into task_waits. Never drive a transition from this projection."""
+"""D2: project park and review events into task_waits. Never drive a transition from this projection."""
 from __future__ import annotations
 
 import json
@@ -88,7 +88,9 @@ def open_wait(conn: sqlite3.Connection, task_id: str, *, scope: str, kind: str, 
               on_actor: Optional[str] = None, release_by: str = "auto", due_at: Optional[int] = None,
               resume_status: Optional[str] = None, reason: Optional[str] = None, source: str = "declared",
               event_id: Optional[int] = None, run_id: Optional[int] = None) -> int:
-    target = _target(kind, target)
+    # A review can precede PR publication or have no PR at all. Keep declared specs strict.
+    if not (source in ('event', 'backfill') and scope == 'review' and _ONLY_SCOPE.get(kind) == scope and target is None):
+        target = _target(kind, target)
     if scope not in SCOPES or release_by not in RELEASE_BY:
         raise WaitRefused(f"unknown scope {scope!r} or release_by {release_by!r}")
     if _ONLY_SCOPE.get(kind, scope) != scope:
@@ -218,6 +220,72 @@ def _open(conn, task_id, specs, data, event_id, run_id, source):
                   source=source, event_id=event_id, run_id=run_id)
 
 
+def card_turn(conn: sqlite3.Connection, task_id: str) -> Optional[Wait]:
+    return next(iter(open_waits(conn, task_id, scope='review')), None)
+
+
+def _review_claim(conn, task_id):
+    # A reviewer temporarily owns a running card. Only its current claim counts.
+    return conn.execute(
+        "SELECT 1 FROM tasks t JOIN task_events e ON e.task_id=t.id AND e.run_id=t.current_run_id "
+        "WHERE t.id=? AND e.kind='claimed' AND CASE WHEN json_valid(e.payload) "
+        "THEN json_extract(e.payload,'$.source_status')='review' END LIMIT 1", (task_id,)).fetchone()
+
+
+def _review_spec(conn, task_id, reviewer):
+    from hermes_cli.kanban_db import is_review_hold_assignee
+
+    # One turn per card. Prefer a still-open PR as its target; corrections that
+    # retired an old PR do not count as pending merges.
+    prs = conn.execute(
+        "SELECT repo,number,ended_at FROM card_prs WHERE task_id=? AND role='implements' "
+        "AND (ended_at IS NULL OR end_reason='merged') ORDER BY ended_at IS NOT NULL,id", (task_id,)).fetchall()
+    target = f'{prs[0][0]}#{prs[0][1]}' if prs else None
+    if prs and prs[0][2] is not None and conn.execute(
+            "SELECT 1 FROM close_conditions WHERE task_id=? AND kind='evidence' AND state='open'",
+            (task_id,)).fetchone():
+        return 'live_evidence', target, None
+    verdict = conn.execute(
+        "SELECT v.verdict FROM pr_verdicts v JOIN review_cycles c ON c.id=v.cycle_id AND c.task_id=v.task_id "
+        "WHERE v.task_id=? AND c.closed_at IS NULL AND v.verdict IN ('approve','changes_requested') "
+        "ORDER BY v.id DESC LIMIT 1", (task_id,)).fetchone()
+    if verdict and verdict[0] == 'approve':
+        return 'land', target, None
+    if is_review_hold_assignee(reviewer):
+        return 'checks', target, None
+    return 'verdict', target, reviewer
+
+
+def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewer=None):
+    current = open_waits(conn, task_id, scope='review')
+    if status != 'review' and not (status == 'running' and current and _review_claim(conn, task_id)):
+        if not current:
+            return False
+        if apply:
+            close_waits(conn, task_id, scope='review', state='released')
+        return True
+    if reviewer is None:
+        reviewer = conn.execute('SELECT assignee FROM tasks WHERE id=?', (task_id,)).fetchone()[0]
+    spec = _review_spec(conn, task_id, reviewer)
+    if len(current) == 1 and (current[0].kind, current[0].target, current[0].on_actor) == spec:
+        return False
+    if apply:
+        if current:
+            close_waits(conn, task_id, scope='review', state='satisfied')
+        kind, target, actor = spec
+        open_wait(conn, task_id, scope='review', kind=kind, target=target, on_actor=actor,
+                  source='event' if event_id is not None else 'backfill', event_id=event_id, run_id=run_id)
+    return True
+
+
+def _repair_reviews(conn, args, apply):
+    return [tid for tid, status in conn.execute(
+        "SELECT id,status FROM tasks WHERE (status='review' OR id IN "
+        "(SELECT task_id FROM task_waits WHERE scope='review' AND state='open')) "
+        "AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args)
+        if _review(conn, tid, status, apply=apply)]
+
+
 def _project(conn, fn, *args):
     switch = mode()
     if switch == 'off':
@@ -247,6 +315,8 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         if not row:
             return
         status = status or row[0]
+    _review(conn, task_id, None if kind == 'changes_requested' else status, apply=True,
+            event_id=event_id, run_id=run_id, reviewer=data.get('reviewer') if kind == 'review_requested' else None)
     if status not in PARKED:
         close_waits(conn, task_id, scope='park', state='released')
     elif kind in OPENERS:
@@ -338,10 +408,11 @@ def reconcile(conn, candidates=None, *, apply=True):
             "WHERE w.scope='park' AND t.status IN ('blocked','scheduled')"
             " AND (?1 IS NULL OR w.task_id IN (SELECT value FROM json_each(?1)))", args):
         by_card.setdefault(tid, []).append(wait)
-    return stale + [tid for tid, status, body in conn.execute(
+    parked = stale + [tid for tid, status, body in conn.execute(
         "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled')"
         " AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args)
         if _repair(conn, tid, status, body, by_card.get(tid, ()), apply=apply)]
+    return list(dict.fromkeys(parked + _repair_reviews(conn, args, apply)))
 
 
 def pending_repairs(conn):

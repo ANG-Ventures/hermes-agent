@@ -1,0 +1,115 @@
+"""Review waits follow the board, never route it."""
+import json
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_db_waits as waits, kanban_wait_backfill as backfill
+from tests.hermes_cli import kanban_records_board as rec
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    home = rec.isolate(tmp_path, monkeypatch)
+    rec.switch(home, waits="on", reviews="on", prs="shadow")
+    kb.init_db()
+    return home
+
+
+@pytest.fixture
+def c(home):
+    with kb.connect_closing() as conn:
+        yield conn
+
+
+def review(c, reviewer="human:one"):
+    tid = kb.create_task(c, title="turn", assignee="builder")
+    assert kb.claim_task(c, tid)
+    assert kb.request_review(c, tid, summary="ready", reviewer=reviewer, force=True)
+    return tid
+
+
+def turn(c, tid, kind, actor=None):
+    rows = waits.open_waits(c, tid, scope="review")
+    assert [(w.kind, w.on_actor) for w in rows] == [(kind, actor)]
+    assert waits.card_turn(c, tid) == rows[0]
+    return rows[0].id
+
+
+def approve(c, tid):
+    kb.add_comment(c, tid, "worker", 'review_coverage: ' + json.dumps(
+        {"verdict": "APPROVE", "head_sha": "a" * 40, "pr": "o/r#11"}))
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_approval_sendback_and_new_episode(c, home, mode):
+    rec.switch(home, waits=mode, reviews="on", prs="shadow")
+    tid = review(c)
+    turn(c, tid, "verdict", "human:one")
+    approve(c, tid)
+    turn(c, tid, "land")
+    coverage = dict(lenses=dict.fromkeys(("contract", "execution", "mutation"), "done"),
+                    findings=1, items=["fix"], review_minutes=1, batch_id="n/a: one reader", head_sha="a" * 40)
+    ok, why = kb.request_changes(c, tid, reason="fix", claimer="reviewer", coverage=json.dumps(coverage))
+    assert ok, why
+    assert waits.card_turn(c, tid) is None
+    assert kb.claim_task(c, tid)
+    assert kb.request_review(c, tid, summary="again", reviewer="human:two", force=True)
+    turn(c, tid, "verdict", "human:two")
+    assert kb.complete_task(c, tid, summary="done")
+    assert waits.card_turn(c, tid) is None
+
+
+def test_hold_assignment_and_review_claim_return(c, monkeypatch):
+    monkeypatch.setattr(kb, "configured_review_hold_assignee", lambda: "_review-hold")
+    tid = review(c, "_review-hold")
+    turn(c, tid, "checks")
+    assert kb.assign_task(c, tid, "human:one")
+    wid = turn(c, tid, "verdict", "human:one")
+    assert kb.claim_review_task(c, tid)
+    kb.add_comment(c, tid, "worker", "reading")
+    assert not waits.pending_repairs(c)
+    assert kb.release_unbound_review_claim(c, tid, reason="return")
+    assert turn(c, tid, "verdict", "human:one") == wid
+
+
+def test_approval_while_claimed_survives_return(c):
+    tid = review(c)
+    assert kb.claim_review_task(c, tid)
+    approve(c, tid)
+    wid = turn(c, tid, "land")
+    assert kb.release_unbound_review_claim(c, tid, reason="return")
+    assert turn(c, tid, "land") == wid
+
+
+def test_all_own_merges_and_open_evidence(c):
+    tid = review(c)
+    approve(c, tid)
+    c.execute("INSERT INTO close_conditions(task_id,kind,state,set_by,proof,set_at) "
+              "VALUES (?, 'evidence','open','operator','operator',1)", (tid,))
+    kb.add_comment(c, tid, "worker", "no PRs yet")
+    turn(c, tid, "land")
+    for n, role in [(21, "implements"), (22, "implements"), (23, "works_on")]:
+        c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES (?,'o/r',?,?, 'verb',1)",
+                  (tid, n, role))
+    c.execute("UPDATE card_prs SET ended_at=2,end_reason='merged' WHERE role='implements' AND number!=22")
+    kb.add_comment(c, tid, "worker", "partial")
+    turn(c, tid, "land")
+    c.execute("UPDATE card_prs SET ended_at=3,end_reason='merged' WHERE number=22")
+    assert kb.recompute_ready(c) == 0
+    turn(c, tid, "live_evidence")
+    assert not waits.pending_repairs(c)
+
+
+def test_off_preview_apply_and_undo(c, home):
+    rec.switch(home, waits="off")
+    tid = review(c)
+    assert not waits.open_waits(c, tid)
+    assert not waits.pending_repairs(c)
+    rec.switch(home, waits="on")
+    assert backfill.main(["--check"]) == 1
+    assert not waits.open_waits(c, tid)
+    assert backfill.main(["--apply"]) == 0
+    turn(c, tid, "verdict", "human:one")
+    assert backfill.main(["--check"]) == 0
+    assert backfill.main(["--undo"]) == 0
+    assert waits.card_turn(c, tid) is None

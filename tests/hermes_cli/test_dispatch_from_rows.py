@@ -104,7 +104,7 @@ def test_two_boards_and_removed_requirement(board, capsys, monkeypatch):
     with kb.connect_closing(board='second') as other:
         second = card(other, 'no header')
         attrs.set_attr(other, second, 'requires', 'docker', source='inherited')
-        monkeypatch.delenv('HERMES_KANBAN_SANDBOX', raising=False)
+        monkeypatch.delenv('HERMES_KANBAN_SANDBOX', raising=False)  # kanban-sandbox: off — the DB pin must be live to prove --to-body ignores it on two boards; HERMES_HOME is under tmp_path
         monkeypatch.setenv('HERMES_KANBAN_DB', str(kb.kanban_db_path()))
         assert backfill.main(['--to-body', '--apply']) == 0
         output = capsys.readouterr().out

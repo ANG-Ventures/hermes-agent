@@ -62,7 +62,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_parts as pt
-from hermes_cli import kanban_linear_secret_release as sr
+from hermes_cli import kanban_comment_archive as ca, kanban_linear_secret_release as sr
 from hermes_cli.kanban_linear_identity import recoverable_task_id
 from hermes_cli.kanban_linear_quota import PACED
 
@@ -487,11 +487,10 @@ def stored_index_format(conn: sqlite3.Connection) -> Optional[str]:
 def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = None,
            large: bool = False, compact: bool = False, attribution: bool = False,
            split: bool = False, continues: bool = False) -> cap.Enrollment:
-    """Create the OUT tables, then enroll capture (schema, triggers, snapshot: every card starts pending). ``board``:
-    the slug written in the owner row (default: the board owning the file). A file whose owner row names another
-    board, or another enrollment, is refused. ``compact`` / ``split``: the ci2 / ci3 comment index; the format is stored
-    in the owner-row transaction of a fresh enrollment, and a file whose records (live or retained) are in another
-    format is refused before anything is written. ``continues``: the board's ``reenrol_continues``."""
+    """Create the OUT tables, then enroll capture (every card starts pending). ``board``: the slug in the owner row (default:
+    the board owning the file); a file of another board, or another enrollment, is refused. ``compact`` / ``split``: the
+    ci2 / ci3 comment index, stored with a fresh enrollment; a file whose records (live or retained) are in another format
+    is refused before a write. ``continues``: the board's ``reenrol_continues``; refused while a sent comment is gone."""
     if conn.in_transaction:
         raise cap.CaptureError("enroll needs a connection with no open transaction")
     board = board or _board_of(conn) or ""
@@ -513,10 +512,11 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
             raise LinearOutRefused(REFUSE_FORMAT, f"refused ({REFUSE_FORMAT}): this board's Linear records use the "
                                    f"{stored} comment index, the configuration asks for {index_format(compact, split)}; "
                                    "the format of existing records never changes; nothing changed")
-        too_large = (_size_refusal(conn, large=large, compact=compact, attribution=attribution, split=split,
-                                   continues=continues) if current is None else None)
-        if too_large:
+        if current is None and (too_large := _size_refusal(conn, large=large, compact=compact, attribution=attribution,
+                                                           split=split, continues=continues)):
             raise LinearOutRefused(REFUSE_TOO_LARGE, too_large)
+        if current is None and continues and kept and (gone := ca.enrol_refusal(conn, board)):
+            raise LinearOutRefused(ca.ENROL_MISSING, gone)
         with _txn(conn):
             for sql in _SCHEMA:
                 conn.execute(sql)

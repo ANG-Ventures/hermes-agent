@@ -119,7 +119,7 @@ def _row(row) -> tuple:
 def load(path) -> Registry:
     """The registry file, fully checked; RegistryError on any fault (one bad row voids the file)."""
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8-sig") as fh:
             doc = json.load(fh)
     except (OSError, ValueError, RecursionError) as e:   # RecursionError: JSON nested too deep
         raise RegistryError(f"cannot read the actor registry: {e}") from e

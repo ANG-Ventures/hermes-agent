@@ -161,6 +161,9 @@ def seed(board: str, fake, home: Path, work: Path, verb, at_home) -> dict:
     with at_home(was), _unlimited(fake):
         with kbc.connect_closing(board=board) as conn:
             removed, made_up = _as_it_was(conn, there)
+            have = {str(cid) for cid, in conn.execute("SELECT id FROM task_comments")}
+        if lost := sorted(f"comment {key}" for kind, key in there if kind == "comment" and key not in have):
+            return {"not_made": lost}   # Linear holds them and the copy has no text of them: nothing is worth a sync
         _sync(board, verb)
         if removed:
             with kbc.connect_closing(board=board) as conn, kb.write_txn(conn):
