@@ -812,19 +812,25 @@ class WakeState:
             self.row_failures = {str(k): int(v) for k, v in (raw.get("owed") or {}).items()}
             self.unread = {str(k): float(v) for k, v in (raw.get("unread") or {}).items()}
             self.resume = dict(raw.get("resume") or {})
+            self.cursors.update({str(k): int(v) for k, v in (raw.get("reached") or {}).items()})
             self._persisted = self._serialize()
 
     def _serialize(self) -> str:
         # Compare immutable snapshots: pending items can be edited in place.
-        doc = {"cursors": self.cursors, "pending": self.pending,
+        # ``cursors`` is what a gateway from before the keys below reads: it never names a place past a row that is
+        # still owed. Such a gateway (a rollback) reads again from the oldest owed row: a wake twice, never a wake
+        # lost. ``reached`` is how far the scan really got.
+        first = {slug: ids[0] - 1 for slug in self.cursors if (ids := owed_ids(self, slug))}
+        doc = {"cursors": {**self.cursors, **first}, "pending": self.pending,
                "last_wake": self.last_wake, "red_seen": self.red_seen,
                "comment_wake": self.comment_wake, "comment_floor": self.comment_floor,
                "moves_woken": self.moves_woken}
         # Written only when there is any (a board that was on another computer): without, the file is the one a
         # gateway from before these keys writes and reads.
         owed = {f"{slug}|{i}": self.row_failures[f"{slug}|{i}"] for slug in self.cursors for i in owed_ids(self, slug)}
-        doc.update({name: part for name, part in (("owed", owed), ("unread", self.unread), ("resume", self.resume))
-                    if part})
+        new = {"owed": owed, "reached": {slug: self.cursors[slug] for slug in first}, "unread": self.unread,
+               "resume": self.resume}
+        doc.update({name: part for name, part in new.items() if part})
         return json.dumps(doc, sort_keys=True)
 
     def write_owner_wake_state(self, now: float) -> None:
@@ -1006,11 +1012,9 @@ def _initial_cursor(conn: sqlite3.Connection, now: float) -> int:
 def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
          boards: Optional[Iterable[dict]] = None, *, each: Optional[_RowByRow] = None) -> int:
     """Read new events on every board into ``state.pending``. Returns events queued. A board's new rows are read
-    first, then the rows still owed behind its cursor (:func:`owed_ids`), so a row that keeps failing never holds
-    up a new one. ``each``: read row by row and say what was left out (:class:`_RowByRow`, ``home_scan``); a block
+    and the rows still owed behind its cursor (:func:`owed_ids`) in turn, one of each, so that neither kind holds
+    up the other (``_RowByRow.in_turn``). ``each``: read row by row and say what was left out (:class:`_RowByRow`, ``home_scan``); a block
     only a boomerang-wake child would assess is then not queued for one (the asking gateway starts none)."""
-    from itertools import chain
-
     from gateway.kanban_watchers_notifier import BoardsLeftOut
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_notify as kbn
@@ -1075,7 +1079,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                      else each.rows(state, slug, stop, kbn.rows_one_by_one(
                          conn, one, ids_sql="SELECT e.id " + events + new, params=params)))
             again = late.rows(state, slug, stop, kbn.rows_one_by_one(conn, one, ids=owed), owed=True) if owed else ()
-            for r in chain(fresh, again):
+            for r in late.in_turn(state, slug, fresh, again) if owed else fresh:
                 # The cursor moves past a row only once it is classified and
                 # queued; a failure leaves it for the next tick (Prism P1).
                 fkey = f"{slug}|{r['id']}"

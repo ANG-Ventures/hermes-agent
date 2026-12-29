@@ -1172,7 +1172,61 @@ def test_what_is_owed_behind_a_cursor_is_saved_with_it_and_a_gateway_from_before
     state.write_owner_wake_state(2.0)
     doc = json.loads(path.read_text())
     assert doc["owed"] == {"default|5": 3} and doc["unread"] == {"fresh": 4.0} and doc["resume"] == {"default": 5}
-    assert {key: doc[key] for key in _BEFORE if key != "pending"} == {k: v for k, v in _BEFORE.items() if k != "pending"}
+    # Prism 7c00db498d55: the cursor a gateway from before reads stops in front of the oldest owed row
+    assert doc["cursors"] == {"default": 4} and doc["reached"] == {"default": 7}
+    assert {key: doc[key] for key in _BEFORE if key not in ("pending", "cursors")} == {
+        k: v for k, v in _BEFORE.items() if k not in ("pending", "cursors")}
     again = ow.WakeState(path)
+    assert again.cursors == {"default": 7}
     assert again.row_failures == {"default|5": 3} and again.unread == {"fresh": 4.0} and again.resume == {"default": 5}
     assert ow._Board.keeps(again.pending["default|t_1"]["items"][0], 1.0 + 10 * ow.PENDING_MAX_AGE_SECONDS)
+
+
+def test_a_gateway_from_before_reads_a_file_with_an_owed_row_and_loses_no_wake(hosts, tmp_path):
+    """Prism 7c00db498d55. The file had the cursor past an owed row and the row under a key a gateway from before
+    does not read: after a rollback the row's wake was lost. Now that gateway reads again from the owed row (its
+    wake, and the ones after it a second time). The run of main's own code on such a file is on the card."""
+    from gateway import kanban_owner_wake as ow
+    _board_on_b_stale_copy_on_a(hosts)
+    hosts("b")
+    cards = [_blocked_for_input("s1", title=f"c{n}") for n in range(3)]
+    with kbc.connect_closing() as conn:
+        events = [conn.execute("SELECT MAX(id) FROM task_events WHERE task_id = ? AND kind = 'blocked'",
+                               (card,)).fetchone()[0] for card in cards]
+    state = ow.WakeState(tmp_path / "wake.json")
+    state.cursors["default"] = state.comment_floor["default"] = events[2]   # the scan got to the third,
+    state.row_failures[f"default|{events[1]}"] = 1                          # past the second, which is owed
+    state.write_owner_wake_state(time.time())
+    doc = json.loads((tmp_path / "wake.json").read_text())
+    assert doc["cursors"]["default"] == events[1] - 1 and doc["reached"] == {"default": events[2]}
+    (tmp_path / "before.json").write_text(json.dumps({key: doc[key] for key in _BEFORE}))     # what it reads and keeps
+    before = ow.WakeState(tmp_path / "before.json")
+    ow.scan(before, time.time(), None)
+    assert {card["task_id"] for card in before.pending.values()} == {cards[1], cards[2]}
+
+
+def test_new_rows_and_owed_rows_take_turns_when_one_row_takes_the_boards_whole_part(hosts, monkeypatch):
+    """Prism 814c27c9bf25 (round 3). With new rows always first, a new row at every scan that took the board's
+    whole part kept an owed row unread for as long as new rows came."""
+    from gateway import kanban_owner_wake as ow
+    _board_on_b_stale_copy_on_a(hosts)
+    hosts("b")
+    owed = _blocked_for_input("s1", title="owed")
+    with kbc.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET title = CAST(X'FF41' AS TEXT) WHERE id = ?", (owed,))
+    state = ow.home_scan(_scan_state(), time.time())
+    assert len(state["row_failures"]) == 1 and state["pending"] == {}
+    with kbc.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET title = 'readable again' WHERE id = ?", (owed,))
+    real = ow._classify_row
+
+    def slow(*args):
+        time.sleep(0.6)  # health: allow HX013 -- the slow classification is the behaviour under test
+        return real(*args)
+    monkeypatch.setattr(ow, "_classify_row", slow)
+    new = []
+    for _ in range(2):
+        new.append(_blocked_for_input("s1", title="new"))
+        state = ow.home_scan(_sent_again(state, within=0.5), time.time())
+    assert _held_cards(state) == {new[0], owed}         # the new row, then the owed one; the second new row is next
+    assert state["row_failures"] == {}

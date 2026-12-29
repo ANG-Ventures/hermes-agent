@@ -45,7 +45,27 @@ class _RowByRow:
         ids, after = owed_ids(state, slug), state.resume.get(slug)
         if not ids:
             state.resume.pop(slug, None)
+            state.resume.pop(f"{slug}|owed first", None)
         return ids if after is None else [i for i in ids if i > after] + [i for i in ids if i <= after]
+
+    @staticmethod
+    def in_turn(state: Any, slug: str, fresh: Iterable, again: Iterable):
+        """One new row, one owed row, and so on until both are read or the time is up. The scan that ends on a new
+        row leaves word (``state.resume``) for the next one to start with an owed row: when one row takes the
+        board's whole part at every scan, the two kinds still take turns."""
+        key = f"{slug}|owed first"
+        new, old = iter(fresh), iter(again)
+        turn, last = [old, new] if state.resume.pop(key, None) else [new, old], None
+        while turn:
+            for rows in list(turn):
+                row = next(rows, None)
+                if row is None:
+                    turn.remove(rows)
+                    continue
+                last = rows
+                yield row
+        if last is new:
+            state.resume[key] = True
 
     def rows(self, state: Any, slug: str, stop: Optional[float], source: Iterable, owed: bool = False):
         """The rows of ``source`` (``kanban_db_notify.rows_one_by_one``) that can be read and sent, until ``stop``.
