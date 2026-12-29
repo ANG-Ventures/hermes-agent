@@ -341,10 +341,28 @@ def test_the_turn_row_names_the_route_of_the_accepted_call_not_the_restored_one(
     assert _rows(home)[1] == ["other"]
 
 
-@pytest.mark.parametrize("ending", ["fails", "abandoned"])
+@pytest.mark.parametrize("sent, slot", [("other-model", ""), ("wire/" + MODEL, "spark")])
+def test_a_model_only_middleware_put_in_the_request_does_not_carry_the_slot(home, monkeypatch, sent, slot):
+    """Prism c1f1a9c42c72: the agent stays on its slot, the request does not. A wire form the agent itself
+    built (row 2) is still the slot's model."""
+    _configure(home, SPARK)
+    agent = _agent("spark-ds41f")
+    agent._model_slot = "spark"
+    if slot:
+        build = agent._build_api_kwargs
+        monkeypatch.setattr(agent, "_build_api_kwargs", lambda *a, **k: {**build(*a, **k), "model": sent})
+    else:
+        monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware",
+                            lambda kwargs, dispatch, **_k: dispatch({**kwargs, "model": sent}))
+    agent.run_conversation("hello")
+    assert _turn_row(home)[1:3] == (sent, slot)
+
+
+@pytest.mark.parametrize("ending", ["fails", "abandoned", "signaled"])
 def test_a_route_that_answered_nothing_does_not_name_the_turn(home, ending):
     """The stored shape: a fallback answers, then errors; the session is put back on its primary, which
     never answers before the turn ends."""
+    import cli as cli_mod
     from agent.turn_finalizer import emit_abandoned_session_ends
 
     _configure(home, {**SPARK, **OTHER})
@@ -356,8 +374,11 @@ def test_a_route_that_answered_nothing_does_not_name_the_turn(home, ending):
             seen.append("answered")
             return _response(tool=True)
         _use(agent, "spark-ds41f", slot="spark")
-        if ending == "abandoned" and len(seen) == 1:
-            emit_abandoned_session_ends([agent], "shutdown")
+        if ending != "fails" and len(seen) == 1:
+            if ending == "abandoned":
+                emit_abandoned_session_ends([agent], "shutdown")
+            else:  # SIGTERM to a kanban worker
+                cli_mod._emit_interrupted_session_end(SimpleNamespace(agent=agent), reason="signal_15")
             seen.append(_turn_row(home))
         agent._interrupt_requested = True
         raise RuntimeError("primary is down")
@@ -366,7 +387,7 @@ def test_a_route_that_answered_nothing_does_not_name_the_turn(home, ending):
     agent.run_conversation("hello")
     want = ("other", "other-model", "", "other")
     assert _turn_row(home) == want
-    assert seen[1:] == ([want] if ending == "abandoned" else [])
+    assert seen[1:] == ([] if ending == "fails" else [want])
 
 
 def test_a_turn_answered_on_two_routes_names_the_last_and_stays_mixed(home):

@@ -50,11 +50,23 @@ def recorded_provider(agent: Any, route: Optional[dict] = None) -> str:
     return route.get("billing_provider") or route["provider"]
 
 
-def turn_route(agent: Any, turn_calls: Optional[list[dict[str, Any]]]) -> dict[str, str]:
+def turn_route(agent: Any, turn_calls: list[dict[str, Any]]) -> dict[str, str]:
     """The route a turn is recorded under: the dispatch snapshot of its last accepted call, never the live
     route, which a later failed fallback (or a voice turn's end) has already put back on the primary. A
     turn with no accepted call has only the live route to name (Prism 3931f89e7f03)."""
-    return next((call["route"] for call in reversed(turn_calls or []) if call.get("route")), None) or live_route(agent)
+    return next((call["route"] for call in reversed(turn_calls) if call.get("route")), None) or live_route(agent)
+
+
+def sent_route(agent: Any, request: Any, built: tuple[Any, Any]) -> dict[str, str]:
+    """The live route with the model ``request`` carries. ``built`` is (live model, request model) before any
+    middleware: the wire form of the live model keeps the slot; a model middleware put in has none."""
+    route = live_route(agent)
+    sent = request.get("model") if isinstance(request, dict) else None
+    if isinstance(sent, str) and sent:
+        if sent != route["model"] and (route["model"], sent) != built:
+            route["model_slot"] = ""
+        route["model"] = sent
+    return route
 
 
 def live_route(agent: Any) -> dict[str, str]:

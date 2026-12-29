@@ -1404,6 +1404,15 @@ def _session_end_lock(agent):
         return slots.setdefault("_session_end_emit_lock", threading.RLock())
 
 
+def published_turn_calls(agent, turn_id):
+    """The loop's live call list for ``turn_id``. Published as a (turn_id, list) pair, so a raise before the
+    loop published it for THIS turn can never attribute the previous turn's calls."""
+    published = getattr(agent, "_blackbox_turn_calls", None)
+    if isinstance(published, tuple) and len(published) == 2 and published[0] == turn_id and isinstance(published[1], list):
+        return published[1]
+    return []
+
+
 def emit_unfinalized_session_end(agent, turn_id, *, result=None, exc=None, abandoned_reason=None):
     """Backstop: fire ``on_session_end`` for a turn that bypassed ``finalize_turn``.
 
@@ -1431,12 +1440,8 @@ def emit_unfinalized_session_end(agent, turn_id, *, result=None, exc=None, aband
             return False
         if abandoned_reason and getattr(agent, "_session_end_abandoned_turn_id", None) == turn_id:
             return False
-        # Both are (turn_id, value) pairs so a raise before the loop published
-        # them for THIS turn can never attribute the previous turn's data.
-        published = getattr(agent, "_blackbox_turn_calls", None)
-        turn_calls = []
-        if isinstance(published, tuple) and len(published) == 2 and published[0] == turn_id:
-            turn_calls = published[1] if isinstance(published[1], list) else []
+        turn_calls = published_turn_calls(agent, turn_id)
+        # A (turn_id, value) pair, as in ``published_turn_calls``.
         published_msg = getattr(agent, "_turn_original_user_message", None)
         user_message = None
         if isinstance(published_msg, tuple) and len(published_msg) == 2 and published_msg[0] == turn_id:
