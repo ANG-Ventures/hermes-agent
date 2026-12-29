@@ -344,6 +344,7 @@ class _ResponsesStream:
         self.final_response_text = ""
         self.transformed_final = ""  # non-append transform_llm_output rewrite; replaces the deltas
         self.agent_error: Optional[str] = None
+        self.error_code = "agent_error"  # a refused turn puts its wire code here (``session_deleted``)
         self.usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
         self.terminal_snapshot_persisted = False
         self.recorded_events: list[tuple] = []  # (event_type, data) as written, for idempotent replay
@@ -398,7 +399,7 @@ class _ResponsesStream:
         env = self.envelope(status)
         env["output"] = output
         if error is not None:
-            env["error"] = ({"code": "agent_error", "message": error} if self.durable_key
+            env["error"] = ({"code": self.error_code, "message": error} if self.durable_key
                             else {"message": error, "type": "server_error"})
         env["usage"] = self._api._responses_usage_payload(self.usage)
         return env
@@ -632,6 +633,7 @@ class _ResponsesStream:
     async def collect_result(self, agent_task) -> None:
         """Await the agent; when it produced a final_response but streamed no deltas
         (some providers only emit the full text at the end), emit one fallback delta."""
+        from persistence import AuthorityRefusal
         try:
             result, agent_usage = await agent_task
             self.result = result
@@ -658,6 +660,8 @@ class _ResponsesStream:
                 self.agent_error = self._api._redact_api_error_text(result["error"])
         except Exception as e:
             logger.error("Error running agent for streaming responses: %s", e, exc_info=True)
+            if isinstance(e, AuthorityRefusal):
+                self.error_code = e.reason
             self.agent_error = self._api._redact_api_error_text(e)
 
     async def close_message_item(self) -> None:

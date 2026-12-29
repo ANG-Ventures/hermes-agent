@@ -1,5 +1,6 @@
 """A session delete also takes the Responses replay records of that session: an exact retry is refused
 409 ``session_deleted`` like the Chat Completions path, never answered from ``response_store.db``."""
+import json
 import sqlite3
 from contextlib import closing
 
@@ -39,6 +40,15 @@ async def _ask(client, text, **body):
     return response, await response.text()
 
 
+def _error_code(text, stream):
+    """The refusal's wire code: in the 409 body, or in the ``response.failed`` event of a stream."""
+    if not stream:
+        return json.loads(text)['error']['code']
+    frames = [json.loads(line[6:]) for line in text.splitlines() if line.startswith('data: {')]
+    failed, = [frame for frame in frames if frame.get('type') == 'response.failed']
+    return failed['response']['error']['code']
+
+
 def _replay_records(home):
     with closing(sqlite3.connect(home / 'response_store.db')) as conn:
         return [data for (data,) in conn.execute("SELECT data FROM responses WHERE response_id LIKE 'idem:%'")]
@@ -59,7 +69,7 @@ async def test_an_exact_retry_after_a_delete_is_refused(served, tmp_path, first_
 
         assert not [record for record in _replay_records(tmp_path) if 'heron' in record]
         again, text = await _ask(client, 'heron', stream=retry_stream)
-        assert 'session_deleted' in text and 'answer' not in text, text
+        assert _error_code(text, retry_stream) == 'session_deleted' and 'answer' not in text, text
         assert retry_stream or again.status == 409
         same, same_text = await _ask(client, 'bittern')
         assert same.status == 200 and same_text == kept_text, 'a live session lost its replay record'
@@ -105,7 +115,7 @@ async def test_a_refused_streaming_retry_keeps_the_stored_response(served, owner
         stored = api._current_response_store().get(response_id)
         assert sessions_cmd._delete(owner.persistence, first.headers['X-Hermes-Session-Id'])
         _again, text = await _ask(client, 'heron', stream=True)
-        assert 'session_deleted' in text, text
+        assert _error_code(text, True) == 'session_deleted', text
         kept = await client.get('/v1/responses/' + response_id, headers=_AUTH)
         assert (await kept.json())['status'] == 'completed'
         assert api._current_response_store().get(response_id) == stored
@@ -139,7 +149,7 @@ async def test_deleting_only_the_continuation_refuses_the_answer_it_sent(served,
         assert (first.headers['X-Hermes-Session-Id'] == 'continuation') is not first_stream
         assert sessions_cmd._delete(owner.persistence, 'continuation')
         again, text = await _ask(client, 'heron', store=False, stream=retry_stream)
-        assert 'session_deleted' in text and 'answer' not in text, text
+        assert _error_code(text, retry_stream) == 'session_deleted' and 'answer' not in text, text
         assert retry_stream or again.status == 409
     assert _replay_records(tmp_path) == []
     assert calls == ['heron']
