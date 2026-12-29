@@ -1087,8 +1087,8 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                 try:
                     item = (None if r["kind"] == "commented" and int(r["id"]) <= comment_floor
                             else _classify_row(kb, conn, r, pr_health, memo, each is None))
-                    if passed:
-                        json.dumps(item)    # what the classifier read beside the row is this row's too
+                    if item is not None:    # what _queue_row holds of it: one BLOB in there and no state is saved
+                        json.dumps([item, r["task_id"], r["home_sid"], r["title"]])
                 except Exception as exc:
                     if passed:  # that row only: named, passed, and read again
                         late.failed(state, slug, int(r["id"]), exc)

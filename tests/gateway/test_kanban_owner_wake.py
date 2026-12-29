@@ -1007,6 +1007,29 @@ def test_p1_classification_failure_does_not_advance_cursor(env, monkeypatch):
     assert "ruling?" in env["adapter"].handled[-1].text
 
 
+@pytest.mark.parametrize("blob_in", ["title", "child status"])
+def test_a_wake_that_cannot_be_saved_costs_that_wake_only(env, blob_in):
+    """t_ffedb05f: queued, it made every state write of the gateway raise, and with it every tick before delivery."""
+    bad, good = _card(env, title="bad"), _card(env, title="good")
+    child = _card(env, title="child", parents=(bad,))
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        if blob_in == "title":
+            conn.execute("UPDATE tasks SET title = X'FF41' WHERE id = ?", (bad,))
+        else:
+            conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (bad,))
+            conn.execute("UPDATE tasks SET status = X'FF41' WHERE id = ?", (child,))
+    state = _held_state(env, 0)
+    _event(bad, *(("blocked", {"kind": "needs_input", "reason": "lost"}) if blob_in == "title" else ("completed", {})))
+    _event(good, "blocked", {"kind": "needs_input", "reason": "ruling?"})
+    for n in range(1, ow.ROW_RETRY_LIMIT):
+        assert asyncio.run(ow.tick(env["runner"], now=1000.0 + n, state=state)) == 0
+        assert list(state.row_failures.values()) == [n] and state.pending == {}     # counted, tried again
+    assert asyncio.run(ow.tick(env["runner"], now=1100.0, state=state)) == 1        # skipped: the next card's wake
+    assert "ruling?" in _one_turn(env, env["adapter"].handled) and state.row_failures == {}
+    with kb.connect_closing() as conn:
+        assert ow.WakeState(state.path).cursors == {"default": kb.max_event_id(conn)}   # and the state is saved
+
+
 def test_p1_rehomed_while_held_does_not_wake_old_owner(env):
     tid = _card(env)
     _event(tid, "blocked", {"kind": "needs_input", "reason": "first"})
