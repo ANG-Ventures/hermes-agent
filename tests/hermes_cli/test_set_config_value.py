@@ -964,6 +964,9 @@ class TestConfigGetRedaction:
         # .env-routed keys are credentials unless the suffix is a known non-secret shape.
         ("FAL_KEY", "FAL_KEY=" + SECRET, "", True),
         ("VOICE_TOOLS_OPENAI_KEY", "VOICE_TOOLS_OPENAI_KEY=" + SECRET, "", True),
+        # The OpenAI door keys end in no credential suffix, so only their names mark them (t_9d9a28c2).
+        ("OPENAI_DOOR_KEY_DEDUP", "OPENAI_DOOR_KEY_DEDUP=" + SECRET, "", True),
+        ("OPENAI_DOOR_KEY_VOICE", "OPENAI_DOOR_KEY_VOICE=" + SECRET, "", True),
         ("TERMINAL_SSH_HOST", "TERMINAL_SSH_HOST=" + SECRET, "", False),
         ("mcp_servers.s.env.AWS_SECRET_ACCESS_KEY", "", "    env: {AWS_SECRET_ACCESS_KEY: " + SECRET + "}\n", True),
         # Hyphenated header names fold to snake_case before matching (#84153 reviewer case).
