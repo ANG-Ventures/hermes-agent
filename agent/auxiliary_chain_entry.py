@@ -70,6 +70,24 @@ def pair_entry_key(entry: dict[str, Any], label: str) -> Optional[dict[str, Any]
     return _pair(entry, aux._fallback_entry_api_key(entry), label)
 
 
+def pair_task_key(task: Optional[str], provider: str, model: Optional[str], base_url: Optional[str],
+                  key: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """``(base_url, api_key)`` of an ``auxiliary.<task>`` block by the rule of :func:`pair_entry_key`.
+
+    Only for the block's OWN key. Stored, pool and main-runtime keys also reach the routers without the URL of their
+    row; pairing one of those here would send a relay's key to the provider's public address. Two blocks are left
+    alone: Z.AI, whose endpoint is detected per profile and not per key, and ``vision``, whose resolver drops a key
+    that has no URL.
+    """
+    from agent import auxiliary_client as aux
+
+    if not key or task == "vision" or aux._normalize_aux_provider(provider) == "zai":
+        return base_url, key
+    route = pair_entry_key({"provider": provider, "model": model, "base_url": base_url, "api_key": key},
+                           f"auxiliary.{task}")
+    return (route["base_url"] if route else base_url), key
+
+
 def own_route_entry(entry: dict[str, Any], label: str) -> Optional[dict[str, Any]]:
     """:func:`pair_entry_key` for a summary fallback, which is also skipped when it gives a built-in provider a
     ``base_url`` without a key: that provider's stored credential would go to the entry's URL. Keyless ``custom``
