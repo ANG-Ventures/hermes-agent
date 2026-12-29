@@ -280,7 +280,7 @@ VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
 #                        whose PR is still open (a reviewer-held draft) keeps
 #                        the gate (t_ab2499c5). Only a parent that closes with
 #                        NO recorded PR releases it on close. The release
-#                        rewrites the edge to ``derived-from``
+#                        keeps the kind with records.landing on, else rewrites to ``derived-from``
 #                        (kanban_after_merge.py). Use it for a child that is
 #                        itself part of the parent's close condition (Prism
 #                        residue, an acceptance drill after merge), where a
@@ -296,7 +296,7 @@ VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
 # stops gating when the dispatcher releases it, so every gate reads one list.
 GATING_LINK_KINDS = (LINK_KIND_BLOCKS, LINK_KIND_AFTER_MERGE)
 # A gating edge is OPEN while its parent is not terminal, and an ``after-merge``
-# edge stays open until the release rewrites it, even past a done parent
+# edge stays open until released, even past a done parent
 # (t_ab2499c5). Every "are the parents satisfied" read uses this, aliased l/p.
 _EDGE_OPEN_SQL = f"(p.status NOT IN ('done', 'archived') OR l.kind = '{LINK_KIND_AFTER_MERGE}')"
 
@@ -10089,7 +10089,7 @@ def unreleased_sql() -> str:
 def gating_parents(conn, child_id):
     return [r[0] for r in conn.execute(
         f"SELECT l.parent_id FROM task_links l WHERE l.child_id=? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()}"
-        f"{unreleased_sql()} ORDER BY l.parent_id", (child_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS))]
+        " ORDER BY l.parent_id", (child_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS))]
 
 
 def _forget_release(conn, parent_id, child_id):
@@ -10099,8 +10099,7 @@ def _forget_release(conn, parent_id, child_id):
 
 
 def _had_after_merge_release(conn: sqlite3.Connection, task_id: str) -> bool:
-    """True when an ``after-merge`` edge into ``task_id`` was released (and so
-    rewritten to ``derived-from``): the dependency was real and is satisfied."""
+    """True when an ``after-merge`` edge into ``task_id`` was released: the dependency was real and is satisfied."""
     if record_switch.mode("landing") == "on" and conn.execute(
             "SELECT 1 FROM task_link_releases WHERE child_id=? LIMIT 1", (task_id,)).fetchone():
         return True
@@ -10271,7 +10270,7 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
         if _latest_block_source(conn, task_id) != "initial_status" or not (
                 parents or _had_after_merge_release(conn, task_id)):
             return None
-    # A still-present after-merge edge is open even past a done parent.
+    # An unreleased after-merge edge is open even past a done parent.
     if not all(p["status"] in ("done", "archived") and p["kind"] != LINK_KIND_AFTER_MERGE for p in parents):
         return None
     resume_status = _resume_status_from_events(conn, task_id)

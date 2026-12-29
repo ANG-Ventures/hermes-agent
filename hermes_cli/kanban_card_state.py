@@ -1,7 +1,6 @@
 """Close is a board fact. Landing is computed from implementing PRs, never prose."""
 from __future__ import annotations
 
-import json
 import sqlite3
 
 from hermes_cli import kanban_db_attrs as attrs, kanban_pr_gate as gate, kanban_records as records
@@ -15,8 +14,8 @@ def record_close(conn, task_id, kind, *, archive=False):
     if kind is not None and kind not in CLOSE_KINDS:
         kind = "completed"
     # Archiving an already completed card must not replace its close reason.
-    sql = "UPDATE tasks SET close_kind=? WHERE id=?" + (" AND close_kind IS NULL" if archive else "")
-    records.write(conn, "landing", lambda: conn.execute(sql, (kind, task_id)))
+    records.write(conn, "landing", lambda: conn.execute(
+        "UPDATE tasks SET close_kind=? WHERE id=? AND (NOT ? OR close_kind IS NULL)", (kind, task_id, archive)))
 
 
 def implementing(conn, task_id):
@@ -31,11 +30,12 @@ def implementing(conn, task_id):
 def _no_pr(conn, task_id):
     if record_switch.mode("attrs") == "on" and attrs.read_attrs(conn, task_id, "no_pr"):
         return True
-    row = conn.execute("SELECT body FROM tasks WHERE id=?", (task_id,)).fetchone()
-    if row and attrs._NO_PR.search(row[0] or ""):
+    from hermes_cli import kanban_db as kb
+    task = kb.get_task(conn, task_id)
+    if task and attrs._NO_PR.search(task.body or ""):
         return True
-    run = conn.execute("SELECT metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
-    meta = json.loads(run[0]) if run and run[0] else None
+    run = kb.latest_run(conn, task_id)
+    meta = run.metadata if run else None
     return isinstance(meta, dict) and meta.get("no_pr") is True
 
 

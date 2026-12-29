@@ -100,7 +100,7 @@ def _status(conn: sqlite3.Connection, card: str) -> str:
 
 
 def _gating(conn: sqlite3.Connection, child: str, parent: str) -> bool:
-    return dict(kb.parent_links(conn, child)).get(parent) in kb.GATING_LINK_KINDS
+    return parent in kb.gating_parents(conn, child)
 
 
 def _boards_own(conn: sqlite3.Connection, row: _Row) -> bool:
@@ -482,7 +482,9 @@ class _Run:
         before is written first: a run killed after the link finds that row (no looks, not linked) and keeps it."""
         conn, at = self.conn, cap.link_at(self.conn, row.parent, row.child)
         was = dict(kb.parent_links(conn, row.child)).get(row.parent, "")
-        gates = was in kb.GATING_LINK_KINDS
+        gates = _gating(conn, row.child, row.parent)
+        if was == kb.LINK_KIND_AFTER_MERGE and not gates:
+            was = kb.LINK_KIND_DERIVED_FROM  # restore provenance, never recreate a satisfied gate
         if gates and (row.child, row.blocker) in self.rows and not row.looks:
             was = row.was
         row = row._replace(was=was, looks=0)

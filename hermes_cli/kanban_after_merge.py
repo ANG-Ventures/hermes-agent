@@ -9,8 +9,8 @@ an operator unlinked by hand.
 
 An ``after-merge`` edge gates like ``blocks`` (every gating query reads
 :data:`kanban_db.GATING_LINK_KINDS`) until :func:`release_merged_edges`
-sees every fleet PR the parent's runs recorded read MERGED. It then rewrites
-the edge to ``derived-from`` (the lineage stays, the gate goes) and the same
+sees every fleet PR the parent's runs recorded read MERGED. It then records a release
+(legacy: rewrites the edge to ``derived-from``) and the same
 dispatcher tick promotes the child. The parent's status does not release it:
 a parent marked ``done`` while its PR is still open (t_ccdca9ef, completed at
 2026-10-18 02:02 with hermes-home#4662 a reviewer-held draft) keeps the gate
@@ -36,6 +36,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+from hermes_cli import kanban_card_state as landing, kanban_records as records, record_switch
 from hermes_cli import kanban_event_status as _status
 from hermes_cli import kanban_superseded_open as _sopen
 
@@ -139,7 +140,7 @@ def _batch_reads(conn: sqlite3.Connection, parents: list, query_fn: QueryFn, now
         return None
     plan: dict = {}
     for parent_id in parents:
-        for ref in _fleet_refs(conn, parent_id):
+        for ref in _fleet_refs(conn, parent_id) or ():
             key = (ref.repo, ref.number)
             if len(plan) < budget and key not in plan and _cached(ref, query_fn, now) is None:
                 plan[key] = ref
@@ -159,12 +160,31 @@ def _batch_reads(conn: sqlite3.Connection, parents: list, query_fn: QueryFn, now
     return out
 
 
-def _fleet_refs(conn: sqlite3.Connection, parent_id: str) -> list:
+def _fleet_refs(conn: sqlite3.Connection, parent_id: str) -> Optional[list]:
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_open_pr as _open_pr
 
-    return _open_pr.split_fleet(_open_pr.extract_pr_refs(
-        survivor_pr=kb._card_recorded_pr_refs(conn, parent_id)))[0]
+    refs = kb._card_recorded_pr_refs(conn, parent_id)
+    if record_switch.mode("landing") == "on":
+        try:
+            rows = landing.implementing(conn, parent_id)
+        except records.RecordsUnreadable:
+            return None  # not evidence of a PR-less parent
+        # Never lose a legacy prerequisite during partial records coverage.
+        refs = _sopen.honour_successors(conn, parent_id, [*refs, *(str(ref) for ref, _ in rows)])
+    return _open_pr.split_fleet(_open_pr.extract_pr_refs(survivor_pr=refs))[0]
+
+
+def _release(conn, parent, child, why):
+    """Caller holds the write lock and has rechecked both the edge and the verdict."""
+    mode = record_switch.mode("landing")
+    if mode != "on":
+        conn.execute("UPDATE task_links SET kind='derived-from' WHERE parent_id=? AND child_id=?",
+                     (parent, child))
+    at = int(time.time())
+    records.write(conn, "landing", lambda: conn.execute(
+        "INSERT OR REPLACE INTO task_link_releases(parent_id,child_id,released_at,released_why) "
+        "VALUES (?,?,?,?)", (parent, child, at, why)))
 
 
 @dataclass(frozen=True)
@@ -260,9 +280,9 @@ def release_merged_edges(
     max_lookups: int = MAX_LOOKUPS_PER_TICK,
     now: Optional[float] = None,
 ) -> list[tuple[str, str]]:
-    """Rewrite every ``after-merge`` edge whose parent's recorded fleet PRs all
-    read MERGED (or closed and settled another way, see the module docstring)
-    to ``derived-from``; return the released ``(parent, child)`` pairs. An OPEN (draft or not) or unreadable PR keeps the gate, open
+    """Release every ``after-merge`` edge whose parent's recorded fleet PRs all
+    read MERGED (or closed and settled another way, see the module docstring);
+    return the released ``(parent, child)`` pairs. An OPEN (draft or not) or unreadable PR keeps the gate, open
     parent or done one alike. A parent with no recorded PR is left to
     :func:`release_prless_closed_parents`. Lookups happen before the short
     write txn, which re-reads the parent's PR set and skips any parent whose
@@ -272,7 +292,7 @@ def release_merged_edges(
     edges = conn.execute(
         "SELECT l.parent_id, l.child_id FROM task_links l "
         "JOIN tasks c ON c.id = l.child_id "
-        "WHERE l.kind = ? "
+        f"WHERE l.kind = ?{kb.unreleased_sql()} "
         "AND c.status NOT IN ('done', 'archived') ORDER BY l.parent_id, l.child_id",
         (kb.LINK_KIND_AFTER_MERGE,),
     ).fetchall()
@@ -313,7 +333,9 @@ def release_merged_edges(
             # The lookups ran outside the txn: a parent that recorded a new PR,
             # or closed/reopened since, is re-judged next tick, never released
             # on the stale read.
-            if verdict is None or [str(r) for r in _fleet_refs(conn, parent_id)] != verdict.recorded:
+            if verdict is None or [str(r) for r in _fleet_refs(conn, parent_id) or ()] != verdict.recorded:
+                continue
+            if parent_id not in kb.gating_parents(conn, child_id):
                 continue
             waived = _waived_prs(kb.list_events(conn, child_id), parent_id) if verdict.closed else set()
             closed = [pr for pr in verdict.closed if pr not in waived]
@@ -332,21 +354,20 @@ def release_merged_edges(
                 continue
             if not verdict.settled:
                 continue
-            cur = conn.execute(
-                "UPDATE task_links SET kind = ? WHERE parent_id = ? AND child_id = ? AND kind = ? "
-                "AND EXISTS (SELECT 1 FROM tasks c WHERE c.id = ? "
-                "            AND c.status NOT IN ('done', 'archived'))",
-                (kb.LINK_KIND_DERIVED_FROM, parent_id, child_id, kb.LINK_KIND_AFTER_MERGE, child_id),
-            )
-            if cur.rowcount == 1:
-                kb._append_event(conn, child_id, "after_merge_released",
-                                 _release_payload(parent_id, verdict))
+            if conn.execute(
+                "SELECT 1 FROM task_links l JOIN tasks c ON c.id=l.child_id "
+                "WHERE l.parent_id=? AND l.child_id=? AND l.kind=? AND c.status NOT IN ('done', 'archived')",
+                (parent_id, child_id, kb.LINK_KIND_AFTER_MERGE),
+            ).fetchone():
+                payload = _release_payload(parent_id, verdict)
+                _release(conn, parent_id, child_id, payload.get("reason", "merged"))
+                kb._append_event(conn, child_id, "after_merge_released", payload)
                 released.append((parent_id, child_id))
     return released
 
 
 def release_prless_closed_parents(conn: sqlite3.Connection) -> list[tuple[str, str]]:
-    """Rewrite to ``derived-from`` every ``after-merge`` edge whose parent is
+    """Release every ``after-merge`` edge whose parent is
     ``done``/``archived`` and recorded NO fleet PR: there is nothing to merge,
     so the close is the release (the pre-t_ab2499c5 behaviour for that case).
     A closed parent WITH a recorded PR is left to :func:`release_merged_edges`.
@@ -359,11 +380,11 @@ def release_prless_closed_parents(conn: sqlite3.Connection) -> list[tuple[str, s
     edges = conn.execute(
         "SELECT l.parent_id, l.child_id FROM tasks c "
         "CROSS JOIN task_links l ON l.child_id = c.id JOIN tasks p ON p.id = l.parent_id "
-        f"WHERE c.status IN ({', '.join('?' * len(open_statuses))}) AND l.kind = ? "
+        f"WHERE c.status IN ({', '.join('?' * len(open_statuses))}) AND l.kind = ?{kb.unreleased_sql()} "
         "AND p.status IN ('done', 'archived') ORDER BY l.parent_id, l.child_id",
         (*open_statuses, kb.LINK_KIND_AFTER_MERGE),
     ).fetchall()
-    prless = {pid for pid in dict.fromkeys(e["parent_id"] for e in edges) if not _fleet_refs(conn, pid)}
+    prless = {pid for pid in dict.fromkeys(e["parent_id"] for e in edges) if _fleet_refs(conn, pid) == []}
     released: list[tuple[str, str]] = []
     if not prless:
         return released
@@ -374,16 +395,15 @@ def release_prless_closed_parents(conn: sqlite3.Connection) -> list[tuple[str, s
                 continue
             # The PR-less read ran outside the txn: a parent that recorded a PR
             # meanwhile waits for that PR to merge, never released on the stale read.
-            if _fleet_refs(conn, parent_id):
+            if _fleet_refs(conn, parent_id) != [] or parent_id not in kb.gating_parents(conn, child_id):
                 continue
-            cur = conn.execute(
-                "UPDATE task_links SET kind = ? WHERE parent_id = ? AND child_id = ? AND kind = ? "
-                "AND EXISTS (SELECT 1 FROM tasks p WHERE p.id = ? "
-                "            AND p.status IN ('done', 'archived'))",
-                (kb.LINK_KIND_DERIVED_FROM, parent_id, child_id, kb.LINK_KIND_AFTER_MERGE, parent_id),
-            )
-            if cur.rowcount == 1:
-                kb._append_event(conn, child_id, "after_merge_released",
-                                 {"parent": parent_id, "prs": [], "reason": "parent_closed_without_pr"})
+            if conn.execute(
+                "SELECT 1 FROM task_links l JOIN tasks p ON p.id=l.parent_id "
+                "WHERE l.parent_id=? AND l.child_id=? AND l.kind=? AND p.status IN ('done', 'archived')",
+                (parent_id, child_id, kb.LINK_KIND_AFTER_MERGE),
+            ).fetchone():
+                payload = {"parent": parent_id, "prs": [], "reason": "parent_closed_without_pr"}
+                _release(conn, parent_id, child_id, payload.get("reason", "merged"))
+                kb._append_event(conn, child_id, "after_merge_released", payload)
                 released.append((parent_id, child_id))
     return released

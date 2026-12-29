@@ -135,3 +135,50 @@ def test_linear_rebuild(board, kanban_home):
     assert [(k, a[k], b[k]) for k in a if a[k] != b[k]] == [
         ("tasks.close_kind", ["completed", None], [None, None]),
         ("task_link_releases", ["parent_closed_without_pr"], [])]
+
+
+@pytest.mark.parametrize("value,write", [("on", False), ("invalid", False), ("shadow", True)])
+def test_legacy_mode(board, kanban_home, value, write):
+    (kanban_home / "config.yaml").write_text(f"records: {{landing: {value}}}\n")
+    p = kb.create_task(board, title="first")
+    c = kb.create_task(board, title="next", parents=[p], parents_kind="after-merge")
+    assert kb.complete_task(board, p, summary="finished")
+    kb.recompute_ready(board)
+    assert kb.parent_links(board, c) == [(p, "derived-from")]
+    assert bool(board.execute("SELECT * FROM task_link_releases").fetchall()) is write
+    assert board.execute("SELECT close_kind FROM tasks WHERE id=?", (p,)).fetchone()[0] == ("completed" if write else None)
+
+
+def test_relink_and_unlink(board):
+    p, c = pair(board)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    kb.recompute_ready(board)
+    assert kb.unsatisfied_parents(board, c) == []
+    assert kb.link_tasks(board, p, c, kind="after-merge")
+    assert not kb._parents_satisfied(board, c)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    assert kb.unlink_tasks(board, p, c)
+    assert not board.execute("SELECT 1 FROM task_link_releases").fetchall()
+
+
+def test_superseded_and_archive(board):
+    def kind(tid):
+        return board.execute("SELECT close_kind FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+    a = kb.create_task(board, title="first", assignee="daedalus")
+    assert kb.claim_task(board, a)
+    assert kb.complete_task(board, a, superseded_by="t_0c5ac29a -> #889")
+    assert kind(a) == "superseded"
+    assert kb.archive_task(board, a) and kind(a) == "superseded"
+    b = kb.create_task(board, title="discard")
+    assert kb.archive_task(board, b) and kind(b) == "abandoned"
+
+
+def test_record_only_parent_is_not_prless(board):
+    p = kb.create_task(board, title="first")
+    c = kb.create_task(board, title="next", parents=[p], parents_kind="after-merge")
+    board.execute("UPDATE tasks SET status='done' WHERE id=?", (p,))
+    board.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) "
+                  "VALUES (?,'ang-ventures/hermes-agent',4,'implements','verb',1)", (p,))
+    assert not am.release_prless_closed_parents(board)
+    assert not am.release_merged_edges(board, query_fn=_oracle("OPEN"))
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
