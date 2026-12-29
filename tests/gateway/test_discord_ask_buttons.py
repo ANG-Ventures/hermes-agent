@@ -348,6 +348,21 @@ async def test_tap_the_running_turn_took_is_settled(monkeypatch, mode, text_mode
 
 
 @pytest.mark.asyncio
+async def test_a_tap_behind_a_running_turn_is_taken_during_a_drain(monkeypatch):
+    """A drain refuses new turns only; the running one still takes what is said to it."""
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question())
+    runner, _key = _busy(adapter, monkeypatch, mode="steer", agent=MagicMock())
+    runner._resolve_busy_steer_or_redirect = AsyncMock(
+        return_value=SimpleNamespace(effective_mode="steer", steered=True, redirected=False))
+    adapter.gateway_runner, runner._external_drain_active = runner, True
+    tap = _tap(buttons[0])
+    await ask_buttons.handle_interaction(adapter, tap)
+    tap.message.edit.assert_awaited_once()
+    assert len(_taps(adapter)) == 1
+
+
+@pytest.mark.asyncio
 async def test_failed_tap_stays_open_when_the_other_question_settles_first():
     adapter = _adapter()
     buttons = await _ask(adapter, _question("Q1?", prefix="1. "), _question("Q2?", prefix="2. "))
@@ -600,13 +615,19 @@ async def test_a_reply_the_runner_refuses_leaves_the_buttons_live(refuse, monkey
     assert list(edits) == [9001]
 
 
+def _refuse_restarting(runner, monkeypatch):
+    monkeypatch.setattr(runner, "_draining", True)
+
+
 @pytest.mark.asyncio
-async def test_a_tap_in_a_muted_chat_leaves_no_record_and_the_question_open(monkeypatch, tmp_path):
+@pytest.mark.parametrize("refuse", [
+    _refuse_paused, _refuse_muted, _refuse_draining, _refuse_restarting, _refuse_session_limit])
+async def test_a_tap_the_runner_would_drop_leaves_no_record_and_the_question_open(refuse, monkeypatch, tmp_path):
     adapter = _adapter()
     buttons = await _ask(adapter, _question())
     runner = adapter.gateway_runner = _live(adapter, monkeypatch, tmp_path)
-    with monkeypatch.context() as muted:
-        _refuse_muted(runner, muted)
+    with monkeypatch.context() as refusal:
+        refuse(runner, refusal)
         tap = _tap(buttons[0])
         await ask_buttons.handle_interaction(adapter, tap)
         await _settled(adapter)
@@ -615,6 +636,7 @@ async def test_a_tap_in_a_muted_chat_leaves_no_record_and_the_question_open(monk
     tap.followup.send.assert_awaited_once()
     assert _taps(adapter) == {} and _open(adapter) == 1
 
+    runner._external_drain_active = False
     await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
     await _settled(adapter)
     runner._run_agent.assert_awaited_once()
