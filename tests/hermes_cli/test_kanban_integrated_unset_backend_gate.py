@@ -300,8 +300,50 @@ def _blob(rev: str, rel: str) -> str | None:
 
 
 # Later edits OF a line a slice commit wrote, reviewed one by one: (file, text now, text the commit wrote). The revert
-# runs on the commit's text and the later edit is put back, so both arms carry it.
+# runs on the commit's text and the later edit is put back, so both arms carry it. When the later edit REMOVED a store
+# call the commit routed, a fourth text says what stood there before the commit: the revert turns the third into it.
 LATER_LINE_EDITS = (
+    # #2215 writes the send-back comment inside request_changes (human_mirror=), so the separate add_comment is gone
+    ("hermes_cli/kanban.py",
+     '''            return 1
+
+        print(
+            f"Requested changes for {tid}"
+''',
+     '''            return 1
+        if worker_run is None:
+            # Human lane: the implementer resumes from the thread, so the
+            # verdict lands there as the rework comment (the run summary
+            # carries it too).
+            _unused_run, session_ref = safe_comment_provenance(tid)
+            kb.SqliteRecordStore(conn).add_comment(
+                tid, _profile_author(), sendback_body,
+                run_id=(
+                    held_run if held_run is not None
+                    else getattr(kb.SqliteRecordStore(conn).latest_run(tid), "id", None)
+                ),
+                session_ref=session_ref,
+            )
+        print(
+            f"Requested changes for {tid}"
+''',
+     '''            return 1
+        if worker_run is None:
+            # Human lane: the implementer resumes from the thread, so the
+            # verdict lands there as the rework comment (the run summary
+            # carries it too).
+            _unused_run, session_ref = safe_comment_provenance(tid)
+            kb.add_comment(
+                conn, tid, _profile_author(), sendback_body,
+                run_id=(
+                    held_run if held_run is not None
+                    else getattr(kb.latest_run(conn, tid), "id", None)
+                ),
+                session_ref=session_ref,
+            )
+        print(
+            f"Requested changes for {tid}"
+'''),
     # D3-18 resolves the owned task through Execution immediately above the routed self_task read.
     ("tools/kanban_tools.py", 'self_tid = _owned_worker_task_id()',
      'self_tid = (os.environ.get("HERMES_KANBAN_TASK")\n                    if _is_dispatcher_owned_worker() else None)'),
@@ -387,14 +429,15 @@ def _frozen_overrides(root: Path) -> dict:
                 (root / rel).unlink()
                 continue
             current = (root / rel).read_text(encoding="utf-8")
-            edits = [(now, wrote) for path, now, wrote in LATER_LINE_EDITS if path == rel and wrote in post]
-            for now, wrote in edits:
+            edits = [(now, wrote, (before or [wrote])[0]) for path, now, wrote, *before in LATER_LINE_EDITS
+                     if path == rel and wrote in post]
+            for now, wrote, _before in edits:
                 assert (current.count(now), current.count(wrote)) == (1, 0), f"stale LATER_LINE_EDITS row: {now!r}"
                 current = current.replace(now, wrote)
             reverted = revert_onto(current, post, pre, f"{c[:12]} {rel}")
-            for now, wrote in edits:
-                assert reverted.count(wrote) == 1, f"{c[:12]} {rel}: the revert lost {wrote!r}"
-                reverted = reverted.replace(wrote, now)
+            for now, _wrote, before in edits:
+                assert reverted.count(before) == 1, f"{c[:12]} {rel}: the revert lost {before!r}"
+                reverted = reverted.replace(before, now)
             _write(root, rel, reverted)
     out = {}
     # load order matters: a module loaded first imports the CHECKOUT's copy of any module not yet
