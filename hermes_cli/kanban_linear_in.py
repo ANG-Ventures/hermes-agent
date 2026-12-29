@@ -255,9 +255,9 @@ def _mark(conn, iid: str, fields, at: str) -> None:
 
 
 def mark_confirmed(conn, iid: str, at: str) -> None:
-    """Outbound may confirm a card before the first poll of its board."""
+    """Outbound may confirm a card before the first poll of its board, and by a read older than its last one."""
     conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
-    _mark(conn, iid, [CONFIRMED], at)
+    _mark(conn, iid, [CONFIRMED], max(at, _watermark(conn, iid, CONFIRMED)))
 
 
 def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:
@@ -356,8 +356,7 @@ def saved_again(conn, transport: Any, rev: Any, remote: Optional[dict]) -> str:
     # A save differs from our record there. If it does not, the person took the save back that the board has.
     if not (remote.get("record_stale") or cp.last_proven(conn, rev.key, remote)):
         return ""
-    iid = transport._card_iid(rev.key)
-    at = (transport._issue(iid) or {}).get("updatedAt") or ""   # in a batch no request
+    iid, at = transport._card_iid(rev.key), getattr(remote, "updated_at", "")   # of the read that has the text
     return at if at > max(_watermark(conn, iid, f) for f in (*lo.TEXT_FIELDS, CONFIRMED)) else ""
 
 

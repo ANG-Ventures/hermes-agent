@@ -1803,8 +1803,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             "title": self._unwire(key, local, "title", live_title),
             "body": self._unwire(key, local, "body", body)}}
         proof = self._checkpoint_card(issue, key)
-        state = ["record", key, card.get("status"), card.get("priority")] if self.as_of else None
-        return _CheckpointReadback(payload, proof, state, issue.get("updatedAt") or "") if proof else payload
+        state = ["record", key, card.get("status"), card.get("priority")] if proof and self.as_of else None
+        return _CheckpointReadback(payload, proof, state, issue.get("updatedAt") or "")
 
     def _checkpoint_card(self, issue, key):
         # A normal confirmation can compare only live text. For a checkpoint

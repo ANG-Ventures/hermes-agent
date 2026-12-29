@@ -290,6 +290,45 @@ def test_a_read_from_before_an_agent_release_was_confirmed_does_not_undo_it(b):
     assert b.held == [f"person_edit {b.field}"] and b.both == (AGENT, AGENT)
 
 
+@FIELDS
+def test_an_old_read_is_not_dated_by_a_newer_one(b):
+    """A single card's flush asks Linear anew for every read. The text and its date are of the same one."""
+    b.half_imported()
+    b.edit(b.field, AGENT)
+    b.save(FULL)
+    assert b.sync()["exit"] == 3
+    behind = b.fake._node(b.fake.issues[b.iid])
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
+    b.confirmed()
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.archive_task(conn, b.card)
+        b.fake.person_edit(b.iid, priority=1)   # no text: the issue is newer than its last confirmation
+        b.fake._old[b.iid], b.fake.stale[b.iid] = behind, 1
+        assert lo.flush(conn, b.card, lo.linear_gate(conn).transport.bind(conn)).status == lo.CONFLICT
+    assert b.both == (AGENT, AGENT) and b.held == [f"person_edit {b.field}"]
+
+
+@FIELDS
+def test_an_old_read_that_confirms_does_not_make_a_later_old_read_a_save(b):
+    """Linear had the board's text, then the person's, then the board's again. Two reads lag, in that order."""
+    b.edit(b.field, AGENT)
+    b.confirmed()
+    first = b.fake._node(b.fake.issues[b.iid])
+    b.edit(b.field, HALF)
+    b.save(FULL)
+    assert b.sync()["exit"] == 3
+    behind = b.fake._node(b.fake.issues[b.iid])
+    b.edit(b.field, AGENT)
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
+    b.confirmed()
+    for old, status in ((first, 0), (behind, 3)):
+        with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+            lo.mark_card(conn, b.card)
+        b.fake._old[b.iid], b.fake.stale[b.iid] = old, 1
+        assert b.sync()["exit"] == status and b.fake.stale[b.iid] == 0
+    assert b.both == (AGENT, AGENT) and b.held == [f"person_edit {b.field}"]
+
+
 def test_a_flush_before_the_first_poll_of_a_board_takes_a_save_in(tmp_path, monkeypatch, all_assignees_spawnable):
     b = Board(tmp_path, monkeypatch, "title")
     with contextlib.closing(kb.connect()) as conn:
