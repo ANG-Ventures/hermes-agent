@@ -5,17 +5,20 @@ a skill added or edited by another process must still reach the turns that follo
 """
 import os
 import threading
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 import tools.skill_search as ss
-from agent import prompt_builder as pb, skill_folders, skills_refresh
+from agent import prompt_builder as pb, skill_folders, skill_utils, skills_refresh
 from agent.skills_index_delta import stage_skills_index_note
 from agent.system_prompt import _skills_prompt
 from agent.turn_context import _merge_skill_hints, consume_skills_index_note
 from tests.tools.test_skill_search import _ORCHARD_Q, _orchard, _set_config, _write_skill, home
 from tests.waiting import wait_until
+from hermes_cli.profiles import create_profile, delete_profile
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
 
@@ -123,6 +126,48 @@ def test_a_skill_this_process_wrote_is_in_the_next_new_session(skills):
     _write_skill(skills, "devops", "terraform-ops", "Plan infra.")
     pb.clear_skills_system_prompt_cache()  # what every in-process writer calls
     assert "- terraform-ops: Plan infra." in _skills_prompt(_agent())
+
+
+@pytest.mark.parametrize("how", ["hermes", "hermes, same inode", "by hand"])
+def test_a_recreated_profile_does_not_inherit_the_deleted_ones_skills(skills, tmp_path, monkeypatch, how):
+    """The multiplexer outlives a profile: the kept index, hints and folder walks were keyed by its path alone."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    root = tmp_path / ".hermes"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    if how == "hermes, same inode":  # ext4 hands a freed inode number to the next folder
+        monkeypatch.setattr(skill_utils, "_folder_identity", lambda folder: (1, 2, None))
+
+    def session(tools=("skills_list", "skill_view", "skill_manage")):
+        agent = _agent()
+        agent.valid_tool_names = set(tools)
+        token = set_hermes_home_override(root / "profiles" / "work")
+        try:
+            return _skills_prompt(agent), ss.build_skill_hints(_ORCHARD_Q)[1]
+        finally:
+            reset_hermes_home_override(token)
+
+    def create():
+        made = create_profile("work", no_alias=True, no_skills=True)
+        _set_config(made, suggestions=True)
+        return made
+
+    old = create()
+    _orchard(old)
+    session()
+    skills_refresh.refresh()
+    prompt, hints = session()
+    assert "orchard-ledger" in prompt and "orchard-ledger" in hints
+
+    if how == "by hand":
+        old.rename(tmp_path / "gone")  # still there, so its inode number is not free
+    else:
+        with patch("hermes_cli.profiles._cleanup_gateway_service"), patch("hermes_cli.profiles._stop_profile_backends"):
+            delete_profile("work", yes=True)
+    _write_skill(create() / "skills", "notes", "new-skill", "Take notes.")
+    for tools in (("skills_list", "skill_view", "skill_manage"), ("skills_list", "skill_view", "terminal")):
+        prompt, hints = session(tools)
+        assert "new-skill" in prompt and "orchard-ledger" not in prompt and "orchard-ledger" not in hints
 
 
 def test_a_new_session_does_not_trust_an_index_that_stopped_refreshing(skills, monkeypatch):

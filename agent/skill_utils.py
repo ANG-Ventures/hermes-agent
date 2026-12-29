@@ -16,6 +16,7 @@ from hermes_constants import (
     get_config_path,
     get_skills_dir,
     get_subprocess_home,
+    profile_tombstone_path,
 )
 
 logger = logging.getLogger(__name__)
@@ -412,15 +413,36 @@ def get_skill_search_roots(local: Optional[Path] = None, *, include_project: boo
     return [(t, d) for t, d in roots if not (d in seen or seen.add(d))]
 
 
-def skill_roots_identity(local: Optional[Path] = None) -> tuple[str, str]:
-    """What :func:`get_skill_search_roots` depends on besides config.yaml: the profile's skills dir and the
-    working directory. For cache keys on a turn, where checking every configured root is too slow."""
+def _folder_identity(folder: Path) -> Optional[tuple]:
+    try:
+        st = os.stat(folder)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino, getattr(st, "st_birthtime_ns", None) or getattr(st, "st_birthtime", None)
+
+
+def profile_lifetime(home: Path) -> tuple:
+    """Changes when the profile at *home* is deleted and made again. A create publishes a new folder; Linux may
+    give that one the old inode number and Python shows no birth time there, so the folder of deletion records
+    counts too: a delete adds this profile's record and a create removes it, and both move its mtime."""
+    try:
+        records = os.stat(profile_tombstone_path(home).parent).st_mtime_ns
+    except OSError:  # nothing was ever deleted here, or not a named profile
+        records = None
+    return _folder_identity(home), records
+
+
+def skill_roots_identity(local: Optional[Path] = None) -> tuple[tuple, str]:
+    """What :func:`get_skill_search_roots` depends on besides config.yaml: the profile (its skills dir and
+    :func:`profile_lifetime`) and the working directory. For cache keys on a turn, where checking every
+    configured root is too slow."""
     from agent.runtime_cwd import resolve_agent_cwd  # health: allow PLC0415 -- same lazy import as find_project_root
     try:
         cwd = str(resolve_agent_cwd())
     except OSError:  # deleted working directory: no project
         cwd = ""
-    return str(local or get_skills_dir()), cwd
+    skills_dir = local or get_skills_dir()
+    return (str(skills_dir), profile_lifetime(skills_dir.parent)), cwd
 
 
 def get_all_skills_dirs() -> list[Path]:

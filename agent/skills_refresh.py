@@ -79,7 +79,13 @@ _wake = threading.Event()
 _thread: Optional[threading.Thread] = None
 _next_pass = 0.0
 _written = 0.0  # when this process last wrote a skill (monotonic)
-_last_walks: tuple[float, dict] = (-math.inf, {})  # the folder walks of the newest full pass, and when it began
+# The newest full pass: when it began, its folder walks, and the profiles (``_profile``) it made them for.
+_last_walks: tuple[float, dict, frozenset] = (-math.inf, {}, frozenset())
+
+
+def _profile(key: tuple) -> Any:
+    """Which profile an answer is for, lifetime included: keys carry ``skill_roots_identity()`` second."""
+    return key[1][0]
 
 
 def _entry(key: tuple, compute: Callable[[], Any]) -> _Kept:
@@ -132,15 +138,16 @@ def _settled(started: float) -> bool:
 
 def settled(key: tuple, compute: Callable[[], Any]) -> Any:
     """:func:`read` for a caller that must have an answer: the kept one, or else one worked out now, from the
-    folder walks of the last pass when those are still good (another session's tools or platform, same folders)."""
+    folder walks of the last pass when those are still good (another session's tools or platform, same folders).
+    A pass that did not know this profile may have walked a deleted one's folders at the same paths."""
     if not enabled():
         return fresh(key, compute)
     with _lock:
         item = _entry(key, compute)
         if item.value is not None and not item.failures and _settled(item.started):
             return item.value
-        walked_at, walks = _last_walks
-    if not _settled(walked_at):
+        walked_at, walks, walked_for = _last_walks
+    if not _settled(walked_at) or _profile(key) not in walked_for:
         return fresh(key, compute)
     context = contextvars.copy_context()
     context.run(WALKED.set, dict(walks))
@@ -217,7 +224,7 @@ def refresh(*, everything: bool = True) -> None:
                 item.publish(value, started)
         if everything:
             with _lock:
-                _last_walks = started, walked
+                _last_walks = started, walked, frozenset(_profile(key) for key, *_ in items)
 
 
 def clear() -> None:
@@ -225,7 +232,7 @@ def clear() -> None:
     global _last_walks
     with _pass_lock, _lock:
         _kept.clear()
-        _last_walks = -math.inf, {}
+        _last_walks = -math.inf, {}, frozenset()
 
 
 def _loop() -> None:
