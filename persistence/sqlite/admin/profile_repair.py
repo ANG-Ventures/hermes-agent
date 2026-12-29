@@ -486,8 +486,9 @@ class SQLiteProfileRepairAdmin(AdminFile):
 
     def moved_sessions_missing(
         self, source: ProfileRepairAdmin, *, copies: Collection[str] = (), only: Collection[str] | None = None,
+        then: Callable[[], None] | None = None, deadline: float | None = None,
     ) -> dict[str, str]:
-        return moved_session.missing(self, source, copies=copies, only=only)
+        return moved_session.missing(self, source, copies=copies, only=only, then=then, deadline=deadline)
 
     def delete_moved_session(self, session_id: str) -> bool:
         """Remove a session this store no longer owns after the target confirmed it. Children left

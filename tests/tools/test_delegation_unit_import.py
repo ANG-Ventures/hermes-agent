@@ -162,6 +162,21 @@ def test_a_pass_stops_at_its_time_limit_and_the_next_one_goes_on(home, unit, mon
     assert _drain(home) == [unit.did]
 
 
+def test_the_last_look_waits_for_the_next_pass_when_this_one_has_no_time_for_it(home, unit, monkeypatch):
+    """It reads both stores whole, as the first check read the unit's: after that check took 5 of the pass's 8 seconds
+    and the rows are written, another 5 would not fit."""
+    late, read = [0.0], dus._read_unit
+
+    def _slow_check(path):
+        late[0] += 5.0
+        return read(path)
+    monkeypatch.setattr(dus, "_read_unit", _slow_check)
+    monkeypatch.setattr(dus, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + late[0], time_ns=time.time_ns))
+    monkeypatch.setattr(akb, "UNIT_IMPORT_BUDGET_SECONDS", 8.0)
+    assert (_drain(home), _landed(home)) == ([], _LANDED)
+    assert (_drain(home), _store(home, unit.attempt)) == ([unit.did], None)
+
+
 def test_a_unit_without_a_record_does_not_bring_back_its_deleted_parent(home, unit):
     with store.locked_registry(home) as registry:
         del registry["records"][unit.did]
@@ -409,6 +424,46 @@ def test_a_session_that_vanished_from_home_between_two_passes_is_imported_again(
     assert (_drain(home), _landed(home), _store(home, unit.attempt)) == ([unit.did], _LANDED, None)
 
 
+def test_a_session_deleted_at_home_during_the_last_look_is_imported_again(home, unit, monkeypatch):
+    """The comparison read a snapshot of the home store; a writer there then took a landed session away, before the
+    unit's store was marked for deletion (Prism 1cf0281ba64d)."""
+    real, deleted = moved_session._snapshot, []
+
+    @contextlib.contextmanager
+    def _then_deleted(admin):
+        with real(admin) as conn:
+            yield conn
+        if not deleted and admin.db_path == home / "state.db" and _query(
+                home / "state.db", "SELECT COUNT(*) FROM messages WHERE session_id = 'grandchild'") == [(3,)]:
+            with sqlite3.connect(home / "state.db") as conn:
+                conn.execute("DELETE FROM messages WHERE session_id = 'grandchild'")
+                deleted.append(conn.execute("DELETE FROM sessions WHERE id = 'grandchild'").rowcount)
+    monkeypatch.setattr(moved_session, "_snapshot", _then_deleted)
+    assert (_drain(home), deleted) == ([unit.did], [1])
+    assert (_landed(home), _store(home, unit.attempt)) == (_LANDED, None)
+
+
+def test_a_home_store_that_keeps_changing_during_the_last_look_keeps_the_units_store(home, unit, monkeypatch):
+    """No look that a writer overtook lets the store go; the next pass looks again."""
+    real, turns = moved_session._snapshot, []
+
+    @contextlib.contextmanager
+    def _then_written(admin):
+        with real(admin) as conn:
+            yield conn
+        if turns is not None and admin.db_path == home / "state.db" and _query(
+                home / "state.db", "SELECT COUNT(*) FROM messages WHERE session_id = 'grandchild'") >= [(3,)]:
+            with open_persistence(profile_scope(), eager=True) as db:
+                db.messages.append_batch("grandchild", [NewMessage(role="user", content="a turn here")])
+            turns.append(1)
+    monkeypatch.setattr(moved_session, "_snapshot", _then_written)
+    assert _drain(home) == [] and len(turns) == moved_session._LAST_LOOKS
+    assert _store(home, unit.attempt).suffix == ".closing" and not dus.left_note(unit_store_dir(home, unit.attempt)).exists()
+    turns = None
+    assert (_drain(home), _store(home, unit.attempt)) == ([unit.did], None)
+    assert len(_query(home / "state.db", "SELECT 1 FROM messages WHERE session_id = 'grandchild'")) == 3 + moved_session._LAST_LOOKS
+
+
 def test_the_record_of_long_lock_holds_beside_a_store_does_not_keep_it(home, unit):
     """A starved unit writes one (``_state/lockowners.py``)."""
     record = unit_store_dir(home, unit.attempt) / "state.db.lockholders"
@@ -435,14 +490,12 @@ def test_a_delete_that_was_cut_short_is_finished_by_the_verb_or_the_next_pass(ho
 def test_the_loser_of_two_importers_writes_no_note(home, unit, monkeypatch, winner):
     own, land = unit_store_dir(home, unit.attempt), dus._land
 
-    def _land(scope, path, deadline):
+    def _land(scope, path, deadline, done):
         monkeypatch.setattr(dus, "_land", land)
         if winner == "finished":
             assert dus.import_unit_store(home, own)
-            return land(scope, path, deadline)
-        landed = land(scope, path, deadline)
-        path.rename(f"{own}.1.done")
-        return landed
+            return land(scope, path, deadline, done)
+        return land(scope, path, deadline, lambda: (path.rename(f"{own}.1.done"), done()))
     monkeypatch.setattr(dus, "_land", _land)
     noted = []
     monkeypatch.setattr(dus, "leave_unit_store", lambda *a: noted.append(a))

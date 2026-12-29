@@ -12,7 +12,9 @@ file that is read, a later one is refused. So the source stands still, and what 
 remembered between passes (``_importing``); after a restart it is found again by content. The directory goes only after
 ``moved_sessions_missing`` finds nothing: an ordered comparison of every field of everything the unit's store holds with
 the home store, after the last write, in one read snapshot of each. It is then renamed once more
-(``<attempt>.<n>.done``); that name means "delete, unread".
+(``<attempt>.<n>.done``); that name means "delete, unread". That rename is made under the home store's write lock,
+after a check there that no compared session changed since the snapshot: a home writer that deletes a landed session
+during the last look gets it imported again instead of leaving no copy.
 
 All of this only while the profile says ``own``. With ``home`` the gateway neither imports, marks nor pages a store that
 is still there, and holds no result back; it says once per start how many there are, and an operator imports them.
@@ -36,7 +38,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from hermes_constants import get_default_hermes_root, mkdir_under_hermes_home
 from persistence import ProfileScope
@@ -345,6 +347,7 @@ class _UnitImport:
     moves: dict[str, MoveProgress] = field(default_factory=dict)
     landed: set[str] = field(default_factory=set)
     again: bool = False
+    check_s: float = 0.0  # what reading the whole file once took: about what the last look will take
 
 
 #: The imports this process has begun, by directory.
@@ -405,20 +408,19 @@ def import_unit_store(home: Path, directory: Path, *, deadline: Optional[float] 
     cannot take them now."""
     scope = profile_scope(home=home)
     while (path := _present(directory)) is not None:
-        landed = path != directory
+        landed, moved = path != directory, _Rename(path)
         try:
-            if landed and not _land(scope, path, deadline):
+            if landed and not _land(scope, path, deadline, lambda: moved.to(f"{directory}.{time.time_ns()}.done")):
                 return False
             why = ""
         except _CannotLand as exc:
             why = str(exc)
-        try:
-            if not why:
-                path.rename(f"{directory}.{time.time_ns()}.done" if landed else f"{directory}.closing")
-        except FileNotFoundError:
+        if not why and not landed:
+            moved.to(f"{directory}.closing")
+        if isinstance(moved.failed, FileNotFoundError):
             continue  # another importer (the gateway, the operator's verb) took it from here
-        except OSError as exc:
-            why = f"it could not be moved aside: {exc}"
+        if moved.failed is not None:
+            why = f"it could not be moved aside: {moved.failed}"
         if landed or why:
             _importing.pop(str(path), None)
         if why and path.is_dir():
@@ -444,13 +446,30 @@ class _CannotLand(Exception):
     """Why a unit's store cannot be imported, whatever the state of the home store."""
 
 
-def _land(scope: ProfileScope, path: Path, deadline: Optional[float]) -> bool:
-    """Every session of the unit's store at *path* is in *scope*'s store, and the last look at both says so. False: the
-    next call goes on."""
+@dataclass
+class _Rename:
+    """One rename of the unit's directory, which the last look runs under the home store's write lock."""
+
+    path: Path
+    failed: Optional[OSError] = None
+
+    def to(self, name: str) -> None:
+        try:
+            self.path.rename(name)
+        except OSError as exc:
+            self.failed = exc
+
+
+def _land(scope: ProfileScope, path: Path, deadline: Optional[float], done: Callable[[], None]) -> bool:
+    """Every session of the unit's store at *path* is in *scope*'s store, the last look at both says so, and *done*
+    (it marks the directory for deletion) ran while no writer of that store could take a compared session away again.
+    False: the next call goes on."""
     started, unit = time.monotonic(), _importing.get(str(path))
     known = unit is not None and unit.identity == _identity(path / "state.db")
     try:
-        unit = unit if known else _read_unit(path)
+        if not known:
+            unit = _read_unit(path)
+            unit.check_s = time.monotonic() - started
     except StoreContention as exc:  # a process that is not gone after all is writing it, or another one holds its lock
         waited = time.monotonic() - _locked_since.setdefault(str(path), time.monotonic())
         if waited < LOCKED_STORE_SECONDS:
@@ -473,7 +492,11 @@ def _land(scope: ProfileScope, path: Path, deadline: Optional[float]) -> bool:
         while True:
             if not _land_sessions(target, unit, scope.name, deadline):
                 return False
-            gaps = target.moved_sessions_missing(unit.source, copies=unit.copies) if unit.source is not None else {}
+            if unit.source is None:
+                done()
+                return True
+            # ``done`` runs under the home store's write lock, after a check there that what was compared still stands.
+            gaps = target.moved_sessions_missing(unit.source, copies=unit.copies, then=done, deadline=deadline)
             if not gaps:
                 return True
             if unit.again:
@@ -520,7 +543,9 @@ def _land_sessions(target: Any, unit: _UnitImport, profile_name: str, deadline: 
         wrote = wrote or outcome == "imported"
     if missed:
         raise _CannotLand(_reasons(missed))
-    return not (wrote and _passed(deadline))  # the last look, which takes its time, is then the next pass's
+    # The last look takes its time, about as long as the first check did: after a write it is the next pass's when this
+    # one has not that much left.
+    return not (wrote and deadline is not None and time.monotonic() + unit.check_s >= deadline)
 
 
 def _reasons(sessions: dict[str, str]) -> str:
