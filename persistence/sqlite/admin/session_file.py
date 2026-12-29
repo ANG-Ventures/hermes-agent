@@ -132,6 +132,13 @@ def schema_statements() -> tuple[tuple[str, ...], tuple[str, ...]]:
              _BLOCK_UPDATE_TRIGGER_SQL, *_ATTEMPT_TICK_SQL))
 
 
+def table_names() -> frozenset[str]:
+    """Every table a session's file can have, SQLite's own id counter among them: a database that holds any other
+    table is not one a heat made."""
+    return frozenset({*_TABLES, "session_file_retired", "session_file_block", "sqlite_sequence",
+                      *session_copy.TABLE_NAMES})
+
+
 def look(path: Path) -> Optional[os.stat_result]:
     """What is at ``path``; None ONLY when its directory is there and holds no entry of that name. Anything else is
     not an answer and is refused, so no caller clears a registry row, releases a session or moves a file on it: a look
