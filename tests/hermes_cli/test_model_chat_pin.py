@@ -17,7 +17,8 @@ def test_model_chat_pin_and_clear(tmp_path, monkeypatch):
     switches = []
     def switch(**kwargs):
         switches.append(kwargs)
-        return SimpleNamespace(success=True, new_model="pinned-model", target_provider="openrouter", api_mode="chat_completions")
+        return SimpleNamespace(success=True, new_model="pinned-model", target_provider="openrouter", api_mode="chat_completions",
+                               alias_endpoint_applied=False)
     monkeypatch.setattr("hermes_cli.model_switch.switch_model", switch)
     args = parser.parse_args(["model", "--chat", "discord:123", "--set", "pinned-model", "--provider", "openrouter"])
     args.func(args)

@@ -75,6 +75,29 @@ def _request_agent_overrides(
     return overrides
 
 
+def chat_model_override(session_key: str) -> Optional[dict[str, Any]]:
+    """The route of the ``/model`` choice of the chat *session_key* names. None only without one (or after a
+    clear): a choice that cannot be read or run raises the provider error, as it stops the chat's own turn."""
+    from gateway.channel_pin import ignores_pick
+    from gateway.platforms.api_server import _ProviderAuthResolutionError
+    from gateway.run import SessionRouteUnavailableError, _credential_pool_for_provider, _gateway_runner_ref
+    from gateway.run_turn_prepare import resolve_chat_model_route
+    runner = _gateway_runner_ref()
+    if runner is None:
+        return None
+    entry = runner.session_store.entry_for(session_key)
+    if entry is not None and ignores_pick(runner, entry.origin, session_key):
+        return None  # a pinned channel's own turns never run the pick either
+    try:
+        override = resolve_chat_model_route(runner, session_key)
+    except SessionRouteUnavailableError as exc:
+        raise _ProviderAuthResolutionError(str(exc)) from exc
+    if override and override.get("api_key") and override.get("credential_pool") is None:
+        override = {**override, "credential_pool": _credential_pool_for_provider(
+            override.get("provider"), override.get("model"), override.get("base_url"))}
+    return override
+
+
 def resolve_agent_runtime(
     adapter: Any, *, session_id: Optional[str], gateway_session_key: Optional[str], requested_model: Optional[str],
     requested_provider: Optional[str], route: Optional[dict[str, Any]], session_model: Optional[str] = None,

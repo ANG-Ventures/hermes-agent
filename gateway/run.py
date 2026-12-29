@@ -7051,64 +7051,6 @@ class GatewayRunner(
             self._log_user_stop_lock_holders(session_key, _waited)
         return bool(marked)
 
-    @staticmethod
-    def _reresolve_model_override_credentials(identity: dict) -> Optional[dict]:
-        """Resolve a pinned model choice's api_key + base_url from provider config
-        at each use (P3b/RC-3) — NEVER read from disk.
-
-        ``identity`` carries only {model, provider, api_mode}. Returns a full runtime
-        override dict (with re-resolved api_key/base_url) or None when the provider is
-        no longer configured or resolution yields no usable credential. Callers keep
-        the preference persisted and fail the turn closed rather than changing route.
-        """
-        model = (identity or {}).get("model")
-        provider = (identity or {}).get("provider")
-        if not model or not provider:
-            return None
-        try:
-            from hermes_cli.model_switch import switch_model
-            from hermes_cli.config_providers import get_compatible_custom_providers
-        except Exception:
-            return None
-        try:
-            cfg = _load_gateway_config() or {}
-        except Exception:
-            cfg = {}
-        user_provs = cfg.get("providers")
-        try:
-            custom_provs = get_compatible_custom_providers(cfg)
-        except Exception:
-            custom_provs = cfg.get("custom_providers")
-        try:
-            result = switch_model(
-                raw_input=model,
-                current_provider=provider,
-                current_model=model,
-                explicit_provider=provider,
-                user_providers=user_provs,
-                custom_providers=custom_provs,
-                # Credential re-resolution only: NO live /v1/models probe.
-                # This runs on the event loop (every /model persist and every
-                # lazy rehydrate); the probe is a sync urllib GET with a 5 s
-                # timeout that blocked Discord for 10 s on 2026-09-24.
-                probe_catalog=False,
-            )
-        except Exception:
-            return None
-        if result is None or not getattr(result, "api_key", None):
-            return None
-        return {
-            "model": getattr(result, "new_model", model),
-            "provider": getattr(result, "target_provider", provider),
-            "api_key": result.api_key,
-            "base_url": getattr(result, "base_url", None),
-            "api_mode": getattr(result, "api_mode", identity.get("api_mode")),
-            # Every turn builds its route here, so it carries what the pick itself carried.
-            "owns_credentials": getattr(result, "alias_endpoint_applied", False),
-            "request_overrides": dict(getattr(result, "request_overrides", None) or {}),
-            "capabilities": dict(getattr(result, "runtime_capabilities", None) or {}),
-        }
-
     def _set_session_model_override(
         self,
         session_key: str,
@@ -7144,8 +7086,8 @@ class GatewayRunner(
     def _release_pinned_model_override(self, session_key: str, override: dict) -> None:
         """Drop *override* from memory once it is pinned: each turn resolves the pin itself.
 
-        Kept when the pin alone does not rebuild this route: the store holds no endpoint and no key, so a
-        model alias's own endpoint, or a credential that no longer resolves, is known only to this process.
+        Kept when the pin alone does not rebuild this route: the store holds no endpoint and no key, so an
+        endpoint the config does not name, or a credential that no longer resolves, is known only to this process.
         So is a wire or request setting the pick got from the live catalog, which a rebuild does not ask.
         A turn still drops it as soon as the pin names something else."""
         try:

@@ -409,7 +409,10 @@ The same request fields are accepted on:
 
 Precedence is deterministic:
 
-1. Session `/model` override, if that session already has one
+1. Session `/model` override, if that session already has one. A request whose
+   `X-Hermes-Session-Key` is a chat's own key runs that chat's `/model` choice; if
+   the choice cannot be read or its provider has no credentials, the reply is the
+   provider error and no other model runs
 2. A static `gateway.platforms.api_server.model_routes` mapping selected when
    the request's `model` is a configured route alias
 3. Direct request `model` / `provider` when no route alias matches

@@ -986,7 +986,7 @@ class GatewayConfig:
             platforms=by_platform("platforms", PlatformConfig.from_dict, dicts_only=True),
             reset_triggers=data.get("reset_triggers", ["/new", "/reset"]),
             quick_commands=_coerce_dict(data.get("quick_commands", {})),
-            sessions_dir=Path(data["sessions_dir"]) if "sessions_dir" in data else get_hermes_home() / "sessions",
+            sessions_dir=_sessions_dir(data, get_hermes_home()),
             **{name: _gateway_bool(data.get(name), default) for name, default in _TOPLEVEL_BOOL_DEFAULTS.items()},
             stt_enabled=_gateway_bool(stt_setting("stt_enabled", "enabled"), True),
             stt_echo_transcripts=_gateway_bool(stt_setting("stt_echo_transcripts", "echo_transcripts"), True),
@@ -1030,6 +1030,17 @@ class GatewayConfig:
         """Effective notice-delivery mode ("public"/"private") for a platform."""
         choice = self._extra_choice(platform, "notice_delivery", {"public", "private"}, "public")
         return "public" if choice is None else choice
+
+
+def _sessions_dir(data: dict, home: Path) -> Path:
+    return Path(data["sessions_dir"]) if "sessions_dir" in data else home / "sessions"
+
+
+def gateway_sessions_dir(home: Path) -> Path:
+    """``GatewayConfig.sessions_dir`` of the gateway that runs from *home*, without the full load (which
+    writes *home*'s bridged settings into this process's env). Only ``gateway.json`` can set it."""
+    from gateway import config_loader
+    return _sessions_dir(config_loader.load_legacy_gateway_json(home), home)
 
 
 def load_gateway_config(*, strict: bool = False) -> GatewayConfig:
