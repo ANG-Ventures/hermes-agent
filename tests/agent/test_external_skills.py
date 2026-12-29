@@ -100,3 +100,25 @@ class TestExternalSkillView:
             result = json.loads(skill_view("my-external-skill"))
         assert result["success"] is True
         assert "external things" in result["content"]
+
+    def test_linked_folder_listed_as_external_is_trusted_and_listed_once(self, hermes_home, external_skills_dir, caplog):
+        """``skills/<name>`` links into a shared folder: naming that folder in ``external_dirs`` is what trusts the
+        link target, and the linked copy stays the only one listed."""
+        local_skills = hermes_home / "skills"
+        (local_skills / "my-external-skill").symlink_to(
+            external_skills_dir / "my-external-skill", target_is_directory=True)
+        with (
+            patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}),
+            patch("tools.skills_tool.SKILLS_DIR", local_skills),
+            caplog.at_level("WARNING"),
+        ):
+            from tools.skills_tool import find_all_skills, skill_view
+            (hermes_home / "config.yaml").write_text("skills: {}\n")
+            assert json.loads(skill_view("my-external-skill"))["success"] is True
+            assert "outside the trusted" in caplog.text
+            caplog.clear()
+
+            (hermes_home / "config.yaml").write_text(f"skills:\n  external_dirs:\n    - {external_skills_dir}\n")
+            assert json.loads(skill_view("my-external-skill"))["success"] is True
+            assert "outside the trusted" not in caplog.text
+            assert [s["name"] for s in find_all_skills()] == ["my-external-skill"]
