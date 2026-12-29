@@ -721,6 +721,11 @@
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive; record tables hold the canonical lower-case 'owner/name' (kanban_records_prs._key), so this folds the caller's argument to that form and the SQL compare is an exact `repo = ?`. No writer fills decisions.repo yet; one that does must store the _key form.",
    "where": "hermes_cli/kanban_records_decisions.py:37 decisions"
+  },
+  "hermes_cli/kanban_linear_checkpoint.py::retained_before::sql::name GLOB::\"SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'kanban_capture_unenrolled_*_retained'\")]": {
+   "verdict": "kept",
+   "why": "`name` is sqlite_master's table name, not an identifier key: retained_before lists the family of archive tables that rolled-back enrollments leave (`kanban_capture_unenrolled_<enrollment id>_retained`, renamed so by kanban_linear_rebuild), so a pattern is the point, and GLOB is case-sensitive.",
+   "where": "hermes_cli/kanban_linear_checkpoint.py:589 retained_before"
   }
  }
 }
