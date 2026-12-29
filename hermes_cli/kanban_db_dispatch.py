@@ -20,8 +20,7 @@ import time
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
-from typing import Any
-from typing import Callable
+from typing import Any, Callable
 from typing import Iterable
 from typing import Mapping
 from typing import Optional
@@ -4494,7 +4493,7 @@ def _launch_claimed(
         from hermes_cli.kanban_evidence_bundle import maybe_attach
         maybe_attach(conn, claimed, host=host, board=board)
     from hermes_cli.kanban_priority_door import spawn as _priority_spawn
-    if spawn is _default_spawn and "board" in spawn_kwargs:
+    if spawn is _REAL_SPAWN and "board" in spawn_kwargs:
         spawn_kwargs["board"] = _refs.for_launch(conn, board)
     pid = _priority_spawn(conn, claimed, workspace, host=host, spawn=spawn,
                           spawn_kwargs=spawn_kwargs, state=state, reservation_id=reservation_id)
@@ -9433,7 +9432,7 @@ def _dispatch_once_locked(
                         raise
                 else:
                     if "board" in sig.parameters:
-                        kwargs['board'] = _refs.for_launch(conn, board) if _spawn is _default_spawn else board
+                        kwargs['board'] = _refs.for_launch(conn, board) if _spawn is _REAL_SPAWN else board
                 # Execution errors may follow process creation; never retry a spawn.
                 return _spawn(task, path, **kwargs)
             # The review start is a start like any other (round 5, Prism 7851057bf109): one door authorization,
@@ -10637,6 +10636,7 @@ def _default_spawn(
     _kb._register_worker_identity(proc.pid, task.id, task.current_run_id, spawned_at, spawned_boot)
     return proc.pid
 
+_REAL_SPAWN = _default_spawn    # it alone takes a BoardRef: a stand-in for ``_default_spawn`` gets the board's name
 
 # ---------------------------------------------------------------------------
 # Long-lived dispatcher daemon

@@ -296,7 +296,7 @@ class Hook(Generic[_E_co, _R_co]):
         if (
             self.event is TurnEnded
             and payload.get("interrupted") is True
-            and not payload.get("turn_id")
+            and (not payload.get("turn_id") or payload.get("provisional") is True)
             and isinstance(present, (Mapping, set, frozenset, tuple, list))
             and "turn_exit_reason" not in present
         ):
