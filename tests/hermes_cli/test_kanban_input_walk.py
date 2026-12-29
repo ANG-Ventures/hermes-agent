@@ -1,0 +1,292 @@
+"""Every ``hermes kanban`` verb and its input options (``-``, ``@-``, a file), with the board here and with it away.
+
+The rule: a call reads its stdin and its files only when the verb itself reads them for exactly those arguments, wherever
+the board is; the answer is the same in both places. The first test finds the options by running every
+argument of every verb the parser has, so one added later is walked without being named here, and fails until it is in
+``CALLS``, which the comparison below runs.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import functools
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from tests.hermes_cli import test_kanban_coordinator as _rig
+from hermes_cli import kanban
+from hermes_cli import kanban_coordinator as kco
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_verb_input as kvi
+
+pytestmark = pytest.mark.platforms("posix")      # a /bin/sh stand-in for ssh, a FIFO
+
+hosts, REMOTE_CMD = _rig.hosts, _rig.REMOTE_CMD       # the fixture: two kanban homes, and the command that reaches one
+FACTS = json.dumps({"batch_id": "piped"})
+# verb -> (its call without an input option, {input option: (what else the call needs, a good input)}). CARD is a card id.
+CALLS: dict = {
+    "create": (["--board", "default", "create", "made", "--why"], {"--body-file": ([], "text")}),
+    "comment": (["comment", "CARD", "--why"], {"--body-file": ([], "text")}),
+    "edit": (["edit", "CARD"], {"--body-file": ([], "text")}),
+    "update": (["update", "CARD"], {"--body-file": ([], "text")}),
+    "block": (["block", "CARD", "--why"], {"--body-file": ([], "text")}),
+    "complete": (["complete", "CARD", "--why"], {"--body-file": ([], "text"), "--json": (["--body", "done"], FACTS)}),
+    "request-review": (["request-review", "CARD", "--why"],
+                       {"--body-file": ([], "text"), "--json": (["--body", "done"], FACTS)}),
+    "request-changes": (["request-changes", "CARD", "--why"], {
+        "--body-file": (["--finding", "one", "--lens", "all=done"], "text"),
+        "--json": (["--body", "fix", "--finding", "one", "--lens", "all=done"], FACTS),
+        "--coverage": (["--body", "fix", "--finding", "one", "--lens", "all=done"], FACTS)}),
+}
+# A path of the computer that answers, like the default it stands in for (`<root>/load_gate.json`): not sent with the call.
+HOMES_OWN_FILE = {("allocation", "--gate")}
+
+
+class _Read(BaseException):
+    """The verb read its stdin."""
+
+
+class _Probe(io.TextIOBase):
+    encoding, errors = "utf-8", "strict"
+
+    def read(self, *_a):
+        raise _Read
+
+    readline = read
+
+    @property
+    def buffer(self):
+        raise _Read
+
+    def isatty(self) -> bool:
+        return False
+
+
+def _verbs(parser: argparse.ArgumentParser, path: tuple = ()) -> Iterator[tuple[tuple, argparse.ArgumentParser]]:
+    """``(words of the verb, its parser)`` for every verb and sub-verb."""
+    nested = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    if path and not nested:
+        yield path, parser
+    for action in nested:
+        for name, sub in action.choices.items():
+            yield from _verbs(sub, (*path, name))
+
+
+def _value(action: argparse.Action, card: str) -> str:
+    if action.choices:
+        return str(next(iter(action.choices)))
+    if action.type is not None:
+        return "1"
+    return card if "task" in action.dest or action.dest in ("parent_id", "child_id") else "x"
+
+
+def _calls_with(path: tuple, parser: argparse.ArgumentParser, card: str, token: str) -> Iterator[tuple[str, list]]:
+    """``(name, argv)``: the verb's smallest call with ``token`` as the value of one free-text argument, for each."""
+    actions = [a for a in parser._actions if a.nargs != 0 and a.dest != "help"]
+    required = [a for a in actions if a.required]
+    for free in (a for a in actions if not a.choices and a.type is None):
+        name = free.option_strings[-1] if free.option_strings else free.dest
+        extra = CALLS.get(path[0], ([], {}))[1].get(name, ([], ""))[0]
+        flags, words = list(extra), []
+        for action in dict.fromkeys([*required, free]):
+            value = token if action is free else _value(action, card)
+            if action.option_strings:
+                flags += [f"{action.option_strings[-1]}={value}"]
+            else:
+                words.append(value)
+        yield name, ["--board", "default", *path, *flags, "--", *words] if words else ["--board", "default", *path, *flags]
+
+
+_parse = functools.cache(lambda: kanban._slash_parser()[0])      # built once: the walk parses hundreds of calls
+
+
+def _run_here(argv: list) -> bool:
+    """Whether the call reads its stdin, with the board on this computer."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        try:
+            kanban.kanban_command(_parse().parse_args(argv))
+        except _Read:
+            return True
+        except (SystemExit, argparse.ArgumentError, Exception):  # noqa: BLE001  (what it answers is not asked here)
+            pass
+    return False
+
+
+def _card() -> str:
+    with kbc.connect_closing() as conn:
+        return kb.create_task(conn, title="walked", assignee="alpha")
+
+
+_opened: list = []
+_watching = False
+
+
+def _audit(event: str, args: tuple) -> None:
+    if _watching and event == "open" and isinstance(args[0], (str, os.PathLike)):
+        _opened.append(os.fspath(args[0]))
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _hook():
+    sys.addaudithook(_audit)
+
+
+@pytest.mark.slow_test(180, reason="runs the verb once per option and input form; `create` has about 60 options")
+@pytest.mark.parametrize("verb", sorted(kco.FORWARDED_VERBS))
+def test_every_option_that_reads_an_input_is_in_calls(hosts, tmp_path, monkeypatch, verb):
+    global _watching
+    hosts("b")
+    monkeypatch.setattr(sys, "stdin", _Probe())
+    note = tmp_path / "note.json"
+    note.write_text(FACTS)
+    covered, card = set(CALLS.get(verb, ([], {}))[1]), _card()
+    reads, opens, declared, files = set(), set(), set(), set()
+    parsers = [(path, parser) for path, parser in _verbs(_parse()) if path[0] == verb]
+    assert parsers
+    for path, parser in parsers:
+        declared |= {(a.option_strings or [a.dest])[-1] for a in parser._actions if "stdin" in f"{a.help} {a.metavar}"}
+        files |= {a.option_strings[-1] for a in parser._actions if a.option_strings and "PATH" in str(a.metavar)}
+        reads |= {name for name, argv in _calls_with(path, parser, card, "-") if _run_here(argv)}
+        for token in (str(note), f"@{note}"):
+            for name, argv in _calls_with(path, parser, card, token):
+                _opened.clear()
+                _watching = True
+                try:
+                    _run_here(argv)
+                finally:
+                    _watching = False
+                if str(note) in _opened:
+                    opens.add(name)
+                    assert token in kco._named_files(_parse().parse_args(argv)).values(), f"not sent with the call: {argv}"
+    assert declared <= reads, f"say in CALLS what else {declared - reads} need to read stdin"
+    unread = {name for name in files - opens if (verb, name) not in HOMES_OWN_FILE}
+    assert not unread, f"say in CALLS what else {unread} need to read their file"
+    assert reads == covered, f"add {reads - covered} of `{verb}` to CALLS"
+    assert opens == (covered or ({"path"} if verb == "attach" else set()))
+
+
+def test_a_verb_that_is_not_sent_reads_nothing(hosts, monkeypatch, capsys):
+    a = hosts("a")
+    kco.write_pointer(a, kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd=REMOTE_CMD, epoch=1))
+    monkeypatch.setattr(sys, "stdin", _Probe())
+    for path, parser in _verbs(_parse()):
+        if path[0] in kco.FORWARDED_VERBS | kco.LOCAL_VERBS | {"coordinator"}:
+            continue
+        for _name, argv in _calls_with(path, parser, "t_00000000", "-"):
+            with contextlib.suppress(argparse.ArgumentError, SystemExit):
+                assert kco.kanban_entry(_parse().parse_args(argv)) == 1, argv
+    assert "is not sent there" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("verb", CALLS)
+def test_a_slash_never_reads_the_process_stdin(hosts, monkeypatch, verb):
+    """In a gateway or the CLI, stdin is that process's own."""
+    hosts("b")
+    monkeypatch.setattr(sys, "stdin", _Probe())
+    card, (call, options) = _card(), CALLS[verb]
+    for option, (extra, _good) in options.items():
+        answer = kanban.run_slash(" ".join([card if w == "CARD" else w for w in call] + extra + [option, "-"]))
+        assert "not available from /kanban" in answer, answer
+
+
+SILENT, CLOSED = object(), object()     # a stdin that stays open and never says anything; none at all
+
+
+def _ask(argv: list, stdin, env: dict) -> tuple[int, str]:
+    """The call's exit code and everything it printed. One that waits for a silent stdin fails the test."""
+    command = [sys.executable, "-m", "hermes_cli.main", "kanban", *argv]
+    if stdin is CLOSED:
+        command = ["/bin/sh", "-c", 'exec "$@" <&-', "sh", *command]
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as out:
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, env=env)
+        try:
+            if isinstance(stdin, str):
+                proc.stdin.write(stdin.encode())
+                proc.stdin.close()
+            code = proc.wait(90)
+        except subprocess.TimeoutExpired:
+            return -1, f"waited: {argv}"
+        finally:
+            proc.kill()
+            proc.wait()
+            if not proc.stdin.closed:
+                proc.stdin.close()
+        out.seek(0)
+        return code, out.read()
+
+
+def _asked(verb: str, card: str, tmp_path: Path) -> Iterator[tuple[list, object, str]]:
+    """``(argv, stdin, what the answer says)`` of the calls of one verb; "" where only the two answers are compared."""
+    base, options = CALLS[verb]
+    base = [card if word == "CARD" else word for word in base]
+    pipe, empty = tmp_path / "pipe", tmp_path / "empty.md"
+    os.mkfifo(pipe)                         # nobody writes to it: opening it waits for ever
+    empty.write_bytes(b"\xef\xbb\xbf")      # decodes to an empty text
+    for option, (extra, good) in options.items():
+        tokens = ["-"] if option == "--body-file" else list(kvi.STDIN_TOKENS)
+        file = str if option == "--body-file" else "@{}".format
+        for token in tokens:
+            yield [*base, *extra, option, token], good, ""
+            yield [*base, *extra, option, token], CLOSED, "stdin is closed"
+            yield ["--board", "nowhere", *base[2 * (base[0] == "--board"):], *extra, option, token], SILENT, "nowhere"
+        (tmp_path / "good").write_text(good)
+        yield [*base, *extra, option, file(tmp_path / "good")], SILENT, ""
+        yield [*base, *extra, option, file(tmp_path / "missing")], SILENT, "No such file or directory"
+        # refused by its arguments: before stdin is waited for or a file opened
+        for token in (*tokens, file(pipe)):
+            if option == "--body-file":
+                yield [*base, *extra, "--body", "again", option, token], SILENT, \
+                    "mutually exclusive" if verb in ("create", "edit", "update") else "text given twice"
+            else:
+                other = "--json" if option == "--coverage" else "--coverage" if verb == "request-changes" else "--metadata"
+                yield [*base, *extra, other, "{}", option, token], SILENT, "are the same input; pass one"
+        if option != "--body-file":
+            yield [*base, "--body-file", "-", option, "-"], SILENT, "both name stdin"
+    if verb == "request-changes":
+        for option in ("--json", "--coverage"):
+            for token in ("-", f"@{pipe}"):
+                yield [*base, option, token], SILENT, "reason: missing"
+                yield [*base, "--body", "fix", "--lens", "x", option, token], SILENT, "want NAME=STATE"
+        yield [*base, "--body-file", str(empty), "--json", "-"], SILENT, "reason: missing"
+
+
+# `update` is `edit` by another name, and the live-system guard stops every command that has the word `update` in it.
+@pytest.mark.slow_test(180, reason="each call is two hermes processes, and one more behind the ssh stand-in")
+@pytest.mark.parametrize("verb", [verb for verb in CALLS if verb != "update"])
+def test_the_answer_is_the_same_with_the_board_away(hosts, tmp_path, verb):
+    assert kanban._HANDLERS["update"] is kanban._HANDLERS["edit"]
+    a = hosts("a")
+    kco.write_pointer(a, kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd=REMOTE_CMD, epoch=1))
+    away = dict(os.environ)
+    hosts("b")
+    here, card = dict(os.environ), _card()
+    with ThreadPoolExecutor(6) as pool:
+        asked = [(argv, said, pool.submit(_ask, argv, stdin, here), pool.submit(_ask, argv, stdin, away))
+                 for argv, stdin, said in _asked(verb, card, tmp_path)]
+        for argv, said, at_home, forwarded in asked:
+            assert at_home.result()[0] >= 0 and said in at_home.result()[1], (argv, at_home.result())
+            assert forwarded.result() == at_home.result(), argv
+
+
+def test_a_stdin_cut_off_on_the_way_is_not_a_shorter_text(hosts, monkeypatch):
+    hosts("b")
+    card = _card()
+    for wire, said in ((b"aGFsZg==\n", "ended before its stdin did"), (b"aGFsZg==\n!no\n", "no")):
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BufferedReader(kco._CallersStdin(io.BytesIO(wire)))))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert kanban.kanban_command(_parse().parse_args(["comment", card, "--body-file", "-"])) == 2
+        assert said in err.getvalue()
+    with kbc.connect_closing() as conn:
+        assert kb.list_comments(conn, card) == []

@@ -16,13 +16,14 @@ Coverage:    ``request-changes --finding TEXT`` (repeatable) + ``--lens NAME=STA
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from hermes_cli import kanban_review_schema as rs
 
@@ -66,12 +67,48 @@ def refuse(verb: str, message: str, rc: int = 2) -> int:
 
 STDIN_TOKENS = ("-", "@-")       # the values resolve_json reads stdin for
 REASON_MISSING = "reason: missing (positional text, --body or --body-file)"
+STDIN_CLOSED = "stdin is closed"
+# True inside kanban.run_slash: stdin is then the gateway's or the slash worker's own pipe, never the caller's.
+IN_SLASH: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_in_slash", default=False)
+# On the board's home: files a forwarded call names whose bytes its caller did not send (path -> why). They are never
+# opened here, where the path is another file or none.
+NOT_SENT: dict[str, OSError] = {}
 
 
-def _read(path: str) -> str:
-    if path == "-":
-        return sys.stdin.read()
-    return Path(path).expanduser().read_text(encoding="utf-8-sig")
+class VerbInput(NamedTuple):
+    """Where a verb takes text and JSON from besides ``--body``, ``--body-file`` and ``--json`` (argparse dests)."""
+    words: str = ""         # positional words
+    alias: str = ""         # the verb's historic text flag
+    legacy: str = ""        # the historic flag for the same value as --json
+
+
+VERB_INPUT = {
+    "create": VerbInput(), "edit": VerbInput(), "update": VerbInput(),
+    "comment": VerbInput(words="text"),
+    "block": VerbInput(words="reason"),
+    "complete": VerbInput(alias="summary", legacy="metadata"),
+    "request-review": VerbInput(alias="summary", legacy="metadata"),
+    "request-changes": VerbInput(words="reason", legacy="coverage"),
+}
+
+
+def read_input(path: str) -> str:
+    """The text of the file an option names; ``-`` is stdin. THE one place a kanban verb reads its stdin.
+    ``OSError`` when there is nothing to read from (the caller words the refusal)."""
+    if path in NOT_SENT:
+        raise NOT_SENT[path]
+    if path != "-":
+        return Path(path).expanduser().read_text(encoding="utf-8-sig")
+    if IN_SLASH.get():
+        raise OSError("stdin (-) is not available from /kanban; pass a file")
+    if sys.stdin is None:
+        raise OSError(STDIN_CLOSED)
+    return sys.stdin.read()
+
+
+def names_stdin(args) -> bool:
+    """Whether any argument of the call may mean stdin. Whether it does is the verb's to say, by reading it."""
+    return any(isinstance(value, str) and value in STDIN_TOKENS for value in vars(args).values())
 
 
 # ------------------------------------------------------------------ inline prose with shell shapes
@@ -132,38 +169,78 @@ def inline_prose_refusal(verb: str, source: str, text: Optional[str]) -> Optiona
               "--body-file PATH)")
 
 
-def resolve_text(args, verb: str, *, words_attr: Optional[str] = None,
-                 alias_attr: Optional[str] = None) -> tuple[Optional[str], Optional[str]]:
-    """``(text, error)`` from ``--body`` / ``--body-file`` / positional words / a legacy alias flag.
+def _text_given(args, verb: str) -> list[tuple[str, Optional[str]]]:
+    """``(name, text)`` of each text source the call has; ``--body-file`` with None, for it is not opened here."""
+    spec, given = VERB_INPUT[verb], []
+    if getattr(args, "body", None) is not None:
+        given.append(("--body", args.body))
+    if getattr(args, "body_file", None) is not None:
+        given.append(("--body-file", None))
+    if words := getattr(args, spec.words, None):
+        given.append(("positional text", " ".join(words)))
+    if (alias := getattr(args, spec.alias, None)) is not None:
+        given.append((f"--{spec.alias}", alias))
+    return given
 
-    Exactly one source may be given; none is ``(None, None)`` (the caller decides if text is
-    required). ``alias_attr`` is the verb's historic flag (``--summary``) kept for compat.
+
+def _given_twice(given: list) -> str:
+    return f"text given twice ({' and '.join(name for name, _ in given)}); pass it ONE way, not both"
+
+
+def input_refusal(args, verb: str) -> Optional[str]:
+    """Why a call that names a file or stdin is refused whatever they hold, or None. Asked before any of them is
+    opened: a pipe can be read once, and one left open would keep the caller waiting for the refusal. A computer the
+    board has left asks it too, before it opens the files it would send."""
+    spec = VERB_INPUT.get(verb)
+    if spec is None:
+        return None
+    body_file, json_input, coverage = (getattr(args, name, None) for name in ("body_file", "json_input", "coverage"))
+    if body_file is None and not names_source(json_input) and not names_source(coverage):
+        return None
+    problems, given = [], _text_given(args, verb)
+    readers = [flag for flag, reads in (("--body-file", body_file == "-"), ("--json", json_input in STDIN_TOKENS),
+                                        ("--coverage", coverage in STDIN_TOKENS)) if reads]
+    if json_input is not None and getattr(args, spec.legacy, None) is not None:
+        problems.append(f"--json and --{spec.legacy} are the same input; pass one")
+    elif len(readers) > 1:
+        problems.append(f"{' and '.join(readers)} both name stdin, which can be read once; pass one as a file")
+    if len(given) > 1:
+        problems.append(_given_twice(given))
+    elif verb == "request-changes" and body_file is None and not (given and (given[0][1] or "").strip()):
+        problems.append(REASON_MISSING)
+    return "; ".join(problems + _lens_states(getattr(args, "lens", None) or [])[1]) or None
+
+
+def resolve_text(args, verb: str) -> tuple[Optional[str], Optional[str]]:
+    """``(text, error)`` from ``--body`` / ``--body-file`` / the verb's positional words or alias (``VERB_INPUT``).
+
+    Exactly one source may be given; none is ``(None, None)`` (the caller decides if text is required). A call
+    refused here drops the ``--json`` it would read, so that nothing is opened or waited for to say so.
     """
-    sources = []
-    body = getattr(args, "body", None)
-    if body is not None:
-        sources.append(("--body", body))
-    body_file = getattr(args, "body_file", None)
-    if body_file is not None:
+    refusal = input_refusal(args, verb)
+    text, error = (None, refusal) if refusal else _read_text(args, verb)
+    if verb == "request-changes" and not error and not text:
+        error = REASON_MISSING
+    json_input = getattr(args, "json_input", None)
+    if (refusal and names_source(json_input)) or (error and json_input in STDIN_TOKENS):
+        args.json_input = None
+    return text, error
+
+
+def _read_text(args, verb: str) -> tuple[Optional[str], Optional[str]]:
+    given = _text_given(args, verb)
+    if len(given) > 1:
+        return None, _given_twice(given)
+    if not given:
+        return None, None
+    source, text = given[0]
+    if text is None:
         try:
-            sources.append(("--body-file", _read(body_file)))
+            text = read_input(args.body_file)
         except OSError as exc:
             return None, f"--body-file: {exc}"
-    words = getattr(args, words_attr, None) if words_attr else None
-    if words:
-        sources.append(("positional text", " ".join(words)))
-    alias = getattr(args, alias_attr, None) if alias_attr else None
-    if alias is not None:
-        sources.append((f"--{alias_attr.replace('_', '-')}", alias))
-    if len(sources) > 1:
-        return None, ("text given twice (" + " and ".join(name for name, _ in sources)
-                      + "); pass it ONE way, not both")
-    if not sources:
-        return None, None
-    refusal = inline_prose_refusal(verb, sources[0][0], sources[0][1])
-    if refusal:
-        return None, refusal
-    return sources[0][1].strip(), None
+    prose = inline_prose_refusal(verb, source, text)
+    return (None, prose) if prose else (text.strip(), None)
 
 
 def resolve_json(value: Optional[str], flag: str = "--json") -> tuple[Optional[dict], Optional[str]]:
@@ -172,10 +249,8 @@ def resolve_json(value: Optional[str], flag: str = "--json") -> tuple[Optional[d
         return None, None
     raw = value
     try:
-        if value == "-":
-            raw = sys.stdin.read()
-        elif value.startswith("@"):
-            raw = _read(value[1:])
+        if names_source(value):
+            raw = read_input(value.removeprefix("@"))
     except OSError as exc:
         return None, f"{flag} {value}: {exc}"
     try:
@@ -188,43 +263,6 @@ def resolve_json(value: Optional[str], flag: str = "--json") -> tuple[Optional[d
     if not isinstance(obj, dict):
         return None, f"{flag} must be a JSON object, got {type(obj).__name__}"
     return obj, None
-
-
-def changes_stdin_refusal(args, *, in_slash: bool = False) -> Optional[str]:
-    """Why this ``request-changes`` is refused whatever its stdin holds, or None. Asked before stdin is read: a
-    caller that leaves it open would otherwise wait for ever for the refusal. Opens no file: ``--body-file`` may be a
-    pipe (``<(...)``), which can be read once."""
-    body_file, json_input, coverage = (getattr(args, name, None) for name in ("body_file", "json_input", "coverage"))
-    readers = [flag for flag, reads in (("--body-file", body_file == "-"), ("--json", json_input in STDIN_TOKENS),
-                                        ("--coverage", coverage in STDIN_TOKENS)) if reads]
-    if not readers:
-        return None
-    problems = []
-    if in_slash:        # stdin is the gateway's or the slash worker's own pipe
-        problems.append(f"{readers[0]} from stdin is not available from /kanban; pass a file")
-    if json_input is not None and coverage is not None:
-        problems.append("--json and --coverage are the same input; pass one")
-    elif len(readers) > 1:
-        problems.append(f"{' and '.join(readers)} both name stdin, which can be read once; pass one as a file")
-    inline = [name for name, given in (("--body", getattr(args, "body", None) is not None),
-                                       ("positional text", bool(args.reason))) if given]
-    if body_file is None:
-        text, error = resolve_text(args, "", words_attr="reason")   # no verb: the agent-shell check is the caller's
-        if error or not text:
-            problems.append(error or REASON_MISSING)
-    elif inline:
-        problems.append(f"text given twice (--body-file and {' and '.join(inline)}); pass it ONE way, not both")
-    return "; ".join(problems + _lens_states(getattr(args, "lens", None) or [])[1]) or None
-
-
-def changes_text(args, *, in_slash: bool) -> tuple[Optional[str], Optional[str]]:
-    """:func:`resolve_text` for ``request-changes``. A call refused already drops its ``--json``, so that nothing
-    waits for stdin to say so."""
-    refusal = changes_stdin_refusal(args, in_slash=in_slash)
-    text, error = (None, refusal) if refusal else resolve_text(args, "request-changes", words_attr="reason")
-    if refusal or ((error or not text) and getattr(args, "json_input", None) in STDIN_TOKENS):
-        args.json_input = None
-    return text, error
 
 
 def names_source(value: Optional[str]) -> bool:
