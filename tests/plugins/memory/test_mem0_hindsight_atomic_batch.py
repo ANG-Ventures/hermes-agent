@@ -436,7 +436,7 @@ def test_token_lock_respects_time_spent_selecting(batch, monkeypatch, selection,
     assert observed == [False, True]
 
 
-@pytest.mark.parametrize("text", ["all", "everything", " x ", "a" * 500])
+@pytest.mark.parametrize("text", ["all", "everything", "a" * 500])
 def test_keyed_filter_is_literal_and_fact_scoped(batch, text):
     p, hs, _ = batch
     hs.retain({"document_id": "new", "content": f"before{text}after\nsibling"})
@@ -449,11 +449,43 @@ def test_keyed_filter_is_literal_and_fact_scoped(batch, text):
     assert writes(hs)[0]["id"] == dry["preview"][0]["id"]
 
 
+@pytest.mark.parametrize("legacy", [False, True])   # True: the keyed tools are off
+@pytest.mark.parametrize("tool", [FORGET, DELETE])
+def test_a_padded_filter_is_its_trimmed_text(batch, make, monkeypatch, tool, legacy):
+    p, hs, _ = batch
+    if legacy:
+        monkeypatch.setattr(hs, "handle", type(hs).handle.__get__(hs))
+        p = make("hindsight", hindsight_curate=True)
+
+    def ask(text):
+        hs.calls.clear()
+        out = _call(p, tool, filter=text)
+        return [b for _, path, b, *_ in hs.calls if path == SELECT], out
+
+    for plain in ("of old", "ab", "no such text"):
+        sent, out = ask(plain)
+        assert "filter" not in out
+        for padded in (f"  {plain}", f"{plain} \n", f"\t{plain}\u00a0"):
+            also_sent, also = ask(padded)
+            assert also_sent == sent and sent[0]["text"] == plain
+            assert also.pop("filter", None) == (None if "error" in out else plain)   # the reply names what was searched
+            assert {**also, "confirm_token": 0} == {**out, "confirm_token": 0}
+    # a preview of the one confirms the other
+    token = ask("of old")[1]["confirm_token"]
+    assert "error" not in _call(p, tool, filter=" of old ", confirm_token=token)
+    hs.calls.clear()   # the fixture's look at the routes is for the keyed tools
+
+
 def test_literal_still_checks_mass_and_refuses_blank_or_invalid_length(batch):
     p, hs, _ = batch
-    for text in ("", "   ", "ab", "x" * 501):
+    for text in ("", "   "):
         assert "refused" in _call(p, DELETE, filter=text)["error"]
     assert not hs.calls
+    for text in ("ab", " x ", "x" * 501):   # the store's own limits, and no outage
+        for _ in range(_BREAKER_THRESHOLD):
+            assert _call(p, DELETE, filter=text)["error"] == "refused: a filter is a text of 3 to 500 characters."
+    assert not p._is_breaker_open() and not writes(hs)
+    hs.calls.clear()
     for doc in list(hs.docs):
         hs.retain({"document_id": doc, "content": "everything"})
     assert "mass" in _call(p, DELETE, filter="everything")["error"]

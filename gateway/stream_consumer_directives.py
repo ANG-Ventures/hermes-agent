@@ -8,7 +8,9 @@ import re
 from typing import Any, Optional
 
 from gateway.platforms.base import (
-    HTML_IMAGE_TAG_PATTERN, MD_IMAGE_TAG_PATTERN, BasePlatformAdapter, _has_media_directives, ask_host)
+    HTML_IMAGE_TAG_PATTERN, MD_IMAGE_TAG_PATTERN, MEDIA_EXTENSIONLESS_TAG_RE, MEDIA_TAG_CLEANUP_RE,
+    BasePlatformAdapter, _has_media_directives, ask_host)
+from gateway.platforms.media_tag_names import name_may_go_on
 
 # A delivery directive still being typed on the open (last) line: "MEDIA:" the cleaner has not
 # stripped yet whose remainder can still become a path (MEDIA_TAG_CLEANUP_RE's openers: a quote,
@@ -92,8 +94,9 @@ def strip_image_tags_for_display(text: str) -> str:
     return text
 
 
-def has_pending_media_directive(cleaned: str) -> bool:
-    """True while the end of cleaned streamed text may still become a hidden attachment.
+def has_pending_media_directive(cleaned: str, raw: str) -> bool:
+    """True while the end of streamed text may still become a hidden attachment. *cleaned* is what the
+    display shows of *raw*; only *raw* still has the tag whose file name the last words may belong to.
 
     Complete deliverable tags are already gone from *cleaned*, so a ``MEDIA:`` or image tag left
     there is unfinished or undeliverable; the final (non-interim) flush still shows the latter.
@@ -102,6 +105,10 @@ def has_pending_media_directive(cleaned: str) -> bool:
     """
     line = cleaned.rsplit("\n", 1)[-1]
     if _PENDING_MEDIA_RE.search(line) or _PENDING_IMAGE_RE.search(cleaned):
+        return True
+    raw_line = raw.rsplit("\n", 1)[-1]
+    if "MEDIA:" in raw_line and any(name_may_go_on(raw_line, tag) for pattern in (
+            MEDIA_TAG_CLEANUP_RE, MEDIA_EXTENSIONLESS_TAG_RE) for tag in pattern.finditer(raw_line)):
         return True
     flag = _PENDING_FLAG_RE.search(line)
     return bool(flag) and any(f.startswith(flag.group(0)) for f in _STREAM_FLAGS)

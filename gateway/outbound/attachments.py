@@ -7,10 +7,8 @@ the text, because a model's relative path has no known base. A command has one, 
 import os
 import re
 
-from gateway.platforms.base import (
-    BasePlatformAdapter, _MEDIA_CJK_TERMINATORS, _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text,
-    _normalize_media_tag_path,
-)
+from gateway.platforms.base import BasePlatformAdapter, _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text
+from gateway.platforms.media_tag_names import MEDIA_CJK_TERMINATORS, media_path_readings, normalize_media_tag_path
 
 # Upper case only, as documented: "media: see a.png" is prose.
 _TAG_RE = re.compile(r"""(?<![\w/])MEDIA:(?P<gap>[^\S\n]*)(?P<quote>[`"']?)"""
@@ -21,7 +19,7 @@ _ABSOLUTE_RE = re.compile(r"~?/|[A-Za-z]:[/\\]")
 _URL_RE = re.compile(r"\w+://")
 _PATH_LIKE_RE = re.compile(rf"\.\.?\\|(?:(?!MEDIA:)[^`\"])*?(?:/|\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w))", re.IGNORECASE)
 _KNOWN_EXT_RE = re.compile(rf"\.(?:{_MEDIA_EXT_ALTERNATION})(?!\.?\w)", re.IGNORECASE)
-_WORD_END_RE = re.compile(rf"\S(?=[\s{_MEDIA_CJK_TERMINATORS}]|$)")
+_WORD_END_RE = re.compile(rf"\S(?=[\s{MEDIA_CJK_TERMINATORS}]|$)")
 _MAX_PATH_CHARS = 4096
 _ANY_EXT_RE = re.compile(r"\w\.[A-Za-z]\w{0,9}$")
 
@@ -43,12 +41,12 @@ def _quoted(path: str) -> str:
 def _existing_name(match: re.Match, base_dir: str) -> str:
     """The longest text from the tag's path on that names a file on disk, "" when none does. Unquoted, the name may
     have spaces and a caption may follow it, so every place it can end is tried. A name is tried as written before
-    its closing punctuation is dropped: the delivery check drops it too, so ``plan [final]`` is refused, not lost."""
+    its closing punctuation is dropped, as the delivery check does."""
     line = (match["token"] + match["rest"])[:_MAX_PATH_CHARS]
     ends = [len(line.partition(match["quote"])[0])] if match["quote"] else sorted(
         {end.end() for pattern in (_KNOWN_EXT_RE, _WORD_END_RE) for end in pattern.finditer(line)}, reverse=True)
-    names = (name for end in ends for name in (line[:end], _normalize_media_tag_path(line[:end])))
-    return next((name for name in names if name and _is_file(name, base_dir)), "")
+    names = (name for end in ends for name in media_path_readings(line[:end]))
+    return next((name for name in names if _is_file(name, base_dir)), "")
 
 
 def _names_file(match: re.Match, base_dir: str) -> bool:
@@ -56,7 +54,7 @@ def _names_file(match: re.Match, base_dir: str) -> bool:
     token, line = match["token"], match["token"] + match["rest"]
     if _PATH_LIKE_RE.match(line):
         return True
-    name = _normalize_media_tag_path(line.partition(match["quote"])[0] if match["quote"] else token)
+    name = normalize_media_tag_path(line.partition(match["quote"])[0] if match["quote"] else token)
     asks = not match["gap"] and (match["quote"] or _ANY_EXT_RE.search(name))
     return bool(asks or _ABSOLUTE_RE.match(token) or _existing_name(match, base_dir))
 
@@ -126,9 +124,9 @@ def unsent_media_tags(cleaned: str) -> list[str]:
     if "MEDIA:" not in cleaned:
         return []
     # Where an unquoted name with spaces ends is not known: name the whole line, unless its first word is a file name.
-    return [_normalize_media_tag_path(
+    return [normalize_media_tag_path(
         (match["token"] + match["rest"]).partition(match["quote"])[0] if match["quote"]
-        else match["token"] if _ANY_EXT_RE.search(_normalize_media_tag_path(match["token"]))
+        else match["token"] if _ANY_EXT_RE.search(normalize_media_tag_path(match["token"]))
         else match["token"] + match["rest"]) for match in _requested(cleaned, os.getcwd())]
 
 

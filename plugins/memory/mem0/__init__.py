@@ -3265,9 +3265,7 @@ class Mem0MemoryProvider(MemoryProvider):
         itself (Hindsight with ``hindsight_curate``) names single facts, up to the mass floor: more are
         refused anyway. Otherwise the whole store is read; that raises ScopeTruncated."""
         select = getattr(client, "select", None)
-        text = filter_arg or ""   # as written: a space at its end is a word's end
-        if not self._atomic_delete() and text.strip().lower() in ("", "*", "all", "everything"):
-            text = ""
+        text = "" if not self._atomic_delete() and filter_arg.lower() in ("", "*", "all", "everything") else filter_arg
         got = select(text, int(self._destructive_cfg["absolute_mass_floor"]), deadline=deadline) if select else None
         if got is not None:
             if self._atomic_delete():
@@ -3735,8 +3733,10 @@ class Mem0MemoryProvider(MemoryProvider):
     def _bulk(self, op: str, client, args: dict, *, atomic_until=None) -> str:
         token = args.get("confirm_token")
         force = bool(args.get("force", False))
+        text = (args.get("filter") or "").strip()   # a filter is its trimmed text, here as in the store
+        used_filter = {"filter": text} if text != args.get("filter") else {}   # for the reply: not what was given
         try:
-            matches, count, total = self._match(client, args.get("filter", ""), deadline=atomic_until)
+            matches, count, total = self._match(client, text, deadline=atomic_until)
         except self.FilterRefused as e:
             return tool_error(str(e))
         except self.ScopeTruncated as e:
@@ -3760,7 +3760,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
         if not token and not ids:
             return json.dumps({"tool": f"memory_{op}", "dry_run": True, "count": 0,
-                               "total_in_scope": total,
+                               "total_in_scope": total, **used_filter,
                                "result": "No memory matched the filter; nothing to do."})
 
         # Dry-run: no token supplied → preview + mint token, delete nothing.
@@ -3781,7 +3781,7 @@ class Mem0MemoryProvider(MemoryProvider):
             minted = self._mint_token(scope, ids, versions, deadline=atomic_until) if ids else None
             resp = {
                 "tool": f"memory_{op}", "dry_run": True, "count": len(ids),
-                "total_in_scope": total, "preview": preview, "confirm_token": minted,
+                "total_in_scope": total, **used_filter, "preview": preview, "confirm_token": minted,
                 "note": cap_note,
             }
             if op == "delete":
