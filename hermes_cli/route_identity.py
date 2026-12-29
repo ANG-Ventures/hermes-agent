@@ -155,6 +155,7 @@ def drop_stale_model_route(model_cfg: Any, provider: Any, config: Any = None) ->
 def should_clear_context_pin(configured_model: Any, active_model: Any, configured_base_url: Any, active_base_url: Any,
                              configured_provider: Any, active_provider: Any) -> bool:
     """True when a configured ``model.context_length`` pin no longer matches its runtime route.
+    A configured ``providers:`` entry runs as ``custom``, so it is compared by its own URL.
     Fail-closed: any error during route comparison returns ``True`` (drop the pin) so a stale window
     never silently inflates the compression threshold."""
     configured_model = str(configured_model or "").strip()
@@ -162,6 +163,10 @@ def should_clear_context_pin(configured_model: Any, active_model: Any, configure
         return True
     try:
         from agent.agent_init import _context_route_mismatch
+        if not configured_base_url and str(active_provider or "").strip().lower() == "custom":
+            from hermes_cli.runtime_provider_custom import _get_named_custom_provider
+            entry = _get_named_custom_provider(str(configured_provider or ""), resolve_credentials=False)
+            configured_base_url = (entry or {}).get("base_url")
         return _context_route_mismatch(configured_base_url, active_base_url, configured_provider, active_provider)
     except Exception:
         return True
