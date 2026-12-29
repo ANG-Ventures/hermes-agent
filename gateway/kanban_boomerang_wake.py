@@ -151,9 +151,10 @@ class BoomerangWakeState:
 
     # --- file I/O (caller holds _LOCK) ---------------------------------------
 
-    def _read(self) -> dict:
-        """The hot file with the archived terminal claims merged under ``claims`` (hot wins on a key)."""
-        archived = self._read_archive()
+    def _read(self, *, shared: bool = False) -> dict:
+        """The hot file with the archived terminal claims merged under ``claims`` (hot wins on a key). ``shared``: for
+        a caller that only reads; its archived claims are the cached records, never to be changed or handed out."""
+        archived = self._read_archive(shared=shared)
         raw, self._disk_sha = wake_queue.read_state(self.path)
         if archived:
             hot = raw.get("claims")
@@ -162,13 +163,14 @@ class BoomerangWakeState:
             return {}
         return self._migrate_card_text(self._migrate_blocked(self._migrate(raw)))
 
-    def _read_archive(self) -> dict:
-        """key -> archived record; later lines win, a torn line (crash mid-append) is skipped."""
+    def _read_archive(self, *, shared: bool = False) -> dict:
+        """key -> archived record; later lines win, a torn line (crash mid-append) is skipped. The records are the
+        caller's own copies (13k on the Studio, most of a read's time), or with ``shared`` the cached ones."""
         try:  # a wake tick reads the state a dozen times; the archive changes only when a claim ends
             self._archived = read_keyed_jsonl(self.archive_path, "key")
         except (OSError, ValueError):
             self._archived = {}
-        return {k: dict(v) for k, v in self._archived.items()}
+        return self._archived if shared else {k: dict(v) for k, v in self._archived.items()}
 
     def _partition(self, data: dict) -> tuple:
         """``(hot_data, cold)``: ``cold`` is key -> archive record for the terminal claims no pending
@@ -246,10 +248,10 @@ class BoomerangWakeState:
         claims = data.get("claims")
         if not isinstance(claims, dict):
             return data
-        for entry in claims.values():
+        for key, entry in claims.items():
             if isinstance(entry, dict) and "assessed_card_text" in entry:
-                text = entry.pop("assessed_card_text")
-                digest = _card_digest(text)
+                claims[key] = entry = dict(entry)   # not in place: it may be a cached record
+                digest = _card_digest(entry.pop("assessed_card_text"))
                 if digest is not None and "assessed_card_digest" not in entry:
                     entry["assessed_card_digest"] = digest
         return data
@@ -348,22 +350,13 @@ class BoomerangWakeState:
 
     @staticmethod
     def _retries_of(data: dict) -> dict:
-        raw = data.get("retries")
-        if not isinstance(raw, dict):
-            return {}
-        out = {}
-        for k, v in raw.items():
-            try:
-                out[str(k)] = int(v)
-            except (TypeError, ValueError):
-                continue
-        return out
+        return BoomerangWakeState._restart_spent_of(data, "retries")
 
     # --- public API ------------------------------------------------------------
 
     def retries(self, task_id: str) -> int:
         with _LOCK:
-            return self._retries_of(self._read()).get(str(task_id), 0)
+            return self._retries_of(self._read(shared=True)).get(str(task_id), 0)
 
     def bump_retry(self, task_id: str) -> int:
         """Record one more automatic retry for ``task_id``; returns the new count."""
@@ -401,11 +394,11 @@ class BoomerangWakeState:
 
     def restart_spent(self, task_id: str) -> int:
         with _LOCK:
-            return self._restart_spent_of(self._read()).get(str(task_id), 0)
+            return self._restart_spent_of(self._read(shared=True)).get(str(task_id), 0)
 
     def blocked_spent(self, task_id: str) -> int:
         with _LOCK:
-            return self._restart_spent_of(self._read(), "blocked_spent").get(str(task_id), 0)
+            return self._restart_spent_of(self._read(shared=True), "blocked_spent").get(str(task_id), 0)
 
     def reset_counters(self, task_id: str) -> bool:
         """Drop ``task_id``'s counters (``retries``, ``restart_spent``, ``blocked_spent``); True when one existed.
@@ -468,11 +461,11 @@ class BoomerangWakeState:
         if not self.path.exists():
             return False
         with _LOCK:
-            return key in self._claims_of(self._read())
+            return key in self._claims_of(self._read(shared=True))
 
     def get_claim(self, key: str) -> Optional[dict]:
         with _LOCK:
-            entry = self._claims_of(self._read()).get(key)
+            entry = self._claims_of(self._read(shared=True)).get(key)
         return dict(entry) if isinstance(entry, dict) else None
 
     def update_claim(self, key: str, *, handback: Optional[tuple] = None, unless_state: tuple = (),
@@ -515,7 +508,7 @@ class BoomerangWakeState:
         if not self.path.exists():
             return {}
         with _LOCK:
-            return {k: dict(v) for k, v in self._claims_of(self._read()).items() if isinstance(v, dict)}
+            return {k: dict(v) for k, v in self._claims_of(self._read(shared=True)).items() if isinstance(v, dict)}
 
     # --- pending handbacks: ``handbacks[delegation_id]`` = what the operator still has to receive.
     # Written BEFORE any send; a part leaves the row only on its delivery receipt.
@@ -570,7 +563,7 @@ class BoomerangWakeState:
         if not self.path.exists():
             return {}
         with _LOCK:
-            return {k: dict(v) for k, v in self._handbacks_of(self._read()).items() if isinstance(v, dict)}
+            return {k: dict(v) for k, v in self._handbacks_of(self._read(shared=True)).items() if isinstance(v, dict)}
 
     # --- dead letters (t_827d5940): ``dead_letters[delegation_id]`` = parts that could never be
     # delivered (permanent send error, or still undeliverable past DEAD_LETTER_AFTER_S). Kept for the
@@ -609,7 +602,7 @@ class BoomerangWakeState:
         if not self.path.exists():
             return {}
         with _LOCK:
-            raw = self._read().get("dead_letters")
+            raw = self._read(shared=True).get("dead_letters")
             return {k: dict(v) for k, v in (raw or {}).items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
 
     def prune_claims(self, now: float, ttl_s: float) -> int:
