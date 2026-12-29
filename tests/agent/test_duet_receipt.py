@@ -626,6 +626,8 @@ MOVED = dict(LATE, **{dr.SEAT: "sub-vps-8", dr.CHANNEL: CHAN2})
     (_serving(), {**LATE, **_serving("sub-vps-14")}, "sub-vps-14", RID, "0.0567"),               # named after the head
     (_serving("sub-vps-14"), {**MOVED, **_serving("sub-vps-8")}, "sub-vps-8", RID, "0.0567"),    # answered elsewhere
     (_serving(), {**LATE, **_serving()}, None, RID, "0.0567"),            # never named: not "none", not the room's
+    (_serving("sub-vps-14"), {**MOVED, **_serving()}, None, RID, "0.0567"),   # re-asked, the new seat never named
+    (_serving("sub-vps-14"), LATE, "sub-vps-14", RID, "0.0567"),              # a shim whose closing chunk has no names
     ({}, {**LATE, **_serving("sub-vps-14")}, "sub-vps-14", RID, "0.0567"),                       # only the closing chunk
     (_serving("sub-vps-14"), {**MOVED, **_serving("sub-vps-8", RID2)}, "sub-vps-14", RID, None),  # another attempt's
     (_serving("sub-vps-14"), {**LATE, **_serving("sub-vps-8", RID2)}, "sub-vps-14", RID, None),   # same room, not ours

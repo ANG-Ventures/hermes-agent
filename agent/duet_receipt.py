@@ -113,7 +113,8 @@ def from_chunk(chunk: Any, head: Optional[dict[str, str]], pool: dict[str, str])
     so an answer has one receipt. It is this answer's when it has the attempt id of the head's pool headers (``pool``);
     when either has no id, when it names the head's seat and channel.
 
-    Its serving seat and attempt id are put into ``pool``, over the head's. A seat it does not name is left alone."""
+    Its serving seat and attempt id are put into ``pool``, over the head's. With an attempt id and no seat it says the
+    seat is unknown (the shim's route row has ``none``), so the head's is dropped: a re-ask moved the turn off it."""
     late = getattr(chunk, "duet_receipt", None)
     if not isinstance(late, dict) or not head or head.get(MESSAGE):
         return None
@@ -123,6 +124,8 @@ def from_chunk(chunk: Any, head: Optional[dict[str, str]], pool: dict[str, str])
         ours = all(late.get(name) == head.get(name) for name in (SEAT, CHANNEL))
     if not ours:
         return None
+    if late.get(ROUTE_ID):
+        pool.pop(SERVED_BY, None)
     pool.update({name: str(late[name]) for name in (SERVED_BY, ROUTE_ID) if late.get(name)})
     return {name: str(late[name]) for name in HEADER_NAMES if late.get(name) is not None}
 
