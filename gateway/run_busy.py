@@ -167,6 +167,8 @@ def digest_released_wakes(events: list[Any]) -> list[Any]:
             for card, line in e._wake_digest["cards"].items():
                 mine = digest._wake_digest["cards"].setdefault(card, {"text": line["text"], "kinds": []})
                 mine["kinds"].extend(line["kinds"])
+                if line.get("full"):   # the child's read, the only full copy
+                    mine.update(text=line["text"], full=line["full"])
             digest._wake_digest["other"].extend(e._wake_digest["other"])
             digest.text = _render_wake_digest(digest._wake_digest)
         else:
