@@ -1,0 +1,131 @@
+"""D2 K1: park decisions survive retention and fail closed."""
+import sqlite3
+import time
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_db_waits as waits
+from tests.hermes_cli import kanban_records_board as rec
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    home = rec.isolate(tmp_path, monkeypatch)
+    rec.switch(home, waits='on')
+    kb.init_db()
+    return home
+
+
+@pytest.fixture
+def c(home):
+    with kb.connect_closing() as conn:
+        yield conn
+
+
+def card(c, **kw):
+    return kb.create_task(c, title='wait reader', priority=100, **kw)
+
+
+def prune(c):
+    c.execute("DELETE FROM task_events WHERE kind IN ('blocked','gave_up','scheduled')")
+
+
+def test_pruned(c):
+    parent = card(c)
+    child = card(c, initial_status='blocked', parents=[parent])
+    held = card(c, initial_status='blocked')
+    explicit = card(c)
+    assert kb.block_task(c, explicit, kind='capability', reason='created with initial_status=blocked')
+    kb.link_tasks(c, parent, explicit)
+    prune(c)
+    assert kb.recompute_ready(c) == 0
+    c.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
+    assert kb.recompute_ready(c) == 1
+    assert [kb.get_task(c, t).status for t in (child, held, explicit)] == ['ready', 'blocked', 'blocked']
+
+
+def test_dependency_reclassify(c):
+    t = card(c, initial_status='blocked', parents=[card(c)])
+    prune(c)
+    assert kb.block_task(c, t, kind='dependency', reason='parent')
+    assert kb.get_task(c, t).status == 'todo'
+
+
+def test_unreadable(c):
+    t = card(c, initial_status='blocked')
+    prune(c)
+    c.execute('DROP TABLE task_waits')
+    assert kb.recompute_ready(c) == 0
+    assert kb.get_task(c, t).status == 'blocked'
+    assert not kb.needs_input_page_candidates(c)
+    assert not kb.requeue_host_transient_blocks(c, note='ok')
+
+
+def test_shadow(c, home, caplog):
+    t = card(c, initial_status='blocked')
+    rec.switch(home, waits='shadow')
+    prune(c)
+    assert kb.recompute_ready(c) == 1
+    assert 'shadow' in caplog.text and t in caplog.text
+
+
+def test_breaker(c):
+    from hermes_cli.kanban_db_dispatch import _record_task_failure
+    t = card(c)
+    assert _record_task_failure(c, t, 'failure', outcome='crashed', force_trip=True)
+    prune(c)
+    assert not kb.recompute_ready(c, failure_limit=100)
+    assert kb.assign_task(c, t, 'coder')
+    assert kb.recompute_ready(c) == 1
+
+
+@pytest.mark.parametrize('kind', ['person_step', 'ruling'])
+def test_question(c, kind):
+    t = card(c)
+    kb.add_comment(c, t, 'apollo', 'APOLLO RULED before')
+    assert kb.block_task(c, t, kind='capability', reason=f'unblock_when: {kind}:choice')
+    prune(c)
+    kb.add_comment(c, t, 'worker', 'APOLLO RULED')
+    kb.add_comment(c, t, 'default', 'APOLLO RULED', run_id=1)
+    assert [r['task_id'] for r in kb.needs_input_page_candidates(c)] == [t]
+    kb.add_comment(c, t, 'apollo', 'APOLLO ANSWERED')
+    assert kb._ruled_since_block(c, t)
+    assert not kb.needs_input_page_candidates(c)
+
+
+def test_host(c):
+    t = card(c)
+    assert kb.block_task(c, t, kind='transient', reason='EAGAIN')
+    prune(c)
+    assert not kb.requeue_host_transient_blocks(c, note='early')
+    assert kb.requeue_host_transient_blocks(c, note='ok', now=int(time.time()) + 121) == [t]
+
+
+def test_old_park_not_released(c):
+    p = card(c)
+    t = card(c, initial_status='blocked', parents=[p])
+    with sqlite3.connect(kb.kanban_db_path()) as raw:
+        raw.execute("UPDATE tasks SET status='done' WHERE id=?", (p,))
+        raw.execute("UPDATE tasks SET status='ready' WHERE id=?", (t,))
+        raw.execute("UPDATE tasks SET status='blocked' WHERE id=?", (t,))
+    assert not kb.recompute_ready(c)
+    assert [w.kind for w in waits.open_waits(c, t)] == ['unknown']
+
+
+def test_schedule(c):
+    t = card(c)
+    assert kb.schedule_task(c, t, event='build.ready')
+    wait, = waits.open_waits(c, t)
+    assert wait.opened_event_id == c.execute("SELECT id FROM task_events WHERE kind='scheduled'").fetchone()[0]
+    assert wait.target == 'build.ready' and not waits.pending_repairs(c)
+    c.execute("UPDATE tasks SET body='' WHERE id=?", (t,))
+    waits.close_waits(c, t, state='released')
+    with pytest.raises(sqlite3.IntegrityError, match='wake time'):
+        c.execute("UPDATE tasks SET body='' WHERE id=?", (t,))
+
+
+def test_existing_event(c):
+    t = card(c)
+    waits.open_wait(c, t, scope='park', kind='event', target='answer')
+    assert kb.schedule_task(c, t)
+    assert not waits.pending_repairs(c)
