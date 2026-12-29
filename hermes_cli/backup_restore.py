@@ -38,7 +38,7 @@ from hermes_cli.import_record import protected_destination
 from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
 from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
 from persistence.core.admin import AdminUnsupported
-from persistence.core.errors import SessionFileRefused
+from persistence.core.errors import CopyNotWhole, PersistenceError, SessionFileRefused
 from persistence_assembly import open_store_admin
 from sqlite_support import read_only_db_uri
 from hermes_cli.config_backend import drop_other_access, nixos_manages_config_mode
@@ -426,34 +426,54 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
             return False
 
 
-def quick_session_files(home: Path) -> list[str]:
-    """Every session's own SQLite file under *home* (``sessions/<2 hex>/<id>.db``, written under
-    ``persistence.provider: sqlite-sessions``), relative to it. While a session is in its file ``state.db`` lacks
-    every turn since it went there, so a quick snapshot of ``state.db`` alone would lose them on restore. None on
-    a home that never had one."""
-    return sorted(path.relative_to(home).as_posix() for path in (home / "sessions").glob("[0-9a-f][0-9a-f]/*.db")
-                  if path.is_file() and not path.is_symlink())
+_WHOLE_ATTEMPTS = 3  # fresh copies of a state.db whose home went on between its copy and that of a session file
 
 
-def quick_snapshot_entries(state_files, home: Path, manifest):
-    """What a quick snapshot goes through: ``state_files``, then the session files, which are one unit with
-    ``state.db``. They are left out, and that is said, when ``state.db`` did not reach ``manifest`` (over the size
-    cap, a failed copy): restored without it, an older copy of a file would take the place of the only copy of the
-    turns written since."""
-    yield from state_files
-    session_files = quick_session_files(home)
-    if "state.db" in manifest:
-        yield from session_files
-    elif session_files:
-        print(f"  ⚠ Snapshot: {len(session_files)} session file(s) NOT captured: state.db was not, "
-              "and they are restored only with it")
-        logger.warning("Quick snapshot left out %d session file(s): state.db was not captured", len(session_files))
+def whole_store_copy(copy_to: Callable[[Path], bool], src: Path, dst: Path, *, staged: bool = False) -> bool:
+    """Copy the store ``src`` to ``dst`` with ``copy_to`` (its admin's ``backup_to``, called only when a copy is to
+    be taken). A ``state.db`` copy is then brought to hold every session it says is in a file of its own
+    (``StoreAdmin.make_whole``), each file fetched from beside ``src``, which is only read. No archive and no
+    snapshot holds a session file: what a copy names is folded into it. A copy that cannot be made whole is not
+    kept: False with ``dst`` removed and the session and the reason printed (as when no copy can be made, which is
+    False too). A refusal that says the home went on between the two copies starts again from a fresh copy,
+    ``_WHOLE_ATTEMPTS`` times in all. ``staged``: ``dst`` is already a copy."""
+    for attempt in range(_WHOLE_ATTEMPTS):
+        if not (staged and attempt == 0) and not copy_to(dst):
+            return False
+        if "state.db" not in (src.name, src.resolve().name):
+            return True
+        try:
+            copy = open_store_admin(dst, read_only=False, provider="sqlite")  # reads no configuration
+            if isinstance(copy, AdminUnsupported):
+                raise CopyNotWhole(None, "store", f"{dst} cannot be asked which sessions it says are in files")
+            copy.make_whole(src.parent)
+            return True
+        except (PersistenceError, OSError) as exc:
+            for side in ("", "-wal", "-shm", "-journal"):
+                dst.with_name(dst.name + side).unlink(missing_ok=True)
+            if isinstance(exc, CopyNotWhole) and exc.retry and attempt + 1 < _WHOLE_ATTEMPTS:
+                continue
+            session = getattr(exc, "session_id", None)
+            why = f"session {session!r}: {exc}" if session else str(exc)
+            print(f"  ⚠ Backup: {src} NOT captured, its copy does not hold every message: {why}")
+            logger.error("The copy of %s was not kept, it could not be made whole: %s", src, why)
+            return False
+    return False
+
+
+def is_session_own_file(home: Path, path: Path) -> bool:
+    """Whether ``path`` is ``sessions/<2 hex>/<name>.db`` directly under ``home`` and, by the file's own word, a
+    session's file. No archive holds one. Another program's database at such a path is not one."""
+    if path.parent.parent.parent != home or not is_session_file(path.relative_to(home).as_posix()):
+        return False
+    door = _session_door(home)
+    return door is not None and door.session_file_record(path) is not None
 
 
 def snapshot_failure_level(exc: BaseException) -> int:
-    """How loud the failure of a sibling profile's pre-update snapshot is: WARNING for a profile set to session
-    files outside a lab home (no store of it opens, the staged copy's included, so it gets no snapshot); DEBUG
-    for any other, as before."""
+    """How loud the failure of a sibling profile's pre-update snapshot is: WARNING when the home the update runs
+    in is set to session files outside a lab home (no store opens under that configuration, so no profile gets a
+    snapshot); DEBUG for any other, as before."""
     refused = isinstance(exc, SessionFileRefused) and exc.reason == "lab"
     return logging.WARNING if refused else logging.DEBUG
 
@@ -490,34 +510,8 @@ def _named_session_files(door, root: Path, files) -> tuple[list[dict], list[str]
     return registry, why
 
 
-def seal_session_unit(manifest: dict, staging_dir: Path, failed_dbs: list, oversized) -> list[dict]:
-    """Make ``state.db`` and the session files of a snapshot one unit; the registry the staged ``state.db`` holds
-    (``_named_session_files``), which the snapshot's manifest carries as ``session_files``. The unit is published
-    only whole: when a file the staged ``state.db`` names is not staged (not there when it was copied, a link, over
-    the size cap, a copy that failed) or is another heat's, or any session file was missed, ``state.db`` and the
-    session files are taken back out, each reason is printed, and ``state.db`` is added to ``failed_dbs``.
-    Restored, such a ``state.db`` would name a file that is not there, or an unrelated later one."""
-    if "state.db" not in manifest:
-        return []
-    registry, why = _named_session_files(_session_door(staging_dir), staging_dir, manifest)
-    why += [f"{rel} was not copied" for rel in (*failed_dbs, *oversized) if is_session_file(rel)]
-    for rel in [rel for rel in manifest if rel == "state.db" or is_session_file(rel)]:
-        for side in ("-wal", "-shm"):  # what reading the staged copy left beside it
-            (staging_dir / (rel + side)).unlink(missing_ok=True)
-        if why:
-            (staging_dir / rel).unlink(missing_ok=True)
-            del manifest[rel]
-    if not why:
-        return registry
-    print("  ⚠ Snapshot: state.db and the session files NOT captured, they are restored only together: "
-          + "; ".join(why))
-    logger.error("Quick snapshot left out state.db and the session files: %s", "; ".join(why))
-    failed_dbs.append("state.db")
-    return []
-
-
 def is_session_file(rel: str) -> bool:
-    """Whether a quick-snapshot entry is one of :func:`quick_session_files`."""
+    """Whether a home-relative path is where a session's own file lies (``sessions/<2 hex>/<name>.db``)."""
     parts = Path(rel).parts
     return (len(parts) == 3 and parts[0] == "sessions" and len(parts[1]) == 2
             and all(c in "0123456789abcdef" for c in parts[1]) and parts[2].endswith(".db"))

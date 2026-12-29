@@ -1,17 +1,24 @@
-"""A quick snapshot takes each session's own SQLite file with ``state.db`` (card t_9efd679a, reader F1b): while a
-session is in its file, ``state.db`` lacks every turn since it went there."""
+"""Copy-out (card t_2e27f616, design step 2 of t_8dae51a1): a quick snapshot, a full backup, an automatic backup, a
+profile export and a transfer pack bring their COPY of ``state.db`` to hold what the session files it names hold
+(``StoreAdmin.make_whole``), and hold no session file. A copy that cannot be made whole is not kept, and the session
+and the reason are said. The home is only read."""
 from __future__ import annotations
 
 import json
 import os
 import sqlite3
+import tarfile
 import time
+import zipfile
+from argparse import Namespace
 from contextlib import closing
 
 import pytest
 
 import persistence_assembly
-from hermes_cli.backup import create_quick_snapshot, restore_quick_snapshot
+from hermes_cli import backup_restore, profile_transfer, profiles
+from hermes_cli.backup import _write_full_zip_backup, create_quick_snapshot, restore_quick_snapshot, run_backup
+from hermes_constants import get_default_hermes_root
 from persistence.sqlite.admin import session_file
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.persistence_sqlite.conftest import profile_home, session_files_lab  # noqa: F401 -- autouse here too
@@ -22,7 +29,16 @@ INSERT = "INSERT INTO messages (session_id, role, content, timestamp, message_ui
 @pytest.fixture
 def home(monkeypatch):
     """A prepared profile under ``sqlite-sessions`` holding session ``one`` with one message, closed."""
-    home = profile_home("snapshots")
+    yield from _prepared(profile_home("snapshots"), monkeypatch)
+
+
+@pytest.fixture
+def root(monkeypatch):
+    """The same in the root home, the one a full backup archives ``state.db`` of."""
+    yield from _prepared(get_default_hermes_root(), monkeypatch)
+
+
+def _prepared(home, monkeypatch):
     (home / "config.yaml").write_text("persistence:\n  provider: sqlite-sessions\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
     store, door = _opened(home)
@@ -57,18 +73,238 @@ def _texts(home) -> list[str]:
         return [row[0] for row in conn.execute("SELECT content FROM messages WHERE session_id = 'one' ORDER BY id")]
 
 
-def test_a_snapshot_taken_while_a_session_is_in_its_file_carries_the_file_and_a_restore_puts_it_back(home):
+
+ALL = ["before the heat", "in the file"]
+
+
+def _manifest(home, snapshot) -> dict:
+    return json.loads((home / "state-snapshots" / snapshot / "manifest.json").read_text(encoding="utf-8"))
+
+
+def _copy_texts(db) -> tuple[list[str], list[str]]:
+    """``(the messages of session one a copy holds, the sessions it says are in files)``."""
+    with closing(sqlite3.connect(db)) as conn:
+        return ([row[0] for row in conn.execute("SELECT content FROM messages WHERE session_id = 'one' ORDER BY id")],
+                [row[0] for row in conn.execute("SELECT id FROM sessions WHERE file_state IS NOT NULL")])
+
+
+def _home_as_it_is(home) -> dict[str, bytes]:
+    """The home's ``state.db`` and session files by content: a copy-out only reads them."""
+    persistence_assembly.close_all_stores()
+    return {path.relative_to(home).as_posix(): path.read_bytes()
+            for path in (home / "state.db", *sorted((home / "sessions").glob("??/*.db")))}
+
+
+def _unmounted(home) -> None:
+    """An unmounted volume shows an empty directory at its mount point: no shard is there."""
+    (home / "sessions").rename(home / "sessions.elsewhere")
+    (home / "sessions").mkdir()
+
+
+def _damage_sessions_page(db) -> None:
+    """Zero the root page of ``sessions``: the backup API copies it without an error, the registry column is still
+    declared, and a read of the registry fails."""
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        (page,) = conn.execute("SELECT rootpage FROM sqlite_schema WHERE name = 'sessions'").fetchone()
+        (size,) = conn.execute("PRAGMA page_size").fetchone()
+    with open(db, "r+b") as handle:
+        handle.seek((page - 1) * size)
+        handle.write(bytes(size))
+
+
+# ── quick snapshot ──
+
+
+def test_a_snapshot_taken_while_a_session_is_in_its_file_holds_every_message_and_no_session_file(home):
+    _heated(home, "in the file")
+    before = _home_as_it_is(home)
+    snapshot = create_quick_snapshot(hermes_home=home)
+    folder, manifest = home / "state-snapshots" / snapshot, _manifest(home, snapshot)
+    assert sorted(manifest["files"]) == ["config.yaml", "state.db"]
+    assert manifest["failed_dbs"] == [] and manifest["session_files"] == []
+    assert sorted(path.name for path in folder.iterdir()) == ["config.yaml", "manifest.json", "state.db"]
+    assert _copy_texts(folder / "state.db") == (ALL, [])
+    assert _home_as_it_is(home) == before and _opened(home)[1].sessions_in_files() == ["one"]
+
+
+def test_a_restore_of_such_a_snapshot_by_the_restore_as_it_is_gives_every_message_back(home):
+    """The snapshot is a plain one: the restore of today, and of any release before it, reads no session file."""
     _heated(home, "in the file")
     snapshot = create_quick_snapshot(hermes_home=home)
-    rel = session_file.path_for(home, "one").relative_to(home).as_posix()
-    manifest = json.loads((home / "state-snapshots" / snapshot / "manifest.json").read_text(encoding="utf-8"))
-    assert rel in manifest["files"] and manifest["failed_dbs"] == []
-    _written(home, "after the snapshot")
     assert restore_quick_snapshot(snapshot, hermes_home=home) is True
-    assert not list((home / "sessions").glob("??/gateway.lock"))
-    _store, door = _opened(home)
-    assert door.sessions_in_files() == ["one"] and door.fold_session("one").status == "folded"
-    assert _texts(home) == ["before the heat", "in the file"]
+    assert _texts(home) == ALL
+
+
+def test_a_snapshot_whose_session_file_is_not_at_its_place_leaves_state_db_out_and_names_the_session(home, capsys):
+    _heated(home, "in the file")
+    earlier = create_quick_snapshot(hermes_home=home, label="earlier", keep=1)
+    _unmounted(home)
+    snapshot = create_quick_snapshot(hermes_home=home, label="later", keep=1)
+    manifest = _manifest(home, snapshot)
+    assert "state.db" not in manifest["files"] and manifest["failed_dbs"] == ["state.db"]
+    assert sorted(path.name for path in (home / "state-snapshots" / snapshot).iterdir()) == ["config.yaml", "manifest.json"]
+    said = capsys.readouterr().out
+    assert "session 'one'" in said and "NOT captured" in said and "CRITICAL: could not snapshot DB file(s): state.db" in said
+    assert (home / "state-snapshots" / earlier / "state.db").exists()  # the rotation spared the last whole one
+
+
+def test_a_snapshot_of_a_state_db_whose_registry_cannot_be_read_leaves_it_out(home, capsys):
+    """Ruling 1: such a copy is not one that names none. Kept, it would lack every turn that is only in a file."""
+    _heated(home, "in the file")
+    _damage_sessions_page(home / "state.db")
+    snapshot = create_quick_snapshot(hermes_home=home)
+    assert snapshot is None or "state.db" not in _manifest(home, snapshot)["files"]
+    assert "NOT captured" in capsys.readouterr().out
+    assert not list((home / "state-snapshots").glob("*/state.db"))
+
+
+def test_a_snapshot_over_the_size_cap_copies_no_state_db_and_fetches_no_session_file(home):
+    _heated(home, "in the file")
+    snapshot = create_quick_snapshot(hermes_home=home, max_file_size=(home / "state.db").stat().st_size - 1)
+    assert snapshot is None or _manifest(home, snapshot)["oversized_skipped"] == ["state.db"]
+    assert not list((home / "state-snapshots").glob("**/*.db"))
+
+
+def test_a_home_that_went_on_between_the_two_copies_gets_a_fresh_copy_and_three_refusals_end_it(home, capsys):
+    """A.3: a session folded and heated again after ``state.db`` was copied has another heat's file at its place.
+    The fold of the copy refuses it, and a fresh copy of ``state.db`` names the new heat."""
+    _heated(home, "in the file")
+    door = persistence_assembly.open_store_admin(home / "state.db")
+    copies = []
+
+    def copy_then_fold_and_heat(dst):
+        copies.append(dst)
+        done = door.backup_to(dst)
+        if len(copies) == 1:
+            repair = _opened(home)[1]
+            assert repair.fold_session("one").status == "folded" and repair.heat_session("one").status == "heated"
+            persistence_assembly.close_all_stores()
+        return done
+
+    stage = home.parent / "stage"
+    stage.mkdir()
+    assert backup_restore.whole_store_copy(copy_then_fold_and_heat, home / "state.db", stage / "state.db") is True
+    assert len(copies) == 2 and _copy_texts(stage / "state.db") == (ALL, [])
+    assert sorted(path.name for path in stage.iterdir()) == ["state.db"]
+    _unmounted(home)
+    copies.clear()
+    assert backup_restore.whole_store_copy(door.backup_to, home / "state.db", stage / "state.db") is False
+    assert list(stage.iterdir()) == [] and "session 'one'" in capsys.readouterr().out
+
+
+# ── full backup, automatic backup ──
+
+
+def _backup(root, tmp_path) -> tuple[bool, zipfile.ZipFile]:
+    out = tmp_path / "out.zip"
+    complete = run_backup(Namespace(output=str(out), quick=False, label=None, keep=0))
+    return complete, zipfile.ZipFile(out)
+
+
+def _member_texts(archive: zipfile.ZipFile, tmp_path) -> tuple[list[str], list[str]]:
+    archive.extract("state.db", tmp_path / "read")
+    return _copy_texts(tmp_path / "read" / "state.db")
+
+
+def test_a_full_backup_holds_every_message_and_no_session_file(root, tmp_path):
+    _heated(root, "in the file")
+    notes = root / "sessions" / "ab" / "notes.db"
+    with closing(sqlite3.connect(notes)) as conn:  # another program's database in a shard is not a session's file
+        conn.execute("CREATE TABLE notes (x)")
+        conn.commit()
+    kept = root / "sessions" / ".trash" / "two.db.replaced"
+    kept.write_bytes(b"set aside")
+    before = _home_as_it_is(root)
+    complete, archive = _backup(root, tmp_path)
+    names = archive.namelist()
+    assert complete and _member_texts(archive, tmp_path) == (ALL, [])
+    assert session_file.path_for(root, "one").relative_to(root).as_posix() not in names
+    assert "sessions/ab/notes.db" in names and "sessions/.trash/two.db.replaced" in names
+    assert [name for name in names if name.endswith((".db", ".db-wal", ".db-shm")) and name.startswith("sessions/")] \
+        == ["sessions/ab/notes.db"]
+    assert _home_as_it_is(root) == before and not list(tmp_path.glob(".hermes-backup-*"))
+
+
+@pytest.mark.parametrize("fault", ["not at its place", "registry cannot be read"])
+def test_a_full_backup_that_cannot_make_state_db_whole_is_incomplete_without_it_and_says_why(root, tmp_path, capsys, fault):
+    _heated(root, "in the file")
+    _unmounted(root) if fault == "not at its place" else _damage_sessions_page(root / "state.db")
+    complete, archive = _backup(root, tmp_path)
+    said = capsys.readouterr().out
+    assert complete is False and "state.db" not in archive.namelist() and "config.yaml" in archive.namelist()
+    assert "Backup incomplete" in said and "NOT captured" in said and ("session 'one'" in said) is (fault == "not at its place")
+
+
+def test_an_automatic_backup_holds_every_message_or_is_not_published(root, tmp_path):
+    _heated(root, "in the file")
+    out = tmp_path / "auto.zip"
+    assert _write_full_zip_backup(out, root) == out
+    with zipfile.ZipFile(out) as archive:
+        assert _member_texts(archive, tmp_path) == (ALL, [])
+        assert not [name for name in archive.namelist() if name.startswith("sessions/") and name.endswith(".db")]
+    _unmounted(root)
+    later = tmp_path / "later.zip"
+    assert _write_full_zip_backup(later, root) is None and not later.exists() and not list(tmp_path.glob("later*"))
+
+
+# ── profile export, transfer pack ──
+
+
+def _tar_state(archive_path, member: str, tmp_path) -> tuple[list[str], tuple[list[str], list[str]]]:
+    with tarfile.open(archive_path) as archive:
+        names = archive.getnames()
+        archive.extract(member, tmp_path / "read", filter="data")
+    return names, _copy_texts(tmp_path / "read" / member)
+
+
+def test_a_profile_export_holds_every_message_and_no_session_file(home, tmp_path):
+    _heated(home, "in the file")
+    before = _home_as_it_is(home)
+    archive = profiles.export_profile("snapshots", str(tmp_path / "export"))
+    names, texts = _tar_state(archive, "snapshots/state.db", tmp_path)
+    assert texts == (ALL, []) and not [name for name in names if "/sessions/" in name and ".db" in name]
+    assert _home_as_it_is(home) == before
+    _unmounted(home)
+    with pytest.raises(ValueError, match="refusing export"):
+        profiles.export_profile("snapshots", str(tmp_path / "refused"))
+    assert not list(tmp_path.glob("refused*"))
+
+
+def test_an_export_of_the_default_profile_carries_no_session_file(root, tmp_path):
+    """It carries ``sessions/`` and no ``state.db``: a session's file would arrive with no ``state.db`` to name it."""
+    _heated(root, "in the file")
+    (root / "sessions" / "transcript.json").write_text("{}", encoding="utf-8")
+    with tarfile.open(profiles.export_profile("default", str(tmp_path / "export"))) as archive:
+        names = archive.getnames()
+    assert "default/sessions/transcript.json" in names
+    assert not [name for name in names if name.endswith((".db", ".db-wal", ".db-shm"))]
+
+
+def test_a_transfer_pack_holds_every_message_and_no_session_file(home, tmp_path):
+    _heated(home, "in the file")
+    staged = tmp_path / "staged"
+    profile_transfer.stage_profile("snapshots", staged)
+    assert _copy_texts(staged / "state.db") == (ALL, [])
+    assert not list((staged / "sessions").glob("??/*")) if (staged / "sessions").exists() else True
+    _unmounted(home)
+    with pytest.raises(OSError, match="consistent copy"):
+        profile_transfer.stage_profile("snapshots", tmp_path / "refused")
+
+
+# ── a home with no session file: nothing but the read of the copy ──
+
+
+def test_a_home_with_no_session_file_is_copied_as_before(home, tmp_path, monkeypatch):
+    """The copy is asked once which sessions it names. No session door is opened, no file is fetched and nothing is
+    left beside the copy."""
+    monkeypatch.setattr(backup_restore, "_session_door", lambda home: pytest.fail("a session door was opened"))
+    snapshot = create_quick_snapshot(hermes_home=home)
+    folder = home / "state-snapshots" / snapshot
+    assert sorted(path.name for path in folder.iterdir()) == ["config.yaml", "manifest.json", "state.db"]
+    assert _copy_texts(folder / "state.db") == (["before the heat"], [])
+    archive = profiles.export_profile("snapshots", str(tmp_path / "export"))
+    assert _tar_state(archive, "snapshots/state.db", tmp_path)[1] == (["before the heat"], [])
 
 
 def test_a_restore_of_a_snapshot_from_before_a_heat_does_not_cost_the_turns_since(home):
@@ -112,215 +348,3 @@ def test_a_restore_does_not_put_the_file_a_fold_left_over_the_file_of_a_later_he
     _store, door = _opened(home)
     assert door.heat_session("one").status == "adopted" and door.fold_session("one").status == "folded"
     assert _texts(home) == ["before the heat", "first heat", "only in the file of the second heat"]
-
-
-def test_a_snapshot_that_leaves_state_db_out_leaves_the_session_files_out(home, capsys):
-    """Prism eabef8ee2ed1: the pre-update snapshot skips a ``state.db`` over its size cap and still took the small
-    session files; restored, each took the place of the only copy of the turns written since."""
-    _heated(home, "in the file")
-    cap = (home / "state.db").stat().st_size - 1
-    assert session_file.path_for(home, "one").stat().st_size <= cap
-    snapshot = create_quick_snapshot(hermes_home=home, max_file_size=cap)
-    manifest = json.loads((home / "state-snapshots" / snapshot / "manifest.json").read_text(encoding="utf-8"))
-    assert "state.db" not in manifest["files"] and _rel(home) not in manifest["files"]
-    assert "1 session file(s) NOT captured" in capsys.readouterr().out
-
-
-def test_a_snapshot_that_leaves_a_session_file_out_leaves_state_db_out(home, capsys):
-    """Prism 2da717a58633: a session file over the size cap was skipped and the ``state.db`` that names it was
-    taken; restored after a fold and a sweep, the registry named a file that was not there."""
-    _heated(home, "in the file " * 200_000)
-    cap = session_file.path_for(home, "one").stat().st_size - 1
-    assert (home / "state.db").stat().st_size <= cap
-    snapshot = create_quick_snapshot(hermes_home=home, max_file_size=cap)
-    manifest = json.loads((home / "state-snapshots" / snapshot / "manifest.json").read_text(encoding="utf-8"))
-    assert "state.db" not in manifest["files"] and _rel(home) not in manifest["files"]
-    assert manifest["failed_dbs"] == ["state.db"] and manifest["oversized_skipped"] == [_rel(home)]
-    assert not (home / "state-snapshots" / snapshot / "state.db").exists()
-    assert "state.db and the session files NOT captured" in capsys.readouterr().out
-
-
-def test_a_restore_puts_back_a_kept_file_where_no_file_is(home):
-    """Prism 41b410af18db: after a restore from before a heat the session's file is one ``state.db`` does not
-    name, and it holds the only copy of the turns since. A later snapshot took it, and its restore left it out."""
-    before = create_quick_snapshot(hermes_home=home, label="before")
-    _heated(home, "only in the file")
-    assert restore_quick_snapshot(before, hermes_home=home) is True
-    persistence_assembly.close_all_stores()
-    later = create_quick_snapshot(hermes_home=home, label="later")
-    path = session_file.path_for(home, "one")
-    for side in ("", "-wal", "-shm"):
-        path.with_name(path.name + side).unlink(missing_ok=True)
-    assert restore_quick_snapshot(later, hermes_home=home) is True
-    assert _file_texts(home) == ["before the heat", "only in the file"]
-    _store, door = _opened(home)
-    assert door.heat_session("one").status == "adopted" and door.fold_session("one").status == "folded"
-    assert _texts(home) == ["before the heat", "only in the file"]
-
-
-def test_a_restore_that_does_not_restore_state_db_leaves_the_live_session_files(home):
-    _heated(home, "in the file")
-    snapshot = create_quick_snapshot(hermes_home=home)
-    path = home / "state-snapshots" / snapshot / "manifest.json"
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    del manifest["files"]["state.db"]
-    path.write_text(json.dumps(manifest), encoding="utf-8")
-    _written(home, "after the snapshot")
-    assert restore_quick_snapshot(snapshot, hermes_home=home) is False
-    assert _file_texts(home) == ["before the heat", "in the file", "after the snapshot"]
-
-
-def test_a_restore_is_refused_before_it_changes_a_file_when_a_session_file_is_not_in_the_snapshot(home):
-    """Prism 170772556c6b: the restore went on without the file, put back a ``state.db`` that names it, and
-    answered True."""
-    _heated(home, "in the file")
-    snapshot = create_quick_snapshot(hermes_home=home)
-    (home / "state-snapshots" / snapshot / _rel(home)).unlink()
-    _opened(home)[1].fold_session("one")
-    persistence_assembly.close_all_stores()
-    assert restore_quick_snapshot(snapshot, hermes_home=home) is False
-    assert _texts(home) == ["before the heat", "in the file"] and _opened(home)[1].sessions_in_files() == []
-
-
-def test_a_session_file_path_that_is_a_link_is_not_snapshotted_and_not_restored_through(home):
-    """Prism df3bc6bf4bbf: a session file is restored under this home's reservation alone, so its place must not
-    lead to a database with a home of its own."""
-    _heated(home, "in the file")
-    snapshot = create_quick_snapshot(hermes_home=home)
-    other = home / "profiles" / "other"
-    other.mkdir(parents=True)
-    with closing(sqlite3.connect(other / "state.db")) as conn:
-        conn.execute("CREATE TABLE theirs (x)")
-        conn.commit()
-    theirs = (other / "state.db").read_bytes()
-    path = session_file.path_for(home, "one")
-    for side in ("", "-wal", "-shm"):
-        path.with_name(path.name + side).unlink(missing_ok=True)
-    path.symlink_to(other / "state.db")
-    assert restore_quick_snapshot(snapshot, hermes_home=home) is False
-    assert (other / "state.db").read_bytes() == theirs
-    later = create_quick_snapshot(hermes_home=home)
-    manifest = json.loads((home / "state-snapshots" / later / "manifest.json").read_text(encoding="utf-8"))
-    assert _rel(home) not in manifest["files"]
-
-
-def _manifest(home, snapshot) -> dict:
-    return json.loads((home / "state-snapshots" / snapshot / "manifest.json").read_text(encoding="utf-8"))
-
-
-def _heat_of(path) -> tuple:
-    with closing(sqlite3.connect(path)) as conn:
-        return conn.execute("SELECT first_id, heat FROM session_file_block").fetchone()
-
-
-def test_the_manifest_carries_the_registry_state_db_holds(home):
-    _heated(home, "in the file")
-    snapshot = create_quick_snapshot(hermes_home=home)
-    block, heat = _heat_of(session_file.path_for(home, "one"))
-    staged = home / "state-snapshots" / snapshot
-    assert heat is not None and _manifest(home, snapshot)["session_files"] == [{
-        "session_id": "one", "generation": block, "heat": heat, "path": _rel(home),
-        "size": (staged / _rel(home)).stat().st_size}]
-    assert sorted(path.name for path in staged.rglob("*.db-*")) == []
-
-
-def test_a_session_file_whose_copy_fails_takes_state_db_out_of_the_snapshot(home, monkeypatch, capsys):
-    """Prism 1d369376d5fe: a copy that raised was logged and not counted, so the snapshot kept a ``state.db``
-    that names a file it does not hold; restored after a fold and a sweep, the registry named a file that was not
-    there."""
-    from hermes_cli import backup
-
-    _heated(home, "in the file")
-    copy = backup._snapshot_db
-
-    def denied(src, dst):
-        if src.name == "one.db":
-            raise PermissionError(13, "Permission denied", str(src))
-        return copy(src, dst)
-
-    monkeypatch.setattr(backup, "_snapshot_db", denied)
-    snapshot = create_quick_snapshot(hermes_home=home)
-    manifest = _manifest(home, snapshot)
-    assert "state.db" not in manifest["files"] and manifest["failed_dbs"] == ["state.db"] and manifest["session_files"] == []
-    assert not (home / "state-snapshots" / snapshot / "state.db").exists()
-    assert "session one is in a file of its own that is not in the snapshot" in capsys.readouterr().out
-
-
-def test_a_session_file_that_is_not_there_takes_state_db_out_of_the_snapshot(home, capsys):
-    """Prism 5ba707ffbb26: a file ``state.db`` names that was not at its path when the snapshot was taken was in
-    neither list of missed files, so the snapshot kept that ``state.db`` and a restore put it back over a folded,
-    complete transcript."""
-    _heated(home, "in the file")
-    path = session_file.path_for(home, "one")
-    path.rename(path.with_suffix(".aside"))
-    snapshot = create_quick_snapshot(hermes_home=home)
-    path.with_suffix(".aside").rename(path)
-    manifest = _manifest(home, snapshot)
-    assert "state.db" not in manifest["files"] and manifest["failed_dbs"] == ["state.db"]
-    assert "session one is in a file of its own that is not in the snapshot" in capsys.readouterr().out
-    _opened(home)[1].fold_session("one")
-    persistence_assembly.close_all_stores()
-    restore_quick_snapshot(snapshot, hermes_home=home)
-    assert _texts(home) == ["before the heat", "in the file"] and _opened(home)[1].sessions_in_files() == []
-
-
-def test_a_restore_moves_the_file_of_a_later_heat_aside_before_it_puts_an_earlier_one_back(home, capsys):
-    """Prism 759a722f1945, round 3: the snapshot names the session's file, of its first heat, and the file at
-    that path is the second heat's, with turns no ``state.db`` has. The restore wrote over it in place."""
-    _heated(home, "first heat")
-    snapshot = create_quick_snapshot(hermes_home=home)
-    _opened(home)[1].fold_session("one")
-    persistence_assembly.close_all_stores()
-    _heated(home, "only in the file of the second heat")
-    second = _heat_of(session_file.path_for(home, "one"))
-    assert restore_quick_snapshot(snapshot, hermes_home=home) is True
-    assert "was the file of another heat" in capsys.readouterr().out
-    assert _file_texts(home) == ["before the heat", "first heat"]
-    kept = [path for path in (home / "sessions" / ".trash").iterdir() if path.name.endswith(".replaced")]
-    assert len(kept) == 1 and _heat_of(kept[0]) == second
-    with closing(sqlite3.connect(kept[0])) as conn:
-        assert [row[0] for row in conn.execute("SELECT content FROM messages ORDER BY id")] == [
-            "before the heat", "first heat", "only in the file of the second heat"]
-    _store, door = _opened(home)
-    door.sweep_session_files(now=time.time() + 40 * session_file.TRASH_KEEP_S)
-    assert kept[0].exists() and door.fold_session("one").status == "folded"
-    assert _texts(home) == ["before the heat", "first heat"]
-
-
-def test_a_restore_is_refused_before_it_changes_a_file_when_the_snapshot_holds_another_heats_file(home):
-    """The restore's own check of the manifest against the files in the snapshot: a file of another heat at a
-    named path (a snapshot assembled by hand, or damaged) is not put back under a ``state.db`` that names the
-    first."""
-    _heated(home, "first heat")
-    snapshot = create_quick_snapshot(hermes_home=home)
-    _opened(home)[1].fold_session("one")
-    persistence_assembly.close_all_stores()
-    _heated(home, "second heat")
-    later = create_quick_snapshot(hermes_home=home)
-    staged = home / "state-snapshots"
-    (staged / snapshot / _rel(home)).write_bytes((staged / later / _rel(home)).read_bytes())
-    assert restore_quick_snapshot(snapshot, hermes_home=home) is False
-    assert _file_texts(home) == ["before the heat", "first heat", "second heat"]
-    assert _texts(home) == ["before the heat", "first heat"] and _opened(home)[1].sessions_in_files() == ["one"]
-
-
-def test_a_snapshot_whose_manifest_has_no_registry_is_asked_through_its_state_db(home):
-    """A snapshot taken before the manifest carried ``session_files``: one that is whole restores, and one whose
-    ``state.db`` names a file it never took (the release before this one copied no session file) is refused
-    before any file changes."""
-    _heated(home, "in the file")
-    snapshot = create_quick_snapshot(hermes_home=home)
-    path = home / "state-snapshots" / snapshot / "manifest.json"
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    del manifest["session_files"]
-    path.write_text(json.dumps(manifest), encoding="utf-8")
-    _written(home, "after the snapshot")
-    assert restore_quick_snapshot(snapshot, hermes_home=home) is True
-    assert _file_texts(home) == ["before the heat", "in the file"]
-    del manifest["files"][_rel(home)]
-    path.write_text(json.dumps(manifest), encoding="utf-8")
-    (home / "state-snapshots" / snapshot / _rel(home)).unlink()
-    _opened(home)[1].fold_session("one")
-    persistence_assembly.close_all_stores()
-    assert restore_quick_snapshot(snapshot, hermes_home=home) is False
-    assert _texts(home) == ["before the heat", "in the file"] and _opened(home)[1].sessions_in_files() == []

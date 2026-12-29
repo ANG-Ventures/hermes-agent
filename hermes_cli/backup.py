@@ -53,7 +53,7 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file, _snapshot_epochs_restorable, seal_session_unit, is_session_file, quick_snapshot_entries,
+    _is_store_file, _snapshot_epochs_restorable, is_session_file, is_session_own_file, whole_store_copy,
     restore_session_files, session_files_restorable, snapshot_failure_level,
     _print_replaced_data_warnings,
     _restore_auth_json,
@@ -729,7 +729,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
             # copy data from outside HERMES_HOME; never archive the output zip into itself (its open
             # staging directory is pruned above: a re-scan runs while that file is growing).
             if (_should_exclude(rel) or _is_stale_land_pair(hermes_root, rel)
-                    or _is_db_rollback_copy(hermes_root, rel)):
+                    or _is_db_rollback_copy(hermes_root, rel) or is_session_own_file(hermes_root, fpath)):
                 continue
             if clean and Path(*rel.parts[len(co_parts):]).as_posix() in clean:
                 continue  # tracked + unmodified in a git checkout: the repository and its remotes have it
@@ -779,10 +779,10 @@ def _checkout_clean_tracked(checkout: Path, rel_parts: tuple) -> Optional[frozen
 # --- SQLite safe copy ---
 
 def _snapshot_db(src: Path, dst: Path) -> bool:
-    """WAL-safe snapshot of *src* into *dst*. False when none can be made, or, with *dst* kept, when a board lacks its moved comments."""
+    """WAL-safe snapshot of *src* into *dst*, a ``state.db`` with what its session files hold. False when none can be made, or, with *dst* kept, when a board lacks its moved comments."""
     if _is_store_file(src):
         admin = open_store_admin(src)
-        copied = not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
+        copied = not isinstance(admin, AdminUnsupported) and whole_store_copy(admin.backup_to, src, dst)
     else:
         copied = _safe_copy_db(src, dst)
     if not copied:
@@ -2048,7 +2048,7 @@ def _create_quick_snapshot_locked(
     # recoverable database.
     oversized_skipped: list[str] = []
 
-    for rel in quick_snapshot_entries(_QUICK_STATE_FILES, home, manifest):  # with each session's own file
+    for rel in _QUICK_STATE_FILES:
         if rel == _CRON_RUNTIME_REL:
             continue  # captured with jobs.json, below
         if rel == _CRON_JOBS_REL:
@@ -2128,7 +2128,6 @@ def _create_quick_snapshot_locked(
         except (OSError, PermissionError) as exc:
             logger.warning("Could not snapshot %s: %s", rel, exc)
 
-    session_files = seal_session_unit(manifest, staging_dir, failed_dbs, oversized_skipped)
     if failed_dbs:
         # Critical: update path used to log-and-continue with exit 0, so a
         # missing state.db backup looked like a successful pre-update snapshot
@@ -2163,7 +2162,7 @@ def _create_quick_snapshot_locked(
         "rotated": keep is not None,  # taken by an automatic rotation, not by a person
         "file_count": len(manifest),
         "total_size": sum(manifest.values()),
-        "files": manifest, "session_files": session_files,  # the registry state.db holds: one unit with it
+        "files": manifest, "session_files": [],  # none: what state.db named was folded into its copy
         "failed_dbs": failed_dbs,
         "oversized_skipped": oversized_skipped,
     }
