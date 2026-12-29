@@ -2336,11 +2336,11 @@ class GatewayInboundMixin(
         _msg_custom_providers = []
         with suppress(Exception):
             _msg_cfg = _load_gateway_config()
-            _msg_model_cfg = _msg_cfg.get("model", {})
+            from hermes_cli.runtime_provider_custom import default_model_block
+            _msg_model_cfg = default_model_block(_msg_cfg) or {}
             if isinstance(_msg_model_cfg, dict):
-                _msg_raw_ctx = _msg_model_cfg.get("context_length")
-                if _msg_raw_ctx is not None:
-                    _msg_config_ctx = int(_msg_raw_ctx)
+                if _msg_model_cfg.get("context_length") is not None:
+                    _msg_config_ctx = int(_msg_model_cfg["context_length"])
             try:
                 from hermes_cli.config import get_compatible_custom_providers
 

@@ -112,6 +112,25 @@ def test_a_text_stream_falls_back_on_the_first_refusal(config, healthy, refused,
     assert not [url for url in refused if "claude-dtlr" in url], "the walk stopped on a lane with no address"
 
 
+@pytest.mark.parametrize("chain", [[], ["lane-b"]])
+def test_with_no_lane_left_that_has_an_address_the_turn_ends_on_the_first_refusal(config, refused, monkeypatch, chain):
+    from agent import agent_runtime_helpers, turn_api_error, turn_recovery_autorecover
+    from run_agent import AIAgent
+
+    waits = []
+    monkeypatch.setattr(turn_api_error, "interruptible_backoff_sleep", lambda *a, **k: waits.append("backoff"))
+    monkeypatch.setattr(agent_runtime_helpers.time, "sleep", lambda s: waits.append("rebuilt client"))
+    monkeypatch.setattr("agent.turn_interrupt_exit.interruptible_backoff_sleep", lambda *a, **k: waits.append("outage"))
+    monkeypatch.setattr(turn_recovery_autorecover, "auto_recovery_cycles", lambda agent: 1)
+    agent = AIAgent(api_key="test-key", base_url=DEAD_A, provider="lane-a", model="m", api_mode="chat_completions",
+                    quiet_mode=True, skip_context_files=True, skip_memory=True, enabled_toolsets=[],
+                    fallback_model=[{"provider": lane, "model": "m"} for lane in chain])
+    result = agent.run_conversation("hello")
+
+    assert result["failed"] and "onnection" in result["error"]
+    assert (len(refused), waits) == (1, [])
+
+
 def test_an_image_request_goes_past_every_lane_without_an_address(config, healthy, refused, monkeypatch):
     sleeps = []
     monkeypatch.setattr(ac.time, "sleep", sleeps.append)
