@@ -313,9 +313,11 @@ def test_the_exit_waits_for_the_recovery_snapshots_the_stop_left_behind(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_a_transcript_may_be_written_until_the_watchdog_would_have_fired(monkeypatch):
+@pytest.mark.parametrize("launchd_s", [None, 70.0], ids=["foreground", "launchd"])
+async def test_a_transcript_may_be_written_until_the_watchdog_would_have_fired(monkeypatch, launchd_s):
     """Prism b3b971fbae42 on 1665: with no launchd the exit gave up at the adapter teardown's deadline, 3 s before
-    the stop's watchdog, and kept 1 s more of it for the logs."""
+    the stop's watchdog, and kept 1 s more of it for the logs. Under launchd a stop whose later phase raised has only
+    this bound too (39e1f99fa57f on 2208): the spare that stop plans to leave is not taken from it."""
     import threading
     from types import SimpleNamespace
 
@@ -330,6 +332,7 @@ async def test_a_transcript_may_be_written_until_the_watchdog_would_have_fired(m
     agent._flush_messages_to_session_db = lambda _messages: release.wait(30.0)
     runner = _runner_that_cleans_up(monkeypatch, lambda _session_id: None)
     runner._restart_requested, runner.adapters, runner._armed_shutdown_deadline_s = False, {}, 60.0
+    runner._launchd_exit_timeout_s, runner._stop_requested_by_signal = launchd_s, launchd_s is not None
     monkeypatch.setattr(GatewayRunner, "_FINALIZE_TIMEOUT_S", 0.1)
     ctx = GatewayShutdownMixin._StopContext(deferred_count=lambda: 0)
     ctx.started_at, ctx.active_agents = backstop.time.monotonic(), {"k": agent}
