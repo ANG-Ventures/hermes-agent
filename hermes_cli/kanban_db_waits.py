@@ -259,8 +259,9 @@ def spawn_deadline(conn, task_id, rows, now, kinds, writable):
 
 
 def _represented(conn, task_id, event_id):
+    # Even a closed wait supersedes older holds left behind by event pruning.
     return conn.execute("SELECT 1 FROM task_waits WHERE task_id=? AND scope='spawn' "
-                        "AND kind='overlap' AND opened_event_id=? LIMIT 1", (task_id, event_id)).fetchone()
+                        "AND kind='overlap' AND opened_event_id>=? LIMIT 1", (task_id, event_id)).fetchone()
 
 
 def sync_spawn(conn, task_id, rows, hold):

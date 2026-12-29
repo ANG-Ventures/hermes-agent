@@ -52,6 +52,20 @@ def test_pruned_hold(board):
     requeue(c, t)
 
 
+def test_pruning_released_hold_does_not_revive_older_event(board):
+    c, t, other, home = board
+    rec.switch(home, waits='off')
+    hold(c, t, other)
+    assert not spawn(c, t)
+    rec.switch(home, waits='on')
+    hold(c, t, other)
+    row, = spawn(c, t)
+    requeue(c, t)
+    c.execute('DELETE FROM task_events WHERE task_id=? AND id>=?', (t, row.opened_event_id))
+    assert guard(c, t) is None
+    assert not spawn(c, t)
+
+
 def test_cutover_newest_hold_not_older_released_row(board):
     c, t, other, home = board
     hold(c, t, other)
