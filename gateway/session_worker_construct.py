@@ -185,7 +185,7 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
             target_model=model, config=frozen)
         if runtime is not None:
             return runtime, None
-        launch_url = typed_key_host(provider, key, launch_url)
+        launch_url = typed_key_host(provider, key, launch_url, model)
         # Only a bound launch key is explicit: the frozen ``model.api_key`` is config, which the
         # resolver already reads from the frozen scope, so a URL-matched credential pool still
         # serves (and rotates on) the frozen endpoint.

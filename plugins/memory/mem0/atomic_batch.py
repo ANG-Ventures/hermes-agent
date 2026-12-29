@@ -27,13 +27,19 @@ def _valid(tool, args):
         return False
     if "memory_id" in args:
         ids = [args["memory_id"], *ids]
-    return bool(ids) and all(isinstance(i, str) and i.strip() and not (args.get("restore") and i.startswith("fact:"))
-                             for i in ids)
+    return bool(ids) and all(isinstance(i, str) and i.strip() for i in ids)
 
 
 def change(provider, client, tool, args):
+    reply = _change(provider, client, tool, args)
+    if reply.get("forgotten") and (sent := single.reason_sent(args)) != args.get("reason"):
+        reply["reason"] = sent   # what is stored is not what was given
+    return reply
+
+
+def _change(provider, client, tool, args):
     if not _valid(tool, args):
-        return single._no("supply valid ids or a filter; restore takes document ids only; confirm only a filter or linked delete")
+        return single._no("supply valid ids or a filter; restore takes ids only; confirm only a filter or linked delete")
     if "memory_id" in args and not any(args.get(k) for k in ("memory_ids", "delete_linked", "force")):
         one = {k: args[k] for k in ("memory_id", "reason", "restore") if k in args}
         try:
@@ -49,7 +55,12 @@ def change(provider, client, tool, args):
         if "filter" in args:
             return json.loads(provider._bulk(op, client, args, atomic_until=until))
         return _by_id(provider, client, tool, args, op, until)
+    except hs.NotApplied as e:
+        return single._no(str(e))
     except Exception as e:
+        http = getattr(e, "http", None) or getattr(e.__cause__, "http", None)
+        if http is not None and http.code in (401, 403, 503) and (why := single._refusal(client, http, "")):
+            return single._no(why)
         if isinstance(e, hs.LookupFailed):   # counts like a failed inspection; a lookup that works closes nothing
             provider._record_failure()
         logging.getLogger(__name__).exception("Cannot resolve the memory selection")
@@ -74,6 +85,20 @@ def filter_rows(selection):
     if count == len(selection["ids"]):
         count = len(rows)
     return rows, count, selection["total"]
+
+
+def with_documents(client, rows, until):
+    """The previewed facts, each with the ``document_id`` that a restore of its whole turn takes. The selection does not name
+    it, so each is inspected; one that the store does not answer for goes without."""
+    until = min(until, time.monotonic() + hs._DELETE_WAIT_S)
+    for row in rows:
+        if hs.is_interrupted() or time.monotonic() >= until:
+            break
+        try:
+            row["document_id"] = single._inspect(client, row["id"], until)["document_id"]
+        except Exception:
+            logging.getLogger(__name__).warning("A previewed fact has no document id", exc_info=True)
+    return rows
 
 
 def ordered_walks(chains, roots):
@@ -150,7 +175,7 @@ def _by_id(provider, client, tool, args, op, until):
 
 def _record(row, result, count):
     if error := result.get("error"):
-        row.update(outcome="unconfirmed" if "unconfirmed" in error else "fail", error=error)
+        row.update(outcome=single._outcome(result), error=error)
         return error
     if count == "restored":
         row.update(outcome=result["result"], facts=result["facts"])
@@ -177,17 +202,25 @@ def run(provider, client, tool, args, ids, versions, until, *, linked=None, forc
             logging.getLogger(__name__).exception("Stopped after an unexpected memory change error")
             result = {"error": "unconfirmed, nothing more will be sent; check this memory"}
         row: dict = {"id": mid, **({"linked_to": parent} if parent else {})}
-        row.update({k: result[k] for k in ("receipt", "operation_key", "warning") if k in result})
+        row.update({k: result[k] for k in ("receipt", "operation_key", "warning", "restored_facts", "unknown_facts") if k in result})
         results.append(row)
         error = _record(row, result, count)
+        if error == single.OFF:   # about the store, not about this id
+            continue
         if error:
             reply["error"] = f"Stopped at {mid}: {error}. Earlier changes stand; see results."
         if error or row["outcome"] == "kept_live":
             results.extend({"id": i, "outcome": "skipped"} for i in ids[index + 1:])
             break
         reply[count] += int(row["outcome"] == count)
+    if "error" not in reply and (off := sum(r["outcome"] == "restore_off" for r in results)):
+        reply["error"] = single.OFF if not reply[count] else (
+            f"{off} of {len(results)} not restored: restore is switched off at the store now, an operator has to switch it on. "
+            "What was restored before stands; see results.")
     if count == "forgotten":
-        reply["already_forgotten"] = sum(r["outcome"] == "already_forgotten" for r in results)
+        if n := sum(r["outcome"] == "not_live" for r in results):
+            reply.update(not_live=n, note="not_live: no live fact to forget; it was hidden before, forgotten or replaced, "
+                                          "and the store does not say which.")
     if args.get("delete_linked"):
         reply["linked_deleted"] = sum(r["outcome"] == "deleted" and "linked_to" in r for r in results)
         reply["linked_kept"] = sum(r["outcome"] == "kept_live" for r in results)

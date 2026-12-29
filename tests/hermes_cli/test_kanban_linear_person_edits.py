@@ -17,7 +17,7 @@ from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
 from tests.hermes_cli.test_kanban_linear_masked_texts import BODY as SECRET_BODY, LINE, VALUE
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board as _native_board, _candidate, _native
 from tests.hermes_cli.test_kanban_linear_panel import PANEL
-from tests.hermes_cli.test_kanban_linear_split_index import _board as _split_board
+from tests.hermes_cli.test_kanban_linear_split_index import _board as _split_board, _cold
 from tests.hermes_cli.test_kanban_linear_transport import FakeLinear, _rid
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 
@@ -29,9 +29,11 @@ HOLD = "On hold: "
 
 
 def lift(monkeypatch):
-    """``person_edits`` is refused beside an enrollment profile and beside masked texts (t_9ff7880c). The code for both is still
-    there, and so are its tests: this is what turning them on together again would do."""
+    """``person_edits`` is refused beside an enrollment profile and beside masked texts (t_9ff7880c), and on a board that has had
+    masks (t_003374ba). The code for both is still there, and so are its tests: this is what turning them on together again
+    would do."""
     monkeypatch.setattr(settings, "person_edits", lambda entry: settings._switch(entry, settings.PERSON_EDITS_KEY))
+    monkeypatch.setattr(person, "refusal", lambda conn, entry: "")
 
 
 class Board:
@@ -1486,6 +1488,20 @@ def test_a_comment_deleted_before_it_was_put_back_is_sent_again_by_the_drift_che
 
 # --- the board's checkpoint and rebuild ---------------------------------------------------------------------------------
 
+@pytest.mark.parametrize("real", [False, True], ids=["plain", "real_text"])
+def test_a_board_is_certified_and_rebuilt_after_a_persons_edits(tmp_path, monkeypatch, all_assignees_spawnable, real):
+    b = Board(tmp_path, monkeypatch, real=real, extra="        recovery_checkpoint: true\n")
+    b.fake.person_edit(b.iid, title=HUMAN)
+    b.edit("--body", "alpha step")
+    assert b.sync()["exit"] == 0 and b.local[:2] == (HUMAN, "alpha step")   # merged by the flush
+    b.fake.person_edit(b.iid, title=OLD, description="bravo step")
+    step = b.sync()                                                          # and both taken in by the poll
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and b.local[:2] == (OLD, "bravo step"), step
+    rebuilt, (view,) = _cold(tmp_path, monkeypatch, b.card)[:2]
+    assert rebuilt["exit"] == 0 and "matched-to-checkpoint" in rebuilt["stdout"], rebuilt
+    assert (view["task"]["title"], view["task"]["body"]) == (OLD, "bravo step")
+
+
 def test_a_dry_run_sends_and_changes_nothing(b):
     cid = _our_comment(b)
     b.edit("--title", AGENT, "--body", "alpha step")
@@ -1528,9 +1544,10 @@ def test_without_the_key_nothing_changes(tmp_path, monkeypatch, all_assignees_sp
 
     def never(*a, **kw):
         raise AssertionError("person_edits code ran on a board without the key")
-    for name in ("merge", "release", "_say_holds", "note_changes", "put_back", "edited_during_send"):
+    for name in ("prove", "merge", "release", "_say_holds", "note_changes", "put_back", "edited_during_send"):
         monkeypatch.setattr(person, name, never)
-    monkeypatch.setattr(lt.LinearTransport, "_comment_changes", never)
+    for name in ("_comment_changes", "_note_editor"):
+        monkeypatch.setattr(lt.LinearTransport, name, never)
     assert _story(b) == [0, 0, 3, 3]
     assert b.held == ["person_edit title priority local=40 linear=1"] and b.said() == []
     assert b.local == (OLD, "alpha step", 40) and b.issue == (HUMAN, "alpha note", 1)

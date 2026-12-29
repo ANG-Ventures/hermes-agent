@@ -2771,8 +2771,8 @@ def _read_main_field(field: str, *, readonly: bool, lower: bool = False) -> str:
         return value.lower() if lower else value
     with contextlib.suppress(Exception):
         from hermes_cli import config as _cfg_mod
-        cfg = (_cfg_mod.load_config_readonly if readonly else _cfg_mod.load_config)()
-        model_cfg = cfg.get("model", {})
+        from hermes_cli.runtime_provider_custom import default_model_block
+        model_cfg = default_model_block((_cfg_mod.load_config_readonly if readonly else _cfg_mod.load_config)())
         if field == "model" and isinstance(model_cfg, str) and model_cfg.strip():
             return model_cfg.strip()
         if isinstance(model_cfg, dict):

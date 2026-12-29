@@ -5990,9 +5990,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
     from hermes_cli import kanban_backend_setting as kbs, kanban_linear_drift as drift
     from hermes_cli import kanban_linear_history as history, kanban_linear_moves as moves
-    from hermes_cli import kanban_linear_panel as panel, kanban_linear_quota as lq
+    from hermes_cli import kanban_linear_panel as panel, kanban_linear_person as person, kanban_linear_quota as lq
     from hermes_cli import kanban_linear_relations as relations, kanban_linear_say as say
-    from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
+    from hermes_cli import kanban_linear_checkpoint as checkpoint, kanban_mirror_sender as kms, linear_client as lc
     from hermes_cli.kanban_linear_request import QuotaPaced
 
     def _fail(msg: str, rc: int = 1):
@@ -6003,7 +6003,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     except klt.TransportRefused:
         return _fail(f"kanban: refused: missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}", 2)
     try:  # one viewer query, before anything is created: a token of another workspace is refused
-        tr = unbound.bind(conn, dry_run=dry_run)
+        tr = unbound.bind(conn, dry_run=dry_run, proves=True)   # t_003374ba: and one read of the team, once
     except klt.TransportRefused as exc:
         return _fail(f"kanban: refused: {exc.code}", 2)
     except QuotaPaced as exc:
@@ -6015,13 +6015,13 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         lo.enroll(conn, enr["namespace"], board=board, large=tr.large,   # idempotent for the same namespace and board
                   compact=tr.compact_index, attribution=tr.attribution,   # t_eb9d3edf: format + label preflight
                   split=tr.split_index, continues=bool(enr.get(kbs.REENROL_KEY)))
+        person.keep_proof(conn, tr)
         if dry_run:   # the scratch copy is by design not the board's own file: its enrollment, as enrolled
             capture = cap.enrollment(conn)
         else:
             _board, _settings, capture = lo.linear_settings(conn)   # the same check, now on the enrolled file
     except lo.LinearOutRefused as exc:
         return _fail(f"kanban: {exc}", 2)
-    from hermes_cli import kanban_linear_checkpoint as checkpoint
     checkpoint_on = False
     if not dry_run:
         try:

@@ -191,7 +191,7 @@ class DirectAlias(NamedTuple):
     api_key: str = ""
     key_env: str = ""
     from_plugin: bool = False  # a provider plugin's answer, not a config row or built-in
-    key_blank: bool = False  # the row declares an ``api_key: ${VAR}`` whose variable is set but blank
+    key_blank: bool = False  # the row declares an ``api_key: ${VAR}`` whose variable is unset or blank
 
 
 # Built-in direct aliases (extended via config.yaml model_aliases:)
@@ -229,9 +229,9 @@ def _load_direct_aliases(cfg: Optional[dict] = None) -> tuple[dict[str, DirectAl
         current_provider = model_section.get("provider", "") if isinstance(model_section, dict) else ""
         for key, (section, value) in user_alias_table(cfg, merged).items():
             if section == "model_aliases":
-                merged[key] = DirectAlias(
-                    model=value.get("model", ""), provider=value.get("provider", "custom"),
-                    base_url=value.get("base_url", ""), api_key=_clean(value.get("api_key", "")),
+                merged[key] = DirectAlias(  # a row with neither provider nor endpoint only renames the model
+                    model=value.get("model", ""), base_url=value.get("base_url", ""), api_key=_clean(value.get("api_key", "")),
+                    provider=value.get("provider") or (not value.get("base_url") and current_provider) or "custom",
                     key_env=_clean(value.get("key_env", "")), key_blank=key in blank)
             elif isinstance(value, dict):
                 merged[key] = DirectAlias(
@@ -389,8 +389,8 @@ def resolve_startup_model_route(
     only for providers present in user config. When ``current_provider`` is a routing aggregator and the raw string is an
     aggregator-native slug (``anthropic/claude-opus-4.6`` on OpenRouter) the input stays on the aggregator — a
     ``providers:`` block for the same vendor must not steal the route. ``alias_config`` is a caller's config snapshot to
-    read aliases from instead of the process-global cache. ``explicit_api_key`` / ``explicit_base_url`` are the launch's
-    own. Raises :class:`AliasKeyBlank` for an alias ``/model`` refuses because its own key is set but empty."""
+    read aliases from instead of the global cache. ``explicit_api_key`` / ``explicit_base_url`` are the launch's own. An
+    empty ``provider`` in the answer keeps the configured one. Raises :class:`AliasKeyBlank` for an unset own key."""
     raw = _clean(raw_model)
     if not raw:
         return None
@@ -398,7 +398,7 @@ def resolve_startup_model_route(
     custom_ids = custom_provider_ids(user_providers, custom_providers)
     direct = startup_alias_for(raw, alias_config, custom_ids)
     if direct is not None:
-        alias_provider, alias_key = startup_alias_request(direct)  # as /model: for the alias HOST (#28660)
+        alias_provider, alias_key = startup_alias_request(raw, direct, alias_config)  # for the alias HOST (#28660)
         if direct.base_url and (explicit_api_key or (
                 explicit_base_url and not same_base_url_origin(explicit_base_url, direct.base_url))):
             alias_key = None  # the launch has its own key, or goes to another host

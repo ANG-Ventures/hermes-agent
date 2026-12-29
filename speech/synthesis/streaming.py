@@ -21,7 +21,8 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 from agent.only_model_endpoint import admit_model_client, require_model_endpoint
 from agent.think_scrubber import THINK_TAG_NAMES
 from speech.elevenlabs_error import elevenlabs_api_failure
-from tools.tool_backend_helpers import NOUS_MANAGED_PROVIDER, read_selection, resolve_openai_audio_api_key
+from tools.tool_backend_helpers import (
+    NOUS_MANAGED_PROVIDER, openai_door_voice_key, read_selection, resolve_openai_audio_api_key)
 from tools.tts_tool import _get_provider, _load_tts_config
 from speech.synthesis.openai_compatible import (
     DEFAULT_OPENAI_MODEL, MANAGED_OPENAI_TTS_MODELS, _has_openai_audio_backend, _openai_extra_body,
@@ -259,9 +260,11 @@ class ElevenLabsStreamer(StreamingTTSProvider):
 
 
 def _openai_config_api_key() -> str:
-    """Return ``tts.openai.api_key`` from config.yaml, or empty string."""
+    """The OpenAI door's voice key when ``tts.openai.base_url`` is the door, else ``tts.openai.api_key``
+    from config.yaml, or empty string."""
     try:
-        return (_load_tts_config().get("openai") or {}).get("api_key") or ""
+        section = _load_tts_config().get("openai") or {}
+        return openai_door_voice_key(section.get("base_url")) or section.get("api_key") or ""
     except Exception:
         return ""
 
@@ -317,8 +320,9 @@ class OpenAIStreamer(StreamingTTSProvider):
                 model = DEFAULT_OPENAI_MODEL
         else:
             managed = False
-            api_key = self.section.get("api_key") or resolve_openai_audio_api_key()
             base_url = self.section.get("base_url") or get_env_value("OPENAI_BASE_URL") or None
+            api_key = (openai_door_voice_key(base_url) or self.section.get("api_key")
+                       or resolve_openai_audio_api_key())
         client = admit_model_client(OpenAI(api_key=api_key, base_url=base_url))
         extra: dict = {"extra_body": body} if (body := _openai_extra_body(self.section)) else {}
         if managed:

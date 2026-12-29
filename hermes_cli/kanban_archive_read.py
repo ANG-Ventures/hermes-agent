@@ -6,17 +6,21 @@ moves the comments and runs of done/archived cards completed more than 14 days a
 tables use the live table names and columns, plus ``moved_at``. ``kanban show`` (CLI and the
 ``kanban_show`` tool) lists them labelled archived; the worker context (prior attempts, parent
 handoffs, comment thread) and the PR -> card lookup (``kanban_pr_owner.pr_cards``) merge them in,
-live first (t_589fb988).
+live first (t_589fb988). Rule R12 moves the long ``body`` and ``result`` of the same cards to table ``task_text``
+and leaves a stub on the card; ``whole_text`` puts the original back in what ``kanban_db.get_task`` returns.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Iterable
 
+_log = logging.getLogger(__name__)
 ARCHIVE_NAME = "kanban-archive.db"
 MOVED_TABLE = "kanban_comments_moved"   # on the board: what kanban_comment_archive moved here, per card
 _COMMENT_COLS = ("id", "author", "body", "created_at", "run_id")
@@ -242,6 +246,29 @@ def task_ids_with_run_metadata_like(conn: sqlite3.Connection, repo: str, n: int)
         raise ArchiveUnreadable("%s: %s: %s" % (ARCHIVE_NAME, type(exc).__name__, exc)) from exc
     finally:
         arch.close()
+
+
+def whole_text(conn: sqlite3.Connection, task: Any) -> Any:
+    """``task`` with a ``body``/``result`` that is exactly the stub R12 left replaced by the original.
+
+    An edited stub is the live text and stays. So does a stub whose archive cannot be read: it names the file."""
+    stubs = {col: text for col in ("body", "result")
+             if isinstance(text := getattr(task, col), str) and " chars moved to " + ARCHIVE_NAME in text}
+    if not stubs:
+        return task
+    try:
+        arch = _connect_ro(conn)
+        if arch is None:
+            return task
+        with contextlib.closing(arch):
+            for col, stub in stubs.items():
+                row = arch.execute("SELECT text FROM task_text WHERE task_id = ? AND col = ? AND stub_sha256 = ?",
+                                   (task.id, col, hashlib.sha256(stub.encode("utf-8")).hexdigest())).fetchone()
+                if row:
+                    setattr(task, col, row[0])
+    except (sqlite3.Error, ArchiveUnreadable) as exc:
+        _log.warning("card %s: moved text not read from %s: %s", task.id, ARCHIVE_NAME, exc)
+    return task
 
 
 def present(archived: dict) -> bool:

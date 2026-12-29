@@ -3175,7 +3175,7 @@ class GatewayKanbanWatchersMixin:
                             from gateway import kanban_owner_wake as _ow_kinds
                             _red_ids = _red_ids + [
                                 ev.id for ev in d["events"]
-                                if ev.kind in _ow_kinds.SUB_WAKE_KINDS and ev.kind in _wake_kinds
+                                if ev.kind in _ow_kinds.sub_wake_kinds(task) and ev.kind in _wake_kinds
                             ]
                             _synth += "\n\n" + t(
                                 "gateway.kanban.wake.guidance"

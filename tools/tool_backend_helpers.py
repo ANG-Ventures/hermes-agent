@@ -6,7 +6,9 @@ import logging
 import os
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
+from agent.proxy_bypass import is_loopback_host
 from agent.secret_scope import UnscopedSecretError, current_secret_scope, get_secret, is_multiplex_active
 from utils import is_truthy_value
 
@@ -234,6 +236,18 @@ def resolve_openai_audio_api_key_source() -> tuple[str, str]:
         if key := resolve_provider_secret(env_var, provider_id):
             return key, env_var
     return "", ""
+
+
+def openai_door_voice_key(base_url: object) -> str:
+    """OPENAI_DOOR_KEY_VOICE when ``base_url`` is the voice address of the OpenAI door on this machine
+    (``http://127.0.0.1:<port>/c/voice/v1``), else ``""``. It goes before ``tts/stt.openai.api_key``: at the
+    door that setting holds the agents' chat key, and the door tells its callers apart by key."""
+    try:
+        parts = urlsplit(str(base_url or "").strip())
+        at_door = is_loopback_host(parts.hostname) and f"{parts.path}/".startswith("/c/voice/")
+    except ValueError:
+        return ""
+    return resolve_provider_secret("OPENAI_DOOR_KEY_VOICE", "") if at_door else ""
 
 
 # Provider value the managed "Nous Subscription" picker rows write for every category;

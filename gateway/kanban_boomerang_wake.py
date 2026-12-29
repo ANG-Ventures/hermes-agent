@@ -4565,7 +4565,7 @@ def _owner_candidates(board: str, task_id: str, items: list) -> dict:
         for i in items:
             payload = dict(i.get("payload") or {})
             if i.get("kind") == "review_requested":
-                # the owner-wake queues a review handback only when its fleet PR is red/dirty
+                # queued only when its fleet PR is red/dirty, or (no pr_state: surface) on an operator-homed card
                 payload.update(own_repo=True, pr_state=_disposition_pr_state(i.get("pr_state")),
                                human_reviewer=human_reviewer(i.get("payload"), task),
                                operator_read=operator_read(task))

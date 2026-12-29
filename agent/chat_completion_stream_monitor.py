@@ -159,7 +159,8 @@ class StreamingWaitMonitor:
                     record_response_usage(self.agent, trailer, messages=[], api_call_count=0,
                         api_duration=duration, compression_attempts=0, max_compression_attempts=0,
                         accepted=False, receipt_route=route, receipt_task=self._receipt_task,
-                        receipt_write_tier=write_tier)
+                        receipt_write_tier=write_tier,
+                        receipt_billing_provider=(self._dispatch or {}).get("billing_provider"))
                 except Exception:
                     logger.debug("Booking a discarded stream usage receipt failed", exc_info=True)
 

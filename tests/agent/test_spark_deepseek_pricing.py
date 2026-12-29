@@ -11,7 +11,7 @@ from agent.usage_pricing import get_pricing_entry, is_known_model
 SERVED = "deepseek-v4.1-flash"
 PRICE_ROW = "deepseek-v4.1-flash-peak"
 RATES = {"input": 0.25, "output": 1.5, "cache_read": 0.005}  # not the live rates: the row must decide
-ROUTES = ["spark-ds41f", "custom:spark-ds41f", "custom"]
+ROUTES = ["spark-ds41f", "custom:spark-ds41f"]
 
 
 @pytest.fixture
@@ -33,11 +33,14 @@ def test_served_name_takes_the_registry_rows_price(home, provider):
     entry = get_pricing_entry(SERVED, provider=provider)
     assert entry is not None and entry == get_pricing_entry(PRICE_ROW, provider=provider)
     assert is_known_model(SERVED, provider=provider)
+    # The route names the endpoint, so a vendor prefix does not hide the served name.
+    assert get_pricing_entry(f"deepseek/{SERVED}", provider=provider) == entry
 
 
 @pytest.mark.parametrize("provider, model", [
     ("opencode-go", SERVED),                 # another vendor's lane bills its own tariff
-    ("custom", f"deepseek/{SERVED}"),        # an aggregator's id, not our served name
+    ("custom", SERVED),                      # names no endpoint: any server can use this model name
+    ("custom", f"deepseek/{SERVED}"),
     ("spark-ds41f", "deepseek-v4-flash"),    # not the served name
 ])
 def test_other_routes_and_names_do_not_take_it(home, provider, model):

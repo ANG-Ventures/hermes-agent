@@ -53,6 +53,7 @@ from gateway.slash_commands_status import (
 from hermes_cli.config import (
     atomic_config_replace, atomic_config_write, cfg_get, clear_model_endpoint_credentials,
 )
+from hermes_cli.runtime_provider_custom import default_model_block
 from hermes_cli.runtime_provider_missing_key import switch_probe_key
 from utils import atomic_json_write, base_url_host_matches, is_truthy_value
 from hermes_cli._startup_fast import project_root_str
@@ -3468,7 +3469,7 @@ class GatewaySlashCommandsMixin(
         try:
             cfg = _load_gateway_config(config_path=config_path)
             if cfg:
-                model_cfg = cfg.get("model", {})
+                model_cfg = default_model_block(cfg)
                 if isinstance(model_cfg, dict):
                     current_model = model_cfg.get("default", "")
                     current_provider = model_cfg.get("provider", current_provider)
@@ -4225,17 +4226,10 @@ class GatewaySlashCommandsMixin(
         """
         try:
             from agent.context_compressor import ContextCompressor
-            from hermes_cli.runtime_provider import (
-                resolve_runtime_provider,
-                _get_model_config,
-            )
+            from gateway.run import _resolve_gateway_model
+            from hermes_cli.runtime_provider import resolve_runtime_provider
             runtime = resolve_runtime_provider()
-            model_cfg = _get_model_config() or {}
-            model = (
-                (model_cfg.get("default") if isinstance(model_cfg, dict) else None)
-                or runtime.get("model")
-                or "gpt-6-luna"
-            )
+            model = _resolve_gateway_model() or runtime.get("model") or "gpt-6-luna"
             return ContextCompressor(
                 model=model,
                 quiet_mode=True,

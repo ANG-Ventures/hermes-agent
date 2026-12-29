@@ -403,12 +403,34 @@ one provider's secret to another provider's host.
 
 The same holds when you save the pick (`/model <alias> --global`) or name an
 alias with a `base_url` as `model.default`: the next start uses the alias's
-endpoint with the alias's key in the CLI, the TUI, chats and scheduled jobs
-(not jobs created with `pinned`). If the variable in its
-`api_key` is set but empty, the start is refused; a `key_env` with no value
-starts without a key. Neither borrows another account's. `--provider <vendor> -m <alias>` sends the
+endpoint with the alias's key in the CLI, the TUI, chats, scheduled jobs and the
+curator. If the variable in its `api_key` is not set, or is set but empty, the
+pick and the start are refused; a `key_env` with no value starts without a key.
+Neither borrows another account's. `--provider <vendor> -m <alias>` sends the
 vendor's key only to the vendor's own host or to a `model.base_url` you already
 run that vendor on; for a proxy, set `key_env` on the alias.
+
+Older versions saved such a pick under the vendor's name: `model.provider` is the
+vendor and `model.base_url` is the alias's host. Hermes still runs the saved model
+there, on the alias's key. Any other model you ask of that vendor, and any key
+that belongs to a fallback or `auxiliary` entry, goes to the vendor's own host.
+
+A vendor mirror looks the same in the config (`provider: openrouter` plus your
+own `base_url`). If two aliases with different keys have the mirror's URL and
+`model.default` is the model of neither, Hermes cannot tell which key to use and
+refuses to start. Pick one of the aliases with `/model` and save it. To keep the
+mirror, set `model.provider: custom` and name its key in `model.key_env`.
+
+An alias that declares no key cannot be told apart from a mirror either. An old
+save of one still sends the vendor's key to the alias's host. To stop that, name
+the host's key in the alias's `key_env`, or set `model.provider: custom` if the
+host needs no key.
+
+If the start is refused because of `model.saved_alias`, the saved model names an
+alias that is not configured with the saved endpoint and model. This also happens
+after an older gateway, sharing the same config, saves another model and leaves
+the field behind. Pick a model with `/model` and save it. If the saved endpoint and
+model are already the ones you want, run `hermes config unset model.saved_alias`.
 
 **Short string form (`model.aliases.<name>: provider/model`)** — convenient from the shell because `hermes config set` writes scalars and now also parses inline list/mapping literals, though this short alias form still can't carry a custom `base_url`:
 

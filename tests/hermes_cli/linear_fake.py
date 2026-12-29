@@ -509,6 +509,24 @@ class FakeLinear:
         self._touch(inp["issueId"])
         return {"attachmentCreate": {"success": True}}, None
 
+    # --- the read of the whole team (``recovery_issues``) ------------------------------------------------------
+    attachment_page = 50
+
+    def _RecoveryIssues(self, variables):
+        result, err = self._Issues({**variables, "since": ""}, archived=True)
+        for node in result["issues"]["nodes"]:
+            node["attachments"] = self._attachment_page(node["attachments"]["nodes"], 0)
+        return result, err
+
+    def _RecoveryAttachments(self, variables):
+        issue = self.issues[variables["id"]]
+        return {"issue": {"id": issue["id"], "team": {"id": issue["team"]}, "attachments": self._attachment_page(
+            list(issue["attachments"].values()), int(variables["after"]))}}, None
+
+    def _attachment_page(self, nodes, start):
+        end = start + self.attachment_page
+        return {"nodes": nodes[start:end], "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": str(end)}}
+
     # --- a person in Linear -----------------------------------------------------------------------------------
     def person_edit(self, iid: str, *, who: str = PERSON, bot=None, **fields) -> None:
         if fields.get("state", self.issues[iid]["state"]) != self.issues[iid]["state"]:
@@ -551,8 +569,6 @@ class FakeLinear:
 
 
 class RecoveryLinear(FakeLinear):
-    attachment_page = 50
-
     def post(self, url, body, headers, timeout):
         request = json.loads(body)
         if request["operationName"] in {"RecoveryIssues", "RecoveryAttachments"}:
@@ -572,21 +588,6 @@ class RecoveryLinear(FakeLinear):
         inp = variables["input"]
         self.issues[inp["issueId"]]["attachments"][inp["url"]]["creator"] = {"id": ME}
         return result
-
-    def _RecoveryIssues(self, variables):
-        result, err = self._Issues({**variables, "since": ""}, archived=True)
-        for node in result["issues"]["nodes"]:
-            node["attachments"] = self._attachment_page(node["attachments"]["nodes"], 0)
-        return result, err
-
-    def _RecoveryAttachments(self, variables):
-        issue = self.issues[variables["id"]]
-        return {"issue": {"id": issue["id"], "team": {"id": issue["team"]}, "attachments": self._attachment_page(
-            list(issue["attachments"].values()), int(variables["after"]))}}, None
-
-    def _attachment_page(self, nodes, start):
-        end = start + self.attachment_page
-        return {"nodes": nodes[start:end], "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": str(end)}}
 
 
 _LINK = re.compile(r"\[(https?://[^\]\s]+)\]\(<\1>\)|(https?://[^\s<>()\[\]]+)")

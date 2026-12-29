@@ -1436,8 +1436,9 @@ def _resolve_review_runtime(cfg: dict[str, Any]) -> _ReviewRuntimeBinding:
     if legacy.get("provider") and legacy.get("model"):
         logger.info("curator: using deprecated curator.auxiliary.{provider,model} config — please migrate to auxiliary.curator.{provider,model}")
         return _slot(str(legacy["provider"]), str(legacy["model"]), legacy)
-    main = _subdict(cfg, "model")
-    return _ReviewRuntimeBinding(main.get("provider") or "auto", main.get("default") or main.get("model") or "", None, None, {})
+    from hermes_cli.runtime_provider_custom import configured_request, default_alias
+    provider, model = configured_request(cfg)
+    return _ReviewRuntimeBinding(provider or ("" if default_alias(cfg) else "auto"), model, None, None, {})
 
 
 def _resolve_review_provider() -> tuple:

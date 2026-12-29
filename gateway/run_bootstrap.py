@@ -14,6 +14,7 @@ from typing import Any, Optional
 from gateway.action_handoff import bind_restart_record
 from gateway.config import GatewayConfig
 from gateway.run_runtime_listener import exit_on_invalid_api_port
+from hermes_cli.config_unavailable import exit_on_unavailable_settings
 
 
 def _start_deferred_state_db_integrity_check(evidence: dict) -> None:
@@ -1191,6 +1192,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         profile_homes = []  # implicit default downgraded: this named launch serves only itself
         if config is None:  # the first load read the default root's platforms under its scope
             resolved_config = _reload_config_keeping_multiplex_verdict(resolved_config)
+
+    exit_on_unavailable_settings(home for _name, home in profile_homes)
 
     # Multiplex-only: the ONE host gateway decides first. Attach to it, make it serve this profile,
     # replace it (--replace) or refuse — before anything below binds a port or claims a PID file.

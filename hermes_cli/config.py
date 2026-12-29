@@ -429,19 +429,17 @@ def require_parseable_user_config(*, ignore_user_config: bool = False) -> None:
     the file; a one-shot run has no such chance, and defaults there could silently pick a hosted
     provider and spend against ``.env`` credentials. Missing/empty files stay valid first-run
     states; ``--ignore-user-config`` / HERMES_IGNORE_USER_CONFIG=1 remain authoritative."""
-    if ignore_user_config or user_config_ignored():
-        return
-
+    ignored = ignore_user_config or user_config_ignored()
     config_path = get_config_path()
+    parse_error, data = None, None
     try:
-        data = read_config_doc(config_path)
-    except FileNotFoundError:
-        return
+        data = None if ignored else read_config_doc(config_path)
     except Exception as exc:
-        parse_error = exc
-    else:
+        parse_error = None if isinstance(exc, FileNotFoundError) else exc
+    if parse_error is None:
         if data is None or isinstance(data, dict):
-            return
+            from hermes_cli.config_unavailable import refuse_unavailable_settings
+            return refuse_unavailable_settings(ignore_user_config=ignored)
         parse_error = TypeError(f"top-level YAML value must be a mapping, got {type(data).__name__}")
 
     from hermes_cli.config_backups import backup_config
@@ -846,7 +844,7 @@ _ENV_CONFIG_KEYS = frozenset({
     'FAL_KEY', 'TELEGRAM_BOT_TOKEN', 'DISCORD_BOT_TOKEN',
     'TERMINAL_SSH_HOST', 'TERMINAL_SSH_USER', 'TERMINAL_SSH_KEY',
     'SUDO_PASSWORD', 'SLACK_BOT_TOKEN', 'SLACK_APP_TOKEN',
-    'GITHUB_TOKEN'})
+    'GITHUB_TOKEN', 'OPENAI_DOOR_KEY_DEDUP', 'OPENAI_DOOR_KEY_VOICE'})
 
 
 def _is_env_config_key(key: str) -> bool:
@@ -1064,10 +1062,11 @@ def validate_config_structure(config: Optional[dict[str, Any]] = None) -> list[C
 
     from hermes_cli.config_schema import validate_registered_sections
     from hermes_cli.config_value_checks import (
-        _validate_quoted_containers, _validate_timezone, _validate_voice)
+        _validate_quoted_containers, _validate_timezone, _validate_unavailable, _validate_voice)
     issues: list[ConfigIssue] = []
     _validate_voice(config, issues)
     _validate_timezone(config, issues)
+    _validate_unavailable(config, issues)
     issues.extend(validate_registered_sections(config))
     cp = config.get("custom_providers")
     fb = config.get("fallback_model")
@@ -3343,14 +3342,14 @@ def _set_user_key(config_path: Path, user_config: dict, key: str, value: str,
         _set_nested(user_config, key, value)
     except ValueError as e:
         _exit_invalid(f"✗ {e}")
+    from hermes_cli.config_unavailable import refuse_unavailable_sets
+    refuse_unavailable_sets({key: value})  # here: the text writer below does not pass config_backend._write
     from tools.mcp.models import drop_legacy_disabled_for_key
     for _note in _dropped_shadow_notes(user_config, key, legacy_key, drop_legacy_disabled_for_key):
         print(_note)
-    # api_base -> base_url alias at set-time too (mirrors _normalize_root_model_keys).
     if key.strip().lower() in ("model.api_base", "api_base"):
-        # Normalize the api_base → base_url alias at set-time too (issue #8919), so a fresh `hermes config
-        # set model.api_base ...` lands on the canonical key the runtime resolver actually reads, instead of
-        # being silently ignored.
+        # Normalize the api_base → base_url alias at set-time too (#8919): the runtime resolver reads only
+        # the canonical key, so a fresh `hermes config set model.api_base ...` would be silently ignored.
         user_config = _normalize_root_model_keys(user_config)
         key = "model.base_url"
         print("  (note: 'api_base' is an alias — saved as model.base_url)")

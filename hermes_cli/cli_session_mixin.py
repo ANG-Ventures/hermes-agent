@@ -71,7 +71,8 @@ def _reset_model_to_config_default(cli, silent: bool) -> None:
     Best-effort — an unreachable default must never block /new. Module-level helper (like
     ``_apply_new_session_title``): tests drive ``new_session`` unbound on a SimpleNamespace."""
     from cli import CLI_CONFIG, _cprint, _split_model_config_default, logger
-    _model_config = CLI_CONFIG.get("model", {})
+    from hermes_cli.runtime_provider_custom import default_model_block
+    _model_config = default_model_block(CLI_CONFIG)
     if isinstance(_model_config, dict):
         _raw_default = _model_config.get("default") or _model_config.get("model") or ""
         _config_provider = _model_config.get("provider", "")

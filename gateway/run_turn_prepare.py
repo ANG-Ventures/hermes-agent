@@ -386,7 +386,7 @@ def _resolve_default_route(runner, source, override, model) -> tuple:
     provider-less ``/model`` or channel model (and falls back for it). A channel with its own chain is
     resolved on its own provider and that chain, so the root chain is never walked for it."""
     from gateway.run import _resolve_runtime_agent_kwargs
-    from hermes_cli.runtime_provider import _get_model_config
+    from hermes_cli.runtime_provider import configured_provider
     ch = _channel_override(runner, source)
     own_chain = declares_fallback(ch)
     target = (override or {}).get("model") or (ch.model if ch and (own_chain or not ch.provider) else None)
@@ -394,7 +394,7 @@ def _resolve_default_route(runner, source, override, model) -> tuple:
         runtime = _resolve_runtime_agent_kwargs(target, ch)
     else:
         runtime = _resolve_runtime_agent_kwargs(target) if target else _resolve_runtime_agent_kwargs()
-    return runtime, target or model, (own_chain and ch.provider) or _get_model_config().get("provider"), ch
+    return runtime, target or model, (own_chain and ch.provider) or configured_provider(target), ch
 
 
 def _apply_channel_route(runner, source, ch, model, runtime_kwargs, fell_back) -> tuple:

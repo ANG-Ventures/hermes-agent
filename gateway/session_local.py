@@ -370,7 +370,7 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
             from hermes_cli.anon_auth import GUEST_MODEL
             # Owner-filled like the profile default, so the client's request (and its exact retry) stays as sent.
             entry_model = entry_default_model(params, config)
-            policy = replace(policy, model=entry_model or _resolve_gateway_model(policy.config()) or None)
+            policy = replace(policy, model=entry_model or _resolve_gateway_model(config) or None)
             if not entry_model and policy.model == GUEST_MODEL:
                 # Follows its profile, so the provider the user connects later replaces the trial model.
                 marks[FOLLOW_ADOPTED] = True

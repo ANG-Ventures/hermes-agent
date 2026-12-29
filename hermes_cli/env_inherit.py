@@ -9,6 +9,7 @@ import functools
 import logging
 import re
 from pathlib import Path
+from typing import Callable
 
 from hermes_cli.profile_env import is_global_env
 from hermes_constants import hermes_home_key
@@ -75,18 +76,30 @@ def _core_platform_env() -> tuple[frozenset[str], tuple[str, ...]]:
     return frozenset(name.upper() for name in names), tuple(sorted(prefixes))
 
 
-def never_inherited(name: str, homes: tuple[Path, ...]) -> bool:
-    """Whether *name* stays each profile's own whatever its list says: process-global and launch-only settings, the
-    config backend's selector and credential (D32), a credential a parent mints per process, and every
-    messaging-platform name (two profiles holding one bot token fight over the bot). In any letter case."""
+def never_inherited(homes: tuple[Path, ...]) -> Callable[[str], bool]:
+    """The test for one read of the root file: whether a name stays each profile's own whatever its list says:
+    process-global and launch-only settings, the config backend's selector and credential (D32), a credential a
+    parent mints per process, and every messaging-platform name (two profiles holding one bot token fight over the
+    bot). In any letter case.
+
+    The plugin directories of *homes* are read once per test made, not once per name: this runs on every build of a
+    profile's secret scope, and a walk per name held the gateway's event loop for minutes (t_2df41ecd)."""
     from hermes_cli.config_backend import BACKEND_ENV, get_config_backend
     from hermes_cli.env_loader import _SPAWN_CREDENTIAL_KEYS
 
-    folded = name.upper()  # Windows env names are case-insensitive: ``Path`` in the root file is PATH there
-    if is_global_env(folded) or folded == BACKEND_ENV or folded in _SPAWN_CREDENTIAL_KEYS:
-        return True
-    names, prefixes = _core_platform_env()
-    protected = {protected_name.upper() for protected_name in get_config_backend().protected_env_names()}
-    return (folded in names or folded.startswith(prefixes) or folded in protected
-            or any(folded in secrets or folded.startswith(prefixes)
-                   for secrets, prefixes in map(_user_platform_env, homes)))
+    @functools.cache
+    def platform_env() -> tuple[frozenset[str], tuple[str, ...]]:
+        """``(names, prefixes)`` of the core's platforms, the config backend and the plugins in *homes*."""
+        found = [_core_platform_env(), *map(_user_platform_env, homes)]
+        protected = {name.upper() for name in get_config_backend().protected_env_names()}
+        return (frozenset(protected).union(*(names for names, _prefixes in found)),
+                tuple({prefix for _names, prefixes in found for prefix in prefixes}))
+
+    def test(name: str) -> bool:
+        folded = name.upper()  # Windows env names are case-insensitive: ``Path`` in the root file is PATH there
+        if is_global_env(folded) or folded == BACKEND_ENV or folded in _SPAWN_CREDENTIAL_KEYS:
+            return True
+        names, prefixes = platform_env()
+        return folded in names or folded.startswith(prefixes)
+
+    return test

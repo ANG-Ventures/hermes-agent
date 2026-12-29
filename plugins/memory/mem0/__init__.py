@@ -3109,26 +3109,9 @@ class Mem0MemoryProvider(MemoryProvider):
         path = self._ledger_path()
         if not path.exists():
             return n
-        cutoff = time.time() - 3600.0
-        malformed = 0
+        from .capture_queue import count_attempts
         try:
-            # A crash can split even a UTF-8 character. Decode one record at a time.
-            with open(path, "rb") as fh:
-                for line in fh:
-                    if not line.strip():
-                        continue
-                    try:
-                        rec = json.loads(line.decode("utf-8-sig"))
-                        if not isinstance(rec, dict):
-                            raise ValueError("expected a ledger record")
-                        rows = rec.get("rows", 1)
-                        if type(rows) is not int or rows < 0:
-                            raise ValueError("invalid ledger count")
-                        if (rec.get("budget", rec.get("op")) == op and rec.get("outcome") in ("sent", "ok", "partial")
-                                and rec.get("agent_id") == self._agent_id and float(rec.get("ts", 0)) >= cutoff):
-                            n += rows
-                    except (ValueError, TypeError, OverflowError, RecursionError):
-                        malformed += 1
+            sent, malformed = count_attempts(path, op, self._agent_id)
         except OSError:
             if strict:
                 raise
@@ -3136,7 +3119,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if malformed and malformed != getattr(self, "_ledger_warned", 0):
             logger.warning("mem0: skipped %d malformed destructive ledger records", malformed)
             self._ledger_warned = malformed
-        return n
+        return n + sent
 
     # --- C3 confirm-token mint-store: random, single-use, TTL, set-hash ------
 
@@ -3770,8 +3753,7 @@ class Mem0MemoryProvider(MemoryProvider):
             scope = json.dumps([client._target, self._agent_id, "filter", op])
         if not token:
             cap_note = self._cap_check(op, len(ids), force=False)
-            preview = [{"id": self._mem_id(m), **self._was(m.get("memory", ""), "memory")}
-                       for m in matches[:25]]
+            preview = self._preview(op, client, matches[:25], atomic_until)
             minted = self._mint_token(scope, ids, versions, deadline=atomic_until) if ids else None
             resp = {
                 "tool": f"memory_{op}", "dry_run": True, "count": len(ids),
@@ -3811,6 +3793,13 @@ class Mem0MemoryProvider(MemoryProvider):
         if op == "forget":
             return self._forget_ids(client, ids, args.get("reason", "bulk forget"), forced, shown)
         return self._delete_ids_bulk(client, ids, shown, forced)
+
+    def _preview(self, op: str, client, matches: list, atomic_until) -> list:
+        rows = [{"id": self._mem_id(m), **self._was(m.get("memory", ""), "memory")} for m in matches]
+        if atomic_until is None or op != "forget":
+            return rows
+        from . import atomic_batch
+        return atomic_batch.with_documents(client, rows, atomic_until)
 
     def _delete_ids_bulk(self, client, ids: list, versions: dict, forced: dict) -> str:
         """Bulk hard-delete after token+cap+floor already validated.

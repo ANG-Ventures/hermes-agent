@@ -325,3 +325,72 @@ def test_the_table_and_the_walk_name_the_same_candidates(skills, loop):
                 assert candidates == st._collect_skill_candidates(name, None, dirs), name
     assert loop or {"shown", "nested", "skill-0", "skill-29"} <= set(answered)
     assert not {"absent", "owned", "README", "flat", "low", "sub/low", "twin", "cat1/twin", "via/note"} & set(answered)
+
+
+def _suggested(name):
+    refused = _view(name)
+    assert not refused["success"]
+    return refused["available_skills"]
+
+
+def _catalog_names():
+    """What a failed lookup listed before the name table: the head of the full catalog."""
+    st._SKILLS_CACHE.clear()  # not clear_skills_cache(): it drops the name table too
+    return [s["name"] for s in st.sort_skills(st.find_all_skills())[:20]]
+
+
+def test_a_failed_lookup_lists_names_without_building_the_catalog(skills, monkeypatch):
+    _warm()
+    expected = _catalog_names()
+    monkeypatch.setattr(st, "find_all_skills", lambda **_: pytest.fail("built the whole catalog"))
+    read, real = [], st._read_skill_text
+    monkeypatch.setattr(st, "_read_skill_text", lambda path: read.append(path) or real(path))
+    for misspelt in ("skil-7", "skill-1O", "cat2/skill-88"):
+        assert _suggested(misspelt) == expected
+    assert len(expected) == 20 and len(set(read)) == 20
+
+
+def test_a_failed_lookup_lists_what_the_catalog_lists(skills, monkeypatch):
+    """Hidden, disabled, shadowed, same-name, uncategorized and badly named skills, and a declared name."""
+    external = skills.parent / "external"
+    monkeypatch.setattr("agent.skill_utils.get_external_skills_dirs", lambda: [external])
+    _set_config(skills.parent, disabled=["skill-3", "cat1/twin"])
+    _write_skill(external, "", "loose", "Use when testing.")
+    _write_skill(external, "zoo", "skill-0", "Use when testing.", body="Shadowed by the profile's own.")
+    _write_skill(skills, "cat0", "twin", "Use when testing.", body="One.")
+    _write_skill(skills, "cat1", "twin", "Use when testing.", body="Two.")
+    _declaring(skills, "cat0", "aaa", "shown")
+    other_os = _declaring(skills, "cat0", "aab", "other-os")
+    other_os.write_text(other_os.read_text(encoding="utf-8").replace("name:", "platforms: [nowhere]\nname:", 1), encoding="utf-8")
+    _declaring(skills, "cat0", "aad", "17")
+    _warm()
+    expected = _catalog_names()
+    assert {"loose", "shown", "cat0/twin"} <= set(expected)
+    assert not {"other-os", "aad", "17", "skill-3", "cat1/twin"} & set(expected)
+    assert st._listed_names_from_table(20) == expected == _suggested("absent")
+    assert st._listed_names_from_table(100) == [s["name"] for s in st.sort_skills(st.find_all_skills())]
+
+
+@pytest.mark.require_symlinks
+def test_a_link_loop_leaves_the_listed_names_to_the_catalog(skills):
+    (skills / "cat0" / "loop").symlink_to(skills, target_is_directory=True)
+    _warm()
+    assert st._listed_names_from_table(20) is None
+    assert _suggested("absent") == _catalog_names()
+
+
+def test_a_listed_name_changed_by_another_process_is_not_listed_from_the_table(skills):
+    _warm()
+    edited = skills / "cat0" / "skill-0" / "SKILL.md"
+    edited.write_text(edited.read_text(encoding="utf-8").replace("name: skill-0", "name: other"), encoding="utf-8")
+    shutil.rmtree(skills / "cat0" / "skill-12")
+    listed = _suggested("absent")
+    assert "other" in listed and not {"skill-0", "skill-12"} & set(listed)
+
+
+def test_switched_off_a_failed_lookup_builds_the_catalog(skills, monkeypatch):
+    _warm()
+    (skills.parent / "config.yaml").write_text("skills:\n  name_index: false\n", encoding="utf-8")
+    built, real = [], st.find_all_skills
+    monkeypatch.setattr(st, "find_all_skills", lambda **kw: built.append(1) or real(**kw))
+    assert len(_suggested("absent")) == 20 and built == [1]

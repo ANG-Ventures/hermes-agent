@@ -301,7 +301,8 @@ def test_a_person_release_of_the_title_leaves_the_agents_priority(b, theirs):
 @pytest.mark.parametrize("title", [None, HUMAN], ids=["body_only", "and_a_title"])
 def test_a_refused_text_held_before_the_key_was_on_is_judged_anew_before_its_release(tmp_path, monkeypatch,
                                                                                        all_assignees_spawnable, title):
-    b = _native_card(tmp_path, monkeypatch, on=False)
+    b = _native_card(tmp_path, monkeypatch)                     # on once before, so the board has its proof (t_003374ba)
+    b.switch(False)
     was = b.local
     b.fake.person_edit(b.iid, description="x" * 50001)
     assert b.sync()["exit"] == 3 and b.held == ["native_text_rejected"]

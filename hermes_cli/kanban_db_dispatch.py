@@ -26,6 +26,7 @@ from typing import Iterable
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
+from hermes_cli import kanban_board_ref as _refs
 from hermes_cli import kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli._startup_fast import project_root_str
@@ -4493,6 +4494,8 @@ def _launch_claimed(
         from hermes_cli.kanban_evidence_bundle import maybe_attach
         maybe_attach(conn, claimed, host=host, board=board)
     from hermes_cli.kanban_priority_door import spawn as _priority_spawn
+    if spawn is _default_spawn and "board" in spawn_kwargs:
+        spawn_kwargs["board"] = _refs.for_launch(conn, board)
     pid = _priority_spawn(conn, claimed, workspace, host=host, spawn=spawn,
                           spawn_kwargs=spawn_kwargs, state=state, reservation_id=reservation_id)
     state.launched, state.pid = True, pid
@@ -9320,7 +9323,7 @@ def _dispatch_once_locked(
                         raise
                 else:
                     if "board" in sig.parameters:
-                        kwargs['board'] = board
+                        kwargs['board'] = _refs.for_launch(conn, board) if _spawn is _default_spawn else board
                 # Execution errors may follow process creation; never retry a spawn.
                 return _spawn(task, path, **kwargs)
             # The review start is a start like any other (round 5, Prism 7851057bf109): one door authorization,
@@ -10005,7 +10008,7 @@ def _default_spawn(
     task: Task,
     workspace: str,
     *,
-    board: Optional[str] = None,
+    board: str | _refs.BoardRef | None = None,
     placement=None,
     browser_env: Optional[Mapping[str, str]] = None,
     on_popen: Optional[Callable[[subprocess.Popen], None]] = None, host_loop: bool = False,
@@ -10030,6 +10033,10 @@ def _default_spawn(
 
     from hermes_cli.profiles import normalize_profile_name
 
+    ref = board if isinstance(board, _refs.BoardRef) else None
+    if ref is not None:
+        board = ref.slug
+    db_path = ref.db_path if ref else _kb.kanban_db_path(board=board)
     profile_arg = normalize_profile_name(task.assignee)
 
     prompt = f"work kanban task {task.id}"
@@ -10179,7 +10186,7 @@ def _default_spawn(
         # leftovers. Carries no authority (scripts/check_kanban_lineage_readers.py).
         env[_kb.KANBAN_LINEAGE_ENV] = f"{task.id}:{task.current_run_id}"
         from hermes_cli.kanban_worker_exit import exit_file
-        status_path = exit_file(_kb.kanban_db_path(board=board), task.id, task.current_run_id)
+        status_path = exit_file(db_path, task.id, task.current_run_id)
         status_path.parent.mkdir(parents=True, exist_ok=True)
         env["HERMES_KANBAN_EXIT_FILE"] = str(status_path)
     else:
@@ -10238,7 +10245,7 @@ def _default_spawn(
     # dispatcher's. Belt-and-braces with the `get_default_hermes_root()`
     # resolution in `kanban_home()` — symmetric resolution is the norm,
     # but unusual symlink / Docker layouts are caught here too.
-    env["HERMES_KANBAN_DB"] = str(_kb.kanban_db_path(board=board))
+    _refs.pin_worker(env, db_path, ref.board_id if ref else None)
     env["HERMES_KANBAN_WORKSPACES_ROOT"] = str(_kb.workspaces_root(board=board))
     _retag_legacy_worker_sessions(env["HERMES_KANBAN_WORKSPACES_ROOT"])
     # No board slug env (S7): the worker derives its board from the DB pin.

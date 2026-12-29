@@ -227,10 +227,11 @@ PERSON_EDITS_KEY = "person_edits"
 
 
 def person_edits(entry: Any) -> bool:
-    """t_5ec46d74: what a person does in Linear is merged by field, their priority wins, and a held card says so on its
-    issue (``kanban_linear_person``). Off: as before the key. Not on a board with masked texts or any enrollment profile
+    """t_5ec46d74: a title or description that only a person changed in Linear goes into the card, and a held card says so on
+    its issue (``kanban_linear_person``). Off: as before the key. Not on a board with masked texts or any enrollment profile
     (t_9ff7880c, t_f5ea1a40): what a person changes beside a mark, or while a split receipt of ours is open, cannot always
-    be told apart from our own text, and every profile can leave such a receipt."""
+    be told apart from our own text, and every profile can leave such a receipt. Nor on one that ever had masks: its first
+    ``linear-sync`` looks for their marks in Linear, which cannot be asked here (``kanban_linear_person.prove``)."""
     on = _switch(entry, PERSON_EDITS_KEY)
     for key in (MASKED_TEXTS_KEY, ENROLLMENT_PROFILE_KEY):
         if on and entry.get(key):
@@ -244,8 +245,8 @@ PERSON_COMMENTS_KEY = "person_comments"
 
 def person_comments(entry: Any) -> bool:
     """t_f5ea1a40: a comment that a person edited or deleted in Linear is noted on the card, and one of ours that they
-    edited gets its text back. Only beside ``person_edits``: ``kanban_linear_person.decide`` and ``still_due`` ask for that
-    key, so alone this one would follow nothing and say nothing."""
+    edited gets its text back. ``kanban_linear_person.decide`` and ``still_due`` ask for this key. It is allowed only beside
+    ``person_edits``."""
     on = _switch(entry, PERSON_COMMENTS_KEY)
     if on and not _switch(entry, PERSON_EDITS_KEY):
         raise ValueError(f"{PERSON_COMMENTS_KEY} requires {PERSON_EDITS_KEY}: true")

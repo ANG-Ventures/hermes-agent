@@ -20,7 +20,7 @@ import threading
 import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
-from gateway import inbound_record, inbox_log, owner_inbox_note
+from gateway import inbound_record, inbox_log, owner_inbox_note, wake_digest
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
 from gateway.drain_notice import drain_notice
@@ -65,7 +65,6 @@ def _watch_content(event: Any) -> tuple:
 # --- one slot per card, wake budget, wake digest (t_fae510f4) ------------------------------------
 #: Event metadata: the kinds of the earlier notices a queued card wake folded, oldest first.
 WAKE_FOLDED_KINDS = "wake_folded_kinds"
-_DIGEST_LINE_MAX = 160
 
 
 def _is_plugin_wake(event: Any) -> bool:
@@ -126,7 +125,7 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any) -> Optional[str]:
         line = state["cards"].setdefault(card, {"text": "", "kinds": []})
         line["kinds"].append(_wake_notice_kind(event))
         if not line["text"] or not _is_deadman_wake(event):
-            line["text"] = _first_line(event.text)
+            line["text"] = wake_digest.line_text(event)
             line["full"] = (event.text or "") if _keeps_full_text(event) else ""
     else:
         state["other"].append(getattr(event, "text", None) or "")
@@ -188,11 +187,6 @@ def _keeps_full_text(event: Any) -> bool:
 def _with_folded_note(text: str, kinds: list[str]) -> str:
     n = len(kinds)
     return f"{text}\n\n[{n} earlier notice{'s' if n != 1 else ''} for this card: {', '.join(kinds)}]"
-
-
-def _first_line(text: Any) -> str:
-    line = next((ln.strip() for ln in str(text or "").splitlines() if ln.strip()), "")
-    return line if len(line) <= _DIGEST_LINE_MAX else line[:_DIGEST_LINE_MAX - 1] + "…"
 
 
 def _render_wake_digest(state: dict) -> str:
@@ -1636,7 +1630,7 @@ class GatewayBusySessionMixin:
         line = digest._wake_digest["cards"][card]
         line["kinds"].append(_wake_notice_kind(event))
         if not _is_deadman_wake(event):
-            line["text"] = _first_line(event.text)
+            line["text"] = wake_digest.line_text(event)
             line["full"] = (event.text or "") if _keeps_full_text(event) else ""
         else:   # Prism b618f0186631: same once-per-episode escalation as a card with its own slot
             self._record_deadman_episode(session_key, card, line, event, "wake digest")

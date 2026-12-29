@@ -62,7 +62,7 @@ def _cli(monkeypatch, model=None, provider=None, api_key=None, base_url=None):
     CLIInitMixin._init_model_and_provider(host, model, provider, api_key, base_url)
     runtime = resolve_runtime_provider(  # raises its reason, which the CLI's own call turns into None
         requested=host.requested_provider, explicit_api_key=host._explicit_api_key, target_model=host.model,
-        explicit_base_url=typed_key_host(host.requested_provider, host._explicit_api_key, host._explicit_base_url))
+        explicit_base_url=typed_key_host(host.requested_provider, host._explicit_api_key, host._explicit_base_url, host.model))
     assert CLIAgentSetupMixin._resolve_primary_runtime_readonly(host)["base_url"] == runtime["base_url"]
     return host.model, runtime["base_url"], runtime["api_key"]
 
@@ -170,12 +170,8 @@ def test_a_saved_key_reference_that_is_gone_is_not_replaced(monkeypatch, url):
     with pytest.raises(ValueError, match="Alias `second` cannot be used"):
         _cli(monkeypatch)
     monkeypatch.delenv("T6FDE_KEY")
-    try:
-        key = _cli(monkeypatch)[2]
-    except Exception as exc:  # openrouter.ai takes no keyless request
-        assert url == VENDOR_URL and "without credentials" in str(exc)
-    else:
-        assert key in (KEYLESS, "${T6FDE_KEY}")  # nobody's key
+    with pytest.raises(ValueError, match="Alias `second` cannot be used"):
+        _cli(monkeypatch)
 
 
 def test_a_custom_block_that_is_no_alias_keeps_the_documented_precedence(monkeypatch):
@@ -295,10 +291,10 @@ def test_a_typed_model_is_not_the_default_alias(monkeypatch, url):
     assert _session(monkeypatch, model="adhoc-model")[1:] == (VENDOR_URL, "sk-or-vendor")
 
 
-def test_a_default_that_names_an_alias_without_an_endpoint_stays_as_written():
+def test_a_default_that_names_an_alias_without_an_endpoint_is_its_model_id():
     from gateway.run import _resolve_gateway_model
     _write({"default": "short", "provider": "openrouter"}, {"short": {"model": "x/long", "provider": "openrouter"}, "second": _alias()})
-    assert _resolve_gateway_model(_loaded()) == "short"
+    assert _resolve_gateway_model(_loaded()) == "x/long"
 
 
 # 7 ── an alias that declares no key

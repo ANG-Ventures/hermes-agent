@@ -267,6 +267,7 @@
   "hermes_cli/kanban_archive_read.py::full_rows": {"approved": "t_9e527912: readers check moved comments against the digest, and the dashboard drawer reads the archive; pending the operator's read of its PR", "findings": {"connect:_connect_ro": 1, "dynamic": 3, "escape:_not_as_moved": 1, "exec": 2}},
   "hermes_cli/kanban_archive_read.py::run_metadatas": {"approved": "legacy-baseline", "findings": {"read:task_runs": 1}},
   "hermes_cli/kanban_archive_read.py::task_ids_with_run_metadata_like": {"approved": "legacy-baseline", "findings": {"connect:_connect_ro": 1, "dynamic": 1, "exec": 2, "read:task_runs": 1}},
+  "hermes_cli/kanban_archive_read.py::whole_text": {"approved": "t_f099c16b: kanban show reads the card text retention moved to the archive (Apollo's ruling 2026-12-29); pending the operator's read of its PR", "findings": {"connect:_connect_ro": 1, "exec": 1}},
   "hermes_cli/kanban_artifact_pointer.py::backfill": {"approved": "legacy-baseline", "findings": {"read:tasks": 1, "write:tasks": 1}},
   "hermes_cli/kanban_artifact_pointer.py::collect": {"approved": "legacy-baseline", "findings": {"read:task_attachments": 1, "read:task_comments": 1, "read:task_runs": 1, "read:tasks": 1}},
   "hermes_cli/kanban_artifact_pointer.py::main": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "escape:backfill": 1}},

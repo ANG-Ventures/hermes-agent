@@ -278,7 +278,10 @@ class LocalSessionPolicy:
                 config['model'] = _held_pick(frozen, config.get('model') or {})
             else:
                 from gateway.run import _resolve_gateway_model
+                from hermes_cli.runtime_provider_custom import default_model_block
                 model = _resolve_gateway_model(live) or self.model
+                if 'model' in live:
+                    config['model'] = default_model_block(live)
             agent, live_agent = config.setdefault('agent', {}), live.get('agent') or {}
             for key in FOLLOW_AGENT_KEYS if self.follows_profile else ():
                 if key in pinned:
@@ -552,6 +555,9 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
         # launch route folds in: it holds while the profile still targets this, and a later profile edit
         # supersedes it. Without it the first turn's followed route replaces the pick.
         config.setdefault('model', {})['selection_profile'] = list(profile_target(config))
+    if 'model' in config and not {'model', 'provider'} & set(_without_auto_pick(params)):
+        from hermes_cli.runtime_provider_custom import default_model_block
+        config['model'] = default_model_block(config)
     # Freeze an inferred provider only in the route. Exact retries compare the original request,
     # even when the catalog has since warmed, changed, or lost the match entirely.
     _apply_launch_overrides(dict(params, provider=inferred_provider) if inferred_provider else params, config)

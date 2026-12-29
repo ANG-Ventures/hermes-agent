@@ -139,8 +139,8 @@ def resolve_agent_runtime(
     # RuntimeError is caught ONLY here (sole provider-auth raiser); the typed subclass keeps run_conversation() errors distinct.
     try:
         if selected_provider:
-            from hermes_cli.runtime_provider import _get_model_config
-            runtime_kwargs = {"provider": _get_model_config().get("provider")}
+            from hermes_cli.runtime_provider import configured_provider
+            runtime_kwargs = {"provider": configured_provider()}
         else:
             runtime_kwargs = _resolve_runtime_agent_kwargs()
     except RuntimeError as exc:

@@ -673,10 +673,10 @@ def api_base_route(resolve_default):
     from agent.primary_auth_fallback import set_pending_fallback, set_pending_primary_auth_failure
     from gateway.run import _resolve_gateway_model
     from gateway.run_turn_prepare import RouteOrigin
-    from hermes_cli.runtime_provider import _get_model_config
+    from hermes_cli.runtime_provider import configured_provider
     set_pending_fallback(None)  # as every resolution starts: no other turn's notice attaches to this one
     set_pending_primary_auth_failure(None)
-    return _resolve_gateway_model(), {'provider': _get_model_config().get('provider')}, RouteOrigin()
+    return _resolve_gateway_model(), {'provider': configured_provider()}, RouteOrigin()
 
 
 def prepare_api_runtime(model, runtime_kwargs):

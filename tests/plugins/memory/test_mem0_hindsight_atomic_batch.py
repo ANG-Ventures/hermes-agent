@@ -343,7 +343,8 @@ def test_filter_is_one_search_per_step_and_binds_the_final_write(batch, tool, mo
     for fact in hs.facts.values():
         fact.update(state="valid", invalidation_reason=None)
     dry = _call(p, tool, filter="of old")
-    assert [c[1] for c in hs.calls] == [SELECT] and dry["count"] == 2 and dry["total_in_scope"] == 3
+    looks = [ROUTE] * 2 if tool == FORGET else []   # a forget's preview names the documents, which the selection does not
+    assert [c[1] for c in hs.calls] == [SELECT, *looks] and dry["count"] == 2 and dry["total_in_scope"] == 3
     assert "text of" not in json.dumps(dry) and not p._ledger_path().exists()
     ids = [r["id"] for r in dry["preview"]]
     handle = hs.handle
@@ -496,22 +497,22 @@ def test_filter_forget_counts_archived_match_and_reaches_live_match(batch):
     p, hs, home = batch
     ids = sorted(i for i, f in hs.facts.items() if "of old" in f["text"])
     hs.facts[ids[1]].update(state="valid", invalidation_reason=None)
-    for expected in (["already_forgotten", "forgotten"], ["already_forgotten"] * 2):
+    for expected in (["not_live", "forgotten"], ["not_live"] * 2):
         dry = _call(p, FORGET, filter="of old")
         out = _call(p, FORGET, filter="of old", confirm_token=dry["confirm_token"])
         assert "error" not in out and [r["outcome"] for r in out["results"]] == expected
-        assert out["already_forgotten"] == expected.count("already_forgotten")
+        assert "already_forgotten" not in out and out["not_live"] == expected.count("not_live")
         assert out["forgotten"] == expected.count("forgotten")
         assert not any(hs.live(doc) for doc in ("old-0", "old-1"))
     assert p._velocity_count("forget") == 4 and len(hs.receipts) == 1
-    assert [r["outcome"] for r in _ledger(home) if r["rows"] == 0] == ["already_forgotten", "ok"] + ["already_forgotten"] * 2
+    assert [r["outcome"] for r in _ledger(home) if r["rows"] == 0] == ["not_live", "ok"] + ["not_live"] * 2
 
 
 def test_only_hide_nothing_continues_an_id_batch(batch):
     p, hs, _ = batch
     hs.refuse["old-1"] = 409, {"reason": "hard"}
     out = _call(p, FORGET, memory_ids=["old-0", "old-1", "new"])
-    assert [r["outcome"] for r in out["results"]] == ["already_forgotten", "fail", "skipped"]
+    assert [r["outcome"] for r in out["results"]] == ["not_live", "fail", "skipped"]
     assert "scrubbed" in out["error"] and out["forgotten"] == 0
     hs.refuse["old-0"] = 409, {"reason": "nothing"}
     out = _call(p, DELETE, memory_ids=["old-0", "new"])

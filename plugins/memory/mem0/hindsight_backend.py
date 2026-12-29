@@ -267,6 +267,7 @@ class HindsightClient(_DirectRestMem0Client):
                 error = RuntimeError(f"Hindsight {method} not accepted: auth or route problem ({e.code})")
                 error.no_route = e.code == 404   # ty: ignore[unresolved-attribute]
                 error.no_bank = self._detail(e) == f"Bank '{self.bank}' not found"   # ty: ignore[unresolved-attribute]
+                error.missing = e.code == 404 and self._object_missing(e)   # ty: ignore[unresolved-attribute]
             else:   # No response body: a 422 echoes the text it rejected.
                 error = RuntimeError(f"Hindsight {method} failed: HTTP {e.code} {e.reason}")
                 if e.code == 503 and all(isinstance(self._answer(e).get(k), list) for k in ("changed", "unknown")):   # /ext/fleet/retire
@@ -274,6 +275,7 @@ class HindsightClient(_DirectRestMem0Client):
                 # A version of the route from before ``note``: it did nothing.
                 error.no_route = e.code == 400 and self._detail(e).endswith(" that this route does not read")   # ty: ignore[unresolved-attribute]
             error.rejected = 300 <= e.code < 500 and e.code != 408   # answered, and nothing was done
+            error.http = e   # ty: ignore[unresolved-attribute]
             raise error from None
 
     def _pages_credential(self):
@@ -776,7 +778,12 @@ class HindsightClient(_DirectRestMem0Client):
         None: switched off."""
         body = {"bank_id": self.bank, "id": str(memory_id), "agent_id": self._agent_id}
         if deadline is not None:
-            return self._lookup("/ext/fleet/linked", body, deadline) or {"ids": []}
+            try:
+                return self._lookup("/ext/fleet/linked", body, deadline) or {"ids": []}
+            except RuntimeError as e:
+                if getattr(e, "missing", False):
+                    raise NotApplied(f"{memory_id}: memory not found") from None
+                raise
         if not self._curate:
             return None
         return self._request("POST", "/ext/fleet/linked", missing_ok=True, timeout=120.0, body=body) or {"ids": []}
