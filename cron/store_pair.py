@@ -339,6 +339,13 @@ def _is_damage(exc: BaseException) -> bool:
     return (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 
 
+def _may_pass(exc: BaseException) -> bool:
+    """Busy, out of room or unreadable right now: says nothing about what the file holds."""
+    return (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF in (
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_PROTOCOL, sqlite3.SQLITE_IOERR,
+        sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_NOMEM, sqlite3.SQLITE_FULL)
+
+
 def _damaged(db_file: Path) -> bool:
     try:
         with contextlib.closing(sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as conn:
@@ -348,7 +355,8 @@ def _damaged(db_file: Path) -> bool:
 
 
 def _salvage(db_file: Path, file_gen: Optional[str]) -> Dict[str, List[tuple]]:
-    """What a damaged database still gives, table by table: one bad table does not cost the others."""
+    """What a damaged database still gives, table by table: one bad table does not cost the others. An error that
+    may pass is raised: the rows behind it are not lost."""
     found: Dict[str, List[tuple]] = {}
     lost: Dict[str, Exception] = {}
     for settle in (True, False):  # the staged generations may be the damaged part
@@ -361,9 +369,13 @@ def _salvage(db_file: Path, file_gen: Optional[str]) -> Dict[str, List[tuple]]:
                     try:
                         found[table] = conn.execute(f"SELECT * FROM {table}").fetchall()
                     except sqlite3.Error as exc:
+                        if _may_pass(exc):
+                            raise
                         lost[table] = exc
             break
         except (sqlite3.Error, ValueError) as exc:
+            if _may_pass(exc):
+                raise
             lost = dict.fromkeys(_rs.RESTORABLE_TABLES, exc)
     if lost:
         logger.warning("%s is damaged and %s cannot be read (%s)%s", db_file, ", ".join(lost),
@@ -390,15 +402,22 @@ def _set_aside(cj, db_file: Path, rollback: Path) -> bool:
     return True
 
 
-def _stage_restore(cj, db_src: Path, rollback: Path, data, live: Path):
+def _sound_source_db(db_src: Path) -> bool:
+    """False when the source has no database; ``PairRefused`` for a bad one. Checked before staging: opening a
+    cut-to-nothing file as a store would make it a valid, empty one."""
+    from hermes_cli.backup import verify_sqlite_integrity
+
+    if not _regular_member(db_src, "restore"):
+        return False
+    if not (check := verify_sqlite_integrity(db_src))["valid"]:
+        raise PairRefused(f"{db_src} failed its integrity check ({check['message']}); live store unchanged")
+    return True
+
+
+def _stage_restore(cj, live: Path, db_src: Path, rollback: Path, data):
     """``(database, generation)`` to restore: the database shows the rows and records in *live* until jobs.json
     names the generation, which commits *db_src*'s. A kill before that rename leaves the old store, one after it
     the restored one (the next load applies the generation)."""
-    from hermes_cli.backup import verify_sqlite_integrity
-
-    # Before staging: opening a cut-to-nothing file as a store would make it a valid, empty one.
-    if not (check := verify_sqlite_integrity(db_src))["valid"]:
-        raise PairRefused(f"{db_src} failed its integrity check ({check['message']}); live store unchanged")
     kept = _rs.retirement_rows(rollback, cj._file_runtime_gen()) if rollback.exists() else {}
     stage = rollback.parent / "incoming"
     stage.mkdir()
@@ -475,7 +494,8 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
     ``CronLockDegraded`` with the live store unchanged.
 
     A DAMAGED live db is what a restore repairs: a new database with the rows that can still be read
-    takes its place, whatever the source holds (also with ``db_failed``), and is what a failure puts back."""
+    takes its place first, whatever the source holds (also with ``db_failed``), and the restore goes on from
+    that one as from any other; it is what a failure puts back."""
     from cron import jobs as cj
 
     src, home = Path(src), Path(home)
@@ -489,7 +509,7 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                           "definitions (nothing restored)")
     raw = jobs_src.read_bytes()
     data = _parse_payload(raw, str(jobs_src))
-    has_db = _regular_member(db_src, "restore")
+    has_db = _sound_source_db(db_src)
     if not has_db:
         if isinstance(data, dict) and any(k in data for k in _DB_BOUND_KEYS):
             data = {k: v for k, v in data.items() if k not in _DB_BOUND_KEYS}
@@ -516,7 +536,7 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                 old_jobs = jobs_file.read_bytes() if _regular_member(jobs_file, "restore") else None
                 swapped = not damaged  # a damaged file nothing has replaced yet stays as it is
                 try:
-                    if damaged and not has_db:
+                    if damaged:
                         if not _restore_db(rollback, db_file):
                             raise PairRefused(f"could not replace the damaged {db_file}; nothing restored")
                         swapped = True
@@ -524,12 +544,12 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                         # Don't let the new generation displace a retirement the old file committed.
                         cj._recover_pending_now()
                     gen = None
-                    if old_mirror is not None and not (damaged and has_db):
+                    if old_mirror is not None:
                         # Before invalidating this cache, preserve history the old store can recover
                         # only from it. Never import mirror definitions or overwrite a database row.
                         _save_missing_history(cj, live)
                     if has_db:
-                        db_src, gen = _stage_restore(cj, db_src, rollback, data, rollback.parent if damaged else live)
+                        db_src, gen = _stage_restore(cj, live, db_src, rollback, data)
                         doc = data if isinstance(data, dict) else {"jobs": data}
                         raw = json.dumps(dict(doc, runtime_gen=gen), indent=2, ensure_ascii=False).encode()
                     if old_mirror is not None:
@@ -539,7 +559,6 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                         if not restored_db:
                             raise PairRefused(f"{db_src} failed its integrity check or could not "
                                               "be restored; live store unchanged")
-                        swapped = True
                     elif replaces_rows:
                         _restore_json(cj, jobs_file, data)
                     if has_db or not replaces_rows:
@@ -627,9 +646,12 @@ def remove(home: Path) -> None:
                     check.execute("BEGIN IMMEDIATE")
                     kept = _rs.retirement_rows(live / DB_NAME, cj._file_runtime_gen())
             except sqlite3.Error as exc:
-                if not _is_damage(exc):
-                    raise PairRefused(f"cannot check cron retirements: {exc}") from exc
-                kept = {"job_retired": _salvage(live / DB_NAME, cj._file_runtime_gen()).get("job_retired", [])}
+                try:
+                    if not _is_damage(exc):
+                        raise
+                    kept = {"job_retired": _salvage(live / DB_NAME, cj._file_runtime_gen()).get("job_retired", [])}
+                except sqlite3.Error as why:
+                    raise PairRefused(f"cannot check cron retirements: {why}") from why
             if any(kept.values()):
                 restore_members({JOBS_NAME: lambda: io.BytesIO(b'{"jobs": []}')}, home)
                 return

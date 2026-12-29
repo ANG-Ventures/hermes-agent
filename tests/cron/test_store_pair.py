@@ -6,8 +6,10 @@ One test per leg, driven only through each leg's public entry point (no store_pa
 real store under a temp HERMES_HOME. ``tests/cron/test_store_pair_lint.py`` is the static half.
 """
 
+import contextlib
 import json
 import os
+import shutil
 import sqlite3
 import tarfile
 import threading
@@ -1453,6 +1455,83 @@ def test_a_repair_without_a_saved_database_keeps_the_rows_it_can_read(home, tmp_
     assert cj.get_job(jid)["repeat"]["completed"] == 2
     cj.mark_job_run(jid, True)
     assert cj.get_job(jid)["repeat"]["completed"] == 3
+
+
+def test_a_repair_cut_short_keeps_history_only_the_mirror_has(home, tmp_path, monkeypatch):
+    """Every state a kill can leave between the first swap and the new jobs.json still counts the runs."""
+    from cron import jobs as cj
+    from cron import store_pair
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    old = _job(cj, "old", 1)
+    store_pair.capture(home, tmp_path / "snap")
+    new = _job(cj, "new", 2)
+    cj.maybe_flush_runtime_mirror(force=True)
+    db = home / "cron/runtime_state.db"
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        con.execute("DELETE FROM job_runtime WHERE job_id=?", (new,))
+        con.commit()
+    _damage_table(db, "idx_occ_open")
+    states = []
+
+    def keep():
+        states.append(tmp_path / f"state{len(states)}")
+        shutil.copytree(home, states[-1])
+
+    def around(real):
+        def run(*args):
+            if states:  # before the first swap the database is still the damaged one
+                keep()
+            result = real(*args)
+            keep()
+            return result
+        return run
+
+    monkeypatch.setattr(store_pair, "_restore_db", around(store_pair._restore_db))
+    monkeypatch.setattr(store_pair, "_publish_jobs", lambda *a: keep())
+    store_pair.restore(tmp_path / "snap", home)
+    for state in states:
+        with cj.use_cron_store(state):
+            assert {j["id"]: j["repeat"]["completed"] for j in cj.load_jobs()} == {old: 1, new: 2}, state.name
+
+
+@pytest.mark.parametrize("leg", ["remove", "restore"])
+def test_a_passing_error_while_salvaging_refuses(home, tmp_path, monkeypatch, leg):
+    """A lock or read error says nothing about the removals behind it, so they are not dropped."""
+    from cron import jobs as cj
+    from cron import runtime_state as rs
+    from cron import store_pair
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
+    gone = _job(cj, "gone", 1)
+    store_pair.capture(home, tmp_path / "snap")
+    cj.remove_job(gone)
+    db = home / "cron/runtime_state.db"
+    _damage_table(db, "job_local")
+    before = db.read_bytes()
+
+    @contextlib.contextmanager
+    def busy(*_a, **_kw):
+        exc = sqlite3.OperationalError("database is locked")
+        exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise exc
+        yield
+
+    real = store_pair._salvage
+
+    def salvage(*args):
+        with monkeypatch.context() as m:
+            m.setattr(rs, "reading", busy)
+            return real(*args)
+
+    monkeypatch.setattr(store_pair, "_salvage", salvage)
+    with pytest.raises(store_pair.PairRefused, match="locked"):
+        store_pair.remove(home) if leg == "remove" else store_pair.restore(tmp_path / "snap", home)
+    assert db.read_bytes() == before
+    monkeypatch.setattr(store_pair, "_salvage", real)
+    store_pair.restore(tmp_path / "snap", home)
+    assert cj.load_jobs() == []
 
 
 @pytest.mark.parametrize("with_db", [True, False])
