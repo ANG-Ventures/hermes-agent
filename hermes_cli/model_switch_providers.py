@@ -1752,6 +1752,38 @@ def _written_alias_row(cfg: Any, written: Any, section: str, row: Any) -> Any:
     return _alias_rows(written, section).get(next(key for key, value in _alias_rows(cfg, section).items() if value is row))
 
 
+def startup_alias_request(alias: Any) -> tuple[str, Any]:
+    """``direct_alias_runtime_request`` for a start: a ``key_env`` with no value is the keyless placeholder, so the
+    vendor of the alias's host does not lend its key."""
+    from hermes_cli.model_switch import direct_alias_runtime_request
+    from hermes_cli.runtime_provider_missing_key import NO_KEY_PLACEHOLDER
+    provider, key = direct_alias_runtime_request(alias)
+    return provider, key or (NO_KEY_PLACEHOLDER if alias.base_url and alias.key_env else None)
+
+
+def typed_alias_route(alias: Any, typed: str, key: Any, config: Any, own_route: bool) -> tuple[str, Any]:
+    """``(provider, key)`` of ``--provider <typed> -m <alias>``: the typed provider, with *key* (the alias's) only at the
+    alias's own URL. Bare ``custom`` when the typed provider's key would go to a keyless alias on a host that is not its
+    own (*own_route*: the launch names a key or an endpoint itself)."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.route_identity import vendor_key_may_go
+    if not alias.base_url:
+        return typed, None
+    if key or own_route or vendor_key_may_go(typed, alias.base_url, config or load_config_readonly()):
+        return typed, key
+    return "custom", None
+
+
+def managed_literal_key(cfg: Any, section: str, row: Any) -> bool:
+    """Whether the ``api_key`` of *row*, which won in the expanded *cfg*, is a literal in the managed file."""
+    from hermes_cli.config_secret_refs import is_env_reference
+    from hermes_cli.managed_scope import apply_managed_overlay
+    if not isinstance(row, dict) or not row.get("api_key"):
+        return False
+    managed = _written_alias_row(cfg, apply_managed_overlay({}, expand=False), section, row)
+    return isinstance(managed, dict) and bool(managed.get("api_key")) and not is_env_reference(managed["api_key"])
+
+
 def blank_key_aliases(cfg: Any, reserved: Any = ()) -> frozenset[str]:
     """Names in the loaded (expanded) *cfg* whose alias ``api_key`` is blank only since expansion: the config as
     written (user file and managed layer) has one. A row that says ``api_key: ""`` itself declares none. Each name
@@ -1820,10 +1852,11 @@ def alias_credential_on_disk(raw_cfg: Any, result: Any) -> dict[str, Any]:
     never from the loaded alias, whose ``api_key: "${VAR}"`` is already expanded — persisting that
     would write the secret itself. The row is the one that wins once loaded (``model_switch._load_direct_aliases``:
     variables expanded, managed layer on top), never another row of that name that wins only as written. ``raw_cfg``
-    None reads the active profile's raw file. A literal key in the managed file stays there: ``{"api_key": None}``, so
-    the saved route has no key of its own; at launch only a ``providers:`` entry at that same URL can lend it one."""
+    None reads the active profile's raw file. A literal key in the managed file stays there: ``{"api_key": None}`` and
+    the alias's name, and the next start reads it from that alias (``runtime_provider_custom.configured_alias_runtime``). An alias with no key on
+    a host that is not its vendor's is saved keyless the same way, as the picked session ran."""
+    from hermes_cli.route_identity import vendor_key_may_go
     from hermes_cli.config import _expand_env_vars, read_user_config_raw
-    from hermes_cli.config_secret_refs import is_env_reference
     from hermes_cli.managed_scope import apply_managed_overlay
     from hermes_cli.model_switch import _BUILTIN_DIRECT_ALIASES, _clean
     from hermes_cli.route_identity import normalize_route_base_url
@@ -1842,8 +1875,8 @@ def alias_credential_on_disk(raw_cfg: Any, result: Any) -> dict[str, Any]:
         return {}
     entry = _written_alias_row(loaded, apply_managed_overlay(raw_cfg, expand=False), section, row)
     field = next((f for f in ("api_key", "key_env") if _clean(entry.get(f))), None)
-    if field == "api_key" and not is_env_reference(entry[field]):
-        managed = _written_alias_row(loaded, apply_managed_overlay({}, expand=False), section, row)
-        if isinstance(managed, dict) and "api_key" in managed:
-            return {field: None}
+    if field == "api_key" and managed_literal_key(loaded, section, row):
+        return {field: None, "saved_alias": name}
+    if field is None and not vendor_key_may_go(result.target_provider, result.base_url, loaded):
+        return {"api_key": None}
     return {field: _clean(entry[field])} if field else {}

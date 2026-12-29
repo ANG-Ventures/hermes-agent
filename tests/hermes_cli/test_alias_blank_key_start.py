@@ -218,7 +218,7 @@ def test_saving_a_pick_does_not_copy_a_key_out_of_the_managed_file(tmp_path, mon
     assert "sk-managed" not in text
     assert {k: model[k] for k in ("api_key", "key_env") if k in model} == saved_key
     url, key = _start(monkeypatch)
-    assert url == ALIAS_URL and key == (result.api_key if saved_key else "no-key-required")  # never the provider's
+    assert (url, key) == (ALIAS_URL, result.api_key)  # a managed literal is read from the alias again
 
 
 @pytest.mark.parametrize("provider", ["openrouter", "anthropic"])
