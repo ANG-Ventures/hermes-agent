@@ -427,10 +427,11 @@ def _simulated_day(home, clock, monkeypatch, mode, seed):
     return jobs, fires, fields
 
 
+@pytest.mark.parametrize("other", ["shadow", "refused"])
 @pytest.mark.parametrize("seed", range(2))
-def test_the_same_fires_in_off_and_shadow_and_on_a_store_that_refuses_rows(tmp_path, clock, monkeypatch, caplog, seed):
+def test_the_same_fires_in_off_and_shadow_and_on_a_store_that_refuses_rows(tmp_path, clock, monkeypatch, caplog, seed, other):
     seen = {}
-    for mode in ("off", "shadow", "refused"):
+    for mode in ("off", other):
         home = tmp_path / mode
         (home / "cron").mkdir(parents=True)
         monkeypatch.setenv("HERMES_HOME", str(home))
@@ -444,9 +445,10 @@ def test_the_same_fires_in_off_and_shadow_and_on_a_store_that_refuses_rows(tmp_p
         else:
             assert said == []
     assert len(seen["off"][0]) > 40
-    assert seen["off"] == seen["shadow"] == seen["refused"]
-    causes = {cause for cause, _, _ in _rows(tmp_path / "shadow")}
-    assert causes == {"schedule", "manual", "requeue", "retry"}
+    assert seen["off"] == seen[other]
+    if other == "shadow":
+        causes = {cause for cause, _, _ in _rows(tmp_path / "shadow")}
+        assert causes == {"schedule", "manual", "requeue", "retry"}
 
 
 def test_a_locked_database_holds_a_fire_up_for_a_moment_only(home, clock, caplog, monkeypatch):

@@ -223,6 +223,23 @@ class HomeIOGuard:
         for name in ("rename", "replace"):
             wrap(os, name, (("src", "src_dir_fd"), ("dst", "dst_dir_fd")), destructive=True)
         wrap(shutil, "rmtree", (("path", "dir_fd"),), destructive=True)
+        if os.name != "nt":  # Windows resolves a path in one call; elsewhere realpath() asks lstat for each folder on it
+            original_realpath = os.path.realpath
+
+            @wraps(original_realpath)
+            def guarded_realpath(filename, **kwargs):
+                # One check of the whole path. Through the wrapped lstat every folder on it was checked, and each of those
+                # checks resolved its path again: 90 lstat calls for ten folders.
+                self.check(filename, metadata=True)
+                if getattr(self.checking, "active", False):
+                    return original_realpath(filename, **kwargs)
+                self.checking.active = True
+                try:
+                    return original_realpath(filename, **kwargs)
+                finally:
+                    self.checking.active = False
+
+            monkeypatch.setattr(os.path, "realpath", guarded_realpath)
         original_connect = sqlite3.connect
 
         @wraps(original_connect)
