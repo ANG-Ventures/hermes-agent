@@ -1111,11 +1111,12 @@ def default_model_block(config: dict[str, Any]) -> Any:
 
 def default_alias_request(target_model: Optional[str]) -> tuple[str, Optional[str]]:
     """``(provider, model id)`` for a request that names no provider. When it asks for the default (*target_model* is
-    empty, ``model.default`` or its model id) and that names an alias without an endpoint: the alias's. ``""`` keeps
-    ``model.provider``, which also serves any other model."""
+    empty, ``model.default`` or its exact model id) and that names an alias without an endpoint: the alias's. ``""``
+    keeps ``model.provider``, which also serves any other model."""
     config = _rp().load_config() or {}
     provider, model = _endpointless_default(config) or ("", "")
-    if not model or _clean(target_model).lower() not in ("", configured_default(config).lower(), model.lower()):
+    asked = _clean(target_model)
+    if not model or (asked != model and asked.lower() not in ("", configured_default(config).lower())):
         return "", target_model
     return provider, model
 

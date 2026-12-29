@@ -115,6 +115,33 @@ def test_a_typed_alias_that_names_no_provider_stays_on_the_configured_one(monkey
     assert _route(start, monkeypatch) == CLAUDE
 
 
+@pytest.mark.parametrize("start", [_cli, _subagent, _cli_typed, _session_typed])
+@pytest.mark.parametrize("own", [{"key_env": "T6FDE_KEY"}, {"api_key": "${T6FDE_KEY}"}])
+@pytest.mark.parametrize("vendor_key", ["sk-deepseek", None])
+def test_an_aliass_own_key_goes_to_the_provider_it_names(monkeypatch, start, own, vendor_key):
+    if vendor_key is None:
+        monkeypatch.delenv("DEEPSEEK_API_KEY")
+    default = "openai/gpt-4o" if start in (_cli_typed, _session_typed) else "short"
+    _write({"default": default, "provider": "openrouter"},
+           {"short": {"model": "deepseek-chat", "provider": "deepseek", **own}})
+    assert _route(start, monkeypatch) == ("deepseek-chat", DEEPSEEK, "sk-own")
+
+
+@pytest.mark.parametrize("start", [_cli, _subagent, _cli_typed, _session_typed])
+def test_an_aliass_own_key_does_not_go_to_a_provider_it_does_not_name(monkeypatch, start):
+    default = "claude-opus-4" if start in (_cli_typed, _session_typed) else "short"
+    _write({"default": default, "provider": "anthropic"}, {"short": {"model": "claude-sonnet-4", "key_env": "T6FDE_KEY"}})
+    assert _route(start, monkeypatch) == CLAUDE
+
+
+def test_a_model_id_that_differs_in_case_is_another_model():
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    _write({"default": "short", "provider": "box"}, {"short": {"model": "Model-A", "provider": "boxb"}},
+           providers={**BOX, "boxb": {"base_url": ALIAS_URL, "api_key": "${T6FDE_KEY}"}})
+    urls = {asked: resolve_runtime_provider(target_model=asked)["base_url"] for asked in ("Model-A", "SHORT", "model-a")}
+    assert urls == {"Model-A": ALIAS_URL, "SHORT": ALIAS_URL, "model-a": OTHER_URL}
+
+
 def test_a_pick_of_an_alias_that_names_no_provider_stays_on_the_configured_one():
     from hermes_cli import model_switch as ms
     _write({"default": "claude-opus-4", "provider": "anthropic"}, {"short": {"model": "claude-sonnet-4"}})
