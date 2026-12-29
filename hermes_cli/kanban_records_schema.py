@@ -349,6 +349,23 @@ def migrate(conn: sqlite3.Connection) -> None:
         have = _columns(conn, table)
         if have and name not in have:
             add_column_if_missing(conn, table, name, ddl)
+    if "card_kind" in _columns(conn, "tasks"):
+        _install_card_kind(conn)
+
+
+def _install_card_kind(conn: sqlite3.Connection) -> None:
+    from hermes_cli.kanban_delegations_board import conn_is_delegations
+
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS trg_tasks_kind_fixed BEFORE UPDATE OF card_kind ON tasks
+                    WHEN OLD.card_kind IS NOT NULL AND NEW.card_kind IS NOT OLD.card_kind
+                    BEGIN SELECT RAISE(ABORT, 'immutable card_kind'); END""")
+    # The trigger travels with the file on rename. It also marks the backfill complete;
+    # both changes commit together in the additive migration's BEGIN IMMEDIATE.
+    if conn_is_delegations(conn) and not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='trg_tasks_unit_insert'").fetchone():
+        conn.execute("UPDATE tasks SET card_kind='delegation_unit' WHERE card_kind IS NULL")
+        conn.execute("""CREATE TRIGGER trg_tasks_unit_insert AFTER INSERT ON tasks WHEN NEW.card_kind IS NULL
+                        BEGIN UPDATE tasks SET card_kind='delegation_unit' WHERE id=NEW.id; END""")
 
 
 # The claim, on the open run and mirrored on its card (ontology D3-04).

@@ -1628,7 +1628,7 @@ def _record_run_start_head(task: Task, board: Optional[str]) -> None:
         return
     try:
         with _kb.connect_closing(board=board) as conn:
-            if _kdb.conn_is_delegations(conn):
+            if _kdb.work_policy(task).unit_runner:
                 return
             start = fn(conn, task.id, task.branch_name)
             if start is not None:
@@ -1768,7 +1768,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
     rows = conn.execute(
         "SELECT t.id, t.worker_pid, t.worker_started_at, "
         "       COALESCE(r.started_at, t.started_at) AS active_started_at, "
-        "       t.max_runtime_seconds, t.claim_lock, t.current_run_id "
+        "       t.max_runtime_seconds, t.claim_lock, t.current_run_id, t.card_kind "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
         "WHERE t.status = 'running' AND t.max_runtime_seconds IS NOT NULL "
@@ -1836,7 +1836,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
         # A handback already on the remote (t_e7537cb1): read outside the write txn (network).
         # Only an implementation run (source phase ready) on an ordinary board qualifies.
         handback = None
-        if (handback_fn is not None and not _kdb.conn_is_delegations(conn)
+        if (handback_fn is not None and _kdb.work_policy(row).retry
                 and _kb._retry_status_for_run(conn, tid) == "ready"):
             try:
                 handback = handback_fn(conn, tid, int(row["active_started_at"]))
@@ -1855,7 +1855,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                 "last_heartbeat_at = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
-                (_kdb.requeue_status(conn, retry_status), tid, pid, row["claim_lock"]),
+                (_kdb.work_policy(row).requeue_status(retry_status), tid, pid, row["claim_lock"]),
             )
             if cur.rowcount == 1:
                 payload = {
@@ -1881,7 +1881,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                 _kb._append_event(
                     conn, tid, "timed_out", payload, run_id=run_id,
                 )
-                if _kdb.conn_is_delegations(conn):
+                if not _kdb.work_policy(row).retry:
                     _kdb.park_event(conn, tid, outcome="timed_out",
                                     retry_status=retry_status, run_id=run_id)
                 timed_out.append(tid)
@@ -1930,7 +1930,7 @@ def detect_stale_running(
 
     rows = conn.execute(
         "SELECT t.id, t.worker_pid, t.worker_started_at, t.last_heartbeat_at, t.claim_lock, "
-        "       t.current_run_id, "
+        "       t.card_kind, t.current_run_id, "
         "       COALESCE(r.started_at, t.started_at) AS active_started_at "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
@@ -1986,7 +1986,7 @@ def detect_stale_running(
                 "last_heartbeat_at = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND claim_lock IS ? AND current_run_id IS ?",
-                (_kdb.requeue_status(conn, retry_status), tid, row["claim_lock"], row["current_run_id"]),
+                (_kdb.work_policy(row).requeue_status(retry_status), tid, row["claim_lock"], row["current_run_id"]),
             )
             if cur.rowcount != 1:
                 continue
@@ -2012,7 +2012,7 @@ def detect_stale_running(
                 metadata=payload,
             )
             _kb._append_event(conn, tid, "stale", payload, run_id=run_id)
-            if _kdb.conn_is_delegations(conn):
+            if not _kdb.work_policy(row).retry:
                 _kdb.park_event(conn, tid, outcome="stale", retry_status=retry_status, run_id=run_id)
             reclaimed.append(tid)
 
@@ -2046,7 +2046,7 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
     now = int(time.time())
     reconciled: list[str] = []
     rows = conn.execute(
-        "SELECT id, claim_lock, claim_expires, worker_pid, worker_started_at FROM tasks "
+        "SELECT id, card_kind, claim_lock, claim_expires, worker_pid, worker_started_at FROM tasks "
         "WHERE status = 'running' "
         "  AND (claim_lock IS NULL OR claim_expires IS NULL)"
     ).fetchall()
@@ -2096,7 +2096,7 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
                 "last_heartbeat_at = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND claim_lock IS ? AND claim_expires IS ?",
-                (_kdb.requeue_status(conn, "ready"), tid, row["claim_lock"], row["claim_expires"]),
+                (_kdb.work_policy(row).requeue_status("ready"), tid, row["claim_lock"], row["claim_expires"]),
             )
             if cur.rowcount != 1:
                 continue
@@ -2120,7 +2120,7 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
                 now,
             )
             _kb._append_event(conn, tid, "reconciled", payload, run_id=run_id)
-            if _kdb.conn_is_delegations(conn):
+            if not _kdb.work_policy(row).retry:
                 _kdb.park_event(conn, tid, outcome="reclaimed", retry_status="ready", run_id=run_id)
             reconciled.append(tid)
         _kb._log.info(
@@ -2588,7 +2588,7 @@ def detect_crashed_workers(
     exited_hook_payloads: list[dict] = []
     with _krec.journal_at_commit(conn), _kbc.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, claim_lock, started_at, assignee, current_run_id, "
+            "SELECT id, card_kind, worker_pid, claim_lock, started_at, assignee, current_run_id, "
             "       last_heartbeat_at "
             "FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
@@ -2965,7 +2965,7 @@ def detect_crashed_workers(
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
-                (_kdb.requeue_status(conn, retry_status), row["id"], pid, row["claim_lock"]),
+                (_kdb.work_policy(row).requeue_status(retry_status), row["id"], pid, row["claim_lock"]),
             )
             if cur.rowcount == 1:
                 # Rate-limited requeues are a clean release, not a crash —
@@ -2995,7 +2995,7 @@ def detect_crashed_workers(
                 _krw.died(conn, run_id, pid, liveness[row["id"]]["fingerprint_recorded"], kind, code,
                           protocol_violation=protocol_violation)
                 _kb._append_event(conn, row["id"], event_kind, event_payload, run_id=run_id)
-                if _kdb.conn_is_delegations(conn):
+                if not _kdb.work_policy(row).retry:
                     _kdb.park_event(conn, row["id"], outcome=_run_outcome,
                                     retry_status=retry_status, run_id=run_id)
                 exited_hook_payloads.append({
@@ -3359,7 +3359,7 @@ def _record_task_failure(
     blocked = False
     with _kbc.write_txn(conn):
         row = conn.execute(
-            "SELECT consecutive_failures, status, max_retries, current_run_id, "
+            "SELECT consecutive_failures, status, max_retries, current_run_id, card_kind, "
             "block_kind, block_recurrences "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
@@ -3533,7 +3533,7 @@ def _record_task_failure(
                     "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                     "consecutive_failures = ?, last_failure_error = ? "
                     "WHERE id = ? AND status = 'running'",
-                    (_kdb.requeue_status(conn, retry_status), failures, error[:500], task_id),
+                    (_kdb.work_policy(row).requeue_status(retry_status), failures, error[:500], task_id),
                 )
             else:
                 # Timeout/crash path: caller already restored the source phase.
@@ -3565,7 +3565,7 @@ def _record_task_failure(
                     },
                     run_id=run_id,
                 )
-            if release_claim and _kdb.conn_is_delegations(conn):
+            if release_claim and not _kdb.work_policy(row).retry:
                 _kdb.park_event(conn, task_id, outcome=outcome, retry_status=retry_status,
                                 run_id=run_id if end_run else None)
             # Timeout/crash path's caller already emitted its own event.
@@ -4055,14 +4055,8 @@ def count_running_tasks(conn: sqlite3.Connection) -> int:
     board. Fails open to 0 so a broken board doesn't brick dispatch on healthy ones.
     A terminal-pending review lease (no worker) holds no slot (t_26ebe71a).
     """
-    from hermes_cli.kanban_terminal_pending import NOT_EXTENDED_LEASE_SQL
-
     try:
-        return int(
-            conn.execute(
-                f"SELECT COUNT(*) FROM tasks WHERE status = 'running' AND {NOT_EXTENDED_LEASE_SQL}"
-            ).fetchone()[0]
-        )
+        return _kb._count_running_strict(conn)
     except Exception:
         return 0
 
@@ -4621,7 +4615,7 @@ def spawn_now(
 ) -> int:
     """Claim and launch ONE ``ready`` card now, outside a dispatcher tick (option C, K3).
 
-    For the ``delegations`` board only: a background unit starts at dispatch
+    For delegation units only: a background unit starts at dispatch
     time instead of waiting for a tick (ready -> claimed p50 83 s). Skips the
     planner, the load gate and the per-tick budget (the delegation cap is the
     limit, Ace 2026-10-21 Q2 = a), runs local with no placement, and still
@@ -4629,11 +4623,11 @@ def spawn_now(
     Returns the worker pid; raises :class:`SpawnNowError` when nothing runs
     (a spawn failure is booked on the card first, which K2 parks ``blocked``).
     """
-    if not _kdb.is_delegations_board(board):
-        raise ValueError(f"spawn_now serves the {_kdb.DELEGATIONS_BOARD!r} board only, not {board!r}")
-    # Every mutation goes through ``conn``: its file decides, not the argument (Prism 60090edde10b).
-    if not _kdb.conn_is_delegations(conn):
-        raise ValueError(f"spawn_now: conn is not open on the {_kdb.DELEGATIONS_BOARD!r} board")
+    # The tick lock and the mutation must address the same file (Prism 60090edde10b).
+    if not _kb._conn_is_board(conn, board):
+        raise ValueError(f"spawn_now: conn is not open on the {board!r} board")
+    if not _kdb.stored_policy(conn, task_id).unit_runner:
+        raise ValueError("spawn_now serves delegation units only")
     db_path = _kb.kanban_db_path(board=board)
     deadline = time.monotonic() + max(0.0, float(lock_wait_seconds))
     while True:
@@ -7533,6 +7527,7 @@ def _dispatch_once_locked(
         for prow in conn.execute(
             "SELECT assignee, COUNT(*) AS n FROM tasks "
             f"WHERE status = 'running' AND assignee IS NOT NULL AND {NOT_EXTENDED_LEASE_SQL} "
+            "AND card_kind IS NOT 'delegation_unit' "
             "GROUP BY assignee"
         ):
             _per_profile_running[prow["assignee"]] = int(prow["n"])
@@ -10245,9 +10240,7 @@ def _default_spawn(
     _retag_legacy_worker_sessions(env["HERMES_KANBAN_WORKSPACES_ROOT"])
     # No board slug env (S7): the worker derives its board from the DB pin.
     resolved_board = _kb._normalize_board_slug(board) or _kb.get_current_board()
-    # K1 (option C): a delegations-board card is a background delegate_task
-    # unit. Keyed on the slug constant, never board.json.
-    delegation_unit = _kdb.is_delegations_board(resolved_board)
+    delegation_unit = _kdb.work_policy(task).unit_runner
     if delegation_unit:
         # The runner and the gateway must agree on the kanban root (its lock
         # directory too), even when the runner's profile home sits outside it.

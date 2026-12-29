@@ -35,7 +35,8 @@ def test_rename_old_connection_and_backfill(home):
         legacy_insert(conn, "t_before")
         with kb.write_txn(conn):
             schema.migrate(conn)
-        kb.board_dir(BOARD).rename(kb.board_dir(BOARD).with_name("renamed"))
+    kb.board_dir(BOARD).rename(kb.board_dir(BOARD).with_name("renamed"))
+    with kb.connect_closing(board="renamed") as conn:
         legacy_insert(conn, "t_after")
         assert [r[0] for r in conn.execute("SELECT card_kind FROM tasks")] == ["delegation_unit"] * 2
 
