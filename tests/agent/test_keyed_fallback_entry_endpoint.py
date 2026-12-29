@@ -20,7 +20,6 @@ MOONSHOT_KEY, KIMI_CODE_KEY = "sk-made-up-moonshot-0001", "sk-kimi-made-up-code-
 MOONSHOT, MOONSHOT_CN = "https://api.moonshot.ai/v1", "https://api.moonshot.cn/v1"
 KIMI_CODE = "https://api.kimi.com/coding"
 ZAI_STORED_URL, ZAI_BACKUP_URL = "https://open.bigmodel.cn/api/paas/v4", "https://api.z.ai/api/coding/paas/v4"
-ZAI_DEFAULT = "https://api.z.ai/api/paas/v4"
 MAIN_RELAY = "https://main-relay.example"
 POOL_PROXY = "https://pool-proxy.example/v1"
 ANTHROPIC_PROXY = "https://pool-proxy.example/anthropic"
@@ -211,20 +210,15 @@ def _agent_init_walk(entry):
     agent.run_conversation("hello", conversation_history=[], task_id="t")
 
 
-def _gateway_runtime(entry):
-    import gateway.run
-    gateway.run._hermes_home = get_hermes_home()  # bound at import, so to another test's home
-    from gateway.run import _resolve_runtime_agent_kwargs
-    _configure(model={"provider": "minimax", "default": "primary-model"}, fallback_providers=[entry])
-    kwargs = _resolve_runtime_agent_kwargs()
-    assert kwargs.get("_fallback_notice"), kwargs
-    PAIR.update(url=kwargs["base_url"], key=kwargs["api_key"])
-    return kwargs
-
-
 def _resolution_time_walk(entry):
     """The gateway's pre-agent walk, then a turn; CLI, TUI, cron and ``hermes fallback check`` share its kwargs."""
-    kwargs = _gateway_runtime(entry)
+    import gateway.run
+    _configure(model={"provider": "minimax", "default": "primary-model"}, fallback_providers=[entry])
+    with pytest.MonkeyPatch.context() as patch:  # bound at import, so to another test's home
+        patch.setattr(gateway.run, "_hermes_home", get_hermes_home())
+        kwargs = gateway.run._resolve_runtime_agent_kwargs()
+    assert kwargs.get("_fallback_notice"), kwargs
+    PAIR.update(url=kwargs["base_url"], key=kwargs["api_key"])
     agent = _agent(**{k: kwargs[k] for k in ("provider", "requested_provider", "model", "base_url", "api_key",
                                              "api_mode", "credential_pool")})
     agent.run_conversation("hello", conversation_history=[], task_id="t")
@@ -262,12 +256,23 @@ def _task_curator(entry):
     from agent.curator import _resolve_review_provider
     _configure(auxiliary={"curator": entry})
     runtime = _resolve_review_provider()[0]
-    PAIR.update(url=runtime["base_url"], key=runtime["api_key"])
+    PAIR.update(url=runtime.get("base_url"), key=runtime.get("api_key"))  # neither when the block was skipped
 
 
 TASK_PATHS = [_task_primary, _task_primary_async, _task_vision, _task_background_review, _task_curator]
 PATHS = [_error_ladder, _error_ladder_async, _primary_without_a_client, _top_level_chain_aux, _goal_judge_rung,
          _summary_hop, _main_turn_failover, _agent_init_walk, _resolution_time_walk]
+
+
+# How a path ends when its only entry is skipped: the primary's own failure. A path not listed returns normally.
+PRIMARY_DOWN = "InternalServerError: Error code: 503"
+NO_PRIMARY_KEY = "Provider 'minimax' is set in config.yaml but no API key was found"
+ENDS_WHEN_SKIPPED = {
+    _error_ladder: PRIMARY_DOWN, _error_ladder_async: PRIMARY_DOWN, _top_level_chain_aux: PRIMARY_DOWN,
+    _primary_without_a_client: f"AuxiliaryClientUnavailable: {NO_PRIMARY_KEY}",
+    _agent_init_walk: f"ProviderNotConfiguredError: {NO_PRIMARY_KEY}",
+    _resolution_time_walk: "RuntimeError: No usable credentials found for provider 'minimax'",
+}
 
 
 # Rows still wrong. Strict: a fix has to delete its line here.
@@ -296,7 +301,7 @@ ROWS = [_row(path, case) for case in CASES for path in PATHS + TASK_PATHS
 
 
 @pytest.mark.parametrize("path, case", ROWS)
-def test_an_entrys_key_only_reaches_its_own_endpoint(wire, monkeypatch, path, case):
+def test_an_entrys_key_only_reaches_its_own_endpoint(wire, monkeypatch, caplog, path, case):
     entry, env, auth, own, *model = CASES[case]
     if model:  # the resolution-time walk starts when the primary has no credential
         CONFIG_OVERRIDE["model"] = {k: v for k, v in model[0].items()
@@ -306,20 +311,28 @@ def test_an_entrys_key_only_reaches_its_own_endpoint(wire, monkeypatch, path, ca
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     (get_hermes_home() / "auth.json").write_text(json.dumps({"version": 1, **auth}), encoding="utf-8")
+    skipped_end = ENDS_WHEN_SKIPPED.get(path, "") if own is None else ""
     error = ""
     try:
         path(dict(entry))
     except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"[:160]
+        error = f"{type(exc).__name__}: {exc}"
+        refused = getattr(exc, "status_code", None) in (401, 503)  # the recorder's answer: judged on the requests
+        if not refused and not (skipped_end and error.startswith(skipped_end)):
+            raise
     key = entry["api_key"]
     requests = [url for url, sent_key, probe in wire if sent_key == key and not probe]
     if PAIR and PAIR["key"] == key:  # judged on the resolved pair: the first turn may swap the key (see below)
         requests = [PAIR["url"] + "/"]
     if own is None:
         assert requests == []
+        assert any("(zai/glm-5) skipped" in r.getMessage() and "add base_url" in r.getMessage()
+                   for r in caplog.records if r.levelname == "WARNING"), (error, wire)
+        assert error.startswith(skipped_end) and bool(error) == bool(skipped_end), error
         return
     assert requests, (error, wire)
     assert [url for url in requests if not url.startswith(own + "/")] == []
+    assert not error
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=STORED_KEY_ON_FIRST_TURN)
