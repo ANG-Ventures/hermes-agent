@@ -183,6 +183,11 @@ def resolve(args: argparse.Namespace) -> Optional[str]:
         return None
     if verb == "notify-repair" and getattr(args, "all_boards", False):
         return None
+    if verb == "records" and board is None and getattr(args, "records_all_boards", False):
+        from hermes_cli import kanban_db as kb
+
+        if not kb.pinned_board():
+            return None
     if verb == "boards" and board is None:
         # `boards list|show` with no --board report the pin's board, else no board (they
         # enumerate); never a bare-verb refusal (Prism 7b28513d644d).

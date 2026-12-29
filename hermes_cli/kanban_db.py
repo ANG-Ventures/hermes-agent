@@ -10222,22 +10222,31 @@ def _latest_block_source(conn: sqlite3.Connection, task_id: str) -> Optional[str
     return "explicit"
 
 
+# A connection keeps its answer this long. No dispatcher tick is shorter (kanban.dispatch_interval_seconds, floor 1 s),
+# so a connection that never ticks (linear-watch holds one for days) follows a flipped switch within a tick too.
+_LANDING_AGE_S = 1.0
+
+
 def _landing_on(conn, *, refresh=False) -> bool:
     # Read batches start at connection open or recompute_ready. A write_txn
     # has its own clock: never reuse a pre-lock decision for the locked recheck.
-    batch = getattr(conn, "txn_clock", None) if conn is not None and conn.in_transaction else conn
-    cached = getattr(batch, "_landing_on", None)
-    if not refresh and cached is not None:
-        return cached
+    in_txn = conn is not None and conn.in_transaction
+    batch = getattr(conn, "txn_clock", None) if in_txn else conn
+    enabled, read_at = getattr(batch, "_landing_on", (False, None))
+    now = time.monotonic()
+    # One transaction keeps one answer, however long it runs.
+    if not refresh and read_at is not None and (in_txn or now - read_at < _LANDING_AGE_S):
+        return enabled
     enabled = record_switch.mode("landing") == "on"
     if hasattr(batch, "__dict__"):
-        batch._landing_on = enabled
+        setattr(batch, "_landing_on", (enabled, now))
     return enabled
 
 
-def unreleased_sql(conn=None) -> str:
-    """Additional gate predicate for task_links AS l. Keep raw links for provenance and placement."""
-    if not _landing_on(conn):
+def unreleased_sql(conn=None, *, home: Optional[Path] = None) -> str:
+    """Additional gate predicate for task_links AS l. Keep raw links for provenance and placement.
+    ``home``: the root that owns ``conn``'s board, when it is not this process's own."""
+    if not (_landing_on(conn) if home is None else record_switch.mode("landing", home=home) == "on"):
         return ""
     return (" AND (l.kind IS NOT 'after-merge' OR NOT EXISTS (SELECT 1 FROM task_link_releases r "
             "WHERE r.parent_id=l.parent_id AND r.child_id=l.child_id AND r.released_why NOT LIKE 'shadow:%'))")
@@ -10250,9 +10259,9 @@ def gating_parents(conn, child_id):
 
 
 def _forget_release(conn, parent_id, child_id):
-    # A replacement link is a fresh prerequisite, even between the same cards.
-    _krec.write(conn, "landing", lambda: conn.execute(
-        "DELETE FROM task_link_releases WHERE parent_id=? AND child_id=?", (parent_id, child_id)))
+    # A replacement link is a fresh prerequisite, even between the same cards. In every mode, and in the caller's
+    # transaction: a row left by a relink under "off" would satisfy the new edge once the switch is back at "on".
+    conn.execute("DELETE FROM task_link_releases WHERE parent_id=? AND child_id=?", (parent_id, child_id))
 
 
 def _had_after_merge_release(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -13598,8 +13607,7 @@ def complete_task(
         # Permanent pointer on the tasks row; the run/comment rows it reads are pruned later.
         from hermes_cli import kanban_artifact_pointer as _kap
         _kap.stamp(conn, task_id)
-        close = metadata.get("close_kind", "completed") if isinstance(metadata, dict) else "completed"
-        _landing.record_close(conn, task_id, run_outcome if run_outcome != "completed" else close or "completed")
+        _landing.record_close(conn, task_id, _landing.completion_kind(run_outcome, metadata))
         _append_event(conn, task_id, "completed", completed_payload, run_id=run_id)
         approved = (prior_status == "review" or review_claimed) and not superseded_by and not external
         _krv.record_end(conn, task_id, _krv.APPROVED if approved else _krv.WITHDRAWN, "completed")
@@ -18278,22 +18286,6 @@ def _refuse_if_waiting(conn: sqlite3.Connection, task_id: str) -> None:
         f"Use {hint} to make them wait on that card instead, or --release-children to let them go")
 
 
-def _historical_close(conn, task_id):
-    # Only the latest completion counts, not an earlier cycle before a reopen.
-    event = conn.execute(
-        "SELECT kind,payload FROM task_events WHERE task_id=? AND kind IN "
-        "('completed','triage_resolved','reopened','descendant_invalidated') ORDER BY id DESC LIMIT 1",
-        (task_id,)).fetchone()
-    if event:
-        payload = _json_dict(event["payload"]) if event["kind"] == "completed" else {}
-        if payload.get("superseded_by"):
-            return "superseded"
-        return "external" if payload.get("external") else "completed"
-    run = conn.execute("SELECT outcome FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
-                       (task_id,)).fetchone()
-    return run[0] if run and run[0] in ("superseded", "external") else "completed"
-
-
 @_home_session_guarded("archive")
 def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
                  release_children: bool = False, reparent: Optional[str] = None) -> bool:
@@ -18352,8 +18344,8 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
         from hermes_cli import kanban_artifact_pointer as _kap
         _kap.stamp(conn, task_id)   # t_328f78fc: survives retention of the rows it reads
         if record_switch.mode("landing") != "off":
-            kind = _historical_close(conn, task_id) if prior["status"] == "done" else "abandoned"
-            _landing.record_close(conn, task_id, kind, archive=True)
+            done = prior["status"] == "done"
+            _landing.record_close(conn, task_id, _krec.historical_close(conn, task_id) if done else "abandoned", keep=done)
         _append_event(conn, task_id, "archived", None, run_id=run_id)
         _krv.record_end(conn, task_id, _krv.WITHDRAWN, "archived")
     # Stop the worker before its workspace is reaped below. Same identity-checked
