@@ -5262,13 +5262,13 @@ def _placement_inputs(conn, rows):
 
 
 def _placement_diff(conn, tid, body, rows):
-    if body == rows:  # no event lookup on agreement
-        return
-    pair = json.dumps([body, rows], separators=(",", ":"))
-    with _kb.write_txn(conn):
-        if not conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind='placement_diff' "
-                            "AND json_extract(payload,'$.pair')=? LIMIT 1", (tid, pair)).fetchone():
-            _kb._append_event(conn, tid, "placement_diff", {"pair": pair})
+    if body != rows:  # no event lookup on agreement; asked every tick, so the write lock is taken only to write
+        pair = json.dumps([body, rows], separators=(",", ":"))
+        told, today = conn.execute("SELECT MAX(json_extract(payload,'$.pair')=?), SUM(created_at>?) FROM task_events WHERE "
+                                   "task_id=? AND kind='placement_diff'", (pair, int(time.time()) - 86400, tid)).fetchone()
+        if not told and (today or 0) < _attrs.PLACEMENT_DIFFS_PER_DAY:
+            with _kb.write_txn(conn):
+                _kb._append_event(conn, tid, "placement_diff", {"pair": pair})
             _kb._log.warning("kanban placement_diff %s %s", tid, pair)
 
 
