@@ -1226,7 +1226,8 @@ def test_one_connection_names_the_commit(monkeypatch, tmp_path):
 # t_2bdd2c0b: a native lane books its pool host; t_4b155d60: ``host_loop``; t_d246b8cf: kanban_worker_loadout):
 #   git show <main>:hermes_cli/kanban_db_dispatch.py, ast.get_source_segment of _default_spawn, sha256.
 # It makes "main's function" below provably main's and not a copy. A deliberate change of the spawn path re-pins it.
-MAIN_SPAWN_SHA256 = "80ebfc5af4daf7ff511455344ead6356caa10e0ae5b67a0da677c685a6d13b77"
+# t_142eefbf: select the delegation runner by card kind rather than board slug.
+MAIN_SPAWN_SHA256 = "f93c2bc3dd27dcd41577b74cff8816e066b62564bede242ae677cdf0ab110751"
 
 
 def _mains_default_spawn():
