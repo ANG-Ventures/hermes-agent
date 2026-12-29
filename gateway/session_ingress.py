@@ -139,6 +139,7 @@ def owe_reply(authority, event):
     released = event._gateway_marker_released = asyncio.Event()  # set by the adapter's ``_release_turn_marker``
     sender.add_done_callback(lambda _task: released.set())
     _registry(authority, 'replies_owed').setdefault(route, []).append((released, sender, event.source))
+    return released
 
 
 async def previous_reply_out(authority, ref, live):
@@ -158,7 +159,7 @@ def cancel_owed_reply(authority, route):
     """/stop and /new: the reply still being sent to *route* is not sent any more. The chat's next turn
     waits for the sender to end, not for the command."""
     for released, sender, source in _registry(authority, 'replies_owed').get(route, ()):
-        if not released.is_set():
+        if not (released.is_set() or sender.cancelling()):  # a second cancel would cut its cleanup short
             expected = getattr(authority.runner._adapter_for_source(source), '_expected_cancelled_tasks', set())
             expected.add(sender)  # reported as cancelled, not failed
             sender.add_done_callback(expected.discard)

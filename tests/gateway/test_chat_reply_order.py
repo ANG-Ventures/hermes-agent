@@ -285,16 +285,32 @@ async def test_no_turn_starts_behind_a_held_reply_when_the_gateway_drains(monkey
     [live] = chat.authority.sessions.values()
     owner = chat.authority if flag == 'retiring' else chat.runner
     monkeypatch.setattr(owner, flag, True, raising=False)
-    if flag != '_external_drain_active':  # that one ends no wait
+    if flag == 'retiring':  # an unserve joins this work, so a hung send must not hold it
         await async_wait_until(lambda: live.task.done(), what='the drain to exit without a claim')
     assert _statuses(chat.authority) == {'one': 'terminal', 'two': 'queued'}
     monkeypatch.setattr(owner, flag, False, raising=False)
-    # A restart that reopens: the next message starts another drain, which waits for the same reply.
+    # Reopened: the next message starts another drain, or finds this one; both wait for the same reply.
     await chat.say('three')
     await _another_chat_is_answered(chat)
     assert chat.ran == ['one', 'elsewhere']
     chat.adapter.release('reply to one')
     await _answered(chat, 'one', 'two', 'three')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held', ['one', 'two'], ids=['first', 'follow-up'])
+async def test_a_restart_waits_for_the_send_and_a_cancelled_one_strands_nothing(monkeypatch, durable_chat_queue, held):
+    from gateway.restart_when_idle import _reopen_after_restart
+    from gateway.run_runtime import managed_turn_count
+    chat = await _chat(monkeypatch)
+    await _sending(chat, held, ('one', 'two', 'three'))
+    await _another_chat_is_answered(chat)
+    await async_wait_until(lambda: managed_turn_count(chat.runner) <= 1, what='the second chat to settle')
+    chat.runner._draining = True
+    assert managed_turn_count(chat.runner) == 1, 'the shutdown would cut the send off as if nothing ran'
+    _reopen_after_restart(chat.runner, 'test')
+    chat.adapter.release('reply to ' + held)
+    await _answered(chat, 'one', 'two', 'three')  # with no further message to wake the queue
 
 
 @pytest.mark.asyncio

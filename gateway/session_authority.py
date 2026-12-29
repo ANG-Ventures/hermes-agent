@@ -1931,16 +1931,21 @@ class SessionAuthority:
         """Hand the settled reply to its waiter. The adapter sending it adopted the turn's crash marker and
         releases it once the reply is ledgered; a follower claimed before that replaces the one-slot marker,
         so a kill in between would lose the persisted reply, and one claimed before the send ends can be
-        answered first: the drain claims nothing more of this chat until the reply is out."""
+        answered first: the drain waits here for the reply to be out. This runs in the tracked settlement, so
+        a shutdown that begins meanwhile counts the send as work (its drain budget bounds it)."""
         from gateway.session_ingress import owe_reply
         adopter = getattr(self, 'marker_adopters', {}).get(admission_id)
         waiter = self.waiters.pop(admission_id, None)
         if waiter is None or waiter.done():
             return
+        draining = self.runner._draining
         waiter.set_result(response)
         # An input merged into another's turn has neither: nothing is sent for it.
         if adopter is not None and (response or getattr(adopter, '_gateway_active_turn_token', None)):
-            owe_reply(self, adopter)
+            released = owe_reply(self, adopter)
+            while not (draining or self.retiring or released.is_set()):
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(released.wait(), 1.0)
 
 
 async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, register=True):
