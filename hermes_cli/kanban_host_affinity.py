@@ -289,6 +289,49 @@ def studio_affinity_unplanned(rows, default_assignee: Optional[str], result) -> 
                 "host": _kwp.STUDIO_HOST, "rule": hit[0], "matched_by": hit[1]}
 
 
+def unplanned_pin(row, fleet: list, unknown: dict):
+    """The wait a ``host:`` pin gives one row on a tick with no pool plan, or None. ``fleet`` caches the host
+    registry between rows (read at the first pinned one); ``unknown`` takes the pins no host answers to."""
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli import kanban_worker_pool as _kwp
+    if _kwp.card_pin(row["body"]) is None:
+        return None
+    if not fleet:
+        fleet += (_kwp.known_host_ids(_kb.kanban_home() / "fleet"), _kwp.pin_aliases(_kb.kanban_home() / "fleet"))
+    _known, _aliases = fleet
+    _pin, _ignored = _kwp.resolve_pin(row["body"], _known, _aliases)
+    if _ignored is not None:
+        _kwp.note_ignored_pin(row["id"], _ignored)
+        req = getattr(row, "requirements", None)  # the dispatcher's row view (records.placement)
+        explicit = req is not None and not req.host_from_body
+        if _pin is None and (_known or explicit):
+            # No plan this tick, but a pool is configured: an unknown
+            # pin is refused, never run locally (t_229d6bca).
+            from hermes_cli import kanban_placement_reasons as _pr_np
+            unknown[row["id"]] = _ignored
+            return ("wait", _pr_np.pin_unknown_host(_ignored))
+    # Not ``elif``: a prose ``Host:`` line above a real pin returns
+    # BOTH, and the pin must still wait (Prism 56085b64).
+    if _pin is not None and _pin not in (_kwp.PIN_ANY, _kwp.PIN_STUDIO):
+        return ("wait", "pool_unavailable")
+    return None
+
+
+def log_unplanned_pins(row_route) -> None:
+    """Say how many pinned cards wait for a pool plan this tick."""
+    from hermes_cli import kanban_db as _kb
+    waiting = sum(1 for v in row_route.values() if v == ("wait", "pool_unavailable"))
+    if waiting:
+        # No plan this tick: the gateway tick and the one-shot CLI both
+        # plan the pool, so this is a disabled/refused/empty pool,
+        # proc_paused, or the standalone daemon (which never places).
+        _kb._log.info(
+            "kanban dispatch: %d remote-pinned card(s) wait pool_unavailable: no pool "
+            "plan this tick (pool disabled/refused/no hosts, proc_paused, or a "
+            "standalone daemon, which never places remotely)", waiting,
+        )
+
+
 def _last_payloads(conn, task_ids, kind: str) -> Dict[str, dict]:
     """``{task_id: latest payload}`` of ``kind`` for the given cards, one query."""
     from hermes_cli import kanban_placement_reasons as _pr

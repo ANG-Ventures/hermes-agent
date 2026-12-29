@@ -8,13 +8,14 @@ shell cannot assign are left out instead of failing the whole script.
 
 from __future__ import annotations
 
+import shlex
 import shutil
 import subprocess
 
 import pytest
 
 from pm.environments import shell_exports
-from tests.pm.activation_support import bash
+from tests.pm.activation_support import bash, bash_env, isolated_checkout, posix, spawnable_python
 
 NASTY = {
     "PLAIN": "value",
@@ -74,3 +75,30 @@ def test_names_no_shell_can_assign_are_left_out(dialect):
     script = shell_exports({"ProgramFiles(ARM)": "x", "1BAD": "x", "GOOD": "y"}, dialect)
     assert "GOOD" in script
     assert "ProgramFiles" not in script and "1BAD" not in script
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("dialect", ["sh", "fish"])
+def test_the_named_checkout_composes_its_own_environment_from_inside_another(tmp_path, dialect):
+    """``python -m`` puts the current folder before PYTHONPATH, so checkout B's ``pm`` answered for A."""
+    checkouts = {}
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+        root = checkouts[name] = isolated_checkout(tmp_path / name)
+        python = root / ".venv" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        python.write_text(f"#!/bin/sh\nexec {shlex.quote(str(spawnable_python()))} \"$@\"\n", encoding="utf-8")
+        python.chmod(0o755)
+
+    def compose(cwd):
+        run = subprocess.run(
+            [bash(), "-c", '. "$1/scripts/_activation.sh"; hermes_compose_env "$1" "$2"', "_",
+             posix(checkouts["a"]), dialect],
+            cwd=cwd, env={**bash_env(tmp_path / "store"), "PWD": str(tmp_path)}, capture_output=True, text=True,
+            timeout=60, check=False)
+        assert run.returncode == 0, run.stderr
+        return [line for line in run.stdout.splitlines() if " PYTHONPATH" in line or "__HERMES_ACTIVATED" in line]
+
+    inside = compose(checkouts["b"])
+    assert inside == compose(tmp_path)
+    assert str(checkouts["a"]) in "\n".join(inside)

@@ -34,6 +34,9 @@ foreach ($candidate in @("$repo\.venv\Scripts\python.exe", "$repo\venv\Scripts\p
 if (-not $py) {
     $roots = @($env:HERMES_RUNTIME_DIR, "$repo\..\tools")
     $homeRoot = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { "$env:LOCALAPPDATA\hermes" }
+    # A profile home (<root>\profiles\<name>) uses its root's store.
+    $profilesDir = Split-Path -Parent $homeRoot
+    if ($profilesDir -and (Split-Path -Leaf $profilesDir) -eq 'profiles') { $roots += (Join-Path (Split-Path -Parent $profilesDir) 'tools') }
     $roots += (Join-Path $homeRoot 'tools')
     foreach ($root in $roots) {
         if (-not $root) { continue }
@@ -50,7 +53,8 @@ $priorHome = $env:PYTHONHOME
 try {
     $env:PYTHONPATH = $repo
     Remove-Item env:PYTHONHOME -ErrorAction SilentlyContinue
-    $json = (& $py -m pm.environments) -join "`n"
+    # -P: without it `-m` imports the current folder's pm, another checkout's, before $repo's.
+    $json = (& $py -P -m pm.environments) -join "`n"
     if ($LASTEXITCODE -ne 0) { throw 'activate: could not read the installed environment' }
     $composed = $json | ConvertFrom-Json
 } finally {
