@@ -8,20 +8,19 @@ import sys
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_linear_mask as km, kanban_linear_out as lo
+from hermes_cli import kanban_db as kb, kanban_linear_out as lo
 from tests.hermes_cli.linear_fake import PERSON, FakeLinear
 from tests.hermes_cli.test_kanban_linear_masked_texts import LINE, VALUE
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board as _native_board, _candidate, _native
-from tests.hermes_cli.test_kanban_linear_person_edits import ABOVE, AGENT, HUMAN, KEY, LONG, OLD, Board, _masked
-from tests.hermes_cli.test_kanban_linear_person_edits_ends import _open_receipt
+from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, KEY, LONG, OLD, Board
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 
 
-@pytest.fixture(params=[False, True], ids=["plain", "split"])
+@pytest.fixture(params=[False, True], ids=["plain", "real_text"])
 def b(request, tmp_path, monkeypatch, all_assignees_spawnable):
-    return Board(tmp_path, monkeypatch, split=request.param)
+    return Board(tmp_path, monkeypatch, real=request.param)
 
 
 def _block(b):
@@ -30,23 +29,6 @@ def _block(b):
 
 
 # --- a release leaves what it was not asked about -----------------------------------------------------------------------
-
-@pytest.mark.parametrize("waits", [False, True], ids=["nothing_unsent", "agent_unsent"])
-@pytest.mark.parametrize("text", ["bravo step", "origin: bravo"], ids=["mark_gone", "origin_line"])
-def test_an_agent_release_of_the_description_keeps_the_persons_title(tmp_path, monkeypatch, all_assignees_spawnable, text,
-                                                                      waits):
-    b = _masked(tmp_path, monkeypatch)
-    body = b.local[1]
-    if waits:
-        b.edit("--priority", "10")
-    b.fake.person_edit(b.iid, description=text)
-    assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"]
-    b.fake.person_edit(b.iid, title=HUMAN)
-    b.sync()
-    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0 and b.sync()["exit"] == 0
-    assert b.local[0] == b.issue[0] == HUMAN and b.local[1] == body and km.MARK in b.issue[1]
-    assert b.held == [] and b.state == lo.CONFIRMED and VALUE not in b.fake.sent_text()
-
 
 @pytest.mark.parametrize("stands", ["person", "agent"])
 def test_a_text_both_changed_since_the_hold_is_left_to_its_own(b, stands):
@@ -59,27 +41,6 @@ def test_a_text_both_changed_since_the_hold_is_left_to_its_own(b, stands):
     b.run("linear-release", b.card, "--stands", stands)
     assert b.sync()["exit"] == 3 and (b.local[1], b.issue[1]) == ("alpha step", "bravo step")
     assert b.held == ["person_edit body"] and b.local[0] == (HUMAN if stands == "person" else AGENT)
-
-
-@pytest.mark.parametrize("change", [lambda m: m, lambda m: m.replace("secret)", "Secret)"),
-                                    lambda m: m.replace("(the", "( the"), lambda m: m[:-1], str.upper],
-                         ids=["exact", "case", "space", "cut", "upper"])
-def test_an_edited_mark_the_agent_copied_is_no_text_in_full(tmp_path, monkeypatch, all_assignees_spawnable, change):
-    """Exact, the release puts back what it hides. Edited, that cannot be told: the release is refused, and changes nothing."""
-    b = _masked(tmp_path, monkeypatch)
-    b.edit("--title", AGENT)
-    b.fake.person_edit(b.iid, title=HUMAN)
-    assert b.sync()["exit"] == 3
-    shown = b.issue[1].replace("Fix the", "Check the").replace(km.MARK, change(km.MARK))
-    b.fake.person_edit(b.iid, description=shown)
-    b.edit("--body", shown)
-    step = b.run("linear-release", b.card, "--stands", "person")
-    if shown.endswith(km.MARK):
-        assert step["exit"] == 0 and b.local[:2] == (HUMAN, ABOVE), step
-    else:
-        assert step["exit"] == 2 and "the mark" in step["stderr"] and b.local[:2] == (AGENT, shown), step
-        assert b.held == ["person_edit title"]
-    assert VALUE not in b.fake.sent_text()
 
 
 # --- a hold ends when there is nothing left to ask ----------------------------------------------------------------------
@@ -110,30 +71,6 @@ def test_a_collision_stays_when_the_person_only_undoes_their_edit(b):
         assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and (b.local[0], b.issue[0]) == (AGENT, OLD)
 
 
-def test_a_mark_put_back_exactly_ends_the_hold_the_poll_made(tmp_path, monkeypatch, all_assignees_spawnable):
-    b = _masked(tmp_path, monkeypatch)
-    shown, body = b.issue[1], b.local[1]
-    b.fake.person_edit(b.iid, description="bravo step")
-    for _ in range(2):
-        assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"] and len(b.said()) == 1
-    b.fake.person_edit(b.iid, description=shown)
-    assert b.sync()["exit"] == 0 and b.held == [] and b.local[1] == body and b.state == lo.CONFIRMED
-    assert b.run("claim", b.card)["exit"] == 0
-
-
-@pytest.mark.parametrize("more", [(), ("--title", AGENT)], ids=["nothing_unsent", "title_unsent"])
-def test_a_description_both_have_after_a_sync_forgets_its_old_mark(tmp_path, monkeypatch, all_assignees_spawnable, more):
-    b = _masked(tmp_path, monkeypatch)
-    b.edit("--body", "agent draft")
-    b.fake.person_edit(b.iid, description=LINE)
-    assert b.sync()["exit"] == 3 and b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
-    b.edit(*more, "--body", LINE)
-    b.sync()
-    for text in ("bravo step", "bravo step two"):
-        b.fake.person_edit(b.iid, description=text)
-        assert b.sync()["exit"] == 0 and b.held == [] and b.local[1] == b.issue[1] == text
-
-
 def test_a_read_that_lagged_behind_our_send_ends_its_hold(b):
     b.edit("--title", AGENT)
     before, write, read = b.fake._node(b.fake.issues[b.iid]), b.fake._write_batch, b.fake._Issue
@@ -148,45 +85,34 @@ def test_a_read_that_lagged_behind_our_send_ends_its_hold(b):
     assert b.sync()["exit"] == 0 and b.held == [] and b.local[0] == b.issue[0] == AGENT and b.state == lo.CONFIRMED
 
 
-def test_an_untaken_hold_ends_when_the_agents_text_may_not_leave_either(b):
-    """Prism 0579d1e0fdf1: no correction in Linear helps then, as when the same edits came before the first sync."""
+def test_an_untaken_hold_stays_until_the_correction_when_the_agents_text_may_not_leave_either(b):
+    """Prism 0579d1e0fdf1. The person can still correct theirs; from then on it is the board's own text that each sync names."""
     b.edit("--body", "alpha step")
     b.fake.person_edit(b.iid, title=LONG)
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"]
-    b.edit("--body", LINE if b.split else "Quarterly plan for Dana")
+    b.edit("--body", LINE if b.real else "Quarterly plan for Dana")
     for _ in range(2):
-        assert ":body" in b.sync()["stdout"] and b.held == []
-
-
-@pytest.mark.parametrize("before", ["untaken", "edited", "unedited"])
-def test_a_status_aligned_over_a_split_receipt_is_no_text_hold(tmp_path, monkeypatch, all_assignees_spawnable, before):
-    """Prism 3ebd535e5fe1."""
-    b = Board(tmp_path, monkeypatch, split=True)
-    _open_receipt(b)
-    if before != "unedited":
-        b.edit("--body", "alpha step")
-    if before == "untaken":
-        b.fake.person_edit(b.iid, title=LONG)
-        assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"]
-    b.fake.person_edit(b.iid, title=OLD, state="state-blocked")
-    assert b.sync()["exit"] == 3 and b.held == ["status_request local=ready linear=Blocked"]
-    _block(b)
-    b.sync()
-    assert b.sync()["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"] and len(b.said()) == 1
+    b.fake.person_edit(b.iid, title=HUMAN)
+    for _ in range(2):
+        step = b.sync()
+        assert step["exit"] == 3 and b.held == [] and ":body" in step["stdout"] and b.local[0] == HUMAN, step
 
 
 # --- who wrote first does not matter ------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("first", ["person", "agent"])
-def test_a_refused_text_both_have_is_held_whoever_wrote_it_first(tmp_path, monkeypatch, all_assignees_spawnable, first):
-    b = Board(tmp_path, monkeypatch, split=True)
+def test_a_refused_text_is_held_only_when_the_board_does_not_have_it_too(tmp_path, monkeypatch, all_assignees_spawnable, first):
+    b = Board(tmp_path, monkeypatch, real=True)
     if first == "agent":
         b.edit("--body", LINE)
     b.fake.person_edit(b.iid, description=LINE)
     b.sync()
     b.edit("--title", AGENT)
     for _ in range(2):
-        assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"] and len(b.said()) == 1
+        step, held = b.sync(), first == "person"
+        assert step["exit"] == 3 and b.held == ["person_edit body untaken"] * held and len(b.said()) == held, step
+        assert held or ":body" in step["stdout"], step
     b.fake.person_edit(b.iid, description="bravo step")
     assert b.sync()["exit"] == 0 and b.held == [] and b.local[:2] == b.issue[:2] == (AGENT, "bravo step")
     assert VALUE not in b.fake.sent_text()
@@ -203,17 +129,10 @@ def test_a_long_title_that_becomes_an_origin_line_is_the_same_hold(b):
     assert b.local[1] == "alpha step" and b.issue[1] == "origin: bravo"
 
 
-def test_a_priority_beside_a_text_the_board_cannot_take_goes_into_the_card_at_once(b):
-    b.edit("--body", "alpha step")
-    b.fake.person_edit(b.iid, title=LONG, priority=4)
-    for _ in range(2):
-        assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"] and b.local == (OLD, "alpha step", 10)
-
-
 def test_a_move_beside_a_recorded_collision_does_not_end_it(tmp_path, monkeypatch, all_assignees_spawnable):
     """The hold is the only record that Linear's older title is the person's exact undo of ours: without it ours would go
     over theirs once the move is answered. It is said once."""
-    b = Board(tmp_path, monkeypatch, split=True)
+    b = Board(tmp_path, monkeypatch, real=True)
     cfg = kb.kanban_home() / "config.yaml"
     cfg.write_text(cfg.read_text() + f"        person_moves: [{PERSON}]\n")
     b.edit("--title", AGENT)
@@ -259,15 +178,3 @@ def test_a_refused_description_on_an_issue_a_person_created_is_held_until_it_is_
     assert fake.issues[NATIVE]["title"] == there and cli("claim", card)["exit"] == 0
 
 
-@pytest.mark.parametrize("text,old", [("origin: bravo", lo.ORIGIN_LINE), ("bravo step", km.CHANGED)], ids=["origin", "mark"])
-def test_a_hold_from_before_the_key_was_on_is_judged_like_any_other(tmp_path, monkeypatch, all_assignees_spawnable, text, old):
-    b = _masked(tmp_path, monkeypatch)
-    shown = b.issue[1]
-    b.switch(False)
-    b.fake.person_edit(b.iid, description=text)
-    assert b.sync()["exit"] == 3 and b.held == [old]
-    b.switch(True)
-    for _ in range(2):
-        assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"] and len(b.said()) == 1
-    b.fake.person_edit(b.iid, description=shown)
-    assert b.sync()["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED

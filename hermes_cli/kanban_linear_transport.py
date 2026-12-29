@@ -1440,7 +1440,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         ack = self._issue_ack(iid)
         if ack is not None and (issue is None or self._issue_tuple(issue) != ack[:4]):
             raise TransportRefused("acknowledged_issue_changed")
-        if native and issue is not None:
+        if native and issue is not None and not self.person_edits:   # there ``judge`` or a release has decided on its texts
             refused = _native_egress(issue.get("title"), issue.get("description"), real_text=self.real_text,
                                      large=self.large)
             if refused:
@@ -1534,8 +1534,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                     fields[wire] = keep_wire
                     unsent.discard(field)
                     continue
-                if ack is None and live not in (kept[field], target) and not (
-                        field == "priority" and str(live) == lo.confirmed_guard(self.conn, rev.key, field)):
+                if ack is None and live not in (kept[field], target) and not (field == "priority" and (   # ``merge`` judged it
+                        self.person_edits or str(live) == lo.confirmed_guard(self.conn, rev.key, field))):
                     raise TransportRefused(f"native_{field}_changed")
                 if live == target:
                     fields.pop(wire)
@@ -1904,7 +1904,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         for our write of it: W7), with the local ``origin:`` header (never sent) put back."""
         ours = self._ours("card", issue.get("id"), issue.get("description"), card.get("body"))
         text = card["body"] if ours else (issue.get("description") or "")
-        return _prefix(local_body) + text
+        return self._glued(_prefix(local_body), text)
 
     # --- read-only recovery inventory (no edit cursors, echo suppression or operational SQL) ----------------
     @staticmethod

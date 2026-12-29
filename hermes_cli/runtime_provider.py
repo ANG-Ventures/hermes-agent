@@ -398,11 +398,13 @@ def _cfg_provider(model_cfg: dict[str, Any]) -> str:
 
 def _config_base_url_for_provider(model_cfg: dict[str, Any], provider: str) -> str:
     """``model.base_url`` (stripped, no trailing slash) only when ``model.provider`` is
-    ``provider`` — a stale base_url must not leak into another provider."""
+    ``provider`` — a stale base_url must not leak into another provider — and not an alias's host."""
     configured_provider = _cfg_provider(model_cfg)
     if provider == "actual":
         configured_provider = _models.normalize_provider(configured_provider)
-    return str(model_cfg.get("base_url") or "").strip().rstrip("/") if _same_registered_provider(provider, configured_provider) else ""
+    if not _same_registered_provider(provider, configured_provider) or is_saved_alias_block(model_cfg):
+        return ""
+    return str(model_cfg.get("base_url") or "").strip().rstrip("/")
 
 
 def pool_row_route_override(provider: str, row_url: Any) -> str:
@@ -715,9 +717,10 @@ from hermes_cli.runtime_provider_custom import (
     _LLAMACPP_ALIASES, _apply_custom_provider_extras, _custom_provider_request_overrides, _filter_capabilities, _find_custom_identity,
     _get_named_custom_provider, _lift_common_custom_fields, _lift_extra_headers,
     _lift_model_capabilities, _normalize_base_url_for_match, _normalize_custom_provider_name, _resolve_named_custom_runtime,
-    _try_resolve_from_custom_pool, canonical_custom_identity, codex_model_provider_id, expand_direct_api_alias,
-    find_custom_provider_identity,
+    _try_resolve_from_custom_pool, canonical_custom_identity, codex_model_provider_id, configured_alias_runtime,
+    expand_direct_api_alias, find_custom_provider_identity,
     find_custom_provider_identity_by_model, has_named_custom_provider, is_routable_provider,
+    is_saved_alias_block, typed_key_host,
 )
 from hermes_cli.runtime_provider_backends import (
     _is_external_process_provider, _resolve_azure_foundry_runtime, _resolve_bedrock_runtime,
@@ -1200,7 +1203,7 @@ def anthropic_discovery_token(api_key: Optional[str], base_url: Optional[str]) -
 def anthropic_catalog_route(model_cfg: dict[str, Any]) -> dict[str, Optional[str]]:
     """``base_url``/``api_key`` kwargs the Anthropic picker discovers with: ``model.*`` only when the
     configured provider is anthropic, so another provider's endpoint never reaches the probe."""
-    if _models.normalize_provider(str(model_cfg.get("provider", "") or "")) != "anthropic":
+    if _models.normalize_provider(str(model_cfg.get("provider", "") or "")) != "anthropic" or is_saved_alias_block(model_cfg):
         return {"base_url": None, "api_key": None}
     return {key: str(model_cfg.get(key, "") or "").strip() or None for key in ("base_url", "api_key")}
 
@@ -1420,6 +1423,7 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     """Resolve runtime provider credentials for agent execution. Ladder (order is behavior — each
     rung returns or raises, else falls to the next):
       1. disabled-provider guard (``providers.<name>.enabled: false``)
+         (then the ``model:`` block's own alias, when it is one: ``configured_alias_runtime``)
       2. requested-name shortcuts: moa, anthropic@azure, azure-foundry, vertex
       3. named custom provider / llamacpp alias / bare-custom direct alias
       4. local-endpoint bypass (no explicit creds, config base_url at a non-cloud host)
@@ -1450,9 +1454,14 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     # The pre-expansion name is what the codex_app_server overlay judges: ``openai`` is eligible,
     # the anonymous ``custom`` it expands to is not.
     requested_alias = requested_provider
-    requested_provider, explicit_base_url = expand_direct_api_alias(requested_provider, explicit_base_url)
-    _raise_if_local_alias_missing_endpoint(requested_provider, explicit_base_url)
-    runtime = next(r for r in _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model) if r)
+    runtime = None if explicit_api_key or explicit_base_url else configured_alias_runtime(
+        requested_provider, target_model, by_name=not (requested or "").strip())
+    if runtime:
+        requested_provider = requested_alias = "custom"
+    else:
+        requested_provider, explicit_base_url = expand_direct_api_alias(requested_provider, explicit_base_url)
+        _raise_if_local_alias_missing_endpoint(requested_provider, explicit_base_url)
+        runtime = next(r for r in _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model) if r)
     from agent.fork_ext.relay_headers import require_loopback_lane
     require_loopback_lane(runtime.get("base_url"), runtime.get("provider"), requested_provider, just_resolved=True)
     _raise_for_credentialless_bare_custom(requested_provider, runtime)

@@ -38,7 +38,6 @@ behind the mark that no rule names and that is glued to letters; a second secret
 from __future__ import annotations
 
 import base64
-import difflib
 import html
 import json
 import math
@@ -601,24 +600,6 @@ def confirm(conn: sqlite3.Connection, kind: str, key: str, texts: dict) -> None:
     conn.execute(f"UPDATE {TABLE} SET confirmed = 1 WHERE kind = ? AND key = ?", (kind, key))
 
 
-def marked(text: str) -> bool:
-    """``text`` has our mark, or what an edit left of it: half of its words, in their order and three or more in a row."""
-    if MARK in text:
-        return True
-    mark, words = (re.findall(r"\w+", t.casefold()) for t in (MARK, text))
-    blocks = difflib.SequenceMatcher(None, mark, words, autojunk=False).get_matching_blocks()
-    return 2 * sum(b.size for b in blocks if b.size >= 3) > len(mark)
-
-
-def in_full(conn: sqlite3.Connection, card: str, text: Optional[str]) -> None:
-    """Both sides have the description ``text``. With no mark in it, one that a release left for it (:func:`keep`) stands for
-    nothing any more, or every later edit would be asked to bring it back. Inside the caller's transaction."""
-    if text and sr._has(conn, TABLE) and not marked(text):
-        from hermes_cli.kanban_linear_out import text_hash
-        conn.execute(f"DELETE FROM {TABLE} WHERE kind = 'card' AND key = ? AND field = 'body' AND hash = ? AND sent = ?",
-                     (card, text_hash(text), text))
-
-
 def confirmed(conn: sqlite3.Connection) -> list:
     """``(kind, key, field, hash of the full text, number of marks)`` of every masked text Linear holds."""
     return [(*row, sent.count(MARK)) for *row, sent in conn.execute(
@@ -648,18 +629,15 @@ def _stands_for(conn: sqlite3.Connection, card: str, records: dict) -> list:
     return [records[digest] for digest in lo._rows(conn, card).get("body", ()) if digest in records]
 
 
-def keep(conn: sqlite3.Connection, card: str, texts: dict, whole: bool = False) -> None:
+def keep(conn: sqlite3.Connection, card: str, texts: dict) -> None:
     """The operator's release makes ``texts``, read from Linear, the baseline: a record under the body's own hash says
-    what a mark there stands for until the next confirm. ``whole``: the body is the card's in full and has no mark, so one that
-    an earlier release left for it goes. Before the baseline is written, in its transaction."""
+    what a mark there stands for until the next confirm. Before the baseline is written, in its transaction."""
     from hermes_cli import kanban_linear_out as lo
     if "body" not in texts:
         return
     records, text = _records(conn, "card", card, "body"), texts["body"] or ""
     held = list(dict.fromkeys(hidden for _, hidden in _stands_for(conn, card, records)))
-    if whole:
-        in_full(conn, card, text)
-    elif held and lo.text_hash(text) not in records:
+    if held and lo.text_hash(text) not in records:
         conn.execute(f"INSERT INTO {TABLE} (kind, key, field, hash, sent, hidden) VALUES ('card', ?, 'body', ?, ?, ?)",
                      (card, lo.text_hash(text), text, json.dumps(held[0] if len(held) == 1 else None)))
 

@@ -28,7 +28,7 @@ from hermes_cli.model_switch_providers import (
     _extra_headers_from_config, _fetch_picker_live_models, _prefetch_provider_models_parallel,
     _prepend_moa_picker_provider, _save_discovered_models_to_config, _saved_entry_on_other_origin,
     AliasKeyBlank, alias_credential_on_disk, alias_route_provider, blank_key_aliases, list_authenticated_providers,
-    list_picker_providers, named_alias_needs_custom_route, prewarm_picker_cache_async, user_alias_table)
+    list_picker_providers, named_alias_needs_custom_route, prewarm_picker_cache_async, startup_alias_request, typed_alias_route, user_alias_table)
 from hermes_cli.route_identity import normalize_route_base_url
 
 
@@ -398,15 +398,15 @@ def resolve_startup_model_route(
     custom_ids = custom_provider_ids(user_providers, custom_providers)
     direct = startup_alias_for(raw, alias_config, custom_ids)
     if direct is not None:
-        # Same owner as the interactive /model and oneshot paths: credential for the alias HOST (#28660).
-        alias_provider, alias_key = direct_alias_runtime_request(direct)
+        alias_provider, alias_key = startup_alias_request(direct)  # as /model: for the alias HOST (#28660)
         if direct.base_url and (explicit_api_key or (
                 explicit_base_url and not same_base_url_origin(explicit_base_url, direct.base_url))):
             alias_key = None  # the launch has its own key, or goes to another host
         elif direct.base_url and direct.key_blank:
             raise AliasKeyBlank(raw.lower())
-        if explicit_provider:  # wins over the alias's own label; the alias's key goes only with its own URL
-            alias_provider, alias_key = explicit_provider, alias_key if direct.base_url else None
+        if explicit_provider:  # over the alias's own label; the alias's key goes only with its own URL
+            alias_provider, alias_key = typed_alias_route(
+                direct, explicit_provider, alias_key, alias_config, bool(explicit_api_key or explicit_base_url))
         return StartupModelRoute(direct.model, alias_provider, direct.base_url, alias_key or "")
 
     if explicit_provider:
@@ -2277,7 +2277,7 @@ def model_selection_config_updates(result: ModelSwitchResult, current_model_cfg:
             alias_target = "custom"
         else:
             alias_credential = None
-    stale = list(ENDPOINT_CREDENTIAL_KEYS) if (not target.startswith("custom") or route_changed or alias_credential) else []
+    stale = ["saved_alias", *ENDPOINT_CREDENTIAL_KEYS] if (not target.startswith("custom") or route_changed or alias_credential) else ["saved_alias"]
     stale += list(ENDPOINT_KEY_POINTER_KEYS) if (route_changed or alias_credential) else []
     for key in stale:
         if key in model_cfg:

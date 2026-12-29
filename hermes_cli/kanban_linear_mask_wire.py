@@ -32,16 +32,16 @@ class MaskWire:
         """The way back: a recorded masked form to its full text, and the receipt's original provider text only while its
         encoding is the local/confirmed value."""
         from hermes_cli import kanban_linear_transport as lt
-        bound = self._native_text(card)
+        bound, head = self._native_text(card), "" if field == "title" else lt._prefix(local.get("body"))
+        if head and not head.endswith("\n") and isinstance(value, str) and value.startswith(head + lo.HEADER_GAP):
+            head += lo.HEADER_GAP   # as it was glued on
         if bound is None:
-            head = "" if field == "title" else lt._prefix(local.get("body"))
             if not isinstance(value, str) or not value.startswith(head):
                 return value
             full = km.local_form(self.conn, card, field, value[len(head):], (local.get(field) or "")[len(head):])
             return value if full is None else head + full
         encoded, plain = bound
         i = 0 if field == "title" else 1
-        head = "" if field == "title" else lt._prefix(local.get("body"))
         confirmed = lo.confirmed_guard(self.conn, card, field)
         if value == head + plain[i] and (local.get(field) == head + encoded[i]
                                        or confirmed == lo.text_hash(encoded[i])):
