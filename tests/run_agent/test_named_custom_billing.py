@@ -133,6 +133,39 @@ def test_a_namespaced_model_keeps_the_price_its_endpoint_lists(home, monkeypatch
     assert turn == (key, pytest.approx(WANT), key) and calls == [key]
 
 
+KIMI = "moonshotai/Kimi-K2.7-Code"
+KIMI_WANT = (1000 * 0.95 + 100 * 4.00) / 1e6
+CHUTES = {"chutes": {"base_url": "https://llm.chutes.ai/v1", "api_key": "k-chu-1234"}}
+
+
+@pytest.mark.parametrize("listed, cost", [({}, KIMI_WANT), ({KIMI: {"pricing": {"prompt": "0.00000025", "completion": "0.0000015"}}}, WANT)])
+@pytest.mark.parametrize("provider", ["custom", "chutes", "custom:chutes"])
+def test_a_vendor_named_model_takes_the_vendors_rate_when_its_endpoint_lists_none(home, monkeypatch, provider, listed, cost):
+    """``provider``: as a session starts on the entry, as ``/model`` switches to it, as a delegated child runs."""
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: listed)
+    _configure(home, CHUTES)
+    agent = _agent("chutes", model=KIMI)
+    agent.provider = provider
+    agent.run_conversation("hello")
+    assert agent.session_estimated_cost_usd == pytest.approx(cost)
+    (turn,), _calls = _rows(home)
+    assert turn[1] == pytest.approx(cost)
+
+
+@pytest.mark.parametrize("model, provider, url, priced", [
+    (KIMI, "chutes", None, True),  # a reprice of a stored row knows no address
+    ("acct/kimi-k2.7-code", "chutes", None, False),
+    (KIMI, "custom", CHUTES["chutes"]["base_url"], False),
+    (KIMI, "my-box", "http://127.0.0.1:8010/v1", False),
+])
+def test_only_the_vendors_own_prefix_on_a_remote_named_entry_takes_its_rate(home, model, provider, url, priced):
+    from agent.usage_pricing import get_pricing_entry, is_known_model
+
+    assert (get_pricing_entry(model, provider, url) is not None) is priced
+    if url is None:
+        assert is_known_model(model, provider) is priced
+
+
 def test_an_entry_whose_v1_the_runtime_drops_is_still_named(home, monkeypatch):
     """An OpenCode-family entry on an Anthropic-wire model dials its address without ``/v1``."""
     from agent.dispatch_route import recorded_provider
