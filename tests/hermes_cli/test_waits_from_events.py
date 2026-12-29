@@ -174,10 +174,53 @@ def test_linear(home, monkeypatch):
     monkeypatch.setattr(wire.lt, 'READ_DELAYS', (0.0,))
     fake = wire.FakeLinear()
     a, transport, _ = _linear(home, 'a.db', fake)
-    t = card(a, body='fixture note')
+    t = kb.create_task(a, title='alpha card', body='synthetic fixture note')
     assert kb.block_task(a, t, reason=PR)
-    assert lo.flush(a, t, transport).status == lo.CONFIRMED
+    result = lo.flush(a, t, transport)
+    assert result.status == lo.CONFIRMED, result
+    fake.person_edit(wire._rid(a, 'card', t))
     b, transport, enr = _linear(home, 'b.db', fake)
     new = _poll_all(b, enr, transport)
     assert new != t
     assert (rows(a), rows(b)) == ([('pr_merged', 'o/r#1', event(a))], [('start_hold', None, event(b))])
+
+
+@pytest.mark.parametrize('mode', ['on', 'shadow'])
+def test_failure_boundary(c, home, mode, caplog):
+    rec.switch(home, waits=mode)
+    t = card(c)
+    c.execute("CREATE TEMP TRIGGER fail_wait AFTER INSERT ON task_waits BEGIN SELECT RAISE(FAIL, 'no wait'); END")
+    if mode == 'shadow':
+        assert kb.block_task(c, t, reason=PR)
+        assert kb.get_task(c, t).status == 'blocked' and 'no wait' in caplog.text
+    else:
+        with pytest.raises(sqlite3.IntegrityError, match='no wait'):
+            kb.block_task(c, t, reason=PR)
+        assert kb.get_task(c, t).status == 'ready' and event(c) is None
+    assert not rows(c)
+
+
+def test_schedule_and_exit_before_update(c):
+    t = card(c)
+    due = int(time.time()) + 300
+    assert kb.schedule_task(c, t, wake_at=due)
+    assert tuple(c.execute('SELECT kind,due_at FROM task_waits').fetchone()) == ('time', due)
+    with kb.write_txn(c):
+        kb._append_event(c, t, 'unblocked', _status_after='ready')
+        assert not rows(c)
+        c.execute("UPDATE tasks SET status='ready' WHERE id=?", (t,))
+
+
+def test_body_and_breaker(c):
+    t = card(c, body='unblock_when: event:answer')
+    assert kb.block_task(c, t, reason='waiting', kind='transient')
+    assert rows(c) == [('event', 'answer', event(c))]
+    with kb.write_txn(c):
+        kb._append_event(c, t, 'gave_up', {'trigger_outcome': 'crashed'})
+    assert rows(c) == [('breaker', 'crashed', event(c))]
+
+
+def test_iso_and_multiple(c):
+    assert kb.block_task(c, card(c), reason=PR + '\nunblock_when: time:2030-01-01T00:00:00Z')
+    assert rows(c) == [('pr_merged', 'o/r#1', event(c)), ('time', None, event(c))]
+    assert c.execute("SELECT due_at FROM task_waits WHERE kind='time'").fetchone()[0] == 1893456000

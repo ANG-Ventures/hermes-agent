@@ -236,7 +236,8 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
 def _current(conn, task_id, audit):
     # Walk only the suffix since the last park or exit. Event ids order ties; raw SQL has no event id.
     for eid, kind, payload, at, run in conn.execute(
-            'SELECT id,kind,payload,created_at,run_id FROM task_events WHERE task_id=? ORDER BY id DESC', (task_id,)):
+            "SELECT id,kind,payload,created_at,run_id FROM task_events "
+            "WHERE task_id=? AND kind != 'heartbeat' ORDER BY id DESC", (task_id,)):
         try:
             data = json.loads(payload or '{}')
         except ValueError:
@@ -253,7 +254,7 @@ def _current(conn, task_id, audit):
     return None, None, {}, None, None
 
 
-def _repair(conn, task_id, status, body, *, apply, source):
+def _repair(conn, task_id, status, body, waits, *, apply, source):
     audit = conn.execute('SELECT changed_at,source FROM task_status_audit WHERE task_id=? AND new_status=? '
                          'AND old_status IS NOT new_status ORDER BY id DESC LIMIT 1', (task_id, status)).fetchone()
     eid, kind, data, at, run = _current(conn, task_id, audit)
@@ -261,9 +262,7 @@ def _repair(conn, task_id, status, body, *, apply, source):
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []
     missing = True
-    for wid, name, origin, opened, state in conn.execute(
-            "SELECT id,kind,opened_event_id,opened_at,state FROM task_waits WHERE task_id=? AND scope='park'",
-            (task_id,)):
+    for wid, name, origin, opened, state in waits:
         stale = origin != eid if origin is not None else audit and opened < audit[0]
         if state != 'open':
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
@@ -287,9 +286,16 @@ def reconcile(conn, *, apply=True, source='event'):
         conn.execute("UPDATE task_waits SET state='released',closed_at=? WHERE state='open' AND scope='park' "
                      "AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=task_id AND status IN ('blocked','scheduled'))",
                      (int(time.time()),))
+    # Only open waits are indexed. Group history once rather than scan it for each card.
+    by_card = {}
+    for tid, *wait in conn.execute(
+            "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state "
+            "FROM task_waits w JOIN tasks t ON t.id=w.task_id "
+            "WHERE w.scope='park' AND t.status IN ('blocked','scheduled')"):
+        by_card.setdefault(tid, []).append(wait)
     return [tid for tid, status, body in conn.execute(
         "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled') ORDER BY id")
-        if _repair(conn, tid, status, body, apply=apply, source=source)]
+        if _repair(conn, tid, status, body, by_card.get(tid, ()), apply=apply, source=source)]
 
 
 def on_tick(conn):

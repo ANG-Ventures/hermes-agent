@@ -1,5 +1,6 @@
 """Inspect or repair park waits on the selected board: python -m hermes_cli.kanban_wait_backfill."""
 import argparse
+from contextlib import nullcontext
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_waits as waits
@@ -13,7 +14,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.apply and waits.mode() == 'off':
         parser.error('enable records.waits before --apply')
-    with kb.connect_closing() as conn, kb.write_txn(conn):
+    read_only = not (args.apply or args.undo)
+    with kb.connect_closing(readonly=read_only) as conn, (nullcontext() if read_only else kb.write_txn(conn)):
         if args.undo:
             count = conn.execute("DELETE FROM task_waits WHERE source='backfill'").rowcount
             print(f'deleted {count} backfill rows')
