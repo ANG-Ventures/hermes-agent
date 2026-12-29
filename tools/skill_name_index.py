@@ -12,6 +12,8 @@ last pass: the "share this name" refusal then comes one refresh later. ``skill_m
 table's word (``tools.skill_manager_tool._find_skill``). A flat ``<name>.md`` inside an excluded folder
 (``.archive``, ``.git`` ...) is not in the table, so it does not compete with a real skill of that name.
 
+The names a failed lookup lists come from the table too, so they may be one refresh old.
+
 ``skills.name_index: false`` turns the table off for a profile; so does ``skills.background_refresh: false``,
 because nothing would keep it current.
 """
@@ -106,6 +108,14 @@ class NameTable:
             named = hits[:1]
         return named[0].path.parent if named and _unchanged(named[0]) else None
 
+    def skills(self, folder: Path) -> Optional[list[tuple[Path, Any]]]:
+        """``(SKILL.md, declared name)`` of every skill under *folder*, in the walk's order. None when one file is
+        there twice: that may be a link loop, which only the catalog's own walk prunes."""
+        found = self._roots[str(folder)].skills.values()
+        if len({skill.signature for skill in found}) < len(found):
+            return None
+        return [(skill.path, skill.declared) for skill in found]
+
 
 def _unchanged(skill: _Skill) -> bool:
     from tools.skills_tool import _declared_skill_name  # health: allow PLC0415 -- skills_tool imports this module
@@ -119,10 +129,15 @@ def _unchanged(skill: _Skill) -> bool:
 
 
 def table_for(name: str, folders: Sequence[Path]) -> Optional[NameTable]:
-    """The table over *folders* if it may be asked for *name*, else None (the background pass then builds a
-    missing one). A name with glob, drive, backslash or hidden-file syntax means something else to the walk."""
+    """:func:`table_over` *folders* if it may be asked for *name*, else None. A name with glob, drive, backslash
+    or hidden-file syntax means something else to the walk."""
     if any(ch in name for ch in "*?[\\:\0") or any(not part or part.startswith(".") for part in name.split("/")):
         return None
+    return table_over(folders)
+
+
+def table_over(folders: Sequence[Path]) -> Optional[NameTable]:
+    """The table over *folders*; None while there is none (the background pass then builds it) or it is off."""
     if not enabled():
         return None
     folders = tuple(folders)
