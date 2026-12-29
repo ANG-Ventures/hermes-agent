@@ -182,6 +182,31 @@ def test_faked_home_run_naming_the_account_store_never_provisions_other_pins_int
     assert _snapshot(store) == before
 
 
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("inherited", ["none", "faked home", "run home"])
+def test_faked_home_run_on_a_pool_host_uses_the_worker_store_only_at_its_pins(tmp_path, inherited):
+    """A pool host's account keeps its store in ~/.hermes-worker/tools, so a faked-HOME run there downloaded its own."""
+    account, home = tmp_path / "account", tmp_path / "fakehome"
+    store = account / ".hermes-worker" / "tools"
+    _matching_store(store)
+    named = {"none": None, "faked home": home / ".hermes", "run home": store.parent / "runs" / "x-1" / "profiles" / "p"}
+    naming = {"HERMES_HOME": str(named[inherited])} if named[inherited] else {}
+    assert _provisioned_store(tmp_path, account, home, naming).samefile(store)
+    own = tmp_path / "own" / "tools"
+    assert _provisioned_store(tmp_path, account, home, {**naming, "HERMES_RUNTIME_DIR": str(own)}) == own.resolve()
+
+    data = json.loads((store / "facts.json").read_text(encoding="utf-8-sig"))
+    data["packages"]["chromium"]["version"] = "0+another-checkouts-pin"
+    (store / "facts.json").write_text(json.dumps(data), encoding="utf-8")
+    before = _snapshot(store)
+    provisioned = _provisioned_store(tmp_path, account, home, naming)
+    assert not provisioned.exists() or not provisioned.samefile(store)
+    # Naming the worker store itself is caught too, like naming ~/.hermes/tools.
+    assert _provisioned_store(tmp_path, account, home, {"HERMES_RUNTIME_DIR": str(store)}) == \
+        (home / ".hermes" / "tools").resolve()
+    assert _snapshot(store) == before
+
+
 def _naming(named_by: str, store: Path) -> dict:
     return {"HERMES_RUNTIME_DIR": str(store)} if named_by == "HERMES_RUNTIME_DIR" else {"HERMES_HOME": str(store.parent)}
 
