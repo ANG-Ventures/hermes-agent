@@ -16,10 +16,15 @@ refuses a create. Registry path: ``$FLEET_REPO_REGISTRY``, else ``<hermes root>/
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from pathlib import Path
 from typing import Optional
+
+from hermes_cli import kanban_db_attrs as attrs, record_switch
+
+_log = logging.getLogger(__name__)
 
 OVERRIDE_EVENT = "retired_repo_override"
 OVERRIDE_FLAG = "--retired-repo-ok"
@@ -72,7 +77,18 @@ def hits(body: Optional[str]) -> list:
     if not dead:
         return []
     out = []
-    for slug in _all_repo_line_slugs(body):
+    # P1 sorts and deduplicates repo values and may retain unresolved tokens.
+    # Keep the original order and every embedded slug (including URL paths)
+    # for this refusal; a projection must never narrow the gate.
+    slugs = _all_repo_line_slugs(body)
+    mode = record_switch.mode("attrs")
+    if mode != "off":
+        projected = [a.value for a in attrs.attrs_from_body(body) if a.name == "repo"]
+        if mode == "on":
+            slugs.extend(projected)
+        elif (set(projected) - set(slugs)) & dead.keys():
+            _log.warning("records.attrs shadow: retired repo refusal differs")
+    for slug in slugs:
         if slug and slug in dead and (slug, dead[slug]) not in out:
             out.append((slug, dead[slug]))
     return out

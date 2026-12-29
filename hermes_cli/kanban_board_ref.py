@@ -103,9 +103,10 @@ def check_pin(conn: sqlite3.Connection, path: Path) -> None:
     expected = os.environ.get(BOARD_ID_ENV, '').strip()
     if not expected:
         return
-    from hermes_cli.kanban_db_board_registry import raw_db_pin
+    from hermes_cli import kanban_db as kb
 
-    pin = raw_db_pin()
+    # Compared, never opened: raw_db_pin() would refuse a drill its own file because the inherited pin is live.
+    pin = '' if kb.kanban_sandbox_enabled() else os.environ.get('HERMES_KANBAN_DB', '').strip()
     if not pin or Path(pin).expanduser().resolve() != path.resolve():
         return
     owner = os.environ.get('HERMES_KANBAN_BOARD_SWITCH_HOME')

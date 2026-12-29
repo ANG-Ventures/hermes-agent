@@ -184,12 +184,6 @@ def create_conflict(store, session_id):
         return create_conflict(conn, session_id)
 
 
-def retired_result_fields():
-    """The keys of a stored result's ``result`` that a session's retirement drops."""
-    from persistence.sqlite.conversation._store.retirement import _TRANSCRIPT_FIELDS
-    return _TRANSCRIPT_FIELDS
-
-
 def reclaim_tombstones(store, older_than=0):
     """Reclaim the deletion tombstones retired more than *older_than* seconds ago, as the prune's own reclaim does
     (0: as if the retry horizon had passed); returns what the reclaim returns."""

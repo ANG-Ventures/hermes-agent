@@ -68,7 +68,7 @@ class NormalizedResponse:
 
     content: str | None
     tool_calls: list[ToolCall] | None
-    finish_reason: str  # "stop", "tool_calls", "length", "content_filter"
+    finish_reason: str  # "stop", "tool_calls", "length", "content_filter", "schema_enforcement_failed"
     reasoning: str | None = None
     usage: Usage | None = None
     provider_data: dict[str, Any] | None = field(default=None, repr=False)
