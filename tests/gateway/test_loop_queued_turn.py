@@ -30,7 +30,7 @@ def _runner():
         return fn(*args)
 
     runner._run_in_executor_with_context = in_executor
-    runner._build_process_event_source = lambda fields: SimpleNamespace(**fields)
+    runner._build_process_event_source = lambda fields: SimpleNamespace(**{**fields, "chat_type": "dm"})
     runner._running_agents = {}
     return runner
 
