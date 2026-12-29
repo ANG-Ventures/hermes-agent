@@ -1,12 +1,14 @@
 """``secrets.inherit_env``: a named profile takes the root ``.env`` names it lists, and only those, whether the
 profile is this process's own (``load_hermes_dotenv``) or one of several a gateway serves (its secret scope)."""
+import asyncio
 import logging
 import os
+import threading
 
 import pytest
 
 from agent.secret_sources.base import FetchResult
-from hermes_cli import env_loader
+from hermes_cli import env_inherit, env_loader
 from hermes_cli.config import get_env_value_prefer_dotenv, reload_env
 from hermes_cli.secret_snapshot import Layer, build_profile_secret_snapshot
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -443,3 +445,120 @@ def test_a_platform_plugin_added_between_two_builds_is_seen_by_the_second(root):
     plugin.mkdir(parents=True)
     (plugin / "plugin.yaml").write_text("name: acme\nkind: platform\nrequires_env: [ACME_CHAT_TOKEN]\n")
     assert _scope(home).as_env() == {}
+
+
+def _platform_plugin(root, name, secret):
+    plugin = root / "plugins" / name
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.yaml").write_text(f"name: {name}\nkind: platform\nrequires_env: [{secret}]\n")
+    return plugin / "plugin.yaml"
+
+
+def test_a_second_build_stats_no_plugin_manifest(root, monkeypatch):
+    """Each stat gives up the GIL: 87 of them cost a build on a busy gateway seconds (t_487f7e0d)."""
+    for name in ("acme", "zeta"):
+        _platform_plugin(root, name, f"{name.upper()}_TOKEN")
+    home = _profile(root, "a", "[OPENROUTER_API_KEY]")
+    assert set(_scope(home).values) == {"OPENROUTER_API_KEY"}
+    looks, real = [], os.stat
+    monkeypatch.setattr(os, "stat", lambda path, *a, **kw: looks.append(str(path)) or real(path, *a, **kw))
+
+    assert set(_scope(home).values) == {"OPENROUTER_API_KEY"}
+    assert looks and not [path for path in looks if path.endswith("plugin.yaml")]
+
+
+def test_a_plugin_change_protects_its_names(root, monkeypatch):
+    names = ("ODD_ONE_KEY", "ODD_TWO_KEY")
+    (root / ".env").write_text("".join(f"{name}=root-secret\n" for name in names))
+    home = _profile(root, "a", '["ODD_*"]')
+    assert set(_scope(home).values) == set(names)
+
+    manifest = _platform_plugin(root, "acme", "ODD_ONE_KEY")  # installed: at the next build
+    assert set(_scope(home).values) == {"ODD_TWO_KEY"}
+
+    manifest.write_text(manifest.read_text().replace("ODD_ONE_KEY", "ODD_ONE_KEY, ODD_TWO_KEY"))  # edited in place
+
+    async def on_loop():
+        return set(_scope(home).values)
+
+    monkeypatch.setattr(env_inherit, "_MANIFEST_RECHECK_S", 0.0)
+    # The loop never pays for the look at every manifest: it has a worker look (asyncio.run joins it at exit).
+    assert asyncio.run(on_loop()) == {"ODD_TWO_KEY"}
+    assert asyncio.run(on_loop()) == set()  # a home only the loop binds sees it too
+
+    manifest.write_text("name: acme\nkind: platform\n")
+    assert set(_scope(home).values) == set(names)  # off the loop: at once
+
+
+@pytest.mark.parametrize("first_to_start", ["the stale look", "the fresh look"])
+def test_a_look_that_ends_late_never_undoes_a_protection(root, monkeypatch, first_to_start):
+    """Two looks at one home overlap, and the one that read the manifest before the edit ends last."""
+    from hermes_cli import config
+
+    (root / ".env").write_text("ODD_TWO_KEY=root-secret\n")
+    manifest = _platform_plugin(root, "acme", "ODD_ONE_KEY")
+    home = _profile(root, "a", '["ODD_*"]')
+    assert set(_scope(home).values) == {"ODD_TWO_KEY"}
+    manifest.write_text(manifest.read_text() + "label: Acme\n")  # both looks have a changed manifest to read
+    real, stale_thread, reads = config.platform_manifest_secret_envs, threading.current_thread(), []
+    fresh_started, edited, fresh = threading.Event(), threading.Event(), []
+    other = threading.Thread(target=lambda: fresh.append(set(_scope(home).values)), daemon=True)
+
+    def secret_envs(of, *args):
+        if of != root:
+            return real(of, *args)
+        if threading.current_thread() is not stale_thread:
+            fresh_started.set()
+            assert edited.wait(10)
+            return real(of, *args)
+        read = real(of, *args)
+        reads.append(read)
+        if len(reads) == 1:
+            manifest.write_text(manifest.read_text().replace("ODD_ONE_KEY", "ODD_ONE_KEY, ODD_TWO_KEY"))
+            edited.set()
+            if not other.ident:
+                other.start()
+            other.join(10)
+            monkeypatch.setattr(env_inherit, "_MANIFEST_RECHECK_S", 3600.0)  # no later look repairs the record
+        return read
+
+    monkeypatch.setattr(config, "platform_manifest_secret_envs", secret_envs)
+    monkeypatch.setattr(env_inherit, "_MANIFEST_RECHECK_S", 0.0)
+    if first_to_start == "the fresh look":
+        other.start()
+        assert fresh_started.wait(10)
+    late = set(_scope(home).values)
+
+    assert fresh == [set()]
+    assert late == set()
+    assert set(_scope(home).values) == set()
+
+
+def test_an_overlapping_look_never_discards_a_protection_it_read(root, monkeypatch):
+    """The look that started first reads the edited manifest; one that read it before the edit is recorded first."""
+    from hermes_cli import config
+
+    (root / ".env").write_text("ODD_TWO_KEY=root-secret\n")
+    manifest = _platform_plugin(root, "acme", "ODD_ONE_KEY")
+    home = _profile(root, "a", '["ODD_*"]')
+    assert set(_scope(home).values) == {"ODD_TWO_KEY"}
+    real, first, nested, after_edit = config.platform_manifest_stamp, threading.current_thread(), [], []
+
+    def stamp(of):
+        if of != root or nested or threading.current_thread() is not first:
+            return real(of)
+        nested.append(True)  # this look has begun; another begins, reads the old manifest and is recorded
+        other = threading.Thread(target=lambda: after_edit.append(set(_scope(home).values)), daemon=True)
+        other.start()
+        other.join(10)
+        manifest.write_text(manifest.read_text().replace("ODD_ONE_KEY", "ODD_ONE_KEY, ODD_TWO_KEY"))
+        monkeypatch.setattr(env_inherit, "_MANIFEST_RECHECK_S", 3600.0)
+        return real(of)
+
+    monkeypatch.setattr(config, "platform_manifest_stamp", stamp)
+    monkeypatch.setattr(env_inherit, "_MANIFEST_RECHECK_S", 0.0)
+    built = set(_scope(home).values)
+
+    assert after_edit == [{"ODD_TWO_KEY"}]  # it read before the edit
+    assert built == set()
+    assert set(_scope(home).values) == set()

@@ -34,7 +34,8 @@ def command_in_flight(guard) -> bool:
 
 
 async def dispatch_active_session_command(adapter, event, session_key: str, cmd: str) -> None:
-    """Reply, then cancel + drain if accepted; refused, the owner's turn and held input stay."""
+    """Cancel if accepted, reply, drain; refused, the owner's turn and held input stay. The cancel comes first:
+    a reply still being sent can hold the chat's send lock, and the command's answer waits for that lock."""
     logger.debug("[%s] Command '/%s' bypassing active-session guard for %s", adapter.name, cmd, session_key)
     current_guard = adapter._active_sessions.get(session_key)
     command_guard = adapter._active_sessions[session_key] = asyncio.Event()
@@ -43,20 +44,24 @@ async def dispatch_active_session_command(adapter, event, session_key: str, cmd:
     if (held := adapter._text_debounce_store().pop(session_key, None)) is not None:
         held.cancel_timer()
     cancelled = False
-    try:
-        await adapter._dispatch_inline_reply(event, log_cmd=cmd)
+
+    async def cancel_if_accepted() -> None:
+        nonlocal cancelled
         if adapter._authorization_check is None or getattr(event, "_interrupt_accepted", False) is True:
+            cancelled = True
             adapter._discard_text_debounce(session_key)  # adapter-held media too (Telegram, #81370)
             await adapter.cancel_session_processing(session_key, release_guard=False, discard_pending=False)
-            cancelled = True
+
+    try:
+        await adapter._dispatch_inline_reply(event, log_cmd=cmd, before_reply=cancel_if_accepted)
     finally:
         _in_flight.discard(command_guard)
         if not cancelled:
             while current_guard in _replaced_guard and current_guard not in _in_flight:
                 current_guard = _replaced_guard[current_guard]
             await _restore_after_refused_command(adapter, session_key, command_guard, current_guard, held)
-    if cancelled:
-        await adapter._drain_pending_after_session_command(session_key, command_guard)
+        else:  # also when the answer could not be sent: the turn is gone, so nobody else drains
+            await adapter._drain_pending_after_session_command(session_key, command_guard)
 
 
 async def _restore_after_refused_command(adapter, session_key, command_guard, current_guard, held) -> None:
