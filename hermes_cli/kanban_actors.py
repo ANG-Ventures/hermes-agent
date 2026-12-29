@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import closing, nullcontext
 import json
 import re
-import sqlite3
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import NamedTuple, Optional
@@ -115,7 +115,7 @@ def load(path) -> Registry:
     except (OSError, ValueError, RecursionError) as e:   # RecursionError: JSON nested too deep
         raise RegistryError(f"cannot read the actor registry: {e}") from e
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA:
-        raise RegistryError("schema must be %d" % SCHEMA)
+        raise RegistryError(f"schema must be {SCHEMA}")
     rows, prefixes = doc.get("actors"), doc.get("external_prefixes")
     if not isinstance(rows, list) or not rows:
         raise RegistryError("actors must be a non-empty list")
@@ -161,6 +161,8 @@ def _proof(author, run_id, grant_id, cron_job):
 
     if cron_job:
         return "cron"
+    if not grant_id and author.lower().endswith(_SUBAGENT):
+        return "run" if run_id else "none"
     # A session fingerprint alone is not evidence of a gateway. Reuse the kernel's
     # worker fence and operator check, not the spelling of a label or grant prefix.
     source = records.comment_proof(author, run_id=run_id, grant_id=grant_id)
@@ -199,7 +201,7 @@ def stamp_comment(conn, comment_id, *, author, run_id=None, session_ref=None, gr
 def _historical_proof(payload, run_id, author, grant_id, cron_job):
     # Never attest old labels using the backfill process. A retained event has to
     # identify this exact comment; no nearest-time or author-only matches.
-    if not isinstance(payload, dict) or payload.get("author", "").strip() != author:
+    if not isinstance(payload.get("author"), str) or payload["author"].strip() != author:
         return "none"
     if grant_id and payload.get("grant_id") == grant_id:
         return "grant"
@@ -215,7 +217,7 @@ def backfill(conn, *, apply=False):
     if apply and record_switch.mode("actors") == "off":
         raise ValueError("enable records.actors before applying")
     counts = Counter()
-    with records._reading("comment attribution"), kb.write_txn(conn):
+    with records._reading("comment attribution"), kb.write_txn(conn) if apply else nullcontext():
         for table in ("tasks", "task_comments", "task_events"):
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                 raise records.RecordsAbsent(table)
@@ -245,5 +247,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="write the missing stamps (default: dry run)")
     args = parser.parse_args()
-    with kb.connect_closing() as conn:
+    with kb.connect_closing() if args.apply else closing(kb.connect_readonly()) as conn:
         print("apply" if args.apply else "dry run", json.dumps(backfill(conn, apply=args.apply), sort_keys=True))

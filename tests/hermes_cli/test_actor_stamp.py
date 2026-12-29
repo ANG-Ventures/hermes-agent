@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_identity as ident, record_switch
+from hermes_cli import kanban_db as kb, kanban_identity as ident, kanban_records as records, record_switch
 from hermes_cli import kanban_close_on_guard as guard, kanban_journal_replay as replay
 from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo
 from tests.hermes_cli import kanban_records_board as rec, test_kanban_records_reviews as reviews
@@ -189,7 +189,7 @@ def test_linear_rebuild(home, monkeypatch):
     tid = reviews._card(a, 'alpha card')
     assert lo.flush(a, tid, transport).status == lo.CONFIRMED
     remote = wire._rid(a, 'card', tid)
-    kb.add_comment(a, tid, 'kanban', 'from our app')
+    kb.add_comment(a, tid, 'kanban', 'synthetic comment')
     outcome = lo.flush(a, tid, transport)
     assert any(c['user'] == wire.ME for c in fake.comments.values()), outcome
     fake.person_comment(remote, '8192a3b4-c5d6-4be2-93a4-7f8091a2b3c4', 'from Linear')
@@ -202,3 +202,23 @@ def test_linear_rebuild(home, monkeypatch):
     assert local == [('kanban', 'automation', 'none', 0)] + rebuilt
     a.close()
     b.close()
+
+def test_failure_modes_and_rollback(home, board):
+    c, tid = board
+    c.execute("CREATE TEMP TRIGGER reject_stamp BEFORE UPDATE OF actor_id ON task_comments "
+              "BEGIN SELECT RAISE(ABORT, 'no stamp'); END")
+    kb.add_comment(c, tid, 'default', 'shadow')
+    rec.switch(home, actors='on')
+    with pytest.raises(sqlite3.IntegrityError, match='no stamp'):
+        kb.add_comment(c, tid, 'default', 'on')
+    assert rows(c) == [('default', None, None, None, None)]
+
+
+def test_backfill_does_not_report_failed_reads_as_empty(home):
+    from hermes_cli import kanban_actors as actors
+    with sqlite3.connect(':memory:') as c:
+        with pytest.raises(records.RecordsAbsent):
+            actors.backfill(c)
+    c.close()
+    with pytest.raises(records.RecordsUnreadable):
+        actors.backfill(c)
