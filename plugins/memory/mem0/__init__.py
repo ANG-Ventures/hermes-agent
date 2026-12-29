@@ -2820,9 +2820,7 @@ class Mem0MemoryProvider(MemoryProvider):
             return [PROFILE_SCHEMA, SEARCH_SCHEMA]
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, save_text.conclude_schema(self._captures_turns())]
         if self._destructive_enabled:
-            schemas += save_text.destructive_schemas(
-                self._curates(), atomic=self._atomic_delete(),
-                direct_cap=(self._config or {}).get("hindsight_direct_delete_cap") is True)
+            schemas += save_text.destructive_schemas(self._curates(), atomic=self._atomic_delete(), config=self._config)
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:

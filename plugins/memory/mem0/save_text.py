@@ -132,14 +132,14 @@ _DELETE_SCHEMA: dict[str, Any] = {
 }
 
 
-def destructive_schemas(by_fact: bool, *, atomic: bool = False, direct_cap: bool = False) -> list[dict[str, Any]]:
+def destructive_schemas(by_fact: bool, *, atomic: bool = False, config: dict | None = None) -> list[dict[str, Any]]:
     note = _FACT_IDS_NOTE if by_fact else ""
     if atomic:
         note += (" Use memory_id or memory_ids, or a literal filter (3–500 characters). "
                  "Batches stop on failure; earlier changes stand. Check each result and any unconfirmed key.")
         def keyed(schema, description):
             props = dict(schema["parameters"]["properties"])
-            if direct_cap and schema is _DELETE_SCHEMA:
+            if schema is _DELETE_SCHEMA and (config or {}).get("hindsight_direct_delete_cap") is True:
                 props["force"] = {"type": "boolean", "description": "Lift the review cap only for confirmed filters or linked deletes, not direct IDs."}
             props["filter"] = {"type": "string", "description": "Literal fact substring. Preview first, then repeat with confirm_token."}
             return {"name": schema["name"], "description": description + note,
