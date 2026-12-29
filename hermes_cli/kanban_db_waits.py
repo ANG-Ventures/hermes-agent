@@ -13,7 +13,6 @@ from typing import Iterable, Optional
 from hermes_cli import record_switch
 from hermes_cli import kanban_records as records
 from hermes_cli.kanban_db_schedule import parse_until_iso
-from hermes_cli.kanban_pr_gate import _gate_ref_text
 
 SCOPES = ("park", "review", "spawn")
 STATES = ("open", "satisfied", "released", "withdrawn")
@@ -178,6 +177,8 @@ def _predicate(spec, at):
 
 
 def _specs(kind, data, body, at):
+    from hermes_cli.kanban_pr_gate import _gate_ref_text
+
     if data.get('waits'):
         return [(name, _target(name, target), None) for name, target in data['waits']]
     if data.get('source') == 'initial_status':
@@ -359,3 +360,103 @@ def reconcile(conn, *, apply=True, source='event'):
 
 def on_tick(conn):
     _project(conn, reconcile)
+
+
+def pr_cards(conn, contexts=None):
+    """Group by card, retaining non-PR and manual holds for the all-clear check."""
+    from hermes_cli import kanban_db as kb, kanban_pr_gate as gate
+
+    groups = {}
+    try:
+        for row in find_open(conn):
+            groups.setdefault(row.task_id, []).append(row)
+        cards = {}
+        for tid, rows in sorted(groups.items()):
+            refs = {}
+            for row in rows:
+                if row.scope == 'park' and row.release_by == 'auto' and row.kind in ('pr_merged', 'pr_deployed'):
+                    repo, number = _target(row.kind, row.target).rsplit('#', 1)
+                    refs[row.id] = gate.PrRef(repo, int(number))
+            if not refs or kb._task_status(conn, tid) != 'blocked':
+                continue
+            snapshot = tuple(rows)
+            if contexts is None or contexts.get(tid) == (snapshot, None):
+                cards[tid] = snapshot, refs
+        return cards
+    except (records.RecordsUnreadable, sqlite3.Error, ValueError, AttributeError) as exc:
+        gate._log.warning('kanban PR-gate: waits unavailable; holding row decisions: %s', exc)
+        return {}
+
+
+def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, warned):
+    from hermes_cli import kanban_pr_gate as gate
+
+    names = tuple(dict.fromkeys(map(str, refs.values())))
+    entries = {ref: resolver.resolve(ref) for ref in dict.fromkeys(refs.values())}
+    missing = [ref for ref, entry in entries.items() if entry is None]
+    if missing:
+        if resolver.budget_exhausted:
+            return gate.GateOutcome(tid, 'budget_exhausted', names, 'lookup budget spent this tick; deferred')
+        for ref in missing:
+            if apply and ref not in warned:
+                gate._log.warning('kanban PR-gate: could not resolve PR state for %s (%s); taking no action', tid, ref)
+                warned.add(ref)
+        return gate.GateOutcome(tid, 'lookup_failed', names, 'PR state lookup failed')
+
+    satisfied, pending = [], []
+    for row in rows:
+        ref = refs.get(row.id)
+        if not ref or entries[ref].state != 'MERGED':
+            continue
+        entry = entries[ref]
+        if row.kind == 'pr_deployed':
+            tree = gate.deploy_tree_for(ref.repo)
+            live = gate._deployment(tree, entry.sha, prefetched, deploy_fn)
+            if not live:
+                if live is False:
+                    pending.append((ref, entry, tree))
+                continue
+        satisfied.append(row.id)
+
+    if len(satisfied) == len(rows):
+        detail = gate._satisfied_sentence(list(entries.items()))
+        if not apply:
+            return gate.GateOutcome(tid, 'unblocked', names, detail)
+        with pr_release(conn, tid, rows):
+            return gate._apply_satisfied(conn, tid, names, detail)
+    if satisfied and apply:
+        from hermes_cli import kanban_db as kb
+
+        with kb.write_txn(conn):
+            if open_waits(conn, tid) == rows and kb._task_status(conn, tid) == 'blocked':
+                close_waits(conn, tid, ids=satisfied, state='satisfied', closed_by='pr_gate')
+    return _wait_hold(conn, tid, names, entries, pending, apply)
+
+
+def _wait_hold(conn, tid, names, entries, pending, apply):
+    from hermes_cli import kanban_pr_gate as gate
+
+    closed = [(r, e) for r, e in entries.items() if e.state == 'CLOSED']
+    if closed:
+        detail = gate._closed_sentence(closed)
+        if apply and not gate._already_flagged_closed(conn, tid, (r for r, _ in closed)):
+            gate._safe_comment(conn, tid, detail)
+        return gate.GateOutcome(tid, 'closed_unmerged', names, detail)
+    if pending:
+        detail = gate._awaiting_deploy_sentence(pending)
+        marker = gate._deploy_marker((tree or gate._UNVERIFIABLE_TREE, e.sha) for _, e, tree in pending)
+        if apply and not gate._has_comment_marker(conn, tid, marker):
+            gate._safe_comment(conn, tid, detail)
+        return gate.GateOutcome(tid, 'awaiting_deploy', names, detail)
+    return gate.GateOutcome(tid, 'held', names, 'at least one wait is still open')
+
+
+def compare_pr_outcomes(conn, cards, outcomes, resolver, prefetched, deploy_fn):
+    from hermes_cli import kanban_pr_gate as gate
+
+    old = {o.task_id: o.action for o in outcomes}
+    new = {tid: pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, False, set()).action
+           for tid, (rows, refs) in cards.items()}
+    for tid in old.keys() | new.keys():
+        if old.get(tid) != new.get(tid):
+            gate._log.warning('kanban PR-gate shadow %s: text=%s waits=%s', tid, old.get(tid), new.get(tid))

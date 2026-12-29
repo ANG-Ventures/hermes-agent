@@ -1,54 +1,11 @@
 """Re-evaluate kanban blocks whose premise is an external GitHub PR.
 
-A worker that finishes its code and needs a sibling PR merged before it can
-continue blocks with a reason like ``"merge PR #787 then unblock me"``. Nothing
-in the dispatcher ever re-read that reason, so the card sat ``blocked`` until a
-human board sweep noticed — measured 2026-09-21: six ``needs_input`` cards held
-up to **12 hours** on gates whose referenced PRs had already merged.
-
-With records.waits on, only explicit automatic PR park rows count. Shadow
-compares those decisions without changing the legacy answer. Legacy ticks:
-
-1. parse the LAST ``blocked``-family event's reason for PR references,
-2. resolve each reference's state through ``gh`` (bounded + cached),
-3. drop HISTORY refs — a PR that had already merged when the card blocked (or
-   that this gate already resolved for this card) cannot be what the card is
-   waiting on; it is context the worker cited, not the gate,
-4. when EVERY remaining referenced PR is MERGED, unblock the card, post the
-   evidence as a comment, and write one ``gate_auto_resolved`` event so a
-   sweep can count it. A reason whose refs are ALL history is left alone.
-
-Step 3 exists because of t_20b94ef5 (2026-09-24): blocked twice with
-``kind=dependency`` on an unmerged sibling CARD, both reasons mentioning the
-long-merged PR #953 as background. Both times the gate read #953 as the gate
-condition, unblocked the card within minutes, and respawned a worker for
-nothing (runs 8911, 8934).
-
-Deliberate non-actions, each one a fail-safe:
-
-* only ``needs_input`` / ``capability`` / ``dependency`` block kinds — a
-  ``transient`` or un-typed block is not a "waiting on an external object" claim;
-* a reason naming no PR is never touched, and burns no lookup budget;
-* a bare ``#N`` with no unambiguous repo context is dropped rather than guessed;
-* CLOSED-unmerged posts ONE advisory comment and never unblocks;
-* any lookup failure is a no-op plus one WARN — never a page, never an unblock;
-* MERGED is not DEPLOYED: when the card's reason or body names a deploy tree
-  (``~/.hermes`` or ``~/.hermes/runtime/hermes-agent``) and the PR's repo
-  maps to one (:data:`DEPLOY_TREES`), the merge commit must also be an
-  ancestor of that tree's HEAD. Until it is, the card stays blocked and gets
-  ONE ``MERGED, awaiting deploy`` comment (t_289e8020: t_2789cbae was
-  re-unblocked twice into the same wall while ``~/.hermes`` sat 195 commits
-  behind origin/main).
-* a block reason that SAYS the gate is a deploy (``merged but NOT deployed``,
-  ``gate = #401 DEPLOYED``) is a deploy premise even without naming a tree. A
-  mapped repo gets the ancestry check above; an unmapped repo has no provable
-  live SHA, so the card is held with ONE ``awaiting deploy (unverifiable)``
-  comment and a human unblocks it (t_a7287385: t_213f5d63 was re-unblocked
-  three times on the merge of Kyzcreig/pipecat-house-voice#401, which is
-  deployed by Apollo, not into a local tree);
-* a reason that reserves the unblock for an owner (``Apollo owns the
-  unblock``, ``only Apollo should unblock``, ``do not auto-unblock``) is never
-  a gate candidate at all.
+With records.waits on, only automatic PR park rows count. A merge satisfies
+pr_merged; pr_deployed additionally requires ancestry in the mapped tree.
+Shadow compares decisions without changing the legacy answer. Off and shadow
+use the last block reason, excluding owner holds, unrelated predicates and
+historical references. Both paths share the bounded cache, deploy probes,
+closed-without-merge advisory and gate_auto_resolved evidence.
 
 Harness safety
 --------------
@@ -87,7 +44,6 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from hermes_cli import kanban_db_waits as waits
-from hermes_cli.kanban_records import RecordsUnreadable
 
 _log = logging.getLogger(__name__)
 
@@ -1693,32 +1649,6 @@ def _blocked_gate_refs(
     return candidates
 
 
-def _wait_cards(conn, contexts=None):
-    """Group by card, retaining non-PR and manual holds for the all-clear check."""
-    from hermes_cli import kanban_db as kb
-
-    groups = {}
-    try:
-        for row in waits.find_open(conn):
-            groups.setdefault(row.task_id, []).append(row)
-        cards = {}
-        for tid, rows in sorted(groups.items()):
-            refs = {}
-            for row in rows:
-                if row.scope == 'park' and row.release_by == 'auto' and row.kind in ('pr_merged', 'pr_deployed'):
-                    repo, number = row.target.rsplit('#', 1)
-                    refs[row.id] = PrRef(repo, int(number))
-            if not refs or kb._task_status(conn, tid) != 'blocked':
-                continue
-            snapshot = tuple(rows)
-            if contexts is None or contexts.get(tid) == (snapshot, None):
-                cards[tid] = snapshot, refs
-        return cards
-    except (RecordsUnreadable, sqlite3.Error, ValueError, AttributeError) as exc:
-        _log.warning('kanban PR-gate: waits unavailable; holding row decisions: %s', exc)
-        return {}
-
-
 def _prefetch_refs(conn, contexts, deploy_checks):
     mode = waits.mode()
     if mode != 'on':
@@ -1730,7 +1660,7 @@ def _prefetch_refs(conn, contexts, deploy_checks):
             yield from refs
     # Legacy requests always have first claim on both budgets in shadow.
     if mode != 'off':
-        for tid, (rows, refs) in _wait_cards(conn).items():
+        for tid, (rows, refs) in waits.pr_cards(conn).items():
             if mode == 'on':
                 contexts[tid] = (rows, None)
             for row in rows:
@@ -1895,49 +1825,6 @@ def _prefetch_deploys(
 # ---------------------------------------------------------------------------
 
 
-def _wait_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, warned):
-    names = tuple(dict.fromkeys(map(str, refs.values())))
-    entries = {ref: resolver.resolve(ref) for ref in dict.fromkeys(refs.values())}
-    missing = [ref for ref, entry in entries.items() if entry is None]
-    if missing:
-        if resolver.budget_exhausted:
-            return GateOutcome(tid, 'budget_exhausted', names, 'lookup budget spent this tick; deferred')
-        for ref in missing:
-            if apply and ref not in warned:
-                _log.warning('kanban PR-gate: could not resolve PR state for %s (%s); taking no action', tid, ref)
-                warned.add(ref)
-        return GateOutcome(tid, 'lookup_failed', names, 'PR state lookup failed')
-
-    satisfied, pending = [], []
-    for row in rows:
-        ref = refs.get(row.id)
-        if not ref or entries[ref].state != 'MERGED':
-            continue
-        entry = entries[ref]
-        if row.kind == 'pr_deployed':
-            tree = deploy_tree_for(ref.repo)
-            live = _deployment(tree, entry.sha, prefetched, deploy_fn)
-            if not live:
-                if live is False:
-                    pending.append((ref, entry, tree))
-                continue
-        satisfied.append(row.id)
-
-    if len(satisfied) == len(rows):
-        detail = _satisfied_sentence(list(entries.items()))
-        if not apply:
-            return GateOutcome(tid, 'unblocked', names, detail)
-        with waits.pr_release(conn, tid, rows):
-            return _apply_satisfied(conn, tid, names, detail)
-    if satisfied and apply:
-        from hermes_cli import kanban_db as kb
-
-        with kb.write_txn(conn):
-            if waits.open_waits(conn, tid) == rows and kb._task_status(conn, tid) == 'blocked':
-                waits.close_waits(conn, tid, ids=satisfied, state='satisfied', closed_by='pr_gate')
-    return _wait_hold(conn, tid, names, entries, pending, apply)
-
-
 def _deployment(tree, sha, prefetched, deploy_fn):
     if not tree or not sha:
         return False
@@ -1945,24 +1832,9 @@ def _deployment(tree, sha, prefetched, deploy_fn):
         return prefetched.deployed.get((tree, sha))
     try:
         return bool(deploy_fn(tree, sha))
-    except Exception:  # health: allow BLE001 -- unprovable deploy holds
+    except Exception:
+        _log.debug("kanban PR-gate: deploy probe failed", exc_info=True)
         return False
-
-
-def _wait_hold(conn, tid, names, entries, pending, apply):
-    closed = [(r, e) for r, e in entries.items() if e.state == 'CLOSED']
-    if closed:
-        detail = _closed_sentence(closed)
-        if apply and not _already_flagged_closed(conn, tid, (r for r, _ in closed)):
-            _safe_comment(conn, tid, detail)
-        return GateOutcome(tid, 'closed_unmerged', names, detail)
-    if pending:
-        detail = _awaiting_deploy_sentence(pending)
-        marker = _deploy_marker((tree or _UNVERIFIABLE_TREE, e.sha) for _, e, tree in pending)
-        if apply and not _has_comment_marker(conn, tid, marker):
-            _safe_comment(conn, tid, detail)
-        return GateOutcome(tid, 'awaiting_deploy', names, detail)
-    return GateOutcome(tid, 'held', names, 'at least one wait is still open')
 
 
 def reevaluate_pr_gates(
@@ -1976,9 +1848,8 @@ def reevaluate_pr_gates(
 ) -> list[GateOutcome]:
     """Re-evaluate every in-scope blocked card against its referenced PRs.
 
-    Returns one :class:`GateOutcome` per card that actually named a PR — cards
-    whose block reason mentions none are skipped entirely and never appear in
-    the result (nor consume any lookup budget).
+    Return one GateOutcome per candidate. With records.waits on, an automatic
+    PR wait is required; otherwise use the legacy block reason.
 
     Safe to call on every dispatcher tick: bounded lookups, cached results, and
     every uncertain path degrades to no action.
@@ -2001,26 +1872,11 @@ def reevaluate_pr_gates(
 
     mode = waits.mode()
     contexts = prefetched.contexts if prefetched is not None and mode == 'on' else None
-    cards = _wait_cards(conn, contexts) if mode != 'off' else {}
-    outcomes = []
-    if mode != 'on':
-        outcomes = _text_outcomes(conn, resolver, prefetched, deploy_fn)
-    if mode == 'off':
-        return outcomes
+    cards = waits.pr_cards(conn, contexts) if mode != 'off' else {}
     warned = set()
-    decisions = [_wait_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, mode == 'on', warned)
-                 for tid, (rows, refs) in cards.items()]
     if mode == 'on':
-        return decisions
-    old = {o.task_id: o.action for o in outcomes}
-    new = {o.task_id: o.action for o in decisions}
-    for tid in old.keys() | new.keys():
-        if old.get(tid) != new.get(tid):
-            _log.warning('kanban PR-gate shadow %s: text=%s waits=%s', tid, old.get(tid), new.get(tid))
-    return outcomes
-
-
-def _text_outcomes(conn, resolver, prefetched, deploy_fn):
+        return [waits.pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, True, warned)
+                for tid, (rows, refs) in cards.items()]
     outcomes: list[GateOutcome] = []
     warned_failures: set[tuple[str, int]] = set()
     # Re-read and re-parse under the caller's dispatch lock. This is the state
@@ -2127,16 +1983,7 @@ def _text_outcomes(conn, resolver, prefetched, deploy_fn):
                 # Filtered out above as history: it is not the gate, so its
                 # deploy state cannot hold the card either.
                 continue
-            if tree is None or not entry.sha:
-                pending.append((ref, entry, tree))
-                continue
-            if prefetched is not None:
-                live = prefetched.deployed.get((tree, entry.sha))
-            else:
-                try:
-                    live = bool(deploy_fn(tree, entry.sha))
-                except Exception:
-                    live = False
+            live = _deployment(tree, entry.sha, prefetched, deploy_fn)
             if live is None:
                 unverified = True
             elif not live:
@@ -2163,6 +2010,8 @@ def _text_outcomes(conn, resolver, prefetched, deploy_fn):
         detail = _satisfied_sentence(resolved)
         outcomes.append(_apply_satisfied(conn, task_id, names, detail))
 
+    if mode == 'shadow':
+        waits.compare_pr_outcomes(conn, cards, outcomes, resolver, prefetched, deploy_fn)
     return outcomes
 
 
