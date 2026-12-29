@@ -55,6 +55,37 @@ def test_no_pr_prose(board, tmp_path, monkeypatch, caplog, switch):
             check()
 
 
+def test_example_is_not_a_no_pr_declaration(board, monkeypatch):
+    mode(monkeypatch, 'on')
+    body = 'Example:\n~~~~yaml\n```\nno_pr: example\n~~~~'
+    tid = kb.create_task(board, title='report', body=body)
+    task = kb.get_task(board, tid)
+    assert not survivor._no_pr(board, task, None)
+    assert survivor._no_pr(board, task, {'no_pr': True})
+    attrs.set_attr(board, tid, 'no_pr', 'report', source='operator')
+    assert survivor._no_pr(board, task, None)
+    tid = kb.create_task(board, title='report', body=body + '\nno_pr: deliver report')
+    assert survivor._no_pr(board, kb.get_task(board, tid), None)
+
+
+def test_pending_terminal_resource_at_cutover(board, monkeypatch):
+    from hermes_cli import kanban_attr_backfill
+
+    mode(monkeypatch, 'off')
+    tid = kb.create_task(board, title='demo', body='keep-alive: demo', assignee='daedalus')
+    assert kb.claim_task(board, tid)
+    resources.kanban_run_resource(board, tid, 'container', 'demo', 'localhost')
+    assert kb.complete_task(board, tid, summary='demo')
+    mode(monkeypatch, 'shadow')
+    kanban_attr_backfill.reconcile(board, apply=True)
+    assert not kanban_attr_backfill.reconcile(board)[1]
+    mode(monkeypatch, 'on')
+    assert resources.release_finished(board, dry_run=True)[0]['action'] == 'kept'
+    assert not attrs.read_attrs(board, tid, 'keep_alive')
+    assert resources.release_finished(board, runner=lambda argv: pytest.fail('stopped'))[0]['reason'] == 'demo'
+    assert attrs.read_attrs(board, tid, 'keep_alive')[0].value == 'demo'
+
+
 def test_scope_rows_and_any(board, monkeypatch):
     tid = kb.create_task(board, title='scope', body='See unrelated/example.py')
     attrs.set_attr(board, tid, 'scope_path', 'src/a.py', source='flag')
@@ -95,6 +126,8 @@ def test_mint_uses_projection_and_preserves_retired_gate(monkeypatch):
     monkeypatch.setattr(mint, 'foreign_origin_slug', lambda *a: 'live/r')
     assert retired.refusal('Repo: live/r, https://github.com/old/r/pull/2')
     assert mint.rewrite('worktree', '/ws', None, 'Repo: live/r, old/r') is None
+    assert mint.rewrite('worktree', '/ws', None, 'Repo: https://github.com/live/r/tree/main') is None
+    assert mint.rewrite('worktree', '/ws', None, 'Repo: https://github.com/live/r.git')
     assert publish.add_no_publish_line('kind: review', None).endswith(publish.NO_PUBLISH_LINE)
     text = 'kind: review\n**publish-ok**: requested'
     assert publish.add_no_publish_line(text, None) == text

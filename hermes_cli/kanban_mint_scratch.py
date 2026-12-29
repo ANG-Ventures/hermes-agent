@@ -125,12 +125,13 @@ def rewrite(workspace_kind: Optional[str], workspace_path: Optional[str], branch
     if branch_name and stated and stated.group(1) != branch_name:
         return None  # the body names another branch: converting would drop the requested one
     mode = record_switch.mode("attrs")
-    if mode != "on":
-        named = _repo_line_slugs(text)
+    # Projection identifies the repo even in a tree/blob URL. Preserve the
+    # stricter clone-target check before dropping the requested worktree.
+    named = _repo_line_slugs(text)
     if mode != "off":
         projected = [a.value for a in attrs.attrs_from_body(text) if a.name == "repo"]
         if mode == "on":
-            named = projected
+            named.extend(projected)
         elif set(named) != set(projected):
             _log.warning("records.attrs shadow: scratch repo declarations differ")
     if any(n != slug.lower() for n in named):

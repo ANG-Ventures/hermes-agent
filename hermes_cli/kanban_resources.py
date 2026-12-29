@@ -82,11 +82,23 @@ def keep_alive_reason(body: Optional[str]) -> Optional[str]:
     return m.group(1).strip() if m else None
 
 
-def _keep_alive(conn, row, mode):
+def _keep_alive(conn, row, mode, *, dry_run):
     if mode == "off":
         return keep_alive_reason(row["body"])
     try:
-        rows = attrs.read_attrs(conn, row["task_id"], "keep_alive")
+        tid = row["task_id"]
+        rows = attrs.read_attrs(conn, tid, "keep_alive")
+        # Open-card backfill skips terminal cards. Migrate pending cleanup in
+        # the claim transaction, but never resurrect a removed declaration.
+        if mode == "on" and not rows and (reason := keep_alive_reason(row["body"])):
+            with records._reading("keep_alive history"):
+                seen = conn.execute("SELECT 1 FROM task_attrs WHERE task_id=? AND name='keep_alive' LIMIT 1",
+                                    (tid,)).fetchone()
+            if not seen:
+                if dry_run:
+                    return reason
+                attrs.set_attr(conn, tid, "keep_alive", reason, source="body")
+                rows = attrs.read_attrs(conn, tid, "keep_alive")
     except records.RecordsUnreadable as exc:
         if mode == "on":
             raise  # abort the claim transaction before any stop
@@ -335,7 +347,7 @@ def release_finished(
         registry = fleet_hosts() if rows else frozenset()
         mode = record_switch.mode("attrs") if rows else "off"
         for row in rows:
-            run_id, keep = int(row["run_id"]), _keep_alive(conn, row, mode)
+            run_id, keep = int(row["run_id"]), _keep_alive(conn, row, mode, dry_run=dry_run)
             items = _load(row["resources"])
             settled: list[dict] = []
             changed = False

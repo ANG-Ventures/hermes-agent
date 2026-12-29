@@ -3282,12 +3282,31 @@ _NO_PR_RE = re.compile(r"\bno[- ]pr\b", re.IGNORECASE)
 _WORKER_UPLOADERS = frozenset({"worker", "agent"})
 
 
+def _declared_no_pr(rows, body):
+    # A body row may have been projected from a fenced example. Typed
+    # declarations need no corroboration. Match card_declared_scope fences.
+    if not rows or any(row.source != "body" for row in rows):
+        return bool(rows)
+    fence = None
+    for line in (body or "").splitlines():
+        marker = kb._FENCE_RE.match(line)
+        if fence is None:
+            if marker:
+                fence = marker[1]
+            elif attrs._NO_PR.fullmatch(line):
+                return True
+        elif marker and marker[1].startswith(fence) and not line[marker.end():].strip():
+            fence = None
+    return False
+
+
 def _no_pr(conn, task, metadata):
     mode = record_switch.mode("attrs")
     explicit = bool((metadata or {}).get("no_pr"))
     if mode != "off":
         try:
-            declared = bool(attrs.read_attrs(conn, task.id, "no_pr")) or explicit
+            rows = attrs.read_attrs(conn, task.id, "no_pr")
+            declared = explicit or _declared_no_pr(rows, task.body)
         except records.RecordsUnreadable as exc:
             if mode == "on":
                 raise SurvivorUnavailable(f"survivor_unavailable: cannot read no_pr for {task.id}") from exc
