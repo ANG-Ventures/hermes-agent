@@ -216,6 +216,7 @@ def _model_flow_custom(config):
         # A previous endpoint's key_env pointer would outrank the credential written below.
         model.pop("key_env", None)
         model.pop("api_key_env", None)
+        model.pop("saved_alias", None)
         if custom_key_env:
             model["api_key"] = f"${{{custom_key_env}}}"
         if api_mode:
@@ -444,6 +445,7 @@ def _model_flow_named_custom(config, provider_info):
     # (key_env outranks the provider entry's own key at resolution time).
     model.pop("key_env", None)
     model.pop("api_key_env", None)
+    model.pop("saved_alias", None)
     if provider_key:
         model["provider"] = custom_provider_slug(name, provider_key)
         model.pop("base_url", None)

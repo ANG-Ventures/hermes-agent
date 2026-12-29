@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 from hermes_cli.providers import custom_provider_aliases, custom_provider_slug, normalize_provider
 from agent.custom_entry_pool import (bare_custom_key_owner, bare_custom_withheld, custom_entry_for_endpoint,
@@ -126,7 +126,8 @@ def _main_endpoint_probe_key(rp, model_cfg: dict[str, Any], base_url: str) -> Op
     provider = _clean(model_cfg.get("provider")).lower()
     implicit = provider in ("", "auto")
     entry = None if implicit else rp._get_named_custom_provider(provider)
-    if entry and _clean(entry.get("base_url")).rstrip("/") == _clean(base_url).rstrip("/"):
+    if entry and _clean(entry.get("base_url")).rstrip("/") == _clean(base_url).rstrip("/") and not (
+            provider == "custom" and alias_holds_model_key(model_cfg)):
         return _named_entry_probe_key(rp, entry, base_url)
     custom = not implicit and (provider == "custom" or rp._resolves_to_custom(provider))
     return _model_block_probe_key(rp, model_cfg, base_url, custom=custom, env_keys=custom or implicit)
@@ -1011,6 +1012,183 @@ def _resolve_direct_alias_runtime(requested_provider: str, explicit_api_key: Opt
     return _custom_runtime(rp, base_url, api_key, None, source="direct-alias", requested_provider=requested_provider)
 
 
+# ── a ``model:`` block that is an alias ─────────────────────────────────────────────────────
+
+
+class AliasPickUnclear(ValueError):
+    """A keyless saved block on a URL that several aliases share, each with a key of its own."""
+
+
+class _AliasRow(NamedTuple):
+    name: str
+    alias: Any  # model_switch.DirectAlias
+    managed_key: bool  # its key is a literal in the managed file, which a saved pick leaves out
+
+
+def _url_alias_rows(config: dict[str, Any]) -> list[_AliasRow]:
+    """The user's aliases that name their own endpoint."""
+    from hermes_cli.model_switch_providers import managed_literal_key, user_alias_table
+    model = config.get("model")
+    tables = (config.get("model_aliases"), model.get("aliases") if isinstance(model, dict) else None)
+    if not any(isinstance(row, dict) and row.get("base_url") for t in tables if isinstance(t, dict) for row in t.values()):
+        return []
+    from hermes_cli.model_switch import _load_direct_aliases
+    aliases = _load_direct_aliases(config)[0]
+    return [_AliasRow(name, aliases[name], managed_literal_key(config, section, row))
+            for name, (section, row) in user_alias_table(config).items() if name in aliases and aliases[name].base_url]
+
+
+def configured_default(config: dict[str, Any]) -> str:
+    """``model.default`` as written: a model id, or the name of an alias."""
+    model = config.get("model")
+    if isinstance(model, dict):
+        model = model.get("default") or model.get("model")
+    return model.strip() if isinstance(model, str) else ""
+
+
+def configured_model(config: dict[str, Any]) -> str:
+    """:func:`configured_default`, or the model id of the alias it names when that alias has its own endpoint."""
+    default = configured_default(config)
+    return next((row.alias.model for row in _url_alias_rows(config) if row.name == default.lower()), default)
+
+
+def _declares_key(block: dict[str, Any]) -> bool:
+    return any(_clean(block.get(k)) for k in ("api_key", "api", "key_env", "api_key_env"))
+
+
+def _saved_alias_rows(config: dict[str, Any], model_cfg: dict[str, Any]) -> list[_AliasRow]:
+    """The aliases a keyless ``model:`` block with a ``base_url`` can be the saved pick of. A built-in vendor's block on
+    a host that is not the vendor's: every alias there with a key of its own (saves before #2115 kept the vendor's name,
+    and the next start sent the vendor's key to that host). A bare ``custom`` block: an alias of the block's own model, and
+    the one ``saved_alias`` names when it does, whose key the save left in the managed file, or whose ``${VAR}`` is blank."""
+    from agent.custom_entry_pool import builtin_pool_address
+    from hermes_cli.route_identity import provider_owns_route
+    provider, url = _clean(model_cfg.get("provider")).lower(), _route_key(model_cfg.get("base_url"))
+    if not provider or not url or _declares_key(model_cfg):
+        return []
+    rows = [row for row in _url_alias_rows(config) if _route_key(row.alias.base_url) == url]
+    if not rows or (provider != "custom" and named_custom_provider_config_path(provider, config)):
+        return []
+    mine = [row for row in rows if row.alias.model.lower() == _clean(model_cfg.get("default")).lower()]
+    if provider == "custom" or _rp()._resolves_to_custom(provider):
+        if saved := _clean(model_cfg.get("saved_alias")).lower():
+            return [r for r in mine if r.name == saved]  # that alias or none: another one's key is another account's
+        blank = [r for r in mine if r.alias.key_blank and isinstance(model_cfg.get("api_key"), str)]
+        return blank or [r for r in mine if r.managed_key]
+    if not builtin_pool_address(normalize_provider(provider)) or provider_owns_route(provider, url, config, metadata=False):
+        return []
+    return [row for row in mine or rows if row.alias.api_key or row.alias.key_env or row.alias.key_blank]
+
+
+def alias_key_paths(config: dict[str, Any]) -> set[tuple[str, ...]]:
+    """Config paths of the alias keys the ``model:`` block runs on, whether or not *config* still holds the keys: the
+    alias ``model.default`` names, the one ``saved_alias`` names, and every alias at the host of a vendor's old save."""
+    from hermes_cli.model_switch_providers import user_alias_table
+    from hermes_cli.route_identity import provider_owns_route
+    model = config.get("model")
+    if not isinstance(model, dict):
+        return set()
+    provider, url = _clean(model.get("provider")).lower(), _route_key(model.get("base_url"))
+    names, inferred = {configured_default(config).lower()}, not _declares_key(model) and "api_key" not in model
+    if inferred and provider == "custom":
+        names.add(_clean(model.get("saved_alias")).lower())
+    foreign = inferred and bool(url) and provider != "custom" and not named_custom_provider_config_path(provider, config) \
+        and not provider_owns_route(provider, url, config, metadata=False)
+    table = {name: section for name, (section, row) in user_alias_table(config).items()
+             if isinstance(row, dict) and row.get("base_url")
+             and (name in names or (foreign and _route_key(row["base_url"]) == url))}
+    nested = model.get("aliases")
+    return {(*section.split("."), str(name), "api_key")
+            for section, rows in (("model_aliases", config.get("model_aliases")), ("model.aliases", nested))
+            for name in (rows if isinstance(rows, dict) else ()) if table.get(str(name).strip().lower()) == section}
+
+
+def is_saved_alias_block(model_cfg: Any) -> bool:
+    """Whether ``model.base_url`` is an alias's host, so the key of the vendor ``model.provider`` names stays away."""
+    return isinstance(model_cfg, dict) and bool(model_cfg.get("base_url")) and bool(
+        _saved_alias_rows(_rp().load_config() or {}, model_cfg))
+
+
+def typed_key_host(provider: Any, typed_key: Any, typed_url: Any) -> Optional[str]:
+    """The endpoint of a launch: *typed_url*, or the saved alias's host when only a key was typed for that saved route.
+    For a person's key only. A fallback or side-task entry's own key belongs to its provider, never to this host."""
+    rp = _rp()
+    block = rp._get_model_config() if typed_key and not typed_url else {}
+    if block and rp._same_registered_provider(_clean(provider).lower(), rp._cfg_provider(block)) and is_saved_alias_block(block):
+        return str(block["base_url"])
+    return typed_url or None
+
+
+def saved_alias_pick(requested_provider: Any, config: dict[str, Any], model_cfg: dict[str, Any]) -> Optional[_AliasRow]:
+    """The alias a keyless ``model:`` block is the saved pick of (:func:`_saved_alias_rows`), when *requested_provider*
+    is the block's. Reads config only. Refuses a blank key as a pick of the alias does, and a choice between keys."""
+    from hermes_cli.model_switch_providers import AliasKeyBlank
+    wanted, held = (normalize_provider(_clean(p).lower()) for p in (requested_provider, model_cfg.get("provider")))
+    rows = _saved_alias_rows(config, model_cfg) if wanted == held else []
+    if not rows and wanted == held == "custom" and not _declares_key(model_cfg):
+        if saved := _clean(model_cfg.get("saved_alias")):
+            raise AliasPickUnclear(f"The saved model is the alias `{saved}`, which is no longer configured with the saved "
+                                   "endpoint and model. Pick a model with /model and save it.")
+    if len({(row.alias.api_key, row.alias.key_env) for row in rows}) > 1:
+        raise AliasPickUnclear(f"The saved model uses the endpoint of the aliases {', '.join(f'`{r.name}`' for r in rows)}, "
+                               "which have different keys, and does not say which one. Pick one with /model and save it.")
+    if rows and rows[0].alias.key_blank:
+        raise AliasKeyBlank(rows[0].name)
+    return rows[0] if rows else None
+
+
+def configured_alias_runtime(requested_provider: Any, target_model: Optional[str], *,
+                             by_name: bool) -> Optional[dict[str, Any]]:
+    """The alias's own route when the ``model:`` block is one, else None: ``model.default`` names an alias with an
+    endpoint (*by_name*: the caller asked for the configured route, not for a provider), or :func:`saved_alias_pick`.
+    An alias key that resolves to nothing goes out as the keyless placeholder: no entry on that URL and no vendor
+    stands in for it."""
+    from hermes_cli.model_switch import direct_alias_api_key
+    from hermes_cli.model_switch_providers import AliasKeyBlank
+    rp = _rp()
+    config, model_cfg = rp.load_config() or {}, rp._configured_model_section()
+    default, target, api_mode = configured_default(config).lower(), _clean(target_model).lower(), None
+    row = next((r for r in _url_alias_rows(config) if r.name == default), None) if by_name else None
+    if row is None:
+        if _clean(requested_provider).lower() == "custom" and target not in ("", default) and has_named_custom_provider("custom"):
+            return None  # another model of the entry literally named ``custom``
+        row, api_mode = saved_alias_pick(requested_provider, config, model_cfg), rp._parse_api_mode(model_cfg.get("api_mode"))
+    elif target not in ("", default, row.alias.model.lower()):
+        return None
+    if row is None:
+        return None
+    if row.alias.key_blank:
+        raise AliasKeyBlank(row.name)
+    key = direct_alias_api_key(row.alias)
+    if not (key or row.alias.api_key or row.alias.key_env):
+        return _resolve_direct_alias_runtime("custom", None, row.alias.base_url)
+    return _custom_runtime(rp, row.alias.base_url.strip().rstrip("/"), key, api_mode, source="direct-alias",
+                           requested_provider="custom")
+
+
+def alias_holds_model_key(model_cfg: dict[str, Any]) -> bool:
+    """Whether the key a bare ``custom`` block declares is the one an alias of its URL and model declares: a saved pick."""
+    if _clean(model_cfg.get("provider")).lower() != "custom" or not _declares_key(model_cfg):
+        return False
+    key, env, url = (_clean(model_cfg.get(k)) for k in ("api_key", "key_env", "base_url"))
+    model = _clean(model_cfg.get("default")).lower()
+    return any(_route_key(row.alias.base_url) == _route_key(url) and row.alias.model.lower() == model and (row.alias.api_key == key if key else row.alias.key_env == env)
+               for row in _url_alias_rows(_rp().load_config() or {}))
+
+
+def _saved_route_beats_entry(entry: dict[str, Any], target_model: Optional[str], config: dict[str, Any]) -> bool:
+    """Whether bare ``custom`` means the saved ``model:`` block, not the entry literally named ``custom``: the block is
+    a ``custom`` route for this model on another URL, or a saved alias pick on the entry's. Any other key beside the
+    entry's own URL is a leftover, and the entry's wins."""
+    model_cfg = config.get("model")
+    if not isinstance(model_cfg, dict) or _clean(model_cfg.get("provider")).lower() != "custom":
+        return False
+    url = _clean(model_cfg.get("base_url"))
+    if not url or _clean(target_model).lower() not in ("", configured_default(config).lower()):
+        return False
+    return _route_key(url) != _route_key(entry.get("base_url")) or alias_holds_model_key(model_cfg)
+
+
 def _opencode_family_for_custom(requested_provider: str, base_url: str) -> Optional[str]:
     """OpenCode family by provider name, else by opencode.ai host (``/zen/go`` => opencode-go)."""
     # Custom providers in the OpenCode family (name extends opencode-go/zen, or base_url hosted on
@@ -1055,7 +1233,9 @@ def _resolve_named_custom_runtime(*, requested_provider: str, explicit_api_key: 
     if custom_provider is None:
         custom_provider = (rp._get_named_custom_provider(requested_provider) if config is None
                            else _get_named_custom_provider(requested_provider, config=config))
-    if not custom_provider:
+    entry_url_typed = custom_provider and explicit_base_url and _route_key(explicit_base_url) == _route_key(custom_provider.get("base_url"))
+    if not custom_provider or (_clean(requested_provider).lower() == "custom" and not entry_url_typed and _saved_route_beats_entry(
+            custom_provider, target_model, rp.load_config() if config is None else config)):
         return None
     base_url = ((explicit_base_url or "").strip() or custom_provider.get("base_url", "")).rstrip("/")
     if not base_url:

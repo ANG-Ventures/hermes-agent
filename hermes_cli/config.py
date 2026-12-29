@@ -757,8 +757,8 @@ def clear_model_endpoint_credentials(
         # Leaving it behind on a provider switch routes the NEW provider's
         # requests to the OLD endpoint's env var — same staleness class as an
         # inline api_key, so it clears under the same flag.
-        model_cfg.pop("key_env", None)
-        model_cfg.pop("api_key_env", None)
+        for pointer in ("key_env", "api_key_env", "saved_alias"):
+            model_cfg.pop(pointer, None)
     if clear_api_mode:
         model_cfg.pop("api_mode", None)
     if clear_base_url:

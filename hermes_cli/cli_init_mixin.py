@@ -249,6 +249,8 @@ class CLIInitMixin:
                 )
                 _named_custom = None
             _provider_default = str((_named_custom or {}).get("model") or "").strip()
+            if _named_custom and provider.strip().lower() == "custom":
+                provider = "custom:custom"  # typed: the entry of that name, never a saved bare ``custom`` route
         _startup_provider_override = _startup_base_url_override = _startup_api_key_override = ""
         if self.model and not _provider_default:
             from hermes_cli.model_switch import AliasKeyBlank, resolve_startup_model_route
@@ -269,6 +271,7 @@ class CLIInitMixin:
                 _startup_route = None  # the resumed session runs its own frozen route, not the config default
             if _startup_route is not None:
                 self.model = _startup_route.model
+                provider = provider and (_startup_route.provider or provider)  # "custom": its key is not for the alias's host
                 _startup_provider_override = _startup_route.provider
                 _startup_base_url_override = _startup_route.base_url
                 _startup_api_key_override = _startup_route.api_key

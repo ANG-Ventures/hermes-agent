@@ -401,6 +401,15 @@ When an alias sets neither, the key is resolved from the alias **host** —
 happened to be active before the switch, so switching to an alias cannot send
 one provider's secret to another provider's host.
 
+The same holds when you save the pick (`/model <alias> --global`) or name an
+alias with a `base_url` as `model.default`: the next start uses the alias's
+endpoint with the alias's key in the CLI, the TUI, chats and scheduled jobs
+(not jobs created with `pinned`). If the variable in its
+`api_key` is set but empty, the start is refused; a `key_env` with no value
+starts without a key. Neither borrows another account's. `--provider <vendor> -m <alias>` sends the
+vendor's key only to the vendor's own host or to a `model.base_url` you already
+run that vendor on; for a proxy, set `key_env` on the alias.
+
 **Short string form (`model.aliases.<name>: provider/model`)** — convenient from the shell because `hermes config set` writes scalars and now also parses inline list/mapping literals, though this short alias form still can't carry a custom `base_url`:
 
 ```bash
