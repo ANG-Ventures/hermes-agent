@@ -72,6 +72,15 @@ def test_hold_assignment_and_review_claim_return(c, monkeypatch):
     assert turn(c, tid, "verdict", "human:one") == wid
 
 
+def test_approval_while_claimed_survives_return(c):
+    tid = review(c)
+    assert kb.claim_review_task(c, tid)
+    approve(c, tid)
+    wid = turn(c, tid, "land")
+    assert kb.release_unbound_review_claim(c, tid, reason="return")
+    assert turn(c, tid, "land") == wid
+
+
 def test_all_own_merges_and_open_evidence(c):
     tid = review(c)
     approve(c, tid)
@@ -82,11 +91,11 @@ def test_all_own_merges_and_open_evidence(c):
     for n, role in [(21, "implements"), (22, "implements"), (23, "works_on")]:
         c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES (?,'o/r',?,?, 'verb',1)",
                   (tid, n, role))
-    c.execute("UPDATE card_prs SET ended_at=2,end_reason='merged' WHERE number!=22")
+    c.execute("UPDATE card_prs SET ended_at=2,end_reason='merged' WHERE role='implements' AND number!=22")
     kb.add_comment(c, tid, "worker", "partial")
     turn(c, tid, "land")
     c.execute("UPDATE card_prs SET ended_at=3,end_reason='merged' WHERE number=22")
-    waits.on_tick(c, waits.pending_repairs(c))
+    assert kb.recompute_ready(c) == 0
     turn(c, tid, "live_evidence")
     assert not waits.pending_repairs(c)
 
