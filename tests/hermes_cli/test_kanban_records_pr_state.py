@@ -1,0 +1,148 @@
+"""D1 A4: the actual records verbs, comment writes and multi-board reads."""
+import json
+import sqlite3
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_identity as ident, kanban_records as rec
+from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo
+from tests.hermes_cli import kanban_records_board as boards, test_kanban_records_prs as prs
+
+REPO, PR = 'Ang-Ventures/hermes-agent', 'Ang-Ventures/hermes-agent#11'
+A, B = 'a' * 40, 'b' * 40
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    root = boards.isolate(tmp_path, monkeypatch)
+    boards.switch(root, holds='on', changes='on', links='on', prs='on')
+    monkeypatch.setattr(ident, 'operator_label_proven', lambda name: name in ('apollo', 'default'))
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    kb.init_db()
+    return root
+
+
+def held(head=A, kind='derived', carried=None):
+    from hermes_cli import kanban_records_pr_state as state
+    return state.active_holds(REPO, 11, head, approval_kind=kind, carried_from=carried)
+
+
+def stamp(head=A, **kw):
+    return 'review_coverage: ' + json.dumps(dict(pr=PR, verdict='approve', head_sha=head, **kw))
+
+
+def cli(*args):
+    return prs._cli('records', *args)
+
+
+def test_lift_again_after_push_and_retire_previous_group(home, monkeypatch):
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('worker', 'worker_run'))
+    assert cli('hold', 'set', PR, '--reason', 'one') == 0
+    assert cli('hold', 'lift', PR, '--head', A) != 0
+    assert held()[0].set_proof == 'worker_run'
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    assert cli('hold', 'set', PR, '--reason', 'two') == 0
+    for x, y in [(A, B), (B, A)]:
+        assert cli('hold', 'lift', PR, '--head', x) == 0
+        assert not held(x) and len(held(y)) == 2
+    assert cli('hold', 'set', PR, '--cause', 'label', '--reason', 'three') == 0
+    assert cli('hold', 'lift', PR, '--head', A, '--cause', 'label') == 0
+    assert [h.reason for h in held(B)] == ['three']
+    assert len(held(A)) == 2
+    assert cli('hold', 'set', PR, '--reason', 'four') == 0
+    assert cli('hold', 'lift', PR, '--head', A) == 0
+    assert [h.reason for h in held(B)] == ['four']
+    assert held(B, carried=A)  # a carried approval cannot release a ledger hold
+
+
+def test_batch_atomic_and_repeatable(home, monkeypatch):
+    path = home / 'batch.json'
+    row = dict(repo=REPO, number=11, cause='operator', reason='why', set_at=123, set_by='reader',
+               reads=['read.md'], lifted_head=A, lifted_at=234, lifted_by='operator')
+    args = ('hold', 'set', '--batch', str(path))
+    path.write_text(json.dumps([row, dict(row, number=-1)]))
+    assert cli(*args) != 0 and not held(B)
+    path.write_text(json.dumps([row]))
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('worker', 'worker_run'))
+    assert cli(*args) != 0 and not held(B)
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    assert cli(*args) == cli(*args) == 0
+    (h,) = held(B)
+    assert not held(A) and (h.set_by, h.set_at, json.loads(h.reads)) == ('reader', 123, ['read.md'])
+
+
+def test_card_hold_and_link_on_second_board(home):
+    from hermes_cli import kanban_records_pr_state as state
+    kb.create_board('other')
+    with kb.connect_closing(board='other') as c:
+        tid = kb.create_task(c, title='another board', board='other')
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: wait\nstacked-on: x/y#7')
+        assert not held(kind='operator') and held()[0].board == 'other'
+        kb.add_comment(c, tid, 'worker', 'merge-hold: release\nlands-after: x/y#8')
+        assert held()
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: release\nnot lands-after: x/y#9')
+        assert not held()
+        assert not c.execute('SELECT 1 FROM pr_links').fetchall()
+    assert cli('lands-after', PR, 'x/y#7') == 0
+    assert [(l.board, l.to_number, l.kind) for l in state.links(REPO, 11)] == [('default', 7, 'lands_after')]
+
+
+def test_stamp_hold_carry_and_limited_release(home):
+    kb.create_board('other')
+    with kb.connect_closing(board='other') as c:
+        tid = kb.create_task(c, title='other', board='other')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        assert held(A[:7].upper(), 'operator') and not held(B)
+        assert held(B, carried=A)[0].task_id == tid
+        for who in ('derived/foo', 'themis/foo', 'lane/owner', 'boomerang/operator'):
+            kb.add_comment(c, tid, 'apollo', stamp(B, by=who, release=True))
+            assert held(B, carried=A)
+        kb.add_comment(c, tid, 'worker', stamp(B, release=True))
+        assert held(B, carried=A)
+        kb.add_comment(c, tid, 'apollo', stamp(B, release=True))
+        assert not held(B, carried=A) and held(A)
+        kb.add_comment(c, tid, 'apollo', stamp(release=True))
+        assert not held(A) and not held(B, carried=A)
+
+
+def test_first_change_wins(home):
+    from hermes_cli import kanban_records_pr_state as state
+    args = ('change-set', PR, '--head', A, '--merge-base', B, '--base-ref', 'main', '--change-id', PR + ':' + B)
+    assert cli(*args, '--proof', 'prose_split', '--from-head', B) == 0
+    cli(*args, '--proof', 'generated', '--from-head', B)
+    assert state.change_of(REPO, 11, A).proof == 'prose_split'
+    assert state.change_of(REPO, 11, B) is None
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+def test_comment_transaction(home, mode, caplog):
+    boards.switch(home, holds=mode)
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='fault')
+        c.execute('DROP TABLE pr_holds')
+        if mode == 'on':
+            with pytest.raises(sqlite3.Error):
+                kb.add_comment(c, tid, 'apollo', 'merge-hold: wait')
+        else:
+            kb.add_comment(c, tid, 'apollo', 'merge-hold: wait')
+        assert bool(kb.list_comments(c, tid)) == (mode != 'on')
+        assert caplog.text.count('holds failed in shadow') == (mode == 'shadow')
+
+
+def test_linear_rebuild(home, monkeypatch):
+    monkeypatch.setattr(prs.wire.lt, 'READ_DELAYS', (0.0,))
+    fake = prs.wire.FakeLinear()
+    a, transport, enr = prs._linear(home, 'a.db', fake)
+    tid = kb.create_task(a, title='alpha card', body='synthetic fixture note')
+    assert lo.flush(a, tid, transport).status == lo.CONFIRMED
+    fake.person_comment(prs.wire._rid(a, 'card', tid), '8192a3b4-c5d6-4be2-93a4-7f8091a2b3c4', stamp(hold=True))
+    lin.poll(a, enr, transport)
+    b, transport, enr = prs._linear(home, 'b.db', fake)
+    lin.rebuild(b, enr, transport)
+    for c in (a, b):
+        assert [tuple(r) for r in c.execute('SELECT repo,number,held_head,blocks,set_proof FROM pr_holds')] == [
+            (REPO.lower(), 11, A, 'all', 'machine')]
+        for table in ('pr_links', 'pr_changes'):
+            assert not c.execute(f'SELECT * FROM {table}').fetchall()
+        c.close()

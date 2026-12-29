@@ -146,6 +146,7 @@ CREATE TABLE IF NOT EXISTS pr_holds (
     lifted_by    TEXT,
     lifted_head  TEXT,              -- a lift is for this head only; NULL = every head
     lift_reason  TEXT,
+    held_head    TEXT,              -- approval stamp; NULL = every head
     CHECK ((repo IS NOT NULL AND number IS NOT NULL) OR task_id IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS idx_pr_holds_pr ON pr_holds(repo, number, id);
@@ -159,7 +160,7 @@ CREATE TABLE IF NOT EXISTS pr_changes (
     merge_base  TEXT NOT NULL,
     change_id   TEXT NOT NULL,      -- '<repo>#<number>:<head first seen with this change>'
     patch_id    TEXT,
-    proof       TEXT NOT NULL,      -- first | merge_only | retarget | same_change | generated | new
+    proof       TEXT NOT NULL,      -- first | merge_only | retarget | same_change | generated | prose_split | new
     from_head   TEXT,
     computed_at INTEGER NOT NULL,
     PRIMARY KEY (repo, number, head_sha)
@@ -311,9 +312,10 @@ CREATE TABLE IF NOT EXISTS board_identity (
 
 TABLES_SQL = D1_SQL + D2_SQL + D3_SQL
 
-# (table, column, ddl), in migration order D2 then D3 (D1 widens no table). ``tasks`` columns are also in
+# (table, column, ddl), in migration order D1 then D2 then D3. ``tasks`` columns are also in
 # SCHEMA_SQL's CREATE TABLE, as are the others in theirs; the DDL must match.
 COLUMNS = (
+    ("pr_holds", "held_head", "held_head TEXT"),
     ("tasks", "close_kind", "close_kind TEXT"),
     ("tasks", "assignee_actor", "assignee_actor TEXT"),
     ("tasks", "creator_actor", "creator_actor TEXT"),
