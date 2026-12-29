@@ -78,7 +78,7 @@ from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli import kanban_event_status as _kes
 from hermes_cli import kanban_orphan_scan
 from hermes_cli.kanban_lifecycle_guards import install_session
-from hermes_cli import kanban_actors as _actors
+from hermes_cli import kanban_actors as _actors, record_switch
 from hermes_cli import kanban_records as _krec
 from hermes_cli import kanban_records_pr_state as _krstate
 from hermes_cli import kanban_records_prs as _krp
@@ -4163,7 +4163,13 @@ class MutationActor:
     home: Optional[str] = None
 
 # Profiles allowed to use the ``--operator`` override. ``default`` is Apollo.
-OPERATOR_PROFILES: frozenset[str] = frozenset({"default", "apollo", "aegis"})
+# Use the pinned registry for the home/proof boundary, even when the board
+# registry is unavailable. New aliases or operators must not gain these rights.
+OPERATOR_PROFILES = frozenset(
+    label for label, actor in _actors.FALLBACK.by_label.items()
+    if actor.operator and actor.kind == "operator_agent" and label in (actor.id, "default")
+    and actor.id in ("apollo", "aegis")
+)
 _MUTATION_ACTOR: ContextVar[Optional[MutationActor]] = ContextVar(
     "kanban_mutation_actor", default=None
 )
@@ -5679,8 +5685,6 @@ def _is_ruling_answer(body: str) -> bool:
 
 def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
     """True when an operator ruling comment was written after the card's latest block."""
-    from .kanban_worker_policy import RULING_AUTHORS
-
     row = conn.execute(
         "SELECT MAX(id) AS id FROM task_events WHERE task_id = ? AND kind IN (?, ?)",
         (task_id, *_BLOCK_REASON_EVENTS),
@@ -5696,8 +5700,28 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
     ).fetchone()[0]
     if not n:
         return False
+    mode = record_switch.mode("actors")
+    legacy = _has_ruling(conn, task_id, n, typed=False) if mode != "on" else False
+    if mode == "off":
+        return legacy
+    try:
+        typed = _has_ruling(conn, task_id, n, typed=True)
+    except (sqlite3.Error, _actors.RegistryError) as exc:
+        _log.warning("kanban actors ruling read failed task=%s: %s", task_id, exc)
+        if mode == "shadow":
+            return legacy
+        return False
+    if mode == "shadow" and typed != legacy:
+        _log.warning("kanban actors ruling differs task=%s legacy=%s typed=%s", task_id, legacy, typed)
+    return legacy if mode == "shadow" else typed
+
+
+def _has_ruling(conn, task_id, n, *, typed):
+    from .kanban_worker_policy import RULING_AUTHORS
+
+    columns = ", actor_id, actor_kind, actor_proof, via_child" if typed else ""
     for r in conn.execute(
-        "SELECT author, body, run_id FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
+        f"SELECT author, body, run_id{columns} FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
         (task_id, int(n)),
     ):
         author = (r["author"] or "").strip()
@@ -5705,7 +5729,16 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
             continue
         if r["run_id"] is not None:
             continue  # a dispatched worker run on this card cannot answer its own block
-        if _is_ruling_answer(r["body"] or ""):
+        if not _is_ruling_answer(r["body"] or ""):
+            continue
+        if not typed:
+            return True
+        # A missing registry may describe a claim via FALLBACK, but cannot
+        # authorize it. Check the stamp still agrees with the author.
+        registry = _actors.load(kanban_home() / "config" / "actors.json")
+        actor = registry.by_label.get(author.lower())
+        if (actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
+                and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"])):
             return True
     return False
 
@@ -5870,7 +5903,10 @@ class NearDuplicateError(ValueError):
 # automated creator" predicate signature dedup uses (humans, the operator CLI default, apollo/aegis are exempt).
 # The moratorium no longer uses it (deny list since t_74e34bfc); keep the two predicates separate.
 AUTOMATED_CREATOR_HUMAN_PREFIXES = ("human:",)
-AUTOMATED_CREATOR_HUMAN_NAMES = frozenset({"", "user", "operator", "apollo", "aegis"})
+AUTOMATED_CREATOR_HUMAN_NAMES = frozenset({"", "operator"}) | frozenset(
+    label for label, actor in _actors.FALLBACK.by_label.items()
+    if actor.id in OPERATOR_PROFILES and label in (actor.id, "user")
+)
 
 
 class MintCapError(ValueError):
@@ -9760,6 +9796,53 @@ def _journal_append(conn: sqlite3.Connection, task_id, kind, payload, **kw) -> N
         pass
 
 
+def _task_actor_id(label):
+    return _actors.resolve(label).id or None if label else None
+
+
+def _stamp_task_actors(conn, task_id, kind, profile):
+    # These transitions include implicit assignments (review, send-back,
+    # dispatcher default and triage). Read the resulting label, not intent.
+    mode = record_switch.mode("actors")
+    if mode == "off":
+        return
+    try:
+        row = conn.execute("SELECT assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if row is None:
+            return
+        assignee = _task_actor_id(row[0])
+        if kind == "created":
+            conn.execute("UPDATE tasks SET assignee_actor=?, creator_actor=? WHERE id=?",
+                         (assignee, _task_actor_id(profile), task_id))
+        else:
+            conn.execute("UPDATE tasks SET assignee_actor=? WHERE id=?", (assignee, task_id))
+    except Exception as exc:
+        if mode == "on" or not conn.in_transaction:
+            raise
+        _krec.failed("actors", exc)
+
+
+def backfill_task_actors(conn: sqlite3.Connection, *, apply: bool = False) -> int:
+    """Count open cards needing repair, or repair them atomically. Never infer a creator from 'user'."""
+    if apply and record_switch.mode("actors") == "off":
+        raise ValueError("enable records.actors before applying")
+    with write_txn(conn) if apply else contextlib.nullcontext():
+        rows = conn.execute(
+            "SELECT id, assignee, assignee_actor, creator_actor, "
+            "(SELECT actor_profile FROM task_events WHERE task_id=t.id AND kind='created' ORDER BY id LIMIT 1) "
+            "FROM tasks t WHERE status NOT IN ('done','archived')"
+        ).fetchall()
+        updates = []
+        for tid, label, old, creator, profile in rows:
+            # A mode-off reassignment can leave a non-null, stale assignee.
+            pair = _task_actor_id(label), creator or _task_actor_id(profile)
+            if pair != (old, creator):
+                updates.append((*pair, tid))
+        if apply:
+            conn.executemany("UPDATE tasks SET assignee_actor=?, creator_actor=? WHERE id=?", updates)
+        return len(updates)
+
+
 def _append_event(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict] = None, *,
     run_id: Optional[int] = None, _status_after: Optional[str] = None,
@@ -9777,6 +9860,9 @@ def _append_event(
         ).fetchone()[0]
     payload = _kes.stamp(conn, task_id, kind, payload, landing=_status_after)  # resulting status, same txn (t_52958ca7)
     actor_profile, actor_session_id = _event_actor()
+    if kind in {"created", "assigned", "specified", "decomposed", "review_requested",
+                "changes_requested", "sendback", "reopened"}:
+        _stamp_task_actors(conn, task_id, kind, actor_profile)
     if kind == "commented" and actor_session_id and _kbn.homes_mode() == "on":
         # A later /resume must not change which chat wrote this comment.
         from hermes_cli import conversations
