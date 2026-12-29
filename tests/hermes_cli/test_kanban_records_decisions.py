@@ -33,6 +33,7 @@ def test_only_prose_at_line_start(conn):
     tid = kb.create_task(conn, title="round cap")
     for body in (f"say {CAP}", f"> {CAP}", f"`{CAP}`", f"    {CAP}", f"```text\n{CAP}\n```",
                  f"~~~~\n~~~\n{CAP}\n~~~~", f"changes requested (review): ```\n{CAP}\n```",
+                 f"```\nchanges requested (review): ```\n{CAP}\n```",
                  "prism-verdict: abc fixed\nprism-ruling: out of scope\nprism-scope: pr", "APOLLO NEEDS A RULING"):
         kb.add_comment(conn, tid, "bot", body)
     assert rows(conn) == []

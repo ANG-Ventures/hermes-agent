@@ -96,12 +96,16 @@ def _parse(line: str) -> tuple[str, str, str] | None:
 def read_comment(author: str, body: str, *, run_id: int | None, grant_id: str | None) -> Comment | None:
     """Preserve indentation before storage strips it. Resolve caller proof before taking the board lock."""
     def read() -> Comment | None:
-        lines = [_SEND_BACK.sub("", line) for line in body.splitlines()]
+        lines = body.splitlines()
+        # The send-back wrapper precedes the whole body. Never rewrite a fence inside quoted code.
+        if lines:
+            lines[0] = _SEND_BACK.sub("", lines[0])
         prose = rec._prose(lines)
         found = []
         for i, raw in enumerate(lines):
-            if i in prose and (parsed := _parse(raw.strip())):
-                found.append((*parsed, raw.strip()))
+            line = raw if i == 0 else _SEND_BACK.sub("", raw)
+            if i in prose and (parsed := _parse(line.strip())):
+                found.append((*parsed, line.strip()))
         if not found:
             return None
         proof = rec.comment_proof(author, run_id=run_id, grant_id=grant_id)
@@ -136,4 +140,11 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | No
                          (task_id, kind, block if kind == "ruling" else subject, value, reason, comment.author,
                           comment.proof, citation[1] if citation else None, comment_id, comment.grant_id, comment.run_id, now))
 
-    rec.write(conn, "decisions", write)
+    def atomic() -> None:
+        from hermes_cli.kanban_db_connect import write_txn
+
+        # A1 gives shadow its own transaction after commit. Keep all lines of this comment in one savepoint.
+        with write_txn(conn, allow_nested=True):
+            write()
+
+    rec.write(conn, "decisions", atomic)
