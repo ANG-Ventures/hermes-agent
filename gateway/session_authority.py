@@ -1606,8 +1606,6 @@ class SessionAuthority:
             if first is not None and live.source.platform == Platform.LOCAL:
                 from gateway.session_local_recovery import restore_local_session
                 restore_local_session(self, ref.session_id)
-            from gateway.session_ingress import require_no_external_drain
-            require_no_external_drain(self, ref, first)
             from gateway.session_queue_batch import claim_ready, compile_claim, ready_batch
             batch = await ready_batch(self, ref, live, pending)
             prepared = compile_claim(first, batch)
@@ -1672,6 +1670,8 @@ class SessionAuthority:
                 # waits queued, as main's pending slot did; /stop and /new still cancel it.
                 return 'classic_busy', first
             self._require_admission_open()
+            from gateway.session_ingress import require_no_external_drain
+            require_no_external_drain(self, ref, first)  # last: a drain that began during the checks above counts
             row = await claim_ready(self, store, ref, live, prepared, batch)
             # Input scheduled while this claim's transaction ran may postdate its read: re-read
             # instead of letting the drain exit idle over a committed admission.

@@ -82,3 +82,58 @@ async def test_a_hung_frame_does_not_hold_a_restart_past_its_drain_budget(tmp_pa
         assert _stored('session_admissions', 'status') == ['terminal', 'queued']
         assert ran == ['one']
         assert _ledger_states() == ['attempting'], 'the cut reply is not owed to the next boot'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('command', ['/new', '/stop'])
+async def test_a_stopped_reply_the_connector_already_has_is_not_posted_after_the_next_one(
+        tmp_path, monkeypatch, command):
+    """No cancel recalls a frame on the wire: the next turn waits until the connector has posted it."""
+    posted, holding, gate = [], asyncio.Event(), asyncio.Event()
+
+    async def post(action):
+        if action.get('content') == 'reply one':
+            holding.set()
+            await gate.wait()
+        if action.get('op') == 'send':
+            posted.append(action['content'])
+
+    async with _gateway(tmp_path, 'relay-wire', post=post) as (runner, authority, send, _outgoing, _adapter):
+        monkeypatch.setattr(runner, '_read_user_config', lambda: {'approvals': {'destructive_slash_confirm': False}})
+        ran = _stub_model(runner, monkeypatch)
+        try:
+            await send('1.1', 'D1', 'one', thread_id='T1')
+            await asyncio.wait_for(holding.wait(), 15)
+            await send('1.2', 'D1', command, thread_id='T1')
+            await async_wait_until(lambda: posted, timeout=15, what='the reply to the command')
+            await send('1.3', 'D1', 'four', thread_id='T1')
+            await send('1.4', 'D2', 'elsewhere', thread_id='T2')
+            await async_wait_until(lambda: 'reply elsewhere' in posted, timeout=15, what='the second chat')
+            assert 'four' not in ran, 'a turn started while the connector could still post the stopped reply'
+            gate.set()
+            await async_wait_until(lambda: 'reply four' in posted, timeout=15, what='the next reply')
+            assert posted.index('reply one') < posted.index('reply four')
+            await async_wait_until(lambda: set(_ledger_states()) == {'delivered'}, what='nothing owed')
+        finally:
+            gate.set()
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_ends_the_wait_for_a_stopped_frame_and_owes_nothing(tmp_path, monkeypatch):
+    holding = asyncio.Event()
+
+    async def post(action):
+        if action.get('content') == 'reply one':
+            holding.set()
+            await asyncio.Event().wait()
+
+    async with _gateway(tmp_path, 'relay-wire-stop', post=post) as (runner, authority, send, outgoing, _adapter):
+        _stub_model(runner, monkeypatch)
+        await send('1.1', 'D1', 'one', thread_id='T1')
+        await asyncio.wait_for(holding.wait(), 15)
+        [[(_released, sender, _source)]] = authority.replies_owed.values()
+        await send('1.2', 'D1', '/stop', thread_id='T1')
+        await async_wait_until(sender.cancelling, timeout=15, what='the stop')
+        await _stopped(runner)
+        assert sender.cancelled()
+        assert _ledger_states() == ['delivered'], 'the next boot would send the stopped reply'

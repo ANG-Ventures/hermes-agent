@@ -422,6 +422,25 @@ async def test_an_external_drain_keeps_messages_queued_and_answers_them_when_it_
 
 
 @pytest.mark.asyncio
+async def test_an_external_drain_that_begins_during_the_claims_checks_keeps_the_message(monkeypatch, durable_chat_queue):
+    import gateway.session_queue_batch as batching
+    chat = await _chat(monkeypatch)
+    monkeypatch.setattr(chat.runner, '_running', True)
+    ready_batch = batching.ready_batch
+
+    async def drain_begins(*args):
+        chat.runner._enter_external_drain()
+        return await ready_batch(*args)
+    monkeypatch.setattr(batching, 'ready_batch', drain_begins)
+    await chat.say('one')
+    await async_wait_until(lambda: any('saved' in text for text in chat.adapter.sent), what='the notice')
+    assert _statuses(chat.authority) == {'one': 'queued'} and not chat.ran
+    monkeypatch.setattr(batching, 'ready_batch', ready_batch)
+    chat.runner._exit_external_drain()
+    await _answered(chat, 'one')
+
+
+@pytest.mark.asyncio
 async def test_a_turn_claimed_as_an_external_drain_begins_runs(monkeypatch, durable_chat_queue):
     import gateway.session_ingress_context as context
     chat = await _chat(monkeypatch)

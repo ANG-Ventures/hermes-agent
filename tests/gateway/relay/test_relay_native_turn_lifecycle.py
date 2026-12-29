@@ -12,7 +12,7 @@ a fixture connector; only the model call (``_handle_message_with_agent``) is stu
 """
 import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import pytest
 
@@ -28,12 +28,13 @@ EYES, OK, FAIL = '👀', '✅', '❌'
 
 
 @asynccontextmanager
-async def _relay(runner, *, refusing_chats=(), reconnect=False):
+async def _relay(runner, *, refusing_chats=(), reconnect=False, post=None):
     """A real relay transport + adapter fronting Slack (``react`` advertised) against a fixture
     connector that answers every outbound frame; every ``send`` to a chat in ``refusing_chats`` is
     refused. With *reconnect* the transport dials again when its link ends, and the connector writes
     again, in order, what it sent with a ``bufferId`` and has no ACK for (``send.links`` counts the
-    links). Yields ``(send, outgoing, adapter)``."""
+    links). *post* (async, gets the action) is the connector's platform send: each frame then runs in its own
+    task, as the real connector's do, and is answered once *post* returns. Yields ``(send, outgoing, adapter)``."""
     from gateway.relay.adapter import RelayAdapter
     from gateway.relay.descriptor import CapabilityDescriptor
     from gateway.relay.ws_transport import WebSocketRelayTransport
@@ -42,6 +43,13 @@ async def _relay(runner, *, refusing_chats=(), reconnect=False):
     described.set()  # cleared by a test: the next link is up and its descriptor waits
     descriptor = CapabilityDescriptor(1, 'slack', 'Fixture', 4096, False, True, True, 'plain', 'chars',
                                       supported_ops=('send', 'edit', 'typing', 'react'))
+
+    posting = set()
+
+    async def posted(ws, action, answer):
+        await post(action)
+        with suppress(websockets.ConnectionClosed):
+            await ws.send(answer)
 
     async def connector(ws):
         await ws.recv()  # hello
@@ -59,8 +67,11 @@ async def _relay(runner, *, refusing_chats=(), reconnect=False):
             if frame['type'] == 'outbound':
                 refused = frame['action'].get('op') == 'send' and frame['action'].get('chat_id') in refusing_chats
                 result = {'success': False, 'error': 'refused'} if refused else {'success': True, 'message_id': 'sent'}
-                await ws.send(json.dumps({'type': 'outbound_result', 'requestId': frame['requestId'],
-                                          'result': result}) + '\n')
+                answer = json.dumps({'type': 'outbound_result', 'requestId': frame['requestId'], 'result': result}) + '\n'
+                if post is None:
+                    await ws.send(answer)
+                else:
+                    posting.add(asyncio.create_task(posted(ws, frame['action'], answer)))
 
     async with websockets.serve(connector, '127.0.0.1', 0) as server:
         transport = WebSocketRelayTransport(
