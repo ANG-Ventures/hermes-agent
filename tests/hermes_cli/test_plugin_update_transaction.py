@@ -259,3 +259,27 @@ def test_successful_update_publishes_matching_code_and_durable_workspace(install
                      if row.name == "transactional")
         assert check.klass == "catalog" and check.update_available is True
         assert check.current == record["revision"] and check.latest == state["sha"]
+
+
+@pytest.mark.parametrize("installed", ["catalog", "custom"], indirect=True)
+def test_an_update_protects_a_newly_declared_secret_at_the_next_scope_build(installed, monkeypatch):
+    """An edit in place may wait ``env_inherit._MANIFEST_RECHECK_S``; an update of ours replaces the plugin's directory,
+    which every process sees at its next build."""
+    from hermes_cli import env_inherit, plugins_cmd
+    from hermes_cli.env_loader import inherited_env
+
+    _root, home, repo, _target, state = installed
+    monkeypatch.setattr(env_inherit, "_MANIFEST_RECHECK_S", float("inf"))
+    profile = home / "profiles" / "reader"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text("secrets:\n  inherit_env: ['ODD_*']\n", encoding="utf-8")
+    (home / ".env").write_text("ODD_CHAT_TOKEN=root-secret\n", encoding="utf-8")
+    assert set(inherited_env(profile)) == {"ODD_CHAT_TOKEN"}
+
+    with (repo / "plugin.yaml").open("a", encoding="utf-8") as manifest:
+        manifest.write("kind: platform\nrequires_env: [ODD_CHAT_TOKEN]\n")
+    state["sha"] = _commit(repo, "declare a secret")
+    result = plugins_cmd.dashboard_update_user_plugin("transactional")
+
+    assert result["ok"] is True, result
+    assert inherited_env(profile) == {}
