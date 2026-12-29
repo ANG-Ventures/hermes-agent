@@ -20,7 +20,7 @@ from hermes_constants import hermes_home_key
 
 logger = logging.getLogger(__name__)
 
-_WARNED_INHERIT: set[str] = set()  # messages about a profile's inherit_env already logged
+_WARNED_INHERIT: set[tuple[str, object]] = set()  # (message, state) about a profile's inherit_env already logged
 _MANIFEST_RECHECK_S = 30.0  # how long an in-place edit of a plugin manifest may go unseen
 
 
@@ -35,11 +35,13 @@ class _UserPlatformEnv(NamedTuple):
 _USER_PLATFORM_ENV: dict[str, _UserPlatformEnv] = {}  # by home key
 _RECORDING = threading.Lock()  # held to swap one entry above, never during a look
 _LOOKING: set[str] = set()  # home keys whose manifests a worker is looking at for an event loop
+_LOOK_FAILED: dict[str, float] = {}  # home key -> time.monotonic() when a worker's look last raised
 
 
-def warn_once(message: str) -> None:
-    if message not in _WARNED_INHERIT:
-        _WARNED_INHERIT.add(message)
+def warn_once(message: str, state: object = None) -> None:
+    """Log *message* once per *state* of what it is about."""
+    if (message, state) not in _WARNED_INHERIT:
+        _WARNED_INHERIT.add((message, state))
         logger.warning("%s", message)
 
 
@@ -72,25 +74,42 @@ def _plugin_dirs_stamp(home: Path) -> tuple:
 
 
 def _look_off_loop(home: Path, key: str) -> bool:
-    """On an event loop: have a worker look at *home*'s manifests, one at a time. False off the loop."""
+    """On an event loop: have a worker look at *home*'s manifests, one at a time, and after a look that raised not
+    again for ``_MANIFEST_RECHECK_S``. False off the loop."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return False
+    from hermes_cli.config_backend import ConfigBackendUnavailable
 
     def look() -> None:
         try:
             _look_at_manifests(home, key)
+        except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- nobody awaits this look
+            _LOOK_FAILED[key] = time.monotonic()
+            _warn_look_failed(home, key, exc)
         finally:
             _LOOKING.discard(key)
 
-    if key not in _LOOKING:
+    failed = _LOOK_FAILED.get(key)
+    if key not in _LOOKING and (failed is None or time.monotonic() - failed >= _MANIFEST_RECHECK_S):
         _LOOKING.add(key)
         try:
             loop.run_in_executor(None, look)
         except RuntimeError:  # the loop is shutting down: its last binds take the names as last read
             _LOOKING.discard(key)
     return True
+
+
+def _warn_look_failed(home: Path, key: str, exc: BaseException) -> None:
+    """Say once per state of *home*'s manifests that they cannot be read, naming those changed since the last look."""
+    from hermes_cli.config import platform_manifest_stamp
+
+    stamp, known = platform_manifest_stamp(home), _USER_PLATFORM_ENV.get(key)
+    changed = [path for _name, path, _signature in set(stamp).difference(known.stamp if known else ())]
+    warn_once(f"{home}: cannot read its platform plugin manifests ({type(exc).__name__}); the secret names they declared "
+              f"before stay protected from secrets.inherit_env. Changed since: {', '.join(sorted(changed)) or 'none'}",
+              stamp)
 
 
 def _user_platform_env(home: Path) -> tuple[frozenset[str], tuple[str, ...]]:

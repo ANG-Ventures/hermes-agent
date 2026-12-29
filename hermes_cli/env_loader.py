@@ -948,23 +948,23 @@ def inherited_env(home: Path, *, elsewhere: bool | None = None) -> dict[str, str
     return values
 
 
-def _listed_root_env(home: Path, *, elsewhere: bool | None = None) -> dict[str, str]:
-    """The root ``.env`` values *home*'s ``secrets.inherit_env`` lists and may take, whoever else sets the name,
-    under the names ``os.environ`` uses for them (upper case on Windows)."""
+def _root_env_matches(home: Path, *, elsewhere: bool | None = None) -> tuple[dict[str, str], set[str]] | None:
+    """The root ``.env`` lines *home*'s ``secrets.inherit_env`` matches: the raw values it may take and the names kept
+    back (:func:`never_inherited`). None when nothing can be inherited."""
     root = profile_layout_root(home)
     if root == home or (_home_runs_elsewhere(home) if elsewhere is None else elsewhere):
-        return {}
+        return None
     from hermes_cli.config_backend import ConfigBackendUnavailable
 
     try:
         patterns = inherit_patterns(_load_secrets_config(home), home)
     except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- the load's own config read reports it
-        return {}
+        return None
     if not patterns:
-        return {}
+        return None
     own_files = (home / ".env", home / ".op.env")
     if any(dotenv_unreadable(path) for path in own_files):  # what the profile sets itself cannot be known
-        return {}
+        return None
     root_env = root / ".env"
     try:
         with open(root_env, "rb"):
@@ -972,12 +972,30 @@ def _listed_root_env(home: Path, *, elsewhere: bool | None = None) -> dict[str, 
     except OSError as exc:
         warn_once(f"{home}: cannot read {root_env} ({type(exc).__name__}); nothing is inherited for its "
                   f"{len(patterns)} secrets.inherit_env name pattern(s)")
+        return None
+    never = never_inherited((root, home))
+    matched = {name: value for name, value in load_env_file(root_env).items()
+               if any(fnmatchcase(name, pattern) for pattern in patterns)}
+    kept_back = set(filter(never, matched))
+    return {name: value for name, value in matched.items() if name not in kept_back}, kept_back
+
+
+def inherited_env_counts(home: Path) -> tuple[int, int] | None:
+    """How many root names *home* inherits, and how many its patterns match but :func:`never_inherited` keeps back.
+    None when it inherits from no root file."""
+    matches = _root_env_matches(Path(home))
+    return None if matches is None else (len(inherited_env(home)), len(matches[1]))
+
+
+def _listed_root_env(home: Path, *, elsewhere: bool | None = None) -> dict[str, str]:
+    """The root ``.env`` values *home*'s ``secrets.inherit_env`` lists and may take, whoever else sets the name,
+    under the names ``os.environ`` uses for them (upper case on Windows)."""
+    matches = _root_env_matches(home, elsewhere=elsewhere)
+    if matches is None:
         return {}
-    kept_back = never_inherited((root, home))
-    raw = {name: value for name, value in load_env_file(root_env).items()
-           if any(fnmatchcase(name, pattern) for pattern in patterns) and not kept_back(name)}
+    raw = matches[0]
     if any("${" in value for value in raw.values()):
-        resolved = resolve_home_dotenv_layers(root, include_managed=False, process_home=False)[0]
+        resolved = resolve_home_dotenv_layers(profile_layout_root(home), include_managed=False, process_home=False)[0]
         raw = {name: resolved.get(name, "") for name in raw}
     return {process_env_key(name): cleaned_credential(name, value) for name, value in raw.items() if value.strip()}
 
