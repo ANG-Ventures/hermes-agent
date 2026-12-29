@@ -235,29 +235,32 @@ def spawn_deadline(conn, task_id, rows, now, kinds, writable):
 
     active = [r for r in rows if r.kind == 'overlap']
     current = active[-1] if active else None
-    event = overlap.newest_hold(conn, task_id)
-    if event and (not current or event[0] > (current.opened_event_id or 0)):
-        seen = conn.execute("SELECT 1 FROM task_waits WHERE task_id=? AND scope='spawn' "
-                            "AND kind='overlap' AND opened_event_id=? LIMIT 1", (task_id, event[0])).fetchone()
-        if not seen:
-            until = overlap.overlap_hold_until(conn, task_id, kinds)
-            if until is not None and until > now:
-                if writable:
-                    with write_txn(conn, allow_nested=True):
-                        # A requeue may have landed between the read and acquiring the writer.
-                        if overlap.requeued_since(conn, task_id, event[0], kinds):
-                            return None
-                        open_overlap(conn, task_id, event[0], event[2])
-                return until
-    if current:
-        released = current.opened_event_id and overlap.requeued_since(conn, task_id, current.opened_event_id, kinds)
-        if not isinstance(current.due_at, int):
-            raise records.RecordsUnreadable('overlap wait missing deadline')
-        if not released and current.due_at > now:
-            return current.due_at
+    if current and not isinstance(current.due_at, int):
+        raise records.RecordsUnreadable('overlap wait missing deadline')
+    projected = (current.opened_event_id or 0, current.due_at) if current else None
+    event = {}
+    until = overlap.overlap_hold_until(conn, task_id, kinds, projected=projected, detail=event)
+    if event and until is not None and until > now:
+        if _represented(conn, task_id, event['event_id']):
+            return None
         if writable:
-            close_waits(conn, task_id, ids=[r.id for r in active], state='released' if released else 'satisfied')
-    return None
+            with write_txn(conn, allow_nested=True):
+                # Do not resurrect a hold released while we waited for the writer.
+                latest = {}
+                if overlap.overlap_hold_until(conn, task_id, kinds, detail=latest) != until or latest != event:
+                    raise records.RecordsUnreadable('overlap changed during backfill')
+                if _represented(conn, task_id, event['event_id']):
+                    return None
+                open_overlap(conn, task_id, event['event_id'], event['data'])
+        return until
+    if current and writable and (until is None or until <= now):
+        close_waits(conn, task_id, ids=[r.id for r in active], state='released' if until is None else 'satisfied')
+    return until if until is not None and until > now else None
+
+
+def _represented(conn, task_id, event_id):
+    return conn.execute("SELECT 1 FROM task_waits WHERE task_id=? AND scope='spawn' "
+                        "AND kind='overlap' AND opened_event_id=? LIMIT 1", (task_id, event_id)).fetchone()
 
 
 def sync_spawn(conn, task_id, rows, hold):
@@ -306,7 +309,20 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             and not isinstance(data['hold_until'], bool)):
         open_overlap(conn, task_id, event_id, data)
     elif kind in kb._RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS:
+        # Requeue can precede the first guard after cutover. Persist the release
+        # even if the requeue event itself is pruned before the hold event.
+        event = {}
+        until = overlap.overlap_hold_until(conn, task_id, (), detail=event)
+        if until and until > time.time() and not _represented(conn, task_id, event['event_id']):
+            open_overlap(conn, task_id, event['event_id'], event['data'])
         close_waits(conn, task_id, scope='spawn', kind='overlap', state='released')
+    elif kind == 'respawn_guarded' and data.get('reason') == 'pr_owner_busy' and data.get('owner'):
+        sync_spawn(conn, task_id, open_waits(conn, task_id, scope='spawn'),
+                   dict(kind='pr_owner', target=data['owner']))
+    elif kind == 'pr_owner_reassigned' and data.get('to') == task_id:
+        active = open_waits(conn, task_id, scope='spawn')
+        close_waits(conn, task_id, ids=[r.id for r in active if r.kind == 'cooldown' or
+                                       (r.kind == 'pr_owner' and r.target == data.get('from'))], state='satisfied')
     status = landing or data.get('status_after') or data.get('status')
     if not status or kind in OPENERS:
         row = conn.execute('SELECT status, body FROM tasks WHERE id=?', (task_id,)).fetchone()

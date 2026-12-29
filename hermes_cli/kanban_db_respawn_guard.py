@@ -172,7 +172,7 @@ def check_respawn_guard(
     reset the task to ``ready`` only after verifying the lock is
     genuinely dead (no live PID on this host).
     """
-    from . import kanban_db_waits as waits, kanban_overlap as overlap
+    from . import kanban_db_waits as waits
 
     row = conn.execute(
         "SELECT last_failure_error, next_eligible_at FROM tasks WHERE id = ?",
@@ -182,45 +182,23 @@ def check_respawn_guard(
         return None
 
     now = int(time.time())
-    mode = waits.mode() if lane == "ready" else "off"
-    kinds = _kb._RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS
-    until = None
-    if lane == "ready" and mode != "on":
-        until = overlap.overlap_hold_until(conn, task_id, kinds)
-    rows = ()
-    writable = False
-    if mode != "off":
-        try:
-            rows = waits.open_waits(conn, task_id, scope="spawn")
-            writable = not conn.execute("PRAGMA query_only").fetchone()[0]
-            deadline = waits.spawn_deadline(conn, task_id, rows, now, kinds, writable)
-            if mode == "on":
-                until = deadline
-            elif deadline != (until if until and until > now else None):
-                _log.warning("shadow overlap %s: event=%s wait=%s", task_id, until, deadline)
-        except (sqlite3.Error, waits.records.RecordsUnreadable, ValueError) as exc:
-            _log.warning("%s spawn waits unreadable for %s: %s", mode, task_id, exc)
-            if mode == "on":
-                return "waits_unreadable"
-            writable = False
-    if until is not None and now < until:
-        if detail is not None:
-            detail["eligible_at"] = until
-        return "overlap_hold"
+    reason, rows, writable = _spawn_check(conn, task_id, lane, detail, now)
 
-    pending = {}
-    reason = _remaining_guard(conn, task_id, lane, pr_state_resolver, detail, now, row, pending)
-    if writable and (pending or reason is None):
-        try:
-            waits.sync_spawn(conn, task_id, rows, pending)
-        except (sqlite3.Error, ValueError) as exc:
-            _log.warning("%s spawn wait update failed for %s: %s", mode, task_id, exc)
-            if mode == "on":
-                return "waits_unreadable"
-    return reason
+    def finish(reason, **hold):
+        # Dispatch resolves stale ownership after this check. Keep the same wait
+        # until the reassignment or refusal event records its final decision.
+        if writable and not (reason is None and detail and detail.get("pr_owner_stale")):
+            try:
+                waits.sync_spawn(conn, task_id, rows, hold)
+            except (sqlite3.Error, ValueError) as exc:
+                _log.warning("spawn wait update failed for %s: %s", task_id, exc)
+                if waits.mode() == "on":
+                    return "waits_unreadable"
+        return reason
 
+    if reason:
+        return finish(reason)
 
-def _remaining_guard(conn, task_id, lane, pr_state_resolver, detail, now, row, pending):
     # 0b. One running card per PR (t_cb70d390). A fresh owner holds the card;
     #     a stale one (run, heartbeat and PR head all >2 h old) is left in
     #     ``detail["pr_owner_stale"]`` for the dispatcher to reclaim.
@@ -236,14 +214,12 @@ def _remaining_guard(conn, task_id, lane, pr_state_resolver, detail, now, row, p
                     pr=fresh[0]["pr"], owner=fresh[0]["task_id"],
                     pr_owner=fresh[0]["pr_owner"], hold=_kpo.describe(fresh[0]),
                 )
-            pending.update(kind="pr_owner", target=fresh[0]["task_id"])
-            return _kpo.GUARD_REASON
+            return finish(_kpo.GUARD_REASON, kind="pr_owner", target=fresh[0]["task_id"])
         if owners:
             if detail is None:
                 # No out-param means nobody can reclaim the stale owner:
                 # hold rather than spawn a second writer beside it.
-                pending.update(kind="pr_owner", target=owners[0]["task_id"])
-                return _kpo.GUARD_REASON
+                return finish(_kpo.GUARD_REASON, kind="pr_owner", target=owners[0]["task_id"])
             detail["pr_owner_stale"] = owners
 
     # 1. Rate-limit cooldown. The most recent run ended ``rate_limited``
@@ -287,14 +263,13 @@ def _remaining_guard(conn, task_id, lane, pr_state_resolver, detail, now, row, p
             if failed_at is not None and (now - failed_at) < rl_cooldown:
                 if detail is not None:
                     detail.update(recorded_at=failed_at, eligible_at=failed_at + rl_cooldown)
-                pending.update(kind="cooldown", target=str(latest_run["id"]), run_id=latest_run["id"],
-                            due_at=failed_at + rl_cooldown)
-                return "infrastructure_cooldown"
+                return finish("infrastructure_cooldown", kind="cooldown", target=str(latest_run["id"]),
+                              run_id=latest_run["id"], due_at=failed_at + rl_cooldown)
     if latest_outcome in ("rate_limited", "infra_unavailable"):
         if failed_at is not None and _kb._respawn_guard_failure_reset_after(
             conn, task_id, failed_at,
         ):
-            return None
+            return finish(None)
         eligible_at = _kb._respawn_guard_eligible_at(
             row["next_eligible_at"], failed_at, rl_cooldown,
         )
@@ -315,15 +290,14 @@ def _remaining_guard(conn, task_id, lane, pr_state_resolver, detail, now, row, p
                 )
                 if streak > 1:
                     detail["backoff_streak"] = streak
-            pending.update(kind="cooldown", target=str(latest_run["id"]), run_id=latest_run["id"],
-                        due_at=int(eligible_at))
-            return "rate_limit_cooldown"
+            return finish("rate_limit_cooldown", kind="cooldown", target=str(latest_run["id"]),
+                          run_id=latest_run["id"], due_at=int(eligible_at))
         # Cooldown elapsed (or disabled) — allow the respawn. Return early
         # so the blocker_auth check below doesn't catch the rate-limit text
         # we stamped on the task; this path intentionally retries forever
         # (cheaply, spaced by the cooldown) until quota returns or a real
         # crash/completion supersedes it.
-        return None
+        return finish(None)
 
     # 2. Quota / auth blocker: retrying immediately will not help. The
     #    stamped text is only evidence while it is CURRENT:
@@ -349,29 +323,29 @@ def _remaining_guard(conn, task_id, lane, pr_state_resolver, detail, now, row, p
             latest_outcome is not None
             and latest_outcome not in _kb._RESPAWN_GUARD_FAILURE_OUTCOMES
         ):
-            return None
+            return finish(None)
         if failed_at is not None and _kb._respawn_guard_failure_reset_after(
             conn, task_id, failed_at,
         ):
-            return None
+            return finish(None)
         eligible_at = _kb._respawn_guard_eligible_at(
             row["next_eligible_at"], failed_at, rl_cooldown,
         )
         if eligible_at is not None and now >= int(eligible_at):
-            return None
+            return finish(None)
         if detail is not None:
             detail.update(
                 error=err,
                 recorded_at=failed_at,
                 eligible_at=int(eligible_at) if eligible_at is not None else None,
             )
-        return "blocker_auth"
+        return finish("blocker_auth")
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR
     # URL comment are the canonical *inputs* to a review handoff (worker
     # opened a PR, then requested review), not signals of duplicate work.
     if lane == "review":
-        return None
+        return finish(None)
 
     # 3. Completed run within guard window — proof of recent success.
     #    Exception: an explicit re-queue AFTER that success (an operator
@@ -384,7 +358,7 @@ def _remaining_guard(conn, task_id, lane, pr_state_resolver, detail, now, row, p
         "AND outcome IN " + _kb._SUCCESS_RUN_OUTCOMES_SQL)), default=None)
     if success is not None and not any(_rows_since(
             conn, "task_events", task_id, success, "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed')")):
-        return "recent_success"
+        return finish("recent_success")
 
     # 4. Recent GitHub PR comments. Guard while ANY referenced PR is open,
     #    unparseable, unqueryable, or beyond this tick's query budget. The
@@ -415,7 +389,7 @@ def _remaining_guard(conn, task_id, lane, pr_state_resolver, detail, now, row, p
                 newest_pr_comment_at = max(newest_pr_comment_at, commented_at)
     if pr_urls:
         if _kb._unused_operator_intent_after_pr(conn, task_id):
-            return None
+            return finish(None)
         # A handoff AFTER the assignee's newest PR comment (operator reassign
         # to a different profile, reviewer changes_requested, a ``sendback``
         # from a PR producer (Forge L0 §2.4), review reopen) names the profile
@@ -426,14 +400,14 @@ def _remaining_guard(conn, task_id, lane, pr_state_resolver, detail, now, row, p
                 conn, "task_events", task_id, newest_pr_comment_at,
                 "AND kind IN ('assigned', 'changes_requested', 'sendback', 'review_reopened')",
                 cols=", kind, payload", strict=True)):
-            return None
+            return finish(None)
         resolver = pr_state_resolver or _kb._PrStateResolver()
         for url in dict.fromkeys(pr_urls):
             parsed = _kb._parse_github_pr_url(url)
             if parsed is None:
                 if detail is not None:
                     detail.update(pr=url, pr_state="unparseable")
-                return "active_pr"
+                return finish("active_pr")
             repo, number = parsed
             state = resolver.resolve(repo, number)
             if state in {"MERGED", "CLOSED"}:
@@ -469,9 +443,9 @@ def _remaining_guard(conn, task_id, lane, pr_state_resolver, detail, now, row, p
                     detail["merge_state"] = merge_state
                 if fixable is not None:
                     detail["pr_needs"] = fixable
-            return "active_pr"
+            return finish("active_pr")
 
-    return None
+    return finish(None)
 
 
 # Before every other rule: a loop of the card that its dead stub never stopped may still work (t_49ce70da).
@@ -483,6 +457,38 @@ _GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_
 # Failing outcomes whose ``_record_task_failure`` path stamps ``last_failure_error`` together
 # with closing the run: when such a run carries no text of its own, the stamp stands in for it.
 _STAMPING_OUTCOMES = frozenset({"spawn_failed", "timed_out", "gave_up", "provider_rejected"})
+
+
+def _spawn_check(conn, task_id, lane, detail, now):
+    from . import kanban_db_waits as waits, kanban_overlap as overlap
+
+    mode = waits.mode() if lane == "ready" else "off"
+    kinds = _kb._RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS
+    until = None
+    if lane == "ready" and mode != "on":
+        until = overlap.overlap_hold_until(conn, task_id, kinds)
+    rows = ()
+    writable = False
+    if mode != "off":
+        try:
+            rows = waits.open_waits(conn, task_id, scope="spawn")
+            writable = not conn.execute("PRAGMA query_only").fetchone()[0]
+            deadline = waits.spawn_deadline(conn, task_id, rows, now, kinds, writable)
+            if mode == "on":
+                until = deadline
+            elif deadline != (until if until and until > now else None):
+                _log.warning("shadow overlap %s: event=%s wait=%s", task_id, until, deadline)
+        except (sqlite3.Error, waits.records.RecordsUnreadable, ValueError) as exc:
+            _log.warning("%s spawn waits unreadable for %s: %s", mode, task_id, exc)
+            if mode == "on":
+                return "waits_unreadable", (), False
+            writable = False
+    if until is not None and now < until:
+        if detail is not None:
+            detail["eligible_at"] = until
+        return "overlap_hold", rows, writable
+
+    return None, rows, writable
 
 
 def _blocker_evidence(stamp: Any, latest_run: Optional[sqlite3.Row]) -> Optional[str]:

@@ -105,6 +105,36 @@ def test_owner(board, monkeypatch):
     assert guard(c, t) is None and not spawn(c, t)
 
 
+def test_requeue_before_backfill(board):
+    c, t, other, home = board
+    rec.switch(home, waits='off')
+    hold(c, t, other)
+    rec.switch(home, waits='on')
+    requeue(c, t)
+    c.execute("DELETE FROM task_events WHERE kind='requeued'")
+    assert guard(c, t) is None
+
+
+def test_refused_reclaim_keeps_one_owner_wait(board, monkeypatch):
+    from hermes_cli import profiles
+
+    c, t, other, _ = board
+    monkeypatch.setattr(profiles, 'profile_exists', lambda name: True)
+    kb.assign_task(c, t, 'alice')
+    stale = [dict(task_id=other, stale=True, pr='o/r#1')]
+    monkeypatch.setattr(owner, 'spawn_owners', lambda *a, **k: stale)
+    monkeypatch.setattr(kb, 'reclaim_task', lambda *a, **k: False)
+    for _ in range(2):
+        result = kb.dispatch_once(c, spawn_fn=lambda *a, **k: pytest.fail('duplicate spawn'))
+        assert (t, 'pr_owner_busy') in result.respawn_guarded
+        row, = spawn(c, t)
+        assert (row.kind, row.target) == ('pr_owner', other)
+    assert c.execute('SELECT count(*) FROM task_waits WHERE task_id=?', (t,)).fetchone()[0] == 1
+    monkeypatch.setattr(kb, 'reclaim_task', lambda *a, **k: True)
+    assert kb.dispatch_once(c, spawn_fn=lambda *a, **k: 4242).spawned
+    assert not spawn(c, t)
+
+
 def test_shadow_difference_and_failed_read(board, caplog):
     c, t, other, home = board
     rec.switch(home, waits='shadow')
