@@ -481,6 +481,9 @@ def test_a_plugin_change_protects_its_names(root, monkeypatch):
         return set(_scope(home).values)
 
     monkeypatch.setattr(env_inherit, "_MANIFEST_RECHECK_S", 0.0)
-    assert asyncio.run(on_loop()) == {"ODD_TWO_KEY"}  # the loop never pays for the look at every manifest
-    assert _scope(home).values == {}
-    assert asyncio.run(on_loop()) == set()
+    # The loop never pays for the look at every manifest: it has a worker look (asyncio.run joins it at exit).
+    assert asyncio.run(on_loop()) == {"ODD_TWO_KEY"}
+    assert asyncio.run(on_loop()) == set()  # a home only the loop binds sees it too
+
+    manifest.write_text("name: acme\nkind: platform\n")
+    assert set(_scope(home).values) == set(names)  # off the loop: at once

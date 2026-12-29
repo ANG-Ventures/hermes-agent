@@ -32,6 +32,7 @@ class _UserPlatformEnv(NamedTuple):
 
 
 _USER_PLATFORM_ENV: dict[str, _UserPlatformEnv] = {}  # by home key
+_LOOKING: set[str] = set()  # home keys whose manifests a worker is looking at for an event loop
 
 
 def warn_once(message: str) -> None:
@@ -56,7 +57,7 @@ def inherit_patterns(section: object, home: Path) -> tuple[str, ...]:
 
 
 def _plugin_dirs_stamp(home: Path) -> tuple:
-    """Changes when a plugin is added to or removed from *home*: two stats, whatever the number of plugins."""
+    """Changes when a plugin directory is added to or removed from *home*: two stats, whatever their number."""
     stamp = []
     for path in (home / "plugins", home / "plugins" / "platforms"):
         try:
@@ -68,34 +69,56 @@ def _plugin_dirs_stamp(home: Path) -> tuple:
     return tuple(stamp)
 
 
-def _on_event_loop() -> bool:
+def _look_off_loop(home: Path, key: str) -> bool:
+    """On an event loop: have a worker look at *home*'s manifests, one at a time. False off the loop."""
     try:
-        asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
     except RuntimeError:
         return False
+
+    def look() -> None:
+        try:
+            _look_at_manifests(home, key)
+        finally:
+            _LOOKING.discard(key)
+
+    if key not in _LOOKING:
+        _LOOKING.add(key)
+        try:
+            loop.run_in_executor(None, look)
+        except RuntimeError:  # the loop is shutting down: its last binds take the names as last read
+            _LOOKING.discard(key)
     return True
 
 
 def _user_platform_env(home: Path) -> tuple[frozenset[str], tuple[str, ...]]:
     """``(secrets, prefixes)`` of the platform plugins installed in *home*.
 
-    A plugin added or removed counts at once. A manifest edited in place counts within ``_MANIFEST_RECHECK_S``,
-    and on an event loop only once a build off it has looked: a look stats every manifest, each stat gives up the
-    GIL, and on a busy gateway one look took seconds and got it killed by its liveness watchdog (t_487f7e0d)."""
+    A plugin directory added or removed counts at once. A manifest written into one already there counts at the
+    first build ``_MANIFEST_RECHECK_S`` after the last look; on an event loop that build starts the look in a worker
+    and a later one sees it. A look stats every manifest, each stat gives up the GIL, and on a busy gateway one look
+    on the loop took seconds and got it killed by its liveness watchdog (t_487f7e0d)."""
+    key = hermes_home_key(home)
+    cached = _USER_PLATFORM_ENV.get(key)
+    if cached is None or cached.dirs != _plugin_dirs_stamp(home) or (
+            time.monotonic() - cached.checked >= _MANIFEST_RECHECK_S and not _look_off_loop(home, key)):
+        cached = _look_at_manifests(home, key)
+    return cached.secrets, cached.prefixes
+
+
+def _look_at_manifests(home: Path, key: str) -> _UserPlatformEnv:
+    """Stat every plugin manifest of *home*, read them again if one changed, and record the result."""
     from hermes_cli.config import _platform_plugin_manifests, platform_manifest_secret_envs, platform_manifest_stamp
     from hermes_cli.profile_channels import platform_env_prefixes
 
-    key, dirs, now = hermes_home_key(home), _plugin_dirs_stamp(home), time.monotonic()
+    dirs, now, stamp = _plugin_dirs_stamp(home), time.monotonic(), platform_manifest_stamp(home)
     cached = _USER_PLATFORM_ENV.get(key)
-    if cached is not None and cached.dirs == dirs and (now - cached.checked < _MANIFEST_RECHECK_S or _on_event_loop()):
-        return cached.secrets, cached.prefixes
-    stamp = platform_manifest_stamp(home)
     if cached is None or cached.stamp != stamp:
         ids = {name for name, _manifest in _platform_plugin_manifests(home, "user")}
         prefixes = tuple(sorted({prefix for pid in ids for prefix in platform_env_prefixes(pid)}))
         cached = _UserPlatformEnv(dirs, now, stamp, platform_manifest_secret_envs(home, "user"), prefixes)
-    _USER_PLATFORM_ENV[key] = cached._replace(dirs=dirs, checked=now)
-    return cached.secrets, cached.prefixes
+    cached = _USER_PLATFORM_ENV[key] = cached._replace(dirs=dirs, checked=now)
+    return cached
 
 
 @functools.lru_cache(maxsize=1)
