@@ -46,3 +46,17 @@ def test_a_deleted_sessions_provider_outage_records_are_gone(backend, scope_a):
     # starts with the deleted id and a ':'.
     assert [store_a.state_meta.get(key) for key in keys[gone]] == [None, None]
     assert [store_a.state_meta.get(key) for sid in (kept, sibling, nested) for key in keys[sid]] == ["{}"] * 6
+
+
+def test_a_deleted_sessions_goal_loop_and_heartbeat_are_gone(backend, scope_a):
+    store_a = backend.open(scope_a)
+    gone, kept = "sess-del-goal", "sess-del-goal-2"
+    for sid in (gone, kept):
+        store_a.sessions.create(NewSession(session_id=SessionId(sid), source="cli"))
+        for prefix in ("goal:", "loop:", "heartbeat:"):
+            store_a.state_meta.set(prefix + sid, '{"status": "active"}')
+    store_a.sessions.delete(SessionId(gone), media_root=MEDIA_ROOT)
+    # CONTRACT: what the user wrote for the chat leaves with it; a chat whose id starts with the deleted id keeps its own.
+    assert [store_a.state_meta.get(prefix + gone) for prefix in ("goal:", "loop:", "heartbeat:")] == [None] * 3
+    assert all(store_a.state_meta.get(prefix + kept) for prefix in ("goal:", "loop:", "heartbeat:"))
+    assert store_a.maintenance.expire_retired_receipts() == 0

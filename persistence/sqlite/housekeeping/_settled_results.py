@@ -87,9 +87,8 @@ def _compact(conn, admission_id):
 
 def compact_settled_results(conn, older_than=RETRY_HORIZON_S, *, max_rows=MAX_ROWS, max_chars=MAX_CHARS):
     """Compact the stored results of live sessions' admissions settled more than *older_than* seconds
-    ago, as retirement compacts a deleted session's: the reply, flags and usage stay, the transcript
-    copies go. Returns the number compacted: at most *max_rows*, stopping once *max_chars* of stored
-    text are spent.
+    ago: the reply, flags and usage stay, the transcript copies go. Returns the number compacted:
+    at most *max_rows*, stopping once *max_chars* of stored text are spent.
 
     An admission row carries no settlement time. A call at least ``MARK_INTERVAL_S`` after the last
     mark records one: the time, the newest admission, and each unsettled admission tracked once in
