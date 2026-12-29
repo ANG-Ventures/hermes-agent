@@ -1495,6 +1495,78 @@ def test_a_repair_cut_short_keeps_history_only_the_mirror_has(home, tmp_path, mo
             assert {j["id"]: j["repeat"]["completed"] for j in cj.load_jobs()} == {old: 1, new: 2}, state.name
 
 
+@pytest.mark.parametrize("removed_first", [False, True])
+@pytest.mark.parametrize("table", ["job_local", "job_runtime"])
+def test_a_repair_keeps_a_removal_only_jobs_json_committed(home, tmp_path, monkeypatch, table, removed_first):
+    """A save killed after the new jobs.json landed: the removal is still a staged row in the damaged database."""
+    from cron import jobs as cj
+    from cron import store_pair
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "both")
+    gone = _job(cj, "gone", 1)
+    store_pair.capture(home, tmp_path / "snap")
+
+    states = tmp_path / "killed"
+    real = cj._publish_jobs_json
+
+    def publish(*args, **kw):
+        landed = real(*args, **kw)
+        shutil.copytree(home, states)  # what a kill right after the rename leaves
+        return landed
+
+    monkeypatch.setattr(cj, "_publish_jobs_json", publish)
+    cj.save_jobs([], replace=True, removed_ids={gone})
+    monkeypatch.setattr(cj, "_publish_jobs_json", real)
+    db = states / "cron/runtime_state.db"
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        assert con.execute("SELECT * FROM job_retired").fetchall() == []
+        assert con.execute("SELECT 1 FROM pending_runtime").fetchone()
+    _damage_table(db, table)
+    if removed_first:
+        store_pair.remove(states)
+    store_pair.restore(tmp_path / "snap", states)
+    with cj.use_cron_store(states):
+        assert cj.load_jobs() == []
+
+
+def test_a_repair_leaves_out_only_the_row_that_breaks_a_rule(home, tmp_path, monkeypatch):
+    from cron import jobs as cj
+    from cron import store_pair
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
+    gone, stays = _job(cj, "gone", 1), _job(cj, "stays", 1)
+    store_pair.capture(home, tmp_path / "snap")
+    cj.remove_job(gone)
+    with contextlib.closing(sqlite3.connect(home / "cron/runtime_state.db")) as con:
+        con.execute("PRAGMA ignore_check_constraints=ON")
+        con.executemany("INSERT INTO occurrences(id, job_id, due_at, cause, state, schedule_key,"
+                        " created_at, updated_at) VALUES (?,?,?,'manual',?,'k','2026-01-01','2026-01-01')",
+                        [("good", stays, "2026-01-01T00:00:00+00:00", "done"),
+                         ("bad", stays, "2026-01-02T00:00:00+00:00", "dxe")])
+        con.commit()
+    store_pair.restore(tmp_path / "snap", home)
+    assert {j["id"] for j in cj.load_jobs()} == {stays}
+    cj.mark_job_run(stays, True)
+    assert cj.get_job(stays)["repeat"]["completed"] == 2
+
+
+def test_a_repair_without_a_saved_database_keeps_run_counts_only_the_file_has(home, tmp_path):
+    """Merged file: jobs.json is the last copy of the counts once their table is damaged."""
+    from cron import jobs as cj
+    from cron import store_pair
+
+    jid = _job(cj, "a", 1)
+    cj.maybe_flush_runtime_mirror(force=True)
+    store_pair.capture_definitions(home, tmp_path / "snap")
+    cj.mark_job_run(jid, True)
+    cj.maybe_flush_runtime_mirror(force=True)
+    _damage_table(home / "cron/runtime_state.db", "job_runtime")
+    store_pair.restore(tmp_path / "snap", home, db_failed=True)
+    assert cj.get_job(jid)["repeat"]["completed"] == 2
+
+
 @pytest.mark.parametrize("leg", ["remove", "restore"])
 def test_a_passing_error_while_salvaging_refuses(home, tmp_path, monkeypatch, leg):
     """A lock or read error says nothing about the removals behind it, so they are not dropped."""
@@ -1557,6 +1629,21 @@ def test_a_repair_that_cannot_publish_keeps_the_definitions_it_can_read(home, tm
         with pytest.raises(PermissionError):
             store_pair.restore(tmp_path / "snap", home)
     assert {j["name"] for j in cj.load_jobs()} == {"old", "new"}
+
+
+def test_a_prepared_import_refuses_an_empty_database_file(home):
+    """``--routines-paused`` opens the staged store before the restore checks it."""
+    import io
+
+    from cron import jobs as cj
+    from cron import store_pair
+
+    _job(cj, "a", 2)
+    opened = []
+    with pytest.raises(store_pair.PairRefused):
+        store_pair.restore_members({"jobs.json": lambda: io.BytesIO(b'{"jobs": []}'),
+                                    "runtime_state.db": lambda: io.BytesIO(b"")}, home, prepare=opened.append)
+    assert not opened and [j["repeat"]["completed"] for j in cj.load_jobs()] == [2]
 
 
 @pytest.mark.parametrize("live_damaged", [True, False])
