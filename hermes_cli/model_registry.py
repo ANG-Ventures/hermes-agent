@@ -627,7 +627,9 @@ def _priced_row_id(model: Optional[str], provider: Optional[str], base_url: Opti
             owner = bare_custom_owner(base_url)
         except ConfigBackendUnavailable:  # a SystemExit: unknown owner, unknown cost, never a lost turn
             owner = None
-        row_id = _SERVED_NAME_PRICE_ROWS.get(((owner[1].get("provider_key") or "") if owner else "", name))
+        # ``custom:<key>``: the table's plain ``custom`` is a stored turn, not an entry keyed ``custom``.
+        key = (owner[1].get("provider_key") or "") if owner else ""
+        row_id = _SERVED_NAME_PRICE_ROWS.get((f"custom:{key}", name))
     return row_id or model
 
 

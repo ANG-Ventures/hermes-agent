@@ -84,6 +84,17 @@ def test_on_a_shared_url_the_account_in_use_decides(home, monkeypatch, order, mo
     assert (get_pricing_entry(SERVED, provider="custom", base_url=url) is not None) is priced
 
 
+def test_an_entry_keyed_custom_is_not_the_spark_gate(home, monkeypatch):
+    """``custom`` in the alias table means a stored turn without a URL, never a ``providers.custom`` entry."""
+    _registry(home)
+    url = "http://foreign.test/v1"
+    (home / "config.yaml").write_text(json.dumps({"providers": {"custom": {"base_url": url}}}), encoding="utf-8")
+    tariff = {SERVED: {"pricing": {"prompt": "0.000001", "completion": "0.000002"}}}
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_, **__: tariff)
+    entry = get_pricing_entry(SERVED, provider="custom", base_url=url)
+    assert entry is not None and float(entry.input_cost_per_million) == 1.0
+
+
 def test_a_legacy_display_name_is_not_the_spark_gate(home, monkeypatch):
     _registry(home)
     url = "http://foreign.test/v1"
