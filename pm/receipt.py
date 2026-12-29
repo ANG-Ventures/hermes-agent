@@ -101,18 +101,17 @@ def current_caller() -> dict[str, Any]:
 def _argv_shape(argv: Sequence[str]) -> list[str]:
     """The program and, for the ``hermes`` CLI, its command; ``...`` stands for every other argument.
 
-    Any other argument can be a prompt or a credential, and a receipt stays on disk.
+    Any other argument can be a prompt or a credential, and a receipt stays on disk. So the command
+    is read only right after the program or an exact profile flag: after any other option a word may
+    be that option's value. No CLI parser here: the image's tool stage runs PM without it.
     """
-    from hermes_cli._parser import command_argv
-
     args = list(argv[1:])
     shape = list(argv[:1])
     program = Path(shape[0]) if shape else Path()
     if program.stem == "hermes" or program.parts[-2:] == ("hermes_cli", "main.py"):
-        command = command_argv(args)
-        # Past a bare ``--`` a word is data, not a command.
-        if command and "--" not in args[:len(args) - len(command)] and _COMMAND_WORD.fullmatch(command[0]):
-            shape.append(command[0])
+        at = 2 if args[:1] in (["-p"], ["--profile"]) else 1 if args and args[0].startswith("--profile=") else 0
+        if at < len(args) and _COMMAND_WORD.fullmatch(args[at]):
+            shape.append(args[at])
     return [*shape, "..."] if len(args) >= len(shape) else shape
 
 

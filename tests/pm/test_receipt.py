@@ -80,6 +80,8 @@ def test_begin_record_finalize_roundtrip(homed, outcome, exit_code):
     (["/x/hermes_cli/main.py", "--profile", "work", "gateway", "run"], ["/x/hermes_cli/main.py", "gateway", "..."]),
     (["/x/hermes", "send", "--to", "telegram", "rosebud"], ["/x/hermes", "send", "..."]),
     (["/x/hermes", "-z", "rosebud"], ["/x/hermes", "..."]),
+    (["/x/hermes", "--onesh", "rosebud"], ["/x/hermes", "..."]),
+    (["/x/hermes", "--profile=work", "pm", "install"], ["/x/hermes", "pm", "..."]),
     (["/x/hermes", "--", "rosebud"], ["/x/hermes", "..."]),
     (["/x/other.py", "rosebud"], ["/x/other.py", "..."]),
     (["/x/hermes"], ["/x/hermes"]),
