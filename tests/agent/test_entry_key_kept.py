@@ -14,14 +14,16 @@ from agent import auxiliary_client as aux
 from agent.auxiliary_chain_entry import pair_entry_key
 from agent.entry_key_note import is_entry_key
 from tests.agent import test_keyed_fallback_entry_endpoint as base
-from tests.agent.test_keyed_fallback_entry_endpoint import BACKUP, PRIMARY_URL, STORED, _agent, _configure, wire  # noqa: F401
+from tests.agent.test_keyed_fallback_entry_endpoint import BACKUP, PRIMARY_URL, STORED, _agent, _configure
 from hermes_constants import get_hermes_home
 
+wire = base.wire  # the fixture
 EDITED = "made-up-edited-key-0001"
 LOGIN, ROTATED = "sk-ant-oat01-made-up-login", "sk-ant-oat01-made-up-rotated"
+ZAI_DEFAULT = "https://api.z.ai/api/paas/v4"
 ENTRIES = {
     "deepseek": ({"provider": "deepseek", "model": "deepseek-chat"}, "DEEPSEEK_API_KEY"),
-    "zai": ({"provider": "zai", "model": "glm-5", "base_url": base.ZAI_BACKUP_URL}, "GLM_API_KEY"),
+    "zai": ({"provider": "zai", "model": "glm-5", "base_url": ZAI_DEFAULT}, "GLM_API_KEY"),
     "kimi": ({"provider": "kimi-coding", "model": "k3"}, "KIMI_API_KEY"),
     "anthropic": ({"provider": "anthropic", "model": "claude-sonnet-4-6"}, "ANTHROPIC_API_KEY"),
     "openrouter": ({"provider": "openrouter", "model": "some/model"}, "OPENROUTER_API_KEY"),
@@ -31,8 +33,9 @@ NAMED = {"longcat": {"base_url": "https://longcat.example/v1", "key_env": "LONGC
 
 
 @pytest.fixture(autouse=True)
-def _fresh_process(wire, monkeypatch, tmp_path):  # noqa: F811
+def _fresh_process(wire, monkeypatch, tmp_path):
     monkeypatch.setattr(entry_key_note, "_ENTRY_KEYS", set())
+    monkeypatch.setattr(base, "ZAI_BACKUP_URL", ZAI_DEFAULT)  # the one endpoint the recorder accepts BACKUP on
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     (get_hermes_home() / "auth.json").write_text(json.dumps({"version": 1}), encoding="utf-8")
@@ -46,7 +49,7 @@ def _login(tmp_path, token, *, expired=False):
         "expiresAt": int(time.time() * 1000) + (-1 if expired else 1) * 3_600_000}}), encoding="utf-8")
 
 
-def _turns(agent, wire, n=2):  # noqa: F811
+def _turns(agent, wire, n=2):
     """The keys each of ``n`` turns sent."""
     sent = []
     for _ in range(n):
@@ -95,7 +98,7 @@ def _curator(entry):
 
 @pytest.mark.parametrize("name", ENTRIES)
 @pytest.mark.parametrize("path", [_pre_agent, _agent_start, _failed_over, _review_fork, _curator])
-def test_an_entrys_own_key_is_kept(wire, monkeypatch, path, name):  # noqa: F811
+def test_an_entrys_own_key_is_kept(wire, monkeypatch, path, name):
     entry, var = ENTRIES[name]
     monkeypatch.setenv(var, STORED)
     assert _turns(path({**entry, "api_key": BACKUP}), wire, 1 if path is _review_fork else 2) == [
@@ -103,7 +106,7 @@ def test_an_entrys_own_key_is_kept(wire, monkeypatch, path, name):  # noqa: F811
 
 
 @pytest.mark.parametrize("path", [_pre_agent, _agent_start, _failed_over])
-def test_an_anthropic_entry_key_never_asks_the_resolver_that_renews_the_login(wire, monkeypatch, tmp_path, path):  # noqa: F811
+def test_an_anthropic_entry_key_never_asks_the_resolver_that_renews_the_login(wire, monkeypatch, tmp_path, path):
     """The stored login has expired, so one call of the resolver would spend its refresh token."""
     _login(tmp_path, LOGIN, expired=True)
     asked = []
@@ -114,7 +117,7 @@ def test_an_anthropic_entry_key_never_asks_the_resolver_that_renews_the_login(wi
     assert asked == []
 
 
-def test_an_entry_that_names_the_api_key_is_not_moved_to_the_login(wire, monkeypatch, tmp_path):  # noqa: F811
+def test_an_entry_that_names_the_api_key_is_not_moved_to_the_login(wire, monkeypatch, tmp_path):
     """Both are stored, but the refresh reads the login first: the entry chose the other account."""
     monkeypatch.setenv("ANTHROPIC_TOKEN", LOGIN)
     monkeypatch.setenv("ANTHROPIC_API_KEY", BACKUP)
@@ -126,7 +129,7 @@ def test_an_entry_that_names_the_api_key_is_not_moved_to_the_login(wire, monkeyp
 
 @pytest.mark.parametrize("first_turn_before_edit", [False, True])
 @pytest.mark.parametrize("name", ["deepseek", "anthropic"])
-def test_a_stored_key_an_entry_names_follows_an_edit(wire, monkeypatch, name, first_turn_before_edit):  # noqa: F811
+def test_a_stored_key_an_entry_names_follows_an_edit(wire, monkeypatch, name, first_turn_before_edit):
     entry, var = ENTRIES[name]
     entry = {**entry, "key_env": var}
     monkeypatch.setenv(var, STORED)
@@ -142,7 +145,7 @@ def test_a_stored_key_an_entry_names_follows_an_edit(wire, monkeypatch, name, fi
 
 
 @pytest.mark.parametrize("first_turn_before_rotation", [False, True])
-def test_a_login_an_entry_names_follows_its_rotation(wire, monkeypatch, tmp_path, first_turn_before_rotation):  # noqa: F811
+def test_a_login_an_entry_names_follows_its_rotation(wire, monkeypatch, tmp_path, first_turn_before_rotation):
     _login(tmp_path, LOGIN)
     entry = {**ENTRIES["anthropic"][0], "api_key": LOGIN}
     _configure(fallback_providers=[entry])
@@ -159,7 +162,7 @@ def test_a_login_an_entry_names_follows_its_rotation(wire, monkeypatch, tmp_path
 
 @pytest.mark.parametrize("main_key", [STORED, "made-up-pool-or-launch-key"])
 @pytest.mark.parametrize("name", ["deepseek", "anthropic"])
-def test_the_main_models_key_is_never_noted(wire, monkeypatch, name, main_key):  # noqa: F811
+def test_the_main_models_key_is_never_noted(wire, monkeypatch, name, main_key):
     """Auxiliary tasks on ``auto``, and an ``auto`` chain entry, carry the main model's key through the same functions."""
     entry, var = ENTRIES[name]
     monkeypatch.setenv(var, STORED)
@@ -176,7 +179,7 @@ def test_the_main_models_key_is_never_noted(wire, monkeypatch, name, main_key): 
     assert not is_entry_key(STORED)
 
 
-def test_a_detached_delegation_worker_keeps_an_entrys_key(wire, monkeypatch):  # noqa: F811
+def test_a_detached_delegation_worker_keeps_an_entrys_key(wire, monkeypatch):
     """The worker is a new process with an empty note. It resolves the recorded chain through ``pair_entry_key``
     itself, so a child that copies the failed-over parent's key keeps it on turn 2."""
     from agent.subagents.config import _resolve_child_runtime

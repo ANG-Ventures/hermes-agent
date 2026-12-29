@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from agent import auxiliary_client as aux
+from agent.auxiliary_chain_entry import MAIN_RUNTIME_KEY
 from agent.auxiliary_client import call_llm
 
 PRIMARY = ("claude-bpr", "claude-sonnet-5-5")
@@ -182,13 +183,13 @@ def test_resolved_entry_inherits_runtime_route_fields():
     assert got == {
         "provider": "custom", "model": "qwen-local", "timeout": 300,
         "base_url": "http://10.0.0.5:8000/v1", "api_key": "session-key",
-        "api_mode": "chat_completions",
+        "api_mode": "chat_completions", MAIN_RUNTIME_KEY: True,
     }
     # Session-pinned key on a named provider: kept, provider defaults otherwise.
     got = aux.resolve_auto_chain_entry(
         {"provider": "auto"}, {"provider": "kimi-coding", "model": "kimi-k3", "api_key": "pinned"},
     )
-    assert got == {"provider": "kimi-coding", "model": "kimi-k3", "api_key": "pinned"}
+    assert got == {"provider": "kimi-coding", "model": "kimi-k3", "api_key": "pinned", MAIN_RUNTIME_KEY: True}
 
 
 def test_resolved_entry_keeps_callable_runtime_key():

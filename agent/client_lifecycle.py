@@ -853,7 +853,7 @@ class ClientLifecycleMixin:
             return None
         pconfig = PROVIDER_REGISTRY.get(self.provider)
         if pconfig and getattr(pconfig, "auth_type", "") == "api_key" and getattr(pconfig, "api_key_env_vars", ()):
-            api_key = stored_env_key(self.provider)
+            api_key = stored_env_key(getattr(self, "provider", ""))
             if not api_key:
                 return None
             url_var = pconfig.base_url_env_var

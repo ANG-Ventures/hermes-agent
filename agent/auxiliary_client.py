@@ -4774,8 +4774,7 @@ def resolve_auto_chain_entry(
     if route_base_url:
         resolved["base_url"] = route_base_url
     if route_api_key:
-        resolved["api_key"] = route_api_key
-        resolved[MAIN_RUNTIME_KEY] = True
+        resolved.update({"api_key": route_api_key, MAIN_RUNTIME_KEY: True})
     if api_mode:
         resolved["api_mode"] = api_mode
     if named_custom_runtime(route_provider, runtime.get("requested_provider"), route_base_url, route_api_key):
