@@ -18,8 +18,10 @@ completes with ``draft_ok``. That closed the card ``done`` with nothing reviewed
   keep_draft on its OWN draft routes to review with the draft named (t_3846fcfa, :func:`worker_review_keys`).
 
 A hold is only for a PR an operator read is owed on (t_c5548498): on any other one ``pr_hold.refusal`` says it lands
-itself, and the completion is refused (:class:`HoldNotOwed`, nothing changed) unless the reason says what ends the
-hold, ``until: <condition>``. A board root whose pr_hold.py has no ``refusal``, or a read that fails, holds as before.
+itself, and the completion is refused (:class:`HoldNotOwed`, nothing changed) unless the reason ends with
+``until: <event>``, one a script can check: a PR merged, a card done, a time (t_757cb74c, ``pr_hold.event``; its off
+switch, read by ``pr_hold.event_only``, lets any ``until:`` text hold again). A board root whose pr_hold.py has no
+``refusal``, or a read that fails, holds as before.
 
 A draft the card merely mentions, or one someone else re-drafted after this card flipped it (``draft_held``), keeps
 today's override. Kill switch ``KANBAN_DRAFT_MERGE_HOLD=0``: every override behaves as ``keep_draft``.
@@ -62,7 +64,7 @@ UNTIL = re.compile(r"(?i)\buntil:[ \t]*(\S[^\n]*)")
 
 
 class HoldNotOwed(DraftPrError):
-    """A merge hold on a PR no operator read is owed on, with no ``until:`` in the reason. A DraftPrError, so every
+    """A merge hold on a PR no operator read is owed on, whose reason names no event that ends it. A DraftPrError, so every
     caller's draft refusal handling applies."""
 
     def __init__(self, task_id: str, refused: dict):
@@ -70,7 +72,7 @@ class HoldNotOwed(DraftPrError):
         ValueError.__init__(
             self,
             f"handoff refused, no hold set: {'; '.join(refused.values())}. In a completion: retry without draft_ok "
-            f"(your draft is marked ready and lands itself), or end the draft_ok reason with `until: <condition>`, or "
+            f"(your draft is marked ready and lands itself), or end the draft_ok reason with `until: <event>`, or "
             f"use draft_kind keep_draft for a PR that must stay draft. {task_id} is still in-flight (no state change).")
 
 
@@ -98,8 +100,9 @@ def plan(overridden: Iterable[str], *, kind: str, own_keys: Iterable[str],
     own = {str(k).lower() for k in own_keys}
     skip = {str(k).lower() for k in held}
     keys = [k for k in overridden if k.lower() in own and k.lower() not in skip]
-    ask = _default_refusal() if why and not UNTIL.search(why) else None
-    refused = {k: no for k in keys if ask and (no := ask(k.rpartition("#")[0], int(k.rpartition("#")[2])))}
+    ask = _default_refusal()
+    refused = {k: no for k in keys
+               if why and ask and (no := ask(k.rpartition("#")[0], int(k.rpartition("#")[2]), why))}
     if refused:
         raise HoldNotOwed(task_id, refused)
     return keys
@@ -151,11 +154,16 @@ def _same(a, b) -> bool:
     return os.path.realpath(str(a)) == os.path.realpath(str(b))
 
 
-def pr_hold_refusal(repo: str, number: int) -> Optional[str]:
-    """Why the board root's pr_hold.py refuses a hold with no end on this PR, or None (hold it)."""
+def pr_hold_refusal(repo: str, number: int, why: str) -> Optional[str]:
+    """Why the board root's pr_hold.py refuses the hold ``why`` asks for on this PR, or None (hold it).
+
+    With no ``event_only`` there, or its off switch set, any ``until:`` text holds, as before t_757cb74c."""
     try:
-        ask = getattr(_load_pr_hold(_board_root()), "refusal", None)
-        return ask(repo, number) if ask else None
+        mod, until = _load_pr_hold(_board_root()), UNTIL.search(why)
+        ask = getattr(mod, "refusal", None)
+        if not ask or (until and not getattr(mod, "event_only", bool)()):
+            return None
+        return ask(repo, number, why=why, until=until.group(1).strip()) if until else ask(repo, number)
     except Exception:  # health: allow BLE001 -- unread is never "cannot hold"; logged with its traceback
         _log.warning("draft merge hold: %s#%s refusal read failed", repo, number, exc_info=True)
         return None
@@ -204,7 +212,7 @@ def _default_hold() -> Optional[HoldFn]:
     return pr_hold_set
 
 
-def _default_refusal() -> Optional[Callable[[str, int], Optional[str]]]:
+def _default_refusal() -> Optional[Callable[[str, int, str], Optional[str]]]:
     return pr_hold_refusal if _default_hold() else None   # one seam: no writer (pytest), nothing to ask
 
 
