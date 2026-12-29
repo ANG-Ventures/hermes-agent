@@ -26,6 +26,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from gateway.profile_scope_prefetch import prefetched_profile_scopes
 from gateway.run_platform_reconcile import GatewayPlatformReconcileMixin, unread_retry_step
 from gateway.run_shutdown import _log_suppressed
 from hermes_cli.config_backend import ConfigBackendUnavailable
@@ -366,8 +367,10 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             if name in changed:
                 self._drop_stale_platform_verdicts(name)
             try:
-                connected = await self._start_one_profile_adapters(name, current[name], claimed)
-                await self._redeliver_after_profile_restart(name)
+                # The apply binds this profile's scope on the loop several times: from this one off-loop read.
+                async with prefetched_profile_scopes([current[name]], fresh=True):
+                    connected = await self._start_one_profile_adapters(name, current[name], claimed)
+                    await self._redeliver_after_profile_restart(name)
             except MultiplexConfigError as exc:
                 # Runtime config refusal is a real park, not an adapter-less served profile:
                 # withdraw the authority/tickets, release the reservation and publish the

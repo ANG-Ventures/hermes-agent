@@ -17,6 +17,7 @@ import os
 import time
 import weakref as _weakref
 from agent.async_utils import consume_detached_task_result
+from agent.prepared_scopes import prepared_for
 from contextvars import Context
 from datetime import datetime, timedelta, timezone, UTC
 from gateway.config import (
@@ -1168,18 +1169,17 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 publish_record(ROLE_GATEWAY, profiles=tuple(served), home=str(get_process_hermes_home()))
 
     async def _load_secondary_profile_config(self, profile_name: str, profile_home: Path):
-        """Hydrate + enter ``profile_home``'s scope once; return its gateway config. Raises
-        ``MultiplexConfigError`` (open dm/group policy). Port-binding platforms are NOT refused: the
-        default profile owns the single shared listener and a secondary's port-binders are built in
-        shared-listener mode (``/p/<profile>/...``) by ``_start_one_profile_adapters``."""
+        """Hydrate + enter ``profile_home``'s scope once; return its gateway config. Raises ``MultiplexConfigError``
+        (open dm/group policy). Port-binding platforms are NOT refused: the default profile owns the one shared
+        listener; ``_start_one_profile_adapters`` builds a secondary's in that mode (``/p/<profile>/...``)."""
         from gateway.run import (
             MultiplexConfigError, _load_gateway_config,
             _own_policy_open_startup_violation, _profile_runtime_scope,
         )
         from gateway.run_platform_reconcile import load_served_profile_config
         from hermes_cli.env_loader import hydrate_profile_secret_sources
-        # Hydrate external secret sources off-loop ONCE: sync hydration would stall every heartbeat.
-        await asyncio.to_thread(hydrate_profile_secret_sources, profile_home)
+        if prepared_for(profile_home) is None:  # else a second pull: the binds below would not see its values
+            await asyncio.to_thread(hydrate_profile_secret_sources, profile_home)  # sync would stall every heartbeat
         # A platform that left core for a catalog plugin is installed before discovery below.
         from gateway.run_startup import recover_left_core_in
         from gateway.run_sessions_only import runner_sessions_only  # it connects no platform: install none
