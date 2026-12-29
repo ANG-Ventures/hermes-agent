@@ -172,6 +172,47 @@ def test_backfill_only_open_body_facts(board, monkeypatch):
                         (tid,)).fetchone()[0] == "upkeep"
 
 
+def test_body_set_cannot_take_ownership(board):
+    _, conn = board
+    attrs.set_attr(conn, "t", "requires", "gpu", source="flag")
+    attrs.set_attr(conn, "t", "requires", "GPU", source="body")
+    attrs.sync_body(conn, "t", "")
+    assert [(r.source, r.value) for r in attrs.read_attrs(conn, "t")] == [("flag", "gpu")]
+
+
+def test_mixed_kinds(board):
+    _, conn = board
+    body = "kind: code, host, fix-round, research, multi-repo, operator, unknown"
+    tid = kb.create_task(conn, title="mixed", assignee="alpha", body=body)
+    assert [r.value for r in attrs.read_attrs(conn, tid, "work_kind")] == [
+        "code", "host", "fix_round", "research", "multi_repo", "operator"]
+    assert not kb._FACTORY_NONCODE_KIND_RE.search(body)
+
+
+def test_header_before_pin(board, monkeypatch):
+    from hermes_cli import kanban_worker_pool as pool
+
+    _, conn = board
+    monkeypatch.setattr(pool, "read_pool", lambda *a, **kw: pool.PoolConfig(hosts=("ace-ai",)))
+    tid = kb.create_task(conn, title="headers", assignee="alpha", body="Host: example.com\nhost:ace-ai")
+    assert pairs(conn, tid) == [("host", "ace-ai")]
+
+
+@pytest.mark.parametrize("storage", ["BLOB", "TEXT"])
+def test_backfill_legacy_cell(board, storage):
+    from hermes_cli import kanban_attr_backfill as backfill
+
+    path, conn = board
+    tid = kb.create_task(conn, title="legacy", assignee="alpha", body="scope: any")
+    conn.execute(f"UPDATE tasks SET body=CAST(? AS {storage}) WHERE id=?", (b"\xff\xfe\nrequires: none", tid))
+    conn.commit()
+    args = ["--db", str(path)]
+    assert backfill.main(args + ["--check"]) == 1
+    assert backfill.main(args + ["--apply"]) == 0
+    assert pairs(conn, tid) == [("requires", "none")]
+    assert backfill.main(args + ["--check"]) == 0
+
+
 def test_invalid_inputs(board):
     _, conn = board
     for name, value in (("started_by", "upkeep"), ("host", "two words"), ("requires", ""),
