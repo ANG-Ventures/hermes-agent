@@ -220,7 +220,7 @@ def named_custom_provider(monkeypatch):
     monkeypatch.setattr(
         rp,
         "_get_named_custom_provider",
-        lambda requested: block if requested == "longcat" else None,
+        lambda requested, **_kw: block if requested == "longcat" else None,
     )
     return block
 

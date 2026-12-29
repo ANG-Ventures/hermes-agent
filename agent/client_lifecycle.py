@@ -851,18 +851,18 @@ class ClientLifecycleMixin:
             from hermes_cli.auth import PROVIDER_REGISTRY
         except ImportError:
             return None
-        pconfig = PROVIDER_REGISTRY.get(self.provider)
-        registry = bool(pconfig and getattr(pconfig, "auth_type", "") == "api_key" and getattr(pconfig, "api_key_env_vars", ()))
-        if not registry and self.provider != "custom":
+        provider, requested = self._provider_names()
+        pconfig = PROVIDER_REGISTRY.get(provider)
+        if provider != "custom" and not (pconfig and getattr(pconfig, "auth_type", "") == "api_key"):
             return None
-        api_key, entry = stored_env_credential(*self._provider_names())
+        api_key, entry = stored_env_credential(provider, requested)
         if not api_key:
             return None
         if entry:
             # Named custom provider, also one under a built-in's name: it pins base_url in config, so only key
             # edits are adopted here.
             base_url = default_base = str(entry.get("base_url") or "").strip().rstrip("/")
-        else:
+        elif pconfig:
             url_var = pconfig.base_url_env_var
             env_url = get_env_prefer_dotenv(url_var).strip().rstrip("/") if url_var else ""
             default_base = (pconfig.inference_base_url or "").strip().rstrip("/")
@@ -876,6 +876,8 @@ class ClientLifecycleMixin:
                 base_url = resolve_provider_base_url(
                     self.provider, api_key, pconfig.inference_base_url, env_url, bundled_only=True,
                 ).rstrip("/")
+        else:
+            return None
         if not base_url:
             return None
         return api_key, base_url, default_base
