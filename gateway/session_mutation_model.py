@@ -211,8 +211,9 @@ def configured_default(authority):
     """``(model, provider)`` the owning profile's config.yaml names now (``auto`` reads as no provider)."""
     from gateway.run import _resolve_gateway_model
     from gateway.session_policy import profile_config
+    from hermes_cli.runtime_provider_custom import default_model_block
     profile = profile_config(authority)
-    block = profile.get('model')
+    block = default_model_block(profile)
     if not block:
         return '', ''
     provider = str(block.get('provider') or '') if isinstance(block, dict) else ''

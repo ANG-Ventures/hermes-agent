@@ -1059,30 +1059,65 @@ def default_alias(config: dict[str, Any]) -> Optional[_AliasRow]:
 
 
 def configured_model(config: dict[str, Any]) -> str:
-    """:func:`configured_default`, or the model id of the alias it names when that alias has its own endpoint."""
-    row = default_alias(config)
-    return row.alias.model if row else configured_default(config)
+    """:func:`configured_default`, or the model id of the alias it names."""
+    return configured_request(config)[1]
+
+
+def alias_provider(name: str, alias: Any, config: dict[str, Any]) -> str:
+    """The provider the alias *name*, which has no endpoint, runs on. ``""`` keeps ``model.provider``: its row names no
+    provider, or a ``custom`` that no entry has as its name."""
+    from hermes_cli.model_switch_providers import user_alias_table
+    row = user_alias_table(config).get(_clean(name).lower(), ("", None))[1]
+    if isinstance(row, dict) and not _clean(row.get("provider")):
+        return ""
+    if alias.provider.lower() == "custom" and not named_custom_provider_config_path("custom", config):
+        return ""
+    return alias.provider
+
+
+def _endpointless_default(config: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """``(provider, model)`` of the alias without an endpoint that ``model.default`` names, else None."""
+    from hermes_cli.model_switch import startup_alias_for
+    default = configured_default(config)
+    alias = startup_alias_for(default, config) if default else None
+    return None if alias is None or alias.base_url else (alias_provider(default, alias, config), alias.model)
 
 
 def configured_request(config: dict[str, Any]) -> tuple[str, str]:
-    """``(provider, model)`` to ask for the profile's default with, as the CLI starts on it: ``model.provider`` and
+    """``(provider, model)`` to ask for the profile's default with, on every start kind: ``model.provider`` and
     ``model.default``, or what an alias named there stands for. An empty provider is the configured route itself, which
     is how an alias with its own endpoint is reached."""
-    from hermes_cli.model_switch import startup_alias_for
-    from hermes_cli.model_switch_providers import user_alias_table
-    model, default = config.get("model"), configured_default(config)
-    if default_alias(config):
-        return "", configured_model(config)
-    provider = _clean(model.get("provider")) if isinstance(model, dict) else ""
-    if default and (alias := startup_alias_for(default, config)) and not alias.base_url:
-        # A row that names no provider (loaded as ``custom``), or a ``custom`` no entry has as its name, only renames the
-        # model.
-        raw = user_alias_table(config).get(default.lower(), ("", None))[1]
-        unnamed = isinstance(raw, dict) and not _clean(raw.get("provider"))
-        if unnamed or (alias.provider.lower() == "custom" and not named_custom_provider_config_path("custom", config)):
-            return provider, alias.model
-        return alias.provider, alias.model
-    return provider, default
+    if row := default_alias(config):
+        return "", row.alias.model
+    block = config.get("model")
+    provider = _clean(block.get("provider")) if isinstance(block, dict) else ""
+    alias_route = _endpointless_default(config)
+    return (alias_route[0] or provider, alias_route[1]) if alias_route else (provider, configured_default(config))
+
+
+def default_model_block(config: dict[str, Any]) -> Any:
+    """``config["model"]`` as the profile's default runs: with the model id and provider of the alias without an endpoint
+    that ``model.default`` names, and no endpoint, key or window of a provider it leaves. Any other block as written."""
+    from gateway.session_route_identity import ROUTE_BOUND_KEYS
+    block = config.get("model")
+    provider, model = configured_request(config)
+    held = block if isinstance(block, dict) else {}
+    moved = provider.lower() != _clean(held.get("provider")).lower()
+    if default_alias(config) or (not moved and model == configured_default(config)):
+        return block
+    kept = {k: v for k, v in held.items() if k != "model" and not (moved and k in ROUTE_BOUND_KEYS)}
+    return {**kept, "default": model, **({"provider": provider} if moved else {})}
+
+
+def default_alias_request(target_model: Optional[str]) -> tuple[str, Optional[str]]:
+    """``(provider, model id)`` for a request that names no provider. When it asks for the default (*target_model* is
+    empty, ``model.default`` or its model id) and that names an alias without an endpoint: the alias's. ``""`` keeps
+    ``model.provider``, which also serves any other model."""
+    config = _rp().load_config() or {}
+    provider, model = _endpointless_default(config) or ("", "")
+    if not model or _clean(target_model).lower() not in ("", configured_default(config).lower(), model.lower()):
+        return "", target_model
+    return provider, model
 
 
 def _declares_key(block: dict[str, Any]) -> bool:

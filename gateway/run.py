@@ -2327,13 +2327,13 @@ def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None, channel: O
     ``channel``: an override with its own ``fallback_providers``; its provider and chain replace the root ones."""
     from gateway.channel_pin import channel_fallback_chain
     from hermes_cli.runtime_provider import (
-        resolve_runtime_with_fallback, format_runtime_provider_error, _get_model_config)
+        configured_provider, resolve_runtime_with_fallback, format_runtime_provider_error, _get_model_config)
 
     # Read before the try block: the fallback notice names the primary that failed (#74349).
     _model_cfg = _get_model_config()
     _primary_model = (target_model or _model_cfg.get("default") or "").strip()
     _own_provider = channel.provider if channel else None
-    _primary_provider = (_own_provider or _model_cfg.get("provider") or "").strip()
+    _primary_provider = (_own_provider or configured_provider(_primary_model) or "").strip()
 
     try:
         _cfg = {"fallback_providers": channel_fallback_chain(channel)} if channel else _load_gateway_config()

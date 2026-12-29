@@ -1,0 +1,201 @@
+"""t_4943c90a: ``model.default`` naming an alias without an endpoint asks one provider for one model on every start kind."""
+import json
+import os
+import types
+
+import pytest
+
+from tests.hermes_cli.test_saved_alias_callers import ENTRY, _curator, _job, _pinned, _tui_launch
+from tests.hermes_cli.test_saved_alias_route import (  # noqa: F401 - _home is the autouse fixture
+    ALIAS_URL, OTHER_URL, VENDOR_URL, _chat, _cli, _home, _loaded, _session, _tui, _write)
+from hermes_constants import get_hermes_home
+
+DEEPSEEK, ANTHROPIC = "https://api.deepseek.com/v1", "https://api.anthropic.com"
+DS = ("deepseek-chat", DEEPSEEK, "sk-deepseek")
+CLAUDE = ("claude-sonnet-4", ANTHROPIC, "sk-ant-api-vendor")
+BOX = {"box": {"base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}"}}
+
+
+@pytest.fixture(autouse=True)
+def _keys(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-deepseek")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api-vendor")
+    for name in ("ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "HERMES_INFERENCE_PROVIDER"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _cron(_monkeypatch): return _job()
+
+
+def _subagent(_monkeypatch):
+    """A child that runs as another profile."""
+    from agent.subagents.routes import _profile_model_request
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    request = _profile_model_request(_loaded())
+    runtime = resolve_runtime_provider(**request)
+    return request["target_model"], runtime["base_url"], runtime["api_key"]
+
+
+EVERY_START = [_cli, _session, _chat, _tui, _cron, _pinned, _curator, _subagent]
+STARTS = pytest.mark.parametrize("start", EVERY_START)
+
+
+def _route(start, monkeypatch):
+    model, url, key = start(monkeypatch)
+    return model, url.rstrip("/"), key
+
+
+@STARTS
+@pytest.mark.parametrize("section, row", [
+    ("model_aliases", {"model": "deepseek-chat", "provider": "deepseek"}),
+    ("model.aliases", {"model": "deepseek-chat", "provider": "deepseek"}),
+    ("model.aliases", "deepseek/deepseek-chat")])
+@pytest.mark.parametrize("block", [
+    {"provider": "openrouter"}, {},
+    {"provider": "custom", "base_url": ALIAS_URL, "api_key": "${T6FDE_KEY}", "api_mode": "anthropic_messages"}])
+def test_an_alias_that_names_its_provider_runs_there(monkeypatch, start, section, row, block):
+    model = {"default": "ds", **block, **({"aliases": {"ds": row}} if section == "model.aliases" else {})}
+    _write(model, {"ds": row} if section == "model_aliases" else {"unrelated": {"model": "x", "provider": "openrouter"}})
+    assert _route(start, monkeypatch) == DS
+
+
+@STARTS
+@pytest.mark.parametrize("providers", [{}, ENTRY])
+@pytest.mark.parametrize("row", [{"model": "claude-sonnet-4"}, {"model": "claude-sonnet-4", "provider": ""}])
+def test_an_alias_that_names_no_provider_stays_on_the_configured_one(monkeypatch, start, providers, row):
+    _write({"default": "short", "provider": "anthropic"}, {"short": row}, providers=providers)
+    assert _route(start, monkeypatch) == CLAUDE
+
+
+@STARTS
+def test_a_string_alias_without_a_provider_stays_on_the_configured_one(monkeypatch, start):
+    _write({"default": "short", "provider": "anthropic", "aliases": {"short": "claude-sonnet-4"}})
+    assert _route(start, monkeypatch) == CLAUDE
+
+
+@STARTS
+@pytest.mark.parametrize("providers, route", [({}, CLAUDE), (ENTRY, ("claude-sonnet-4", OTHER_URL, "sk-other"))])
+def test_an_alias_on_custom_runs_on_the_entry_of_that_name_or_not_at_all(monkeypatch, start, providers, route):
+    _write({"default": "short", "provider": "anthropic"}, {"short": {"model": "claude-sonnet-4", "provider": "custom"}},
+           providers=providers)
+    assert _route(start, monkeypatch) == route
+
+
+@STARTS
+def test_a_renamed_model_keeps_the_configured_endpoint_and_key(monkeypatch, start):
+    _write({"default": "short", "provider": "custom", "base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}"},
+           {"short": {"model": "long-id"}})
+    assert _route(start, monkeypatch) == ("long-id", OTHER_URL, "sk-other")
+
+
+@STARTS
+def test_the_fleets_string_alias_asks_for_what_it_asked_before(monkeypatch, start):
+    """``fable: claude-alr/fable`` under ``provider: claude-alr``: the alias's name is its model id."""
+    _write({"default": "fable", "provider": "box", "aliases": {"fable": "box/fable"}}, providers=BOX)
+    assert _route(start, monkeypatch) == ("fable", OTHER_URL, "sk-other")
+
+
+def test_a_block_whose_default_keeps_its_name_and_provider_is_left_as_written():
+    from hermes_cli.runtime_provider_custom import default_model_block
+    for default in ("fable", "box/fable", "plain-model"):
+        _write({"default": default, "provider": "box", "context_length": 9, "aliases": {"fable": "box/fable"}}, providers=BOX)
+        config = _loaded()
+        assert default_model_block(config) is config["model"]
+
+
+def _cli_typed(monkeypatch): return _cli(monkeypatch, "short")
+def _session_typed(monkeypatch): return _session(monkeypatch, model="short")
+def _tui_typed(monkeypatch): return _tui_launch(monkeypatch, "short", "")
+
+
+@pytest.mark.parametrize("start", [_cli_typed, _session_typed, _tui_typed])
+@pytest.mark.parametrize("providers", [{}, ENTRY])
+def test_a_typed_alias_that_names_no_provider_stays_on_the_configured_one(monkeypatch, start, providers):
+    _write({"default": "claude-opus-4", "provider": "anthropic"}, {"short": {"model": "claude-sonnet-4"}}, providers=providers)
+    assert _route(start, monkeypatch) == CLAUDE
+
+
+def test_a_pick_of_an_alias_that_names_no_provider_stays_on_the_configured_one():
+    from hermes_cli import model_switch as ms
+    _write({"default": "claude-opus-4", "provider": "anthropic"}, {"short": {"model": "claude-sonnet-4"}})
+    result = ms.switch_model("short", "anthropic", "claude-opus-4", current_base_url=ANTHROPIC,
+                             current_api_key="sk-ant-api-vendor", probe_catalog=False)
+    assert (result.success, result.target_provider, result.new_model) == (True, "anthropic", "claude-sonnet-4")
+
+
+@pytest.mark.parametrize("start", [
+    lambda mp: _cli(mp, "x/other"), lambda mp: _session(mp, model="x/other"),
+    lambda _mp: _job(model="x/other"), lambda mp: _tui_launch(mp, "x/other", "")])
+def test_another_model_stays_on_the_configured_provider(monkeypatch, start):
+    _write({"default": "ds", "provider": "openrouter"}, {"ds": {"model": "deepseek-chat", "provider": "deepseek"}})
+    assert start(monkeypatch) == ("x/other", VENDOR_URL, "sk-or-vendor")
+
+
+@pytest.mark.parametrize("start", [
+    lambda mp: _cli(mp, provider="openrouter"), lambda mp: _session(mp, provider="openrouter"),
+    lambda _mp: _job(provider="openrouter")])
+def test_a_typed_provider_gets_the_aliass_model_id(monkeypatch, start):
+    _write({"default": "ds", "provider": "anthropic"}, {"ds": {"model": "deepseek-chat", "provider": "deepseek"}})
+    assert start(monkeypatch) == ("deepseek-chat", VENDOR_URL, "sk-or-vendor")
+
+
+def test_the_sessions_policy_and_worker_name_the_aliass_provider():
+    """The managed worker builds its agent from the policy, not from the resolved runtime."""
+    from gateway.session_policy import build_policy
+    from gateway.session_worker_construct import worker_route
+    _write({"default": "ds", "provider": "openrouter", "base_url": VENDOR_URL, "context_length": 9},
+           {"ds": {"model": "deepseek-chat", "provider": "deepseek"}})
+    params = {"source": "cli", "cwd": os.fspath(get_hermes_home())}
+    policy = build_policy(params, _loaded(), private_secrets={})
+    block = json.loads(policy.config_json)["model"]
+    assert (policy.provider, block["default"], policy.base_url) == ("deepseek", "deepseek-chat", None)
+    assert "context_length" not in block
+    assert worker_route(policy, {"api_key": None})["base_url"].rstrip("/") == DEEPSEEK
+    assert build_policy({**params, "model": "x/other"}, _loaded(), private_secrets={}).provider == "openrouter"
+
+
+def test_a_session_that_follows_its_profile_moves_to_the_aliass_provider(monkeypatch):
+    from gateway.session_policy import LocalSessionPolicy, build_policy
+    _write({"default": "claude-opus-4", "provider": "anthropic"})
+    policy = build_policy({"source": "gui", "cwd": os.fspath(get_hermes_home()), "follow_profile_config": True},
+                          _loaded(), private_secrets={})
+    _write({"default": "ds", "provider": "openrouter"}, {"ds": {"model": "deepseek-chat", "provider": "deepseek"}})
+    monkeypatch.setattr(LocalSessionPolicy, "read_profile", lambda *_a, **_kw: _loaded())
+    config, model = policy.effective(object(), secrets=False)
+    assert (model, config["model"]["default"], config["model"]["provider"]) == ("deepseek-chat", "deepseek-chat", "deepseek")
+
+
+def test_every_reader_of_the_default_names_the_same_route(monkeypatch):
+    """What /model reset, /new, the per-turn config sync, a fallback's way back and a side task go to."""
+    from agent import auxiliary_client
+    from gateway import run
+    from gateway.fork_ext.route_identity import configured_route_identity
+    from tui_gateway import server
+    from hermes_cli.cli_model_switch_mixin import _configured_default_route
+    from hermes_cli.runtime_provider import configured_provider, resolve_requested_provider
+    _write({"default": "ds", "provider": "openrouter"}, {"ds": {"model": "deepseek-chat", "provider": "deepseek"}})
+    monkeypatch.setattr(server, "_load_cfg", _loaded)
+    pair = ("deepseek-chat", "deepseek")
+    assert _configured_default_route() == server._config_model_target() == pair
+    assert configured_route_identity(_loaded(), lambda _p: "")[:2] == pair
+    assert (auxiliary_client._read_main_model(), auxiliary_client._read_main_provider()) == pair
+    assert configured_provider() == configured_provider("ds") == resolve_requested_provider() == "deepseek"
+    assert configured_provider("x/other") == "openrouter"
+    chat = types.SimpleNamespace(_channel_override_for=lambda _s: None)
+    from gateway.slash_commands_model import GatewayModelCommandsMixin
+    monkeypatch.setattr(run, "_hermes_home", get_hermes_home())
+    assert GatewayModelCommandsMixin._channel_default_route(chat, None, get_hermes_home() / "config.yaml") == pair
+
+
+def test_new_returns_the_classic_cli_to_the_aliass_provider(monkeypatch):
+    import cli
+    from hermes_cli import model_switch as ms
+    from hermes_cli.cli_session_mixin import _reset_model_to_config_default
+    _write({"default": "ds", "provider": "openrouter"}, {"ds": {"model": "deepseek-chat", "provider": "deepseek"}})
+    monkeypatch.setattr(cli, "CLI_CONFIG", _loaded())
+    asked = []
+    monkeypatch.setattr(ms, "switch_model", lambda **kw: asked.append((kw["raw_input"], kw["explicit_provider"]))
+                        or types.SimpleNamespace(success=False))
+    host = types.SimpleNamespace(model="x/other", provider="openrouter", base_url="", api_key="")
+    _reset_model_to_config_default(host, True)
+    assert asked == [("deepseek-chat", "deepseek")]

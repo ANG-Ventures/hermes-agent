@@ -11,7 +11,8 @@ def configured_route_identity(
 ) -> tuple[str, str, str]:
     """Read model/provider/API mode from config without resolving credentials."""
     cfg = user_config if isinstance(user_config, dict) else {}
-    model_cfg = cfg.get("model", {})
+    from hermes_cli.runtime_provider_custom import default_model_block
+    model_cfg = default_model_block(cfg)
     if isinstance(model_cfg, str):
         return model_cfg, "", ""
     if not isinstance(model_cfg, dict):
