@@ -121,6 +121,24 @@ def test_live_pin_with_a_board_id_leaves_an_explicit_scratch_board_open(live_roo
     assert not live.exists()
 
 
+def test_writable_open_of_the_pinned_live_board_by_its_resolved_path_is_refused(live_root, monkeypatch, tmp_path):
+    """``<live>/kanban -> /mnt/k``: only the inherited pin's spelling still says the file is live (Prism on #2240)."""
+    from persistence.sqlite import _holder as state_holder
+
+    board = tmp_path / "mnt-kanban" / "boards" / "proj" / "kanban.db"
+    kb.connect(board).close()
+    (live_root / "kanban").symlink_to(tmp_path / "mnt-kanban", target_is_directory=True)
+    monkeypatch.setattr(state_holder, "_STATE_DB_GUARD_EXTRA_DENY_ROOTS", (live_root.resolve(),))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "elsewhere"))
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — the inherited pin itself is under test
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(live_root / "kanban" / "boards" / "proj" / "kanban.db"))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD_ID", "brd_live")
+    with pytest.raises(kb.LiveBoardWriteRefused):
+        kb.connect(board)
+    kb.connect_readonly(board).close()
+    kb.connect(tmp_path / "scratch" / "kanban.db").close()
+
+
 def test_sandbox_with_home_at_the_live_root_refuses(live_root, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(live_root))
     monkeypatch.setenv("HERMES_KANBAN_SANDBOX", "1")

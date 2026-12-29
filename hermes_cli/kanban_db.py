@@ -3166,15 +3166,15 @@ def _assert_live_board_write_allowed(path: Path) -> None:
     A deliberate operator pin to a board outside every production root — the
     documented ``HERMES_KANBAN_DB`` use — is untouched.
     """
-    live_root: Optional[Path] = None
     roots = _production_kanban_roots()
-    for target in _path_spellings(path):
-        live_root = next((r for r in roots if _is_production_board_db(target, r)), None)
-        if live_root is not None:
-            break
-    if live_root is None:
+    spellings = _path_spellings(path)
+    # A board symlinked off the root is only recognisable by the inherited pin's spelling of the same file.
+    pinned = _path_spellings(Path(os.environ.get("HERMES_KANBAN_DB", "").strip() or path))
+    targets = spellings + (pinned if pinned[0] == spellings[0] else ())
+    hit = next(((t, r) for t in targets for r in roots if _is_production_board_db(t, r)), None)
+    if hit is None:
         return  # not a live board — nothing this guard is about.
-    _refuse_live_kanban_write(target, live_root, "open the live board read-write")
+    _refuse_live_kanban_write(*hit, "open the live board read-write")
 
 
 def _refuse_live_kanban_write(target: Path, live_root: Path, action: str) -> None:
