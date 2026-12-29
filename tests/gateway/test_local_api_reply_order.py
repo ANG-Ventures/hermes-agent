@@ -181,7 +181,8 @@ async def test_a_client_that_never_takes_its_reply_does_not_hold_the_session(ses
     first, rest = await _first_reply_stuck(session, kind, how)
     await async_wait_until(lambda: _states(session) == ['terminal', 'terminal'],
                            timeout=SOON, what='the second turn, behind a reply nobody takes')
-    assert not getattr(session.authority, 'replies_owed', None), 'a reply the queue would wait for'
+    await async_wait_until(lambda: not getattr(session.authority, 'replies_owed', None), timeout=SOON,
+                           what='no reply left that the queue would wait for')
     if kind == 'api':
         assert b'reply to two' in await asyncio.wait_for(rest[0][0].read(), SOON)
     if how == 'hangs':

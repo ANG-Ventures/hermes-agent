@@ -61,7 +61,8 @@ async def test_a_command_ends_the_reply_being_sent_and_the_next_turn_waits_for_t
             await async_wait_until(lambda: 'reply four' in reply.sent, timeout=15, what='the next reply')
             assert 'reply one' not in reply.sent
             assert set(_statuses(authority).values()) == {'terminal'}, 'the cancel reached the settlement'
-            assert 'attempting' not in _ledger_states(), 'the next boot would send the stopped reply'
+            await async_wait_until(lambda: set(_ledger_states()) == {'delivered'},
+                                   what='nothing owed: the next boot would send the stopped reply')
             await async_wait_until(lambda: not authority.replies_owed, what='no finished reply is kept')
         finally:
             reply.unwound.set()  # else a failure here waits for ever for the send to end

@@ -197,7 +197,7 @@ def waits_out_external_drain(authority, ref, row):
 
 def require_no_external_drain(authority, ref, first):
     """The claim's gate: the head stays queued during an external drain (``resume_paused_drains`` wakes it)."""
-    if (first is not None and getattr(authority.runner, '_external_drain_active', False)
+    if (first is not None and getattr(getattr(authority, 'runner', None), '_external_drain_active', False)
             and waits_out_external_drain(authority, ref, first)):
         raise AuthorityRefusal('runtime_draining')
 
@@ -405,7 +405,8 @@ def pause_notice(authority, ref, reason):
     live.pause_notified_at = now
     if reason == 'runtime_draining':
         # Transient: the row runs when the restarted owner drains it, so /reset would be wrong advice.
-        if getattr(authority.runner, '_external_drain_active', False) and not authority.runner._draining:
+        runner = getattr(authority, 'runner', None)
+        if getattr(runner, '_external_drain_active', False) and not getattr(runner, '_draining', False):
             return '⏳ Hermes is paused for maintenance — your message is saved and will be answered when it is back.'
         return '⏳ Hermes is restarting — your message is saved and will be answered when it is back.'
     if reason == 'session_busy':
@@ -743,11 +744,7 @@ async def deliver_settled(authority, admission_id):
         await close_settled_turn(authority, admission_id)
         return
     # Its own task, which /stop and /new can cancel (``cancel_owed_reply``) without cancelling this settlement.
-    adapter, event = delivery[:2]
     send = asyncio.create_task(_send_settled(authority, admission_id, delivery))
-    _owe(authority, event._reply_route, send, event.source, asyncio.Event())
-    adapter._background_tasks.add(send)  # ended with the adapter, as an adapter task's own send is
-    send.add_done_callback(adapter._background_tasks.discard)
     while not send.done():
         await asyncio.wait({send}, timeout=1.0)
         if reply_waits_over(authority):
@@ -758,6 +755,13 @@ async def deliver_settled(authority, admission_id):
 
 async def _send_settled(authority, admission_id, delivery):
     adapter, event, session_key, response, home = delivery
+    # Registered by the task itself: a cancel before its first step would skip the ``finally`` below.
+    send = asyncio.current_task()
+    _owe(authority, getattr(event, '_reply_route', None) or session_key, send,
+         getattr(event, 'source', None), asyncio.Event())
+    if (sends := getattr(adapter, '_background_tasks', None)) is not None:
+        sends.add(send)  # ended with the adapter, as an adapter task's own send is
+        send.add_done_callback(sends.discard)
     outcome, owed = ProcessingOutcome.FAILURE, False
     try:
         with await _execution_scope(authority, home), _adapter_turn(adapter, event):
