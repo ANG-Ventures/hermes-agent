@@ -70,6 +70,33 @@ def _an_earlier_first_page(tmp_path: Path) -> bytes:
     return empty.read_bytes()[:PAGE]
 
 
+def _the_first_page_create_wrote(tmp_path: Path) -> bytes:
+    """Page 1 as ``session_file.create`` first puts it in the file: ``PRAGMA journal_mode=WAL`` on an empty file
+    writes a one-page database with no table; the tables reach the file at the first checkpoint."""
+    first = tmp_path / "first.db"
+    with closing(sqlite3.connect(first)) as conn:
+        conn.execute("PRAGMA page_size=4096")
+        conn.execute("PRAGMA journal_mode=WAL")
+    data = first.read_bytes()
+    assert len(data) == PAGE
+    return data
+
+
+def _with_no_message_in_its_tree(data: bytes, tmp_path: Path) -> bytearray:
+    """A session's file whose ``messages`` table and its indexes have their root pages back as they were before
+    the first row: every page of every message is still in the file, and no query finds one."""
+    empty = tmp_path / "empty-session.db"
+    session_file.create(empty, "one", 1 << 24, 7).close()
+    with closing(sqlite3.connect(empty)) as conn:
+        roots = [row[0] for row in conn.execute("SELECT rootpage FROM sqlite_schema WHERE tbl_name = 'messages' "
+                                                "AND rootpage > 1")]
+    before, damaged = empty.read_bytes(), bytearray(data)
+    assert roots and len(before) >= max(roots) * PAGE
+    for root in roots:
+        damaged[(root - 1) * PAGE:root * PAGE] = before[(root - 1) * PAGE:root * PAGE]
+    return damaged
+
+
 def _turns_in(path: Path) -> int:
     data = path.read_bytes()
     return sum(f"ONLYCOPY turn {turn} ".encode() in data for turn in range(TURNS))
@@ -165,6 +192,85 @@ def test_what_a_killed_heat_left_is_judged_by_the_file_alone_and_compared_with_s
     assert not left.exists() and kept.name.endswith(".unfinished")
     (entry,) = door.purge_session_files()
     assert entry["deleted"] and _trash(home) == []
+
+
+# ── Two Prism findings on #2216 (card t_57d45d64): a file longer than its first page says is not empty ──
+
+
+def test_a_purge_keeps_a_file_whose_first_page_is_the_one_create_first_wrote(lab, tmp_path):
+    """Prism 4d564274094b: ``quick_check`` walks only the pages page 1 declares. The first page a session file
+    ever has declares one page and no table, so with it back in front of 40 turns the file read whole and empty,
+    and the purge deleted the only copy."""
+    home, door = lab
+    path = _heated_with_turns(home, door)
+    data = bytearray(path.read_bytes())
+    data[:PAGE] = _the_first_page_create_wrote(tmp_path)
+    path.write_bytes(data)
+    with pytest.raises(SessionFileDamaged):
+        door.fold_session("one")
+    (kept,) = _trash(home)
+    assert kept.name.endswith(".damaged") and _turns_in(kept) == TURNS
+    for dry_run in (True, False):
+        (entry,) = door.purge_session_files(dry_run=dry_run)
+        assert not entry["deleted"] and "cannot be read as a session's file" in entry["kept"]
+    assert _trash(home) == [kept] and _turns_in(kept) == TURNS
+
+
+def test_the_sweep_keeps_a_staging_file_whose_first_page_is_the_one_create_first_wrote(lab, tmp_path):
+    """The same first page on a killed heat's staging file, which the sweep deletes with nobody asked."""
+    home, door = lab
+    path = _heated_with_turns(home, door)
+    data = bytearray(path.read_bytes())
+    data[:PAGE] = _the_first_page_create_wrote(tmp_path)
+    left = session_file.heating_path(session_file.path_for(home, "two"), 7)
+    left.write_bytes(data)
+    old = time.time() - 2 * session_file.TRASH_KEEP_S
+    os.utime(left, (old, old))
+    assert door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)["deleted"] == 0
+    (kept,) = _trash(home)
+    assert not left.exists() and kept.name.endswith(".unfinished") and _turns_in(kept) == TURNS
+    (entry,) = door.purge_session_files()
+    assert not entry["deleted"] and _turns_in(kept) == TURNS
+
+
+def test_the_sweep_keeps_a_staging_file_whose_messages_tree_went_back_to_empty(lab, tmp_path):
+    """Prism 1516dd81fa7b: the file opens as a session's file (schema, session row and clock read), and no query
+    finds a message because the root pages of ``messages`` went back to before the first row. The sweep unlinked
+    it on that empty query alone; the 40 turns were still in its pages."""
+    home, door = lab
+    path = _heated_with_turns(home, door)
+    left = session_file.heating_path(path, 7)
+    left.write_bytes(_with_no_message_in_its_tree(path.read_bytes(), tmp_path))
+    with closing(sqlite3.connect(f"{left.as_uri()}?mode=ro", uri=True)) as conn:
+        assert conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is None
+        assert conn.execute("SELECT id FROM sessions").fetchall() == [("one",)]
+    for side in ("-wal", "-shm"):
+        Path(f"{left}{side}").unlink(missing_ok=True)
+    old = time.time() - 2 * session_file.TRASH_KEEP_S
+    os.utime(left, (old, old))
+    assert door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)["deleted"] == 0
+    (kept,) = _trash(home)
+    assert not left.exists() and kept.name.endswith(".unfinished") and _turns_in(kept) == TURNS
+    (entry,) = door.purge_session_files()
+    assert not entry["deleted"] and entry["kept"] and _turns_in(kept) == TURNS
+
+
+def test_what_a_heat_killed_before_its_first_checkpoint_left_is_still_deleted(lab):
+    """A file with a WAL that holds bytes is not judged. A killed heat's WAL is its own, so the sweep brings it
+    in first: the staging file of a heat killed before it copied a row does not pile up in the trash."""
+    home, door = lab
+    path = session_file.path_for(home, "two")
+    live = session_file.heating_path(path, 7)
+    left = session_file.heating_path(path, 8)
+    with closing(session_file.create(live, "two", 1 << 24, 7)):  # open: its tables are in the WAL alone
+        left.write_bytes(live.read_bytes())
+        Path(f"{left}-wal").write_bytes(Path(f"{live}-wal").read_bytes())
+    live.unlink()
+    assert left.stat().st_size == PAGE and Path(f"{left}-wal").stat().st_size
+    old = time.time() - 2 * session_file.TRASH_KEEP_S
+    os.utime(left, (old, old))
+    assert door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)["deleted"] == 1
+    assert not left.exists() and _trash(home) == []
 
 
 # ── F2: one file that cannot be read costs only itself ──
