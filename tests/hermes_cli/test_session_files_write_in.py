@@ -211,6 +211,26 @@ def test_an_import_does_not_write_a_file_its_state_db_names_over_the_live_one_wh
     assert ((home / "state.db").read_bytes(), _place(home).read_bytes()) == before
 
 
+def test_an_import_does_not_write_another_programs_database_over_a_file_the_live_state_db_names(home, tmp_path):
+    """Prism 4465f82ae06e: the member comes before the archive's ``state.db``, which is from before the heat, so
+    nothing was set aside yet when it is written."""
+    old = _archive(home, tmp_path, file=False)
+    _heated(home, "only in the live file")
+    theirs = tmp_path / "theirs.db"
+    with closing(sqlite3.connect(theirs)) as conn:
+        conn.execute("CREATE TABLE notes (text TEXT)")
+        conn.commit()
+    archive = tmp_path / "member-first.zip"
+    with zipfile.ZipFile(old) as src, zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr(_place(home).relative_to(home).as_posix(), theirs.read_bytes())
+        for name in src.namelist():
+            zf.writestr(name, src.read(name))
+
+    result = _import(archive)
+    kept = [path for path in (_place(home), *_replaced(home)) if path.exists() and "only in the live file" in _texts(path)]
+    assert kept and result == 1 and _texts(home / "state.db") == ["before the heat"]
+
+
 def test_an_import_into_a_home_with_no_state_db_publishes_a_whole_one(home, tmp_path):
     _heated(home, "in the archive's file")
     archive = _archive(home, tmp_path)

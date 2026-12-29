@@ -655,7 +655,8 @@ class SessionFileMembers:
     def left_out(self, member: str, target: Path) -> Optional[str]:
         """None for a member that is imported as any database: one that is not at a session file's place, or that
         the archive's ``state.db`` of the same home does not name and that is not a session's own file by the
-        file's own word (read from a copy taken out of the archive). Else why it is not written into the home.
+        file's own word (read from a copy taken out of the archive), at a place the home's ``state.db`` says no
+        session's file is at. Else why it is not written into the home.
         Empty for one the archive holds a ``state.db`` of the same home for: that ``state.db`` takes the file in
         when it names it, whatever the file holds (one it cannot take in fails that ``state.db``), and holds the
         session itself when it does not (the file is then what a fold left behind, and that is said)."""
@@ -668,6 +669,9 @@ class SessionFileMembers:
             taken = Path(work) / target.name
             _member_to(self.zf, member, taken)
             if not _own_word_session_file(taken):
+                if target.stem in replaced_registry(target.parents[2] / "state.db"):
+                    return ("the home's state.db says a session is in the file at this place; it was not written "
+                            "over, and the file is as it was")
                 return None
         if named is None:
             return ("a session's own file, and the archive holds no state.db of its home; it was not imported, and "
