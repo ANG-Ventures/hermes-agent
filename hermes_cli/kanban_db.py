@@ -6596,7 +6596,7 @@ def card_flags(fields):
     return result
 
 
-def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None):
+def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None, creating=False, overrides=None):
     """Validate the combined declarations under the caller's write lock, never rewrite prose."""
     from hermes_cli import kanban_db_attrs as attrs, kanban_worker_pool as pool
     from hermes_cli import kanban_requires_words, kanban_retired_repo, kanban_studio_browser_pin
@@ -6618,17 +6618,30 @@ def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None
     view = '\n'.join([attrs.placement_lines(req), body or '', *(
         f"kind: {a.value.replace('_', '-')}" if a.name == 'work_kind' else f'repo: {a.value}' for a in rows
         if a.name in ('work_kind', 'repo'))])
-    for guard in (kanban_requires_words, kanban_retired_repo, kanban_studio_browser_pin):
-        if problem := guard.refusal(view):
-            raise ValueError(problem)
-    if req.host:
+    # Create validates the whole card. Edits check new words/slugs only, but
+    # a pin and its justification must be evaluated together across all rows.
+    changed = {name for name, *_ in flags}
+    added = '\n'.join(f'{name}: {value}' for name, value, _ in flags if not remove)
+    placement = creating or bool(changed & {'host', 'requires'})
+    for key, guard, text in (
+        ('unknown', kanban_requires_words, view if creating else added),
+        ('retired', kanban_retired_repo, view if creating else added),
+        ('studio', kanban_studio_browser_pin, view if placement else ''),
+    ):
+        if problem := guard.refusal(text):
+            if not overrides or not overrides.get(key):
+                raise ValueError(problem)
+            # The operator CLI audits the actual declarations after commit.
+            overrides.setdefault('audit', {})[key] = view
+    if placement and req.host:
         _, hosts, aliases = attrs.pin_registry()
         pin, _ = pool.resolve_pin(f'host: {req.host}', hosts, aliases)
         if pin in (pool.PIN_STUDIO, pool.STUDIO_HOST):
             reasons = kanban_studio_capability.create_reasons(kanban_host_capabilities.load_map(kanban_home() / 'fleet'))
             if not reasons or not pool.studio_pin_justified(view, reasons):
                 raise ValueError('host: studio requires a Studio-served reason')
-    check_factory_first(title, view, creator_task_id)
+    if creating or changed & {'repo', 'work_kind'}:
+        check_factory_first(title, view, creator_task_id)
 
 
 @ask_once()
@@ -6691,7 +6704,7 @@ def create_task(
     owner_notices: Optional[str] = None, delegation_unit: bool = False,  # kanban_delegations_board.creation_kind
     _fixed_id: Optional[_FixedTaskId] = None,
     _native_intake_grant: Optional[object] = None,
-    typed_attrs=(),
+    typed_attrs=(), flag_overrides=None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -6924,12 +6937,26 @@ def create_task(
         raise OrchestratorHomeRequired(f"kanban create: {refusal}")
     created_by = created_by or _ambient_session_env("HERMES_SESSION_PROFILE") or None
     requested_session_id, unstamped_body = session_id, body
+    def birth_origin(home, origin, source):
+        if source and not origin:
+            from hermes_cli import record_switch
+            if record_switch.mode('attrs') == 'on' or record_switch.mode('placement') == 'on':
+                event = conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id=? AND kind='created' ORDER BY id LIMIT 1",
+                    (source,),
+                ).fetchone()
+                data = _json_dict(event[0]) if event else {}
+                if data.get('origin_session') == home and data.get('origin_channel'):
+                    return f"origin: discord ({data['origin_channel']}) · session {home}"
+        return origin
+
     birth = _resolve_birth_session(
         conn, session_id, parents, explicit=session_explicit,
         creator_task_id=creator_task_id,
         caller_over_foreign_parent=not home_with_parent,
     )
     session_id, inherited_origin, home_from = birth
+    inherited_origin = birth_origin(*birth)
     # ``require_home`` (the ``hermes kanban create`` CLI and the
     # ``kanban_create`` tool): a caller with NO session identity and no homed
     # parent/worker lineage would mint an ``unhomed`` card that no session can
@@ -7120,6 +7147,7 @@ def create_task(
                 if rebirth != birth:
                     birth = rebirth
                     session_id, inherited_origin, home_from = rebirth
+                    inherited_origin = birth_origin(*rebirth)
                     body = unstamped_body if typed_attrs else stamp_origin_body(
                         unstamped_body,
                         inherited_origin
@@ -7370,7 +7398,8 @@ def create_task(
                         from hermes_cli import kanban_db_attrs as attrs
                         for attr in attrs.attrs_from_body(_inherited_line):
                             attrs.set_attr(conn, task_id, attr.name, attr.value, source="inherited")
-                    apply_card_flags(conn, task_id, typed_attrs, creator_task_id=creator_task_id)
+                    apply_card_flags(conn, task_id, typed_attrs, creator_task_id=creator_task_id,
+                                     creating=True, overrides=flag_overrides)
                 _krc.created(conn, task_id, condition, now)
                 bring_back_parents(conn, parents, parents_kind)
                 for pid in parents:
@@ -14004,7 +14033,7 @@ def edit_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, priority: Optional[int] = None,
     result: Optional[str] = None, summary: Optional[str] = None,
-    metadata: Optional[dict] = None, board: Optional[str] = None, typed_attrs=(),
+    metadata: Optional[dict] = None, board: Optional[str] = None, typed_attrs=(), flag_overrides=None,
 ) -> bool:
     """Edit task fields, optionally backfilling a completed task's result."""
     from hermes_cli.kanban_ruling_citation import validate_fields
@@ -14039,7 +14068,7 @@ def edit_task(
         if body is not None:
             sync_body(conn, task_id, body)
         if typed_attrs:
-            apply_card_flags(conn, task_id, typed_attrs)
+            apply_card_flags(conn, task_id, typed_attrs, overrides=flag_overrides)
             changed_fields.append('attrs')
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})

@@ -283,3 +283,67 @@ def test_discord_page(board, monkeypatch):
         tid = kb.create_task(c, title=title, session_id="test", typed_attrs=kb.card_flags(fields))
         assert kb.block_task(c, tid, kind="needs_input", reason="question")
         assert tid in [item["task_id"] for item in kb.needs_input_page_candidates(c, min_priority=1)]
+
+
+def test_review_reconcile(board, cli):
+    _, c = board
+    tid = kb.create_task(c, title="turn")
+    cli("waits", "open", tid, "verdict:o/r#1", "--on", "apollo")
+    before = waits.card_turn(c, tid)
+    assert before
+    waits.reconcile(c, [tid])
+    assert waits.card_turn(c, tid) == before
+
+
+def test_schedule_again_without_gate(board, cli):
+    _, c = board
+    tid = kb.create_task(c, title="again")
+    cli("schedule", tid, "--at", str(int(time.time()) + 3600))
+    before = snapshot(c)
+    cli("schedule", tid, "--wait", PR, error="needs --at")
+    assert snapshot(c) == before
+
+
+def test_child_page(board, monkeypatch):
+    _, c = board
+    with monkeypatch.context() as m:
+        m.setattr(kb, "format_origin_line", lambda *a, **k: "origin: discord (123456789012345678) · session test")
+        parent = kb.create_task(c, title="typed", session_id="test", typed_attrs=kb.card_flags({"requires": "docker"}))
+    child = kb.create_task(c, title="child", parents=[parent], parents_kind="derived-from")
+    assert kb.block_task(c, child, kind="needs_input", reason="question")
+    assert child in [item["task_id"] for item in kb.needs_input_page_candidates(c, min_priority=1)]
+
+
+def test_factory_existing(board, cli, monkeypatch):
+    _, c = board
+    tid = kb.create_task(c, title="existing", body="Repo: o/r")
+    monkeypatch.setattr(kb, "factory_intake", lambda: "open")
+    monkeypatch.setattr(kb, "_factory_first_cfg", lambda: (True, {"o/r"}))
+    cli("edit", tid, "--requires", "docker")
+    cli("attr", "set", tid, "reach", "ci-a")
+
+
+def test_override_typed(board, cli, monkeypatch):
+    from hermes_cli import kanban_requires_words as words
+    _, c = board
+    monkeypatch.setattr(words, "refusal", lambda body: "bad word" if "xword" in (body or "") else None)
+    monkeypatch.setattr(words, "unknown_words", lambda body, cmap: ["xword"] if "xword" in (body or "") else [])
+    cli("create", "override", "--requires", "xword", "--requires-unknown-ok", "test reason")
+    tid, = c.execute("SELECT id FROM tasks").fetchone()
+    assert c.execute("SELECT count(*) FROM task_events WHERE kind=?", (words.OVERRIDE_EVENT,)).fetchone()[0] == 1
+    cli("edit", tid, "--requires", "docker")
+    cli("edit", tid, "--requires", "xword2", "--requires-unknown-ok", "test reason")
+    assert c.execute("SELECT count(*) FROM task_events WHERE kind=?", (words.OVERRIDE_EVENT,)).fetchone()[0] == 2
+
+def test_retired_and_studio_overrides(board, cli, monkeypatch):
+    from hermes_cli import kanban_retired_repo as retired, kanban_studio_browser_pin as studio
+    _, c = board
+    monkeypatch.setattr(retired, "dead_aliases", lambda: {"old/r": "new/r"})
+    monkeypatch.setattr(studio, "enabled", lambda: True)
+    tid = kb.create_task(c, title="operator")
+    cli("edit", tid, "--repo", "old/r", error="retired-repo")
+    cli("edit", tid, "--repo", "old/r", "--retired-repo-ok", "upstream fork")
+    assert c.execute("SELECT count(*) FROM task_comments WHERE body LIKE '%upstream fork%'").fetchone()[0] == 1
+    cli("edit", tid, "--requires", "studio-host", error="studio-pin")
+    cli("edit", tid, "--requires", "studio-host", "--studio-pin-ok", "operator step")
+    assert c.execute("SELECT count(*) FROM task_events WHERE kind=?", (studio.OVERRIDE_EVENT,)).fetchone()[0] == 1

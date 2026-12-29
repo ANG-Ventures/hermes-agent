@@ -1212,8 +1212,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 if _default_priority is None:
                     _default_priority = create_default_priority(args.created_by)
             _event_mark = kb.SqliteRecordStore(conn).max_event_id()
+            overrides = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
             task_id = kb.SqliteRecordStore(conn).create_task(
                 title=args.title, typed_attrs=kb.card_flags(vars(args)),
+                flag_overrides=overrides,
                 body=args.body,
                 assignee=args.assignee,
                 created_by=_author,
@@ -1268,20 +1270,21 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 time_gate_guard=True,
                 i_mean_blocks=bool(getattr(args, "i_mean_blocks", False)),
             )
+            audit = overrides.get("audit", {})
             # Only a card THIS call created holds the overridden body: an idempotent hit returns an older
             # card whose body never had these words (Prism c460b998ad15).
-            if unknown and unknown_ok and conn.execute(
+            if (unknown or "unknown" in audit) and unknown_ok and conn.execute(
                     "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'created' AND id > ?",
                     (task_id, _event_mark)).fetchone():
-                _krw.record_override(conn, task_id, args.body, unknown_ok, verb="create",
+                _krw.record_override(conn, task_id, audit.get("unknown", args.body), unknown_ok, verb="create",
                                      actor=_profile_author())
-            if studio_pin and studio_pin_ok and conn.execute(
+            if (studio_pin or "studio" in audit) and studio_pin_ok and conn.execute(
                     "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'created' AND id > ?",
                     (task_id, _event_mark)).fetchone():
-                _ksbp.record_override(conn, task_id, args.body, studio_pin_ok, actor=_profile_author())
-            if retired and retired_ok and any(  # only a card THIS call created (as above), via the store
+                _ksbp.record_override(conn, task_id, audit.get("studio", args.body), studio_pin_ok, actor=_profile_author())
+            if (retired or "retired" in audit) and retired_ok and any(  # only a card THIS call created (as above), via the store
                     e.kind == "created" and e.id > _event_mark for e in kb.SqliteRecordStore(conn).list_events(task_id)):
-                if (note := _krr.override_note(args.body, retired_ok, actor=_profile_author())):
+                if (note := _krr.override_note(audit.get("retired", args.body), retired_ok, actor=_profile_author())):
                     kb.SqliteRecordStore(conn).add_comment(task_id, _profile_author(), note)
             task = kb.SqliteRecordStore(conn).get_task(task_id)
             # Notice only when THIS call created the card and auto-added the
@@ -4171,9 +4174,11 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 retired = None
             elif not retired_ok:
                 return _err(f"kanban edit: {retired}", 2)
+        overrides = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
         def edit_fields():
             return kb.SqliteRecordStore(conn).edit_task(
                 args.task_id, title=title, body=body, typed_attrs=typed_attrs,
+                flag_overrides=overrides,
                 result=result, summary=summary, metadata=metadata,
             )
 
@@ -4267,12 +4272,13 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         if do_result or do_fields:
             if not typed_attrs and not edit_fields():
                 return _err(f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)")
-            if unknown and unknown_ok:
-                _krw.record_override(conn, args.task_id, body, unknown_ok, verb="edit",
+            audit = overrides.get("audit", {})
+            if (unknown or "unknown" in audit) and unknown_ok:
+                _krw.record_override(conn, args.task_id, audit.get("unknown", body), unknown_ok, verb="edit",
                                      actor=_profile_author())
-            if studio_pin and studio_pin_ok:
-                _ksbp.record_override(conn, args.task_id, body, studio_pin_ok, actor=_profile_author())
-            if retired and retired_ok and (note := _krr.override_note(body, retired_ok, actor=_profile_author())):
+            if (studio_pin or "studio" in audit) and studio_pin_ok:
+                _ksbp.record_override(conn, args.task_id, audit.get("studio", body), studio_pin_ok, actor=_profile_author())
+            if (retired or "retired" in audit) and retired_ok and (note := _krr.override_note(audit.get("retired", body), retired_ok, actor=_profile_author())):
                 kb.SqliteRecordStore(conn).add_comment(args.task_id, _profile_author(), note)
             print(f"Edited {args.task_id}")
     return rc
