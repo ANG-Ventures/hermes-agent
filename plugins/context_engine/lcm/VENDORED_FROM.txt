@@ -58,6 +58,9 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     `configure_connection`, assertion_store.py and trajectory_store.py call sqlite_util.py
     `GuardedConnection.move_checkpoints_aside`, which sets wal_autocheckpoint=0 and reports commits to state.db's
     checkpointer (`persistence_assembly.side_checkpointer`). Canary: tests/context_engine/test_lcm_side_checkpoint.py.
+  - Deep-check interval as a config.yaml key (t_adaefd15, 2026-12-29): `lcm.fts_integrity_check_interval_hours`, read by
+    config.py `integrity_check_interval`, which replaces db_bootstrap.py `_integrity_check_interval_hours`; upstream's env var
+    is the fallback. `/lcm status` says when the check is off. Canary: tests/context_engine/test_lcm_index_check_interval.py.
   - FTS deep check on a private copy (t_18e89bb6, 2026-12-27): fts_integrity.py (fork-only) holds
     `check_external_content_fts_integrity`; fts_index.py (fork-only) holds helpers moved out of db_bootstrap.py unchanged.
     Upstream runs the check as an INSERT on the live, shared connection: it holds the write lock throughout and its

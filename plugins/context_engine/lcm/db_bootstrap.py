@@ -19,6 +19,7 @@ import threading
 import time
 from typing import Any, Iterable, Sequence
 
+from .config import integrity_check_interval
 from .fts_index import (
     ExternalContentFtsSpec,
     _database_path_for_connection,
@@ -2453,30 +2454,6 @@ def _should_run_parity_check(
     return (current - last) >= hours * 3600.0
 
 
-INTEGRITY_CHECK_INTERVAL_ENV = "LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS"
-DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS = 24.0
-
-
-def _integrity_check_interval_hours() -> float:
-    """Hours between startup FTS deep integrity-checks.
-
-    ``0`` checks on every startup (previous behavior); a negative value never
-    checks on startup (relies on structural checks + LIKE fallback + doctor).
-    """
-    raw = os.environ.get(INTEGRITY_CHECK_INTERVAL_ENV)
-    if raw is None:
-        return DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS
-    if not math.isfinite(value):
-        # nan/inf would suppress startup checks indefinitely once a marker
-        # exists; treat non-finite values as invalid.
-        return DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS
-    return value
-
-
 def _integrity_marker_key(spec: ExternalContentFtsSpec) -> str:
     return f"fts_integrity_checked_at:{spec.table_name}"
 
@@ -2515,7 +2492,7 @@ def _record_integrity_checked(
 def _should_run_integrity_check(
     conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float | None = None
 ) -> bool:
-    hours = _integrity_check_interval_hours()
+    hours, _source = integrity_check_interval()
     if hours == 0:
         return True
     if hours < 0:

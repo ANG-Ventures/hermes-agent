@@ -1,6 +1,7 @@
 """LCM configuration with defaults and env var overrides."""
 import copy
 import logging
+import math
 import os
 import threading
 from dataclasses import dataclass, field
@@ -265,7 +266,7 @@ def _load_hermes_config_yaml(text: str | None = None) -> dict[str, Any]:
 
 
 _SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "fresh_tail_shrink_over_threshold", "lock_hold_ledger", "replay_identity",
-                                   "side_checkpoint"}
+                                   "side_checkpoint", "fts_integrity_check_interval_hours"}
 
 
 def _ignored_lcm_config_yaml_keys(cfg: dict[str, Any] | None = None) -> list[str]:
@@ -397,6 +398,35 @@ def side_checkpoint_enabled() -> bool:
     """``lcm.side_checkpoint`` (default off): WAL checkpoints of lcm.db on a side thread, not inside a commit."""
     raw = _hermes_lcm_value("side_checkpoint")
     return raw is True or str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+INTEGRITY_CHECK_INTERVAL_ENV = "LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS"
+DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS = 24.0
+
+
+def integrity_check_interval() -> tuple[float, str]:
+    """``(hours between automatic deep checks of the search index, where that came from)``.
+
+    ``lcm.fts_integrity_check_interval_hours``, then the older env var, then 24. ``0`` checks at every engine start, a
+    negative value never. A source without a finite number is passed over: ``nan`` would stop the checks unnoticed, and
+    YAML's ``off`` is ``False``, which as a number would mean a check at every start.
+    """
+    key = "fts_integrity_check_interval_hours"
+    for source, raw in ((f"lcm.{key}", _hermes_lcm_value(key)),
+                        (INTEGRITY_CHECK_INTERVAL_ENV, os.environ.get(INTEGRITY_CHECK_INTERVAL_ENV))):
+        try:
+            hours = math.nan if raw is None or isinstance(raw, bool) else float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(hours):
+            return hours, source
+    return DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS, "default"
+
+
+def integrity_check_off_note() -> list[str]:
+    """The ``/lcm status`` line while the automatic deep check is off; nothing otherwise."""
+    hours, source = integrity_check_interval()
+    return [f"search_index_daily_check: off ({source}={hours:g})"] if hours < 0 else []
 
 
 def _hermes_lcm_int(key: str, default: int) -> int:
