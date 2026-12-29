@@ -8025,6 +8025,7 @@ def set_no_worker(
 
 
 @_home_session_guarded("assign")
+@ask_once()
 def assign_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -8155,6 +8156,7 @@ def assign_task(
     return True
 
 
+@ask_once()
 def set_model_override(
     conn: sqlite3.Connection,
     task_id: str,
@@ -8659,6 +8661,7 @@ def _batch_write_mismatch(conn: sqlite3.Connection, write: BatchRouteWrite) -> O
     return None
 
 
+@ask_once()
 def apply_batch_route_writes(
     conn: sqlite3.Connection,
     writes: Sequence[BatchRouteWrite],

@@ -8,7 +8,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_identity, kanban_journal, kanban_ruling_citation
+from hermes_cli import kanban_identity, kanban_journal, kanban_ruling_citation, kanban_swarm, model_policy
 
 
 @pytest.fixture
@@ -142,3 +142,60 @@ def test_a_lookup_that_names_no_board_is_made_again(conn, monkeypatch):
         kb._append_event(conn, card, "lost")
         kb._append_event(conn, card, "kept")
     assert [kind for _, kind in _lines(conn)][-1] == "kept"
+
+
+@pytest.fixture
+def gateway(conn, monkeypatch):
+    """This process is the operator's gateway. ``looks``: was the lock free at each look through every board?"""
+    pids, looks, look = {os.getpid()}, [], kanban_identity._worker_rows
+    monkeypatch.setattr(kanban_identity, "_operator_gateway_pids", lambda _name: frozenset(pids))
+    monkeypatch.setattr(kanban_identity, "_worker_rows", lambda chain: looks.append(_lock_is_free()) or look(chain))
+    monkeypatch.setattr(model_policy, "validate_assignee_route",
+                        lambda *_a, allow_flagship_reason=None, **_kw: allow_flagship_reason)
+    monkeypatch.setattr("hermes_cli.profiles.current_profile_name", lambda *_a: "default")
+    return SimpleNamespace(pids=pids, looks=looks)
+
+
+def _assign(conn, card):
+    return kb.assign_task(conn, card, "beta", flagship_override_reason="why", operator="default")
+
+
+def _set_model(conn, card):
+    return kb.set_model_override(conn, card, "claude-opus-5-6", "claude-alr", flagship_override_reason="why",
+                                 flagship_override_author="default", force_model_reason="test")
+
+
+def _set_models(conn, card):
+    return kb.apply_batch_route_writes(conn, [kb.BatchRouteWrite(
+        task_id=card, touch_model=True, model="claude-opus-5-6", provider="claude-alr", force_model_reason="test",
+        audit_comment_author="default", audit_comment_body="flagship override: why")])
+
+
+@pytest.mark.parametrize("write", [_assign, _set_model, _set_models])
+def test_who_gives_a_flagship_reason_is_looked_up_before_the_lock(conn, gateway, write):
+    card = kb.create_task(conn, title="card", assignee="alpha")
+    gateway.looks.clear()
+    assert write(conn, card)
+    assert gateway.looks and all(gateway.looks)
+    assert ("default", "flagship override: why") in [(c.author, c.body) for c in kb.list_comments(conn, card)]
+    gateway.pids.clear()    # an answer lasts for one write
+    with pytest.raises(model_policy.FlagshipAssigneeRefused):
+        write(conn, card)
+
+
+def _swarm(conn, **kw):
+    return kanban_swarm.create_swarm(conn, goal="goal", workers=[kanban_swarm.SwarmWorkerSpec("alpha", "one", "")],
+                                     verifier_assignee="beta", synthesizer_assignee="gamma", created_by="default",
+                                     flagship_override_reason="why", **kw)
+
+
+def test_a_swarm_looks_up_who_asks_before_the_lock(conn, gateway):
+    made = _swarm(conn, idempotency_key="k")
+    assert gateway.looks and all(gateway.looks)
+    for card in (*made.worker_ids, made.verifier_id, made.synthesizer_id):
+        assert "flagship override: why" in [c.body for c in kb.list_comments(conn, card)]
+    gateway.pids.clear()
+    assert _swarm(conn, idempotency_key="k") == made      # it makes no card, so nobody is refused
+    with pytest.raises(model_policy.FlagshipAssigneeRefused):
+        _swarm(conn)
+    assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 4
