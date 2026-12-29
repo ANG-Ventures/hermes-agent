@@ -246,12 +246,15 @@ def _send_back_proof(conn, task_id, author, actor, run_id, held_run, session_ref
     """-> (the run that proves the author of ``request_changes``' coverage comment, explicit proof or None).
 
     The comment is always linked to the review run it closes. That run is the author's own only when the caller holds
-    it (``held_run``) and it was dispatched. A caller that names neither a run nor a session (the dashboard route,
-    whose author is a display name) has not been identified, so an operator label from it proves nothing."""
+    it (``held_run``) and a worker had it; held with neither a worker nor a session on record, it proves nothing.
+    A caller that names neither a run nor a session (the dashboard route, whose author is a display name) has not
+    been identified, so an operator label from it proves nothing."""
     from hermes_cli import kanban_identity as ident
 
+    if held_run is not None and not _session_claimed(conn, task_id, run_id):
+        return run_id, None if _worker_had(conn, task_id, run_id) else "none"
     if held_run is not None or session_ref:
-        return (run_id if held_run is not None and not _session_claimed(conn, task_id, run_id) else None), None
+        return None, None
     if actor.kind in ("person", "operator_agent") or ident.is_operator_label(_split(author)[0]):
         return None, "none"
     return run_id, None

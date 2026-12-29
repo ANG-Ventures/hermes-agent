@@ -265,6 +265,19 @@ def test_dispatched_send_back_is_the_run(board):
     assert last(c) == ('default', 'run', run)
 
 
+@pytest.mark.parametrize('author', ['default', 'reviewer'])
+def test_send_back_of_a_run_no_worker_had(board, monkeypatch, author):
+    """A bare claim: nothing tells whose it is, so not the run, and not this process's gateway either."""
+    c, _ = board
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
+    tid = reviews._in_review(c)
+    run = kb.claim_review_task(c, tid).current_run_id
+    ok, why = kb.request_changes(c, tid, reason='fix', claimer=author, expected_run_id=run,
+                                 coverage=json.dumps(reviews.LENSES))
+    assert ok, why
+    assert last(c) == (author, 'none', run)
+
+
 def test_send_back_by_nobody_identified(board, monkeypatch):
     """The dashboard's route: a display name, no session, inside a process that holds every operator proof."""
     c, _ = board
