@@ -231,10 +231,11 @@ def person_edits(entry: Any) -> bool:
     its issue (``kanban_linear_person``). Off: as before the key. Not on a board with masked texts or any enrollment profile
     (t_9ff7880c, t_f5ea1a40): what a person changes beside a mark, or while a split receipt of ours is open, cannot always
     be told apart from our own text, and every profile can leave such a receipt. Nor on one that ever had masks: its first
-    ``linear-sync`` looks for their marks in Linear, which cannot be asked here (``kanban_linear_person.prove``)."""
+    ``linear-sync`` looks for their marks in Linear, which cannot be asked here (``kanban_linear_person.prove``). Nor on one
+    that takes in people's issues, not even with an empty list (t_f96b8f73), or has a card of one (``refusal`` there)."""
     on = _switch(entry, PERSON_EDITS_KEY)
-    for key in (MASKED_TEXTS_KEY, ENROLLMENT_PROFILE_KEY):
-        if on and entry.get(key):
+    for key in (MASKED_TEXTS_KEY, ENROLLMENT_PROFILE_KEY, INTAKE_KEY, INTAKE_SCOPE_KEY, MORATORIUM_INTAKE_KEY):
+        if on and entry.get(key) not in (None, False):
             raise ValueError(f"{PERSON_EDITS_KEY}_not_with:{key}: a board with {key}: {str(entry[key]).lower()} cannot have "
                              f"{PERSON_EDITS_KEY}; remove {PERSON_EDITS_KEY} from its entry")
     return on
