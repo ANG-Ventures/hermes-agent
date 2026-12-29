@@ -185,21 +185,24 @@ On `backend: hindsight` (`hindsight_backend.py`):
   and limited to 120 characters. `memory_delete(memory_id)` irreversibly erases the target, including archived facts.
   Both take a document ID or one `fact:<uuid>`; `hindsight_curate` controls whether search shows fact IDs.
   A scrubbed memory or one with no live facts cannot be hidden. Nothing is removed from the capture queue.
-  A pending or in-flight local save for the document, unfinished store save or open maintenance window means **not
-  applied**. No hold, replay or fallback. A new save after the last local check is a separate write, not fenced here.
+  A pending or in-flight local save for the document or an open maintenance window means **not applied**. A save that the
+  store is still writing is waited for (inspected again for up to 18 of the call's 30 seconds), then **not applied**: ask
+  again when it has ended. The store counts open saves and does not name their state, so a failed save, which does not end
+  by itself, gets the same words. No hold, replay or fallback. A new save after the last local check is a separate write, not fenced here.
 - **Several IDs.** Supply `memory_ids` (a list; a `memory_id` alongside it comes first). Duplicates run once.
   Fact UUIDs are compared case-insensitively before counting or sending. Document IDs remain case-sensitive.
   A single `memory_id` with default flags still gets a single reply; with `force=true` it runs as a list of one.
-  Restore takes document IDs only. No confirmation for explicit IDs without `delete_linked`. Each ID gets a fresh inspection, attempt and
+  Restore takes the same IDs. No confirmation for explicit IDs without `delete_linked`. Each ID gets a fresh inspection, attempt and
   result. This is **not** a transaction over the whole list: the first failure or unknown result stops the call.
   Earlier changes stand; see `results` for each receipt, unconfirmed key or skipped ID. Each change has at most
   30 seconds within a 300-second batch deadline. Never repeat the whole list to resolve an unknown result.
 - **By filter.** Instead of IDs, pass `filter` (literal substring, 3–500 characters). One `/ext/fleet/select`
   per call searches facts in this bank, including archived facts. `all` and `everything` are literal, not aliases.
   A filter is its trimmed text: the client trims it before it sends it, and a reply names it (`filter`) when that changed it.
-  Only the store decides the length. The dry-run shows up to 25 fact IDs, not text. The selector does not return liveness. In a forget batch,
-  the store's `nothing` refusal counts as `already_forgotten`, not a new change. The attempt counts toward the
-  hourly cap and the batch continues. A single forget still reports this as not applied.
+  Only the store decides the length. The dry-run shows up to 25 fact IDs, not text; a forget's also the `document_id` of each,
+  which takes one more inspection per fact. The selector does not return liveness. In a forget batch, the store's `nothing`
+  refusal counts as `not_live`, not a new change: the fact was hidden before, forgotten or superseded, and the store does not
+  say which. The attempt counts toward the hourly cap and the batch continues. A single forget still reports this as not applied.
   It refuses a mass match (at least 90% of the bank or 200 facts); no token for zero matches. No filter restore.
 - **Linked delete.** `memory_delete(memory_id=..., delete_linked=true)` previews every ID, even when only the root
   was found. In the order you named the roots, each chain finishes before the next starts. Each runs oldest
@@ -220,11 +223,17 @@ On `backend: hindsight` (`hindsight_backend.py`):
   This includes non-JSON constants and an invalid explicit backend. `hindsight_atomic_delete` and `hindsight_curate`
   accept only JSON booleans. Omission means off; strings (even `"false"`), numbers and null disable destructive calls.
   Search and save still use what they can read. Repair the file and start a new session.
-  Hide and erase inspect once. Only an explicit Busy can repeat the same key and generation. After a lost
+  Only an explicit Busy can repeat the same key and generation, and only while 12 seconds of the call are left: the store
+  takes up to 10 to say that another transaction holds the memory. Then the call ends with **not applied** and the store's
+  reason; that is no outage for the circuit breaker, and neither is a read-only store. After a lost
   answer only receipt reads are sent, within the same 30 seconds. If unconfirmed, do not repeat the mutation: check
-  `bin/mem0ctl hindsight-stack receipt --host HOST --key KEY`. `memory_forget(memory_id, restore=true)` takes a **document**
-  ID only. It restores all eligible forgotten facts, not scrubbed or superseded facts, through `/ext/fleet/retire`.
-  That route commits fact by fact without a key or receipt. On an unconfirmed restore check for partial changes.
+  `bin/mem0ctl hindsight-stack receipt --host HOST --key KEY`. A reply to a forget of
+  one fact has its `document_id`; when the reason sent is not the one given (cut, line breaks, none), it has `reason`.
+  `memory_forget(memory_id, restore=true)` takes either ID: a `fact:` ID restores that fact, a **document** ID all eligible
+  forgotten facts; never scrubbed or superseded ones. It uses `/ext/fleet/retire`, which commits fact by fact without a key or
+  receipt. On an unconfirmed restore check for partial changes; `restored_facts` and `unknown_facts` are what the store
+  named. A store without that route (`FLEET_RECORDS` not `read`) means restore is switched off: the reply says so, for each
+  ID of a list, and the attempt is given back to the hourly cap.
 - **Hourly caps count attempts sent**, not successes: 50 deletes and 200 forgets (including restores) by default per
   agent. Before sending a change, the client must append and sync one `sent` row to `mem0-destructive-ledger.jsonl`.
   Failure stops the call. Only ledger locks are taken. Waits end with the call's 30 seconds or its cancellation, and
