@@ -36,6 +36,23 @@ def rows(c):
     return [tuple(r) for r in c.execute(f'SELECT author, {COLS} FROM task_comments ORDER BY id')]
 
 
+@pytest.mark.parametrize('token', ['absent', 'ok'])
+def test_dashboard_does_not_inherit_operator_proof(board, monkeypatch, token):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from plugins.kanban.dashboard import plugin_api
+
+    c, tid = board
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: token)
+    app = FastAPI()
+    app.include_router(plugin_api.router)
+    with TestClient(app) as client:
+        response = client.post(f'/tasks/{tid}/comments?board=default', json={'author': 'default', 'body': 'note'})
+        assert response.status_code == 200, response.text
+    assert rows(c) == [('default', 'apollo', 'operator_agent', 'none', 0)]
+
+
 def test_unproven_default(board):
     c, tid = board
     kb.add_comment(c, tid, 'default', 'note', session_ref=kb.derive_session_ref('session'))

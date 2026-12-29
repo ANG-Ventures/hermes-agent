@@ -240,14 +240,14 @@ def backfill(conn, *, apply=False):
         # Import copies the entire archive before appending markers in one
         # transaction. The boundary is board-wide, including for later cards.
         copied = conn.execute("SELECT source_board_id FROM board_identity").fetchone()
-        boundary = conn.execute("SELECT MAX(id) FROM task_events WHERE kind='imported'").fetchone()[0]
         # A lost boundary on a copy cannot establish local provenance.
-        if boundary is None and not (copied and copied[0]):
-            boundary = 0
-        for tid, run, raw, session, profile in conn.execute(
-                "SELECT e.task_id,e.run_id,e.payload,e.actor_session_id,e.actor_profile "
-                "FROM task_events e JOIN tasks t ON t.id=e.task_id "
-                "WHERE e.kind='commented' AND e.id>? AND t.status NOT IN ('done','archived')", (boundary,)):
+        for tid, run, raw, session, profile, eid, boundary in conn.execute(
+                "SELECT e.task_id,e.run_id,e.payload,e.actor_session_id,e.actor_profile,e.id,"
+                "MAX(CASE WHEN e.kind='imported' THEN e.id END) OVER () "
+                "FROM task_events e LEFT JOIN tasks t ON t.id=e.task_id "
+                "WHERE e.kind='imported' OR (e.kind='commented' AND t.status NOT IN ('done','archived'))"):
+            if eid <= (boundary or 0) or (boundary is None and copied and copied[0]):
+                continue
             payload = kb._json_dict(raw)
             # Older replay copied run ids but never the event actor.
             if payload.get("replayed") or not (session or profile) or (payload.get("grant_id") and not session):
