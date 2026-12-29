@@ -1399,12 +1399,12 @@ def connect(
     path.parent.mkdir(parents=True, exist_ok=True)
 
     # Fast path: once THIS process has initialized this path, skip the
-    # cross-process init lock. Taking it on every connect let a single stalled
-    # holder (e.g. an external `hermes kanban list` mid-integrity-probe) block
-    # the gateway dispatcher's next-tick connect() forever, and steady-state has
-    # nothing for it to protect (no schema/migration writes).
+    # cross-process init lock: one stalled holder would block the dispatcher's next
+    # connect(), and steady-state has no schema/migration writes to protect. A forced
+    # migration (init_db) never takes this path: another thread's open may have put
+    # the entry back since init_db cleared it.
     resolved = str(path.resolve())
-    if resolved in _INITIALIZED_PATHS:
+    if resolved in _INITIALIZED_PATHS and not _FORCE_INITIALIZATION.get():
         conn, same_file = _open_configured(path, lambda c: _is_initialized_file(path, resolved, c))
         if same_file:
             try:
@@ -1453,8 +1453,8 @@ def connect(
         def _init_if_needed(conn: sqlite3.Connection) -> None:
             # Idempotent; runs under _INIT_LOCK so same-process dispatcher
             # threads can't race the ALTER TABLE pass with stale PRAGMA snapshots.
-            if resolved not in _INITIALIZED_PATHS and (
-                    _FORCE_INITIALIZATION.get() or not _initialization_is_current(conn)):
+            if _FORCE_INITIALIZATION.get() or (
+                    resolved not in _INITIALIZED_PATHS and not _initialization_is_current(conn)):
                 conn.executescript(_kb.SCHEMA_SQL)
                 # Column-presence gates one-shot backfills. Roll back both the
                 # ALTER and its backfill together if initialization is retried.

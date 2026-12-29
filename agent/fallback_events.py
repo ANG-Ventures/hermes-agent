@@ -1968,15 +1968,15 @@ def build_row(agent: Any, kind: str, *, from_provider: Any, from_model: Any,
             row["hop"] = r_hop
         # t_ee435256: the lane door (hop ``front``) refused with its own stated cause. Not in the
         # notice hop enum, so the cause rides on its own (notice only, not a ledger column).
-        from agent.error_classifier import front_hop_cause
+        from agent.error_classifier import (_NOUS_USAGE_WINDOW_402_CODE, _extract_error_code, front_hop_cause,
+                                            pin_refusal_reason)
 
+        row["usage_window"] = _extract_error_code(body or {}) == _NOUS_USAGE_WINDOW_402_CODE  # notice only
         door = front_hop_cause(headers, body)
         if door is not None and "door_cause" not in row:
             row["door_cause"] = door
         # t_d41de21a: the relay refused the pinned seat and said why (notice only, not a
         # ledger column): the banner names that reason, not "provider overloaded".
-        from agent.error_classifier import pin_refusal_reason
-
         pin_why = pin_refusal_reason(body)
         if pin_why is None and not body and status == 503:
             # Only with no structured body: the raw text, unwrapped to its current message.

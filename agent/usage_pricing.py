@@ -3389,14 +3389,15 @@ def _external_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
 
 
 def _pricing_entry_from_metadata(
-    metadata: dict[str, dict[str, Any]], model_id: str, *, source_url: str, pricing_version: str
+    metadata: dict[str, dict[str, Any]], model_id: str, *, source_url: str, pricing_version: str,
+    rejected: Optional[set[str]] = None,  # filled with the rates the listing declares as varying
 ) -> Optional[PricingEntry]:
     if model_id not in metadata:
         return None
     pricing = metadata[model_id].get("pricing")
     if not isinstance(pricing, Mapping):  # catalogs cache ``pricing`` verbatim; a non-object is no price
         pricing = {}
-    rejected: set[str] = set()
+    rejected = set() if rejected is None else rejected
 
     def rate(key: str, *aliases: str) -> Optional[Decimal]:
         raw = pricing.get(key)
@@ -3520,9 +3521,9 @@ def _vendor_named_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     from hermes_cli.model_normalize import detect_vendor
 
     prefix, _, bare = route.model.partition("/")
-    local = route.provider in {"custom", "local"} or base_url_hostname(route.base_url) in ("", "localhost", "127.0.0.1")
-    vendor = "xai" if (slug := detect_vendor(bare)) == "x-ai" else slug  # as the snapshot is keyed
-    if route.billing_mode != "unknown" or local or not vendor or "/" in bare or prefix.lower() not in {slug, vendor}:
+    vendor = _infer_vendor_from_model(bare) or detect_vendor(bare)  # the first spells it as the snapshot is keyed
+    local = route.provider in {"custom", "local"} or not (host := base_url_hostname(route.base_url)) or is_loopback_host(host)
+    if route.billing_mode != "unknown" or local or "/" in bare or {"x-ai": "xai"}.get(prefix.lower(), prefix.lower()) != vendor:
         return None
     route = replace(route, provider=vendor, model=_normalize_kimi_membership_model(bare) if vendor == "moonshotai" else bare)
     return _registry_pricing_entry(route) or _lookup_official_docs_pricing(route)
@@ -3539,10 +3540,7 @@ def get_pricing_entry(
 
 
 def _resolve_pricing_entry(
-    model_name: str,
-    provider: Optional[str] = None,
-    base_url: Optional[str] = None,
-    api_key: Optional[str] = None,
+    model_name: str, provider: Optional[str] = None, base_url: Optional[str] = None, api_key: Optional[str] = None,
 ) -> Optional[PricingEntry]:
     route = resolve_billing_route(model_name, provider=provider, base_url=base_url)
     if _is_unpriced_proxy_route(route):
@@ -3578,15 +3576,16 @@ def _resolve_pricing_entry(
     bundled_entry = _lookup_official_docs_pricing(route)
     if bundled_entry:
         return bundled_entry
+    varies: set[str] = set()
     if route.base_url:
         from agent.fork_ext.relay_headers import naming_route
         with naming_route(route.provider, base_url=route.base_url):
             entry = _pricing_entry_from_metadata(
                 fetch_endpoint_model_metadata(route.base_url, api_key=api_key or ""), route.model,
-                source_url=f"{route.base_url.rstrip('/')}/models", pricing_version="openai-compatible-models-api")
+                source_url=f"{route.base_url.rstrip('/')}/models", pricing_version="openai-compatible-models-api", rejected=varies)
         if entry:
             return entry
-    return _trusted_models_dev_pricing_entry(route) or _vendor_named_pricing_entry(route)
+    return _trusted_models_dev_pricing_entry(route) or (None if varies else _vendor_named_pricing_entry(route))
 
 
 # Usage-field candidate paths per API shape: (input/prompt total, output, cache
