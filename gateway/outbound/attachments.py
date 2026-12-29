@@ -7,7 +7,7 @@ the text, because a model's relative path has no known base. A command has one, 
 import os
 import re
 
-from gateway.platforms.base import BasePlatformAdapter, _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text
+from gateway.platforms.base import _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text
 from gateway.platforms.media_tag_names import MEDIA_CJK_TERMINATORS, media_path_readings, normalize_media_tag_path
 
 # A tag may be glued to the file name before it, as ``extract_media`` allows: "a.pdfMEDIA:b.pdf".
@@ -18,6 +18,8 @@ _TAG_RE = re.compile(rf"""(?:(?<![\w/])|{_AFTER_EXT})"""
                      r"""(?P<token>(?!MEDIA:)[^\s`"'<{$*](?:(?!MEDIA:)[^\s`"'])*)(?=(?P<rest>[^\n]*))""")
 # A line that begins with the tag, or with a delivery directive and the tag, asks for a file whatever follows.
 _LINE_TAG_RE = re.compile(r"^(?:[^\S\n]|\[\[(?:as_document|audio_as_voice)\]\])*(?P<tag>MEDIA:)[^\S\n]*(?P<path>(?:[^\n]*\S)?)", re.MULTILINE)
+# What ends the path of a tag that begins a line, other than the end of the line: the next tag or a directive.
+_LINE_PATH_END_RE = re.compile(r"MEDIA:|\[\[(?:as_document|audio_as_voice)\]\]")
 _ABSOLUTE_RE = re.compile(r"~?/|[A-Za-z]:[/\\]")
 _URL_RE = re.compile(r"\w+://")
 _PATH_LIKE_RE = re.compile(rf"\.\.?\\|(?:(?!MEDIA:)[^`\"])*?(?:/|\.(?:{_MEDIA_EXT_ALTERNATION})(?:(?!\w)|(?=(?-i:MEDIA:))))", re.IGNORECASE)
@@ -83,24 +85,22 @@ def _requested(text: str, base_dir: str) -> list[re.Match]:
 
 
 def _bind_line_tags(message: str, base_dir: str) -> str:
-    """``message`` with the path of every tag that begins a line in quotes, absolute under ``base_dir``: the file it
-    names, else the rest of the line. ``extract_media`` takes any quoted path, so a missing one is reported."""
+    """``message`` with the path of every tag that begins a line in quotes, absolute under ``base_dir``. Unquoted, the
+    path is the whole rest of the line: ``quarterly`` is not sent for a missing ``quarterly report.pdf``.
+    ``extract_media`` takes any quoted path, so a missing one is reported."""
     code = _code_spans(message)
     for line in reversed(list(_LINE_TAG_RE.finditer(message))):
         if any(start <= line.start("tag") < end for start, end in code):
             continue
-        raw, tag = line["path"], _TAG_RE.match(message, line.start("tag"))
+        raw = line["path"]
         quote = raw[0] if raw[:1] in ("`", '"', "'") else ""
-        name = raw if raw and _is_file(raw, base_dir) else tag and _existing_name(tag, base_dir)
-        if name == raw or not quote:
-            # A sandbox path is not on this host, but the delivery check can map it.
-            if not name and _ABSOLUTE_RE.match(raw) and BasePlatformAdapter.extract_media("MEDIA:" + raw)[0]:
-                continue
-            name = name or raw.partition("MEDIA:")[0].strip()
+        if not quote or _is_file(raw, base_dir):
+            written = _LINE_PATH_END_RE.split(raw, maxsplit=1)[0].rstrip()
+            name = next((name for name in (raw, *media_path_readings(written)) if name and _is_file(name, base_dir)), written)
             end = line.start("path") + len(name)
         else:
-            inside = raw[1:].partition(quote)[0]
-            name = name or inside
+            tag, inside = _TAG_RE.match(message, line.start("tag")), raw[1:].partition(quote)[0]
+            name = tag and _existing_name(tag, base_dir) or inside
             end = min(line.start("path") + len(inside) + 2, line.end())
         path = name if _ABSOLUTE_RE.match(name) or _URL_RE.match(name) else os.path.join(base_dir, name)
         message = message[:line.end("tag")] + _quoted(path) + message[end:]

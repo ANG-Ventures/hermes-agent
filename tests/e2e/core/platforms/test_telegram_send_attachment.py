@@ -53,6 +53,7 @@ def _send(rig, *argv):
     (["Your report MEDIA:/nowhere/run.log"], "run.log"),
     (["Your report MEDIA: https://example.com/download"], "example.com/download"),
     (["MEDIA: my gone file.pdf"], 'MEDIA:"'),
+    (["MEDIA: report.pdf draft"], "report.pdf draft"),
     (["Your report MEDIA: my gone file.pdf"], "my gone file.pdf"),
     (["Both MEDIA:./report.pdf MEDIA:./missing.pdf"], "missing.pdf"),
 ])
