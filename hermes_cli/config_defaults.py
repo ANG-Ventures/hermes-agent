@@ -3035,7 +3035,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Keep writing the legacy ~/.hermes/sessions/sessions.json mirror of the routing index
         # (primary copy: state.db gateway_routing table). True for external tooling and downgrade
         # safety; False stops producing the file.
-
         # Host-starvation classification for the loop watchdog's missed-probe
         # escalation (gateway/shutdown_watchdog.py). Exit 75 assumes a WEDGED
         # loop that a supervised restart recovers; a CPU-starved host is not a
@@ -3049,6 +3048,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # PHASE=liveness_starved_giveup.
         "liveness_starvation_load_factor": 2.0,
         "liveness_starvation_max_hold_s": 900.0,
+        "gc_full_collection_threshold": 10,  # third gc.set_threshold value, read at start; higher = fewer all-thread stops, cycles freed later
         "write_sessions_json": False,
         # One gateway for every profile on this host: the DEFAULT profile's gateway also connects
         # each named profile's bots (their own .env / config.yaml, per-profile secret scope) and
