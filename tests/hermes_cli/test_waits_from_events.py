@@ -36,6 +36,39 @@ def event(c):
     return c.execute("SELECT max(id) FROM task_events WHERE kind IN ('blocked','scheduled','gave_up')").fetchone()[0]
 
 
+@pytest.mark.parametrize('kind', ['ruling', 'person_step', 'external', 'capability'])
+def test_human_release(c, recover, kind):
+    assert kb.block_task(c, card(c), kind='needs_input', reason=f'unblock_when: {kind}:t_123-colour')
+    query = "SELECT release_by FROM task_waits WHERE state='open'"
+    assert c.execute(query).fetchone()[0] == 'operator'
+    c.execute('DELETE FROM task_waits')
+    recover()
+    assert c.execute(query).fetchone()[0] == 'operator'
+
+
+def test_ruling_with_prose(c, recover):
+    reason = 'unblock_when: ruling:t_123-host. The operator has the details.'
+    assert kb.block_task(c, card(c), kind='capability', reason=reason)
+    expected = [('ruling', 't_123-host', event(c))]
+    assert rows(c) == expected
+    c.execute('DELETE FROM task_waits')
+    recover()
+    assert rows(c) == expected
+
+
+def test_deferred_predicate(c, recover):
+    from hermes_cli import kanban_wait_backfill as bf
+    due = int(time.time()) + 86400
+    assert kb.block_task(c, card(c), kind='deferred', until=due, reason=PR)
+    expected = [('time', None, event(c)), ('pr_merged', 'o/r#1', event(c))]
+    assert rows(c) == expected
+    c.execute("DELETE FROM task_waits WHERE kind='pr_merged'")
+    assert bf.main(['--check']) == 1
+    recover()
+    assert rows(c) == expected
+    assert bf.main(['--check']) == 0
+
+
 def test_block(c):
     t = card(c, body='unblock_when: ruling:other')
     assert kb.block_task(c, t, reason=PR)

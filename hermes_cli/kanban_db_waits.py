@@ -149,6 +149,7 @@ _EXITS = {'unblocked', 'promoted', 'promoted_manual', 'requeued', 'claimed', 'ar
           'block_loop_detected', 'dependency_wait', 'review_requested', 'reopened', 'demoted', 'changes_requested'}
 _LINE = re.compile(r'^[ \t]*unblock_when:[ \t]*(\S[^\r\n]*)$', re.M | re.I)
 _UNKNOWN = [('unknown', None, None)]
+_OPERATOR = {'start_hold', 'breaker', 'unknown', 'ruling', 'person_step', 'external', 'capability'}
 
 
 def _predicate(spec, at):
@@ -161,6 +162,9 @@ def _predicate(spec, at):
         due = parse_until_iso(arg)
         if due is not None:
             return 'time', None, due
+    elif kind == 'ruling' and arg.strip():
+        # A question id can be followed by a sentence explaining the block.
+        return kind, _target(kind, arg.split()[0].rstrip('.,;')), None
     elif kind not in _ONLY_SCOPE:
         return (*parse_spec(spec), None)
     raise WaitRefused('invalid park predicate')
@@ -175,8 +179,16 @@ def _specs(kind, data, body, at):
         return [('breaker', data.get('trigger_outcome') or 'gave_up', None)]
     wake = {'scheduled': 'until', 'schedule_wake_set': 'wake_at'}.get(kind)
     if wake and type(data.get(wake)) is int:
-        return [('time', None, data[wake])]
-    for text in (data.get('reason'), body):
+        timer = [('time', None, data[wake])]
+        if data.get('kind') == 'deferred':
+            # Only a deferred block declares an early release alongside its deadline.
+            timer.extend(_text_specs(at, data.get('reason')))
+        return timer
+    return _text_specs(at, data.get('reason'), body) or _UNKNOWN
+
+
+def _text_specs(at, *texts):
+    for text in texts:
         matches = []
         for line in (text or '').splitlines():
             # Accept the gate's Markdown and inline forms, not PRs in unmarked prose.
@@ -195,14 +207,14 @@ def _specs(kind, data, body, at):
                 except WaitRefused:
                     out.extend(_UNKNOWN)
             return out
-    return _UNKNOWN
+    return []
 
 
 def _open(conn, task_id, specs, data, event_id, run_id, source):
     for name, target, due in specs:
         open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
                   reason=data.get('reason'), resume_status=data.get('source_status'),
-                  release_by='operator' if name in ('start_hold', 'breaker', 'unknown') else 'auto',
+                  release_by='operator' if name in _OPERATOR else 'auto',
                   source=source, event_id=event_id, run_id=run_id)
 
 
