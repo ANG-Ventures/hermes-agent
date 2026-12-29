@@ -9884,7 +9884,7 @@ def _append_event(
         # A multiplexed turn owns its creation event, not the launch process.
         # Never infer identity from the caller-supplied created_by label.
         from hermes_constants import get_hermes_home_override
-        if get_hermes_home_override() is not None:
+        if get_hermes_home_override() is not None and record_switch.mode("actors") != "off":
             from hermes_cli.profiles import current_profile_name
             actor_profile = current_profile_name()
     if kind in {"created", "assigned", "specified", "decomposed", "review_requested",

@@ -57,11 +57,38 @@ def test_backfill(board):
     assert kb.backfill_task_actors(c) == 0
 
 
-def test_served_creator(board, monkeypatch, kanban_worker):
+@pytest.mark.parametrize('mode', ['off', None])
+@pytest.mark.parametrize('profile_env', ['launch-host', None])
+def test_served_creator_disabled(board, monkeypatch, mode, profile_env):
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+    c, home = board
+    if mode is None:
+        (home / 'config.yaml').unlink()
+    else:
+        rec.switch(home, actors=mode)
+    for key in ('HERMES_PROFILE_NAME', 'HERMES_PROFILE', 'HERMES_SESSION_ID'):
+        monkeypatch.delenv(key, raising=False)
+    if profile_env:
+        monkeypatch.setenv('HERMES_PROFILE', profile_env)
+    profile = home / 'profiles' / 'alpha'
+    profile.mkdir(parents=True)
+    token = set_hermes_home_override(profile)
+    try:
+        tid = kb.create_task(c, title='served', assignee='human:apollo')
+    finally:
+        reset_hermes_home_override(token)
+    assert c.execute("SELECT actor_profile FROM task_events WHERE task_id=? AND kind='created'", (tid,)).fetchone()[0] == profile_env
+    assert stamps(c, tid)[2] is None
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+def test_served_creator(board, monkeypatch, kanban_worker, mode):
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from tools import kanban_tools as kt
 
     c, home = board
+    rec.switch(home, actors=mode)
     parent = kb.create_task(c, title='parent', assignee='alpha')
     kb.claim_task(c, parent)
     monkeypatch.setenv('HERMES_KANBAN_TASK', parent)
