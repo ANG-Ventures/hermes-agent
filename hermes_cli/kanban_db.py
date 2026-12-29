@@ -10168,6 +10168,36 @@ def _forget_release(conn, parent_id, child_id):
         "DELETE FROM task_link_releases WHERE parent_id=? AND child_id=?", (parent_id, child_id)))
 
 
+def _legacy_hold_releases(conn):
+    # Off/shadow rewrote released edges to provenance. Only migrate an extant
+    # pair whose last link operation was the release (ids break same-second ties).
+    rows = conn.execute("""
+        SELECT l.parent_id, l.child_id, e.created_at FROM tasks t
+        CROSS JOIN task_links l ON l.child_id=t.id
+        JOIN task_events e ON e.id=(
+            SELECT x.id FROM task_events x WHERE x.task_id=l.child_id
+              AND x.kind IN ('linked','unlinked','after_merge_released')
+              AND CASE WHEN json_valid(x.payload) THEN json_extract(x.payload,'$.parent') END=l.parent_id
+            ORDER BY x.id DESC LIMIT 1)
+        WHERE t.status='blocked' AND l.kind='derived-from' AND e.kind='after_merge_released'
+    """).fetchall()
+    return [row for row in rows if _latest_block_source(conn, row[1]) == "initial_status"]
+
+
+def _restore_legacy_hold_releases(conn):
+    if not _landing_on(conn) or not _legacy_hold_releases(conn):
+        return
+    with write_txn(conn):
+        if not _landing_on(conn):
+            return
+        for parent, child, at in _legacy_hold_releases(conn):
+            conn.execute("INSERT OR REPLACE INTO task_link_releases(parent_id,child_id,released_at,released_why) "
+                         "VALUES (?,?,?,'legacy')",
+                         (parent, child, at))
+            conn.execute("UPDATE task_links SET kind='after-merge' WHERE parent_id=? AND child_id=?",
+                         (parent, child))
+
+
 def _creation_dependency_released(conn: sqlite3.Connection, task_id: str) -> bool:
     """Only an extant after-merge link with a real release can lift a creation hold."""
     mode = _landing_mode(conn)
@@ -10400,6 +10430,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
         failure_limit = _kbd.DEFAULT_FAILURE_LIMIT
     from hermes_cli import kanban_after_merge as _am
     _am.release_prless_closed_parents(conn)  # starts the tick’s landing read batch
+    _restore_legacy_hold_releases(conn)
     cards = ("SELECT id, status, assignee, consecutive_failures, max_retries "
              "FROM tasks WHERE status IN ('todo', 'blocked')")
     due = [row["id"] for row in conn.execute(cards).fetchall() if _promotes_to(conn, row, failure_limit)]

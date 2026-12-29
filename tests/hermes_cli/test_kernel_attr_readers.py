@@ -76,6 +76,34 @@ def test_release_survives_pruning(board):
     assert kb.get_task(board, child).status == "ready"
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+@pytest.mark.parametrize("replacement", [None, "removed", "derived-from"])
+def test_legacy_release_at_cutover(board, kanban_home, mode, replacement):
+    cfg = kanban_home / "config.yaml"
+    cfg.write_text(f"records: {{landing: '{mode}'}}\n")
+    assert kb.record_switch.mode("landing", fresh=True) == mode
+    parent = kb.create_task(board, title="prless", assignee="builder")
+    child = kb.create_task(board, title="held", assignee="human", initial_status="blocked",
+                           parents=[parent], parents_kind="after-merge")
+    assert kb.claim_task(board, parent)
+    assert kb.complete_task(board, parent, summary="done")
+    kb.recompute_ready(board)
+    assert kb.parent_links(board, child) == [(parent, "derived-from")]
+    if replacement:
+        assert kb.unlink_tasks(board, parent, child)
+        if replacement == "derived-from":
+            kb.link_tasks(board, parent, child, kind=replacement)
+    cfg.write_text("records: {landing: 'on'}\n")
+    assert kb.record_switch.mode("landing", fresh=True) == "on"
+    assert kb.assign_task(board, child, "builder")
+    kb.recompute_ready(board)
+    assert kb.get_task(board, child).status == ("blocked" if replacement else "ready")
+    if not replacement:
+        assert kb.parent_links(board, child) == [(parent, "after-merge")]
+        board.execute("DELETE FROM task_events WHERE task_id=? AND kind='after_merge_released'", (child,))
+        assert kb._creation_dependency_released(board, child)
+
+
 def test_event_alone_cannot_release_creation_hold(board):
     child = kb.create_task(board, title="hold", assignee="builder", initial_status="blocked")
     kb._append_event(board, child, "after_merge_released", {})
