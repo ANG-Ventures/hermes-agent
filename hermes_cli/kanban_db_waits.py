@@ -1,6 +1,8 @@
-"""D2: project park events into task_waits. Never drive a transition from this projection."""
+"""D2: project park events into task_waits. Read and settle explicit park waits."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import re
 import sqlite3
@@ -132,7 +134,16 @@ def _filters(**given) -> tuple[str, list]:
 
 def open_waits(conn: sqlite3.Connection, task_id: str, *, scope: Optional[str] = None) -> tuple[Wait, ...]:
     """Oldest first. ``()`` means none is open; a table that cannot be read raises ``RecordsUnreadable``."""
-    where, args = _filters(task_id=task_id, scope=scope)
+    return _read_open(conn, task_id=task_id, scope=scope)
+
+
+def find_open(conn: sqlite3.Connection, *, kind=None, scope=None) -> tuple[Wait, ...]:
+    """Board-wide open waits, with the same fail-closed contract as open_waits."""
+    return _read_open(conn, kind=kind, scope=scope)
+
+
+def _read_open(conn, **filters):
+    where, args = _filters(**filters)
     try:
         cur = conn.execute(f"SELECT * FROM task_waits {where} ORDER BY id", args)
         names = [col[0] for col in cur.description]
@@ -212,7 +223,27 @@ def _project(conn, fn, *args):
         conn.execute('RELEASE shadow_waits')
 
 
+# unblock_task owns its IMMEDIATE transaction. Check the gate's evidence inside
+# that transaction, before the ordinary exit projection releases all park rows.
+_pr_release = ContextVar('pr_release', default=None)
+
+
+@contextmanager
+def pr_release(conn, task_id, expected):
+    token = _pr_release.set((conn, task_id, expected))
+    try:
+        yield
+    finally:
+        _pr_release.reset(token)
+
+
 def on_event(conn, task_id, kind, payload, *, event_id, run_id, landing=None):
+    release = _pr_release.get()
+    if release and release[:2] == (conn, task_id) and kind == 'unblocked':
+        expected = release[2]
+        if mode() != 'on' or open_waits(conn, task_id) != expected:
+            raise WaitRefused('waits changed during PR gate evaluation')
+        close_waits(conn, task_id, state='satisfied', ids=[w.id for w in expected], closed_by='pr_gate')
     _project(conn, _event, task_id, kind, payload, event_id, run_id, landing)
 
 

@@ -6,7 +6,8 @@ in the dispatcher ever re-read that reason, so the card sat ``blocked`` until a
 human board sweep noticed — measured 2026-09-21: six ``needs_input`` cards held
 up to **12 hours** on gates whose referenced PRs had already merged.
 
-This module makes that mechanical. Each dispatcher tick:
+With records.waits on, only explicit automatic PR park rows count. Shadow
+compares those decisions without changing the legacy answer. Legacy ticks:
 
 1. parse the LAST ``blocked``-family event's reason for PR references,
 2. resolve each reference's state through ``gh`` (bounded + cached),
@@ -84,6 +85,9 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional
+
+from hermes_cli import kanban_db_waits as waits
+from hermes_cli.kanban_records import RecordsUnreadable
 
 _log = logging.getLogger(__name__)
 
@@ -1689,6 +1693,53 @@ def _blocked_gate_refs(
     return candidates
 
 
+def _wait_cards(conn, contexts=None):
+    """Group by card, retaining non-PR and manual holds for the all-clear check."""
+    from hermes_cli import kanban_db as kb
+
+    groups = {}
+    try:
+        for row in waits.find_open(conn):
+            groups.setdefault(row.task_id, []).append(row)
+        cards = {}
+        for tid, rows in sorted(groups.items()):
+            refs = {}
+            for row in rows:
+                if row.scope == 'park' and row.release_by == 'auto' and row.kind in ('pr_merged', 'pr_deployed'):
+                    repo, number = row.target.rsplit('#', 1)
+                    refs[row.id] = PrRef(repo, int(number))
+            if not refs or kb._task_status(conn, tid) != 'blocked':
+                continue
+            snapshot = tuple(rows)
+            if contexts is None or contexts.get(tid) == (snapshot, None):
+                cards[tid] = snapshot, refs
+        return cards
+    except (RecordsUnreadable, sqlite3.Error, ValueError, AttributeError) as exc:
+        _log.warning('kanban PR-gate: waits unavailable; holding row decisions: %s', exc)
+        return {}
+
+
+def _prefetch_refs(conn, contexts, deploy_checks):
+    mode = waits.mode()
+    if mode != 'on':
+        for tid, fingerprint, path, body, reason, _ in _gate_candidates(conn):
+            repo = repo_context(workspace_path=path, body=body)
+            contexts[tid] = (fingerprint, repo)
+            refs = parse_pr_refs(_gate_ref_text(reason), default_repo=repo)
+            deploy_checks.extend(_deploy_checks(refs, reason=reason, body=body))
+            yield from refs
+    # Legacy requests always have first claim on both budgets in shadow.
+    if mode != 'off':
+        for tid, (rows, refs) in _wait_cards(conn).items():
+            if mode == 'on':
+                contexts[tid] = (rows, None)
+            for row in rows:
+                if row.id in refs and row.kind == 'pr_deployed':
+                    ref = refs[row.id]
+                    deploy_checks.append((ref, deploy_tree_for(ref.repo)))
+            yield from refs.values()
+
+
 def prefetch_pr_gate_states(
     conn: sqlite3.Connection,
     *,
@@ -1713,25 +1764,12 @@ def prefetch_pr_gate_states(
     unique: dict[tuple[str, int], PrRef] = {}
     contexts: dict[str, tuple[tuple, Optional[str]]] = {}
     deploy_checks: list[tuple[PrRef, Optional[str]]] = []
-    # Resolve repo context HERE, outside the writer lock: this is the seam that
-    # shells out to ``git remote -v`` (same 5 s timeout as ``gh``), and a
-    # degraded workspace would otherwise hold the board's single-writer lock
-    # for seconds per card.
-    for (
-        task_id, fingerprint, workspace_path, body, reason, _blocked_at,
-    ) in _gate_candidates(conn):
-        default_repo = repo_context(workspace_path=workspace_path, body=body)
-        contexts[task_id] = (fingerprint, default_repo)
-        card_refs = parse_pr_refs(_gate_ref_text(reason), default_repo=default_repo)
-        deploy_checks.extend(_deploy_checks(card_refs, reason=reason, body=body))
-        for ref in card_refs:
-            key = (ref.repo.lower(), ref.number)
-            entry = _CACHE.get(key)
-            if entry is not None and (
-                entry.terminal or now - entry.fetched_at < CACHE_TTL_SECONDS
-            ):
-                continue
-            unique.setdefault(key, ref)
+    for ref in _prefetch_refs(conn, contexts, deploy_checks):
+        key = (ref.repo.lower(), ref.number)
+        entry = _CACHE.get(key)
+        if entry is not None and (entry.terminal or now - entry.fetched_at < CACHE_TTL_SECONDS):
+            continue
+        unique.setdefault(key, ref)
 
     keys = list(unique)
     selected = keys[:max(0, max_lookups)]
@@ -1857,6 +1895,76 @@ def _prefetch_deploys(
 # ---------------------------------------------------------------------------
 
 
+def _wait_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, warned):
+    names = tuple(dict.fromkeys(map(str, refs.values())))
+    entries = {ref: resolver.resolve(ref) for ref in dict.fromkeys(refs.values())}
+    missing = [ref for ref, entry in entries.items() if entry is None]
+    if missing:
+        if resolver.budget_exhausted:
+            return GateOutcome(tid, 'budget_exhausted', names, 'lookup budget spent this tick; deferred')
+        for ref in missing:
+            if apply and ref not in warned:
+                _log.warning('kanban PR-gate: could not resolve PR state for %s (%s); taking no action', tid, ref)
+                warned.add(ref)
+        return GateOutcome(tid, 'lookup_failed', names, 'PR state lookup failed')
+
+    satisfied, pending = [], []
+    for row in rows:
+        ref = refs.get(row.id)
+        if not ref or entries[ref].state != 'MERGED':
+            continue
+        entry = entries[ref]
+        if row.kind == 'pr_deployed':
+            tree = deploy_tree_for(ref.repo)
+            live = _deployment(tree, entry.sha, prefetched, deploy_fn)
+            if not live:
+                if live is False:
+                    pending.append((ref, entry, tree))
+                continue
+        satisfied.append(row.id)
+
+    if len(satisfied) == len(rows):
+        detail = _satisfied_sentence(list(entries.items()))
+        if not apply:
+            return GateOutcome(tid, 'unblocked', names, detail)
+        with waits.pr_release(conn, tid, rows):
+            return _apply_satisfied(conn, tid, names, detail)
+    if satisfied and apply:
+        from hermes_cli import kanban_db as kb
+
+        with kb.write_txn(conn):
+            if waits.open_waits(conn, tid) == rows and kb._task_status(conn, tid) == 'blocked':
+                waits.close_waits(conn, tid, ids=satisfied, state='satisfied', closed_by='pr_gate')
+    return _wait_hold(conn, tid, names, entries, pending, apply)
+
+
+def _deployment(tree, sha, prefetched, deploy_fn):
+    if not tree or not sha:
+        return False
+    if prefetched is not None:
+        return prefetched.deployed.get((tree, sha))
+    try:
+        return bool(deploy_fn(tree, sha))
+    except Exception:  # health: allow BLE001 -- unprovable deploy holds
+        return False
+
+
+def _wait_hold(conn, tid, names, entries, pending, apply):
+    closed = [(r, e) for r, e in entries.items() if e.state == 'CLOSED']
+    if closed:
+        detail = _closed_sentence(closed)
+        if apply and not _already_flagged_closed(conn, tid, (r for r, _ in closed)):
+            _safe_comment(conn, tid, detail)
+        return GateOutcome(tid, 'closed_unmerged', names, detail)
+    if pending:
+        detail = _awaiting_deploy_sentence(pending)
+        marker = _deploy_marker((tree or _UNVERIFIABLE_TREE, e.sha) for _, e, tree in pending)
+        if apply and not _has_comment_marker(conn, tid, marker):
+            _safe_comment(conn, tid, detail)
+        return GateOutcome(tid, 'awaiting_deploy', names, detail)
+    return GateOutcome(tid, 'held', names, 'at least one wait is still open')
+
+
 def reevaluate_pr_gates(
     conn: sqlite3.Connection,
     *,
@@ -1891,6 +1999,28 @@ def reevaluate_pr_gates(
         prefetched=prefetched,
     )
 
+    mode = waits.mode()
+    contexts = prefetched.contexts if prefetched is not None and mode == 'on' else None
+    cards = _wait_cards(conn, contexts) if mode != 'off' else {}
+    outcomes = []
+    if mode != 'on':
+        outcomes = _text_outcomes(conn, resolver, prefetched, deploy_fn)
+    if mode == 'off':
+        return outcomes
+    warned = set()
+    decisions = [_wait_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, mode == 'on', warned)
+                 for tid, (rows, refs) in cards.items()]
+    if mode == 'on':
+        return decisions
+    old = {o.task_id: o.action for o in outcomes}
+    new = {o.task_id: o.action for o in decisions}
+    for tid in old.keys() | new.keys():
+        if old.get(tid) != new.get(tid):
+            _log.warning('kanban PR-gate shadow %s: text=%s waits=%s', tid, old.get(tid), new.get(tid))
+    return outcomes
+
+
+def _text_outcomes(conn, resolver, prefetched, deploy_fn):
     outcomes: list[GateOutcome] = []
     warned_failures: set[tuple[str, int]] = set()
     # Re-read and re-parse under the caller's dispatch lock. This is the state
