@@ -51,12 +51,14 @@ class DiscordSplitSendMixin:
         """The same thread refuses a plain-text copy too."""
         return thread_archived(result)
 
-    async def _archived_thread_receipt(self, channel: Any, target: str, content: str,
+    async def _archived_thread_receipt(self, channel: Any, target: str, content: str, reply_to: Optional[str],
                                        metadata: Optional[dict[str, Any]]) -> None:
         """A final reply its archived thread refused: say so once in the parent channel, without the reply's text
         (the thread may be private). Status lines get no receipt, and a forum parent takes no plain message."""
         sent = self.__dict__.setdefault("_archived_receipts", {})
-        key = (target, hash(content))
+        # One receipt per answered message: a retry repeats its anchor, and two replies may share a text.
+        anchor = reply_to or (metadata or {}).get("reply_to_message_id")
+        key = (target, str(anchor) if anchor else hash(content))
         parent_id = self._get_parent_channel_id(channel) or (metadata or {}).get("parent_chat_id")
         if not (metadata or {}).get("notify") or not parent_id or key in sent:
             return
@@ -66,8 +68,9 @@ class DiscordSplitSendMixin:
                 logger.warning("[%s] No receipt for the reply refused by archived thread %s: parent %s takes no message",
                                self.name, target, parent_id)
                 return
-            await parent.send(content=f"📪 A reply finished in <#{target}>, but that thread is archived and refused it. "
-                                      "Reopen the thread and ask there for the reply again.")
+            receipt = await parent.send(content=f"📪 A reply finished in <#{target}>, but that thread is archived and refused it. "
+                                                "Reopen the thread and ask there for the reply again.")
+            self._nonconversational_messages.mark_many([str(receipt.id)])  # else the history scan stops at it
         except Exception:  # health: allow BLE001 -- the reply's own failure is already typed and recorded
             logger.warning("[%s] Receipt for archived thread %s was not posted in %s", self.name, target, parent_id,
                            exc_info=True)
@@ -101,7 +104,7 @@ class DiscordSplitSendMixin:
                                        unknown=isinstance(e, TimeoutError) and not request_never_left(e))
                 if _is_archived_thread_error(e):
                     failure.raw_response = {**(failure.raw_response or {}), "thread_archived": True}
-                    await self._archived_thread_receipt(channel, target, content, metadata)
+                    await self._archived_thread_receipt(channel, target, content, reply_to, metadata)
                 break
             delivered.append(str(msg.id))
         self._note_sent(target, delivered, prior, content, metadata)
