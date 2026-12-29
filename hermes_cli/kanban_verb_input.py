@@ -64,6 +64,10 @@ def refuse(verb: str, message: str, rc: int = 2) -> int:
     return rc
 
 
+STDIN_TOKENS = ("-", "@-")       # the values resolve_json reads stdin for
+REASON_MISSING = "reason: missing (positional text, --body or --body-file)"
+
+
 def _read(path: str) -> str:
     if path == "-":
         return sys.stdin.read()
@@ -184,6 +188,48 @@ def resolve_json(value: Optional[str], flag: str = "--json") -> tuple[Optional[d
     if not isinstance(obj, dict):
         return None, f"{flag} must be a JSON object, got {type(obj).__name__}"
     return obj, None
+
+
+def changes_stdin_refusal(args, *, in_slash: bool = False) -> Optional[str]:
+    """Why this ``request-changes`` is refused whatever its stdin holds, or None. Asked before stdin is read: a
+    caller that leaves it open would otherwise wait for ever for the refusal. Opens no file: ``--body-file`` may be a
+    pipe (``<(...)``), which can be read once."""
+    body_file, json_input, coverage = (getattr(args, name, None) for name in ("body_file", "json_input", "coverage"))
+    readers = [flag for flag, reads in (("--body-file", body_file == "-"), ("--json", json_input in STDIN_TOKENS),
+                                        ("--coverage", coverage in STDIN_TOKENS)) if reads]
+    if not readers:
+        return None
+    problems = []
+    if in_slash:        # stdin is the gateway's or the slash worker's own pipe
+        problems.append(f"{readers[0]} from stdin is not available from /kanban; pass a file")
+    if json_input is not None and coverage is not None:
+        problems.append("--json and --coverage are the same input; pass one")
+    elif len(readers) > 1:
+        problems.append(f"{' and '.join(readers)} both name stdin, which can be read once; pass one as a file")
+    inline = [name for name, given in (("--body", getattr(args, "body", None) is not None),
+                                       ("positional text", bool(args.reason))) if given]
+    if body_file is None:
+        text, error = resolve_text(args, "", words_attr="reason")   # no verb: the agent-shell check is the caller's
+        if error or not text:
+            problems.append(error or REASON_MISSING)
+    elif inline:
+        problems.append(f"text given twice (--body-file and {' and '.join(inline)}); pass it ONE way, not both")
+    return "; ".join(problems + _lens_states(getattr(args, "lens", None) or [])[1]) or None
+
+
+def changes_text(args, *, in_slash: bool) -> tuple[Optional[str], Optional[str]]:
+    """:func:`resolve_text` for ``request-changes``. A call refused already drops its ``--json``, so that nothing
+    waits for stdin to say so."""
+    refusal = changes_stdin_refusal(args, in_slash=in_slash)
+    text, error = (None, refusal) if refusal else resolve_text(args, "request-changes", words_attr="reason")
+    if refusal or ((error or not text) and getattr(args, "json_input", None) in STDIN_TOKENS):
+        args.json_input = None
+    return text, error
+
+
+def names_source(value: Optional[str]) -> bool:
+    """Whether :func:`resolve_json` reads ``value`` from a file or stdin, not as the JSON itself."""
+    return value is not None and (value in STDIN_TOKENS or value.startswith("@"))
 
 
 def metadata_object(raw: Optional[str]) -> Optional[dict]:
