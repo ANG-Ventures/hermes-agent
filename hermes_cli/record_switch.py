@@ -35,7 +35,7 @@ MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 # name here.
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
          "waits", "attrs", "actors", "landing",                                 # D2
-         "run_workers", "workspaces", "conversations", "card_homes", "owed_wakes")            # D3
+         "run_workers", "workspaces", "conversations", "card_homes", "owed_wakes", "board_refs")            # D3
 PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
                  "executions",         # D3, agent/delegation_context.py
                  "turn_facts",         # G1, gateway/session_results.py
