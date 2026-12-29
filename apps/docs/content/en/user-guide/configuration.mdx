@@ -3709,7 +3709,6 @@ delegation:
 **Separate session stores for background units (`unit_store`):** With `own`, a background unit writes its sub-agents' sessions to `delegation-units/<attempt>/state.db`. When the unit ends, the gateway imports that file into the profile's store and then delivers the result. A file it cannot import stays, with the reason in `delegation-units/<attempt>.left`; `hermes sessions import-unit <attempt>` imports it later. With `home` (the default) the gateway never touches `delegation-units/`: after a switch back from `own` it delivers results without their transcripts, logs once per start how many stores are still there, and `hermes sessions import-unit` imports each one by hand. Limits of `own`:
 
 - Not imported: the marks that a tool call had started (`tool_attempts`) and the sessions' rows in `state_meta`.
-- When the session store already has a usage entry of the same model and provider, its first and last use times (`first_seen`, `last_seen`) are not compared with the unit's.
 - Hermes's own writes to a unit's store are refused once its import has begun. A program that writes the SQLite file directly is not stopped, and what it writes then can be lost.
 - A unit in another process namespace (a second container on the same volume) looks as if it had ended. Its store is imported, and what it writes afterwards is refused.
 - When another process holds the write lock of a unit's file for 10 minutes, the gateway gives up on that import, leaves the store and delivers the result.
