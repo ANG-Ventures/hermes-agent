@@ -59,11 +59,11 @@ def _config_model_target() -> tuple[str, str]:
 
 def _resolve_startup_runtime() -> tuple[str, str | None]:
     model = _resolve_model()
-    if explicit_provider := os.environ.get("HERMES_TUI_PROVIDER", "").strip():
-        return model, explicit_provider
+    explicit_provider = os.environ.get("HERMES_TUI_PROVIDER", "").strip() or None
     if not (explicit_model := _env_model_seed()):
-        return model, None
-    with contextlib.suppress(Exception):
+        return model, explicit_provider
+    from hermes_cli.model_switch_providers import AliasKeyBlank
+    try:
         from hermes_cli.model_switch import resolve_startup_model_route
         from hermes_cli.models import detect_static_provider_for_model
         full_cfg = _load_cfg()
@@ -71,13 +71,20 @@ def _resolve_startup_runtime() -> tuple[str, str | None]:
         current_provider = ((str(cfg.get("provider") or "").strip().lower() if isinstance(cfg, dict) else "")
                             or os.environ.get("HERMES_INFERENCE_PROVIDER", "").strip().lower() or "auto")
         # Same owner as HermesCLI/oneshot: ``custom:<name>:<model>`` selects that provider (#73943).
-        if route := resolve_startup_model_route(
-                explicit_model, current_provider=current_provider,
-                user_providers=full_cfg.get("providers"), custom_providers=full_cfg.get("custom_providers")):
+        route = resolve_startup_model_route(
+            explicit_model, current_provider=current_provider,
+            user_providers=full_cfg.get("providers"), custom_providers=full_cfg.get("custom_providers"))
+        if explicit_provider:  # wins; the alias was looked up only to refuse a blank key
+            return model, explicit_provider
+        if route:
             return route.model, route.provider
         if detected := detect_static_provider_for_model(explicit_model, current_provider):
             provider, detected_model = detected
             return detected_model, provider
+    except AliasKeyBlank:
+        raise
+    except Exception:  # health: allow BLE001 -- as it was: a seed that cannot be decoded runs as typed
+        return model, explicit_provider
     return model, None
 
 

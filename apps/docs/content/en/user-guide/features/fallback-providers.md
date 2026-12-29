@@ -149,7 +149,7 @@ fallback_providers:
     base_url: https://api.z.ai/api/coding/paas/v4   # the endpoint this key works on
 ```
 
-This covers `fallback_providers`, every `auxiliary.<task>.fallback_chain`, and the `auxiliary.curator` and `auxiliary.background_review` blocks, whose review runs on the main model when the key is skipped. For any other `auxiliary.<task>` block with its own key, set `base_url` too.
+This covers `fallback_providers`, every `auxiliary.<task>.fallback_chain`, and the `auxiliary.curator` and `auxiliary.background_review` blocks, whose review runs on the main model when the key is skipped. An `auxiliary.<task>` block with its own Anthropic, OpenRouter or Kimi key follows the same rules. Two cases need `base_url` set with the key: a Z.AI block or fallback entry, because Hermes detects one Z.AI endpoint per profile and not one per key, and `auxiliary.vision` on any provider.
 
 ### When Fallback Triggers
 

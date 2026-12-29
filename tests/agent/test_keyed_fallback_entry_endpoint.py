@@ -126,6 +126,10 @@ CASES = {
             None),
     "openrouter-pool-proxy": ({"provider": "openrouter", "model": "some/model", "api_key": BACKUP}, {},
                               _pool("openrouter", POOL_PROXY), "https://openrouter.ai/api/v1"),
+    # The key named by ``key_env``: the pool row's proxy belongs to another key.
+    "openrouter-key-env-pool-proxy": ({"provider": "openrouter", "model": "some/model", "key_env": "OPENROUTER_API_KEY"},
+                                      {"OPENROUTER_API_KEY": BACKUP}, _pool("openrouter", POOL_PROXY),
+                                      "https://openrouter.ai/api/v1"),
     "anthropic-pool-proxy": ({"provider": "anthropic", "model": "claude-sonnet-4-6", "api_key": BACKUP}, {},
                              _pool("anthropic", ANTHROPIC_PROXY), "https://api.anthropic.com"),
     # The main model's relay belongs to the main model's key (last element: the ``model`` section).
@@ -277,15 +281,12 @@ ENDS_WHEN_SKIPPED = {
 
 # Rows still wrong. Strict: a fix has to delete its line here.
 STORED_KEY_ON_FIRST_TURN = "t_d48779d2: the first turn swaps the stored key in for the entry's"
-TASK_ROUTE = ("t_20d3f1c5 handback: _resolve_task_provider_model does not pair a task's key; a task it must skip"
-              " has no way into its fallback_chain yet")
 VISION_KEY = "t_20d3f1c5 handback: the vision resolver drops a task key that has no base_url and sends the stored key"
+ZAI_TASK = "Z.AI task block: endpoint detection is per profile, not per key; unpaired on purpose (t_773a893c)"
 KNOWN_WRONG = {
     (_agent_init_walk, "anthropic-main-relay"): STORED_KEY_ON_FIRST_TURN,
-    **{(path, case): TASK_ROUTE for path in (_task_primary, _task_primary_async) for case in CASES
-       if case not in ("deepseek", "openrouter-main-relay")},
     **{(_task_vision, case): VISION_KEY for case in CASES if case != "zai"},
-    (_task_vision, "zai"): TASK_ROUTE,
+    **{(path, "zai"): ZAI_TASK for path in (_task_primary, _task_primary_async, _task_vision)},
 }
 
 
@@ -320,7 +321,7 @@ def test_an_entrys_key_only_reaches_its_own_endpoint(wire, monkeypatch, caplog, 
         refused = getattr(exc, "status_code", None) in (401, 503)  # the recorder's answer: judged on the requests
         if not refused and not (skipped_end and error.startswith(skipped_end)):
             raise
-    key = entry["api_key"]
+    key = entry.get("api_key") or env[entry["key_env"]]
     requests = [url for url, sent_key, probe in wire if sent_key == key and not probe]
     if PAIR and PAIR["key"] == key:  # judged on the resolved pair: the first turn may swap the key (see below)
         requests = [PAIR["url"] + "/"]
@@ -374,3 +375,82 @@ def test_a_keyed_judge_rung_is_still_sent_as_its_own_provider(wire, monkeypatch)
     _goal_judge_rung({"provider": "openrouter", "model": "some/model", "api_key": BACKUP})
     assert [(str(r.url), r.headers.get("x-openrouter-cache")) for r in sent] == [
         ("https://openrouter.ai/api/v1/chat/completions", "true")]
+
+
+def _call(wants_async, **kwargs):
+    if wants_async:
+        return asyncio.run(aux.async_call_llm(task=TASK, messages=MESSAGES, **kwargs))
+    return aux.call_llm(task=TASK, messages=MESSAGES, **kwargs)
+
+
+both_wires = pytest.mark.parametrize("wants_async", [False, True], ids=["sync", "async"])
+OPENROUTER_BLOCK = {"provider": "openrouter", "model": "some/model"}
+ANTHROPIC_BLOCK = {"provider": "anthropic", "model": "claude-sonnet-4-6"}
+ZAI_BLOCK = {"provider": "zai", "model": "glm-5"}
+RELAY_KEY = "made-up-relay-key-0001"
+
+
+def _main_relay(provider, model, path):
+    return {"provider": provider, "model": model, "base_url": MAIN_RELAY + path, "api_key": BACKUP}
+
+
+# id: (block, env, auth.json, other config sections, call arguments, (URL, key) of the one request).
+# No block here has its own key, so the pairing must not run: each row is what the router did before it existed.
+NOT_THE_BLOCKS_KEY = {
+    "anthropic-main-relay": ({"provider": "auto"}, {"ANTHROPIC_API_KEY": STORED}, {}, {},
+                             {"main_runtime": _main_relay("anthropic", "claude-opus-4-6", "/anthropic")},
+                             (MAIN_RELAY + "/anthropic", BACKUP)),
+    "openrouter-main-relay": ({"provider": "auto"}, {"OPENROUTER_API_KEY": STORED}, {}, {},
+                              {"main_runtime": _main_relay("openrouter", "main/model", "/v1")},
+                              (MAIN_RELAY + "/v1", BACKUP)),
+    "openrouter-pool-row": (OPENROUTER_BLOCK, {}, _pool("openrouter", POOL_PROXY), {}, {}, (POOL_PROXY, STORED)),
+    "anthropic-pool-row": (ANTHROPIC_BLOCK, {}, _pool("anthropic", ANTHROPIC_PROXY), {}, {},
+                           (ANTHROPIC_PROXY, STORED)),
+    # A caller hands the pool row's key over without the row's URL.
+    "openrouter-pool-key-from-the-caller": ({}, {}, _pool("openrouter", POOL_PROXY), {},
+                                            {**OPENROUTER_BLOCK, "api_key": STORED}, (POOL_PROXY, STORED)),
+    "anthropic-pool-key-from-the-caller": ({}, {}, _pool("anthropic", ANTHROPIC_PROXY), {},
+                                           {**ANTHROPIC_BLOCK, "api_key": STORED}, (ANTHROPIC_PROXY, STORED)),
+    "zai-stored-key": (ZAI_BLOCK, {"GLM_API_KEY": STORED}, _zai_state(), {}, {}, (ZAI_STORED_URL, STORED)),
+    "providers-entry": ({"provider": "my-relay", "model": "some/model"}, {}, {},
+                        {"providers": {"my-relay": {"base_url": POOL_PROXY, "api_key": RELAY_KEY}}}, {},
+                        (POOL_PROXY, RELAY_KEY)),
+    "providers-entry-named-like-a-built-in": (
+        ANTHROPIC_BLOCK, {}, {}, {"providers": {"anthropic": {"base_url": POOL_PROXY, "api_key": RELAY_KEY}}}, {},
+        (POOL_PROXY, RELAY_KEY)),
+}
+
+
+@both_wires
+@pytest.mark.parametrize("case", NOT_THE_BLOCKS_KEY)
+def test_a_key_that_is_not_the_blocks_own_keeps_its_route(wire, monkeypatch, case, wants_async):
+    block, env, auth, sections, call, (url, key) = NOT_THE_BLOCKS_KEY[case]
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    (get_hermes_home() / "auth.json").write_text(json.dumps({"version": 1, **auth}), encoding="utf-8")
+    _configure(auxiliary={TASK: block}, **sections)
+    _call(wants_async, **call)
+    assert len(wire) == 1 and wire[0][0].startswith(url + "/") and wire[0][1] == key, wire
+
+
+@both_wires
+def test_a_blocks_own_key_uses_the_url_of_its_providers_entry(wire, wants_async):
+    _configure(auxiliary={TASK: {"provider": "my-relay", "model": "some/model", "api_key": BACKUP}},
+               providers={"my-relay": {"base_url": POOL_PROXY, "api_key": RELAY_KEY}})
+    _call(wants_async)
+    assert [(url.startswith(POOL_PROXY + "/"), key) for url, key, _probe in wire] == [(True, BACKUP)]
+
+
+@pytest.mark.parametrize("provider", ["zai", "glm"])
+def test_a_zai_blocks_key_is_left_to_the_router(provider):
+    _configure(auxiliary={TASK: {**ZAI_BLOCK, "provider": provider, "api_key": BACKUP}})
+    assert aux._resolve_task_provider_model(TASK) == (provider, "glm-5", None, BACKUP, None)
+
+
+def test_the_startup_checks_client_pairs_the_blocks_key(wire):
+    """``get_text_auxiliary_client`` builds without the client cache."""
+    (get_hermes_home() / "auth.json").write_text(
+        json.dumps({"version": 1, **_pool("openrouter", POOL_PROXY)}), encoding="utf-8")
+    _configure(auxiliary={TASK: {**OPENROUTER_BLOCK, "api_key": BACKUP}})
+    client, _model = aux.get_text_auxiliary_client(TASK)
+    assert (str(client.base_url).rstrip("/"), client.api_key) == ("https://openrouter.ai/api/v1", BACKUP)

@@ -138,6 +138,16 @@ def state_path() -> Path:
 class BoomerangWakeState:
     """Retry counters keyed by task id, persisted on every change."""
 
+    def __new__(cls, path: Optional[Path] = None):
+        if cls is BoomerangWakeState and (path is None or Path(path).name == STATE_FILENAME):
+            from hermes_cli import record_switch
+            mode = record_switch.mode('owed_wakes')
+            if mode != 'off':
+                obj = object.__new__(_RowState)
+                obj.mode = mode
+                return obj
+        return object.__new__(cls)
+
     def __init__(self, path: Optional[Path] = None) -> None:
         self.path = Path(path) if path is not None else state_path()
         # sha256 of the bytes last read from / written to ``path`` (t_2f7fd11c: skip a no-op rewrite)
@@ -439,10 +449,18 @@ class BoomerangWakeState:
     def claim(self, key: str, entry: dict) -> bool:
         """Persist ``entry`` under ``key`` unless a claim exists; True when this caller won."""
         with _LOCK:
-            data = self._read()
+            data = self._read(key) if _row_mode(self) else self._read()
             claims = self._claims_of(data)
             if key in claims:
-                return False
+                if not (_row_mode(self) and entry.get('restart_redispatch') and
+                        claims[key].get('delegation_id') == entry.pop('_replaces', None) and
+                        claims[key].get('state') in OPEN_STATES | {STATE_DEFERRED}):
+                    return False
+                if claims[key]['state'] != STATE_DEFERRED:
+                    entry['restart_count'] = claims[key].get('restart_count', 0) + 1
+                    spent = self._restart_spent_of(data)
+                    spent[entry['task_id']] = spent.get(entry['task_id'], 0) + 1
+                    data['restart_spent'] = spent
             # A restart redispatch (``<key>#restartN``) re-runs a wake whose original claim already
             # took its blocked-assessment budget; it must not spend it again (t_a256e37c).
             if entry.get("row") == "blocked_assess" and not entry.get("restart_redispatch"):
@@ -475,7 +493,7 @@ class BoomerangWakeState:
         ``unless_state``: compare-and-set; a claim already in one of these states is returned
         unchanged and nothing is written (t_54bbaca0: a cancel between read and write wins)."""
         with _LOCK:
-            data = self._read()
+            data = self._read(key) if _row_mode(self) else self._read()
             live = self._claims_of(data).get(key)
             if unless_state and isinstance(live, dict) and live.get("state") in unless_state:
                 return dict(live)
@@ -505,7 +523,7 @@ class BoomerangWakeState:
             return dict(entry)
 
     def claims(self) -> dict:
-        if not self.path.exists():
+        if not _row_mode(self) and not self.path.exists():
             return {}
         with _LOCK:
             return {k: dict(v) for k, v in self._claims_of(self._read(shared=True)).items() if isinstance(v, dict)}
@@ -560,7 +578,7 @@ class BoomerangWakeState:
                 self._write(data)
 
     def handbacks(self) -> dict:
-        if not self.path.exists():
+        if not _row_mode(self) and not self.path.exists():
             return {}
         with _LOCK:
             return {k: dict(v) for k, v in self._handbacks_of(self._read(shared=True)).items() if isinstance(v, dict)}
@@ -599,7 +617,7 @@ class BoomerangWakeState:
             self._write(data)
 
     def dead_letters(self) -> dict:
-        if not self.path.exists():
+        if not _row_mode(self) and not self.path.exists():
             return {}
         with _LOCK:
             raw = self._read(shared=True).get("dead_letters")
@@ -643,6 +661,204 @@ class BoomerangWakeState:
 # Single-gateway assumption (§5.4): one gateway per HERMES_HOME runs the kanban notifier
 # and the owner-wake for a board, so the claim file + ``_LOCK`` decide who owns an event.
 # ==========================================================================================
+
+def _row_mode(state):
+    return isinstance(state, _RowState) and state.mode == 'on'
+
+
+def _by_event(data):
+    """Fold legacy successors once at the file boundary. Never parse a suffix to retry a row."""
+    events = {}
+    for section in ('claims', 'handbacks', 'dead_letters'):
+        for name, value in data.get(section, {}).items():
+            raw = name if section == 'claims' else value.get('claim_key')
+            if raw:
+                board, task, tail = raw.split('|')
+                event = int(tail.partition('#')[0])
+            else:
+                board, task, event = value.get('board') or 'default', value['task_id'], int(value['event_id'])
+            key = claim_key(board, task, event)
+            item = events.setdefault(key, dict(handbacks={}, dead_letters={}, attempts=0))
+            if section == 'claims':
+                depth = name.count('#')
+                if depth >= item['attempts']:
+                    item['claim'] = dict(value, key=key)
+                    if '#restart' in name:
+                        item['claim']['restart_count'] = name.count('#restart')
+                    item['attempts'] = depth + 1
+            else:
+                item[section][name] = dict(value, claim_key=key)
+    return events
+
+
+class _RowState(BoomerangWakeState):
+    """The queue still edits a snapshot under _LOCK. Commit only changed events, CAS by
+    their read generations. The hot file is the approval mirror, never a second queue."""
+
+    def __init__(self, path=None):
+        super().__init__(path)
+        from hermes_constants import profile_name_for_home
+        self.home = self.path.parent.parent
+        self.profile = profile_name_for_home(self.home) or 'default'
+        self.boards = {'default'}
+        self.refs = {}
+        self.before = {}
+        self.held = {}
+        self.retired = set()
+
+    def _op(self, action, board, **kwargs):
+        from hermes_cli.kanban_wakes import gateway_op
+        return gateway_op(action, board, profile=self.profile, **kwargs)
+
+    def _commit(self, events, *, importing=False):
+        from gateway.kanban_watchers_notifier import claimant_id
+        batches = {}
+        for key, detail in events.items():
+            board, task, event = key.split('|')
+            claim = detail.get('claim') or {}
+            if claim.get('state') == STATE_TERMINAL and not detail['handbacks']:
+                detail['claim'] = {k: v for k, v in claim.items() if k in TERMINAL_FIELDS or k == 'route'}
+            batches.setdefault(board, []).append([task, int(event), self.refs.get(key), detail])
+        if importing or not self.boards.issuperset(batches):
+            self.boards.update(batches)
+            batches.setdefault('default', [])
+        # Publish a new board before its first non-import claim. A crash can leave
+        # an empty board in the manifest, never a committed but invisible claim.
+        for board in sorted(batches, key=lambda slug: (slug == 'default') == importing):
+            self._op('boom_write', board, changes=batches[board], boot=claimant_id(), importing=importing,
+                     shadow=self.mode == 'shadow', boards=sorted(self.boards) if board == 'default' else None)
+
+    def _read(self, key=None, *, shared=False):
+        if self.mode == 'shadow':
+            data = super()._read(shared=shared)
+            self.before = _by_event(data)
+            try:
+                for event_key, item in self.before.items():
+                    if item.get('claim', {}).get('state') == STATE_TERMINAL and not item['handbacks']:
+                        continue
+                    board, task, event = event_key.split('|')
+                    result = self._op('boom_read', board, event=[task, int(event)], shadow=True)
+                    if not result or not result[1] or result[1][0][3].get('claim') != item.get('claim'):
+                        logger.warning('record_mismatch name=owed_wakes key=%s boomerang', event_key)
+            except Exception as exc:
+                logger.warning('record_mismatch name=owed_wakes key=%s boomerang read: %s', self.profile, exc)
+            return data
+        from gateway.runtime_ownership import process_ownership
+        # Same lifetime flock as old gateways. No import or drain beside an old owner.
+        if not process_ownership.owns(self.home):
+            process_ownership.reserve([self.home])
+        first = self._op('boom_read', 'default')
+        if first is None:
+            data = super()._read()
+            self._commit(_by_event(data), importing=True)
+            self._archived = {}
+            first = self._op('boom_read', 'default')
+        self.boards = set(first[0])
+        rows = first[1]
+        for board in self.boards - {'default'}:
+            result = self._op('boom_read', board)
+            if result:
+                rows.extend(result[1])
+        if key:
+            board, task, event = key.split('|')
+            found = self._op('boom_read', board, event=[task, int(event)])
+            if found:
+                rows.extend(found[1])
+        data, self._disk_sha = wake_queue.read_state(self.path)
+        mirror = _by_event(data)
+        data.update(claims={}, handbacks={}, dead_letters={})
+        self.refs, self.before = {}, {}
+        self.retired = set()
+        for wid, gen, attempts, detail in rows:
+            claim = detail.get('claim')
+            if claim:
+                k = claim['key']
+                data['claims'][k] = claim
+            else:
+                k = next(iter(detail['handbacks'].values() or detail['dead_letters'].values()))['claim_key']
+            data['handbacks'].update(detail['handbacks'])
+            data['dead_letters'].update(detail['dead_letters'])
+            self.refs[k] = [wid, gen]
+            detail.pop('gateway_profile')
+            self.before[k] = copy.deepcopy(dict(detail, attempts=attempts))
+        # A crash after settlement can leave the old hot copy as the only
+        # indication that a terminal archive append is still owed. Check only
+        # missing mirror events, never scan the archive or replay a stale send.
+        repair = []
+        for k, item in mirror.items():
+            if k in self.before:
+                continue
+            board, task, event = k.split('|')
+            found = self._op('boom_read', board, event=[task, int(event)])
+            # A settled notifier can own the row, leaving only the legacy
+            # mirror as evidence of the helper's terminal outcome.
+            closed = found[1][0][3].get('claim') if found and found[1] else item.get('claim')
+            if closed and closed.get('state') == STATE_TERMINAL:
+                repair.append({f: v for f, v in closed.items() if f in TERMINAL_FIELDS})
+            if not (found and found[1]) and (item['handbacks'] or item['dead_letters']):
+                # Hard deletion cascades to owed_wakes. Preserve the payload
+                # without attempting delivery to a former owner.
+                self._retire(k, item, data)
+        hot, cold = self._partition(data)
+        self._append_archive(repair + [row for k, row in cold.items() if k in mirror and mirror[k].get('claim')])
+        super()._write(hot)
+        return data
+
+    def _retire(self, key, item, data):
+        self.retired.add(key)
+        dead = item['dead_letters']
+        for did, row in item['handbacks'].items():
+            why = {part: 'card or board removed' for part in row.get('parts', [])}
+            previous = dead.get(did, {})
+            merged = {**previous, **row, 'dead_at': _time.time(),
+                      'reasons': {**previous.get('reasons', {}), **why},
+                      'parts': sorted(set(previous.get('parts', [])) | why.keys())}
+            if len(previous.get('turn') or '') > len(row.get('turn') or ''):
+                merged['turn'] = previous['turn']
+            dead[did] = merged
+            logger.warning('kanban boomerang-wake: retired handback %s for %s', did, key)
+        data['dead_letters'].update(dead)
+        self.before[key] = dict(dead_letters=copy.deepcopy(dead), handbacks={}, attempts=0)
+
+    def _write(self, data):
+        events = _by_event(data)
+        changes = {}
+        for key, item in events.items():
+            old = self.before.get(key)
+            if old and self.mode == 'on':
+                item['attempts'] = old['attempts']
+                child = (item.get('claim') or {}).get('delegation_id')
+                if child and child != (old.get('claim') or {}).get('delegation_id'):
+                    item['attempts'] += 1
+            if item != old:
+                if not old and key in self.held:
+                    item['held'] = self.held.pop(key)
+                changes[key] = item
+        for key in self.before.keys() - events.keys():
+            if key not in self.retired:
+                changes[key] = dict(attempts=self.before[key]['attempts'], handbacks={}, dead_letters={})
+        if self.mode == 'shadow':
+            super()._write(data)
+            try:
+                self._commit(changes)
+            except Exception as exc:
+                logger.warning('record_mismatch name=owed_wakes key=%s boomerang: %s', self.profile, exc)
+            return
+        self._commit(changes)
+        # Only append newly closed rows; a partial snapshot must never compact the archive.
+        hot, cold = self._partition(data)
+        self._append_archive([row for k, row in cold.items() if k in changes])
+        super()._write(hot)
+
+    def get_claim(self, key):
+        if not key or self.mode != 'on':
+            return super().get_claim(key)
+        with _LOCK:
+            return self._read(key)['claims'].get(key)
+
+    def has_claim(self, key):
+        return self.get_claim(key) is not None
+
 
 import asyncio  # noqa: E402
 import copy  # noqa: E402
@@ -961,6 +1177,9 @@ def _episode_claims(state: "BoomerangWakeState", board: Optional[str], task_id: 
     if row is None:
         return None
     base = claim_key(board, task_id, row[0])
+    if _row_mode(state):
+        claim = state.get_claim(base)
+        return [claim] if claim and claim.get('row') in _EPISODE_ROWS else []
     return [c for key, c in state.claims().items()
             if (key == base or key.startswith(base + "#")) and c.get("row") in _EPISODE_ROWS]
 
@@ -2058,7 +2277,8 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
     if entry.get("wake_model_fallback_ran") and not live.get("wake_model_fallback_ran"):
         # t_d3b04ec1: the gate's note write failed; the caller's copy carries why the override did not run it.
         live = {**live, "wake_model_fallback_ran": True, "wake_model_fallback": entry.get("wake_model_fallback")}
-    if live.get("state") in (STATE_TERMINAL, STATE_CANCELLED):
+    if (live.get("state") in (STATE_TERMINAL, STATE_CANCELLED) or
+            (_row_mode(state) and live.get('delegation_id') != entry.get('delegation_id'))):
         return {"ok": False, "action": None, "reason": "replay", "summary": "", "noop": True}
     try:
         verdict = parse_verdict(live, child_final_message)
@@ -2404,9 +2624,17 @@ def _ended_home(store: Any, row: dict) -> Optional[dict]:
     a ``blocked`` row (it re-reads the card's current home) or an unreadable state.db is not provably ended:
     the row keeps its retry. Blocking; worker thread."""
     from gateway import kanban_home_route as _hr
+    from hermes_cli import record_switch
 
+    if row.get('kind') == 'blocked':
+        return None
+    if record_switch.mode('owed_wakes') == 'on':
+        chat = _conversation(row)
+        if chat and chat.state == 'dead':
+            return {'end_reason': 'conversation ended'}
+        return None
     sid = str(row.get("home_sid") or "").strip()
-    if not sid or ":" in sid or row.get("kind") == "blocked":
+    if not sid or ":" in sid:
         return None
     try:
         srow = _hr.read_session_row(sid)
@@ -3058,6 +3286,29 @@ def _operator_home(home_sid: Any) -> bool:
     return str(home_sid or "").strip().startswith("operator:")
 
 
+def _conversation(entry):
+    from hermes_cli import conversations, kanban_wakes
+    owner_only = entry.get('owner_only') or entry.get('kind') == 'blocked' or entry.get('row') == 'blocked_assess'
+    cid = kanban_wakes.gateway_op('boom_home', entry.get('board'), task_id=entry['task_id'],
+                                 route=None if owner_only else entry.get('route'))
+    return conversations.get(cid) if cid else None
+
+
+def _entry_home(store, entry, sid):
+    from hermes_cli import record_switch
+    # Session asks share the parent resolver but have no card.
+    if entry.get('task_id') and record_switch.mode('owed_wakes') == 'on':
+        chat = _conversation(entry)
+        if store is None or not chat or chat.state != 'live' or not chat.session_key:
+            return None
+        home = store.lookup_by_session_key(chat.session_key)
+        return home if home and home.session_id == chat.current_session_id else None
+    if entry.get('owner_only'):
+        from gateway import kanban_home_route as hr, kanban_owner_wake as ow
+        return ow.resolve_owner(store, sid, hr.read_session_row)
+    return resolve_home(store, sid, entry.get('route'))
+
+
 def _route_chat_session(store: Any, route: Optional[dict]) -> Any:
     """t_1637dd3e: the newest live session of the handback's ``route`` chat (the subscription chat
     the line part goes to), or None. Stands in for the home of an ``operator:<name>`` card, which
@@ -3113,14 +3364,24 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None, *,
             current = await asyncio.to_thread(_ow.read_card, kb, entry.get("board"), entry["task_id"])
             # Never fall back to a former owner when a card was rehomed or lost its home.
             home_sid = (current or {}).get("session_id") or ""
-        home = await asyncio.to_thread(resolve_home, getattr(runner, "session_store", None),
-                                       home_sid, entry.get("route"))
+        home = await asyncio.to_thread(_entry_home, getattr(runner, "session_store", None),
+                                       entry, home_sid)
         if home is None or not _ow.is_chat_origin(home):
             logger.warning("kanban boomerang-wake: no live home for %s; wake not re-surfaced", entry.get("task_id"))
             failure["error"] = "no live home session"
             # An operator home has no session to come back: settle the part now (t_1637dd3e).
             failure["permanent"] = _operator_home(home_sid)
             return False
+        if batch:
+            from hermes_cli import record_switch
+            if record_switch.mode('owed_wakes') == 'on':
+                # Saved routes can agree even after a card moves. Refuse the entire
+                # batch before admission; the drain retries each member separately.
+                for member in batch[1:]:
+                    target = await asyncio.to_thread(_entry_home, runner.session_store, member, '')
+                    if not target or target.session_key != home.session_key:
+                        failure['error'] = 'batch homes changed'
+                        return False
         if why := await asyncio.to_thread(wake_queue.not_allowed, runner, batch or [entry], home):
             failure["not_allowed"] = why
             return False
@@ -3198,8 +3459,8 @@ async def _home_is_live(runner: Any, entry: dict) -> bool:
     from gateway import kanban_owner_wake as _ow
 
     try:
-        home = await asyncio.to_thread(resolve_home, getattr(runner, "session_store", None),
-                                       entry.get("home_sid") or "", entry.get("route"))
+        home = await asyncio.to_thread(_entry_home, getattr(runner, "session_store", None),
+                                       entry, entry.get("home_sid") or "")
         return home is not None and bool(_ow.is_chat_origin(home))
     except Exception as exc:   # unknown = not provably live: keep the chat line
         logger.debug("kanban boomerang-wake: home check for %s failed: %s", entry.get("task_id"), exc)
@@ -3420,8 +3681,8 @@ async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUS
     parent (t_1637dd3e)."""
     from agent.turn_facade_lease import turn_owner
 
-    home = await asyncio.to_thread(resolve_home, getattr(runner, "session_store", None),
-                                   entry.get("home_sid") or "", entry.get("route"))
+    home = await asyncio.to_thread(_entry_home, getattr(runner, "session_store", None),
+                                   entry, entry.get("home_sid") or "")
     if home is None:
         raise RuntimeError("home session not live here")
     deadline = _time.monotonic() + wait_s
@@ -3875,8 +4136,8 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
 async def run_entry(runner: Any, entry: dict, state: BoomerangWakeState) -> None:
     """Bind the owner's profile for all background resolution and execution."""
     try:
-        home = await asyncio.to_thread(resolve_home, getattr(runner, "session_store", None),
-                                       entry.get("home_sid") or "", entry.get("route"))
+        home = await asyncio.to_thread(_entry_home, getattr(runner, "session_store", None),
+                                       entry, entry.get("home_sid") or "")
         if home is None:
             raise RuntimeError("home session not live here")
         async with runner._async_profile_scope_for_source(home.origin):
@@ -4147,7 +4408,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
 async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: int, kind: str, event_ts: Any,
                    disposition: Any, wake_text: str, home_sid: Optional[str], route: dict, path: str,
                    state: Optional[BoomerangWakeState] = None, key: Optional[str] = None,
-                   queued_at: Optional[float] = None) -> bool:
+                   queued_at: Optional[float] = None, replaces=None, held=None) -> bool:
     """Claim ``(board, task, event)`` and start its child.
 
     True: accepted, the caller withholds the wake and may advance its cursor. False: another
@@ -4161,7 +4422,9 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
     task_id = _field(task, "id")
     redispatch = key is not None
     key = key or claim_key(board, task_id, event_id)
-    if await asyncio.to_thread(state.has_claim, key):
+    if isinstance(state, _RowState) and held:
+        state.held[key] = held
+    if not (redispatch and _row_mode(state)) and await asyncio.to_thread(state.has_claim, key):
         return False
     if (disposition.row == ROW_REVIEW_DEADMAN and not redispatch
             and await asyncio.to_thread(review_episode_answered, state, board, task_id, event_id)):
@@ -4212,6 +4475,8 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
     entry.update(await wake_queue.claim_fields(runner, entry, redispatch, queued_at))
     if redispatch:
         entry["restart_redispatch"] = True
+        if _row_mode(state):
+            entry['_replaces'] = replaces
     if not await asyncio.to_thread(state.claim, key, entry):
         logger.info("kanban boomerang-wake: %s already claimed; %s does nothing", key, path)
         return False
@@ -4236,7 +4501,6 @@ async def dispatch_or_warn(runner: Any, entry_route: dict, **kw: Any) -> bool:
     path's), so the caller withholds its wake. A raised dispatch posts the warning line and
     returns False: the caller surfaces the wake (INV-6)."""
     if getattr(kw.get("disposition"), "row", None) == "blocked_assess":
-        from gateway import kanban_home_route as _hr
         from gateway import kanban_owner_wake as _ow
 
         if kw.get("path") == "notifier" and not _ow.is_chat_origin(
@@ -4244,8 +4508,9 @@ async def dispatch_or_warn(runner: Any, entry_route: dict, **kw: Any) -> bool:
             return False  # a chat home does not own a non-chat subscription
         try:
             home = await asyncio.to_thread(
-                _ow.resolve_owner, getattr(runner, "session_store", None),
-                kw.get("home_sid") or "", _hr.read_session_row)
+                _entry_home, getattr(runner, "session_store", None),
+                dict(board=kw.get('board'), task_id=_field(kw.get('task'), 'id'), owner_only=True),
+                kw.get("home_sid") or "")
             if home is None or not _ow.is_chat_origin(home):
                 return False  # preserve native subscription delivery; no claim owns it
         except Exception:
@@ -4254,6 +4519,9 @@ async def dispatch_or_warn(runner: Any, entry_route: dict, **kw: Any) -> bool:
         await dispatch(runner, route=entry_route, **kw)
         return True   # accepted here, or already claimed by the other path: either way owned
     except Exception as exc:
+        from hermes_cli import record_switch
+        if record_switch.mode('owed_wakes') == 'on':
+            raise  # don't settle the parent generation or surface a second wake on a failed CAS
         tid = _field(kw.get("task"), "id")
         logger.warning("kanban boomerang-wake: dispatch for %s failed: %s", tid, exc)
         await post_line(runner, {"task_id": tid, "route": entry_route},
@@ -4276,7 +4544,8 @@ async def notifier_dispatch(runner: Any, d: dict, sub: dict, board: Optional[str
             continue
         ok = disp is not None and await dispatch_or_warn(
             runner, route, board=board, task=task, event_id=ev.id, kind=ev.kind, event_ts=ev.created_at,
-            disposition=disp, wake_text=wake_text, home_sid=_field(task, "session_id"), path="notifier")
+            disposition=disp, wake_text=wake_text, home_sid=_field(task, "session_id"), path="notifier",
+            held=(d.get('held') or {}).get(ev.id))
         owned[ev.kind] = owned.get(ev.kind, True) and ok
     return {k for k in wake_kinds if not owned.get(k)}
 
@@ -4448,7 +4717,7 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
     loop), late handoff dropped, then re-surface. At most once per entry. Returns the number
     of entries handled this pass."""
     state = state or BoomerangWakeState()
-    if not state.path.exists():
+    if not _row_mode(state) and not state.path.exists():
         return 0
     try:   # the one retry loop for undelivered handbacks (paced: t_827d5940 backoff)
         await wake_queue.drain(runner, state)
@@ -4460,7 +4729,7 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
     await _maybe_prune_claims(state, now)
     handled = 0
     claims = await asyncio.to_thread(state.claims)
-    successors = wake_queue.restart_successors(claims)
+    successors = {} if _row_mode(state) else wake_queue.restart_successors(claims)
     requeued = await wake_queue.back_in_line(runner, state, {k: e for k, e in claims.items() if k not in successors},
                                              run_entry)
     handled += len(requeued)
@@ -4533,18 +4802,20 @@ async def _release_deferred(runner: Any, claims: dict, state: BoomerangWakeState
             logger.info("kanban boomerang-wake: %s deferred deadman page closed: the review first-read child "
                         "answered this episode", tid)
             continue
-        new_key = f"{key}#deferred"
+        new_key = key if _row_mode(state) else f"{key}#deferred"
         try:
             await dispatch(runner, board=board, key=new_key, task={"id": tid, "title": entry.get("title")},
                            event_id=eid, kind=str(entry.get("kind") or ""), event_ts=entry.get("event_ts"),
                            disposition=Disposition(AUTO, entry.get("mode") or "fork", 0, ROW_REVIEW_DEADMAN),
                            wake_text=str(entry.get("wake_text") or ""), home_sid=entry.get("home_sid"),
                            route=entry.get("route") or {}, path=f"{entry.get('path') or 'reconcile'}+deferred",
-                           state=state)
+                           state=state, **({'replaces': entry.get('delegation_id')} if _row_mode(state) else {}))
         except Exception as exc:
             logger.warning("kanban boomerang-wake: %s deferred deadman page dispatch failed: %s", tid, exc)
             await _lost(runner, dict(entry, delegation_id=mint_delegation_id()),
                         "deferred deadman page, dispatch failed", state)
+            continue
+        if _row_mode(state):
             continue
         await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome="redispatched_after_wait",
                                 redispatched_as=new_key, finished_at=_time.time())
@@ -4628,7 +4899,13 @@ def _restart_refusal(entry: dict, state: BoomerangWakeState, now: float) -> Opti
 
     if entry.get("state") == STATE_CANCELLED or wake_queue.over_budget(entry, now, MAX_MINUTES, unclaimed=0.0):
         return "budget expired"
-    if state.restart_spent(entry["task_id"]) >= MAX_AUTO_RETRIES:
+    if _row_mode(state):
+        live = state.get_claim(entry['key'])
+        if not live or live.get('delegation_id') != entry.get('delegation_id'):
+            return 'superseded'
+        if live.get('restart_count', 0) >= MAX_AUTO_RETRIES:
+            return 'retry spent'
+    elif state.restart_spent(entry["task_id"]) >= MAX_AUTO_RETRIES:
         return "retry spent"
     if not entry.get("status") or card_snapshot(entry.get("board"), entry["task_id"])["status"] != entry["status"]:
         return "card moved"
@@ -4644,11 +4921,16 @@ async def _restart_redispatch_or_lost(runner: Any, entry: dict, state: Boomerang
         why = await asyncio.to_thread(_restart_refusal, entry, state, now)
     except Exception as exc:
         why = f"card unread ({type(exc).__name__})"
+    if why == 'superseded':
+        return
     if why:
         await _lost(runner, entry, f"gateway restart, {why}", state)
         return
-    spent = await asyncio.to_thread(state.bump_restart_retry, entry["task_id"])
-    new_key = f"{entry['key']}#restart{spent}"
+    if _row_mode(state):
+        new_key = entry['key']
+    else:
+        spent = await asyncio.to_thread(state.bump_restart_retry, entry["task_id"])
+        new_key = f"{entry['key']}#restart{spent}"
     try:
         await dispatch(runner, board=entry.get("board"), key=new_key,
                        task={"id": entry["task_id"], "title": entry.get("title")},
@@ -4656,7 +4938,9 @@ async def _restart_redispatch_or_lost(runner: Any, entry: dict, state: Boomerang
                        disposition=Disposition(AUTO, entry.get("mode") or "fork", 0, str(entry.get("row") or "")),
                        wake_text=str(entry.get("wake_text") or ""), home_sid=entry.get("home_sid"),
                        route=entry.get("route") or {}, path=f"{entry.get('path') or 'reconcile'}+restart",
-                       state=state, queued_at=entry.get("queued_at"))
+                       state=state, queued_at=entry.get("queued_at"), replaces=entry.get('delegation_id'))
+        if _row_mode(state):
+            return
     except Exception as exc:
         logger.warning("kanban boomerang-wake: %s redispatch after restart failed: %s", entry["task_id"], exc)
         await _lost(runner, entry, "gateway restart, redispatch failed", state)
