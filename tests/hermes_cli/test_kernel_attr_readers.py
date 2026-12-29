@@ -51,7 +51,19 @@ def test_factory_reads_attributes_before_insert(board, monkeypatch):
         kb.check_factory_first("implement", "")
     for line in ("kind: fix-round", "factory-fallback: " + "x" * kb.FACTORY_FALLBACK_MIN_CHARS):
         monkeypatch.setattr(attrs, "attrs_from_body", lambda body: parse("Repo: org/project\n" + line))
-        kb.check_factory_first("implement", "Repo: org/project")
+        kb.check_factory_first("implement", "Repo: org/project\n" + line)
+
+
+@pytest.mark.parametrize("declaration", ["kind: host,", "kind: host, unknown", "kind: host\nkind: code"])
+def test_factory_preserves_whole_kind_lines(board, monkeypatch, declaration):
+    monkeypatch.setattr(kb, "factory_intake", lambda: "open")
+    monkeypatch.setattr(kb, "_factory_first_cfg", lambda: (True, {"org/project"}))
+    body = "Repo: org/project\n" + declaration
+    if declaration == "kind: host\nkind: code":
+        kb.check_factory_first("implement", body)
+    else:
+        with pytest.raises(kb.FactoryFirstError):
+            kb.check_factory_first("implement", body)
 
 
 def test_release_survives_pruning(board):

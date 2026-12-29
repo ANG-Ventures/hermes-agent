@@ -6166,8 +6166,11 @@ def check_factory_first(title: Optional[str], body: Optional[str], creator_task_
     rows = _read_attrs_for_kernel(mode, lambda: _attrs.attrs_from_body(body))
     if rows is not None:
         repos = {a.value for a in rows if a.name == "repo"}
-        kinds = {a.value.replace("_", "-") for a in rows if a.name == "work_kind"}
-        if (kinds and kinds <= set(FACTORY_KIND_VALUES)) or any(a.name == "factory_fallback" for a in rows):
+        # work_kind rows flatten lines and omit invalid tokens. Require one
+        # complete exempt declaration, not a subset assembled across lines.
+        exempt_kind = any(a.name == "work_kind" and a.value.replace("_", "-") in FACTORY_KIND_VALUES
+                          for a in rows) and _FACTORY_NONCODE_KIND_RE.search(body or "")
+        if exempt_kind or any(a.name == "factory_fallback" for a in rows):
             repos = set()
     if mode != "on":
         legacy = body_repos(body)
