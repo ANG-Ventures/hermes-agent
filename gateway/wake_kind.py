@@ -128,8 +128,15 @@ def control_wake_identity(params: dict, text: str) -> tuple:
         # t_fae510f4: the review deadman names its card in fixed words ("card t_x" / "Card t_x");
         # read from that one producer's own grammar so its page shares the card's one queue slot.
         card = single_card(_DEADMAN_CARD_RE.findall(text or "")) or ""
-    return kind, wake_meta(sub=params.get(WAKE_SUB_KEY), name=name,
-                           card_id=card if _CARD_ID_RE.match(card) else None)
+    detail = wake_meta(sub=params.get(WAKE_SUB_KEY), name=name,
+                       card_id=card if _CARD_ID_RE.match(card) else None)
+    ids = params.get("obligation_ids")
+    if detail.get(CARD_ID_KEY) and isinstance(ids, list) and ids and all(
+            isinstance(i, str) and re.fullmatch(r"ob_[0-9a-f]+", i) for i in ids):
+        from hermes_cli import record_switch
+        if record_switch.mode("owed_wakes") == "on":
+            detail["obligation_ids"] = ids
+    return kind, detail
 
 
 def wake_display_metadata(event: Any) -> dict:
