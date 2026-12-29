@@ -46,6 +46,19 @@ def test_kanban_worker_count_is_never_read_as_capacity():
     assert kwp.parse_roles(other) == {"a": ({"review-worker": 5}, "active")}
 
 
+def test_enabled_pool_host_with_an_empty_role_map_is_still_reported(tmp_path):
+    """``roles: {}`` parses (the host serves no role); a sidecar that still enables the host is the real drift."""
+    row = {"enabled": True, "absence": "required"}
+    (tmp_path / kwp.ROLES_FILE).write_text(json.dumps(
+        {"schema": 1, "hosts": {"a": {"roles": {}, "state": "active"}}}), encoding="utf-8")
+    (tmp_path / kwp.SIDECAR_FILE).write_text(json.dumps(
+        {"schema": 1, "ssh_user": "ace", "ssh_identity": "/k/worker", "priority": ["a"], "profiles": ["alpha"],
+         "hosts": {"a": row}}), encoding="utf-8")
+    cfg = kwp.read_pool(tmp_path)
+    assert cfg.pool_hosts == () and cfg.refused is None
+    assert [w for w in cfg.warnings if "a is enabled but has no kanban-worker role" in w]
+
+
 def test_count_free_review_worker_row_does_not_refuse_the_pool(tmp_path):
     """hermes-home #9338 wrote ``"review-worker": {}`` on every Prism member; the
     parser refused the whole pool (``refused:roles``), so nothing spilled (t_e85e77b7)."""
