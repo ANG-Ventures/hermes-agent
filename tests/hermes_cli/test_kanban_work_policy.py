@@ -62,6 +62,47 @@ def test_legacy_archive_canonical_restore(home):
         assert kb.get_task(conn, "t_legacy").card_kind == "delegation_unit"
 
 
+@pytest.mark.parametrize("source,target", [(BOARD, "moved"), (OTHER, BOARD)])
+def test_legacy_archive_uses_source_identity(home, source, target):
+    with kb.connect_closing(board=source) as conn:
+        conn.execute("DROP TRIGGER IF EXISTS trg_tasks_unit_insert")
+        legacy_insert(conn, "t_old")
+    archive = str(home / "old.tar.gz")
+    kanban_transfer.export_board(source, archive)
+    if target == BOARD:
+        kb.board_dir(BOARD).rename(kb.board_dir("saved"))
+        kb._INITIALIZED_PATHS.clear()
+    kanban_transfer.import_board(archive, slug=target)
+    with kb.connect_closing(board=target) as conn:
+        assert kb.get_task(conn, "t_old").card_kind == ("delegation_unit" if source == BOARD else "card")
+
+
+@pytest.mark.parametrize("move", ["import", "legacy_rename"])
+def test_explicit_launch_after_move(home, all_assignees_spawnable, move):
+    if move == "import":
+        archive = str(home / "units.tar.gz")
+        kanban_transfer.export_board(BOARD, archive)
+        kanban_transfer.import_board(archive, slug="moved")
+        kb.board_dir(BOARD).rename(kb.board_dir("saved"))
+    else:
+        with kb.connect_closing(board=BOARD) as conn:
+            conn.execute("DROP TRIGGER trg_tasks_unit_insert")
+            legacy_insert(conn, "t_before")
+        kb.board_dir(BOARD).rename(kb.board_dir("moved"))
+    kb.board_aliases_path().write_text('{"delegations":"moved"}')
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db(board=BOARD)
+    with kb.connect_closing(board=BOARD) as conn:
+        if move == "legacy_rename":
+            legacy_insert(conn, "t_after")
+            for tid in ("t_before", "t_after"):
+                assert kb.get_task(conn, tid).card_kind == "delegation_unit"
+        unit = kb.create_task(conn, title="unit", board=BOARD, assignee="worker")
+        assert dispatch.spawn_now(conn, unit, board=BOARD, spawn_fn=lambda *a, **kw: os.getpid()) == os.getpid()
+        plain = kb.create_task(conn, title="docs", board="moved", assignee="worker")
+        assert kb.get_task(conn, plain).card_kind == "card"
+
+
 def test_old_writer_and_transfer(home):
     with kb.connect_closing(board=BOARD) as conn:
         legacy_insert(conn, "t_legacy")

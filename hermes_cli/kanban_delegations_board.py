@@ -43,13 +43,10 @@ def conn_is_delegations(conn: sqlite3.Connection) -> bool:
 
 
 def creation_kind(conn, board):
-    """Only follow a retired slug for an explicit unit request on a migrated file."""
+    """An explicit delegation request must resolve to the connected file, even after import."""
     from hermes_cli import kanban_db as kb
 
-    if conn_is_delegations(conn):
-        return "delegation_unit"
-    if (is_delegations_board(board) and kb._conn_is_board(conn, DELEGATIONS_BOARD)
-            and conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='trg_tasks_unit_insert'").fetchone()):
+    if conn_is_delegations(conn) or (is_delegations_board(board) and kb._conn_is_board(conn, DELEGATIONS_BOARD)):
         return "delegation_unit"
     return "card"
 
@@ -77,15 +74,14 @@ def work_policy(task) -> WorkPolicy:
 
 
 def stored_policy(conn: sqlite3.Connection, task_id: str) -> WorkPolicy:
-    return work_policy(conn.execute("SELECT card_kind FROM tasks WHERE id=?", (task_id,)).fetchone())
+    from hermes_cli import kanban_db as kb
+
+    return work_policy(kb.get_task(conn, task_id))
 
 
-def running_capacity(conn, gone):
-    from hermes_cli.kanban_terminal_pending import NOT_EXTENDED_LEASE_SQL
-
+def running_capacity(rows, gone):
     total, units = 0, set()
-    for row in conn.execute(f"SELECT id, card_kind, {NOT_EXTENDED_LEASE_SQL} AS active "
-                            "FROM tasks WHERE status = 'running'"):
+    for row in rows:
         if not work_policy(row).counts_capacity:
             units.add(row["id"])
         elif row["active"] and row["id"] not in gone:

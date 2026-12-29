@@ -23073,7 +23073,7 @@ def count_running_by_placement(boards) -> dict[str, tuple[int, dict[str, int]]]:
             conn.execute("BEGIN")
             try:
                 gone = lapsed_dead_claims(conn) if meta in refused else frozenset()
-                total, units = _kdb.running_capacity(conn, gone)
+                total, units = _running_capacity(conn, gone)
                 if units and not total:
                     continue  # preserve the sparse placement map for unit-only boards
                 remote = _kwp.running_by_host(conn, skip=gone | units)
@@ -23165,13 +23165,13 @@ def count_running_tasks_host() -> Optional[int]:
 
 
 def _count_running_strict(conn: sqlite3.Connection) -> int:
-    """``count_running_tasks`` that RAISES on a broken board (no fail-open)."""
-    from hermes_cli.kanban_terminal_pending import NOT_EXTENDED_LEASE_SQL
+    return _running_capacity(conn, frozenset())[0]
 
-    return int(conn.execute(
-        f"SELECT COUNT(*) FROM tasks WHERE status = 'running' AND {NOT_EXTENDED_LEASE_SQL} "
-        "AND card_kind IS NOT 'delegation_unit'"
-    ).fetchone()[0])
+
+def _running_capacity(conn, gone):
+    from hermes_cli.kanban_terminal_pending import NOT_EXTENDED_LEASE_SQL
+    rows = conn.execute(f"SELECT id, card_kind, {NOT_EXTENDED_LEASE_SQL} AS active FROM tasks WHERE status='running'")
+    return _kdb.running_capacity(rows, gone)
 
 
 
@@ -23206,7 +23206,7 @@ def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
                     continue
                 other = connect(board=slug, readonly=meta in refused)  # a count never initializes a lost DB
             try:
-                total += (_kdb.running_capacity(other, lapsed_dead_claims(other))[0] if meta in refused
+                total += (_running_capacity(other, lapsed_dead_claims(other))[0] if meta in refused
                           else _count_running_strict(other))
                 readable += 1
             finally:
