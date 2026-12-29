@@ -4,13 +4,22 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from gateway.platforms._shared import request_never_left
+from gateway.platforms._shared import request_never_left, thread_archived
 from gateway.platforms.base import SendResult
 
 logger = logging.getLogger(__name__)
 
 # discord.py's request timeout has no text. ``_is_timeout_error`` and the stream consumer look for these words.
 _TIMED_OUT = "Discord request timed out"
+
+# 50083: an edit (or a send) in an archived thread. 160005: a send in a locked one, which a message cannot reopen.
+_ARCHIVED_CODES = (50083, 160005)
+_RECEIPTS_KEPT = 256
+
+
+def _is_archived_thread_error(exc: BaseException) -> bool:
+    text = str(exc)
+    return getattr(exc, "code", None) in _ARCHIVED_CODES or any(f"error code: {code}" in text for code in _ARCHIVED_CODES)
 
 
 class DiscordSplitSendMixin:
@@ -27,6 +36,45 @@ class DiscordSplitSendMixin:
     _is_reply_reference_rejected: Any
     _mark_channel_dead: Any
     _record_response_async: Any
+    _get_parent_channel_id: Any
+    _is_forum_parent: Any
+
+    def _failed_edit(self, exc: Exception, message_id: str) -> SendResult:
+        """An archived thread refuses every edit until someone posts in it: expected, so one line and no traceback."""
+        if _is_archived_thread_error(exc):
+            logger.info("[%s] Discord message %s not edited: its thread is archived", self.name, message_id)
+            return SendResult(success=False, error=str(exc), raw_response={"thread_archived": True})
+        logger.error("[%s] Failed to edit Discord message %s: %s", self.name, message_id, exc, exc_info=exc)
+        return SendResult(success=False, error=str(exc))
+
+    def _send_retry_is_final(self, result: SendResult) -> bool:
+        """The same thread refuses a plain-text copy too."""
+        return thread_archived(result)
+
+    async def _archived_thread_receipt(self, channel: Any, target: str, content: str,
+                                       metadata: Optional[dict[str, Any]]) -> None:
+        """A final reply its archived thread refused: say so once in the parent channel, without the reply's text
+        (the thread may be private). Status lines get no receipt, and a forum parent takes no plain message."""
+        sent = self.__dict__.setdefault("_archived_receipts", {})
+        key = (target, hash(content))
+        parent_id = self._get_parent_channel_id(channel) or (metadata or {}).get("parent_chat_id")
+        if not (metadata or {}).get("notify") or not parent_id or key in sent:
+            return
+        try:
+            parent = await self._resolve_channel(parent_id)
+            if parent is None or self._is_forum_parent(parent):
+                logger.warning("[%s] No receipt for the reply refused by archived thread %s: parent %s takes no message",
+                               self.name, target, parent_id)
+                return
+            await parent.send(content=f"📪 A reply finished in <#{target}>, but that thread is archived and refused it. "
+                                      "Reopen the thread and ask there for the reply again.")
+        except Exception:  # health: allow BLE001 -- the reply's own failure is already typed and recorded
+            logger.warning("[%s] Receipt for archived thread %s was not posted in %s", self.name, target, parent_id,
+                           exc_info=True)
+            return
+        while len(sent) >= _RECEIPTS_KEPT:
+            sent.pop(next(iter(sent)))
+        sent[key] = True
 
     async def _send_chunks(self, channel: Any, target: str, chunks: list[str], delivered: list[str], *,
                            reply_to: Optional[str], metadata: Optional[dict[str, Any]], content: str) -> SendResult:
@@ -51,6 +99,9 @@ class DiscordSplitSendMixin:
                 failure = await self._failed_send(e, target)
                 self._name_owed_chunks(failure, chunks[len(delivered) - prior:], delivered,
                                        unknown=isinstance(e, TimeoutError) and not request_never_left(e))
+                if _is_archived_thread_error(e):
+                    failure.raw_response = {**(failure.raw_response or {}), "thread_archived": True}
+                    await self._archived_thread_receipt(channel, target, content, metadata)
                 break
             delivered.append(str(msg.id))
         self._note_sent(target, delivered, prior, content, metadata)

@@ -33,6 +33,13 @@ logger = logging.getLogger(__name__)
 WEBHOOK_REPLAY_WINDOW_SECONDS = 300
 
 
+def thread_archived(result: Any) -> bool:
+    """True when the platform refused a send or edit because the thread is archived (``raw_response["thread_archived"]``).
+    A new message reopens such a thread, so status lines stop there instead of being posted again."""
+    raw = getattr(result, "raw_response", None)
+    return isinstance(raw, dict) and raw.get("thread_archived") is True
+
+
 def bearer_token(authorization: str) -> str:
     """Token of an ``Authorization: Bearer <token>`` field; ``""`` for any other scheme or none."""
     return authorization[7:].strip() if authorization.startswith("Bearer ") else ""
