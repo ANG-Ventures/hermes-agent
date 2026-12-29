@@ -68,10 +68,10 @@ def _schedule_recovery_sweep(adapter) -> None:
             adapter._send_path_recovery_rerun = False
             if adapter.send_path_degraded or not getattr(adapter, "_running", False):
                 return
-            delivered = await redeliver(adapter.platform, profile=getattr(adapter, "_owner_profile", None))
-            if delivered:
-                logger.info("[%s] Redelivered %d final(s) refused while the send path was degraded",
-                            adapter.name, delivered)
+            queued = await redeliver(adapter.platform, profile=getattr(adapter, "_owner_profile", None))
+            if queued:
+                logger.info("[%s] Resending %d final(s) refused while the send path was degraded",
+                            adapter.name, queued)
             if not adapter._send_path_recovery_rerun:
                 return
 
