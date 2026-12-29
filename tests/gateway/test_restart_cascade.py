@@ -1102,6 +1102,9 @@ def test_startup_restore_drain_timeout_bridged_and_read(monkeypatch):
         _startup_restore_drain_timeout_secs as _drain,
         _STARTUP_RESTORE_DRAIN_TIMEOUT_SECS_DEFAULT as _DEFAULT,
     )
+    # Set before it is unset: with nothing recorded first, the undo of the setenv below would put the
+    # bridge's "0" (wait for ever) back into the environment of every later test in this process.
+    monkeypatch.setenv("HERMES_STARTUP_RESTORE_DRAIN_TIMEOUT", "unset")
     monkeypatch.delenv("HERMES_STARTUP_RESTORE_DRAIN_TIMEOUT", raising=False)
     # default when unset
     assert _drain() == float(_DEFAULT)

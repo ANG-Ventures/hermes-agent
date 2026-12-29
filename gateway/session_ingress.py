@@ -133,12 +133,17 @@ async def admit_message(authority, event):
             del adopters[receipt.admission_id]
 
 
-def owe_reply(authority, event):
+async def reply_sent(authority, event):
     """The task waiting on *event* now sends its reply: until it is out no drain claims a turn of that chat
-    (``previous_reply_out``). Kept per chat, not per session: /new and a reopened restart start another drain."""
+    (``previous_reply_out``), and the settlement that calls this waits. Kept per chat, not per session: /new and a
+    reopened restart start another drain."""
     released = event._gateway_marker_released = asyncio.Event()  # set by the adapter's ``_release_turn_marker``
     _owe(authority, *event._reply_sender, event.source, released)
-    return released
+    while not released.is_set():
+        with suppress(TimeoutError):
+            await asyncio.wait_for(released.wait(), 1.0)
+        if reply_waits_over(authority):
+            return
 
 
 def _owe(authority, route, sender, source, released):
@@ -188,6 +193,13 @@ def waits_out_external_drain(authority, ref, row):
     return (is_viewer_input(row) and payload.get('finite') is not True
             and authority.sessions[ref.session_id].source.platform != Platform.API_SERVER
             and managed_policy(authority, ref) is None)
+
+
+def require_no_external_drain(authority, ref, first):
+    """The claim's gate: the head stays queued during an external drain (``resume_paused_drains`` wakes it)."""
+    if (first is not None and getattr(authority.runner, '_external_drain_active', False)
+            and waits_out_external_drain(authority, ref, first)):
+        raise AuthorityRefusal('runtime_draining')
 
 
 def resume_paused_drains(runner):

@@ -1606,10 +1606,8 @@ class SessionAuthority:
             if first is not None and live.source.platform == Platform.LOCAL:
                 from gateway.session_local_recovery import restore_local_session
                 restore_local_session(self, ref.session_id)
-            if first is not None and getattr(self.runner, '_external_drain_active', False):
-                from gateway.session_ingress import waits_out_external_drain
-                if waits_out_external_drain(self, ref, first):
-                    raise AuthorityRefusal('runtime_draining')  # stays queued: resume_paused_drains wakes it
+            from gateway.session_ingress import require_no_external_drain
+            require_no_external_drain(self, ref, first)
             from gateway.session_queue_batch import claim_ready, compile_claim, ready_batch
             batch = await ready_batch(self, ref, live, pending)
             prepared = compile_claim(first, batch)
@@ -1938,7 +1936,7 @@ class SessionAuthority:
         """Hand the settled reply to its waiter, whose adapter adopted the turn's one-slot crash marker, and wait
         until that reply is out: a follower claimed sooner would replace the marker (a kill then loses the reply)
         or be answered first. Runs in the tracked settlement: a restart counts the send as work, in its budget."""
-        from gateway.session_ingress import owe_reply, reply_waits_over
+        from gateway.session_ingress import reply_sent
         adopter = getattr(self, 'marker_adopters', {}).get(admission_id)
         waiter = self.waiters.pop(admission_id, None)
         if waiter is None or waiter.done():
@@ -1946,12 +1944,7 @@ class SessionAuthority:
         waiter.set_result(response)
         # An input merged into another's turn has neither: nothing is sent for it.
         if adopter is not None and (response or getattr(adopter, '_gateway_active_turn_token', None)):
-            released = owe_reply(self, adopter)
-            while not released.is_set():
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(released.wait(), 1.0)
-                if reply_waits_over(self):
-                    return
+            await reply_sent(self, adopter)
 
 
 async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, register=True):
