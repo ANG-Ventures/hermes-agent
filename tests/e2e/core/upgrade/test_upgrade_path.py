@@ -205,10 +205,28 @@ LONG_VALUE = (
     "is deliberately longer than any YAML emitter's default fold width so a re-fold would "
     "change the stored string."
 )
+# The user's enabled MCP server: a stdio server that answers the handshake and offers no tools. A command that
+# exits at once instead costs every gateway boot 6-7 s of connection retries per profile, in every leg.
+MCP_SERVER = r'''
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("id") is None:
+        continue
+    reply = {"jsonrpc": "2.0", "id": msg["id"]}
+    if msg["method"] == "initialize":
+        reply["result"] = {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                           "serverInfo": {"name": "kept-on", "version": "1"}}
+    elif msg["method"] in ("tools/list", "ping"):
+        reply["result"] = {"tools": []} if msg["method"] == "tools/list" else {}
+    else:
+        reply["error"] = {"code": -32601, "message": "Method not found"}
+    print(json.dumps(reply), flush=True)
+'''
 QUICK_CMD = "echo 'deploy: step one' && echo \"step two # still a string\" && printf '%s' ok"
 
 
-def user_config(base_url: str, version: int) -> str:
+def user_config(base_url: str, version: int, mcp_server: Path) -> str:
     return (
         "# Hand-edited by the user. Every comment and value below must survive `hermes update`.\n"
         "model:\n"
@@ -231,8 +249,8 @@ def user_config(base_url: str, version: int) -> str:
         "    command: /bin/true\n"
         "    disabled: true\n"
         "  kept-on:\n"
-        "    command: /bin/echo\n"
-        "    args: [\"hello\"]\n"
+        f"    command: {json.dumps(sys.executable)}\n"
+        f"    args: [{json.dumps(str(mcp_server))}]\n"
         "    enabled: true\n"
         f"_config_version: {version}\n"
     )
@@ -563,7 +581,9 @@ def template_home(tmp_path_factory, provider) -> Path:
     """HERMES_HOME populated by the N-1 CLI itself (sessions, profile, cron, config)."""
     seed = make_leg(tmp_path_factory.mktemp("seed"), None)
     version = _base_config_version(seed)
-    cfg = user_config(provider.base_url, version)
+    mcp_server = seed.root / "kept_on_mcp.py"  # read by every leg, written by none
+    mcp_server.write_text(MCP_SERVER, encoding="utf-8")
+    cfg = user_config(provider.base_url, version, mcp_server)
     (seed.hermes_home / "config.yaml").write_text(cfg, encoding="utf-8")
     (seed.hermes_home / ".env").write_text("OPENAI_API_KEY=sk-fake-e2e\n", encoding="utf-8")
     for prompt in ("first session before the upgrade", "second session before the upgrade"):
