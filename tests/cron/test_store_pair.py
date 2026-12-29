@@ -1345,6 +1345,118 @@ def test_remove_refuses_locked_database(home, journal):
     assert not db.exists() and not jobs.exists()
 
 
+def _damage(db, how):
+    """Break the file: ``pages`` (or a slice of it) keeps the schema readable, ``cut`` and ``garbage`` do not."""
+    from cron import runtime_state as rs
+
+    rs.release_anchor(db.parent)
+    con = sqlite3.connect(db)
+    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    con.close()
+    data = bytearray(db.read_bytes())
+    if how == "cut":
+        del data[len(data) // 2:]
+    elif how == "garbage":
+        data = b"not a database " * 999
+    else:
+        bad = slice(4096, len(data)) if how == "pages" else how
+        data[bad] = b"\xff" * (bad.stop - bad.start)
+    db.write_bytes(data)
+
+
+@pytest.mark.parametrize("how", ["pages", "cut", "garbage"])
+@pytest.mark.parametrize("leg", ["snapshot", "snapshot_no_db", "snapshot_db_failed", "import"])
+def test_restore_and_import_repair_a_damaged_database(home, tmp_path, monkeypatch, leg, how):
+    """#1971 F1: the restore read the live database first, so a damaged one stopped it and every file after it."""
+    import hermes_cli.gateway as gw
+    from cron import jobs as cj
+    from hermes_cli import backup
+
+    monkeypatch.setattr("hermes_cli.gateway_setup_service.ensure_gateway_service", lambda **kw: True)
+    monkeypatch.setattr(gw, "_is_service_running", lambda: True)
+    (home / "config.yaml").write_text("model: {}\n")
+    jid = _job(cj, "saved", 3)
+    cj.maybe_flush_runtime_mirror(force=True)
+    if leg == "import":
+        backup.run_backup(Namespace(output=str(tmp_path / "b.zip")))
+    else:
+        snap = backup.create_quick_snapshot(hermes_home=home)
+        if leg != "snapshot":
+            sdir = backup._quick_snapshot_root(home) / snap
+            (sdir / "cron/runtime_state.db").unlink()
+            meta = json.loads((sdir / "manifest.json").read_text())
+            meta["files"].pop("cron/runtime_state.db")
+            if leg == "snapshot_db_failed":
+                meta["failed_dbs"] = ["cron/runtime_state.db"]
+            (sdir / "manifest.json").write_text(json.dumps(meta))
+    cj.mark_job_run(jid, True)
+    (home / "config.yaml").write_text("model: {changed: 1}\n")
+    _damage(home / "cron/runtime_state.db", how)
+
+    if leg == "import":
+        assert not backup.run_import(Namespace(zipfile=str(tmp_path / "b.zip"), force=True))
+    else:
+        assert backup.restore_quick_snapshot(snap, hermes_home=home)
+    assert (home / "config.yaml").read_text() == "model: {}\n"
+    assert [(j["name"], j["repeat"]["completed"]) for j in cj.load_jobs()] == [("saved", 3)]
+    cj.mark_job_run(jid, True)
+    assert cj.get_job(jid)["repeat"]["completed"] == 4
+
+
+@pytest.mark.parametrize("with_db", [True, False])
+def test_a_repairing_restore_keeps_the_removals_it_can_read(home, tmp_path, monkeypatch, with_db):
+    from cron import jobs as cj
+    from cron import store_pair
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
+    gone, stays = _job(cj, "gone", 1), _job(cj, "stays", 1)
+    cj.maybe_flush_runtime_mirror(force=True)
+    store_pair.capture(home, tmp_path / "snap")
+    if not with_db:
+        # The records-only jobs are in the database; a json-only source needs them in the file.
+        (tmp_path / "snap/jobs.json").write_text(json.dumps({"jobs": cj.load_jobs()}))
+        (tmp_path / "snap/runtime_state.db").unlink()
+    cj.remove_job(gone)
+    db = home / "cron/runtime_state.db"
+    con = sqlite3.connect(db)
+    page, size = (con.execute(q).fetchone()[0] for q in (
+        "SELECT rootpage FROM sqlite_master WHERE name='job_runtime'", "PRAGMA page_size"))
+    con.close()
+    _damage(db, slice((page - 1) * size, page * size))
+    store_pair.restore(tmp_path / "snap", home)
+    assert {j["id"] for j in cj.load_jobs()} == {stays}
+
+
+@pytest.mark.parametrize("how", ["pages", "cut", "garbage"])
+def test_a_refused_restore_leaves_a_damaged_database_as_it_was(home, tmp_path, how):
+    from cron import jobs as cj
+    from cron import store_pair
+
+    _job(cj, "a", 1)
+    store_pair.capture(home, tmp_path / "snap")
+    _damage(tmp_path / "snap/runtime_state.db", "pages")
+    _damage(home / "cron/runtime_state.db", how)
+    before = (home / "cron/runtime_state.db").read_bytes()
+    with pytest.raises(store_pair.PairRefused):
+        store_pair.restore(tmp_path / "snap", home)
+    assert (home / "cron/runtime_state.db").read_bytes() == before
+
+
+@pytest.mark.parametrize("how", ["pages", "cut", "garbage"])
+def test_remove_takes_a_damaged_database(home, how):
+    """#1971 F2: only "not a database" was let through; a malformed image was refused every time."""
+    from cron import jobs as cj
+    from cron import store_pair
+
+    _job(cj, "old", 1)
+    _damage(home / "cron/runtime_state.db", how)
+    store_pair.remove(home)
+    assert not (home / "cron/runtime_state.db").exists() and not (home / "cron/jobs.json").exists()
+    _job(cj, "new", 0)
+    assert [j["name"] for j in cj.load_jobs()] == ["new"]
+
+
 def test_restore_without_db_ignores_old_mirror(home, tmp_path, monkeypatch):
     from cron import jobs as cj, runtime_state as rs, store_pair
 
