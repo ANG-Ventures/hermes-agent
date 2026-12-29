@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from typing import Any, Callable, List, Optional, Tuple
 
 from agent import execution
@@ -72,55 +72,21 @@ def _rollup_turn_usage(turn_calls: list[dict]) -> dict:
     }
 
 
-def turn_reasoning_effort(agent, turn_calls=None) -> str | None:
+def turn_reasoning_effort(agent, turn_calls=None, route=None) -> str | None:
     """Resolved reasoning-effort label the turn ran at, for the turn ledger.
 
     None when the turn made no API call: no effort ran, so none is recorded
     (a turn that failed before its first request must not show ``xhigh``).
 
-    Otherwise the same value the runtime footer prints: ``reasoning_label``
-    over the LIVE ``agent.reasoning_config`` (session ``/reasoning`` override,
-    per-model override and fallback-entry effort already folded in), never the
-    config default re-read from disk. ``none`` when reasoning is disabled.
-
-    Two cases do not trust that config:
-
-    - reasoning recovery rewrote the request for the session
-      (``_reasoning_disable_rejected``: the route refused the OFF and the floor
-      effort was sent; ``_reasoning_effort_rejected``: the route refused the
-      level and the fields were omitted). The requested config is then not
-      what ran: record what went on the wire (``_wire_reasoning_config``) --
-      the floor, or None (unknown) when the effort was omitted and the route
-      applied its own default.
-    - the agent carries no config at all (unset ``agent.reasoning_effort``):
-      the provider default ``unset_reasoning_default`` resolves is the truth,
-      re-derived here rather than read from ``_wire_reasoning_config``: the
-      one-shot ``_ephemeral_reasoning_off`` continuation rewrites the last
-      request's wire config to a disable for a single follow-up call, which
-      is not the effort the turn ran at.
+    Otherwise the effort in ``route``, the dispatch snapshot the turn is
+    recorded under (``turn_route``); the live one when no call was accepted.
     """
-    from hermes_constants import reasoning_label
-
     if not turn_calls:
         return None
-    recovered = bool(
-        getattr(agent, "_reasoning_disable_rejected", False)
-        or getattr(agent, "_reasoning_effort_rejected", False)
-    )
-    if recovered:
-        return reasoning_label(getattr(agent, "_wire_reasoning_config", None)) or None
-    cfg = getattr(agent, "reasoning_config", None)
-    if cfg is None:
-        from agent.reasoning_params import unset_reasoning_default
-        cfg = unset_reasoning_default(agent)
-    label = reasoning_label(cfg) or None
-    if (isinstance(cfg, dict) and cfg.get("enabled") is False
-            and getattr(agent, "api_mode", None) == "anthropic_messages"):
-        # Opus/Sonnet 5.6 refuse a disable; the adapter sends off as adaptive at
-        # ``low``. Record that, the saved preference stays ``none`` (t_87a1d18a).
-        from agent.anthropic_adapter import off_reasoning_wire_effort
-        label = off_reasoning_wire_effort(str(getattr(agent, "model", "") or "")) or label
-    return label
+    if route and "reasoning_effort" in route:
+        return route["reasoning_effort"] or None
+    from agent.dispatch_route import live_reasoning_effort
+    return live_reasoning_effort(agent)
 
 
 def _assistant_row_missing_visible_text(msg: dict) -> bool:
@@ -1332,7 +1298,7 @@ def emit_session_end(
                     parent_chat_name=getattr(agent, "_blackbox_parent_chat_name", None),
                     is_subagent=bool(getattr(agent, "_blackbox_is_subagent", False)),
                     depth=getattr(agent, "_blackbox_depth", None),
-                    reasoning_effort=turn_reasoning_effort(agent, _turn_calls),
+                    reasoning_effort=turn_reasoning_effort(agent, _turn_calls, _route),
                 )
                 agent._turn_abandoned_ack = (turn_id, any(a is True for a in _acks or ()))
                 return True
@@ -1368,7 +1334,7 @@ def emit_session_end(
                 # Resolved effort label (session override folded in), the
                 # value the runtime footer prints; the ledger keeps it per
                 # turn so /context and /usage can show it (t_09a1e42a).
-                reasoning_effort=turn_reasoning_effort(agent, _turn_calls),
+                reasoning_effort=turn_reasoning_effort(agent, _turn_calls, _route),
                 **(failure_fields or {}),
             )
             # A callback returns True once the turn's row is written, as above. A hook that only returned may
@@ -1411,6 +1377,52 @@ def published_turn_calls(agent, turn_id):
     if isinstance(published, tuple) and len(published) == 2 and published[0] == turn_id and isinstance(published[1], list):
         return published[1]
     return []
+
+
+@contextmanager
+def open_turn(agent):
+    """The ``on_session_end`` fields naming the turn a host's exit cuts short: ``{}`` when the agent never
+    started one, None when its last turn already fired its own hook (or is firing it right now).
+
+    ``_current_turn_id`` is never cleared, so only the emitted marker tells an open turn from a finished
+    one: named by an exit, a finished turn's real row would be overwritten as interrupted (Prism P1 x2,
+    #1504). Fire the hook inside the block: it holds the turn's emit lock, so the turn's own row can only
+    land after this one, and replaces it. ``provisional`` says so to the consumer, which must keep what the
+    turn's own end still needs. The wait is short because a signal handler cannot afford more.
+    """
+    from agent.dispatch_route import recorded_provider, turn_route
+
+    lock = _session_end_lock(agent)
+    if not lock.acquire(timeout=2.0):
+        yield None
+        return
+    try:
+        # Read under the lock: the turn it named before the wait may have ended, and a newer one too.
+        turn_id = getattr(agent, "_current_turn_id", None)
+        if not turn_id or not isinstance(turn_id, str):
+            yield {}
+            return
+        if getattr(agent, "_session_end_emitted_turn_id", None) == turn_id:
+            yield None
+            return
+        calls = list(published_turn_calls(agent, turn_id))  # copy: the loop may be appending
+        route = turn_route(agent, calls)
+        yield {
+            "task_id": getattr(agent, "_current_task_id", "") or "",
+            "turn_id": turn_id,
+            "provisional": True,
+            "api_request_id": getattr(agent, "_current_api_request_id", "") or "",
+            "model": route["model"],
+            "provider": route["provider"],
+            "billing_provider": recorded_provider(agent, route),
+            "model_slot": route.get("model_slot", ""),
+            "reasoning_effort": turn_reasoning_effort(agent, calls, route),
+            # Without these Blackbox books a killed kanban worker's turn under no card (t_85db6ad8).
+            "chat_id": getattr(agent, "_chat_id", None) or "",
+            "chat_name": getattr(agent, "_chat_name", None) or "",
+        }
+    finally:
+        lock.release()
 
 
 def emit_unfinalized_session_end(agent, turn_id, *, result=None, exc=None, abandoned_reason=None):
