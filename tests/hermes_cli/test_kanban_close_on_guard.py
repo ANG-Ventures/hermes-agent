@@ -165,7 +165,7 @@ def test_tool_and_cli_refuse_through_add_comment(fleet, capsys, body):
 def test_both_entry_points_route_through_the_one_function(fleet, capsys, monkeypatch):
     """With check_comment disabled, both surfaces write the body: no second check exists."""
     _, tid = fleet
-    monkeypatch.setattr(guard, "check_comment", lambda author, body: None)
+    monkeypatch.setattr(guard, "check_comment", lambda *a: None)
     assert _tool(tid, ACK_1047).get("ok") is True
     assert _cli(tid, ACK_1047, capsys)[0] == 0
     assert _comments(tid) == [ACK_1047, ACK_1047]
@@ -729,6 +729,8 @@ def test_a_follow_up_that_quotes_the_token_is_answered_and_the_card_completes(fl
     QUOTES,                                                        # no ending
     f"{QUOTES} dropped -- not worth doing\n{ACK_1047}",            # prose beside an answer
     "- another line with `close-on` in it dropped -- not worth doing",
+    # The readers do not take this comment as automation, so a marker under an answer exempts nothing (7d60ec926b7b).
+    f"{QUOTES} dropped -- not worth doing\n[review-merge-pass]\nclose-on: merged too soon",
 ])
 def test_the_token_outside_an_answer_is_still_refused(fleet, capsys, monkeypatch, body):
     home, tid = fleet

@@ -116,8 +116,9 @@ def without_followup_answers(conn, task_id: Optional[str], body: str) -> str:
         return body
 
 
-def check_comment(author: str, body: str) -> None:
-    """Raise :class:`CloseOnLineRefused` when ``body`` would be read as a bad close gate."""
+def check_comment(author: str, body: str, conn=None, answers_on: Optional[str] = None) -> None:
+    """Raise :class:`CloseOnLineRefused` when ``body`` would be read as a bad close gate. ``answers_on``: the card whose
+    answered follow-up lines are not judged. Who wrote it (person or automation) is read from the whole body."""
     if not TOKEN_RE.search(body or ""):
         return
     a = str(author or "").strip().lower()
@@ -133,7 +134,7 @@ def check_comment(author: str, body: str) -> None:
         return
     if authors.is_machine(body):
         return
-    bad = violations(body, lib)
+    bad = violations(without_followup_answers(conn, answers_on, body), lib)
     if bad:
         lines = "; ".join(f"{why}: {line!r}" for line, why in bad[:4])
         raise CloseOnLineRefused(

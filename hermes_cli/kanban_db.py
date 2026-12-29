@@ -9114,9 +9114,9 @@ def _validate_comment_args(
     if not author or not author.strip():
         raise ValueError("comment author is required")
     # The one place every comment writer shares, so the body is exact (t_ebc8eb87). answers_on: the plain comment's card.
-    from hermes_cli.kanban_close_on_guard import check_approve_stamp, check_comment, without_followup_answers
+    from hermes_cli.kanban_close_on_guard import check_approve_stamp, check_comment
 
-    check_comment(author, without_followup_answers(conn, answers_on, body))
+    check_comment(author, body, conn, answers_on)
     if not kernel_approve:
         check_approve_stamp(author, body)
     _check_flagship_override_body(author, body)
