@@ -119,6 +119,26 @@ def test_owner(board, monkeypatch):
     assert guard(c, t) is None and not spawn(c, t)
 
 
+def test_block_releases_cooldown(board):
+    c, t, _, _ = board
+    waits.sync_spawn(c, t, [], dict(kind='cooldown', target='1', due_at=int(time.time()) + 300, run_id=1))
+    assert spawn(c, t)
+    assert kb.block_task(c, t, kind='capability', reason='unblock_when: after:+6h')
+    assert not spawn(c, t)
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+@pytest.mark.parametrize('hits', [['legacy'], [{'score': 9}]])
+def test_legacy_overlap_without_target(board, mode, hits):
+    c, t, _, home = board
+    rec.switch(home, waits='off')
+    kb._append_event(c, t, overlap.OVERLAP_EVENT,
+                     {'hold_until': int(time.time()) + 300, 'overlaps': hits})
+    rec.switch(home, waits=mode)
+    assert guard(c, t) == 'overlap_hold'
+    assert not spawn(c, t)
+
+
 def test_requeue_before_backfill(board):
     c, t, other, home = board
     rec.switch(home, waits='off')
@@ -129,20 +149,27 @@ def test_requeue_before_backfill(board):
     assert guard(c, t) is None
 
 
-def test_refused_reclaim_keeps_one_owner_wait(board, monkeypatch):
+@pytest.mark.parametrize('initially_fresh', [False, True])
+def test_refused_reclaim_keeps_one_owner_wait(board, monkeypatch, initially_fresh):
     from hermes_cli import profiles
 
     c, t, other, _ = board
     monkeypatch.setattr(profiles, 'profile_exists', lambda name: True)
     kb.assign_task(c, t, 'alice')
-    stale = [dict(task_id=other, stale=True, pr='o/r#1')]
-    monkeypatch.setattr(owner, 'spawn_owners', lambda *a, **k: stale)
+    busy = [dict(task_id=other, stale=False, pr='o/r#1', pr_owner='worker')]
+    monkeypatch.setattr(owner, 'spawn_owners', lambda *a, **k: busy)
+    if initially_fresh:
+        assert guard(c, t, detail={}) == 'pr_owner_busy'
+        original, = spawn(c, t)
+    busy[0]['stale'] = True
     monkeypatch.setattr(kb, 'reclaim_task', lambda *a, **k: False)
     for _ in range(2):
         result = kb.dispatch_once(c, spawn_fn=lambda *a, **k: pytest.fail('duplicate spawn'))
         assert (t, 'pr_owner_busy') in result.respawn_guarded
         row, = spawn(c, t)
         assert (row.kind, row.target) == ('pr_owner', other)
+        if initially_fresh:
+            assert row.id == original.id
     assert c.execute('SELECT count(*) FROM task_waits WHERE task_id=?', (t,)).fetchone()[0] == 1
     monkeypatch.setattr(kb, 'reclaim_task', lambda *a, **k: True)
     assert kb.dispatch_once(c, spawn_fn=lambda *a, **k: 4242).spawned

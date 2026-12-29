@@ -220,10 +220,12 @@ def _open(conn, task_id, specs, data, event_id, run_id, source):
 
 def open_overlap(conn, task_id, event_id, data):
     # Supersede the previous event; each matched card is a distinct target.
-    if not data.get('overlaps'):
+    hits = data.get('overlaps')
+    if not isinstance(hits, list) or not hits or not all(
+            isinstance(hit, dict) and isinstance(hit.get('id'), str) and hit['id'] for hit in hits):
         return  # Legacy events without a target remain on the event fallback.
     close_waits(conn, task_id, scope='spawn', kind='overlap', state='withdrawn')
-    for hit in data.get('overlaps', []):
+    for hit in hits:
         open_wait(conn, task_id, scope='spawn', kind='overlap', target=hit['id'],
                   due_at=int(data['hold_until']), event_id=event_id, source='event')
 
@@ -330,6 +332,8 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         if not row:
             return
         status = status or row[0]
+    if status != 'ready':
+        close_waits(conn, task_id, scope='spawn', state='released')
     if status not in PARKED:
         close_waits(conn, task_id, scope='park', state='released')
     elif kind in OPENERS:
