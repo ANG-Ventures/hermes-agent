@@ -18,9 +18,15 @@ def _slice_checkout_env():
     return step.get("env", {})
 
 
+def _git_env(**overlay):
+    """The caller's env without its Git settings, Git config files or proxies."""
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and not k.lower().endswith("_proxy")}
+    return {**clean, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **overlay}
+
+
 def _git(cwd, *args, **kwargs):
     return subprocess.run(
-        ["git", *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, check=True, **kwargs
+        ["git", *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, check=True, env=_git_env(), **kwargs
     ).stdout
 
 
@@ -45,7 +51,7 @@ def remote(tmp_path):
                 input=body,
                 capture_output=True,
                 check=True,
-                env={**os.environ, "GIT_PROTOCOL": "version=2"},
+                env=_git_env(GIT_PROTOCOL="version=2"),
             ).stdout
 
         def _start(self, kind, length):
@@ -87,9 +93,8 @@ def remote(tmp_path):
 
 def _fetch(tmp_path, remote):
     env = _slice_checkout_env()
-    if "GIT_HTTP_LOW_SPEED_TIME" in env:
-        env = {**env, "GIT_HTTP_LOW_SPEED_TIME": "2"}  # the window, shortened for the test
-    clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and not k.lower().endswith("_proxy")}
+    assert (env.get("GIT_HTTP_LOW_SPEED_LIMIT"), env.get("GIT_HTTP_LOW_SPEED_TIME")) == ("1000000", "60")
+    env = {**env, "GIT_HTTP_LOW_SPEED_TIME": "2"}  # the window, shortened for the test
     dest = tmp_path / "dest"
     if not dest.exists():
         dest.mkdir()
@@ -103,7 +108,7 @@ def _fetch(tmp_path, remote):
         capture_output=True,
         text=True,
         timeout=20,
-        env={**clean, **env},
+        env=_git_env(**env),
     )
 
 
