@@ -56,7 +56,7 @@ def _held_bubble(bot, items):
         _cleanup_progress=False, _run_still_current=lambda: True, progress_grouping="edit",
         agent_holder=[SimpleNamespace(is_interrupted=False)], progress_queue=queue.Queue(),
         last_progress_msg=[None], repeat_count=[0], last_was_terminal_block=[False],
-        wake_progress_header=None)
+        wake_progress_header=None, status_thread_closed=lambda edit=None: False)
     st = loop._progress_edit_state(adapter)
     st.progress_msg_id, st.flood_pending, st.flood_until = "7", True, time.monotonic() + 60
     for item in items(loop, adapter):
