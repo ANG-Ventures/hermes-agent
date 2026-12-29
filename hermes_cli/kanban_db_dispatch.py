@@ -5244,6 +5244,7 @@ class _PlacementRow(dict):
     """Routing-only view for remaining line-based helpers. Never pass it to ReadyTurns or a writer."""
     def __init__(self, row, requirements):
         super().__init__(row)
+        self.original = row
         self.requirements = requirements
         self["body"] = _attrs.placement_lines(requirements)
 
@@ -5304,7 +5305,7 @@ def _portable_only(conn, row, assignee, plan, caps, cap_only, wt_port) -> tuple:
     _limits, _skills, _targets = _host_limits(row, assignee, plan, caps, cap_only, wt_port)
     if getattr(getattr(plan, "signal", None), "placement_table", None) is not None:
         from hermes_cli import kanban_headroom as _kh_job
-        _job = _kh_job.job_for_row(conn, row, affinity_targets=_targets)
+        _job = _kh_job.job_for_row(conn, getattr(row, "original", row), affinity_targets=_targets)
     _only = _khl.allowed(_limits)
     # The card's prose is soft: never applied to a card with a ``host:`` line (the pin decides).
     if not isinstance(row, _PlacementRow) and _kwp_take.card_pin(row["body"]) is None:
@@ -7424,7 +7425,8 @@ def _dispatch_once_locked(
                     if route[0] == "portable":
                         only, _ = _portable_only(conn, card, card["assignee"] or _eff_default, preview,
                                                  _caps, only, ports.get(tid))
-                    return route, rules.get(tid), only
+                    preferred = tuple(only) if isinstance(only, _ProsePreferred) else None
+                    return route, rules.get(tid), {"hard": getattr(only, "fallback", only), "preferred": preferred}
 
                 _placement_diff(conn, tid, compared(original, row_route[tid], row_rules, _caps_out, _worktree_ports),
                                 compared(candidate, answer, shadow_rules, shadow_caps, shadow_ports))
@@ -8515,6 +8517,7 @@ def _dispatch_once_locked(
         _cap_only = _caps_out.get("only", {}).get(row["id"])
         # A browser join is cut for the host _browser_gate saw (the Studio for a portable row): remote-first would
         # move it and the lease refuses BROWSER_JOIN_HOST_MOVED every tick, so a joined row keeps that host.
+        _input = _views[row["id"]] if _mode == "on" else row
         _any_host = force_host == ADMIT_ANY  # an ordinary unpinned take: every gate stands, never a local spawn
         _forced_remote = force_host not in (None, _FORCE_LOCAL, ADMIT_ANY)
         if _forced_remote or _any_host or (force_host is None and (route in ("pin", "origin") or (
@@ -8528,7 +8531,6 @@ def _dispatch_once_locked(
             _job = None
             _excluded = None
             if route == "portable":
-                _input = _views[row["id"]] if _mode == "on" else row
                 _only, _job = _portable_only(conn, _input, row_assignee, spillover, _caps, _cap_only,
                                              _worktree_ports.get(row["id"]))
                 if _cap_excl_on and not _forced_remote:
@@ -8619,7 +8621,7 @@ def _dispatch_once_locked(
                 # t_062a5948 (Prism 827ad8491946 r2): a portable row starts locally only when its browser join was
                 # cut for the Studio (_portable_goes_remote keeps it here), or when `kanban admit --host studio`
                 # forces it (t_5d63270d, Prism c-e7592fee5f5910ad); _route_row never classified either.
-                _local_wait = _studio_deny_unrouted(conn, row, _deny_ctx,
+                _local_wait = _studio_deny_unrouted(conn, _input, _deny_ctx,
                                                     "browser_join" if force_host is None else "admit",
                                                     default_assignee)
             if _local_wait is not None:

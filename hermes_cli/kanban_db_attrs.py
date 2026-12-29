@@ -123,17 +123,24 @@ def attrs_from_body(body: Optional[str], *, aliases: Iterable[str] = (),
 
 
 def board_attrs(body):
-    from hermes_cli import kanban_db as kb, kanban_worker_pool as pool
+    from hermes_cli import kanban_worker_pool as pool
 
     if not (pool.PIN_LINE_RE.search(body or "") or pool.REACH_LINE_RE.search(body or "")):
         return attrs_from_body(body)
+    cfg, hosts, aliases = pin_registry()
+    pin, ignored = pool.resolve_pin(body, hosts, aliases)
+    return attrs_from_body(body, aliases=(*cfg.reach_aliases, *cfg.hosts), pin=pin or ignored)
+
+
+def pin_registry():
+    from hermes_cli import kanban_db as kb, kanban_worker_pool as pool
+
     fleet = kb.kanban_home() / "fleet"
     cfg = pool.read_pool(fleet, kanban_cfg=kb._board_home_kanban_cfg())
     # No-plan placement still knows registry pins when pool validation fails.
     hosts = cfg.hosts or pool.known_host_ids(fleet)
     aliases = cfg.pin_aliases or pool.pin_aliases(fleet)
-    pin, ignored = pool.resolve_pin(body, hosts, aliases)
-    return attrs_from_body(body, aliases=(*cfg.reach_aliases, *cfg.hosts), pin=pin or ignored)
+    return cfg, hosts, aliases
 
 
 def read_attrs(conn: sqlite3.Connection, task_id: str, *names: str) -> tuple[Attr, ...]:

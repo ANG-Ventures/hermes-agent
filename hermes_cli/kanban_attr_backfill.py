@@ -29,6 +29,7 @@ def _rewrite(body, wanted):
 
     # A pin may follow a sentence on the same line. Keep that sentence,
     # including punctuation, and never eat the newline of surrounding prose.
+    _, hosts, aliases = attrs.pin_registry()
     kept = []
     for line in body.splitlines(keepends=True):
         declaration = caps.REQUIRES_RE.match(line) or pool.REACH_LINE_RE.match(line)
@@ -39,7 +40,7 @@ def _rewrite(body, wanted):
                 kept.append(line[declaration.start(1) + note.start():])
             continue
         pin = pool.PIN_LINE_RE.search(line)
-        if pin:
+        if pin and pool.resolve_pin(line, hosts, aliases)[0]:
             start = line.lower().rindex("host:", 0, pin.end())
             if line[:start].strip():
                 kept.append(line[:start] + line[len(line.rstrip("\r\n")):])
@@ -68,6 +69,12 @@ def _to_body(paths, apply):
                 for tid, body, wanted in changes:
                     print(path, tid)
                     if not apply:
+                        continue
+                    if not conn.execute(
+                        "SELECT 1 FROM task_attrs WHERE task_id=? AND name IN ('host','requires','reach') LIMIT 1",
+                        (tid,),
+                    ).fetchone():
+                        print(tid, "no placement history; keep dispatch paused")
                         continue
                     new = _rewrite(body or "", wanted)
                     # Legacy declarations cannot encode arbitrary soft words. Never
