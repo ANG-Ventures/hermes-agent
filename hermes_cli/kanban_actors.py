@@ -188,7 +188,7 @@ _UPDATE = "UPDATE task_comments SET actor_id=?, actor_kind=?, actor_proof=?, via
 
 
 def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None,
-                  cron_job=None, proof=None):
+                  cron_job=None, proof=None, task_id=None, session_ref=None):
     """Stamp this INSERT, including savepoint probes. Replay passes an explicit 'none'.
 
     These are fields of the inserted row itself, not a side table: deferring a shadow
@@ -199,6 +199,12 @@ def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None,
         return
     try:
         actor = resolve(author)
+        # The CLI also associates human comments with a claimed review run.
+        # Keep that link on the row without mistaking it for a worker.
+        if run_id and task_id and session_ref and actor.operator:
+            from hermes_cli import kanban_db as kb
+            if kb.review_claim_run_for_session(conn, task_id, session_ref) == run_id:
+                run_id = None
         fields = _fields(author, actor, proof or _proof(author, actor, run_id, grant_id, cron_job))
         conn.execute(_UPDATE, (*fields, comment_id))
     except Exception as exc:
@@ -231,21 +237,20 @@ def backfill(conn, *, apply=False):
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                 raise records.RecordsAbsent(table)
         events = {}
-        # Import appends a boundary per card after copying all its events. Trust
-        # only later events. If the boundary was pruned, fail closed on copies.
+        # Import copies the entire archive before appending markers in one
+        # transaction. The boundary is board-wide, including for later cards.
         copied = conn.execute("SELECT source_board_id FROM board_identity").fetchone()
-        for tid, run, raw, session, eid, boundary in conn.execute(
-                "SELECT e.task_id,e.run_id,e.payload,e.actor_session_id,e.id,"
-                "MAX(CASE WHEN e.kind='imported' THEN e.id END) OVER (PARTITION BY e.task_id) "
+        boundary = conn.execute("SELECT MAX(id) FROM task_events WHERE kind='imported'").fetchone()[0]
+        # A lost boundary on a copy cannot establish local provenance.
+        if boundary is None and not (copied and copied[0]):
+            boundary = 0
+        for tid, run, raw, session, profile in conn.execute(
+                "SELECT e.task_id,e.run_id,e.payload,e.actor_session_id,e.actor_profile "
                 "FROM task_events e JOIN tasks t ON t.id=e.task_id "
-                "WHERE e.kind IN ('commented','imported') AND t.status NOT IN ('done','archived')"):
-            if boundary is not None and eid <= boundary:
-                continue
-            if copied and copied[0] and boundary is None:
-                continue
+                "WHERE e.kind='commented' AND e.id>? AND t.status NOT IN ('done','archived')", (boundary,)):
             payload = kb._json_dict(raw)
-            # Older journal replay copied payloads but never the event actor.
-            if payload.get("replayed") or (payload.get("grant_id") and not session):
+            # Older replay copied run ids but never the event actor.
+            if payload.get("replayed") or not (session or profile) or (payload.get("grant_id") and not session):
                 continue
             cid = payload.get("comment_id")
             if type(cid) is int:
