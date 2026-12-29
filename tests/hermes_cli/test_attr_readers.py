@@ -55,9 +55,13 @@ def test_no_pr_prose(board, tmp_path, monkeypatch, caplog, switch):
             check()
 
 
-def test_example_is_not_a_no_pr_declaration(board, monkeypatch):
+@pytest.mark.parametrize('body', [
+    'Example:\n~~~~yaml\n```\nno_pr: example\n~~~~',
+    'Example:\n\n- ```yaml\n  no_pr: example\n  ```',
+    'Example:\n\n1. ~~~yaml\n   no_pr: example\n   ~~~',
+])
+def test_example_is_not_a_no_pr_declaration(board, monkeypatch, body):
     mode(monkeypatch, 'on')
-    body = 'Example:\n~~~~yaml\n```\nno_pr: example\n~~~~'
     tid = kb.create_task(board, title='report', body=body)
     task = kb.get_task(board, tid)
     assert not survivor._no_pr(board, task, None)
@@ -68,13 +72,17 @@ def test_example_is_not_a_no_pr_declaration(board, monkeypatch):
     assert survivor._no_pr(board, kb.get_task(board, tid), None)
 
 
-def test_pending_terminal_resource_at_cutover(board, monkeypatch):
+@pytest.mark.parametrize('rollback', [False, True])
+def test_pending_terminal_resource_at_cutover(board, monkeypatch, rollback):
     from hermes_cli import kanban_attr_backfill
 
-    mode(monkeypatch, 'off')
+    mode(monkeypatch, 'shadow' if rollback else 'off')
     tid = kb.create_task(board, title='demo', body='keep-alive: demo', assignee='daedalus')
     assert kb.claim_task(board, tid)
     resources.kanban_run_resource(board, tid, 'container', 'demo', 'localhost')
+    if rollback:
+        mode(monkeypatch, 'off')
+        assert tid in kanban_attr_backfill.reconcile(board, undo=True)[1]
     assert kb.complete_task(board, tid, summary='demo')
     mode(monkeypatch, 'shadow')
     kanban_attr_backfill.reconcile(board, apply=True)
@@ -84,6 +92,9 @@ def test_pending_terminal_resource_at_cutover(board, monkeypatch):
     assert not attrs.read_attrs(board, tid, 'keep_alive')
     assert resources.release_finished(board, runner=lambda argv: pytest.fail('stopped'))[0]['reason'] == 'demo'
     assert attrs.read_attrs(board, tid, 'keep_alive')[0].value == 'demo'
+    attrs.set_attr(board, tid, 'keep_alive', 'demo', source='operator')
+    attrs.remove_attr(board, tid, 'keep_alive')
+    assert resources._keep_alive(board, {'task_id': tid, 'body': 'keep-alive: demo'}, 'on', dry_run=True) is None
 
 
 def test_scope_rows_and_any(board, monkeypatch):
@@ -128,6 +139,8 @@ def test_mint_uses_projection_and_preserves_retired_gate(monkeypatch):
     assert mint.rewrite('worktree', '/ws', None, 'Repo: live/r, old/r') is None
     assert mint.rewrite('worktree', '/ws', None, 'Repo: https://github.com/live/r/tree/main') is None
     assert mint.rewrite('worktree', '/ws', None, 'Repo: https://github.com/live/r.git')
+    rewritten, _ = mint.rewrite('worktree', '/ws', None, '**Repo**: https://github.com/live/r/tree/main')
+    assert 'Repo: live/r' in rewritten.splitlines()
     assert publish.add_no_publish_line('kind: review', None).endswith(publish.NO_PUBLISH_LINE)
     text = 'kind: review\n**publish-ok**: requested'
     assert publish.add_no_publish_line(text, None) == text

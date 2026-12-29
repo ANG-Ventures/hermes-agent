@@ -130,9 +130,9 @@ def rewrite(workspace_kind: Optional[str], workspace_path: Optional[str], branch
     named = _repo_line_slugs(text)
     if mode != "off":
         projected = [a.value for a in attrs.attrs_from_body(text) if a.name == "repo"]
-        if mode == "on":
-            named.extend(projected)
-        elif set(named) != set(projected):
+        if mode == "on" and any(n != slug.lower() for n in projected):
+            return None
+        if mode == "shadow" and set(named) != set(projected):
             _log.warning("records.attrs shadow: scratch repo declarations differ")
     if any(n != slug.lower() for n in named):
         return None  # the body's Repo: decides what the worker clones and it is not the push fork (Prism 28ff59f8c7f2)

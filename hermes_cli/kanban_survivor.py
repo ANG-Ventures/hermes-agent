@@ -3289,13 +3289,16 @@ def _declared_no_pr(rows, body):
         return bool(rows)
     fence = None
     for line in (body or "").splitlines():
-        marker = kb._FENCE_RE.match(line)
+        # List markers can open a fence; only whitespace precedes its close.
+        candidate = line.lstrip() if fence else re.sub(
+            r"^\s*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*", "", line)
+        marker = kb._FENCE_RE.match(candidate)
         if fence is None:
             if marker:
                 fence = marker[1]
             elif attrs._NO_PR.fullmatch(line):
                 return True
-        elif marker and marker[1].startswith(fence) and not line[marker.end():].strip():
+        elif marker and marker[1].startswith(fence) and not candidate[marker.end():].strip():
             fence = None
     return False
 

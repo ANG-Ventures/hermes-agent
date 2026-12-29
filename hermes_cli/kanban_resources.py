@@ -89,12 +89,14 @@ def _keep_alive(conn, row, mode, *, dry_run):
         tid = row["task_id"]
         rows = attrs.read_attrs(conn, tid, "keep_alive")
         # Open-card backfill skips terminal cards. Migrate pending cleanup in
-        # the claim transaction, but never resurrect a removed declaration.
+        # the claim transaction. --undo tombstones body projections without
+        # revoking the declaration; respect removal of a typed row instead.
         if mode == "on" and not rows and (reason := keep_alive_reason(row["body"])):
             with records._reading("keep_alive history"):
-                seen = conn.execute("SELECT 1 FROM task_attrs WHERE task_id=? AND name='keep_alive' LIMIT 1",
-                                    (tid,)).fetchone()
-            if not seen:
+                last = conn.execute(
+                    "SELECT source FROM task_attrs WHERE task_id=? AND name='keep_alive' ORDER BY id DESC LIMIT 1",
+                    (tid,)).fetchone()
+            if not last or last[0] == "body":
                 if dry_run:
                     return reason
                 attrs.set_attr(conn, tid, "keep_alive", reason, source="body")
