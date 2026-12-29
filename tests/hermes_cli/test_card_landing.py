@@ -202,6 +202,41 @@ def test_archive_historical_done(board):
     assert close_kind(board, task) == "completed"
 
 
+def test_landing_reads_per_tick(board, kanban_home, monkeypatch):
+    parent = kb.create_task(board, title="gate")
+    kids = [kb.create_task(board, title=f"child {i}", parents=[parent], parents_kind="after-merge")
+            for i in range(12)]
+    board.executemany("INSERT INTO task_link_releases VALUES (?,?,1,'merged')", [(parent, k) for k in kids])
+    reads = []
+    mode = kb.record_switch.mode
+
+    def count(name, **kwargs):
+        if name == "landing":
+            reads.append(name)
+        return mode(name, **kwargs)
+
+    monkeypatch.setattr(kb.record_switch, "mode", count)
+    for value in ("off", "on"):
+        (kanban_home / "config.yaml").write_text(f"records: {{landing: '{value}'}}\n")
+        reads.clear()
+        assert kb.recompute_ready(board) == (len(kids) if value == "on" else 0)
+        assert [kb._parents_satisfied(board, k) for k in kids] == [value == "on"] * len(kids)
+        assert len(reads) <= 3
+
+
+def test_direct_reopen_clears_kind_at_status_change(board):
+    task = kb.create_task(board, title="finished")
+    assert kb.complete_task(board, task, summary="local", metadata={"no_pr": True})
+    assert close_kind(board, task) == "completed"
+    board.execute("CREATE TEMP TABLE reopened(kind TEXT)")
+    board.execute("""CREATE TEMP TRIGGER observe_reopen AFTER UPDATE OF status ON tasks
+                     WHEN OLD.status='done' AND NEW.status='todo'
+                     BEGIN INSERT INTO reopened VALUES (NEW.close_kind); END""")
+    assert move._apply_status(board, task, "todo", None, "unexpected status")
+    assert close_kind(board, task) is None
+    assert board.execute("SELECT kind FROM reopened").fetchone()[0] is None
+
+
 def test_direct_reopen(board):
     parent = kb.create_task(board, title="first")
     child = kb.create_task(board, title="second", parents=[parent])
