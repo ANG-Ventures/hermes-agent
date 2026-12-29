@@ -1835,8 +1835,7 @@ def _owner_notice_event(conn: Any, entry: dict) -> bool:
 
 
 def _closed_news(entry: dict) -> bool:
-    """:func:`_owner_notice_event` for a handback row (it carries the claimed ``event_id``). Unreadable: any mechanical
-    wake may be that notice, and a False would drop it at its release on a closed card."""
+    """:func:`_owner_notice_event` for a handback row. Unreadable: a mechanical wake may be it, and False drops it."""
     if entry.get("event_id") is None:
         return False
     from hermes_cli import kanban_db as kb
@@ -2686,13 +2685,9 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
     entry = dict(row, delegation_id=delegation_id)
     now = _time.time()
     failures: dict = {}
-    try:
-        done = await asyncio.to_thread(_board_delivered, row.get("board"), row["task_id"], delegation_id)
-    except sqlite3.OperationalError:   # busy board: the parts may be on it already; the next drain asks again
+    done = await asyncio.to_thread(wake_queue.done_parts, row, delegation_id)
+    if done is None:
         return 0
-    except Exception as exc:   # unreadable board: send; the state row still dedupes
-        logger.debug("kanban boomerang-wake: delivered read for %s failed (%s)", row.get("task_id"), exc)
-        done = set()
     left = [p for p in row.get("parts") or [] if p not in done]
     sent = 0
     ended = None
@@ -2929,13 +2924,9 @@ async def _flush_batch(runner: Any, state: BoomerangWakeState, chunk: list, now:
             row = live.get(did)
             if not isinstance(row, dict) or not coalescible(row):
                 continue   # flushed, retried or dropped since the caller's snapshot
-            try:
-                done = await asyncio.to_thread(_board_delivered, row.get("board"), row["task_id"], did)
-            except sqlite3.OperationalError:   # busy board: as in _deliver_one
+            done = await asyncio.to_thread(wake_queue.done_parts, row, did)
+            if done is None:
                 continue
-            except Exception as exc:   # unreadable board: send; the state row still dedupes
-                logger.debug("kanban boomerang-wake: delivered read for %s failed (%s)", row.get("task_id"), exc)
-                done = set()
             if PART_TURN in done:   # receipted before a stop: settle, never resend
                 owed[did] = {"parts": [p for p in row.get("parts") or [] if p != PART_TURN], TURN_RECEIPT: True}
             else:

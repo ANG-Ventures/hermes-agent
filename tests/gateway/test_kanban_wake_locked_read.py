@@ -18,9 +18,11 @@ from gateway import kanban_wake_defer as defer
 from gateway import kanban_wake_freshness as fresh
 from tests.gateway import test_kanban_boomerang_wake_dispatch as boom
 from tests.gateway import test_kanban_wake_defer as deferred
-from tests.gateway.test_kanban_boomerang_wake_dispatch import env  # noqa: F401
-from tests.gateway.test_kanban_wake_defer import board  # noqa: F401
+from tests.gateway import test_obligation_wake_freshness as duties
 from hermes_cli import kanban_db as kb
+
+env, board = boom.env, deferred.board
+store, decisions = duties.store, duties.decisions
 
 
 @pytest.fixture(autouse=True)
@@ -60,7 +62,7 @@ def _ticks(env, n=3) -> list:
 
 
 @pytest.mark.parametrize("reader", ["scan", "read_card", "_drop_redundant", "read_status", "_session_acted"])
-def test_owner_wake(env, monkeypatch, reader):  # noqa: F811
+def test_owner_wake(env, monkeypatch, reader):
     tid = boom._card(env, auto=False)
     boom._tick(env)
     with kb.connect_closing() as conn:
@@ -71,7 +73,7 @@ def test_owner_wake(env, monkeypatch, reader):  # noqa: F811
     assert [tid in t.text for t in turns] == [True]
 
 
-def test_owner_wake_of_a_stuck_card(env, monkeypatch):  # noqa: F811
+def test_owner_wake_of_a_stuck_card(env, monkeypatch):
     tid = boom._card(env, auto=False)
     boom._tick(env)
     with kb.connect_closing() as conn, kb.write_txn(conn):
@@ -83,7 +85,7 @@ def test_owner_wake_of_a_stuck_card(env, monkeypatch):  # noqa: F811
     assert [tid in t.text for t in turns] == [True]
 
 
-def _with_a_child(env):  # noqa: F811
+def _with_a_child(env):
     """The real dispatched task; its child surfaces what it read."""
     def child(_parent, _goal, _mode):
         entry = next(e for e in boom._claims().values() if e["state"] == "running")
@@ -95,7 +97,7 @@ def _with_a_child(env):  # noqa: F811
     env["monkeypatch"].setattr(ah, "_alive", boom._REAL_ALIVE)
 
 
-def _settle(env):  # noqa: F811
+def _settle(env):
     async def go():
         ah._INFLIGHT.clear()   # the tasks of the loop before
         for _ in range(4):
@@ -110,7 +112,7 @@ def _settle(env):  # noqa: F811
 @pytest.mark.parametrize("reader", ["scan", "read_card", "_owner_candidates", "card_snapshot", "stale_surface_reason",
                                     "_board_delivered", "_closed_news", "read_status"])
 @pytest.mark.parametrize("kind", ["crash", "notice"])
-def test_boomerang_wake(env, monkeypatch, reader, kind):  # noqa: F811
+def test_boomerang_wake(env, monkeypatch, reader, kind):
     if kind == "notice":
         tid = boom._owner_notice_card(env)
     else:
@@ -123,7 +125,7 @@ def test_boomerang_wake(env, monkeypatch, reader, kind):  # noqa: F811
 
 
 @pytest.mark.parametrize("reader", ["_read_drop_reason", "read_verified_home_sid"])
-def test_deferred_wake(board, monkeypatch, caplog, reader):  # noqa: F811
+def test_deferred_wake(board, monkeypatch, caplog, reader):
     lock = LockedOnce(monkeypatch, reader)
     tid, adapter, runner = deferred._deferred_runner(board, monkeypatch, caplog)
     runner._kanban_wake_gate._dispatcher_state = deferred.FakeDispatcher("admitting")
@@ -135,7 +137,7 @@ def test_deferred_wake(board, monkeypatch, caplog, reader):  # noqa: F811
 
 @pytest.mark.parametrize("reader,how,turns", [("_closed_verdict", "receipt", 0), ("_closed_verdict", "surfaced", 1),
                                               ("board_has_receipt", "receipt", 0)])
-def test_a_verdict_on_the_board_before_a_restart(env, monkeypatch, reader, how, turns):  # noqa: F811
+def test_a_verdict_on_the_board_before_a_restart(env, monkeypatch, reader, how, turns):
     """The child had answered when the gateway died. The next boot does not run the wake a second time."""
     tid = boom._card(env)
     boom._worker_close(tid)
@@ -151,7 +153,7 @@ def test_a_verdict_on_the_board_before_a_restart(env, monkeypatch, reader, how, 
 
 
 @pytest.mark.parametrize("window", [0.0, 0.001])   # alone, or in a batch of completions
-def test_a_turn_delivered_before_a_restart(env, monkeypatch, window):  # noqa: F811
+def test_a_turn_delivered_before_a_restart(env, monkeypatch, window):
     """Delivered and marked on the board, then the gateway died before the pending row was dropped."""
     monkeypatch.setattr(ah, "COALESCE_WINDOW_S", window)
     tid = boom._card(env)
@@ -167,7 +169,7 @@ def test_a_turn_delivered_before_a_restart(env, monkeypatch, window):  # noqa: F
 
 
 @pytest.mark.parametrize("answered", [False, True])
-def test_a_deadman_page_waiting_for_the_first_read_child(env, monkeypatch, answered):  # noqa: F811
+def test_a_deadman_page_waiting_for_the_first_read_child(env, monkeypatch, answered):
     tid, first = boom._running_handoff(env, 3510)
     boom._deadman_event(tid, first["event_id"])
     boom._tick(env)
@@ -180,3 +182,21 @@ def test_a_deadman_page_waiting_for_the_first_read_child(env, monkeypatch, answe
     _settle(env)
     assert lock.raised, lock.seen
     assert env["dispatched"][1:] == [] and env["adapter"].handled == []
+
+
+def test_a_wake_rerun_after_a_restart(env, monkeypatch):
+    tid = boom._mechanical_card(env)
+    boom._tick(env)
+    boom._kill(env, env["dispatched"][0])
+    _with_a_child(env)
+    monkeypatch.setattr(ah.wake_queue, "_CHECK_RETRY_S", 0)
+    lock = LockedOnce(monkeypatch, "read_wake_card")
+    turns = _released(_settle(env))
+    assert lock.raised, lock.seen
+    assert [tid in t.text for t in turns] == [True]
+
+
+def test_an_obligation_wake(store, decisions, monkeypatch):
+    event = duties._enqueue(store, duties._text(["ob_66296ecbf9d0"]))
+    lock = LockedOnce(monkeypatch, "filter_obligations")
+    assert _released([event, event]) == [event, event] and lock.raised

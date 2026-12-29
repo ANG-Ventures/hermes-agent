@@ -27,6 +27,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -515,6 +516,20 @@ async def _drop(entry: dict, state: Any, reason: str, *, comment: bool = True) -
         await asyncio.to_thread(_drop_comment, entry, reason)
     await asyncio.to_thread(state.update_claim, entry["key"], unless_state=(ah.STATE_CANCELLED, ah.STATE_TERMINAL),
                             state=ah.STATE_TERMINAL, outcome="dropped", reason=reason, finished_at=time.time())
+
+
+def done_parts(row: dict, delegation_id: str) -> Optional[set]:
+    """The parts of a pending handback the board has a receipt for (blocking). None: the board is busy, and they may
+    have been sent already, so the next drain asks again."""
+    from gateway import kanban_boomerang_wake as ah
+
+    try:
+        return ah._board_delivered(row.get("board"), row["task_id"], delegation_id)
+    except sqlite3.OperationalError:
+        return None
+    except Exception as exc:  # health: allow BLE001 -- unreadable board: send; the state row still dedupes
+        logger.debug("kanban boomerang-wake: delivered read for %s failed (%s)", row.get("task_id"), exc)
+        return set()
 
 
 async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, handled: bool, arrived: bool,
