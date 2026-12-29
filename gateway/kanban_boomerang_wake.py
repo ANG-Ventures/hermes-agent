@@ -790,11 +790,12 @@ class _RowState(BoomerangWakeState):
                 continue
             board, task, event = k.split('|')
             found = self._op('boom_read', board, event=[task, int(event)])
-            if found and found[1]:
-                closed = found[1][0][3].get('claim')
-                if closed:
-                    repair.append({f: v for f, v in closed.items() if f in TERMINAL_FIELDS or f == 'key'})
-            elif item['handbacks'] or item['dead_letters']:
+            # A settled notifier can own the row, leaving only the legacy
+            # mirror as evidence of the helper's terminal outcome.
+            closed = found[1][0][3].get('claim') if found and found[1] else item.get('claim')
+            if closed and closed.get('state') == STATE_TERMINAL:
+                repair.append({f: v for f, v in closed.items() if f in TERMINAL_FIELDS})
+            if not (found and found[1]) and (item['handbacks'] or item['dead_letters']):
                 # Hard deletion cascades to owed_wakes. Preserve the payload
                 # without attempting delivery to a former owner.
                 self._retire(k, item, data)
@@ -808,7 +809,13 @@ class _RowState(BoomerangWakeState):
         dead = item['dead_letters']
         for did, row in item['handbacks'].items():
             why = {part: 'card or board removed' for part in row.get('parts', [])}
-            dead[did] = dict(row, reasons=why, dead_at=_time.time())
+            previous = dead.get(did, {})
+            merged = {**previous, **row, 'dead_at': _time.time(),
+                      'reasons': {**previous.get('reasons', {}), **why},
+                      'parts': sorted(set(previous.get('parts', [])) | why.keys())}
+            if len(previous.get('turn') or '') > len(row.get('turn') or ''):
+                merged['turn'] = previous['turn']
+            dead[did] = merged
             logger.warning('kanban boomerang-wake: retired handback %s for %s', did, key)
         data['dead_letters'].update(dead)
         self.before[key] = dict(dead_letters=copy.deepcopy(dead), handbacks={}, attempts=0)

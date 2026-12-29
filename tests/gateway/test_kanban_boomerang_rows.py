@@ -177,7 +177,7 @@ def test_shadow_does_not_claim_live_debt(rig):
 
 
 def test_import_respects_settled_notifier(rig):
-    e = entry(rig, state='terminal')
+    e = dict(entry(rig, state='terminal'), outcome='approve')
     ref = wakes.gateway_op('owner', 'default', task_id=rig.tid, recipient=rig.cid,
                            events=[[1, e['kind']]], boot_id=claimant_id())['1']
     wakes.gateway_op('finish', 'default', refs=[ref], state='handled')
@@ -186,19 +186,32 @@ def test_import_respects_settled_notifier(rig):
     s.path.parent.mkdir(exist_ok=True)
     s.path.write_text(json.dumps({'claims': {r['key']: r for r in (e, other)}}))
     assert other['key'] in s.claims()
+    assert other['key'] in bw.BoomerangWakeState().claims()
+    archived = json.loads(s.archive_path.read_text())
+    assert (archived['key'], archived['outcome'], archived['delegation_id']) == (e['key'], 'approve', 'del-1')
     assert rig.sql('SELECT holder,state FROM owed_wakes WHERE cause_event_id=1') == [('owner_wake', 'handled')]
 
 
-def test_deleted_card_preserves_report(rig):
+@pytest.mark.parametrize('partial', [False, True])
+def test_deleted_card_preserves_report(rig, partial):
     from hermes_cli import kanban_db as kb, kanban_db_connect as db
     e = entry(rig)
     s = bw.BoomerangWakeState()
     assert s.claim(e['key'], e)
     s.update_claim(e['key'], state='terminal', handback=('d', dict(claim_key=e['key'], parts=['turn'], turn='report')))
+    if partial:
+        s.dead_letter('d', dict(claim_key=e['key'], parts=['line'], reasons={'line': 'permanent'},
+                                turn='full report'), left=['turn'])
     with db.connect_closing() as conn:
         assert kb.delete_task(conn, rig.tid)
     assert not s.handbacks()
-    assert bw.BoomerangWakeState().dead_letters()['d']['turn'] == 'report'
+    dead = bw.BoomerangWakeState().dead_letters()['d']
+    if not partial:
+        assert dead['turn'] == 'report'
+        return
+    assert dead['parts'] == ['line', 'turn']
+    assert dead['reasons'] == {'line': 'permanent', 'turn': 'card or board removed'}
+    assert dead['turn'] == 'full report'
 
 
 def test_archived_board_does_not_block_default(rig):
