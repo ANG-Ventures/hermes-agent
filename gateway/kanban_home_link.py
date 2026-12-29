@@ -28,6 +28,13 @@ MISSES_FAULT = 3
 SILENT_PAGE_S = 300.0       # a home, or one board on it, silent this long is paged, once per silence
 MOVING_PAGE_S = 3600.0      # one step of a move may take this long (``kanban_coordinator.STEP_S``)
 _PRODUCER = "kanban-notifier"
+_UNIT = ": "                # in a ``left_out`` key, between a board and the one unit of it that is left out
+
+
+def unit_key(board: str, unit: str) -> str:
+    """The ``left_out`` key of one unit of a board (a card's subscription, an event row): the board is still
+    answered, and the silence that is counted and paged is that unit's."""
+    return f"{board}{_UNIT}{unit}"
 
 
 class _Silence:
@@ -59,6 +66,7 @@ class HomeLink:
         self.boards: dict[str, _Silence] = {}       # the boards the home leaves out of its answers
         self.scans: dict[str, _Silence] = {}        # the boards its owner-wake scan leaves out; "": all of them
         self.move: Optional[_Silence] = None
+        self.held = ""      # the owner wakes this gateway holds for the board, as its last owner-wake tick counted
 
     def missed(self, pointer: Any, exc: Exception) -> None:
         """A tick the home did not answer."""
@@ -74,7 +82,7 @@ class HomeLink:
             logger.debug("kanban notifier: the board's home did not answer: %s", exc)
         if not self.paged and time.monotonic() - self.silent_since >= SILENT_PAGE_S:
             self.paged = True
-            _start_page(home, int(time.monotonic() - self.silent_since), str(exc))
+            _start_page(home, int(time.monotonic() - self.silent_since), str(exc), "", False, False, self.held)
 
     def answered(self, pointer: Any, left_out: Optional[dict] = None) -> None:
         """A tick the home answered. ``left_out``: ``{board: why}`` for the boards its answer does not cover."""
@@ -93,19 +101,25 @@ class HomeLink:
     def _left_out(self, silences: dict, left_out: dict, home: str, what: str) -> None:
         for board in [b for b in silences if b not in left_out]:
             if silences.pop(board).ticks >= MISSES_FAULT:
-                logger.warning("kanban notifier: board %s on %s is in the home's %s again", board or "(all)", home, what)
+                logger.warning("kanban notifier: %s on %s is in the home's %s again", _named(board), home, what)
         for board, why in left_out.items():
             silence = silences.setdefault(board, _Silence())
             silence.ticks += 1
             if silence.ticks == MISSES_FAULT:
-                logger.error("kanban notifier: the board's home %s has left board %s out of %d %ss in a row; "
-                             "notifications and wakes for cards on that board are not delivered until it is "
-                             "repaired: %s", home, board or "(all)", silence.ticks, what, why)
+                logger.error("kanban notifier: the board's home %s has left %s out of %d %ss in a row; %s until it is "
+                             "repaired: %s", home, _named(board), silence.ticks, what,
+                             "it alone is skipped, the other cards of its board are delivered," if _UNIT in board
+                             else "notifications and wakes for cards on that board are not delivered", why)
             else:
-                logger.debug("kanban notifier: the board's home left board %s out of its %s: %s", board or "(all)",
-                             what, why)
+                logger.debug("kanban notifier: the board's home left %s out of its %s: %s", _named(board), what, why)
             if silence.page_due(SILENT_PAGE_S):
-                _start_page(home, int(time.monotonic() - silence.since), str(why), board, False, silences is self.scans)
+                # One page for the rows of one board: the error line above names each of them.
+                rows = [key for key in left_out if _UNIT in board and key.startswith(board.split(_UNIT)[0] + _UNIT)]
+                if any(key != board and silences[key].paged for key in rows if key in silences):
+                    continue
+                more = f" ({len(rows) - 1} more row(s) of this board are left out too)" if len(rows) > 1 else ""
+                _start_page(home, int(time.monotonic() - silence.since), str(why) + more, board, False,
+                            silences is self.scans, self.held)
 
     def moving(self, pointer: Any) -> None:
         """A tick during a move: nobody is asked, and that is no silence until the move takes too long."""
@@ -117,7 +131,13 @@ class HomeLink:
             logger.info("kanban notifier: the board is moving to %s; notifications wait until it has arrived",
                         pointer.home or "another computer")
         if self.move.page_due(MOVING_PAGE_S):
-            _start_page(pointer.home or "(unnamed)", int(time.monotonic() - self.move.since), pointer.line(), "", True)
+            _start_page(pointer.home or "(unnamed)", int(time.monotonic() - self.move.since), pointer.line(), "", True,
+                        False, self.held)
+
+
+def _named(key: str) -> str:
+    """A ``left_out`` key in a log line: ``board sick``, or ``board sick: card t_1``."""
+    return f"board {key or '(all)'}"
 
 
 def home_link(runner: Any) -> HomeLink:
@@ -127,38 +147,48 @@ def home_link(runner: Any) -> HomeLink:
     return link
 
 
-def _message(home: str, seconds: int, fault: str, board: str = "", moving: bool = False, scan: bool = False) -> str:
+def _message(home: str, seconds: int, fault: str, board: str = "", moving: bool = False, scan: bool = False,
+             held: str = "") -> str:
+    held = f"\nHeld here until then: {held}." if held else ""
+    if _UNIT in board:      # one unit of a board: the board itself is answered
+        name, unit = board.split(_UNIT, 1)
+        what = "owner-wake scan" if scan else "answers"
+        return (f"🛑 **Kanban notifier** · the board's home `{home}` has left {unit} on board `{name}` out of its {what} "
+                f"for {seconds // 60} min\n{fault[-300:]}\n"
+                "That row cannot be read or sent. It alone is skipped: the other cards of the board are delivered. "
+                "It is asked for again on every tick and delivered when the row is repaired on the home." + held)
     if scan:
         return (f"🛑 **Kanban notifier** · the owner-wake scan on the board's home `{home}` has not read "
                 f"{f'board `{board}`' if board else 'any board'} for {seconds // 60} min\n{fault[-300:]}\n"
                 "Notifications to subscribed chats are still delivered. A card nobody subscribed to (one blocked for "
                 "input, a stuck worker) does not wake its owner's session until the scan reads the board again; "
-                "nothing is lost, the wakes are delivered then.")
+                "the wakes this gateway holds are kept until then, however long it takes." + held)
     if moving:
         return (f"🛑 **Kanban notifier** · the board has been moving to `{home}` for {seconds // 60} min\n{fault[-300:]}\n"
-                "While it moves this gateway delivers no card notification and no wake; nothing is lost, they are "
+                "While it moves this gateway delivers no card notification and no wake; they are kept and "
                 "delivered when the move ends. A move that stopped half way is ended by hand "
-                "(`hermes kanban coordinator status` on both computers).")
+                "(`hermes kanban coordinator status` on both computers)." + held)
     if board:
         return (f"🛑 **Kanban notifier** · the board's home `{home}` has left board `{board}` out of its answers for "
                 f"{seconds // 60} min\n{fault[-300:]}\n"
                 "The home answers, but not for that board. Until the board is repaired on the home, this gateway "
                 "delivers no card notification and no wake for cards on it; the other boards are delivered, and "
-                "nothing is lost. The home's log names the fault (`kanban notifier: board ... left out`).")
+                "nothing is lost. The home's log names the fault (`kanban notifier: board ... left out`)." + held)
     return (f"🛑 **Kanban notifier** · the board's home `{home}` has not answered for {seconds // 60} min\n{fault[-300:]}\n"
             "The board is on that computer. Until it answers, this gateway delivers no card notification and no wake "
-            "for cards on it; nothing is lost, they are delivered when it answers. Check that the computer is up and "
-            "that `ssh` from here to it works (`hermes kanban coordinator status`).")
+            "for cards on it; they are kept and delivered when it answers. Check that the computer is up and "
+            "that `ssh` from here to it works (`hermes kanban coordinator status`)." + held)
 
 
-def _page(home: str, seconds: int, fault: str, board: str = "", moving: bool = False, scan: bool = False) -> None:
+def _page(home: str, seconds: int, fault: str, board: str = "", moving: bool = False, scan: bool = False,
+          held: str = "") -> None:
     """One page through the fleet notify boundary. Without notify.py the error line is all there is."""
     from hermes_cli.kanban import _notify_script_path
     script = _notify_script_path()
     if script is None:
         logger.error("kanban notifier: notify.py unavailable; the silent board home was not paged")
         return
-    message = _message(home, seconds, fault, board, moving, scan)
+    message = _message(home, seconds, fault, board, moving, scan, held)
     try:
         proc = subprocess.run(
             [sys.executable, str(script), "--send", message, "--channel", "discord", "--profile", "default",

@@ -1637,13 +1637,12 @@ def test_a_refused_start_keeps_the_requeue_that_let_it_past_its_open_pr(root, lo
 
 
 def test_a_delegation_unit_is_never_a_host_loop(root, monkeypatch):
-    from hermes_cli import kanban_delegations_board as kdb
     _switch(root, monkeypatch, "ace-ai")
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
         task = kb.get_task(conn, tid)
         assert loop_host.loops_on_host(conn, task, "portable")
-        monkeypatch.setattr(kdb, "conn_is_delegations", lambda conn: True)
+        task.card_kind = "delegation_unit"  # the card says so, whatever its board is called
         assert not loop_host.loops_on_host(conn, task, "portable")
 
 

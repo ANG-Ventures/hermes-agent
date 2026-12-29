@@ -387,7 +387,7 @@ def test_hindsight_search_says_how_much_of_the_answer_an_agent_sees(stores, make
     assert seen["count"] == 2 and all(r["memory"].count("the NAS fact") == 3 for r in seen["results"])
 
 
-def test_hindsight_default_and_automatic_recall_send_no_new_field(stores, make):
+def test_hindsight_default_and_automatic_recall_send_only_these_fields(stores, make):
     """Also with a kill flag that the canary set from mem0's results, and for a literal query (mem0: no rerank)."""
     _, hs, _ = stores
     hs.retain({"document_id": "d", "content": "the NAS is at 10.0.0.10"})
@@ -398,7 +398,7 @@ def test_hindsight_default_and_automatic_recall_send_no_new_field(stores, make):
     p._prefetch_future.result(timeout=10)
     assert len(_recalls(hs)) == 3
     for body in _recalls(hs):
-        assert set(body) == {"bank_id", "query", "types", "budget", "max_tokens", "include"}
+        assert set(body) == {"bank_id", "query", "types", "budget", "max_tokens", "include", "query_timestamp"}
         assert body["max_tokens"] == 4096
 
 

@@ -18,6 +18,8 @@ _TAG_RE = re.compile(rf"""(?:(?<![\w/])|{_AFTER_EXT})"""
                      r"""(?P<token>(?!MEDIA:)[^\s`"'<{$*](?:(?!MEDIA:)[^\s`"'])*)(?=(?P<rest>[^\n]*))""")
 # A line that begins with the tag, or with a delivery directive and the tag, asks for a file whatever follows.
 _LINE_TAG_RE = re.compile(r"^(?:[^\S\n]|\[\[(?:as_document|audio_as_voice)\]\])*(?P<tag>MEDIA:)[^\S\n]*(?P<path>(?:[^\n]*\S)?)", re.MULTILINE)
+# What ends the path of a tag that begins a line, other than the end of the line: the next tag or a directive.
+_LINE_PATH_END_RE = re.compile(r"MEDIA:|\[\[(?:as_document|audio_as_voice)\]\]")
 _ABSOLUTE_RE = re.compile(r"~?/|[A-Za-z]:[/\\]")
 _URL_RE = re.compile(r"\w+://")
 _PATH_LIKE_RE = re.compile(rf"\.\.?\\|(?:(?!MEDIA:)[^`\"])*?(?:/|\.(?:{_MEDIA_EXT_ALTERNATION})(?:(?!\w)|(?=(?-i:MEDIA:))))", re.IGNORECASE)
@@ -31,6 +33,10 @@ _ANY_EXT_RE = re.compile(r"\w\.[A-Za-z]\w{0,9}$")
 _UNDELIVERED_WARNINGS = (
     "Failed to send media", "Failed to send Telegram photo", "Media file not found", "Some media files were skipped",
     "Signal rate-limited", "Discord did not confirm all attachments", "MEDIA attachments were omitted")
+
+
+class UnquotablePath(ValueError):
+    """``extract_media`` does not read a tag's path back as written, because of the quotes or backticks in it."""
 
 
 def _is_file(name: str, base_dir: str) -> bool:
@@ -83,27 +89,34 @@ def _requested(text: str, base_dir: str) -> list[re.Match]:
 
 
 def _bind_line_tags(message: str, base_dir: str) -> str:
-    """``message`` with the path of every tag that begins a line in quotes, absolute under ``base_dir``: the file it
-    names, else the rest of the line. ``extract_media`` takes any quoted path, so a missing one is reported."""
-    code = _code_spans(message)
+    """``message`` with the path of every tag that begins a line in quotes, absolute under ``base_dir``. Unquoted, the
+    path is the whole rest of the line: ``quarterly`` is not sent for a missing ``quarterly report.pdf``.
+    ``extract_media`` takes any quoted path, so a missing one is reported. It also blanks code spans and guesses where
+    a path without quotes ends, so a path it does not give back raises ``UnquotablePath``: it would send a shorter file."""
+    code, paths = _code_spans(message), []
     for line in reversed(list(_LINE_TAG_RE.finditer(message))):
         if any(start <= line.start("tag") < end for start, end in code):
             continue
-        raw, tag = line["path"], _TAG_RE.match(message, line.start("tag"))
+        raw = line["path"]
         quote = raw[0] if raw[:1] in ("`", '"', "'") else ""
-        name = raw if raw and _is_file(raw, base_dir) else tag and _existing_name(tag, base_dir)
-        if name == raw or not quote:
-            # A sandbox path is not on this host, but the delivery check can map it.
-            if not name and _ABSOLUTE_RE.match(raw) and BasePlatformAdapter.extract_media("MEDIA:" + raw)[0]:
-                continue
-            name = name or raw.partition("MEDIA:")[0].strip()
+        if not quote or _is_file(raw, base_dir):
+            written = _LINE_PATH_END_RE.split(raw, maxsplit=1)[0].rstrip()
+            shortest = len(written.rstrip(MEDIA_CJK_TERMINATORS))
+            readings = (name for end in range(len(written), shortest - 1, -1) for name in media_path_readings(written[:end]))
+            name = raw if raw and _is_file(raw, base_dir) else next((name for name in readings if _is_file(name, base_dir)), written)
             end = line.start("path") + len(name)
         else:
-            inside = raw[1:].partition(quote)[0]
-            name = name or inside
+            tag, inside = _TAG_RE.match(message, line.start("tag")), raw[1:].partition(quote)[0]
+            name = tag and _existing_name(tag, base_dir) or inside
             end = min(line.start("path") + len(inside) + 2, line.end())
         path = name if _ABSOLUTE_RE.match(name) or _URL_RE.match(name) else os.path.join(base_dir, name)
         message = message[:line.end("tag")] + _quoted(path) + message[end:]
+        paths.append(path)
+    read = {path for path, _ in BasePlatformAdapter.extract_media(message)[0]} if paths else set()
+    for path in paths:
+        if not read & {os.path.expanduser(name) for name in (path, normalize_media_tag_path(_quoted(path)))}:
+            raise UnquotablePath(f"Nothing was sent: cannot attach {path} (the quotes or backticks on its line hide where "
+                                 "it ends). Rename the file, or put a caption on another line.")
     return message
 
 

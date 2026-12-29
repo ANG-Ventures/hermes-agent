@@ -265,6 +265,7 @@ def _board_state() -> Optional[bool]:
 
 
 def card_body(delegation_id: str, attempt_id: str, profile_home: Path) -> str:
+    """Rows written before ``card_kind`` are known by this line (``kanban_delegations_board.unit_evidence``)."""
     return json.dumps({"delegation_id": delegation_id, "attempt_id": attempt_id,
                        "profile_home": str(profile_home)}, sort_keys=True)
 
@@ -323,7 +324,7 @@ def launch_unit(*, delegation_id: str, attempt_id: str, profile_home: Path, prof
                 body=card_body(delegation_id, attempt_id, profile_home),
                 assignee=profile, workspace_kind="dir", workspace_path=cwd, max_retries=1,
                 max_runtime_seconds=None, session_id=session_id or None,
-                idempotency_key=attempt_id, board=board, created_by=profile,
+                idempotency_key=attempt_id, board=board, created_by=profile, delegation_unit=True,
                 model_override=model, provider_override=provider,
                 # The runner reads its route from the delegation registry, never from this pin
                 # (K1 argv): a lane catalog that does not list the id must not refuse the container

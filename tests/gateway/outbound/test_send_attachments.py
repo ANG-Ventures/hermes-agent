@@ -103,7 +103,7 @@ def test_a_missing_file_is_refused_with_the_quoted_form(folder, monkeypatch, mes
 
 
 @pytest.mark.parametrize("path", ["my notes.pdf", "'my notes.pdf'", "{folder}/build output.log", "~/build output.log"])
-def test_a_line_that_begins_with_the_tag_attaches_the_exact_file_and_keeps_the_caption(folder, monkeypatch, path):
+def test_a_line_that_begins_with_the_tag_attaches_the_exact_file_and_keeps_the_other_lines(folder, monkeypatch, path):
     for name in ("build", "build output.log"):
         (folder / name).write_bytes(b"x")
     monkeypatch.chdir(folder)
@@ -118,7 +118,7 @@ def test_a_line_that_begins_with_the_tag_attaches_the_exact_file_and_keeps_the_c
 @pytest.mark.parametrize("files", [
     ["team's notes", "team"], ["report.pdf draft"], ["report.pdf draft", "report.pdf"]])
 @pytest.mark.parametrize("tag", ["MEDIA:", "MEDIA: ", "MEDIA:{folder}/", "MEDIA: {folder}/"])
-@pytest.mark.parametrize("caption", ["", " for you"])
+@pytest.mark.parametrize("caption", ["", "\nfor you", " [[as_document]]"])
 def test_a_line_tag_attaches_the_exact_name_not_a_shorter_namesake(folder, monkeypatch, files, tag, caption):
     for name in files:
         (folder / name).write_bytes(b"x")
@@ -126,7 +126,68 @@ def test_a_line_tag_attaches_the_exact_name_not_a_shorter_namesake(folder, monke
     result, send = _tool_send("telegram:123", tag.format(folder=folder) + files[0] + caption, require_media=True)
     assert result["success"] is True
     assert [sent for sent, _ in send.await_args.kwargs["media_files"]] == [str((folder / files[0]).resolve())]
-    assert send.await_args.args[3].strip() == caption.strip()
+    assert send.await_args.args[3].strip() == caption.replace("[[as_document]]", "").strip()
+
+
+@pytest.mark.parametrize("files, name", [
+    (["quarterly"], "quarterly report.pdf"), (["report.pdf"], "report.pdf draft"), (["report.pdf"], "report.pdf（draft）"),
+    (["quarterly", "report.pdf"], "quarterly report.pdf"), (["team"], "team's notes")])
+@pytest.mark.parametrize("tag", ["MEDIA: ", "Your report\n  [[as_document]] MEDIA:{folder}/"])
+def test_a_line_tag_never_sends_a_shorter_file_for_a_missing_name(folder, monkeypatch, files, name, tag):
+    for file in files:
+        (folder / file).write_bytes(b"x")
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", tag.format(folder=folder) + name, require_media=True)
+    send.assert_not_awaited()
+    assert "Nothing was sent" in result["error"] and "not found" in result["error"]
+
+
+@pytest.mark.parametrize("exists", [False, True])
+@pytest.mark.parametrize("tag", ["MEDIA: ", "Your report\n  MEDIA:{folder}/"])
+def test_a_line_tag_no_quote_can_go_around_is_refused(folder, monkeypatch, exists, tag):
+    name = "report.pdf \"Bob's draft\" `v2`"
+    for file in ("report.pdf", *([name] if exists else [])):
+        (folder / file).write_bytes(b"x")
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", tag.format(folder=folder) + name, require_media=True)
+    send.assert_not_awaited()
+    assert f"Nothing was sent: cannot attach {folder}/{name} (" in result["error"]
+
+
+@pytest.mark.parametrize("message, path", [
+    ("MEDIA: report.pdf `draft`", "report.pdf `draft`"), ('MEDIA: "report.pdf `draft`" for you', "report.pdf `draft`"),
+    ("MEDIA: report.pdf ```\nsome code\n```", "report.pdf ```"), ("MEDIA: report.pdf `a MEDIA: chart.png b`", "report.pdf `a")])
+def test_a_line_tag_the_extractor_reads_as_another_file_is_refused(folder, monkeypatch, message, path):
+    (folder / "report.pdf").write_bytes(b"x")
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", message, require_media=True)
+    send.assert_not_awaited()
+    assert f"Nothing was sent: cannot attach {folder}/{path}" in result["error"]
+
+
+@pytest.mark.parametrize("name, written", [
+    ("it`s.pdf", "it`s.pdf"), ("a\"b'c`d.pdf", "a\"b'c`d.pdf"), ("report.pdf。", "report.pdf。。")])
+def test_a_line_tag_sends_the_odd_name_that_exists_not_its_neighbour(folder, monkeypatch, name, written):
+    for file in ("report.pdf", name):
+        (folder / file).write_bytes(b"x")
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", "MEDIA: " + written, require_media=True)
+    assert result["success"] is True
+    assert [sent for sent, _ in send.await_args.kwargs["media_files"]] == [str((folder / name).resolve())]
+
+
+@pytest.mark.parametrize("message, sent, text", [
+    ('MEDIA: "chart.png" for you', ["chart.png"], "for you"), ("MEDIA: my notes.pdf.", ["my notes.pdf"], ""),
+    ("MEDIA: my notes.pdf。", ["my notes.pdf"], "。"),
+    ("MEDIA:chart.png MEDIA: my notes.pdf", ["chart.png", "my notes.pdf"], ""),
+    ("see MEDIA: Makefile for report.pdf", ["Makefile"], "see  for report.pdf"),
+])
+def test_what_may_still_follow_a_tag_on_its_line(folder, monkeypatch, message, sent, text):
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", message, require_media=True)
+    assert result["success"] is True
+    assert [path for path, _ in send.await_args.kwargs["media_files"]] == [str((folder / name).resolve()) for name in sent]
+    assert send.await_args.args[3].split() == text.split()
 
 
 @pytest.mark.parametrize("start", ["", "Reports "])
