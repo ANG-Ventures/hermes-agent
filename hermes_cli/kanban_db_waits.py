@@ -227,11 +227,12 @@ def _specs(kind, data, body, at):
     if data.get('waits'):
         return [(name, _target(name, target), None) for name, target in data['waits']]
     if kind == 'block_loop_detected':
-        return [spec for spec in _text_specs(at, data.get('reason')) if spec[0] in ('ruling', 'person_step')]
+        questions = [spec for spec in _text_specs(at, data.get('reason')) if spec[0] in ('ruling', 'person_step')]
+        return questions or ([('person_step', 'triage', None)] if data.get('kind') == 'needs_input' else [])
     if data.get('source') == 'initial_status':
         return [('start_hold', None, None)]
     if kind == 'blocked' and data.get('kind') == 'transient' and HOST_TRANSIENT_REASON_RE.search(data.get('reason') or ''):
-        return [('host_load', None, None)]
+        return [('host_load', None, None), *_text_specs(at, data.get('reason'), body)]
     if kind == 'gave_up':
         return [('breaker', data.get('trigger_outcome') or 'gave_up', None)]
     wake = {'scheduled': 'until', 'schedule_wake_set': 'wake_at'}.get(kind)
@@ -241,7 +242,10 @@ def _specs(kind, data, body, at):
             # Only a deferred block declares an early release alongside its deadline.
             timer.extend(_text_specs(at, data.get('reason')))
         return timer
-    return _text_specs(at, data.get('reason'), body) or _UNKNOWN
+    specs = _text_specs(at, data.get('reason'), body)
+    if not specs and data.get('kind') == 'needs_input' and data.get('rekind_reason') != 'no_open_parent':
+        return [('person_step', 'needs_input', None)]
+    return specs or _UNKNOWN
 
 
 def _text_specs(at, *texts):
@@ -267,12 +271,19 @@ def _text_specs(at, *texts):
     return []
 
 
+def _counter_only(data):
+    return 'effective_limit' in data and not data.get('sticky') and not data.get('block_kind')
+
+
 def _open(conn, task_id, specs, data, event_id, run_id, source):
     for name, target, due in specs:
         wid = open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
                   reason=data.get('reason'), resume_status=data.get('source_status'),
                   release_by='operator' if name in _OPERATOR else 'auto',
                   source=source, event_id=event_id, run_id=run_id)
+        # Keep provenance across pruning without imposing a second, sticky limit.
+        if name == 'breaker' and _counter_only(data):
+            close_waits(conn, task_id, ids=[wid], state='released', closed_by='retry_limit')
         if source == 'backfill' and event_id is not None:
             conn.execute('UPDATE task_waits SET opened_at=(SELECT created_at FROM task_events WHERE id=?) WHERE id=?',
                          (event_id, wid))
@@ -308,7 +319,9 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             return
         status = status or row[0]
     if kind == 'assigned' and data.get('assignee') and data.get('assignee') != data.get('from'):
-        close_waits(conn, task_id, scope='park', kind='breaker', state='released', closed_by='assigned')
+        # The paired explicit block of a typed failure still requires an unblock.
+        if not conn.execute('SELECT block_kind FROM tasks WHERE id=?', (task_id,)).fetchone()[0]:
+            close_waits(conn, task_id, scope='park', kind='breaker', state='released', closed_by='assigned')
     if status not in PARKED and status != 'triage':
         close_waits(conn, task_id, scope='park', state='released')
     elif kind in OPENERS:
@@ -383,6 +396,9 @@ def _repair(conn, task_id, status, body, waits, *, apply):
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
             if closer != 'wait_reconcile' and not stale and (origin is not None or (eid is None and audit)):
                 missing.discard((name, target, due))
+        elif (name == 'breaker' and writer in ('event', 'backfill') and kind == 'gave_up'
+              and _counter_only(data)):
+            replace.append(wid)
         elif stale or (status == 'triage' and not specs) or ((name == 'unknown' or (eid and writer in ('event', 'backfill')))
                        and (name, target, due) not in specs):
             replace.append(wid)
@@ -434,6 +450,10 @@ def pending_repairs(conn):
         if switch == 'on':
             raise
         records.failed('waits', exc)
+        # A long-lived connection can still carry the previous on-mode trigger.
+        # SQLite resolves its table even for unrelated status updates.
+        from hermes_cli import kanban_lifecycle_guards
+        kanban_lifecycle_guards.install(conn)
         return []
 
 

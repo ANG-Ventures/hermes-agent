@@ -190,3 +190,68 @@ def test_other_park_prevents_creation_release(c):
     c.execute("UPDATE tasks SET status='done' WHERE id=?", (p,))
     assert not kb.recompute_ready(c)
     assert not kb.requeue_host_transient_blocks(c, note='ok')
+
+
+@pytest.mark.parametrize('count', [1, kb.BLOCK_RECURRENCE_LIMIT])
+def test_plain_question(c, count):
+    t = card(c)
+    for i in range(count):
+        if i:
+            assert kb.unblock_task(c, t)
+        assert kb.block_task(c, t, kind='needs_input', reason='Waiting on deployment')
+    for _ in range(2):
+        assert [r['task_id'] for r in kb.needs_input_page_candidates(c)] == [t]
+        c.execute('DELETE FROM task_waits')
+        waits.reconcile(c)
+    kb.add_comment(c, t, 'apollo', 'APOLLO RULED yes')
+    assert not kb.needs_input_page_candidates(c)
+
+
+def test_budget_uses_current_limit(c):
+    from hermes_cli.kanban_db_dispatch import _record_task_failure
+    t = card(c)
+    assert _record_task_failure(c, t, 'crash', outcome='crashed', failure_limit=1)
+    assert not kb.recompute_ready(c, failure_limit=1)
+    prune(c)
+    assert kb.recompute_ready(c, failure_limit=2) == 1
+
+
+def test_typed_failure_requires_unblock(c):
+    from hermes_cli.kanban_db_dispatch import _record_task_failure
+    t = card(c)
+    assert _record_task_failure(c, t, 'provider denied access', outcome='provider_rejected',
+                                force_trip=True, block_kind='capability')
+    prune(c)
+    assert kb.assign_task(c, t, 'coder')
+    assert not kb.recompute_ready(c)
+    assert kb.unblock_task(c, t)
+
+
+def test_host_with_event(c):
+    t = card(c)
+    assert kb.block_task(c, t, kind='transient', reason='EAGAIN\nunblock_when: event:build.done')
+    assert not kb.requeue_host_transient_blocks(c, note='ok', min_blocked_seconds=0)
+    assert {w.kind for w in waits.park(c, t)} == {'host_load', 'event'}
+
+
+@pytest.mark.parametrize('body', ['unblock_when: event:new', ''])
+def test_event_edit_before_schedule(c, body):
+    t = card(c, body='unblock_when: event:old')
+    assert kb.block_task(c, t, kind='transient', reason='waiting')
+    assert kb.edit_task(c, t, body=body)
+    if not body:
+        with pytest.raises(ValueError, match='wake'):
+            kb.schedule_task(c, t)
+        return
+    assert kb.schedule_task(c, t)
+    assert [w.target for w in waits.park(c, t)] == ['new']
+    assert not waits.pending_repairs(c)
+
+
+def test_shadow_unreadable_promotes(c, home):
+    parent = card(c)
+    card(c, parents=[parent])
+    c.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
+    rec.switch(home, waits='shadow')
+    c.execute('DROP TABLE task_waits')
+    assert kb.recompute_ready(c) == 1
