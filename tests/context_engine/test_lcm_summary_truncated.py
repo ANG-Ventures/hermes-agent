@@ -47,6 +47,13 @@ def test_cut_off_summary_is_retried_as_bullets(send):
     assert [label for _m, _cap, label in calls] == ["truncated", None]
 
 
+def test_a_schema_failed_summary_is_not_stored(send):
+    replies = iter([_reply(PARTIAL, "schema_enforcement_failed"), _reply("- whole", "stop")])
+    calls = send(lambda model, cap: next(replies))
+    assert _run() == ("- whole", 2)
+    assert [label for _m, _cap, label in calls] == ["schema_enforcement_failed", None]
+
+
 @pytest.mark.parametrize("budget, l1_cap, l2_cap", [(1000, 16_000, 16_000), (6000, 16_000, 16_000), (12_000, 24_000, 16_000)])
 def test_every_summary_call_leaves_room_for_thinking(send, budget, l1_cap, l2_cap):
     calls = send(lambda model, cap: _reply(PARTIAL, "length"))
