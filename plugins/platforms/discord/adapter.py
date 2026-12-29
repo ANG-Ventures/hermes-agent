@@ -3684,9 +3684,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if finalize:
                 await self._record_response_async((metadata or {}).get("reply_to_message_id"), result, content, True)
             return result
-        except Exception as e:  # pragma: no cover - defensive logging
-            logger.error("[%s] Failed to edit Discord message %s: %s", self.name, message_id, e, exc_info=True)
-            return SendResult(success=False, error=str(e))
+        except Exception as e:  # health: allow BLE001 -- _failed_edit logs and types the result
+            return self._failed_edit(e, message_id)
 
     @staticmethod
     def _is_reply_reference_rejected(err: Exception) -> bool:
@@ -3720,11 +3719,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return SendResult(success=True, message_id=message_id)
         try:
             await msg.edit(content=chunks[0])
-        except Exception as e:
-            logger.error(
-                "[%s] Overflow split: first-chunk edit failed: %s", self.name, e, exc_info=True,
-            )
-            return SendResult(success=False, error=str(e))
+        except Exception as e:  # health: allow BLE001 -- _failed_edit logs and types the result
+            return self._failed_edit(e, message_id)
         continuation_ids: list[str] = []
         delivered = 1
         prev_msg = msg

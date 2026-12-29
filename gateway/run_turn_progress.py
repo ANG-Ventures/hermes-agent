@@ -19,7 +19,7 @@ from agent.replay_cleanup import strip_stale_dangerous_confirmations
 from gateway import early_tool_line
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
-from gateway.platforms.base import BasePlatformAdapter
+from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.helpers import typing_metadata_for_turn
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
@@ -857,12 +857,16 @@ class GatewayTurnProgressMixin:
 
     async def _edit_progress_message(self, st, message_id: str, content: str):
         ctx = self._ctx
+        if ctx.status_thread_closed():
+            return SendResult(success=False, error="thread archived")
         kwargs = {"chat_id": ctx.source.chat_id, "message_id": message_id, "content": content}
         if getattr(st.adapter, "REQUIRES_EDIT_FINALIZE", False):
             kwargs["finalize"] = True
         if st._edit_accepts_metadata:
             kwargs["metadata"] = ctx._progress_metadata
-        return await st.adapter.edit_message(**kwargs)
+        result = await st.adapter.edit_message(**kwargs)
+        ctx.status_thread_closed(result)
+        return result
 
     @staticmethod
     def _progress_text(lines: list) -> str:
@@ -893,6 +897,8 @@ class GatewayTurnProgressMixin:
 
     async def _send_progress_text(self, st, text: str):
         ctx = self._ctx
+        if ctx.status_thread_closed():
+            return SendResult(success=False, error="thread archived")
         result = await st.adapter.send(
             chat_id=ctx.source.chat_id, content=text, reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata,
         )

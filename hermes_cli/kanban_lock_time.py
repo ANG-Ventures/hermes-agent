@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
+from pathlib import Path
 from typing import Optional
 
 from hermes_cli import kanban_db_connect as kbc, kanban_journal
+from hermes_cli.kanban_db_board_registry import PINNED_SLUG, raw_db_pin
 from hermes_cli.kanban_slow_write import TimedConnection, TxnClock, journal_step
 
 
@@ -22,6 +24,34 @@ def _open_journal(conn: sqlite3.Connection, board: Optional[str]) -> Optional[ka
         return None
     entry[1].append(kanban_journal.OpenJournal(board))
     return entry[1][-1]
+
+
+def journal_board(conn: sqlite3.Connection, known: Optional[list] = None):
+    """The board of the journal lines on ``conn``, looked up once per ``write_txn``, which keeps it in ``known``. The
+    lookup goes through every board's directory: in a busy gateway one took up to 1.8 s of the write lock
+    (t_de07374d). It is made again when it named no board, and when the file it named is no longer the one ``conn`` has
+    open: a board can be re-pointed while the write waits for the lock. That check is one ``stat`` per line."""
+    if known is None:
+        entry = kbc._POST_COMMIT.get(id(conn))
+        known = entry[2] if entry is not None and entry[0] is conn else []
+    opened = getattr(conn, "_hermes_open_identity", None)
+    if known:
+        board, file = known[0]
+        if kbc._kb._path_identity(file or Path(raw_db_pin()).expanduser()) == opened:
+            return board
+        known.clear()
+    board = kbc._kb._journal_board_slug(conn)
+    if isinstance(board, str) and opened is not None:
+        # The pin's own board is whatever file the pin names now, so its path is not kept.
+        known.append((board, None if board == PINNED_SLUG else kbc._kb._board_db_path_ignoring_pin(board)))
+    return board
+
+
+def known_board(conn: sqlite3.Connection) -> list:
+    """:func:`journal_board` before the lock is taken: what the ``write_txn`` starts with as ``known``."""
+    known: list = []
+    journal_board(conn, known)
+    return known
 
 
 def _is_wal(conn: sqlite3.Connection) -> bool:
@@ -81,7 +111,7 @@ def commit(conn: sqlite3.Connection, clock: TxnClock) -> None:
 
 
 @contextlib.contextmanager
-def heartbeat_txn(conn: sqlite3.Connection):
+def heartbeat_txn(conn: sqlite3.Connection, *, journals: bool = False):
     """``write_txn`` for a write that only says "still alive": the lock is held without waiting for the disk. Never for
     card state, nor for a heartbeat with a note: somebody wrote that.
 
@@ -103,7 +133,7 @@ def heartbeat_txn(conn: sqlite3.Connection):
             if relaxed:
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.execute("PRAGMA wal_autocheckpoint=0")
-            with kbc.write_txn(conn):
+            with kbc.write_txn(conn, journals=journals):
                 yield conn
         finally:
             if relaxed:

@@ -6,14 +6,54 @@ allowing uncited attributions. Deploy the checker before this runtime seat.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import os
+from collections.abc import Iterator
+from contextvars import ContextVar
 from pathlib import Path
+from types import ModuleType
+from typing import Optional
+
+# The checker :func:`checker_loaded` has loaded: ``(its path, the module)``.
+_LOADED: ContextVar[Optional[tuple[Path, ModuleType]]] = ContextVar("kanban_citation_checker", default=None)
 
 
 def _fleet_root() -> Path:
     from hermes_constants import get_default_hermes_root
     return get_default_hermes_root()
+
+
+def _checker_path() -> Path:
+    return _fleet_root() / "scripts/lints/ruling-citation-lint.py"
+
+
+def _load(path: Path) -> ModuleType:
+    loaded = _LOADED.get()
+    if loaded is not None and loaded[0] == path:
+        return loaded[1]
+    spec = importlib.util.spec_from_file_location("_kanban_ruling_citation", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("no citation checker loader")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@contextlib.contextmanager
+def checker_loaded() -> Iterator[None]:
+    """Load the checker now, for every check until this closes. Put it around a board write that comments under its
+    lock (t_de07374d). One that does not load is left to the check, which refuses."""
+    path = _checker_path()
+    loaded = None
+    if path.is_file():
+        with contextlib.suppress(Exception):
+            loaded = (path, _load(path))
+    token = _LOADED.set(loaded)
+    try:
+        yield
+    finally:
+        _LOADED.reset(token)
 
 
 def validate_fields(conn, fields) -> None:
@@ -26,15 +66,11 @@ def validate_fields(conn, fields) -> None:
         fields = [(name, text) for name, text in fields if name == "body"]
     if not fields:
         return
-    path = _fleet_root() / "scripts/lints/ruling-citation-lint.py"
+    path = _checker_path()
     if not path.is_file():
         return
     try:
-        spec = importlib.util.spec_from_file_location("_kanban_ruling_citation", path)
-        if spec is None or spec.loader is None:
-            raise ImportError("no citation checker loader")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        module = _load(path)
 
         def comment_cites(cid):
             row = conn.execute("SELECT body FROM task_comments WHERE id=?", (cid,)).fetchone()

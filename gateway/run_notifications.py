@@ -29,6 +29,7 @@ from gateway.queue_mgmt import _refusal_log_reset, _refusal_log_suffix
 from gateway.session import SessionSource, SessionStore
 from gateway.run_busy import WATCH_NOTIFICATION_META, _WATCH_NOTIFICATION_TYPES, chat_queue_in_process
 from gateway.session_detached import batch_admission_route, detached_session_id, follow_detached_pin
+from gateway.session_identity import warn_missing_scope
 from gateway.session_local_recovery import restore_completion_route
 from gateway.run_profile_home import completion_event_scope_or_refuse
 from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
@@ -765,19 +766,13 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         def _opt(field: str) -> Optional[str]:
             return str(evt.get(field) or derived.get(field) or "").strip() or None
 
-        scope_id = _opt("scope_id")
-        if scope_id is None and chat_type not in ("dm", "thread"):
-            # Reconstructed scoped-chat source without scope_id: a relay connector's tenant guard may
-            # decline the reply. Warn, don't fail (native adapters need no scope_id).
-            logger.warning(
-                "Synthetic event source for %s chat=%s (%s) reconstructed "
-                "without scope_id; scoped relay egress may be declined by "
-                "the connector's tenant guard (user_id fallback only).", platform_name, chat_id, chat_type,
-            )
-        return SessionSource(
+        source = SessionSource(
             platform=platform, chat_id=chat_id, chat_type=chat_type, thread_id=_opt("thread_id"),
-            user_id=_opt("user_id"), user_name=_opt("user_name"), scope_id=scope_id, profile=profile,
+            user_id=_opt("user_id"), user_name=_opt("user_name"), scope_id=_opt("scope_id"), profile=profile,
         )
+        if not evt.get("caller_reports_scope"):
+            warn_missing_scope(source)
+        return source
 
     async def _drain_watch_notifications(self, completion_queue) -> None:
         """Consume queued watch events and inject them when notifications are enabled.

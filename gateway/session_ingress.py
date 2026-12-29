@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 
+from gateway.platforms.base_delivery_ledger import USER_STOP
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 from gateway.run_turn_setup_guard import TURN_MARKER_ATTRS
 from gateway.session_envelope import restore_native
@@ -175,7 +176,7 @@ def cancel_owed_reply(authority, route):
             expected = getattr(authority.runner._adapter_for_source(source), '_expected_cancelled_tasks', set())
             expected.add(sender)  # reported as cancelled, not failed
             sender.add_done_callback(expected.discard)
-            sender.cancel()
+            sender.cancel(USER_STOP)  # nothing is owed: the next boot does not send it either
 
 
 def _marker_adopters(authority):

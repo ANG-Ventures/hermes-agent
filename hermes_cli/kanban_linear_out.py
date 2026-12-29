@@ -954,12 +954,13 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
     """The decision on the pre-read ``remote``, before any send: ``(CONFIRMED, "")`` when Linear holds it already,
     ``CONFLICT`` when a person changed the card's text or a confirmed comment has diverged, None = send it (card
     text about to be sent is stored first). ``verdict``: of ``kanban_linear_person.judge``, for a ``person_edits`` card."""
+    from hermes_cli import kanban_linear_person as person
     if rev.kind == "card" and remote and remote.get("status_request"):
         reason = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
         if reason:
             return CONFLICT, reason
     if _matches(remote, rev.payload, _loose(conn, rev)):
-        _confirm(conn, rev, remote)
+        person.confirm(conn, rev, remote, verdict is not None)
         return CONFIRMED, ""
     if rev.kind == "comment" and conn.execute(
             "SELECT 1 FROM kanban_linear_out_confirmed WHERE kind = 'comment' AND key = ? AND generation < ?",
@@ -975,7 +976,6 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
             found["body"], (rev.payload.get("state") or {}).get("body")) and not agent_released(conn, rev.key):
         _hold(conn, rev, remote, ORIGIN_LINE, comments)   # H1: an unsupported record; nothing is sent over it
         return CONFLICT, ORIGIN_LINE
-    from hermes_cli import kanban_linear_person as person
     held = person.edits(conn, rev, remote) if verdict is None else verdict.held
     if held:   # B3: one hold for every field a person changed, both values of priority in the record, nothing sent
         _hold(conn, rev, remote, _hold_reason(rev, remote, held), comments)
@@ -985,7 +985,7 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
         with _txn(conn):  # before the send: a later pre-read of this text is our own write, not a person's
             found = _texts(remote)
             local = rev.payload["state"].get("body")
-            sending = _text_values(_guarded(rev.payload))
+            sending = {f: v for f, v in _text_values(_guarded(rev.payload)).items() if not verdict or f not in verdict.left_out}
             if found is not None and conn.execute(
                     "SELECT 1 FROM kanban_linear_out_text WHERE card = ? AND field IN ('title', 'body') "
                     "AND hash IS NOT NULL", (rev.key,)).fetchone():
@@ -1005,6 +1005,7 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
                 raised: bool, comments: Any, transport: Any = None) -> tuple[str, str]:
     """The decision on the read-back ``remote`` of a sent revision (``raised``: the send raised, outcome unknown).
     A card of a ``person_edits`` board is judged by ``kanban_linear_person.after_send``."""
+    from hermes_cli import kanban_linear_in as li, kanban_linear_person as person
     reason = "send_uncertain" if raised else "readback_absent"
     if rev.kind == "card" and remote and remote.get("status_request"):
         if not raised:   # the one write over the person's state went out: a state still off is a new request
@@ -1013,11 +1014,10 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         held = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
         return (CONFLICT, held) if held else (PENDING, reason)
     if _matches(remote, rev.payload, _loose(conn, rev)):
-        _confirm(conn, rev, remote)
+        person.confirm(conn, rev, remote, getattr(transport, "person_edits", False))
         return CONFIRMED, ""
     if rev.kind == "comment" and remote and remote.get("comment_refusal"):
         return PENDING, f"comment {rev.key}: {remote['comment_refusal']}"
-    from hermes_cli import kanban_linear_in as li, kanban_linear_person as person
     if rev.kind == "card" and remote and getattr(transport, "person_edits", False):
         return person.after_send(conn, transport, rev, before, remote, raised)
     if remote and remote.get("ack_changes"):
@@ -1512,7 +1512,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                     tally[card][3].add(rev.key)
                 continue
             if i not in after:
-                person.landed_unread(conn, transport, rev, i in raised or alias_error)
+                person.landed_unread(conn, transport, rev, before, i in raised or alias_error)
                 stop(card, PENDING, "read_failed")
                 continue
             # a reply naming another alias's error may have applied none of this one (live Linear rolls the whole
@@ -1606,6 +1606,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             if stands == "person":
                 conn.execute("UPDATE tasks SET title = ?, body = ?, priority = CASE WHEN ? THEN ? ELSE priority END WHERE id = ?",
                              (found["title"], found["body"], held_priority and "priority" in baseline, live["priority"], card))
+                kb.sync_body(conn, card, found["body"])
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
     return found
 

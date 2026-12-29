@@ -41,6 +41,13 @@ CLOSE_ON_LIB = textwrap.dedent(r'''
             return {"kind": "cron"}
         return None
 
+    def without_answers(con, tid, body):
+        # The fleet's rule, short: a line that is a recorded follow-up plus a card id or a reason is no gate.
+        items = [x for (s,) in con.execute("SELECT summary FROM task_runs WHERE task_id=?", (tid,))
+                 for x in str(s or "").split("follow-ups:")[-1].splitlines() if x.startswith("- ")]
+        return "\n".join(ln for ln in body.split("\n") if not any(
+            re.fullmatch(re.escape(x) + r" (?:t_[0-9a-f]{8}|dropped -- .+)", ln.strip()) for x in items))
+
     def _hold_verdict(rec):
         v = re.sub(r"[-\s]+", "_", str(rec.get("verdict") or "").strip().upper())
         return v in ("CHANGES_REQUESTED", "REQUEST_CHANGES", "BLOCK", "BLOCKED", "REJECT", "REJECTED")
@@ -104,6 +111,8 @@ def fleet(tmp_path, monkeypatch):
     for var in [k for k in os.environ if k.startswith("HERMES_KANBAN") and k != "HERMES_KANBAN_HOME"]:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HERMES_PROFILE", "daedalus")
+    # A run typed in an agent's shell: the CLI would refuse an inline --body with backticks before the guard sees it.
+    monkeypatch.delenv("HERMES_AGENT", raising=False)
     guard._LIB_CACHE.clear()
     kb._INITIALIZED_PATHS.clear()
     assert str(kb.kanban_db_path()).startswith(str(tmp_path))
@@ -156,7 +165,7 @@ def test_tool_and_cli_refuse_through_add_comment(fleet, capsys, body):
 def test_both_entry_points_route_through_the_one_function(fleet, capsys, monkeypatch):
     """With check_comment disabled, both surfaces write the body: no second check exists."""
     _, tid = fleet
-    monkeypatch.setattr(guard, "check_comment", lambda author, body: None)
+    monkeypatch.setattr(guard, "check_comment", lambda *a: None)
     assert _tool(tid, ACK_1047).get("ok") is True
     assert _cli(tid, ACK_1047, capsys)[0] == 0
     assert _comments(tid) == [ACK_1047, ACK_1047]
@@ -660,3 +669,92 @@ def test_a_granted_row_is_never_a_newer_gate_by_label(fleet, granted):
         assert guard.newer_release_comment(conn, tid, c1, "close-on: merged", "apollo") is None
         assert "not a release-bearing" in guard.newer_release_comment(conn, tid, granted_id, "close-on: merged",
                                                                       "apollo")
+
+
+# --- answering a follow-up that quotes the token (t_c2cebe14) ---------------------------------------------------
+QUOTES = "- hermes-skills: the page says prose with `close-on` in it is refused; name the exempt lines"
+STARTS = "- close-on: merged is described wrong in SPEC.md"
+CLOSE_RECEIPTS_SCRIPT = textwrap.dedent('''
+    import sqlite3, sys
+    con = sqlite3.connect(sys.argv[3])
+    said = [b for (b,) in con.execute("SELECT body FROM task_comments WHERE task_id=?", (sys.argv[4],))]
+    for (s,) in con.execute("SELECT summary FROM task_runs WHERE task_id=?", (sys.argv[4],)).fetchall():
+        for item in str(s or "").split("follow-ups:")[-1].splitlines():
+            if item.startswith("- ") and not any(item + " dropped -- " in b for b in said):
+                print(item)
+''')
+
+
+def _handed_back(home, tid, item, monkeypatch):
+    """The card's worker handed back with ``item`` as its follow-up; the operator is asked about it on complete."""
+    (home / "scripts" / "lib" / "close_receipts.py").write_text(CLOSE_RECEIPTS_SCRIPT, encoding="utf-8")
+    (home / "landing-policy.json").write_text(json.dumps({"close_followups": "on"}), encoding="utf-8")
+    monkeypatch.setenv("KANBAN_LANDING_POLICY", str(home / "landing-policy.json"))
+    monkeypatch.setattr(kc, "_profile_author", lambda: "default")
+    with kb.connect_closing() as conn:
+        run = kb.claim_task(conn, tid)
+        assert kb.request_review(conn, tid, summary=f"Done.\nfollow-ups:\n{item}\nfriction: none",
+                                 reviewer="human", expected_run_id=run.current_run_id)
+
+
+def _answer(home, tid, body, capsys):
+    """The documented way: the answer in a file."""
+    (home / "answers.md").write_text(body, encoding="utf-8")
+    top = argparse.ArgumentParser(prog="hermes")
+    kc.build_parser(top.add_subparsers(dest="command"))
+    rc = kc.kanban_command(top.parse_args(["kanban", "comment", tid, "--body-file", str(home / "answers.md")]))
+    return rc, capsys.readouterr().err
+
+
+def _complete(tid):
+    top = argparse.ArgumentParser(prog="hermes")
+    kc.build_parser(top.add_subparsers(dest="command"))
+    rc = kc.kanban_command(top.parse_args(["kanban", "complete", tid, "--summary", "merged"]))
+    with kb.connect_closing() as conn:
+        return rc, kb.get_task(conn, tid).status
+
+
+@pytest.mark.parametrize("item", [QUOTES, STARTS])
+def test_a_follow_up_that_quotes_the_token_is_answered_and_the_card_completes(fleet, capsys, monkeypatch, item):
+    home, tid = fleet
+    _handed_back(home, tid, item, monkeypatch)
+    assert _complete(tid) == (1, "review")
+    capsys.readouterr()
+    assert _answer(home, tid, f"{item} dropped -- not worth doing", capsys) == (0, "")
+    assert _complete(tid) == (0, "done")
+
+
+@pytest.mark.parametrize("body", [
+    ACK_1047,
+    QUOTES,                                                        # no ending
+    f"{QUOTES} dropped -- not worth doing\n{ACK_1047}",            # prose beside an answer
+    "- another line with `close-on` in it dropped -- not worth doing",
+    # The readers do not take this comment as automation, so a marker under an answer exempts nothing (7d60ec926b7b).
+    f"{QUOTES} dropped -- not worth doing\n[review-merge-pass]\nclose-on: merged too soon",
+])
+def test_the_token_outside_an_answer_is_still_refused(fleet, capsys, monkeypatch, body):
+    home, tid = fleet
+    _handed_back(home, tid, QUOTES, monkeypatch)
+    before = _comments(tid)
+    rc, err = _answer(home, tid, body, capsys)
+    assert rc != 0 and guard.REFUSAL_HINT in err
+    assert _comments(tid) == before
+
+
+def test_no_exemption_while_the_fleet_readers_do_not_skip_answers(fleet, capsys, monkeypatch):
+    home, tid = fleet
+    _handed_back(home, tid, QUOTES, monkeypatch)
+    lib = home / "scripts" / "lib" / "close_on.py"
+    lib.write_text(CLOSE_ON_LIB.replace("def without_answers", "def _absent"), encoding="utf-8")
+    guard._LIB_CACHE.clear()
+    assert _answer(home, tid, f"{QUOTES} dropped -- not worth doing", capsys)[0] != 0
+
+
+def test_an_answered_line_is_not_the_cards_newest_release_line(fleet, capsys, monkeypatch):
+    home, tid = fleet
+    _handed_back(home, tid, STARTS, monkeypatch)
+    hold = _post(tid, "apollo", HOLD)
+    answer = _post(tid, "apollo", f"{STARTS} dropped -- not worth doing")
+    rc, err = _cli_args(tid, "close-on: merged", capsys, "--if-latest-release", str(answer))
+    assert rc == 3 and "not a release-bearing comment" in err
+    assert _cli_args(tid, "close-on: merged", capsys, "--if-latest-release", str(hold))[0] == 0

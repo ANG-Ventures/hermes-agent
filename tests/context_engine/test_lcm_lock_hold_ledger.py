@@ -35,10 +35,11 @@ def _records(db: Path) -> list[dict]:
 
 
 def _plain(db: Path, **kwargs):
-    conn = guard_connection(sqlite3.connect(db, check_same_thread=False, **kwargs))
-    conn.execute("CREATE TABLE IF NOT EXISTS messages(a)")
-    conn.commit()
-    return conn
+    setup = sqlite3.connect(db)   # not guarded: on a slow disk this commit is a recorded hold of its own
+    setup.execute("CREATE TABLE IF NOT EXISTS messages(a)")
+    setup.commit()
+    setup.close()
+    return guard_connection(sqlite3.connect(db, check_same_thread=False, **kwargs))
 
 
 def test_a_slow_ingest_batch_is_recorded_with_its_writer_name(tmp_path, monkeypatch):

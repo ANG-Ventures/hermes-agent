@@ -380,10 +380,13 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
                                (new_body, tid, row["body"]))
             if cur.rowcount != 1:
                 continue
+            _kb.sync_body(conn, tid, new_body)
         if not _kb.unblock_task(conn, tid, comment=(AUTHOR, note, None, None)):
             with _kb.write_txn(conn):
-                conn.execute("UPDATE tasks SET body = ? WHERE id = ? AND status = 'blocked' AND body IS ?",
-                             (row["body"], tid, new_body))
+                cur = conn.execute("UPDATE tasks SET body = ? WHERE id = ? AND status = 'blocked' AND body IS ?",
+                                   (row["body"], tid, new_body))
+                if cur.rowcount == 1:
+                    _kb.sync_body(conn, tid, row["body"])
             continue
         with _kb.write_txn(conn):
             _kb._append_event(conn, tid, REROUTED_EVENT,

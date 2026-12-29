@@ -82,8 +82,9 @@ from hermes_cli import kanban_records as _krec
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
+from hermes_cli.kanban_db_attrs import sync_body
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
-from hermes_cli.kanban_identity import ask_once, audit_author, harness_made, harness_of
+from hermes_cli.kanban_identity import ask_once, audit_author, comments_inside as _comments_inside, harness_made, harness_of
 from hermes_cli.kanban_run_activity import run_heartbeat_stale
 from hermes_cli.kanban_comment_archive import bring_back, bring_back_parents
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
@@ -5535,7 +5536,8 @@ def _home_session_guarded(action: str, task_param: str = "task_id"):
             token = _MUTATION_ACTOR.set(None)
             pending_token = _PENDING_HOME_CHECK.set(pending)
             try:
-                result = fn(conn, *args, **kwargs)
+                with _comments_inside(override):    # an accepted override's comment is in the mutator's transaction
+                    result = fn(conn, *args, **kwargs)
             finally:
                 _PENDING_HOME_CHECK.reset(pending_token)
                 _MUTATION_ACTOR.reset(token)
@@ -6538,6 +6540,7 @@ def _insert_task_row(conn, fields):
     conn.execute('INSERT INTO tasks (' + ','.join(columns) + ') VALUES (' +
                  ','.join('?' for _ in columns) + ')', tuple(fields.values()))
     _krs.record_card_origin(conn, fields, facts)
+    sync_body(conn, fields['id'], fields.get('body'))
     _kbn.record_home(conn, fields['id'])
 
 
@@ -7012,7 +7015,7 @@ def create_task(
             # ``allow_nested=True``: graph builders (kanban_swarm.create_swarm)
             # compose create_task calls under one outer commit so the
             # dispatcher can never observe a partially constructed graph.
-            with write_txn(conn, allow_nested=True):
+            with write_txn(conn, allow_nested=True, journals=True):
                 if _fixed_id is not None and (occupant := _fixed_id_occupant(conn, task_id)):
                     raise FixedTaskIdOccupiedError(task_id, occupant)
                 # C5 #44 (PR #987): a parent re-homed between the birth
@@ -7552,6 +7555,26 @@ def _inherit_notify_subs(
     _kbn.record_home(conn, child_id)   # the parent's conversation may not be the child's
 
 
+def card_home_fields(conn: sqlite3.Connection, tasks: list[Task]) -> dict[str, dict]:
+    """Read-only show can precede schema migration. Project only columns the board has."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+    fields = ("home_kind", "home_conversation_id", "creator_session_id", "creator_class")
+    projection = [name if name in columns else "NULL" for name in fields]
+    if any(row[1] == "actor_session_id" for row in conn.execute("PRAGMA table_info(task_events)")):
+        projection[2] = (f"COALESCE({projection[2]}, (SELECT actor_session_id FROM task_events "
+                         "WHERE task_id = tasks.id AND kind = 'created' ORDER BY id LIMIT 1))")
+    # Keep a null entry if a task was purged after the initial read.
+    homes = {t.id: dict.fromkeys(fields) for t in tasks}
+    ids = list(homes)
+    for start in range(0, len(ids), 900):
+        batch = ids[start:start + 900]
+        for tid, *values in conn.execute(
+            f"SELECT id, {', '.join(projection)} FROM tasks WHERE id IN ({','.join('?' * len(batch))})", batch,
+        ):
+            homes[tid].update(zip(fields, values))
+    return homes
+
+
 def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
     row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     return _kar.whole_text(conn, Task.from_row(row)) if row else None
@@ -8024,6 +8047,7 @@ def set_no_worker(
 
 
 @_home_session_guarded("assign")
+@ask_once()
 def assign_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -8154,6 +8178,7 @@ def assign_task(
     return True
 
 
+@ask_once()
 def set_model_override(
     conn: sqlite3.Connection,
     task_id: str,
@@ -8658,6 +8683,7 @@ def _batch_write_mismatch(conn: sqlite3.Connection, write: BatchRouteWrite) -> O
     return None
 
 
+@ask_once()
 def apply_batch_route_writes(
     conn: sqlite3.Connection,
     writes: Sequence[BatchRouteWrite],
@@ -9102,7 +9128,7 @@ def _validate_comment_provenance(
 
 
 def _validate_comment_args(
-    author: str, body: str, *, kernel_approve: bool = False, conn=None, task_id: Optional[str] = None,
+    author: str, body: str, *, kernel_approve: bool = False, conn=None, task_id: Optional[str] = None, answers_on=None,
 ) -> None:
     """:func:`add_comment`'s author/body refusals (read-only with ``conn``), so a
     batch can judge every comment it will insert before its first write
@@ -9113,10 +9139,10 @@ def _validate_comment_args(
         raise ValueError("comment body is required")
     if not author or not author.strip():
         raise ValueError("comment author is required")
-    # The one place every comment writer shares, so the body is exact (t_ebc8eb87).
+    # The one place every comment writer shares, so the body is exact (t_ebc8eb87). answers_on: the plain comment's card.
     from hermes_cli.kanban_close_on_guard import check_approve_stamp, check_comment
 
-    check_comment(author, body)
+    check_comment(author, body, conn, answers_on)
     if not kernel_approve:
         check_approve_stamp(author, body)
     _check_flagship_override_body(author, body)
@@ -9185,7 +9211,7 @@ def add_comment(
     card, author, verb and session inside the insert's transaction; else
     :class:`~hermes_cli.kanban_sign_grants.GrantRefused` and nothing is written.
     """
-    _validate_comment_args(author, body, kernel_approve=_kernel_approve, conn=conn)
+    _validate_comment_args(author, body, kernel_approve=_kernel_approve, conn=conn, answers_on=task_id)
     if claimed_author is not None:
         if not isinstance(claimed_author, str) or not claimed_author.strip():
             raise ValueError("claimed_author must be a non-empty string")
@@ -9214,9 +9240,8 @@ def add_comment(
                 claimed_author, if_latest_release,
             )
     if os.environ.get("HERMES_CRON_JOB_ID"):
-        # A scheduled script's first comment can race the scheduler recording its child
-        # (Prism dc3374f870f1): wait for that, bounded, before taking the write lock. Grants
-        # nothing; the proof still runs inside the transaction.
+        # A scheduled script's first comment can race the scheduler recording its child (Prism dc3374f870f1): wait
+        # for that, bounded, before taking the write lock. Grants nothing; the proof runs inside the transaction.
         from hermes_cli.kanban_identity import await_cron_comment_receipt
 
         await_cron_comment_receipt()
@@ -9298,7 +9323,7 @@ def _add_comment_txn(
     # compose comment writes under one outer commit.
     signer = author.strip()
     said = _krv.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
-    with write_txn(conn, allow_nested=True):
+    with write_txn(conn, allow_nested=True, journals=True):
         if grant_id is not None:
             # A grant's expiry is judged when the write lock is held, not when the caller asked
             # (Prism 4b338b50d765).
@@ -9699,11 +9724,10 @@ _NO_JOURNAL_BOARD = object()
 def _journal_board_slug(conn: Optional[sqlite3.Connection] = None):
     """Board slug for a journal record of a write on ``conn``.
 
-    With a connection: :func:`board_for_conn`, the one resolver revoke uses too, so every record
-    of one board lands in ONE journal, a pinned off-layout board included (Prism 826db72bcf2d).
-    A connection no board owns (snapshot, forensics copy) returns :data:`_NO_JOURNAL_BOARD` and
-    the caller journals nothing (Prism 77b7e56c0d2c). Without one: the ambient board. Never
-    raises; an error degrades to ``None`` (the ``default`` journal).
+    With a connection: :func:`board_for_conn`, the one resolver revoke uses too, so every record of one board lands
+    in ONE journal, a pinned off-layout board included (Prism 826db72bcf2d). A connection no board owns (snapshot,
+    forensics copy) returns :data:`_NO_JOURNAL_BOARD` and the caller journals nothing (Prism 77b7e56c0d2c). Without
+    one: the ambient board. Never raises; an error degrades to ``None`` (the ``default`` journal).
     """
     try:
         if conn is not None:
@@ -9717,11 +9741,9 @@ def _journal_board_slug(conn: Optional[sqlite3.Connection] = None):
 def _journal_append(conn: sqlite3.Connection, task_id, kind, payload, **kw) -> None:
     """Best-effort journal append under ``conn``'s board; skipped for an unowned connection."""
     try:
-        board = _journal_board_slug(conn)
-        if board is _NO_JOURNAL_BOARD:
-            return
         from hermes_cli import kanban_lock_time as klt
-
+        if (board := klt.journal_board(conn)) is _NO_JOURNAL_BOARD:
+            return
         _krec.journal(conn, lambda: klt.append_journal_line(conn, board, task_id, kind, payload, **kw))
     except Exception:  # pragma: no cover - the journal is a net, never a gate
         pass
@@ -10206,14 +10228,45 @@ def _resume_phase_for_park(conn: sqlite3.Connection, task_id: str, status: str) 
     return "ready"
 
 
+def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int) -> Optional[str]:
+    """The status this ``todo``/``blocked`` card moves to now, None when it stays. Reads only."""
+    task_id, cur_status = row["id"], row["status"]
+    parents = conn.execute(
+        "SELECT t.status, l.kind FROM tasks t "
+        "JOIN task_links l ON l.parent_id = t.id "
+        "WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?)",
+        (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
+    ).fetchall()
+    if cur_status == "blocked" and _has_sticky_block(conn, task_id):
+        # Explicit worker/operator blocks always require an unblock. Parentless creation holds are the
+        # human-ops/R3 gate and remain sticky too. Only a creation hold backed by a real dependency edge may
+        # auto-release; a released after-merge edge (now derived-from) was one (t_ab2499c5).
+        if _latest_block_source(conn, task_id) != "initial_status" or not (
+                parents or _had_after_merge_release(conn, task_id)):
+            return None
+    # A still-present after-merge edge is open even past a done parent.
+    if not all(p["status"] in ("done", "archived") and p["kind"] != LINK_KIND_AFTER_MERGE for p in parents):
+        return None
+    resume_status = _resume_status_from_events(conn, task_id)
+    if resume_status == "ready" and is_human_reviewer(row["assignee"]):
+        return None
+    if cur_status == "blocked":
+        # At the breaker limit, no auto-recovery (else block -> recover -> respawn -> exhaust -> block
+        # forever). The counter is preserved so it accumulates across cycles.
+        limit = row["max_retries"] if row["max_retries"] is not None else failure_limit
+        if int(row["consecutive_failures"] or 0) >= int(limit):
+            return None
+    return resume_status
+
+
 def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
     """Promote ``todo``/``blocked`` tasks whose parents are all done/archived;
     returns the count. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
 
-    ``blocked`` is skipped when sticky (explicit ``kanban_block``) or when
-    ``consecutive_failures`` reached the limit (else the breaker could never
-    trip). Limit order matches ``_record_task_failure``: ``max_retries`` >
-    ``failure_limit`` > ``DEFAULT_FAILURE_LIMIT``.
+    The cards are read before the lock, and it is taken only when one of them moves; that card is read again under
+    it. The read is some 1,400 short statements on the live board, and each one waits for the GIL: in a busy gateway
+    they held the lock for up to 9 s (t_11adcb4c). A card that comes due after the read is promoted by the call that
+    follows the write that made it so.
 
     ``blocked`` tasks are also considered for promotion (so a task
     blocked purely by a parent dependency unblocks itself when the
@@ -10226,78 +10279,36 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
        least one ``blocks`` parent and every such parent is terminal.
 
     2. The task's ``consecutive_failures`` has reached the effective
-       failure limit.  This prevents infinite retry loops when a task
-       repeatedly exhausts its iteration budget: without this guard the
-       counter would reset on every recovery cycle and the circuit
-       breaker could never trip (#35072).
-
-    The effective failure limit resolves in the same order as the
-    circuit breaker in ``_record_task_failure`` so the two never
-    disagree about when a task is permanently blocked:
-
-      1. per-task ``max_retries`` if set
-      2. caller-supplied ``failure_limit`` (the dispatcher passes the
-         ``kanban.failure_limit`` config value through ``dispatch_once``)
-      3. ``DEFAULT_FAILURE_LIMIT``
+       failure limit, else the breaker could never trip (#35072). The limit
+       resolves as in ``_record_task_failure``: per-task ``max_retries``,
+       then ``failure_limit`` (the dispatcher passes ``kanban.failure_limit``),
+       then ``DEFAULT_FAILURE_LIMIT``.
     """
     if failure_limit is None:
         failure_limit = _kbd.DEFAULT_FAILURE_LIMIT
     from hermes_cli import kanban_after_merge as _am
     _am.release_prless_closed_parents(conn)
+    cards = ("SELECT id, status, assignee, consecutive_failures, max_retries "
+             "FROM tasks WHERE status IN ('todo', 'blocked')")
+    due = [row["id"] for row in conn.execute(cards).fetchall() if _promotes_to(conn, row, failure_limit)]
+    if not due:
+        return 0
     promoted = 0
     with _krec.journal_at_commit(conn), write_txn(conn):
-        todo_rows = conn.execute(
-            "SELECT id, status, assignee, consecutive_failures, max_retries "
-            "FROM tasks WHERE status IN ('todo', 'blocked')"
-        ).fetchall()
-        for row in todo_rows:
-            task_id = row["id"]
-            cur_status = row["status"]
-            parents = conn.execute(
-                "SELECT t.status, l.kind FROM tasks t "
-                "JOIN task_links l ON l.parent_id = t.id "
-                "WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?)",
-                (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
-            ).fetchall()
-            if cur_status == "blocked" and _has_sticky_block(conn, task_id):
-                block_source = _latest_block_source(conn, task_id)
-                # A released after-merge edge (now derived-from) was a real
-                # dependency: its creation hold releases like a closed
-                # ``blocks`` parent's would (t_ab2499c5).
-                if block_source != "initial_status" or not (
-                        parents or _had_after_merge_release(conn, task_id)):
-                    # Explicit worker/operator blocks always require an unblock.
-                    # Parentless creation holds are the human-ops/R3 gate and
-                    # remain sticky too. Only a creation hold backed by at
-                    # least one real dependency edge may auto-release.
-                    continue
-            # A still-present after-merge edge is open even past a done parent.
-            if all(p["status"] in ("done", "archived") and p["kind"] != LINK_KIND_AFTER_MERGE
-                   for p in parents):
-                resume_status = _resume_status_from_events(conn, task_id)
-                if resume_status == "ready" and is_human_reviewer(row["assignee"]):
-                    continue
-                if cur_status == "blocked":
-                    # At the breaker limit, no auto-recovery (else block ->
-                    # recover -> respawn -> exhaust -> block forever). The
-                    # counter is preserved so it accumulates across cycles.
-                    failures = int(row["consecutive_failures"] or 0)
-                    task_limit = row["max_retries"]
-                    effective_limit = (
-                        int(task_limit) if task_limit is not None
-                        else int(failure_limit)
-                    )
-                    if failures >= effective_limit:
-                        continue
-                if resume_status == "review":
-                    _krv.record_resume(conn, task_id)
-                conn.execute("UPDATE tasks SET status = ? WHERE id = ? AND status = ?",
-                             (resume_status, task_id, cur_status))
-                _append_event(
-                    conn, task_id, "promoted",
-                    {"status": resume_status} if resume_status != "ready" else None,
-                )
-                promoted += 1
+        for task_id in due:
+            row = conn.execute(cards + " AND id = ?", (task_id,)).fetchone()
+            resume_status = _promotes_to(conn, row, failure_limit) if row is not None else None
+            if resume_status is None:
+                continue
+            if resume_status == "review":
+                _krv.record_resume(conn, task_id)
+            conn.execute("UPDATE tasks SET status = ? WHERE id = ? AND status = ?",
+                         (resume_status, task_id, row["status"]))
+            _append_event(
+                conn, task_id, "promoted",
+                {"status": resume_status} if resume_status != "ready" else None,
+            )
+            promoted += 1
     return promoted
 
 
@@ -10975,7 +10986,7 @@ def claim_task(
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
-    with write_txn(conn):
+    with write_txn(conn, journals=True):
         if linear_out is not None and (refusal := linear_out.claim_refusal(conn, task_id)):
             _append_event(conn, task_id, "claim_rejected", linear_out.rejection(refusal))
             return None
@@ -13888,6 +13899,8 @@ def edit_task(
             f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?",
             (*params, task_id),
         )
+        if body is not None:
+            sync_body(conn, task_id, body)
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})
         if result is None:
@@ -17460,7 +17473,7 @@ def unblock_task(
     state) holds for the rest of this function's lifetime.
     """
     now = int(time.time())
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _comments_inside(comment), _krec.journal_at_commit(conn), write_txn(conn):
         if expect_card_text is not None:
             row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None or tuple(row) != expect_card_text:
@@ -17750,6 +17763,8 @@ def specify_triage_task(
         )
         if cur.rowcount != 1:
             return False
+        if "body" in changed_fields:
+            sync_body(conn, task_id, body)
         if changed_fields and author and author.strip():
             # Not add_comment (own txn + 'commented' event); 'specified' below records it.
             _insert_comment(
@@ -18076,7 +18091,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
     # it was never signalled, and its workspace was reaped. Inside the txn a
     # later stamp is fenced by _set_worker_pid's run check (the run is ended
     # below) and the spawner terminates that orphan.
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn, journals=True):
         if reparent:
             _reparent_children(conn, task_id, reparent)
         elif not release_children:
@@ -22931,7 +22946,7 @@ def _record_dispatch_collision_warning(
             for other_id, paths in collisions
         ]
     }
-    with write_txn(conn):
+    with write_txn(conn, journals=True):
         if _dispatch_event_payload_seen(
             conn, task_id, "dispatch_collision_warning", payload
         ):
