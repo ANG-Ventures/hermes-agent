@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass
@@ -156,6 +157,11 @@ def _can_release(record):
     return True
 
 
+def _missing_owner(tid):
+    logging.getLogger(__name__).warning(
+        'No implementing PR for %s; enable records.prs and populate card_prs before resolving card holds or links', tid)
+
+
 def _holds(c, tid, body, by, proof, grant_id):
     from hermes_cli import kanban_sign_grants as grants
     from hermes_cli.kanban_records_reviews import _pr, _verdict
@@ -167,6 +173,8 @@ def _holds(c, tid, body, by, proof, grant_id):
             c.execute('''UPDATE pr_holds SET lifted_at=?, lifted_by=?, lift_reason=? WHERE task_id=?
                          AND repo IS NULL AND blocks='derived' AND lifted_at IS NULL''', (now, by, value, tid))
             if value.lower() != 'release':
+                if not c.execute('SELECT 1 FROM card_prs WHERE task_id=? AND ended_at IS NULL', (tid,)).fetchone():
+                    _missing_owner(tid)
                 c.execute('''INSERT INTO pr_holds(task_id,blocks,cause,reason,set_by,set_proof,set_at)
                              VALUES (?,'derived','operator',?,?,?,?)''', (tid, value, by, proof, now))
     for line in posted:
@@ -188,9 +196,15 @@ def _holds(c, tid, body, by, proof, grant_id):
                 if not grant or 'release' not in json.loads(grant['verbs']):
                     continue
             lifted_by = grants.granted_author(by, grant_id) if grant_id else by
-            c.execute('''UPDATE pr_holds SET lifted_at=?, lifted_by=?, lifted_head=?, lift_reason='approval release'
-                         WHERE repo=? AND number=? AND task_id=? AND held_head IS NOT NULL''',
-                      (now, lifted_by, head, repo, n, tid))
+            rows = c.execute('''SELECT id, lifted_head, lifted_by FROM pr_holds
+                                WHERE repo=? AND number=? AND task_id=? AND held_head IS NOT NULL''',
+                             (repo, n, tid)).fetchall()
+            for row_id, prior, actor in rows:
+                # A revocable repeat must not replace an enduring operator release.
+                if grant_id and _matches(prior, head) and not grants.parse_granted_author(actor):
+                    continue
+                c.execute('''UPDATE pr_holds SET lifted_at=?, lifted_by=?, lifted_head=?,
+                             lift_reason='approval release' WHERE id=?''', (now, lifted_by, head, row_id))
 
 
 def _markers(body, *names):
@@ -245,6 +259,9 @@ def _comment_links(c, tid, body, by, proof):
                                             'AND ended_at IS NULL', (tid,))]
     for value in _markers(body, 'lands-after', 'stacked-on'):
         parts = value.split()
+        if not sources and (len(parts) == 1 or proof != 'operator'):
+            _missing_owner(tid)
+            continue
         try:
             if len(parts) == 2:
                 source, target = map(_pr_key, parts)
@@ -266,7 +283,12 @@ def record_comment(c, tid, author, body, *, run_id, grant_id=None):
     # after commit when a shadow callback may see another run.
     def signer(pattern):
         if re.search(pattern, body, re.I):
-            return rec.comment_proof(author, run_id=run_id, grant_id=grant_id)
+            worker_run = run_id
+            if run_id is not None and not grant_id:
+                from hermes_cli.kanban import _operator_review_run_id
+                if _operator_review_run_id(c, tid) == run_id:
+                    worker_run = None  # still requires operator_label_proven and no worker ancestor
+            return rec.comment_proof(author, run_id=worker_run, grant_id=grant_id)
         return None
 
     proof = rec.prepare('holds', lambda: signer('merge-hold:|review_coverage:'))
@@ -275,6 +297,9 @@ def record_comment(c, tid, author, body, *, run_id, grant_id=None):
 
     def implementer():
         actor = signer('lands-after:|stacked-on:')
+        from hermes_cli import kanban_db as kb
+        if not actor or kb._is_delegated_child():
+            return None
         if actor == 'operator' or (actor == 'worker_run' and rec.own_run(c, tid) is not None):
             return actor
         return None
@@ -383,6 +408,10 @@ def _change(c, args, who, proof):
     if (args.proof in ('first', 'new')) != (previous is None):
         raise ValueError('only a carried change needs --from-head')
     patch = _sha(args.patch_id) if args.patch_id is not None else None
+    existing = c.execute('SELECT base_ref, merge_base FROM pr_changes WHERE repo=? AND number=? AND head_sha=?',
+                         (repo, n, head)).fetchone()
+    if existing and tuple(existing) != (_text(args.base_ref), base):
+        raise ValueError('change already recorded for this head with a different base')
     return c.execute('''INSERT INTO pr_changes(repo,number,head_sha,base_ref,merge_base,change_id,patch_id,proof,
                         from_head,computed_at) VALUES (?,?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(repo,number,head_sha) DO NOTHING''',

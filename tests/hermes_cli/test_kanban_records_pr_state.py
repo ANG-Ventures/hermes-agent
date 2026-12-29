@@ -183,3 +183,76 @@ def test_linear_rebuild(home, monkeypatch):
         for table in ('pr_links', 'pr_changes'):
             assert not c.execute(f'SELECT * FROM {table}').fetchall()
         c.close()
+
+def test_grant_repeat_cannot_replace_operator_release(home):
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+    with (home / 'config.yaml').open('a') as f:
+        f.write("kanban: {sign_grants: 'on'}\n")
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='signed')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        kb.add_comment(c, tid, 'apollo', stamp(release=True))
+        gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+        grants._child_comment(tid, stamp(release=True), gid)
+        assert grants.ksg.revoke(c, gid) == 1
+        assert not held()
+
+
+def test_human_review_claim_keeps_operator_authority(home, monkeypatch):
+    from tests.hermes_cli import test_kanban_human_review_sendback as human
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='review', assignee='builder', session_id=human.SESSION)
+        run = kb.claim_task(c, tid)
+        assert kb.request_review(c, tid, summary='ready', reviewer='human', expected_run_id=run.current_run_id)
+        rid = human._claim(monkeypatch, tid)
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        kb.add_comment(c, tid, 'apollo', stamp(release=True), run_id=rid + 1)
+        assert held()
+        kb.add_comment(c, tid, 'apollo', stamp(release=True), run_id=rid)
+        assert not held()
+
+
+def test_child_comment_is_not_an_implementer(home, monkeypatch):
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+    with kb.connect_closing() as c:
+        tid = prs._card(c)
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        monkeypatch.setattr(rec, 'own_run', lambda c, tid: 1)
+        monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: 'worker')
+        grants._child_comment(tid, 'lands-after: x/y#7', None, author='worker')
+        assert not c.execute('SELECT * FROM pr_links').fetchall()
+        kb.add_comment(c, tid, 'worker', 'lands-after: x/y#7')
+        assert c.execute('SELECT to_number FROM pr_links').fetchone()[0] == 7
+
+
+def test_import_requires_local_release(home, tmp_path):
+    from hermes_cli.kanban_transfer import export_board, import_board
+    kb.create_board('src')
+    with kb.connect_closing(board='src') as c:
+        tid = kb.create_task(c, title='import', board='src')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        kb.add_comment(c, tid, 'apollo', stamp(release=True))
+        assert not held()
+    board = import_board(export_board('src', str(tmp_path / 'x.tar.gz'))['archive'])['board']
+    assert held()[0].set_proof == 'imported'
+    with kb.connect_closing(board=board) as c:
+        kb.add_comment(c, tid, 'apollo', stamp(release=True))
+        assert not held()
+
+
+def test_retarget_conflict_not_reported_as_replay(home):
+    args = ('change-set', PR, '--head', A, '--change-id', PR + ':' + A)
+    first = (*args, '--merge-base', B, '--base-ref', 'main', '--proof', 'first')
+    assert cli(*first) == cli(*first) == 0
+    assert cli(*args, '--merge-base', A, '--base-ref', 'release', '--proof', 'retarget', '--from-head', A) != 0
+    from hermes_cli import kanban_records_pr_state as state
+    assert state.change_of(REPO, 11, A).base_ref == 'main'
+
+
+def test_missing_ownership_is_diagnosed(home, caplog):
+    boards.switch(home, holds='shadow', links='shadow')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='unmapped')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: wait\nlands-after: x/y#7')
+        assert c.execute('SELECT reason FROM pr_holds').fetchone()[0] == 'wait'
+        assert 'records.prs' in caplog.text and tid in caplog.text

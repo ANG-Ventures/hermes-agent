@@ -502,7 +502,9 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
                  "WHERE card_kind IS NULL")
     for table in ("pr_verdicts", "decisions", "close_conditions"):
         conn.execute(f"UPDATE {table} SET proof = 'imported'")
-    conn.execute("UPDATE pr_holds SET set_proof = 'imported'")
+    # Keep the hold, but only a fresh, locally authorized release can lift it.
+    conn.execute("UPDATE pr_holds SET set_proof = 'imported', lifted_at = NULL, lifted_by = NULL, "
+                 "lifted_head = NULL, lift_reason = NULL")
     conn.execute("UPDATE card_prs SET source = 'imported'")
     conn.execute("UPDATE task_comments SET actor_proof = 'none' WHERE actor_proof IS NOT NULL")
     conn.execute("DELETE FROM board_identity")
