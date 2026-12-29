@@ -1396,6 +1396,49 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _chat_label(cid, sid):
+    from gateway.kanban_home_route import SessionLookupError, home_from_row, read_session_row, recorded_chat
+
+    try:
+        # A rehomed card's recorded conversation wins even if its session moved elsewhere.
+        chat = recorded_chat(cid) if cid else home_from_row(sid, read_session_row(sid)).target
+    except SessionLookupError:
+        return None
+    if not chat:
+        return None
+    topic = f"/{chat.thread_id}" if chat.thread_id and chat.thread_id != chat.chat_id else ""
+    return f"{chat.platform}:{chat.chat_id}{topic}"
+
+
+def _card_homes(conn, tasks):
+    """Resolve each distinct home once per listing, without changing ownership labels."""
+    homes, labels = {}, {}
+    ids = [t.id for t in tasks]
+    for start in range(0, len(ids), 900):
+        batch = ids[start:start + 900]
+        rows = conn.execute(
+            "SELECT id, session_id, home_kind, home_conversation_id, creator_session_id, creator_class "
+            f"FROM tasks WHERE id IN ({','.join('?' * len(batch))})", batch,
+        ).fetchall()
+        for tid, sid, kind, cid, creator, source in rows:
+            key = (cid, None if cid else sid)
+            if key not in labels:
+                legacy = not kind and sid and not kb.is_unhomed(sid) and not kb.is_operator_home(sid)
+                labels[key] = _chat_label(cid, sid) if cid or legacy else None
+            homes[tid] = dict(home_kind=kind, home_conversation_id=cid, home_chat=labels[key],
+                              creator_session_id=creator, creator_class=source)
+    return homes
+
+
+def _home_suffix(task, home):
+    label = home["home_chat"]
+    creator = home["creator_session_id"]
+    suffix = f"  [home: {label}]" if label else ""
+    if creator and creator != task.session_id:
+        suffix += f"  [creator: {creator}]"
+    return suffix
+
+
 def _cmd_list(args: argparse.Namespace) -> int:
     assignee = args.assignee
     if args.mine and not assignee:
@@ -1463,8 +1506,9 @@ def _cmd_list(args: argparse.Namespace) -> int:
         except Exception:
             refusals = {}
         held = klh.holds(conn, tasks)
+        homes = _card_homes(conn, tasks)
         origins = _krs.card_origins(conn) if getattr(args, "json", False) else {}
-    if _json_out(args, [{**_task_to_dict(t), **klh.field(held.get(t.id)),
+    if _json_out(args, [{**_task_to_dict(t), **homes[t.id], **klh.field(held.get(t.id)),
                          **({"card_origin": origins[t.id]} if t.id in origins else {})} for t in tasks]):
         return 0
     # Passive discoverability: only multi-board users see which board this is.
@@ -1492,13 +1536,13 @@ def _cmd_list(args: argparse.Namespace) -> int:
         caller = _caller_session_id()
     if not caller:
         for t in tasks:
-            print(_fmt_task_line(t, refusals.get(t.id), held.get(t.id)))
+            print(_fmt_task_line(t, refusals.get(t.id), held.get(t.id)) + _home_suffix(t, homes[t.id]))
         if other_boards:
             # --home spans every board (the cross-board index the
             # kanban-home-cards block reads, C5 #32), so its hint is true.
             print(other_boards)
         return 0
-    print(_format_session_grouped(tasks, kb.home_ids(caller), refusals, held))
+    print(_format_session_grouped(tasks, kb.home_ids(caller), homes, refusals, held))
     return 0
 
 
@@ -1579,7 +1623,7 @@ def _cmd_home_lint(args: argparse.Namespace) -> int:
     return 1 if ids else 0
 
 
-def _format_session_grouped(tasks, home: frozenset[str], refusals=None, held=None) -> str:
+def _format_session_grouped(tasks, home: frozenset[str], homes, refusals=None, held=None) -> str:
     """Session-first listing: this session's cards in full, every other
     session's cards collapsed to one ``id · status · title`` line each.
 
@@ -1590,7 +1634,8 @@ def _format_session_grouped(tasks, home: frozenset[str], refusals=None, held=Non
     others = [t for t in tasks if not (t.session_id and t.session_id in home)]
     lines = [f"THIS SESSION ({len(mine)})"]
     refusals, held = refusals or {}, held or {}
-    lines += [_fmt_task_line(t, refusals.get(t.id), held.get(t.id)) for t in mine] or ["  (none)"]
+    lines += [_fmt_task_line(t, refusals.get(t.id), held.get(t.id)) + _home_suffix(t, homes[t.id])
+              for t in mine] or ["  (none)"]
     lines.append("")
     lines.append(
         f"OTHER SESSIONS ({len(others)}) -- not yours: comment, don't act "
@@ -1601,7 +1646,7 @@ def _format_session_grouped(tasks, home: frozenset[str], refusals=None, held=Non
         if refusals.get(t.id) and t.status in _REFUSAL_VISIBLE_STATUSES:
             tag += f" [{_fmt_refusal(refusals[t.id])}]"
         tag += f" [HELD {held[t.id]}]" if t.id in held else ""
-        lines.append(f"  {t.id} \u00b7 {t.status} \u00b7 {t.title}{tag}")
+        lines.append(f"  {t.id} \u00b7 {t.status} \u00b7 {t.title}{tag}" + _home_suffix(t, homes[t.id]))
     return "\n".join(lines)
 
 
@@ -1758,6 +1803,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
         except kb.sqlite3.Error:  # older/minimal board schema
             placement = None
         level = kbn.card_level(task.boomerang_wake, kbn.list_notify_subs(conn, task.id))
+        home = _card_homes(conn, [task])[task.id]
         card_origin = _krs.card_origin(conn, task.id)
         try:
             from hermes_cli import kanban_pr_owner as kpo
@@ -1772,7 +1818,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
 
     if want_json:
         _print_json({
-            "task": _task_to_dict(task),
+            "task": {**_task_to_dict(task), **home},
             "home": _home_label(task.session_id, unhomed=task.unhomed),
             "level": level,
             "card_origin": card_origin,
@@ -1821,6 +1867,10 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
     field("started", _ksb.show_line(card_origin))
     field("session", task.session_id or (kb.UNHOMED_SESSION if task.unhomed else "-"))
     field("home", _home_label(task.session_id, unhomed=task.unhomed))
+    if home["home_chat"]:
+        field("chat", home["home_chat"])
+    if home["creator_session_id"] and home["creator_session_id"] != task.session_id:
+        field("creator", home["creator_session_id"])
     if task.tenant:
         field("tenant", task.tenant)
     field("workspace", f"{task.workspace_kind}" + (f" @ {task.workspace_path}" if task.workspace_path else ""))

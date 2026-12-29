@@ -1,6 +1,16 @@
 # Kanban home session
 
-A card's `session_id` is its **home session** — the chat that created it.
+A card's `session_id` is its **home session**. A card can move to a different
+chat without changing who created it. `kanban show` and `kanban list` display
+the home chat as `platform:chat_id` (with `/thread_id` for a topic) and the
+creator session when it differs from the home session. If the chat cannot be
+resolved, the CLI omits the chat label.
+
+With `--json`, the `task` object in `show` and each row in `list` include
+`home_kind`, `home_conversation_id`, `home_chat`, `creator_session_id` and
+`creator_class`. Unknown values are `null`. The `show` field `home` still
+reports ownership relative to the caller.
+
 Status/ownership mutations from any other chat session are refused by the
 home-session guard (`kanban_db.check_home_session`); comment instead, or
 override with `--foreign-ok "<reason>"` (audit comment posted).
