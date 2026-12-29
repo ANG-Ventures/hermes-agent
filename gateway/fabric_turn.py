@@ -312,7 +312,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             platform=platform_value(getattr(source.platform, "value", source.platform)), chat=chat,
             token=get_secret_str(TOKEN_NAME), cancelled=lambda: not still_current(), has_history=has_history,
             pin=pinned or "", grew=grew,    # the pin the checks above saw: one set since waits for the next turn
-            show=_shows(runner, source, still_current), sent=sent)
+            show=_shows(runner, source, still_current), on_sent=sent)
         if result is None:      # it runs here: what the chat is owed goes out before its reply
             await _say_owed(runner, source, home, session_id, still_current)
             return None

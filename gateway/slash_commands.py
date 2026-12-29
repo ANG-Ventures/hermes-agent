@@ -2262,8 +2262,7 @@ class GatewaySlashCommandsMixin(
             _tip_line = t("gateway.reset.tip", tip=get_random_tip())
         except Exception:
             _tip_line = ""
-        body = await asyncio.to_thread(fabric_turn.with_owed_on_leaving, f"{header}\n\n{session_info}" if session_info else header,
-                                       _old_sid, self.session_store._profile_home_for_key(session_key))
+        body = await asyncio.to_thread(fabric_turn.with_owed_on_leaving, f"{header}\n\n{session_info}" if session_info else header, _old_sid, self.session_store._profile_home_for_key(session_key))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         if paused_count:
             from gateway.session_authorities import active_authority
             body += t("gateway.reset.paused_left", count=paused_count, discard=discard_command_for(source),
