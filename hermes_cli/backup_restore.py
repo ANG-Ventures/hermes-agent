@@ -678,6 +678,15 @@ class _RestoredSnapshotState:
             logger.error("Restore: %s", line)
         return bool(left)
 
+    @staticmethod
+    def files_without_state(files) -> bool:
+        """When ``state.db`` was NOT restored (not in the snapshot, or refused): whether the snapshot lists session
+        files (logged). They are one unit with it, so the restore of the rest is not a success."""
+        if listed := any(map(is_session_file, files)):
+            logger.error("The snapshot's session file(s) were not restored: its state.db was not, and they belong "
+                         "together. The live session files are as they were")
+        return listed
+
 
 @contextmanager
 def restored_snapshot_state(files, entry_paths):
