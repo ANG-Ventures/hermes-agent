@@ -1,12 +1,13 @@
 """Settings config.yaml may name but this version refuses: ``group_sessions.recall_scope: sender``.
 
 It cannot be enforced yet, so a profile that asks for it is refused where an invalid config is, instead of
-running as if the limit held. The code that honours it stays for the version that lifts this refusal.
+running as if the limit held, and a write that would put it in a config is refused too. The code that honours
+it stays for the version that lifts this refusal.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, Optional
 
@@ -38,6 +39,26 @@ def refuse_unavailable_settings(*, home: Optional[Path] = None, ignore_user_conf
     if sender_recall_enabled(config):
         where = "" if home is None else f"{store.config_path}: "
         raise InvalidUserConfigError(where + SENDER_RECALL_UNAVAILABLE)
+
+
+def refuse_unavailable_document(new: Any, read_old: Callable[[], Any]) -> None:
+    """Raise ``ConfigValueError`` when saving *new* would add a refused setting. One the config on disk
+    (``read_old()``, read only then) already has does not block an unrelated save. A ``${VAR}`` is judged where
+    the config is loaded: its value can change after the write."""
+    if not isinstance(new, dict) or not isinstance(new.get("group_sessions"), dict):
+        return  # no hermes_cli.config import for other writes (PM runtime)
+    if sender_recall_enabled(new) and not sender_recall_enabled(read_old()):
+        from hermes_cli.config_backend import ConfigValueError
+        raise ConfigValueError(SENDER_RECALL_UNAVAILABLE)
+
+
+def refuse_unavailable_sets(sets: Mapping[str, Any]) -> None:
+    """:func:`refuse_unavailable_document` for dotted keys. Naming the setting is always refused, even when the
+    config on disk already has it."""
+    for key, value in sets.items():
+        section, _, leaf = key.partition(".")
+        if section == "group_sessions":
+            refuse_unavailable_document({section: {leaf: value} if leaf else value}, dict)
 
 
 def exit_on_unavailable_settings(served_homes: Iterable[Path] = ()) -> None:
