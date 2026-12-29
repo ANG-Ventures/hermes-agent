@@ -78,6 +78,7 @@ from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli import kanban_event_status as _kes
 from hermes_cli import kanban_orphan_scan
 from hermes_cli.kanban_lifecycle_guards import install_session
+from hermes_cli import kanban_card_state as _landing, record_switch
 from hermes_cli import kanban_records as _krec
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
@@ -5766,7 +5767,7 @@ def needs_input_page_candidates(
             "SELECT id, title, body, priority, status, block_kind, session_id FROM tasks t "
             "WHERE status IN ('todo', 'blocked') AND block_kind = 'dependency' "
             "AND EXISTS (SELECT 1 FROM task_links l JOIN tasks p ON p.id = l.parent_id "
-            "            WHERE l.child_id = t.id AND COALESCE(l.kind, ?) IN (?, ?) "
+            f"            WHERE l.child_id = t.id AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
             "            AND p.status = 'blocked') ORDER BY id",
             (DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
         ))
@@ -5808,7 +5809,7 @@ def needs_input_page_candidates(
                 (r["id"], _latest_block_reason(conn, r["id"]))
                 for r in conn.execute(
                     "SELECT p.id AS id FROM task_links l JOIN tasks p ON p.id = l.parent_id "
-                    "WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?) "
+                    f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
                     "AND p.status = 'blocked' ORDER BY p.id",
                     (row["id"], DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
                 )
@@ -8906,6 +8907,7 @@ def link_tasks(
             from hermes_cli import kanban_after_merge as _am
             _am.refuse_close_condition_deadlock(conn, parent_id, child_id)
         bring_back_parents(conn, [parent_id], kind)
+        _forget_release(conn, parent_id, child_id)
         conn.execute("INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?) ON CONFLICT(parent_id, "
                      "child_id) DO UPDATE SET kind = excluded.kind", (parent_id, child_id, kind))
         # Only a blocking edge demotes a ready child. A derived-from edge is
@@ -8967,6 +8969,7 @@ def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
         )
         removed = cur.rowcount > 0
         if removed:
+            _forget_release(conn, parent_id, child_id)
             _append_event(conn, child_id, "unlinked", {"parent": parent_id, "child": child_id})
     if removed:
         # Re-gate the child now (as complete_task/unblock_task do) instead of
@@ -10075,9 +10078,33 @@ def _latest_block_source(conn: sqlite3.Connection, task_id: str) -> Optional[str
     return "explicit"
 
 
+def unreleased_sql() -> str:
+    """Additional gate predicate for task_links AS l. Keep raw links for provenance and placement."""
+    if record_switch.mode("landing") != "on":
+        return ""
+    return (" AND (l.kind IS NOT 'after-merge' OR NOT EXISTS (SELECT 1 FROM task_link_releases r "
+            "WHERE r.parent_id=l.parent_id AND r.child_id=l.child_id))")
+
+
+def gating_parents(conn, child_id):
+    return [r[0] for r in conn.execute(
+        f"SELECT l.parent_id FROM task_links l WHERE l.child_id=? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()}"
+        f"{unreleased_sql()} ORDER BY l.parent_id", (child_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS))]
+
+
+def _forget_release(conn, parent_id, child_id):
+    # A replacement link is a fresh prerequisite, even between the same cards.
+    _krec.write(conn, "landing", lambda: conn.execute(
+        "DELETE FROM task_link_releases WHERE parent_id=? AND child_id=?", (parent_id, child_id)))
+
+
 def _had_after_merge_release(conn: sqlite3.Connection, task_id: str) -> bool:
     """True when an ``after-merge`` edge into ``task_id`` was released (and so
     rewritten to ``derived-from``): the dependency was real and is satisfied."""
+    if record_switch.mode("landing") == "on" and conn.execute(
+            "SELECT 1 FROM task_link_releases WHERE child_id=? LIMIT 1", (task_id,)).fetchone():
+        return True
+    # Releases before rollout have only an event.
     return conn.execute(
         "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'after_merge_released' LIMIT 1",
         (task_id,),
@@ -10131,11 +10158,11 @@ def find_parent_satisfied_sticky_blocks(conn: sqlite3.Connection) -> list[str]:
         "WHERE t.status = 'blocked' "
         "AND EXISTS ("
         "  SELECT 1 FROM task_links l WHERE l.child_id = t.id "
-        "  AND COALESCE(l.kind, ?) IN (?, ?)"
+        f"  AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()}"
         ") "
         "AND NOT EXISTS ("
         "  SELECT 1 FROM task_links l JOIN tasks p ON p.id = l.parent_id "
-        "  WHERE l.child_id = t.id AND COALESCE(l.kind, ?) IN (?, ?) "
+        f"  WHERE l.child_id = t.id AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
         f"  AND {_EDGE_OPEN_SQL}"
         ") ORDER BY t.id",
         (DEFAULT_LINK_KIND, *GATING_LINK_KINDS, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
@@ -10172,7 +10199,7 @@ def find_stranded_by_triage(
         "JOIN tasks c ON c.id = l.child_id "
         "JOIN tasks p ON p.id = l.parent_id "
         "WHERE c.status = 'todo' AND p.status IN ('triage', 'blocked') "
-        "AND COALESCE(l.kind, ?) IN (?, ?) "
+        f"AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
         "ORDER BY l.child_id, l.parent_id",
         (DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchall()
@@ -10234,7 +10261,7 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
     parents = conn.execute(
         "SELECT t.status, l.kind FROM tasks t "
         "JOIN task_links l ON l.parent_id = t.id "
-        "WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?)",
+        f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()}",
         (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchall()
     if cur_status == "blocked" and _has_sticky_block(conn, task_id):
@@ -10324,7 +10351,7 @@ def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
     return conn.execute(
         "SELECT 1 FROM task_links l "
         "JOIN tasks p ON p.id = l.parent_id "
-        "WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?) "
+        f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
         f"AND {_EDGE_OPEN_SQL} LIMIT 1",
         (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchone() is None
@@ -10338,7 +10365,7 @@ def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[st
     rows = conn.execute(
         "SELECT p.id, p.status FROM task_links l "
         "JOIN tasks p ON p.id = l.parent_id "
-        f"WHERE l.child_id = ? AND {_EDGE_OPEN_SQL} "
+        f"WHERE l.child_id = ? AND {_EDGE_OPEN_SQL}{unreleased_sql()} "
         "ORDER BY p.id", (task_id,),
     ).fetchall()
     return [(row["id"], row["status"]) for row in rows]
@@ -13412,6 +13439,8 @@ def complete_task(
         # Permanent pointer on the tasks row; the run/comment rows it reads are pruned later.
         from hermes_cli import kanban_artifact_pointer as _kap
         _kap.stamp(conn, task_id)
+        close = metadata.get("close_kind", "completed") if isinstance(metadata, dict) else "completed"
+        _landing.record_close(conn, task_id, run_outcome if run_outcome != "completed" else close or "completed")
         _append_event(conn, task_id, "completed", completed_payload, run_id=run_id)
         approved = (prior_status == "review" or review_claimed) and not superseded_by and not external
         _krv.record_end(conn, task_id, _krv.APPROVED if approved else _krv.WITHDRAWN, "completed")
@@ -15179,7 +15208,7 @@ def block_task(
                     "SELECT c.id AS id FROM task_links l "
                     "JOIN tasks c ON c.id = l.child_id "
                     "WHERE l.parent_id = ? "
-                    "AND COALESCE(l.kind, ?) IN (?, ?) "
+                    f"AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
                     "AND c.status NOT IN ('done', 'archived') "
                     "ORDER BY c.id",
                     (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
@@ -17194,6 +17223,7 @@ def reopen_task(
             " WHERE id = ? AND status = 'done'", (to_status, review_assignee, task_id))
         if upd.rowcount != 1:
             return False, f"task {task_id} changed state concurrently; retry"
+        _landing.record_close(conn, task_id, None)
         if dead_scratch is not None:
             conn.execute(
                 "UPDATE tasks SET workspace_path = NULL WHERE id = ? AND workspace_path = ?",
@@ -17241,7 +17271,7 @@ def reopen_task(
         children = conn.execute(
             "SELECT t.id, t.status, t.current_run_id, t.claim_lock FROM tasks t "
             "JOIN task_links l ON l.child_id = t.id "
-            "WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?)",
+            f"WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()}",
             (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
         ).fetchall()
         for child in children:
@@ -17325,7 +17355,7 @@ def promote_task(
     parents = conn.execute(
         "SELECT t.id, t.status, l.kind FROM tasks t "
         "JOIN task_links l ON l.parent_id = t.id "
-        "WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?)",
+        f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()}",
         (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchall()
     unsatisfied = [p["id"] for p in parents
@@ -18000,7 +18030,7 @@ def _waiting_children(conn: sqlite3.Connection, task_id: str) -> list[sqlite3.Ro
     return conn.execute(
         "SELECT c.id, c.status, c.title, COALESCE(l.kind, ?) AS kind FROM task_links l "
         "JOIN tasks c ON c.id = l.child_id JOIN tasks p ON p.id = l.parent_id "
-        "WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?) "
+        f"WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
         "AND p.status NOT IN ('done', 'archived') "
         "AND c.status NOT IN ('done', 'archived') ORDER BY c.id",
         (DEFAULT_LINK_KIND, task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
@@ -18034,9 +18064,10 @@ def _reparent_children(conn: sqlite3.Connection, task_id: str, new_parent: str) 
             raise WaitingChildrenError(f"--reparent: {cid} is already running and cannot wait on {new_parent}")
         override = _check_child_home(conn, cid)
         existing = dict(parent_links(conn, cid)).get(new_parent)
-        if existing in GATING_LINK_KINDS:
+        if new_parent in gating_parents(conn, cid):
             kind = existing
         conn.execute("DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (task_id, cid))
+        _forget_release(conn, new_parent, cid)
         if cid == new_parent or _would_cycle(conn, new_parent, cid):
             raise WaitingChildrenError(f"--reparent {new_parent}: {cid} would wait on itself (a cycle)")
         if kind == LINK_KIND_BLOCKS:
@@ -18057,8 +18088,8 @@ def _refuse_if_waiting(conn: sqlite3.Connection, task_id: str) -> None:
     if not held:
         return
     names = "; ".join(f"{c['id']} [{c['status']}] {c['title']}" for c in held)
-    open_parents = [pid for pid, kind in parent_links(conn, task_id)
-                    if kind in GATING_LINK_KINDS and get_task(conn, pid).status not in ("done", "archived")]
+    open_parents = [pid for pid in gating_parents(conn, task_id)
+                    if get_task(conn, pid).status not in ("done", "archived")]
     hint = f"--reparent {open_parents[0]}" if open_parents else "--reparent <open card>"
     raise WaitingChildrenError(
         f"{len(held)} card(s) wait on it and would stop waiting: {names}. "
@@ -18122,6 +18153,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
         )
         from hermes_cli import kanban_artifact_pointer as _kap
         _kap.stamp(conn, task_id)   # t_328f78fc: survives retention of the rows it reads
+        _landing.record_close(conn, task_id, "abandoned", archive=True)
         _append_event(conn, task_id, "archived", None, run_id=run_id)
         _krv.record_end(conn, task_id, _krv.WITHDRAWN, "archived")
     # Stop the worker before its workspace is reaped below. Same identity-checked

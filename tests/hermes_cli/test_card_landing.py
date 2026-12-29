@@ -51,7 +51,10 @@ def test_reader_parity(board, kanban_home):
     released = answers(board, p, c, kanban_home)
     board.execute("UPDATE task_links SET kind='derived-from'")
     legacy = answers(board, p, c, kanban_home)
-    print({k: (before[k], released[k], legacy[k]) for k in before})
+    # Apollo ruling B (850327): placement and split-brain safety use raw provenance.
+    assert released.pop("placement") == before["placement"] == {c: ("after-merge", p)}
+    assert released.pop("continuation") == before["continuation"] == f"split brain: {c} state on here, {p} state on other"
+    assert legacy.pop("placement") == {} and legacy.pop("continuation") is None
     assert released == legacy
 
 
@@ -62,3 +65,73 @@ def test_release(board):
     assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == []
     kb.recompute_ready(board)
     assert kb.claim_task(board, c)
+
+
+def test_wake(board):
+    p, c = pair(board)
+    board.execute("INSERT INTO task_link_releases VALUES (?,?,1,'merged')", (p, c))
+    board.execute("UPDATE tasks SET status='done' WHERE id=?", (p,))
+    assert not wake.gated_ready_children(kb, board, p)
+
+
+def test_checkpoint(board):
+    from hermes_cli import kanban_linear_checkpoint as cp
+    p, c = pair(board)
+    board.execute("INSERT INTO task_link_releases VALUES (?,?,1,'merged')", (p, c))
+    held = cp._withheld([(p, c, "after-merge")], {p}, {c}, {}, {p, c}, conn=board)
+    assert held["kinds"] == {"after-merge": 1}
+
+
+def test_unknown_and_unreadable(board):
+    from hermes_cli.kanban_card_state import card_landing
+    p, c = pair(board)
+    assert card_landing(board, p) == "unknown"  # PR in run text is not a row
+    board.execute("UPDATE tasks SET status='done' WHERE id=?", (p,))
+    board.execute("DROP TABLE card_prs")
+    assert card_landing(board, p) == "unknown"
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == []
+    assert am.release_prless_closed_parents(board) == []
+    assert not kb._parents_satisfied(board, c)
+
+
+def test_landing(board, monkeypatch):
+    from hermes_cli import kanban_pr_gate as gate, kanban_open_pr as lint
+    from hermes_cli.kanban_card_state import card_landing
+    p = kb.create_task(board, title="work", body="no-pr: measurement")
+    assert card_landing(board, p) == "not_expected"
+    for number, role in enumerate(["implements", "implements", "works_on"], 1):
+        board.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) "
+                      "VALUES (?,'ang-ventures/hermes-agent',?,?,'verb',1)", (p, number, role))
+    board.execute("UPDATE tasks SET status='done',completed_at=1 WHERE id=?", (p,))
+    oracle = _oracle("OPEN")
+    assert len(lint.find_done_with_open_pr(board, now=2, query_fn=oracle)[0]["open_prs"]) == 2
+    monkeypatch.setattr(gate, "query_pr", oracle)
+    assert card_landing(board, p) == "pending"
+    monkeypatch.setattr(gate, "query_pr", lambda repo, n: {"state": "MERGED", "mergeCommitSha": str(n) * 40})
+    monkeypatch.setattr(gate, "is_deployed", lambda tree, sha: sha.startswith("1"))
+    assert card_landing(board, p) == "merged"
+    monkeypatch.setattr(gate, "is_deployed", lambda tree, sha: True)
+    assert card_landing(board, p) == "live"
+
+
+def test_linear_rebuild(board, kanban_home):
+    from tests.hermes_cli import test_kanban_linear_in as rig
+    p = kb.create_task(board, title="first")
+    c = kb.create_task(board, title="next", parents=[p], parents_kind="after-merge")
+    assert kb.complete_task(board, p, summary="finished")
+    kb.recompute_ready(board)
+    rebuilt, enrollment = rig._new_board(kanban_home, "rebuilt.db")
+    page = rig.lin.Page(tuple(rig._issue(issue, task_id=tid, title=kb.get_task(board, tid).title)
+                              for issue, tid in [(rig.ISSUE_D, p), (rig.ISSUE_N, c)]), "end")
+    # kanban_linear_rebuild provides the lock; linear_in.rebuild runs intake at cursor zero.
+    rig.lin.rebuild(rebuilt, enrollment, rig.FakeTransport({None: page}))
+    ids = [rig.intake.candidate_task_id(rig.INTAKE, i) for i in (rig.ISSUE_D, rig.ISSUE_N)]
+    assert [kb.get_task(rebuilt, i).status for i in ids] == ["blocked", "blocked"]
+    def snapshot(db, pair):
+        closes = [db.execute("SELECT close_kind FROM tasks WHERE id=?", (i,)).fetchone()[0] for i in pair]
+        releases = [r[0] for r in db.execute("SELECT released_why FROM task_link_releases WHERE parent_id=? AND child_id=?", pair)]
+        return {"tasks.close_kind": closes, "task_link_releases": releases}
+    a, b = snapshot(board, (p, c)), snapshot(rebuilt, ids)
+    assert [(k, a[k], b[k]) for k in a if a[k] != b[k]] == [
+        ("tasks.close_kind", ["completed", None], [None, None]),
+        ("task_link_releases", ["parent_closed_without_pr"], [])]
