@@ -30,6 +30,19 @@ def run(capsys, *argv):
     return capsys.readouterr().out
 
 
+def test_before_backfill_uses_session_origin_and_creation_event(board, capsys):
+    moved, _, _ = board
+    with cards.open_persistence(cards.profile_scope()) as store:
+        store.sessions.create(cards.NewSession(session_id="home-session", source="telegram",
+                                               origin={"platform": "telegram", "chat_id": "55", "thread_id": "7"}))
+    with kb.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET home_kind=NULL, home_conversation_id=NULL, creator_session_id=NULL, "
+                     "creator_class=NULL WHERE id=?", (moved,))
+        conn.commit()
+    line = next(line for line in run(capsys, "list").splitlines() if moved in line)
+    assert "telegram:55/7" in line and "creator: origin-session" in line
+
+
 def test_show_home_and_distinct_creator(board, capsys):
     moved, own, _ = board
     out = run(capsys, "show", moved)

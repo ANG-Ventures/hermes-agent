@@ -1417,11 +1417,13 @@ def _card_homes(conn, tasks):
     for start in range(0, len(ids), 900):
         batch = ids[start:start + 900]
         rows = conn.execute(
-            "SELECT id, session_id, home_kind, home_conversation_id, creator_session_id, creator_class "
+            "SELECT id, session_id, home_kind, home_conversation_id, "
+            "COALESCE(creator_session_id, (SELECT actor_session_id FROM task_events "
+            "WHERE task_id = tasks.id AND kind = 'created' ORDER BY id LIMIT 1)), creator_class "
             f"FROM tasks WHERE id IN ({','.join('?' * len(batch))})", batch,
         ).fetchall()
         for tid, sid, kind, cid, creator, source in rows:
-            key = (cid, None if cid else sid)
+            key = (kind, cid, None if cid else sid)
             if key not in labels:
                 legacy = not kind and sid and not kb.is_unhomed(sid) and not kb.is_operator_home(sid)
                 labels[key] = _chat_label(cid, sid) if cid or legacy else None
