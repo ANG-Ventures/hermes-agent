@@ -217,8 +217,9 @@ class PartWire:
     def _followed(self: Any, n: dict, card: str, rid: str, meta: dict, listed: list) -> Any:
         """What people did to known comments of the card's own issue ``n``; None unless the board has ``person_comments``.
         The same read notes who edited the issue, which a ``person_edits`` board names on what it takes in."""
-        changes = self._comment_changes(n, card, rid, meta, listed) if self.person_edits else None
-        return changes if self.person_comments else None
+        if self.person_edits:
+            self._note_editor(n, rid)
+        return self._comment_changes(n, card, meta, listed) if self.person_comments else None
 
     def _remote_part(self: Any, n: dict, card: str) -> Any:
         """A changed issue that is a part of ``card``: the comments people wrote there and, on a ``person_comments`` board, what
@@ -226,7 +227,7 @@ class PartWire:
         from hermes_cli import kanban_linear_in as li, kanban_linear_transport as lt
         listed, changes = self._all_comments(n), None
         if self.person_comments and (at := pt.card_of_issue(self.conn, n["id"])):
-            changes = self._comment_changes(n, card, "", self._comment_record_metadata(n, pt.home(*at)) or {}, listed)
+            changes = self._comment_changes(n, card, self._comment_record_metadata(n, pt.home(*at)) or {}, listed)
         comments = tuple(li.RemoteComment(c["id"], str(user), c.get("body") or "") for c in listed
                          if (user := (c.get("user") or {}).get("id")) not in (None, self.me))
         return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,

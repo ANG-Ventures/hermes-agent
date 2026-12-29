@@ -569,7 +569,7 @@ def test_linear_sync_prints_pending_with_reason_and_exits_3(tmp_path, monkeypatc
     assert "invoice" not in fake.sent_text()
     with contextlib.closing(kb.connect()) as conn:
         kb.archive_task(conn, bad)  # archive is a status change; the title still may not leave
-    assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=True), post=fake.post, token_source=lambda: "token-synthetic") == 3
+    assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post, token_source=lambda: "token-synthetic") == 3
     with contextlib.closing(kb.connect()) as conn:
         kb.edit_task(conn, bad, title="charlie card")
     assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post, token_source=lambda: "token-synthetic") == 0
