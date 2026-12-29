@@ -58,6 +58,12 @@ def _validate_timezone(config: dict[str, Any], issues: list[ConfigIssue]) -> Non
         _issue(issues, "error", f"timezone {name!r} is not a valid IANA zone name", hint)
 
 
+def _validate_unavailable(config: dict[str, Any], issues: list[ConfigIssue]) -> None:
+    from hermes_cli.config_unavailable import SENDER_RECALL_UNAVAILABLE, sender_recall_enabled
+    if sender_recall_enabled(config):
+        _issue(issues, "error", SENDER_RECALL_UNAVAILABLE, "Run: hermes config unset group_sessions.recall_scope")
+
+
 def _container_slots() -> dict[str, str]:
     """Dotted key -> ``"list"``/``"mapping"`` for every slot the schema fixes to a container:
     ``DEFAULT_CONFIG`` (sections included) plus the known-container table for roots it omits."""

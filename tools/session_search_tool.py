@@ -36,6 +36,7 @@ from tools.unit_recall import OWN_LINEAGE_ONLY, REFUSAL, is_own_history
 from gateway.session_context import get_session_env
 from hermes_cli.config import cfg_get
 from hermes_cli.config_store import ConfigLayer, ConfigStore, OnReadError
+from hermes_cli.config_unavailable import sender_recall_enabled as _sender_recall_enabled
 from utils import is_truthy_value
 
 # Hidden from browsing/searching — integrations (HERMES_SESSION_SOURCE=tool), delegate
@@ -454,11 +455,6 @@ def _recall_config() -> dict:
 def group_memory_capture() -> bool:
     """``group_sessions.memory_capture`` (default true): may a turn of a group chat reach the memory provider."""
     return is_truthy_value(cfg_get(_recall_config(), "group_sessions", "memory_capture"), default=True)
-
-
-def _sender_recall_enabled(config: dict) -> bool:
-    """``group_sessions.recall_scope: sender`` (default ``shared``)."""
-    return str(cfg_get(config, "group_sessions", "recall_scope") or "shared").strip().lower() == "sender"
 
 
 def _caller_origin(meta: Optional[SessionRecord]) -> tuple[Optional[str], Optional[str], Optional[str], str]:

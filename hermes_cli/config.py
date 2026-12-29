@@ -429,19 +429,17 @@ def require_parseable_user_config(*, ignore_user_config: bool = False) -> None:
     the file; a one-shot run has no such chance, and defaults there could silently pick a hosted
     provider and spend against ``.env`` credentials. Missing/empty files stay valid first-run
     states; ``--ignore-user-config`` / HERMES_IGNORE_USER_CONFIG=1 remain authoritative."""
-    if ignore_user_config or user_config_ignored():
-        return
-
+    ignored = ignore_user_config or user_config_ignored()
     config_path = get_config_path()
+    parse_error, data = None, None
     try:
-        data = read_config_doc(config_path)
-    except FileNotFoundError:
-        return
+        data = None if ignored else read_config_doc(config_path)
     except Exception as exc:
-        parse_error = exc
-    else:
+        parse_error = None if isinstance(exc, FileNotFoundError) else exc
+    if parse_error is None:
         if data is None or isinstance(data, dict):
-            return
+            from hermes_cli.config_unavailable import refuse_unavailable_settings
+            return refuse_unavailable_settings(ignore_user_config=ignored)
         parse_error = TypeError(f"top-level YAML value must be a mapping, got {type(data).__name__}")
 
     from hermes_cli.config_backups import backup_config
@@ -1064,10 +1062,11 @@ def validate_config_structure(config: Optional[dict[str, Any]] = None) -> list[C
 
     from hermes_cli.config_schema import validate_registered_sections
     from hermes_cli.config_value_checks import (
-        _validate_quoted_containers, _validate_timezone, _validate_voice)
+        _validate_quoted_containers, _validate_timezone, _validate_unavailable, _validate_voice)
     issues: list[ConfigIssue] = []
     _validate_voice(config, issues)
     _validate_timezone(config, issues)
+    _validate_unavailable(config, issues)
     issues.extend(validate_registered_sections(config))
     cp = config.get("custom_providers")
     fb = config.get("fallback_model")
