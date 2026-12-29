@@ -1,4 +1,5 @@
 """What a board write looks up or loads before it takes the write lock, not under it (t_de07374d)."""
+import os
 import sqlite3
 from types import SimpleNamespace
 
@@ -6,7 +7,8 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_identity, kanban_ruling_citation
+from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_identity, kanban_journal, kanban_ruling_citation
 
 
 @pytest.fixture
@@ -89,3 +91,54 @@ def test_the_checker_is_read_again_for_the_next_write(conn, cron_script, tmp_pat
     (tmp_path / "scripts/lints/ruling-citation-lint.py").write_text("raise RuntimeError\n")
     with kanban_ruling_citation.checker_loaded(), pytest.raises(ValueError, match="checker unavailable"):
         kanban_ruling_citation.validate_fields(conn, [("comment", "text")])
+
+
+@pytest.fixture
+def lookups(conn, monkeypatch):
+    """Was the lock free at each lookup of the board that the journal lines go to?"""
+    seen, look = [], kb.board_for_conn
+    monkeypatch.setattr(kb, "board_for_conn", lambda c: seen.append(_lock_is_free()) or look(c))
+    return seen
+
+
+def _lines(conn):
+    return [(e["task_id"], e["kind"]) for e in kanban_journal.read_entries(kb._journal_board_slug(conn))]
+
+
+def test_the_journals_board_is_looked_up_before_the_lock(conn, lookups):
+    """The verbs whose holds the Studio's log shows after this lookup."""
+    first, second = (kb.create_task(conn, title=t, assignee="alpha") for t in ("one", "two"))
+    kb._record_dispatch_collision_warning(conn, first, [(second, ["a.py"])])
+    run = kb.claim_task(conn, first).current_run_id
+    assert kbd._set_worker_pid(conn, first, os.getpid(), run_id=run)
+    assert kbd.heartbeat_worker(conn, first)
+    assert kbd.heartbeat_worker(conn, first, note="half way")
+    kb.add_comment(conn, first, "alpha", "text")
+    assert kb.archive_task(conn, second)
+    assert lookups and all(lookups)
+    kinds = [kind for card, kind in _lines(conn) if card == first]
+    assert [k for k in kinds if k in ("dispatch_collision_warning", "claimed", "spawned", "heartbeat", "comment_body")] == [
+        "dispatch_collision_warning", "claimed", "spawned", "heartbeat", "heartbeat", "comment_body"]
+
+
+def test_any_other_write_looks_once_for_all_its_lines(conn, lookups):
+    card = kb.create_task(conn, title="card", assignee="alpha")
+    lookups.clear()
+    with kbc.write_txn(conn):
+        kb._append_event(conn, card, "one")
+        with kbc.write_txn(conn, allow_nested=True):
+            kb._append_event(conn, card, "two")
+    assert lookups == [False]
+    with kbc.write_txn(conn):
+        kb._append_event(conn, card, "three")
+    assert lookups == [False, False]     # an answer ends with its transaction
+    assert [kind for _, kind in _lines(conn)][-3:] == ["one", "two", "three"]
+
+
+def test_a_lookup_that_names_no_board_is_made_again(conn, monkeypatch):
+    card, look, answers = kb.create_task(conn, title="card", assignee="alpha"), kb.board_for_conn, [None, None]
+    monkeypatch.setattr(kb, "board_for_conn", lambda c: answers.pop() if answers else look(c))
+    with kbc.write_txn(conn, journals=True):
+        kb._append_event(conn, card, "lost")
+        kb._append_event(conn, card, "kept")
+    assert [kind for _, kind in _lines(conn)][-1] == "kept"

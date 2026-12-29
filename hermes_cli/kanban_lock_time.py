@@ -24,6 +24,28 @@ def _open_journal(conn: sqlite3.Connection, board: Optional[str]) -> Optional[ka
     return entry[1][-1]
 
 
+def journal_board(conn: sqlite3.Connection, known: Optional[list] = None):
+    """The board of the journal lines on ``conn``, looked up once per ``write_txn``, which keeps it in ``known``. The
+    lookup goes through every board's directory: in a busy gateway one took up to 1.8 s of the write lock
+    (t_de07374d). One that names no board is made again at the next line."""
+    if known is None:
+        entry = kbc._POST_COMMIT.get(id(conn))
+        known = entry[2] if entry is not None and entry[0] is conn else []
+    if known:
+        return known[0]
+    board = kbc._kb._journal_board_slug(conn)
+    if isinstance(board, str):
+        known.append(board)
+    return board
+
+
+def known_board(conn: sqlite3.Connection) -> list:
+    """:func:`journal_board` before the lock is taken: what the ``write_txn`` starts with as ``known``."""
+    known: list = []
+    journal_board(conn, known)
+    return known
+
+
 def _is_wal(conn: sqlite3.Connection) -> bool:
     return conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
@@ -81,7 +103,7 @@ def commit(conn: sqlite3.Connection, clock: TxnClock) -> None:
 
 
 @contextlib.contextmanager
-def heartbeat_txn(conn: sqlite3.Connection):
+def heartbeat_txn(conn: sqlite3.Connection, *, journals: bool = False):
     """``write_txn`` for a write that only says "still alive": the lock is held without waiting for the disk. Never for
     card state, nor for a heartbeat with a note: somebody wrote that.
 
@@ -103,7 +125,7 @@ def heartbeat_txn(conn: sqlite3.Connection):
             if relaxed:
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.execute("PRAGMA wal_autocheckpoint=0")
-            with kbc.write_txn(conn):
+            with kbc.write_txn(conn, journals=journals):
                 yield conn
         finally:
             if relaxed:

@@ -2215,8 +2215,7 @@ def _main_db_file(conn: sqlite3.Connection) -> Optional[str]:
 # mirrors is durable, never while the transaction can still roll back. An entry
 # exists ONLY while an outer ``write_txn`` is open on that connection (created
 # at BEGIN, popped at COMMIT/ROLLBACK), so nothing can outlive the transaction
-# it was queued in (Prism 907d56fc45e5). The connection is held strongly so its
-# id cannot be reused while the entry exists.
+# it was queued in (Prism 907d56fc45e5). Held strongly: its id cannot be reused. Third: ``journal_board``'s answer.
 _POST_COMMIT: dict = {}
 
 
@@ -2238,7 +2237,7 @@ def on_commit(conn: sqlite3.Connection, fn) -> None:
 
 
 def _post_commit_open(conn) -> None:
-    _POST_COMMIT[id(conn)] = (conn, [])
+    _POST_COMMIT[id(conn)] = (conn, [], [])
 
 
 def _post_commit_mark(conn) -> int:
@@ -2273,9 +2272,9 @@ def _post_commit_run(conn) -> None:
 
 
 @contextlib.contextmanager
-def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
-    """IMMEDIATE write transaction; a claim CAS inside is atomic — at most one
-    concurrent writer succeeds.
+def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False, journals: bool = False):
+    """IMMEDIATE write transaction; a claim CAS inside is atomic: one writer succeeds. ``journals``: it will
+    append journal lines, so their board is looked up before the lock (t_de07374d).
 
     Nesting is an explicit opt-in (``allow_nested=True`` → savepoint; otherwise
     a loud ``RuntimeError``). Only composition primitives (``create_task``,
@@ -2284,7 +2283,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     since those side effects would fire while the outer txn can still roll back.
     """
     from hermes_cli.kanban_linear_checkpoint import name_refusal
-    from hermes_cli.kanban_lock_time import commit
+    from hermes_cli.kanban_lock_time import commit, known_board
 
     _kb._assert_not_delegated_child_mutation(_main_db_file(conn))
     if getattr(conn, "in_transaction", False):
@@ -2311,12 +2310,13 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
             conn.execute(f"RELEASE {savepoint}")
         return
 
-    clock = TxnClock(conn)
+    boards, clock = known_board(conn) if journals else [], TxnClock(conn)
     try:
         with clock:
             _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
         try:
             _post_commit_open(conn)
+            _POST_COMMIT[id(conn)][2].extend(boards)
             _kb._recheck_pending_operator_gate(conn)
             guarded_before = _kb._recheck_pending_home_session(conn)
             yield conn

@@ -1442,7 +1442,7 @@ def heartbeat_worker(
     """
     from hermes_cli.kanban_lock_time import heartbeat_txn
     now = int(time.time())
-    with (_kb.write_txn if note else heartbeat_txn)(conn):      # a note is content: durable like any card write
+    with (_kb.write_txn if note else heartbeat_txn)(conn, journals=True):      # a note is content: durable like any card write
         sql = "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ? AND status = 'running'"
         params: tuple = (now, task_id)
         if expected_run_id is not None:
@@ -3622,7 +3622,7 @@ def _set_worker_pid(
     if pool is not None:
         # The relay pool this spawn was charged to (t_38be6b10).
         spawn_payload["pool"] = pool
-    with _kbc.write_txn(conn):
+    with _kbc.write_txn(conn, journals=True):
         launching_run_id = run_id if run_id is not None else _kb._current_run_id(conn, task_id)
         # t_4b313c15: no `spawned` without its `placement`, on every branch below (one txn).
         placement = placement if placement is not None else _unrecorded_placement(conn, launching_run_id)
