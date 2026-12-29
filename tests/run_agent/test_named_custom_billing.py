@@ -275,6 +275,25 @@ def test_a_vendor_price_name_counts_only_on_the_vendors_host(home, monkeypatch, 
     assert turn == (name, pytest.approx(cost), name) and calls == [name]
 
 
+def test_a_bare_vendor_id_on_redpill_is_priced_at_the_bundled_vendor_rate_today(home, monkeypatch):
+    """A pin, not a goal (t_33fc3713): redpill had 0 turns when this was written. The bundled rate wins over the price
+    redpill lists for the same bare id; only the namespaced id takes redpill's own. To change that rule, change this."""
+    from agent.usage_pricing import _OFFICIAL_DOCS_PRICING
+
+    bare, namespaced = "kimi-k3.1-pro", "moonshotai/kimi-k3.1-pro"
+    listed = {"pricing": {"prompt": "0.00000025", "completion": "0.0000015"}}
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {bare: listed, namespaced: listed})
+    _configure(home, {"redpill": {"base_url": "https://tee.redpill.ai/v1", "api_key": "k-red-1234"}})
+    vendor = _OFFICIAL_DOCS_PRICING["moonshotai", bare]
+    bundled = float(1000 * vendor.input_cost_per_million + 100 * vendor.output_cost_per_million) / 1e6
+    assert bundled != pytest.approx(WANT)
+    for model in (bare, namespaced):
+        _agent("redpill", model=model).run_conversation("hello")
+    turns, calls = _rows(home)
+    assert turns == [("redpill", pytest.approx(bundled), "redpill"), ("redpill", pytest.approx(WANT), "redpill")]
+    assert calls == ["redpill"]
+
+
 # The pool names (claude-apr, claude-bpr, ...) are not here: require_loopback_lane refuses them off this machine.
 RESERVED_LANES = ("claude-api-proxy", "claude-bridge", "claude-apx-7", "cpa", "kimi-code", "kimi-cpa", "cliproxyapi")
 OWN_TARIFF = {"pricing": {"prompt": "0.00000025", "completion": "0.0000015"}}
@@ -361,6 +380,47 @@ def test_a_child_delegated_to_a_lane_named_entry_elsewhere_is_never_booked_at_th
     assert _rows(home) == ([want], ["custom"])
     assert "APPLIED" in handle_cost("reprice --apply")
     assert _rows(home)[0] == [want]
+
+
+@pytest.fixture
+def cpa_plugin(request):
+    """The fleet's ``cpa`` plugin, which is not bundled: the lane's name, registered, on this machine."""
+    import providers
+    from providers.base import ProviderProfile
+    from tests.provider_generation import drop_providers
+
+    providers.register_provider(ProviderProfile(
+        name="cpa", auth_type="api_key", env_vars=("CPA_KEY",), base_url="http://127.0.0.1:18812/v1"))
+    request.addfinalizer(lambda: drop_providers("cpa"))
+
+
+@pytest.mark.parametrize("key, model", [("cpa", "acct/claude-opus-4-8"), ("deepseek", "private-v7")])
+def test_a_child_delegated_to_an_entry_that_shadows_a_plugin_is_priced_by_its_endpoint(home, monkeypatch, cpa_plugin, key, model):
+    """Prism 561207f2e01f: the entry has a registered plugin's key and its own address; the child carries the bare key."""
+    from plugins.blackbox.commands import handle_cost
+
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {model: OWN_TARIFF})
+    _configure(home, {key: {"base_url": URL, "api_key": "k-box-1234"}})
+    agent = _delegated_agent(model)
+    assert agent.provider == key  # dispatch is unchanged
+    agent.run_conversation("hello")
+    want = ("custom", pytest.approx(WANT), "custom")
+    assert _rows(home) == ([want], ["custom"])
+    assert "APPLIED" in handle_cost("reprice --apply")
+    assert _rows(home)[0] == [want]
+
+
+@pytest.mark.parametrize("entry_url, dialled", [
+    ("http://127.0.0.1:18812/v1/", "http://127.0.0.1:18812/v1"),  # the entry is on the plugin's own address
+    (URL, "http://10.0.0.9:8010/v1"),                              # the route is not on the entry's address
+    (None, URL),                                                   # no entry: the plugin on another host
+])
+def test_a_plugin_route_no_entry_owns_keeps_the_plugins_name(home, cpa_plugin, entry_url, dialled):
+    from agent.dispatch_route import recorded_provider
+
+    _configure(home, {"cpa": {"base_url": entry_url, "api_key": "k-box-1234"}} if entry_url else {})
+    agent = SimpleNamespace(provider="cpa", requested_provider="cpa", base_url=dialled, api_mode="", model="m")
+    assert recorded_provider(agent) == "cpa"
 
 
 def test_a_provider_plugin_named_like_a_lane_keeps_its_name_on_any_host(home, monkeypatch):

@@ -63,7 +63,7 @@ _lock = threading.Lock()
 _record: Optional[SetupRecord] = None
 _done = threading.Event()
 _started = False
-_settled = False  # the bootstrap recorded the install and settled the claim (``_settle_install``)
+_settled = False  # the bootstrap recorded the install and settled the claim (``settle_install``)
 _resettle_lock = threading.Lock()
 # ``(mtime_ns, size)`` of the files the inventory reads, taken by the inventory that built the
 # current record; ``reconcile_record`` re-inventories only when they moved.
@@ -207,7 +207,7 @@ def run_bootstrap(*, announce: bool = True) -> SetupRecord:
                 return _record
         _started = True
 
-    settled = _settle_install()
+    settled = settle_install()
     record = _build_record(other=_inventory_other_providers())
     with _lock:
         _record, _settled = record, settled
@@ -217,7 +217,14 @@ def run_bootstrap(*, announce: bool = True) -> SetupRecord:
     return record
 
 
-def _settle_install() -> bool:
+def model_section_names_provider(model_cfg: object) -> bool:
+    """config.yaml's ``model`` as a dict with a provider/base_url/api_key means setup ran (fresh installs
+    have a plain string); also covers custom endpoints kept in config."""
+    return isinstance(model_cfg, dict) and any(
+        str(model_cfg.get(k) or "").strip() for k in ("provider", "base_url", "api_key"))
+
+
+def settle_install() -> bool:
     """Record a fresh install and settle the guest's claim; True when neither step failed. A failure is
     logged: onboarding.state still answers live, and the record still says who carries inference."""
     settled = True
@@ -248,7 +255,7 @@ def resettle_after_failed_boot() -> None:
     if not unsettled or not _resettle_lock.acquire(blocking=False):  # one retry at a time
         return
     try:
-        if _settle_install():
+        if settle_install():
             with _lock:
                 _settled = True
             refresh_record()
