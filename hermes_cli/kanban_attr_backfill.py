@@ -30,7 +30,7 @@ def _rewrite(body, wanted):
 
     # A pin may follow a sentence on the same line. Keep that sentence,
     # including punctuation, and never eat the newline of surrounding prose.
-    _, hosts, aliases = attrs.pin_registry()
+    cfg, hosts, aliases = attrs.pin_registry()
     kept = []
     fence = None
     for line in body.splitlines(keepends=True):
@@ -58,8 +58,18 @@ def _rewrite(body, wanted):
                 kept.append(line[:start] + line[len(line.rstrip("\r\n")):])
             continue
         kept.append(line)
-    declarations = attrs.placement_lines(wanted)
-    return (declarations + "\n" if declarations else "") + "".join(kept)
+    declarations = attrs.placement_lines(wanted, include_host=False)
+    text = (declarations + "\n" if declarations else "") + "".join(kept)
+    if not wanted.host:
+        return text
+    from hermes_cli import kanban_placement_block, kanban_studio_capability
+
+    reasons = None
+    if wanted.host == pool.PIN_STUDIO:
+        reasons = kanban_studio_capability.create_reasons(caps.load_map(kb.kanban_home() / "fleet"))
+    # Rollback must never invent a Studio capability to justify a pin.
+    return kanban_placement_block.pin_body(text, wanted.host, reason="", studio_reasons=reasons,
+                                           pool=cfg, strict=True)
 
 
 def _differences(conn):
@@ -91,7 +101,7 @@ def _to_body(paths, apply):
                     new = _rewrite(body or "", wanted)
                     # Legacy declarations cannot encode arbitrary soft words. Never
                     # promote them to hard, or claim rollback succeeded if lossy.
-                    if attrs.from_attrs(attrs.board_attrs(new)) != wanted:
+                    if new is None or attrs.from_attrs(attrs.board_attrs(new)) != wanted:
                         print(tid, "not representable; keep dispatch paused")
                         continue
                     conn.execute("UPDATE tasks SET body=? WHERE id=? AND body IS ? "
