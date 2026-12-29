@@ -97,7 +97,8 @@ def run_compress_case(tmp_path, mode, in_place):
                     with closing(sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True)) as db:
                         row = db.execute('SELECT status FROM session_admissions WHERE request_id=?', (text,)).fetchone()
                     return row and row[0] == 'terminal'
-                await async_wait_until(terminal, timeout=30, what=f'{text} terminal')
+                # Only a hang waits this long: a managed turn starts an interpreter, past 30 s on a starved host.
+                await async_wait_until(terminal, timeout=90, what=f'{text} terminal')
                 return await call('session.resume', session_id=sid)
             # The configured tail (6) must beat what a leaked profile edit (tail=1) still keeps by
             # token budget (~4 user turns), and leave older turns to compress: 9 turns do both.
