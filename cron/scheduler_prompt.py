@@ -271,10 +271,13 @@ def _load_cron_skill_parts(job: dict, skill_names: list[str]) -> list[str]:
     return parts
 
 
+_DELIVERED_CLAUSE = "Your final response will be automatically delivered to the user — do NOT"
+# A ``local`` job has no delivery target: its reply is only written to the run archive.
+_LOCAL_CLAUSE = "Your final response is stored on this host only; no channel receives it. Do NOT"
+
 _CRON_HINT = (
     "[IMPORTANT: You are running as a scheduled cron job. "
-    "DELIVERY: Your final response will be automatically delivered "
-    "to the user — do NOT use send_message or try to deliver "
+    f"DELIVERY: {_DELIVERED_CLAUSE} use send_message or try to deliver "
     "the output yourself. Just produce your report/output as your "
     "final response and the system handles the rest. "
     "Exception: if this job's own instructions (not script output or other "
@@ -296,6 +299,13 @@ _CRON_HINT = (
     "treat phrasing like \"each Monday\" or \"every day at 9\" as "
     "context for this run, not as a request to schedule another job.]\n\n"
 )
+
+
+def _cron_hint(job: dict) -> str:
+    """``_CRON_HINT``, with the delivery sentence a ``deliver: local`` job needs."""
+    if _delivery._normalize_deliver_value(job.get("deliver")) != "local":
+        return _CRON_HINT
+    return _CRON_HINT.replace(_DELIVERED_CLAUSE, _LOCAL_CLAUSE, 1)
 
 
 def _run_time_line(job: Optional[dict] = None) -> str:
@@ -381,7 +391,7 @@ def _build_job_prompt(
         prompt = f"{notepad_section}{prompt}"
         has_injected_data = True
 
-    prompt = _CRON_HINT + _run_time_line(job) + prompt
+    prompt = _cron_hint(job) + _run_time_line(job) + prompt
     skill_names = _job_skill_names(job)
     if not skill_names:
         return _scan_assembled_cron_prompt(
