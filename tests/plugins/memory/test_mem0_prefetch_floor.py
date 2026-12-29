@@ -137,7 +137,7 @@ def test_prefetch_injects_every_row_without_an_embedding_call(monkeypatch, tmp_p
     else:
         p.queue_prefetch(q, session_id="s")
         out = p.prefetch(q, session_id="s")
-    assert out == "## Mem0 Memory\n- a\n- b"
+    assert out == "## Fleet Memory\n- a\n- b"
     assert embeds == []
     line = next(r.getMessage() for r in caplog.records if "mem0.prefetch injected=" in r.getMessage())
     assert "injected=2 floor_outcome=not_run rr_outcome=" in line

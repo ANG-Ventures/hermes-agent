@@ -2243,7 +2243,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     if handle.answered:
                         self._recall_side()._record_success()
                     self._log_turn_wait(handle, "ok", waited, f" late={handle.late}" if handle.late else "")
-        mem0_block = f"## Mem0 Memory\n{mem0_text}" if mem0_text else ""
+        mem0_block = f"## Fleet Memory\n{mem0_text}" if mem0_text else ""
         if handle.docs is not None:
             own = handle.query == query and handle.session_id and session_id == handle.session_id
             return gbrain_recall.join_blocks(mem0_block, handle.docs.block(handle.deadline) if own else "")
@@ -2291,7 +2291,7 @@ class Mem0MemoryProvider(MemoryProvider):
             self._prefetch_docs = ""
         # mem0 block is rendered EXACTLY as before (byte-identical when docs off, INV-6/AC1);
         # the document block is strictly additive and only joined when present (INV-3a/m2).
-        mem0_block = f"## Mem0 Memory\n{result}" if result else ""
+        mem0_block = f"## Fleet Memory\n{result}" if result else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
     def _mem0_prefetch_leg(self, query: str, *, on_answer: Optional[Callable[[str], None]] = None,

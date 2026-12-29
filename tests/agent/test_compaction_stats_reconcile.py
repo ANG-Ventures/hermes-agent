@@ -1198,14 +1198,14 @@ def test_postfix_reconciles_committed_realshape_fixture():
 
 def test_text_part_type_sets_agree_across_sites():
     """Part 3 drift-guard (Pass-1 bpp): the {text,input_text,output_text} set is
-    defined in FOUR places (core compaction_stats, LCM message_content, LCM engine,
+    defined in FOUR places (core compaction_stats, LCM message_content, LCM sanitize,
     gateway api_server). The 4-way dedup is WONTFIX (cross-layer, ~zero gain), but
     this asserts MEMBERSHIP equality so the duplicated constant can't silently
     drift into the '5th part-type outage' class. set()-normalized (tuple vs set
     vs frozenset all compare)."""
     from agent.compaction_stats import _TEXT_PART_TYPES as core_set
     from plugins.context_engine.lcm.message_content import _TEXT_PART_TYPES as lcm_mc
-    from plugins.context_engine.lcm.engine import _VISIBLE_TEXT_PART_TYPES as lcm_eng
+    from plugins.context_engine.lcm.sanitize import _VISIBLE_TEXT_PART_TYPES as lcm_eng
     from gateway.platforms.api_server import _TEXT_PART_TYPES as api_set
     canonical = {"text", "input_text", "output_text"}
     assert set(core_set) == canonical

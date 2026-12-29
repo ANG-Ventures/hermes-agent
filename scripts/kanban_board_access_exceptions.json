@@ -63,6 +63,10 @@
    "reason": "the SQLite store: read and write helpers of the typed card records",
    "approved": "t_a8509367"
   },
+  "hermes_cli/kanban_records_decisions.py": {
+   "reason": "the SQLite store: decisions and the block event a ruling answers",
+   "approved": "t_1798345c"
+  },
   "hermes_cli/kanban_records_pr_state.py": {
    "reason": "the SQLite store: pr_holds, pr_changes and pr_links",
    "approved": "t_70bfbdad"
@@ -280,6 +284,8 @@
   "hermes_cli/kanban_artifact_pointer.py::collect": {"approved": "legacy-baseline", "findings": {"read:task_attachments": 1, "read:task_comments": 1, "read:task_runs": 1, "read:tasks": 1}},
   "hermes_cli/kanban_artifact_pointer.py::main": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "escape:backfill": 1}},
   "hermes_cli/kanban_artifact_pointer.py::stamp": {"approved": "legacy-baseline", "findings": {"read:tasks": 1, "write:tasks": 1}},
+  "hermes_cli/kanban_attr_backfill.py::_differences": {"approved": "t_2bbb9e05: records.placement rollback tool (hermes-agent#2236, D2 P3, card t_07630c00 item 5, merged on the operator's read). It compares body with attribute rows on every board and restores the body with a compare-and-swap UPDATE; edit_task cannot do this, it re-syncs the rows from the body and has no compare-and-swap", "findings": {"read:tasks": 1}},
+  "hermes_cli/kanban_attr_backfill.py::_to_body": {"approved": "t_2bbb9e05: records.placement rollback tool (hermes-agent#2236, D2 P3, card t_07630c00 item 5, merged on the operator's read). It compares body with attribute rows on every board and restores the body with a compare-and-swap UPDATE; edit_task cannot do this, it re-syncs the rows from the body and has no compare-and-swap", "findings": {"connect:connect": 1, "connect:connect_readonly": 1, "escape:_differences": 2, "exec": 3, "write:tasks": 1}},
   "hermes_cli/kanban_attr_backfill.py::main": {"approved": "t_4176010f", "findings": {"connect:connect": 1, "connect:connect_readonly": 1, "escape:reconcile": 2, "exec": 1}},
   "hermes_cli/kanban_attr_backfill.py::reconcile": {"approved": "t_4176010f", "findings": {"read:tasks": 1}},
   "hermes_cli/kanban_board_anchor.py::BoardAnchor.refresh": {"approved": "legacy-baseline", "findings": {"connect:_open_idle": 1}},
@@ -289,7 +295,7 @@
   "hermes_cli/kanban_board_read.py::board_tasks": {"approved": "t_6557a390: board first load; the dashboard's read-only board queries moved from plugin_api.py into kanban_board_read.py and take filters and card ids as bound parameters; held for apollo/operator review on #1361", "findings": {"dynamic": 3, "read:task_runs": 1, "read:tasks": 3}},
   "hermes_cli/kanban_boards.py::_board_task_counts": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "exec": 1, "read:tasks": 1}},
   "hermes_cli/kanban_boomerang_default.py::wake_route": {"approved": "legacy-baseline", "findings": {"read:tasks": 1}},
-  "hermes_cli/kanban_branch_base.py::_task_scope": {"approved": "legacy-baseline", "findings": {"connect:connect": 1}},
+  "hermes_cli/kanban_branch_base.py::_task_scope": {"approved": "t_4f8c892d: base-check --task reads the scope_path rows on the handle it already opened (hermes-agent#2226, D2 P6); kanban_db_attrs.read_attrs is the only reader of those rows and is not one of the core store modules, so no public store function returns them; read only", "findings": {"connect:connect": 1, "escape:read_attrs": 1}},
   "hermes_cli/kanban_browser_gate.py::minted_by_of": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "read:task_events": 1}},
   "hermes_cli/kanban_budget.py::_board_task_ids": {"approved": "legacy-baseline", "findings": {"connect:sqlite3": 1, "exec": 1, "read:tasks": 1}},
   "hermes_cli/kanban_budget.py::_ledger_card_costs": {"approved": "legacy-baseline", "findings": {"connect:sqlite3": 1, "exec": 1}},
@@ -339,6 +345,10 @@
   "hermes_cli/kanban_db_respawn_guard.py::check_respawn_guard": {"approved": "t_a43c7aea: parity slice 3, sites that moved with upstream's module splits or arrived with upstream's own kanban code; no fork caller widened", "findings": {"read:task_runs": 1, "read:tasks": 2}},
   "hermes_cli/kanban_db_schedule.py::schedule_task": {"approved": "t_a43c7aea: parity slice 3, sites that moved with upstream's module splits or arrived with upstream's own kanban code; no fork caller widened", "findings": {"dynamic": 1, "read:tasks": 1, "write:tasks": 1}},
   "hermes_cli/kanban_db_schedule.py::wake_due_scheduled": {"approved": "t_a43c7aea: parity slice 3, sites that moved with upstream's module splits or arrived with upstream's own kanban code; no fork caller widened", "findings": {"read:tasks": 1}},
+  "hermes_cli/kanban_db_waits.py::_current": {"approved": "t_897115d1", "findings": {"read:task_events": 1}},
+  "hermes_cli/kanban_db_waits.py::_event": {"approved": "t_897115d1", "findings": {"read:task_events": 1, "read:tasks": 1}},
+  "hermes_cli/kanban_db_waits.py::_repair": {"approved": "t_897115d1", "findings": {"read:task_status_audit": 1}},
+  "hermes_cli/kanban_db_waits.py::reconcile": {"approved": "t_897115d1", "findings": {"read:tasks": 3}},
   "hermes_cli/kanban_decompose.py::_apply_fanout": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},
   "hermes_cli/kanban_decompose.py::_apply_single": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},
   "hermes_cli/kanban_decompose.py::list_triage_ids": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},
@@ -568,6 +578,7 @@
   "hermes_cli/kanban_transfer.py::_snapshot_db": {"approved": "legacy-baseline", "findings": {"connect:sqlite3": 2}},
   "hermes_cli/kanban_transfer.py::export_board": {"approved": "legacy-baseline", "findings": {"connect:sqlite3": 1, "escape:_count_rows": 1, "escape:_scrub_local_state": 1}},
   "hermes_cli/kanban_transfer.py::import_board": {"approved": "t_a43c7aea: parity slice 3, sites that moved with upstream's module splits or arrived with upstream's own kanban code; no fork caller widened", "findings": {"connect:connect_closing": 1, "connect:init_db": 2, "escape:_count_rows": 1, "escape:_relocate_imported_rows": 1, "exec": 2}},
+  "hermes_cli/kanban_wait_backfill.py::main": {"approved": "t_897115d1", "findings": {"connect:connect_closing": 1, "escape:reconcile": 1, "exec": 1}},
   "hermes_cli/kanban_work_obligations.py::_cas": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "write:obligations": 1}},
   "hermes_cli/kanban_work_obligations.py::_check_binding_free": {"approved": "legacy-baseline", "findings": {"read:obligations": 1}},
   "hermes_cli/kanban_work_obligations.py::_insert": {"approved": "legacy-baseline", "findings": {"read:tasks": 1, "write:obligations": 1}},

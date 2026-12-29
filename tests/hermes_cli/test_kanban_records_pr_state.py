@@ -284,3 +284,17 @@ def test_missing_ownership_is_diagnosed(home, caplog):
         kb.add_comment(c, tid, 'apollo', 'merge-hold: wait\nlands-after: x/y#7')
         assert c.execute('SELECT reason FROM pr_holds').fetchone()[0] == 'wait'
         assert 'records.prs' in caplog.text and tid in caplog.text
+
+
+def test_operator_files_with_a_bom_are_read(home):
+    """PowerShell saves JSON with a BOM; the approver list then denied its approver and a batch did not load."""
+    from hermes_cli import kanban_records_pr_state as state
+    (home / 'config').mkdir(exist_ok=True)
+    (home / 'config/operator-approvers.json').write_text(
+        json.dumps({'approvers': ['boomerang/operator']}), encoding='utf-8-sig')
+    assert state._can_release({'by': 'boomerang/operator'})
+    path = home / 'batch.json'
+    path.write_text(json.dumps([dict(repo=REPO, number=11, cause='operator', reason='why', set_at=123,
+                                     set_by='reader')]), encoding='utf-8-sig')
+    assert cli('hold', 'set', '--batch', str(path)) == 0
+    assert [h.reason for h in held(B)] == ['why']

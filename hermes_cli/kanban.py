@@ -4636,7 +4636,7 @@ def _cmd_sendback(args: argparse.Namespace) -> int:
 
 def _cmd_request_changes(args: argparse.Namespace) -> int:
     tid = args.task_id
-    reason, text_error = kvi.resolve_text(args, "request-changes", words_attr="reason")
+    reason, text_error = kvi.changes_text(args, in_slash=_IN_SLASH.get())
     reason = reason or ""
     operator = (getattr(args, "operator", None) or "").strip() or None
     rc = _resolve_change_coverage(args, tid, reason, text_error, operator)
@@ -4725,6 +4725,7 @@ def _cmd_request_changes(args: argparse.Namespace) -> int:
             # authors it; on a parked card it also opens the review run.
             coverage=args.coverage,
             claimer=_profile_author(),
+            human_mirror=(sendback_body, safe_comment_provenance(tid)[1]) if worker_run is None else None,
             **(
                 {"session_ref": parked_session}
                 if parked_session is not None or parked_override
@@ -4737,19 +4738,7 @@ def _cmd_request_changes(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        if worker_run is None:
-            # Human lane: the implementer resumes from the thread, so the
-            # verdict lands there as the rework comment (the run summary
-            # carries it too).
-            _unused_run, session_ref = safe_comment_provenance(tid)
-            kb.SqliteRecordStore(conn).add_comment(
-                tid, _profile_author(), sendback_body,
-                run_id=(
-                    held_run if held_run is not None
-                    else getattr(kb.SqliteRecordStore(conn).latest_run(tid), "id", None)
-                ),
-                session_ref=session_ref,
-            )
+
         print(
             f"Requested changes for {tid}"
             + (f"; routed to {detail}" if detail else "")
@@ -4759,16 +4748,16 @@ def _cmd_request_changes(args: argparse.Namespace) -> int:
 
 def _resolve_change_coverage(args, tid: str, reason: str, text_error: Optional[str],
                              operator: Optional[str]) -> Optional[int]:
-    """Fold ``--json`` / ``--coverage @PATH`` / ``--finding`` / ``--lens`` into ``args.coverage`` (the built record), or
+    """Fold ``--json`` / ``--coverage @PATH|-`` / ``--finding`` / ``--lens`` into ``args.coverage`` (the built record), or
     refuse / answer ``--why``. ``None`` = continue with the send-back."""
     json_cov, json_error = _json_alias(args, "coverage")
     findings = list(getattr(args, "finding", None) or [])
     lens_specs = list(getattr(args, "lens", None) or [])
     problems = [e for e in (text_error, json_error) if e]
-    if not reason:
-        problems.append("reason: missing (positional text, --body or --body-file)")
+    if not reason and not text_error:
+        problems.append(kvi.REASON_MISSING)
     built = None
-    if not problems and (findings or lens_specs or json_cov is not None or (args.coverage or "").startswith("@")):
+    if not problems and (findings or lens_specs or json_cov is not None or kvi.names_source(args.coverage)):
         legacy = None
         if args.coverage is not None:
             legacy, legacy_error = kvi.resolve_json(args.coverage, "--coverage")

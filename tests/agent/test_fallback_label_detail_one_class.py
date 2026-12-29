@@ -122,6 +122,62 @@ def test_unclassified_row_with_its_own_cause_keeps_it():
     assert fp.head_label_override(row) is None
 
 
+@pytest.mark.parametrize("provider, message", [
+    ("refuseless", "Balance too low for this request. Top up to continue."),
+    ("custom", "Account quota exceeded. Please add credits to continue.")])
+def test_a_402_says_out_of_credits_in_the_vendors_own_words(request, monkeypatch, provider, message):
+    # Live rows 103130 and 103555 (t_8522422a) read "(unclassified error): ... — unclassified error; refuseless 402 said".
+    from agent.chat_completion_helpers import try_activate_fallback
+    from agent.error_classifier import classify_api_error
+    from tests.agent.test_fallback_dead_letter_cause import _alr_agent
+    from tests.agent.test_fallback_events_ledger import _patch_resolver
+    from tests.agent.test_fallback_rider_truth import _Err
+
+    home = request.getfixturevalue("_home")
+    _patch_resolver(monkeypatch)
+    err = _Err({"error": {"message": message, "type": "api_error"}}, 402, {})
+    a = _alr_agent()
+    a.provider, a.base_url = provider, "https://vendor.example/v1"
+    a._fallback_chain = [{"provider": "claude-dtlr", "model": "claude-opus-5-5"}]
+    fbe.stash_api_error(a, err, 402)
+    assert try_activate_fallback(a, reason=classify_api_error(err, provider=provider).reason) is True
+    row = _rows(home)[0]
+    label, detail = _label_detail(row["notice_text"])
+    assert label == "credit exhausted" and detail.startswith(fp.CREDITS_CAUSE), row["notice_text"]
+    assert message.split(".")[0] in detail
+    assert row["trigger_class"] == "unclassified", "the notice names it; routing is unchanged"
+
+
+@pytest.mark.parametrize("wrap", [False, True])
+def test_a_spent_plan_window_is_a_plan_limit_not_out_of_credits(request, monkeypatch, wrap):
+    # Purchased credits can remain when included usage runs out (Prism 1308673e330d).
+    from agent.chat_completion_helpers import try_activate_fallback
+    from agent.error_classifier import classify_api_error
+    from tests.agent.test_fallback_dead_letter_cause import _alr_agent
+    from tests.agent.test_fallback_events_ledger import _patch_resolver
+    from tests.agent.test_fallback_rider_truth import _Err
+
+    home = request.getfixturevalue("_home")
+    _patch_resolver(monkeypatch)
+    body = {"code": "usage_window_and_credits_exhausted", "message": "Your included Hermes usage for today is used up."}
+    err = _Err({"error": body} if wrap else body, 402, {})
+    a = _alr_agent()
+    a.provider, a.base_url = "nous", "https://inference-api.nousresearch.com/v1"
+    a._fallback_chain = [{"provider": "claude-dtlr", "model": "claude-opus-5-5"}]
+    fbe.stash_api_error(a, err, 402)
+    assert try_activate_fallback(a, reason=classify_api_error(err, provider="nous").reason) is True
+    row = _rows(home)[0]
+    label, detail = _label_detail(row["notice_text"])
+    assert label == "plan limit" and detail.startswith("plan limit"), row["notice_text"]
+    assert "out of credits" not in detail and "included Hermes usage" in detail, row["notice_text"]
+    assert row["trigger_class"] == "unclassified"
+
+
+def test_a_402_the_classifier_reads_as_a_passing_limit_is_not_called_out_of_credits():
+    row = {"trigger_class": "unclassified", "reason": "rate_limit", "http_status": 402, "err_head": "zzz"}
+    assert fp._cause_phrase(row) == fp.UNCLASSIFIED_CAUSE
+
+
 def test_no_error_evidence_keeps_the_reason_label():
     # Nothing was stashed (no text, no status): the runtime reason is the only class
     # there is, so the override stays out (test_fallback_reason_threading pins the label).

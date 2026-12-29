@@ -1,5 +1,6 @@
 """D2 C2: the durable claim is not proof, even inside an operator's process."""
 import json
+import os
 import re
 import sqlite3
 from types import SimpleNamespace
@@ -22,6 +23,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: None)
     monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: False)
     monkeypatch.delenv(kb.OPERATOR_TOKEN_ENV, raising=False)
+    from hermes_cli import kanban_actors as actors
+    monkeypatch.setattr(actors, '_KEPT', {}, raising=False)
     kb.init_db()
     return home
 
@@ -34,6 +37,29 @@ def board(home):
 
 def rows(c):
     return [tuple(r) for r in c.execute(f'SELECT author, {COLS} FROM task_comments ORDER BY id')]
+
+
+def worker_run(c, tid):
+    """The card's run, dispatched: claimed, and with the pid of a worker."""
+    from hermes_cli import kanban_db_dispatch as kbd
+    c.execute("UPDATE tasks SET assignee='worker' WHERE id=?", (tid,))
+    run = kb.claim_task(c, tid).current_run_id
+    assert kbd._set_worker_pid(c, tid, os.getpid())
+    return run
+
+
+def claimed_review(c, monkeypatch, sid='review-session', **claim):
+    """A review card claimed by the session this process then speaks for."""
+    from hermes_cli import kanban
+    tid = reviews._in_review(c)
+    run = kb.claim_review_task(c, tid, session_ref=kb.derive_session_ref(sid), **claim).current_run_id
+    monkeypatch.setattr(kanban, '_caller_session_id', lambda: sid)
+    monkeypatch.setattr(ident, '_resolve_current_session_id', lambda: sid)
+    return tid, run
+
+
+def last(c):
+    return c.execute('SELECT author, actor_proof, run_id FROM task_comments ORDER BY id DESC LIMIT 1').fetchone()[:]
 
 
 @pytest.mark.parametrize('token', ['absent', 'ok'])
@@ -50,7 +76,11 @@ def test_dashboard_does_not_inherit_operator_proof(board, monkeypatch, token):
     with TestClient(app) as client:
         response = client.post(f'/tasks/{tid}/comments?board=default', json={'author': 'default', 'body': 'note'})
         assert response.status_code == 200, response.text
-    assert rows(c) == [('default', 'apollo', 'operator_agent', 'none', 0)]
+        assert rows(c) == [('default', 'apollo', 'operator_agent', 'none', 0)]
+        response = client.post(f'/tasks/{reviews._in_review(c)}/request-changes?board=default', json={
+            'author': 'default', 'reason': 'fix', 'coverage': json.dumps(reviews.LENSES)})
+        assert response.status_code == 200, response.text
+        assert last(c)[:2] == ('default', 'none')
 
 
 def test_unproven_default(board):
@@ -134,7 +164,7 @@ def test_local_after_import(home, board):
     target = transfer.import_board(archive)['board']
     with kb.connect_closing(board=target) as c, kb.event_actor('worker', session_id='local'):
         tid = kb.create_task(c, title='local')
-        kb.add_comment(c, tid, 'worker', 'local', run_id=7)
+        kb.add_comment(c, tid, 'worker', 'local', run_id=worker_run(c, tid))
         assert actors.backfill(c) == {'unknown/run': 1}
 
 
@@ -206,6 +236,214 @@ def test_review_coverage(board):
     assert rows(c)[-1][3:] == ('run', 0)
 
 
+@pytest.mark.parametrize('token,proof', [('ok', 'token'), ('absent', 'none')])
+@pytest.mark.parametrize('claimed', [True, False])
+def test_operator_send_back(board, monkeypatch, claimed, token, proof):
+    """The coverage comment stays linked to the run it closes, which is not the operator's."""
+    c, _ = board
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: token)
+    author = 'default' if token == 'ok' else 'unverified:default'
+    if claimed:     # `claim --review`, then `request-changes`: the CLI passes the run it holds
+        tid, run = claimed_review(c, monkeypatch, operator_claim=True)
+        how = dict(expected_run_id=run)
+    else:           # a parked card: the send-back opens the run for this session
+        tid, how = reviews._in_review(c), dict(session_ref=kb.derive_session_ref('s'))
+    ok, why = kb.request_changes(c, tid, reason='fix', claimer=author, coverage=json.dumps(reviews.LENSES), **how)
+    assert ok, why
+    assert last(c)[:2] == (author, proof) and last(c)[2]
+
+
+def test_dispatched_send_back_is_the_run(board):
+    c, _ = board
+    from hermes_cli import kanban_db_dispatch as kbd
+    tid = reviews._in_review(c)
+    run = kb.claim_review_task(c, tid).current_run_id
+    assert kbd._set_worker_pid(c, tid, os.getpid())
+    ok, why = kb.request_changes(c, tid, reason='fix', claimer='default', expected_run_id=run,
+                                 coverage=json.dumps(reviews.LENSES))
+    assert ok, why
+    assert last(c) == ('default', 'run', run)
+
+
+@pytest.mark.parametrize('author', ['default', 'reviewer'])
+def test_send_back_of_a_run_no_worker_had(board, monkeypatch, author):
+    """A bare claim: nothing tells whose it is, so not the run, and not this process's gateway either."""
+    c, _ = board
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
+    tid = reviews._in_review(c)
+    run = kb.claim_review_task(c, tid).current_run_id
+    ok, why = kb.request_changes(c, tid, reason='fix', claimer=author, expected_run_id=run,
+                                 coverage=json.dumps(reviews.LENSES))
+    assert ok, why
+    assert last(c) == (author, 'none', run)
+
+
+def test_send_back_by_nobody_identified(board, monkeypatch):
+    """The dashboard's route: a display name, no session, inside a process that holds every operator proof."""
+    c, _ = board
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: 'ok')
+    for name in ('default', 'Ace', 'human:ace'):
+        ok, why = kb.request_changes(c, reviews._in_review(c), reason='fix', claimer=name,
+                                     coverage=json.dumps(reviews.LENSES))
+        assert ok, why
+        assert last(c)[:2] == (name, 'none')
+
+
+def test_review_link_of_an_unverified_label(board, monkeypatch):
+    from hermes_cli import kanban
+    c, _ = board
+    monkeypatch.setenv('HERMES_PROFILE', 'default')
+    tid, run = claimed_review(c, monkeypatch, operator_claim=True)
+    assert kanban._cmd_comment(SimpleNamespace(task_id=tid, text=['note'], max_len=None, author=None)) == 0
+    assert last(c) == ('unverified:default', 'none', run)
+    monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: 'argus')     # the same link, written by a worker
+    from hermes_cli import kanban_actors as actors
+    actors._KEPT.clear()
+    kb.add_comment(c, tid, 'argus', 'note', run_id=run, session_ref=kb.derive_session_ref('review-session'))
+    assert last(c) == ('argus', 'run', run)
+
+
+@pytest.mark.parametrize('how', ['operator_claim', 'session', 'no worker', 'reviewer'])
+def test_backfill_review_link(home, board, monkeypatch, how):
+    from hermes_cli import kanban_actors as actors, kanban_db_dispatch as kbd
+    c, _ = board
+    rec.switch(home, actors='off')
+    if how in ('operator_claim', 'session'):
+        tid, run = claimed_review(c, monkeypatch, operator_claim=how == 'operator_claim')
+    else:
+        tid = reviews._in_review(c)
+        run = kb.claim_review_task(c, tid).current_run_id
+        if how == 'reviewer':
+            assert kbd._set_worker_pid(c, tid, os.getpid())
+            c.execute('UPDATE task_runs SET worker_pid=NULL WHERE id=?', (run,))    # reaped: the event stays
+    with kb.event_actor('default', session_id='review-session'):
+        kb.add_comment(c, tid, 'default', 'note', run_id=run)
+    rec.switch(home, actors='shadow')
+    actors.backfill(c, apply=True)
+    assert last(c) == ('default', 'run' if how == 'reviewer' else 'none', run)
+
+
+# --- other callers whose text or command comes from a person or a client ---------------------------
+
+@pytest.fixture
+def operator_process(board, monkeypatch):
+    """This process is the operator's gateway, with the token in its environment too."""
+    monkeypatch.setenv('HERMES_PROFILE', 'default')
+    monkeypatch.setattr(kb, '_process_is_gateway', lambda: True)
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
+    return board
+
+
+@pytest.mark.parametrize('token', ['absent', 'ok'])
+@pytest.mark.parametrize('admin', [True, False])
+def test_chat_slash_command(operator_process, monkeypatch, admin, token):
+    from hermes_cli import kanban
+    c, tid = operator_process
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: token)
+    out = kanban.run_slash(f'comment {tid} "from a chat"', session_id='chat', chat_admin=admin)
+    assert 'Comment added' in out
+    assert last(c)[:2] == ('default', 'none')
+
+
+@pytest.mark.parametrize('surface', ['gateway', 'web_chat', None])
+def test_slash_command_by_surface(operator_process, monkeypatch, surface):
+    """Forwarded from another computer's chat, typed in the browser, and typed in the operator's own terminal."""
+    from hermes_cli.kanban_slash_surface import forwarded_slash
+    c, tid = operator_process
+    monkeypatch.setattr(kb, '_process_is_gateway', lambda: False)
+    assert 'Comment added' in forwarded_slash(f'comment {tid} note', surface=surface)
+    assert last(c)[:2] == ('default', 'none' if surface else 'gateway')
+
+
+def test_cli_child_of_the_browser(operator_process, monkeypatch):
+    from hermes_cli import kanban, kanban_actors as actors
+    c, tid = operator_process
+    assert actors.WEB_CHAT_ENV == kanban.WEB_CHAT_ENV
+    monkeypatch.setenv(kanban.WEB_CHAT_ENV, '1')
+    assert kanban._cmd_comment(SimpleNamespace(task_id=tid, text=['note'], max_len=None, author=None)) == 0
+    assert last(c)[:2] == ('default', 'none')
+
+
+@pytest.mark.parametrize('platform', ['discord', 'api_server', 'webhook'])
+def test_agent_tool(operator_process, monkeypatch, platform):
+    """The agent of a chat, API or webhook turn is the writer: the kernel checked its process for its own label.
+    No request text or tool argument reaches the author."""
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from tools import kanban_tools as tools
+    c, tid = operator_process
+    bound = set_session_vars(platform=platform, chat_id='1', session_id='client-chosen')
+    try:
+        assert json.loads(tools._handle_comment({'task_id': tid, 'body': 'note'}))['ok']
+        assert last(c)[:2] == ('default', 'gateway')
+        assert 'error' in json.loads(tools._handle_comment({'task_id': tid, 'body': 'note', 'author': 'ace'}))
+        monkeypatch.setattr(ident, 'external_server', True)
+        monkeypatch.setattr(tools, '_current_session_id', lambda: 'mcp-codex-0123456789ab')
+        assert json.loads(tools._handle_comment({'task_id': tid, 'body': 'note'}))['ok']
+        assert last(c)[:2] == ('codex', 'none')
+    finally:
+        clear_session_vars(bound)
+
+
+def test_api_and_webhook_text_is_no_command():
+    from gateway.platforms.event import idle_command_word
+    from tools.toolsets import resolve_toolset
+    assert idle_command_word('/kanban comment t_1 note', allow_gateway_control=False) is None
+    for name in ('hermes-webhook', 'hermes-api-server'):
+        assert not [tool for tool in resolve_toolset(name) if tool.startswith('kanban')]
+
+
+def test_orphan_menu(operator_process, monkeypatch):
+    from gateway import kanban_home_route, kanban_orphan_menu as menu
+    c, _ = operator_process
+    tid = kb.create_task(c, title='orphan', assignee='w', session_explicit=True)
+    origin = json.dumps(dict(platform='discord', chat_id='1502', chat_type='group'))
+    monkeypatch.setattr(kanban_home_route, 'read_session_row', lambda sid: {'origin_json': origin})
+    assert 're-homed' in menu.apply_choice(menu.MenuChoice(1, tid, 'default', '20261003_141500_aaaa'), actor='Ace')
+    assert last(c)[:2] == ('kanban-orphan-menu', 'none')
+
+
+# --- what is kept between comments ---------------------------------------------------------------
+
+def test_ancestry_is_looked_up_once(board, monkeypatch):
+    from hermes_cli import kanban_actors as actors
+    c, tid = board
+    looks, clock, worker, gateway = [], [1000.0], [None], [False]
+    monkeypatch.setattr(actors, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: looks.append('worker') or worker[0])
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: looks.append('gateway') or gateway[0])
+
+    def proof():
+        kb.add_comment(c, tid, 'default', 'note')
+        return last(c)[1]
+
+    assert proof() == 'none'
+    gateway[0] = True                           # the gateway's pid record is there now: a no was not kept
+    assert [proof(), proof()] == ['gateway'] * 2
+    assert looks == ['worker', 'gateway', 'gateway']
+    clock[0] += actors._KEEP_S
+    gateway[0] = False                          # this process outlived its gateway
+    assert proof() == 'none'
+    clock[0] += actors._KEEP_S
+    worker[0] = 'daedalus'                      # the dispatcher recorded the pid
+    assert proof() == 'run'
+    worker[0], looks[:] = None, []
+    clock[0] += 1e6
+    assert proof() == 'run' and not looks
+
+
+def test_rotated_token_is_not_kept(board, monkeypatch):
+    c, tid = board
+    path = kb.operator_token_path()
+    path.parent.mkdir(exist_ok=True)
+    path.write_text('first')
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, 'first')
+    kb.add_comment(c, tid, 'default', 'note')
+    path.write_text('second')
+    kb.add_comment(c, tid, 'default', 'note')
+    assert [r[3] for r in rows(c)] == ['token', 'none']
+
+
 def test_release_probe_in_savepoint(board):
     c, tid = board
     def latest(conn, task_id, **kw):
@@ -231,9 +469,10 @@ def test_backfill(home, board, monkeypatch):
     from hermes_cli import kanban_actors as actors
     c, tid = board
     rec.switch(home, actors='off')
+    run = worker_run(c, tid)
     with kb.event_actor('worker', session_id='local'):
-        kb.add_comment(c, tid, 'default', 'run', run_id=7)
-    lost = kb.add_comment(c, tid, 'default', 'pruned', run_id=7)
+        kb.add_comment(c, tid, 'default', 'run', run_id=run)
+    lost = kb.add_comment(c, tid, 'default', 'pruned', run_id=run)
     c.execute("DELETE FROM task_events WHERE json_extract(payload,'$.comment_id')=?", (lost,))
     for status in ('done', 'archived'):
         other = kb.create_task(c, title=status)
@@ -331,3 +570,12 @@ def test_backfill_does_not_report_failed_reads_as_empty(home):
     c.close()
     with pytest.raises(records.RecordsUnreadable):
         actors.backfill(c)
+
+
+def test_registry_file_with_a_bom_is_read(tmp_path):
+    from hermes_cli import kanban_actors as actors
+    path = tmp_path / 'actors.json'
+    path.write_text(json.dumps({'schema': actors.SCHEMA, 'external_prefixes': [], 'actors': [
+        {'id': 'ace', 'kind': 'person', 'operator': True, 'spawnable': False, 'aliases': [], 'assignee_label': None},
+    ]}), encoding='utf-8-sig')
+    assert actors.load(path)
