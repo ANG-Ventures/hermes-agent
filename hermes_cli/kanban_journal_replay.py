@@ -245,7 +245,7 @@ def replay_into(
                     stamp_comment(conn, cur.lastrowid, author=author, proof="none")
                 from hermes_cli.kanban_records_rebuild import restored
 
-                restored(conn, cur.lastrowid)
+                restored(conn, cur.lastrowid, actor_proof=payload.get("actor_proof"))
                 result.comments_restored += 1
                 continue
 

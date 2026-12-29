@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections import Counter
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -9,7 +10,8 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from hermes_cli import kanban_records as rec
+from hermes_cli import kanban_records as rec, kanban_superseded_open
+from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli import kanban_records_close as close, kanban_records_decisions as decisions
 from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs
 from hermes_cli import kanban_records_reviews as reviews, kanban_sign_grants as grants
@@ -41,9 +43,10 @@ def _author(c, row):
         return by, 'worker_run', None
     if by.startswith('unverified:'):
         return by, 'unverified', None
-    # The kernel prefixes unproven operator labels before storage. Never ask
-    # whether the person running the rebuild can prove the original label.
-    return by, 'operator' if is_operator_label(by) else 'machine', None
+    # A dashboard display name can be identical to an operator label.
+    if is_operator_label(by):
+        return by, 'operator' if row.get('actor_proof') in ('gateway', 'token') else 'unverified', None
+    return by, 'machine', None
 
 
 def _cycle(c, tid, assignee, created):
@@ -80,7 +83,10 @@ def _own(c, only_open):
 
 
 def _known(c, tid, key):
-    return c.execute('SELECT 1 FROM card_prs WHERE task_id=? AND repo=? AND number=?', (tid, *key)).fetchone()
+    row = c.execute('SELECT role,source,ended_at FROM card_prs WHERE task_id=? AND repo=? AND number=? '
+                    'ORDER BY ended_at IS NULL DESC,id DESC LIMIT 1', (tid, *key)).fetchone()
+    return row and not (row[0] == prs.WORKS_ON and row[1] in ('stamp', 'rebuilt') and row[2] is None
+                        and not prs._implementer(c, *key))
 
 
 def _states(c, only_open):
@@ -97,11 +103,17 @@ def _owners(c, only_open, states, copy):
             continue
         if not states.get(key):
             raise ValueError(f'cannot verify merge state of {key[0]}#{key[1]}; retry')
-        merged = states[key]['state'] == 'MERGED'
-        role = prs.WORKS_ON if not merged and prs._implementer(c, *key) else prs.IMPLEMENTS
-        c.execute('INSERT INTO card_prs(task_id,repo,number,role,source,run_id,created_at,ended_at,end_reason) '
-                  'VALUES(?,?,?,?,?,?,?,?,?)', (tid, *key, role, 'handback' if copy else 'rebuilt', run, at,
-                                              int(time.time()) if merged else None, 'merged' if merged else None))
+        reason = None
+        if states[key]['state'] == 'MERGED':
+            reason = 'merged'
+        elif f'{key[0]}#{key[1]}' in kanban_superseded_open.superseded_prs(c, tid):
+            reason = 'superseded'
+        role = prs.WORKS_ON if not reason and prs._implementer(c, *key) else prs.IMPLEMENTS
+        values = (role, 'handback' if copy else 'rebuilt', run, at, int(time.time()) if reason else None, reason)
+        if not c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? '
+                         'WHERE task_id=? AND repo=? AND number=? AND ended_at IS NULL', (*values, tid, *key)).rowcount:
+            c.execute('INSERT INTO card_prs(task_id,repo,number,role,source,run_id,created_at,ended_at,end_reason) '
+                      'VALUES(?,?,?,?,?,?,?,?,?)', (tid, *key, *values))
 
 
 def _last(c, table):
@@ -110,11 +122,21 @@ def _last(c, table):
 
 def _verdicts(c, row, said, copy, opened):
     tid, cid = row['task_id'], row['id']
-    if not said or c.execute('SELECT 1 FROM pr_verdicts WHERE task_id=? AND comment_id=? AND event_id IS NULL',
-                             (tid, cid)).fetchone():
+    if not said:
         return
-    if not copy and opened:
-        said = replace(said, records=[p for p in said.records if reviews._verdict(p.record) != 'approve'])
+    existing = Counter(r[0] for r in c.execute(
+        'SELECT record FROM pr_verdicts WHERE task_id=? AND comment_id=? AND event_id IS NULL', (tid, cid)))
+    missing = []
+    holds = said.holds
+    if holds and existing['{}']:
+        existing['{}'] -= 1
+        holds = False
+    for posted in said.records:
+        if existing[posted.text]:
+            existing[posted.text] -= 1
+        elif copy or not opened or reviews._verdict(posted.record) != 'approve':
+            missing.append(posted)
+    said = replace(said, records=missing, holds=holds)
     if not said.records and not said.holds:
         return
     last = _last(c, 'pr_verdicts')
@@ -125,7 +147,7 @@ def _verdicts(c, row, said, copy, opened):
                   'WHERE id>?', (last,))
 
 
-def _comment(c, row, *, copy, opened, local, holds):
+def _comment(c, row, *, copy, opened, local, journal=False):
     tid, cid, body, at = (row[k] for k in ('task_id','id','body','created_at'))
     by, proof, grant = _author(c, row)
     run = row.get('run_id')
@@ -140,10 +162,12 @@ def _comment(c, row, *, copy, opened, local, holds):
         if decision and not c.execute('SELECT 1 FROM decisions WHERE task_id=? AND comment_id=?', (tid, cid)).fetchone():
             decisions.record_comment(c, tid, decision if copy else replace(decision, proof='rebuilt'), cid, at)
         gate = close.for_comment(c, tid, by, body, None, grant)
-        if gate and not c.execute("SELECT 1 FROM close_conditions WHERE task_id=? AND proof!='rebuilt' AND ?=0",
-                                  (tid, copy)).fetchone():
+        if gate and not journal and not copy and c.execute("SELECT 1 FROM close_conditions WHERE task_id=? AND proof!='rebuilt'",
+                                                               (tid,)).fetchone():
+            gate = None
+        if gate:
             close.commented(c, tid, gate if copy else replace(gate, proof='rebuilt'), cid, at)
-        if holds and ('review_coverage:' in body or 'merge-hold:' in body.lower()):
+        if journal and ('review_coverage:' in body or 'merge-hold:' in body.lower()):
             _hold(c, row, by, proof, grant, copy)
         if proof in ('operator','worker_run') and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower()):
             state._comment_links(c, tid, body, by, proof, local=local)
@@ -151,7 +175,11 @@ def _comment(c, row, *, copy, opened, local, holds):
 
 def _hold(c, row, by, proof, grant, copy):
     last = _last(c, 'pr_holds')
+    # A journal overlap may restore an old release after a newer live hold.
+    newer = c.execute('SELECT lifted_at,lifted_by,lifted_head,lift_reason,id FROM pr_holds '
+                      'WHERE task_id=? AND set_at>?', (row['task_id'], row['created_at'])).fetchall()
     state._holds(c, row['task_id'], row['body'], by, proof, grant)
+    c.executemany('UPDATE pr_holds SET lifted_at=?,lifted_by=?,lifted_head=?,lift_reason=? WHERE id=?', newer)
     c.execute('UPDATE pr_holds SET set_proof=?,set_at=? WHERE id>?',
               (proof if copy else 'rebuilt', row['created_at'], last))
 
@@ -169,9 +197,9 @@ def _project_holds(c, tid, comments, copy):
     seen = set()
     for row in rows:
         matches = c.execute('SELECT id,set_proof,lifted_head,lifted_at FROM pr_holds WHERE task_id=? AND repo IS ? '
-                            'AND number IS ? AND held_head IS ? AND blocks=? AND cause=? AND reason=? AND set_by=? '
+                            'AND number IS ? AND held_head IS ? AND blocks=? AND cause=? AND reason=? AND set_by=? AND set_at=? '
                             'ORDER BY id', tuple(row[k] for k in ('task_id','repo','number','held_head','blocks',
-                                                               'cause','reason','set_by')))
+                                                               'cause','reason','set_by','set_at')))
         old = next((x for x in matches if x[0] not in seen), None)
         if old:
             seen.add(old[0])
@@ -184,24 +212,28 @@ def _project_holds(c, tid, comments, copy):
                                tuple(row)[1:]).lastrowid)
 
 
-def restored(c, cid):
+def restored(c, cid, *, actor_proof=None):
     if not c.execute("SELECT 1 FROM sqlite_master WHERE name='pr_holds'").fetchone():
         return  # pre-D1 snapshot
     row = dict(c.execute('SELECT * FROM task_comments WHERE id=?', (cid,)).fetchone())
+    if actor_proof in ('token', 'gateway'):
+        row['actor_proof'] = actor_proof
     status = c.execute('SELECT status FROM tasks WHERE id=?', (row['task_id'],)).fetchone()[0]
-    _comment(c, row, copy=False, opened=status not in ('done','archived'), local=True, holds=True)
+    _comment(c, row, copy=False, opened=status not in ('done','archived'), local=True, journal=True)
 
 
 def _fill(c, only_open, states, copy, local):
+    from hermes_cli import kanban_db as kb
+
     _owners(c, only_open, states, copy)
     for tid, status, assignee, created in c.execute('SELECT id,status,assignee,created_at FROM tasks' +
                                                    (' WHERE ' + _OPEN if only_open else '')):
-        if status == 'review':
+        if status == 'review' or (status == 'running' and kb._retry_status_for_run(c, tid) == 'review'):
             _cycle(c, tid, assignee, created)
         holds = []
         for comment in c.execute('SELECT * FROM task_comments WHERE task_id=? ORDER BY id', (tid,)):
             row = dict(comment)
-            _comment(c, row, copy=copy, opened=status not in ('done','archived'), local=local, holds=False)
+            _comment(c, row, copy=copy, opened=status not in ('done','archived'), local=local)
             if 'review_coverage:' in row['body'] or 'merge-hold:' in row['body'].lower():
                 holds.append(row)
         if holds:
@@ -239,7 +271,7 @@ def _target(path, apply):
             c.row_factory = sqlite3.Row
             yield c
     else:
-        with closing(sqlite3.connect(':memory:', isolation_level=None)) as c:
+        with closing(connect_tracked(':memory:', isolation_level=None)) as c:
             c.row_factory = sqlite3.Row
             with kb.connect_closing(path, readonly=True) as source:
                 source.backup(c)
@@ -261,6 +293,11 @@ def _command(args):
             board = kanban_board_select.resolve(args)
             path = kb.kanban_db_path(board=board).resolve(strict=True)
         default = None if copy or board == kb.DEFAULT_BOARD else kb._board_db_path_ignoring_pin(kb.DEFAULT_BOARD)
+        if default:
+            try:
+                default.stat()
+            except FileNotFoundError:
+                default = None  # A4 still refuses to attach a missing DB if a link actually needs writing.
         with _target(path, args.apply) as c:
             if default and not args.apply:
                 # A named board's links live on default. Seed only that table

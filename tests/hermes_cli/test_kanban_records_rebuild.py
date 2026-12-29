@@ -21,7 +21,7 @@ def board(tmp_path, monkeypatch):
 
 
 def post(c, tid, body, author='apollo'):
-    c.execute('INSERT INTO task_comments(task_id,body,author,created_at) VALUES(?,?,?,10)', (tid, body, author))
+    c.execute('INSERT INTO task_comments(task_id,body,author,created_at,actor_proof) VALUES(?,?,?,10,?)', (tid, body, author, 'gateway' if author == 'apollo' else None))
 
 
 def rebuild(*args):
@@ -116,7 +116,7 @@ def test_restore(board, tmp_path, monkeypatch):
     with closing(sqlite3.connect(snapshot)) as dest:
         c.backup(dest)
     body = stamp(hold=True) + '\nOPERATOR OVERRIDE: round cap\nclose-on: merged'
-    entry = dict(ts=42, task_id=tid, kind='comment_body', payload=dict(author='apollo', body=body))
+    entry = dict(ts=42, task_id=tid, kind='comment_body', payload=dict(author='apollo', actor_proof='gateway', body=body))
     monkeypatch.setattr(kanban_journal, 'read_entries', lambda board: [entry, entry])
     target = tmp_path / 'restored'
     assert kanban_journal_replay.replay_into(None, snapshot, target, since=0).comments_restored == 1
@@ -148,3 +148,95 @@ def test_run_cycle_and_source_preservation(board):
             (11, 'rebuilt', 'merged', 1)]
         assert [tuple(x) for x in c.execute('SELECT implementer,reviewer FROM review_cycles')] == [('builder','last')]
         assert [tuple(x) for x in c.execute('SELECT verdict,proof FROM pr_verdicts')] == [('changes_requested','rebuilt')]
+
+def test_partial_verdict_then_closed(board):
+    c, tid = board
+    post(c, tid, stamp() + '\nreview_coverage: ' + json.dumps(dict(pr=PR[:-2]+'12', verdict='reject')))
+    assert rebuild('--open-cards', '--apply') == 0
+    assert c.execute('SELECT number FROM pr_verdicts').fetchone()[0] == 12
+    c.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
+    for _ in range(2):
+        assert rebuild('--apply') == 0
+        assert [r[0] for r in c.execute('SELECT number FROM pr_verdicts ORDER BY number')] == [11, 12]
+
+
+def test_owner_history(board, monkeypatch):
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'CLOSED' if number == 12 else 'OPEN'})
+    old = PR[:-2] + '12'
+    for ref in (old, PR):
+        c.execute("INSERT INTO task_runs(task_id,profile,status,started_at,ended_at,metadata) VALUES(?,'builder','done',1,2,?)",
+                  (tid, json.dumps({'own_prs': [ref]})))
+    c.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,'routed_pr_superseded',?,2)",
+              (tid, json.dumps(dict(targets=[dict(closed=old, successor=PR)]))))
+    c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) "
+              "VALUES(?,'ang-ventures/hermes-agent',11,'works_on','stamp',3)", (tid,))
+    post(c, tid, 'merge-hold: wait\nlands-after: #13')
+    for _ in range(2):
+        assert rebuild('--open-cards', '--apply') == 0
+        assert [tuple(r) for r in c.execute('SELECT number,end_reason FROM card_prs ORDER BY number')] == [
+            (11, None), (12, 'superseded')]
+        assert held() and c.execute('SELECT to_number FROM pr_links').fetchone()[0] == 13
+
+
+def test_claimed_review(board):
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review
+    c, _ = board
+    tid = _in_review(c)
+    assert kb.claim_review_task(c, tid)
+    post(c, tid, stamp(hold=True).replace('approve', 'reject'))
+    assert rebuild('--open-cards', '--apply') == 0
+    assert c.execute('SELECT 1 FROM pr_verdicts v JOIN review_cycles r ON r.id=v.cycle_id '
+                     'WHERE r.closed_at IS NULL AND r.task_id=?', (tid,)).fetchone()
+
+
+def test_unproven_dashboard(board):
+    c, tid = board
+    kb.add_comment(c, tid, 'default', 'close-on: manual: pending', unproven_author=True)
+    assert rebuild('--apply') == 0
+    assert not c.execute('SELECT * FROM close_conditions').fetchall()
+
+
+def test_hold_occurrences(board):
+    c, tid = board
+    for at, body in enumerate([stamp(hold=True), stamp(release=True), stamp(hold=True)], 10):
+        post(c, tid, body)
+        c.execute('UPDATE task_comments SET created_at=? WHERE id=last_insert_rowid()', (at,))
+    state._holds(c, tid, stamp(hold=True), 'apollo', 'operator', None)
+    c.execute('UPDATE pr_holds SET set_at=12')
+    for _ in range(2):
+        assert rebuild('--apply') == 0
+        assert [tuple(r) for r in c.execute('SELECT set_at,lifted_head FROM pr_holds ORDER BY set_at')] == [
+            (10, A), (12, None)]
+
+
+def test_restore_release_before_newer_hold(board):
+    from hermes_cli.kanban_records_rebuild import restored
+    c, tid = board
+    state._holds(c, tid, stamp(hold=True), 'apollo', 'operator', None)
+    post(c, tid, stamp(release=True))
+    restored(c, c.execute('SELECT max(id) FROM task_comments').fetchone()[0])
+    assert held()
+
+
+def test_restore_new_gate(board):
+    from hermes_cli.kanban_records_rebuild import restored
+    c, tid = board
+    c.execute("INSERT INTO close_conditions(task_id,kind,state,set_by,proof,set_at) "
+              "VALUES(?,'merge','open','apollo','operator',1)", (tid,))
+    post(c, tid, 'close-on: manual: sign-off pending')
+    restored(c, c.execute('SELECT max(id) FROM task_comments').fetchone()[0])
+    assert c.execute('SELECT kind FROM close_conditions').fetchone()[0] == 'manual'
+
+
+def test_named_without_default(tmp_path, monkeypatch):
+    boards.isolate(tmp_path, monkeypatch)
+    kb.create_board('other')
+    with kb.connect_closing(board='other') as c:
+        tid = kb.create_task(c, title='other', board='other')
+        post(c, tid, stamp(hold=True))
+        args = ('--board', 'other', 'records', 'rebuild')
+        assert not kb.kanban_db_path(board='default').exists()
+        assert _cli(*args) == _cli(*args, '--apply') == 0
+        assert c.execute('SELECT held_head FROM pr_holds').fetchone()[0] == A
+        assert not kb.kanban_db_path(board='default').exists()
