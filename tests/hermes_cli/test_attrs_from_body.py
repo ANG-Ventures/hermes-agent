@@ -144,3 +144,38 @@ def test_failure_modes(board, monkeypatch, caplog):
     conn.execute("CREATE TABLE task_attrs (bad TEXT)")
     with pytest.raises(records.RecordsUnreadable):
         attrs.read_attrs(conn, tid)
+
+
+def test_backfill_only_open_body_facts(board, monkeypatch):
+    from hermes_cli import kanban_attr_backfill as backfill
+
+    path, conn = board
+    monkeypatch.setattr(record_switch, "mode", lambda name: "off")
+    tid = kb.create_task(conn, title="open", assignee="alpha", body="requires: none")
+    assert not attrs.read_attrs(conn, tid)
+    conn.execute("INSERT INTO tasks(id,title,status,body,created_at) VALUES('closed','old','archived','scope: any',1)")
+    conn.execute("INSERT INTO task_attrs(task_id,name,value,source,set_at) VALUES(?, 'started_by','upkeep','body',1)",
+                 (tid,))
+    attrs.set_attr(conn, tid, "host", "ci-a", source="reroute")
+    conn.commit()
+    args = ["--db", str(path)]
+    assert backfill.main(args) == 0 and not pairs(conn, tid)
+    assert backfill.main(args + ["--check"]) == 1
+    monkeypatch.setattr(record_switch, "mode", lambda name: "shadow" if name == "attrs" else "off")
+    assert backfill.main(args + ["--apply"]) == 0
+    assert backfill.main(args + ["--check"]) == 0
+    assert pairs(conn, tid) == [("requires", "none")] and not pairs(conn, "closed")
+    monkeypatch.setattr(record_switch, "mode", lambda name: "off")
+    assert backfill.main(args + ["--undo"]) == 0
+    assert not pairs(conn, tid) and attrs.requirements(conn, tid).host == "ci-a"
+    assert conn.execute("SELECT value FROM task_attrs WHERE task_id=? AND name='started_by' AND removed_at IS NULL",
+                        (tid,)).fetchone()[0] == "upkeep"
+
+
+def test_invalid_inputs(board):
+    _, conn = board
+    for name, value in (("started_by", "upkeep"), ("host", "two words"), ("requires", ""),
+                        ("scope_path", "../escape"), ("repo", "bare"), ("work_kind", "unknown")):
+        with pytest.raises(attrs.AttrRefused):
+            attrs.set_attr(conn, "t", name, value, source="flag")
+    assert not attrs.read_attrs(conn, "t")

@@ -167,8 +167,11 @@ def set_attr(conn: sqlite3.Connection, task_id: str, name: str, value: str, *, s
     if source not in SOURCES or strength not in STRENGTHS:
         raise AttrRefused(f"unknown source {source!r} or strength {strength!r}")
     # A fresh id, even for A -> B -> A in the same second. Keep history.
-    remove_attr(conn, task_id, name, value)
-    _insert(conn, task_id, name, value, strength, source, reason)
+    from hermes_cli import kanban_db as kb
+
+    with kb.write_txn(conn, allow_nested=True):
+        remove_attr(conn, task_id, name, value)
+        _insert(conn, task_id, name, value, strength, source, reason)
 
 
 def _insert(conn, task_id, name, value, strength, source, reason):
@@ -206,15 +209,14 @@ def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str]) -> No
     mode = record_switch.mode("attrs")
     if mode == "off":
         return
-    conn.execute("SAVEPOINT sync_body")
+    from hermes_cli import kanban_db as kb
+
     try:
-        actual, wanted = projection(conn, task_id, body)
-        if actual != wanted:
-            replace_body(conn, task_id, wanted)
+        with kb.write_txn(conn, allow_nested=True):  # savepoint inside the body writer
+            actual, wanted = projection(conn, task_id, body)
+            if actual != wanted:
+                replace_body(conn, task_id, wanted)
     except Exception as exc:
-        conn.execute("ROLLBACK TO sync_body")
-        if mode == "on":
+        if mode == "on" or not conn.in_transaction:  # SQLite may have aborted the outer write
             raise
         records.failed("attrs", exc)
-    finally:
-        conn.execute("RELEASE sync_body")
