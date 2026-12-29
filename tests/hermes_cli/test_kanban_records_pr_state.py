@@ -83,7 +83,8 @@ def test_card_hold_and_link_on_second_board(home):
         assert held()
         kb.add_comment(c, tid, 'apollo', 'merge-hold: release\nnot lands-after: x/y#9')
         assert not held()
-        assert not c.execute('SELECT 1 FROM pr_links').fetchall()
+        assert not c.execute('SELECT 1 FROM main.pr_links').fetchall()
+        assert [r.to_number for r in state.links(REPO, 11)] == [7]
     assert cli('lands-after', PR, 'x/y#7') == 0
     assert [(l.board, l.to_number, l.kind) for l in state.links(REPO, 11)] == [('default', 7, 'lands_after')]
 
@@ -104,6 +105,36 @@ def test_stamp_hold_carry_and_limited_release(home):
         assert not held(B, carried=A) and held(A)
         kb.add_comment(c, tid, 'apollo', stamp(release=True))
         assert not held(A) and not held(B, carried=A)
+
+
+def test_grant_release_expires_with_its_grant(home):
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+    with (home / 'config.yaml').open('a') as f:
+        f.write("kanban: {sign_grants: 'on'}\n")
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='signed')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+        grants._child_comment(tid, stamp(release=True), gid)
+        assert not held()
+        assert grants.ksg.revoke(c, gid) == 1
+        assert held()
+
+
+def test_peer_release_and_machine_are_limited(home):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='peer')
+        (home / 'state').mkdir(exist_ok=True)
+        marker = home / 'state/peer-operator.disabled'
+        marker.touch()
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        peer = stamp(by='aegis/operator', release=True)
+        kb.add_comment(c, tid, 'apollo', peer)
+        kb.add_comment(c, tid, 'apollo', stamp(operator_kind='machine', release=True))
+        assert held()
+        marker.unlink()
+        kb.add_comment(c, tid, 'apollo', peer)
+        assert not held()
 
 
 def test_first_change_wins(home):

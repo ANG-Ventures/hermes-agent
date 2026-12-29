@@ -220,8 +220,15 @@ def _link(c, source, target, by, proof):
         db = 'records_default'
         attached = {name: file for _, name, file in c.execute('PRAGMA database_list')}
         if db not in attached:
+            # A non-URI SQLite build treats file:...?mode=rw as a literal filename. Check
+            # the existing board, coordinator and child fence before attaching its native path.
+            from hermes_cli.kanban_coordinator import refuse_if_away
             kb._assert_live_board_write_allowed(path)
-            c.execute('ATTACH DATABASE ? AS records_default', (path.as_uri() + '?mode=rw',))
+            kb._assert_not_delegated_child_mutation(path)
+            kb._refuse_noncanonical_board_path(path)
+            refuse_if_away(path)
+            path.resolve(strict=True)
+            c.execute('ATTACH DATABASE ? AS records_default', (str(path),))
         elif attached[db] != str(path):
             raise ValueError('wrong default board attached')
     return c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at)
@@ -256,10 +263,17 @@ def record_comment(c, tid, author, body, *, run_id, grant_id=None):
     def signer():
         return rec.comment_proof(author, run_id=run_id, grant_id=grant_id)
 
-    if re.search('merge-hold:|review_coverage:', body, re.I):
-        rec.write(c, 'holds', lambda: _holds(c, tid, body, author, signer(), grant_id))
-    if re.search('lands-after:|stacked-on:', body, re.I):
-        rec.write(c, 'links', lambda: _comment_links(c, tid, body, author, signer()))
+    def holds():
+        if re.search('merge-hold:|review_coverage:', body, re.I):
+            _holds(c, tid, body, author, signer(), grant_id)
+
+    def links():
+        if re.search('lands-after:|stacked-on:', body, re.I):
+            _comment_links(c, tid, body, author, signer())
+
+    rec.write(c, 'holds', holds, when=lambda: re.search('merge-hold:|review_coverage:', body, re.I))
+    rec.write(c, 'links', links, when=lambda: re.search('lands-after:|stacked-on:', body, re.I))
+
 
 # --- PR-only verbs -------------------------------------------------------------------------------
 
@@ -345,7 +359,8 @@ def _change(c, args, who, proof):
     repo, n = _pr_key(args.pr)
     head, base = _sha(args.head), _sha(args.merge_base)
     prefix, _, first = args.change_id.partition(':')
-    if prefix.lower() != f'{repo}#{n}' or not _sha(first):
+    _sha(first)
+    if prefix.lower() != f'{repo}#{n}':
         raise ValueError('expected change_id OWNER/REPO#N:SHA for this PR')
     previous = _sha(args.from_head) if args.from_head is not None else None
     if (args.proof in ('first', 'new')) != (previous is None):
