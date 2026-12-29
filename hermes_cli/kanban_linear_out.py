@@ -84,6 +84,7 @@ _BULLET = re.compile(r"^(\s*)[*+](?=\s)")
 # flush sends the agent's text over it. One row per card, written by that release only, cleared by the confirm after.
 RELEASE_SCHEMA = "CREATE TABLE IF NOT EXISTS kanban_linear_out_agent_release (card TEXT PRIMARY KEY)"
 ORIGIN_LINE_EGRESS = "egress:origin_line:body"   # H1: a local text part led by ``origin:`` never leaves
+HEADER_GAP = "\n\n"   # put by ``kanban_linear_person`` between a header with no line end and Linear's text
 STORED_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_stored (kind TEXT NOT NULL, linear_id TEXT NOT NULL,"
                  " sent_hash TEXT NOT NULL, stored_hash TEXT NOT NULL, PRIMARY KEY (kind, linear_id))")
 # Large enrollment: a successful issue mutation can precede its recoverable attachment. Keep the exact
@@ -394,9 +395,10 @@ def _linear_text(remote_body: Optional[str], local_body: Optional[str]) -> str:
     """H1: Linear's text of a body read back. The transport glued the card's CURRENT local header onto it, and exactly
     those bytes come off again; nothing else is ever taken off, so a Linear text led by ``origin:`` is seen as one
     (:func:`origin_led`)."""
-    body = remote_body or ""
-    header = split_body(local_body)[0]
-    return body[len(header):] if header and body.startswith(header) else body
+    body, header = remote_body or "", split_body(local_body)[0]
+    if not header or not body.startswith(header):
+        return body
+    return body[len(header):] if header.endswith("\n") else body[len(header):].removeprefix(HEADER_GAP)
 
 
 def _text_values(values: dict, local_body: Any = None, *, remote: bool = False) -> dict:

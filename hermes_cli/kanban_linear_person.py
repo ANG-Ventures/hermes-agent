@@ -122,6 +122,8 @@ def _collided(conn: sqlite3.Connection, card: str) -> set:
     """The texts ``card`` is on record as held for because both sides have their own: only the same one on both, or a
     release, ends that."""
     row = conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,)).fetchone()
+    if row and row[0] == MISMATCH:   # recorded before the board had the key: with it, :func:`after_send` leaves none unseen
+        return _unseen(conn, card)
     words = _held_words(row[0]) if row else []
     return set() if UNTAKEN in words else set(words)
 
@@ -255,7 +257,11 @@ def decide(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: O
             rev, remote, verdict = merge(conn, transport, rev, remote)
         except TransportRefused as exc:
             return rev, remote, (lo.PENDING, exc.code)
-        return rev, remote, lo._before_send(conn, rev, remote, comments, verdict)
+        overwritten = _priority_overwritten(conn, rev, remote)   # asked first: ``_before_send`` moves the baseline
+        decision = lo._before_send(conn, rev, remote, comments, verdict)
+        if decision is None and overwritten:
+            _board_priority_stands(conn, rev, overwritten)
+        return rev, remote, decision
     return rev, remote, lo._before_send(conn, rev, remote, comments)
 
 
@@ -283,18 +289,25 @@ def _revision(conn: sqlite3.Connection, card: str, rid: str) -> Optional[lo.Revi
     return lo.Revision("card", card, generation, rid, payload)
 
 
-def _board_priority_stands(conn: sqlite3.Connection, rev: lo.Revision, remote: dict, theirs: Any) -> None:
-    """Both changed the priority: the board's is sent over the person's, and one event has both. What the person set becomes
-    the baseline, so the next flush does not tell it again; on an issue they created the send asks for that baseline.
-    ``theirs``: what ``remote`` has."""
-    (conf, sent), mine = _stored(conn, rev.key), rev.payload["state"]["priority"]
+def _priority_overwritten(conn: sqlite3.Connection, rev: lo.Revision, remote: Optional[dict]) -> Optional[dict]:
+    """Both changed the priority, so a send of ``rev`` puts the board's over the person's: the event that has both."""
+    if remote is None or (found := lo._guarded(remote)) is None:
+        return None
+    (conf, sent), mine, theirs = _stored(conn, rev.key), rev.payload["state"]["priority"], found["priority"]
     ours, live = lo._guard("priority", mine), lo._guard("priority", theirs)
     if conf["priority"] is None or ours in (conf["priority"], live) or live in (_priority_base(conf, remote), sent["priority"]):
-        return
-    event = {"person": theirs, "agent": mine, "generation": rev.generation}
+        return None
+    return {"person": theirs, "agent": mine, "generation": rev.generation}
+
+
+def _board_priority_stands(conn: sqlite3.Connection, rev: lo.Revision, event: dict) -> None:
+    """``rev`` is about to be sent, not before: a hold may outlive the board's priority. What the person set becomes the
+    baseline: on an issue they created the send asks for it. One event for a send that has to be tried again: on such an
+    issue the record's own first priority still says that it moved."""
     told = any(e.kind == PRIORITY_EVENT and e.payload == event for e in kb.list_events(conn, rev.key))
     with kb.write_txn(conn):
-        lo._set_texts(conn, rev.key, {"priority": theirs}, "hash")
+        lo._set_texts(conn, rev.key, {"priority": event["person"]}, "hash")
+        lo._set_texts(conn, rev.key, {"priority": event["agent"]}, "sent_hash")
         if not told:
             kb._append_event(conn, rev.key, PRIORITY_EVENT, event)
 
@@ -310,7 +323,6 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     state = rev.payload["state"]
     live, mine = lo._text_values(found, state["body"], remote=True), lo._text_values(lo._texts(rev.payload) or {})
     doubt = () if _adopt_first_send(conn, transport, rev, remote, live["body"]) else ("body",)
-    _board_priority_stands(conn, rev, remote, found["priority"])
     with kb.write_txn(conn):   # the same on both sides is no edit, whoever wrote it
         lo._set_texts(conn, rev.key, {f: live[f] for f in lo.TEXT_FIELDS if mine[f] == live[f]}, "hash")
     verdict = judge(conn, transport, rev, remote, doubt)
@@ -394,7 +406,8 @@ def inbound(conn: sqlite3.Connection, transport: Any, it: Any, given: dict) -> O
     board cannot take is held (:func:`judge`). None: the poll cannot tell whose a text is, so it takes nothing and the flush
     is to judge it: the card was never confirmed (:func:`_adopt_first_send`), or its own text is another than Linear had."""
     state = cap._state(conn, "card", it.task_id) or {}
-    texts = {f: v for f, v in (("title", it.title), ("body", it.description)) if v is not None and v != state.get(f)}
+    texts = {f: v for f, v in (("title", it.title), ("body", it.description))
+             if v is not None and v != (state.get(f) or "")}   # no body and an empty one are the same text
     rev, remote = (lo.Revision("card", it.task_id, 0, "", lo._payload("card", it.task_id, values))
                    for values in (state, {**state, **texts}))
     known = None not in (_stored(conn, it.task_id)[0][f] for f in lo.TEXT_FIELDS)
@@ -787,6 +800,11 @@ class PersonEdits:
     def _put_back_due(self: Any, entry: Any, cid: str, body: str) -> bool:
         node = self._comment(cid) if self._entry_holds(entry, cid, body) else None
         return node is not None and node.get("body") != body
+
+    def _glued(self: Any, header: str, text: str) -> str:
+        """Linear's description under the card's own ``header``. One with no line end (a card created without a body) gets a
+        blank line, or the first words of ``text`` would be part of it; ``lo._linear_text`` takes that off again."""
+        return header + (lo.HEADER_GAP if self.person_edits and header and text and not header.endswith("\n") else "") + text
 
     def recorded_body(self: Any, rev: lo.Revision) -> Optional[str]:
         """The description our record on the issue of card ``rev`` says we sent."""

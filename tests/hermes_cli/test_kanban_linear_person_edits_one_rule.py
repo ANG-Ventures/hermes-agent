@@ -11,9 +11,11 @@ from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_p
 from hermes_cli import kanban_ruling_citation as citation
 from hermes_cli.kanban_linear_mask import MARK
 from tests.hermes_cli.linear_fake import PERSON
+from tests.hermes_cli.test_kanban_linear_b2 import _id
 from tests.hermes_cli.test_kanban_linear_masked_texts import LINE
-from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, Board, _new_card_unread
+from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, OLD, Board, _new_card_unread
 from tests.hermes_cli.test_kanban_linear_person_edits_alone import REAL_TEXT, _drop, _native_card, _rule, _writes
+from tests.hermes_cli.test_kanban_linear_transport import _rid
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 TABLES = ("tasks", "kanban_linear_out_text", "task_events", "kanban_linear_out_conflict", "kanban_capture_dirty")
@@ -216,6 +218,26 @@ def test_an_agent_release_on_an_issue_a_person_created_is_sent(tmp_path, monkeyp
     assert b.local[1] == b.issue[1] == "alpha step"
 
 
+def test_a_hold_from_before_the_key_does_not_let_the_boards_title_over_a_persons_undo(b):
+    """Prism 807917dcaecf. Linear reads as before our send: nobody can tell an undo from a read that lags."""
+    write = b.fake._write_batch
+
+    def undone(query, v):
+        reply = write(query, v)
+        b.fake.person_edit(b.iid, title=OLD)
+        return reply
+    b.switch(False)
+    b.edit("--title", AGENT)
+    b.monkeypatch.setattr(b.fake, "_write_batch", undone)
+    assert b.sync()["exit"] == 3 and b.held == [person.MISMATCH]
+    b.monkeypatch.setattr(b.fake, "_write_batch", write)
+    b.switch(True)
+    b.edit("--body", "alpha step")
+    for _ in range(2):
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and len(b.said()) == 1
+        assert (b.local[0], b.issue[0]) == (AGENT, OLD)
+
+
 # --- a card with no baseline ----------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("unsent", [True, False], ids=["unsent", "nothing_unsent"])
@@ -249,6 +271,57 @@ def test_a_persons_title_on_a_card_that_was_never_confirmed_is_taken(b, unsent):
     for _ in range(2):
         assert b.sync()["exit"] == 0 and b.held == [] and b.said() == []
         assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha note")
+
+
+# --- a card created without a description ------------------------------------------------------------------------------------
+
+def _without_body(b):
+    b.card = _id(b.run("create", OLD, "--assignee", "lane-a", "--priority", "75", "--json"))
+    assert b.sync()["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        b.iid = _rid(conn, "card", b.card)
+    return b.rows("SELECT body FROM tasks WHERE id = ?", b.card)[0][0]
+
+
+@pytest.mark.parametrize("by", ["poll", "flush", "release"])
+def test_a_persons_first_description_goes_under_the_boards_own_line(b, by):
+    """Prism 1493261a2ff2, 10c52405c47e: it became part of the ``origin:`` line, so the board sent an empty one over it."""
+    line = _without_body(b)
+    assert line.startswith("origin: ") and "\n" not in line
+    if by == "flush":
+        b.edit("--title", AGENT)
+    elif by == "release":                                          # the agent took its own description off again
+        b.edit("--body", f"{line}\n\nalpha step")
+        assert b.sync()["exit"] == 0 and b.issue[1] == "alpha step"
+        b.edit("--body", line)
+    b.fake.person_edit(b.iid, description="bravo step")
+    if by == "release":
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit body"]
+        assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0
+    for _ in range(3):
+        assert b.sync()["exit"] == 0 and b.held == [] and b.local[1] == b.issue[1] == "bravo step"
+    assert b.rows("SELECT body FROM tasks WHERE id = ?", b.card)[0][0].split("\n\n") == [line, "bravo step"]
+    b.edit("--title", "alpha card three")
+    assert b.sync()["exit"] == 0 and b.local[:2] == b.issue[:2] == ("alpha card three", "bravo step")
+
+
+def test_an_agent_that_leaves_only_the_boards_own_line_has_no_collision(tmp_path, monkeypatch, all_assignees_spawnable):
+    """On an issue a person created the card has its text encoded: Linear's still reads as that one under such a line."""
+    b = _native_card(tmp_path, monkeypatch)
+    b.edit("--body", "origin: alpha")
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.held == [] and b.local[1] == b.issue[1] == ""
+
+
+def test_a_card_with_no_body_at_all_does_not_stall_the_poll(b):
+    """Prism f1d582ce85a4: no body and an empty description are the same text."""
+    _without_body(b)
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET body = NULL WHERE id = ?", (b.card,))
+    assert b.sync()["exit"] == 0
+    b.fake.person_edit(b.iid, priority=1)
+    b.fake.person_comment(b.iid, "comment-1", "bravo note")
+    assert b.sync()["exit"] == 0 and b.local == (OLD, "", 90) and b.held == [] and len(b.notes()) == 1
 
 
 # --- a rule of the board that nobody asked before the write ----------------------------------------------------------------
@@ -305,3 +378,31 @@ def test_a_priority_only_the_person_changed_is_imported(b):
     b.sync()
     assert b.sync()["exit"] == 0 and b.local == (AGENT, "alpha note", 40) and b.issue == (AGENT, "alpha note", 3)
     assert b.events(person.PRIORITY_EVENT) == []
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["ours", "a_persons_issue"])
+def test_a_priority_the_board_took_back_before_it_was_sent_is_not_sent(tmp_path, monkeypatch, all_assignees_spawnable, native):
+    """Prism abe1d0114144: a hold kept it from being sent, so the person's was never overwritten."""
+    b = _native_card(tmp_path, monkeypatch) if native else Board(tmp_path, monkeypatch)
+    before = b.local[2]
+    b.edit("--title", AGENT, "--priority", "10")
+    b.fake.person_edit(b.iid, title=HUMAN, priority=1)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and b.events(person.PRIORITY_EVENT) == []
+    b.edit("--priority", str(before))
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
+    for _ in range(2):
+        b.sync()
+    assert b.held == [] and b.events(person.PRIORITY_EVENT) == []
+    assert (b.local[0], b.local[2]) == (AGENT, 90) and (b.issue[0], b.issue[2]) == (AGENT, 1)
+
+
+def test_a_priority_beside_a_description_the_board_cannot_take_is_imported(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Prism 3185651733c7: on an issue a person created, as on one of ours."""
+    b = _native_card(tmp_path, monkeypatch)
+    mine = b.local
+    b.fake.person_edit(b.iid, description="origin: bravo", priority=1)
+    for _ in range(3):
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"] and len(b.said()) == 1
+        assert b.local == (*mine[:2], 90) and b.issue == (OLD, "origin: bravo", 1)
+    b.fake.person_edit(b.iid, description="bravo step")
+    assert b.sync()["exit"] == 0 and b.held == [] and b.local == (mine[0], "bravo step", 90) and b.issue == (OLD, "bravo step", 1)

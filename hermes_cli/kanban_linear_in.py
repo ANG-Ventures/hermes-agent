@@ -502,15 +502,19 @@ def _apply_seen(conn, it: RemoteIssue, task) -> None:
         person.put_back(conn, task.id, it.comment_changes.ours)
 
 
+def _apply_fields(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport, transport: Any) -> None:
+    if _pending(conn, task.id):
+        raise _Pending()
+    from hermes_cli.kanban_linear_out import included
+    if included(conn, task.id):   # P2: an excluded card's fields are the local ones (its edits never go out)
+        _apply_text(conn, enr, it, iid, task, report, transport)
+
+
 def _apply_card(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport, transport: Any) -> None:
     """The delivered fields and comments of a bound card. :class:`_Pending` when a local edit is still on its way out;
     an issue that only carries comments has nothing that edit could lose."""
     if not it.comments_only:
-        if _pending(conn, task.id):
-            raise _Pending()
-        from hermes_cli.kanban_linear_out import included
-        if included(conn, task.id):   # P2: an excluded card's fields are the local ones (its edits never go out)
-            _apply_text(conn, enr, it, iid, task, report, transport)
+        _apply_fields(conn, enr, it, iid, task, report, transport)
     _apply_comments(conn, enr, it, task.id, report)   # a person's comment is imported on any card
 
 
@@ -536,11 +540,11 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport, t
             # before workflow reconciliation can retire a previous status-only hold.
             from hermes_cli import kanban_linear_out as lo
             if getattr(transport, "person_edits", False):
-                if _pending(conn, task.id):   # its flush judges the texts, or sends what a release let stand over them
+                try:   # a text the board cannot take is held, the other one and a priority are not
+                    _apply_fields(conn, enr, it, iid, task, report, transport)
+                except _Pending:   # its flush judges the texts, or sends what a release let stand over them
                     report.skipped_pending.append(task.id)
                     return True
-                from hermes_cli import kanban_linear_person as person
-                person.inbound(conn, transport, it, {})
             else:
                 reason = lo.ORIGIN_LINE if it.hold == lo.ORIGIN_LINE_EGRESS else "native_text_rejected"
                 with kb.write_txn(conn):

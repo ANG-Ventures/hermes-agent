@@ -1904,7 +1904,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         for our write of it: W7), with the local ``origin:`` header (never sent) put back."""
         ours = self._ours("card", issue.get("id"), issue.get("description"), card.get("body"))
         text = card["body"] if ours else (issue.get("description") or "")
-        return _prefix(local_body) + text
+        return self._glued(_prefix(local_body), text)
 
     # --- read-only recovery inventory (no edit cursors, echo suppression or operational SQL) ----------------
     @staticmethod
