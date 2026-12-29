@@ -1181,6 +1181,7 @@ def emit_session_end(
     # it; invoke_hook wraps each callback in try/except so a strict-signature
     # callback cannot break the loop.
     try:
+        from agent.dispatch_route import recorded_provider
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
         # Fold the per-turn accumulator into a compact summary. Telemetry must
         # never break the turn, so guard the fold.
@@ -1321,6 +1322,7 @@ def emit_session_end(
                     model_slot=served_slot(agent),
                     platform=getattr(agent, "platform", None) or "",
                     provider=getattr(agent, "provider", None) or "",
+                    billing_provider=recorded_provider(agent),
                     chat_id=getattr(agent, "_chat_id", None) or "",
                     chat_name=getattr(agent, "_chat_name", None) or "",
                     user_message=original_user_message,
@@ -1355,6 +1357,8 @@ def emit_session_end(
                              if getattr(agent, "_inherit_route", None) == "fork" else None),
                 platform=getattr(agent, "platform", None) or "",
                 provider=getattr(agent, "provider", None) or "",
+                # What the turn is billed and recorded under: the named custom entry, else ``provider``.
+                billing_provider=recorded_provider(agent),
                 chat_id=getattr(agent, "_chat_id", None) or "",
                 chat_name=getattr(agent, "_chat_name", None) or "",
                 user_message=original_user_message,

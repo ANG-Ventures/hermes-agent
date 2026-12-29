@@ -164,6 +164,7 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
     ``messages`` (the transcript mirror) lets real usage anchor the next preflight: this runtime bypasses
     the main loop's capture, and the mirror is never compacted natively, so without an anchor the rough
     estimate grows monotonically and hermes-mode fires thread compaction on tiny threads (#100381)."""
+    from agent.dispatch_route import recorded_provider
     from agent.prompt_cache_lifecycle import session_totals_lock
     from agent.turn_usage import (
         add_session_usage, cache_clock_column, unlatch_compressor_on_usage_less_response, usage_cost_or_unknown,
@@ -223,7 +224,7 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
         if anchor is not None:
             set_usage_anchor(agent, anchor)
     cost_result = usage_cost_or_unknown(
-        agent.model, canonical_usage, provider=agent.provider, base_url=agent.base_url, api_key=getattr(agent, "api_key", ""),
+        agent.model, canonical_usage, provider=recorded_provider(agent), base_url=agent.base_url, api_key=getattr(agent, "api_key", ""),
     )
     cost_usd = float(cost_result.amount_usd) if cost_result.amount_usd is not None else None
     from agent.conversation_loop import merge_session_cost_status

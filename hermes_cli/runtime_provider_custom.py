@@ -478,6 +478,45 @@ def codex_model_provider_id(requested_provider: str) -> Optional[str]:
     return custom_provider_slug(str(entry.get("name") or ""), str(entry.get("provider_key") or "")).split(":", 1)[1] or None
 
 
+def _dials_entry(requested: str, entry: dict[str, Any], base_url: Any, api_mode: Any) -> bool:
+    """True when ``base_url`` is the entry's own address, or the one ``_resolve_named_custom_runtime`` makes of
+    it: only an OpenCode-family entry without a fixed ``api_mode`` is normalized, for the mode it runs in."""
+    own, dialled = _entry_url(entry), _route_key(base_url)
+    if _route_key(own) == dialled:
+        return True
+    family = _opencode_family_for_custom(requested, own)
+    if family is None or entry.get("api_mode"):
+        return False
+    from hermes_cli.models import normalize_opencode_base_url
+    return _route_key(normalize_opencode_base_url(family, api_mode, own)) == dialled
+
+
+def dispatched_entry_key(requested_provider: Any, base_url: Any, api_mode: Any) -> Optional[str]:
+    """The configured entry a bare ``custom`` dispatch runs on, by the name it was requested under: its
+    ``providers:`` key (a legacy ``custom_providers:`` entry has only its name). None when nothing proves
+    it: no name was requested, no entry has it, or the route dials another address than the entry's.
+    Never looked up by URL. None too for a key that is a built-in provider's id, or a vendor's price name on
+    a host that is not that vendor's: Blackbox reprices a stored row by name alone, so ``openrouter`` or
+    ``refuseless`` would be read and priced as that vendor, and the entry stays ``custom``.
+    Reads no credential."""
+    from agent import usage_pricing as up
+    requested = _clean(requested_provider).lower()
+    if requested in {"", "custom", "auto"}:
+        return None
+    rp = _rp()
+    entry = rp._get_named_custom_provider(requested, config=rp._FROZEN_RUNTIME_CONFIG.get(), resolve_credentials=False)
+    if not entry or not _dials_entry(requested, entry, base_url, api_mode):
+        return None
+    key = custom_provider_slug(str(entry.get("name") or ""), str(entry.get("provider_key") or "")).split(":", 1)[1]
+    if not key or key == "custom" or _shadowed_by_builtin(key):
+        return None
+    vendors = {*up._SNAPSHOT_PROVIDER_ALIASES, *up._GOOGLE_PROVIDER_NAMES, *up._XAI_PROVIDER_NAMES,
+               *(provider for provider, _model in up._OFFICIAL_DOCS_PRICING)}
+    if key in vendors and up.resolve_billing_route("", "custom", _clean(base_url)).provider != key:
+        return None
+    return key
+
+
 # ── identity recovery (bare "custom" -> durable ``custom:<name>``) ─────────────────────────
 
 

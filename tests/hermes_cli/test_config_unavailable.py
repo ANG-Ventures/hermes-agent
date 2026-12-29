@@ -117,6 +117,84 @@ def test_doctor_and_the_startup_warnings_name_the_setting(home, monkeypatch):
     assert [i.severity for i in validate_config_structure() if NOT_AVAILABLE in i.message] == ["error"]
 
 
+def _patch(sets):
+    from hermes_cli.config_store import ConfigStore
+    ConfigStore.active().patch_keys(set_keys=sets)
+
+
+def _cli_set(key, value):
+    from argparse import Namespace
+
+    from hermes_cli.config import config_command
+    config_command(Namespace(config_command="set", key=key, value=value, force=True))
+
+
+def _dashboard(doc):
+    import asyncio
+
+    from hermes_cli.web_routers.config_env import ConfigUpdate, update_config
+    asyncio.run(update_config(ConfigUpdate(config=doc)))
+
+
+def _document(doc):
+    from hermes_cli.config import atomic_config_replace, get_config_path
+    atomic_config_replace(get_config_path(), doc)
+
+
+def _create(doc):
+    from hermes_cli.config import atomic_config_write, get_config_path
+    get_config_path().unlink()
+    atomic_config_write(get_config_path(), doc, create_only=True)
+
+
+KEY = "group_sessions.recall_scope"
+WRITERS = {
+    "config-set": lambda scope: _cli_set(KEY, scope),
+    "config-set-section": lambda scope: _cli_set("group_sessions", f"{{recall_scope: {scope}}}"),
+    "patch-keys": lambda scope: _patch({KEY: scope}),
+    "patch-section": lambda scope: _patch({"group_sessions": {"recall_scope": scope}, "timezone": "UTC"}),
+    "dashboard": lambda scope: _dashboard({"group_sessions": {"recall_scope": scope}}),
+    "document": lambda scope: _document({"group_sessions": {"recall_scope": scope}}),
+    "create": lambda scope: _create({"group_sessions": {"recall_scope": scope}}),
+}
+
+
+@pytest.mark.parametrize("write", WRITERS.values(), ids=WRITERS)
+def test_no_writer_saves_the_setting(home, monkeypatch, capsys, write):
+    from fastapi import HTTPException
+
+    from hermes_cli.config import read_user_config_raw
+    from hermes_cli.config_backend import ConfigValueError
+
+    _write(home, monkeypatch, "timezone: Asia/Tokyo\n")
+    with pytest.raises((ConfigValueError, HTTPException, SystemExit)) as exc:
+        write(" Sender ")
+    said = getattr(exc.value, "detail", None) or f"{exc.value}{capsys.readouterr().err}"
+    assert NOT_AVAILABLE in said
+    assert "group_sessions" not in read_user_config_raw()
+
+    _write(home, monkeypatch, "timezone: Asia/Tokyo\n")
+    write("shared")
+    assert read_user_config_raw()["group_sessions"] == {"recall_scope": "shared"}
+
+
+def test_a_config_that_already_has_it_can_still_be_edited_and_repaired(home, monkeypatch, capsys):
+    from hermes_cli.config import read_user_config_raw, unset_config_value
+
+    _write(home, monkeypatch, SENDER)
+    _cli_set("timezone", "UTC")
+    _dashboard({"timezone": "Asia/Tokyo"})
+    assert read_user_config_raw()["timezone"] == "Asia/Tokyo"
+    with pytest.raises(SystemExit):
+        _cli_set(KEY, "sender")
+    assert NOT_AVAILABLE in capsys.readouterr().err
+    unset_config_value(KEY)
+    assert "recall_scope" not in (read_user_config_raw().get("group_sessions") or {})
+    _write(home, monkeypatch, SENDER)
+    _cli_set(KEY, "shared")
+    assert read_user_config_raw()["group_sessions"]["recall_scope"] == "shared"
+
+
 def test_a_served_profile_that_asks_for_it_stops_the_start(tmp_path, monkeypatch, capsys):
     from hermes_cli.config_unavailable import exit_on_unavailable_settings
 

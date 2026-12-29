@@ -844,7 +844,7 @@ _ENV_CONFIG_KEYS = frozenset({
     'FAL_KEY', 'TELEGRAM_BOT_TOKEN', 'DISCORD_BOT_TOKEN',
     'TERMINAL_SSH_HOST', 'TERMINAL_SSH_USER', 'TERMINAL_SSH_KEY',
     'SUDO_PASSWORD', 'SLACK_BOT_TOKEN', 'SLACK_APP_TOKEN',
-    'GITHUB_TOKEN'})
+    'GITHUB_TOKEN', 'OPENAI_DOOR_KEY_DEDUP', 'OPENAI_DOOR_KEY_VOICE'})
 
 
 def _is_env_config_key(key: str) -> bool:
@@ -3342,14 +3342,14 @@ def _set_user_key(config_path: Path, user_config: dict, key: str, value: str,
         _set_nested(user_config, key, value)
     except ValueError as e:
         _exit_invalid(f"✗ {e}")
+    from hermes_cli.config_unavailable import refuse_unavailable_sets
+    refuse_unavailable_sets({key: value})  # here: the text writer below does not pass config_backend._write
     from tools.mcp.models import drop_legacy_disabled_for_key
     for _note in _dropped_shadow_notes(user_config, key, legacy_key, drop_legacy_disabled_for_key):
         print(_note)
-    # api_base -> base_url alias at set-time too (mirrors _normalize_root_model_keys).
     if key.strip().lower() in ("model.api_base", "api_base"):
-        # Normalize the api_base → base_url alias at set-time too (issue #8919), so a fresh `hermes config
-        # set model.api_base ...` lands on the canonical key the runtime resolver actually reads, instead of
-        # being silently ignored.
+        # Normalize the api_base → base_url alias at set-time too (#8919): the runtime resolver reads only
+        # the canonical key, so a fresh `hermes config set model.api_base ...` would be silently ignored.
         user_config = _normalize_root_model_keys(user_config)
         key = "model.base_url"
         print("  (note: 'api_base' is an alias — saved as model.base_url)")

@@ -55,11 +55,19 @@ def _inspect(client, mid, until):
     return snap
 
 
+def _never_ends(answer):
+    """What the agent is told of a save that no wait ends; "" while the store names none (an older one names no states)."""
+    saves = answer.get("open_saves")
+    state = next((s for s in ("failed", "cancelled") if isinstance(saves, dict) and saves.get(s)), "")
+    return state and f"a {state} save of this memory is in the way and does not end by itself; an operator has to run it again or remove it"
+
+
 def _inspected(provider, client, mid, until):
     """(the inspection, "") or ({}, why nothing is sent). A save that the store is still writing is waited for."""
+    limit = until
     while True:
         try:
-            snap = _inspect(client, mid, until)
+            snap = _inspect(client, mid, limit)
         except urllib.error.HTTPError as e:
             refusal = _refusal(client, e, mid)
             if not refusal and 500 <= e.code < 600:
@@ -68,6 +76,8 @@ def _inspected(provider, client, mid, until):
                 refusal += "; search again for its id now"
             return {}, refusal or f"inspection failed (HTTP {e.code})"
         except Exception:
+            if limit < until and time.monotonic() >= limit:   # hung up on by this call: the store's last word stands
+                return {}, _WRITING
             logging.getLogger(__name__).warning("The store did not answer an inspection", exc_info=True)
             provider._record_failure()
             return {}, "store inspection failed"
@@ -75,7 +85,10 @@ def _inspected(provider, client, mid, until):
             return {}, why
         if not snap["queued"]:
             return (snap, "") if snap["stored"] else ({}, "document not found")
-        if time.monotonic() + hs._DELETE_POLL_S > until - _LAST_TRY_S:
+        if why := _never_ends(snap):
+            return {}, why
+        limit = until - _LAST_TRY_S   # what the change itself needs is not spent on asking again
+        if time.monotonic() + hs._DELETE_POLL_S > limit:
             return {}, _WRITING
         time.sleep(hs._DELETE_POLL_S)
 
@@ -127,7 +140,7 @@ def _refusal(client, error, mid, *, keyed=True):
         reason = client._answer(error).get("reason")
         if reason == "hard":
             return _hard(mid)
-        if reason in _REASONS:
+        if isinstance(reason, str) and reason in _REASONS:
             return _REASONS[reason]
     if error.code == 503 and client._answer(error).get("code") == "read_only":
         return "the store is read-only now; ask again when an operator has ended that"
@@ -161,6 +174,8 @@ def _keyed(provider, client, doc, body, until, *, batch):
                 break
         except urllib.error.HTTPError as e:
             if told := _busy(client, e):
+                if why := _never_ends(client._answer(e)):
+                    return _no(why)
                 if time.monotonic() + hs._DELETE_POLL_S > until - _LAST_TRY_S:
                     return _no(told)
                 time.sleep(hs._DELETE_POLL_S)
@@ -183,6 +198,10 @@ def _keyed(provider, client, doc, body, until, *, batch):
     changed = erase or answer["facts"] > 0
     row = {"id": body["id"], "outcome": count if changed else "nothing_changed", "facts": answer["facts"]}
     receipt = {k: answer[k] for k in ("operation_key", "generation", "action", "facts", "stored", "erased", "queued_dropped")}
+    if answer.get("document_closed") is True:
+        receipt["document_closed"] = True
+        row["note"] = (f"document {doc} lost a fact and takes no new text: a later save under that id is not stored, "
+                       "until memory_delete of the whole document frees the id")
     return {"results": [row], count: int(changed), "receipt": receipt, **({"irreversible": True} if erase else {})}
 
 
