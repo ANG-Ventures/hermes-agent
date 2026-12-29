@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_attrs as kattrs, kanban_db_waits as kwaits
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli.kanban_constants import HOME_GUARDED_ACTIONS as _HOME_GUARDED_ACTIONS
 from hermes_cli.kanban_lazy import Module, handler as _lazy_handler
@@ -355,6 +356,9 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 
     # Fast-fail for UX only; the durable trust boundary is in kanban_db, since children can
     # import DB mutators directly.
+    if action in ('waits', 'attr') and len(args.parts) > 1:
+        if os.environ.get('HERMES_KANBAN_TASK'):
+            return _err(f'kanban {action} writes are orchestrator-only')
     if _is_delegated_child_cli_mutation(args):
         refusal = "delegate_task child contexts cannot mutate Kanban tasks via the CLI"
         _record_refused_block(args, refusal)
@@ -502,8 +506,9 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             _record_refused_block(args, refusal)
             return _err(f"kanban: {refusal}")
         actor_scope = contextlib.nullcontext()
-        caller_sid = _caller_session_id() if action in _HOME_GUARDED_ACTIONS else None
-        if action in _HOME_GUARDED_ACTIONS and not caller_sid:
+        guarded = action in _HOME_GUARDED_ACTIONS or (action in ("waits", "attr") and len(args.parts) > 1)
+        caller_sid = _caller_session_id() if guarded else None
+        if guarded and not caller_sid:
             # No chat-session identity (plain shell, cron opener, launchd):
             # the guard is session-vs-session, so an unattributed caller is
             # never refused -- behaviour is exactly as before the guard.
@@ -511,7 +516,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
                 "note: no session identity \u2014 home-session guard skipped",
                 file=sys.stderr,
             )
-        elif action in _HOME_GUARDED_ACTIONS:
+        elif guarded:
             actor_scope = kb.mutation_actor(
                 session_ids=(caller_sid,),
                 profile=_profile_author(),
@@ -737,6 +742,9 @@ def _is_delegated_child_cli_mutation(args: argparse.Namespace) -> bool:
         return False  # checked under the write lock by kanban_records_close
     if action == "boards":
         if (getattr(args, "boards_action", None) or "list") not in _DELEGATED_CHILD_DENIED_BOARD_ACTIONS:
+            return False
+    elif action in ("waits", "attr"):
+        if len(args.parts) <= 1:
             return False
     elif action not in _DELEGATED_CHILD_DENIED_ACTIONS:
         return False
@@ -1203,7 +1211,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                     _default_priority = create_default_priority(args.created_by)
             _event_mark = kb.SqliteRecordStore(conn).max_event_id()
             task_id = kb.SqliteRecordStore(conn).create_task(
-                title=args.title,
+                title=args.title, typed_attrs=kb.card_flags(vars(args)),
                 body=args.body,
                 assignee=args.assignee,
                 created_by=_author,
@@ -1826,6 +1834,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
             if recovered is not None:
                 return recovered
             return _err(f"no such task: {args.task_id}")
+        records = {key: rows for key in ("waits", "attrs") if (rows := _record_rows(conn, args.task_id, key))}
         comments = kb.SqliteRecordStore(conn).list_comments(args.task_id)
         events = kb.SqliteRecordStore(conn).list_events(args.task_id)
         parent_links = kb.SqliteRecordStore(conn).parent_links(args.task_id)
@@ -1871,6 +1880,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
     if want_json:
         _print_json({
             "task": {**_task_to_dict(task), **home},
+            **{key: [vars(row) for row in rows] for key, rows in records.items()},
             "home": _home_label(task.session_id, unhomed=task.unhomed),
             "level": level,
             "card_origin": card_origin,
@@ -1904,6 +1914,9 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
         print(f"  {label + ':':<11}{value}")
 
     print(f"Task {task.id}: {task.title}")
+    for key, rows in records.items():
+        for row in rows:
+            field(key, row)
     for diagnostic in diagnostics:
         field("integrity", f"{diagnostic.kind}: {diagnostic.detail}")
     field("status", task.status + (f"  [{_fmt_refusal(refusal)}]" if refusal else "")
@@ -4087,7 +4100,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         except OSError as exc:
             return _err(f"kanban edit: --body-file: {exc}", 2)
     do_result = result is not None
-    do_fields = title is not None or body is not None
+    typed_attrs = kb.card_flags(vars(args))
+    do_fields = title is not None or body is not None or bool(typed_attrs)
     do_model = model_override is not None or clear_model
     new_session = getattr(args, "session", None)
     do_session = new_session is not None
@@ -4241,7 +4255,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                     print(f"Model {_canon}")
         if do_result or do_fields:
             ok = kb.SqliteRecordStore(conn).edit_task(
-                args.task_id, title=title, body=body,
+                args.task_id, title=title, body=body, typed_attrs=typed_attrs,
                 result=result, summary=summary, metadata=metadata,
             )
             if not ok:
@@ -4278,7 +4292,8 @@ def _cmd_block(args: argparse.Namespace) -> int:
     reason = reason or None
     kind = getattr(args, "kind", None)
     from hermes_cli import kanban_human_ask
-    ask_refusal = kanban_human_ask.refusal(kind, reason)
+    wait = getattr(args, "wait", None)
+    ask_refusal = kanban_human_ask.refusal(kind, reason, wait)
     if ask_refusal:
         return _err(ask_refusal)
     until: Optional[int] = None
@@ -4308,7 +4323,7 @@ def _cmd_block(args: argparse.Namespace) -> int:
                     reason=reason,
                     kind=kind,
                     expected_run_id=_worker_run_id_for(tid),
-                    until=until,
+                    until=until, wait=wait,
                 )
             except kb.BlockRefused as exc:
                 failed.append(tid)
@@ -4416,7 +4431,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
                 tid,
                 reason=reason,
                 expected_run_id=_worker_run_id_for(tid),
-                wake_at=wake_at,
+                wake_at=wake_at, wait=getattr(args, "wait", None),
             ):
                 failed.append(tid)
                 print(f"cannot schedule {tid}", file=sys.stderr)
@@ -4424,10 +4439,10 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             if not already:
                 _status_comment()
                 print(f"Scheduled {tid}" + (f": {reason}" if reason else ""))
-            if wake_at is None:
+            if wake_at is None or (not already and getattr(args, "wait", None)):
                 continue
             ok, err = kb.set_schedule_wake(
-                conn, tid, wake_at=wake_at, actor=author, reason=reason,
+                conn, tid, wake_at=wake_at, actor=author, reason=reason, wait=getattr(args, "wait", None),
             )
             if ok and already:
                 # The wake reset is the only mutation on an already-scheduled card.
@@ -4439,6 +4454,69 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
                 when = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(wake_at))
                 print(f"Wake set {tid} at {when} (dispatcher promotes on its next tick at/after)")
     return 0 if not failed else 1
+
+
+def _record_rows(conn, tid, table):
+    from hermes_cli import kanban_records
+    try:
+        return kwaits.open_waits(conn, tid) if table == 'waits' else kattrs.read_attrs(conn, tid)
+    except kanban_records.RecordsAbsent:
+        return ()  # read-only show on a pre-records board
+
+
+def _cmd_records_input(args):
+    table, parts = args.kanban_action, args.parts
+    with kb.connect_closing() as conn:
+        if getattr(args, 'check', False) and not parts:
+            for row in conn.execute("SELECT id FROM tasks WHERE status IN ('blocked','scheduled') "
+                                    "AND NOT EXISTS (SELECT 1 FROM task_waits w WHERE w.task_id=tasks.id "
+                                    "AND w.scope='park' AND w.state='open') ORDER BY id"):
+                print(row[0])
+            return 0
+        if len(parts) == 1:
+            for row in _record_rows(conn, parts[0], table):
+                print(row)
+            return 0
+        if os.environ.get('HERMES_KANBAN_TASK'):
+            return _err(f'kanban {table} writes are orchestrator-only')
+        if table == 'waits' and kwaits.mode() != 'on':
+            return _err('wait changes require records.waits: on')
+        with kb.write_txn(conn):
+            if table == 'waits' and len(parts) == 2 and parts[0] == 'close':
+                wid = int(parts[1])
+                row = conn.execute("SELECT task_id FROM task_waits WHERE id=? AND state='open'", (wid,)).fetchone()
+                if not row or not (args.reason or '').strip():
+                    raise ValueError('waits close needs an open id and --reason')
+                tid = row[0]
+                kb.check_home_session(conn, tid, 'unblock')
+                kwaits.close_waits(conn, tid, state='released', ids=[wid], evidence=args.reason,
+                                   closed_by=_profile_author())
+                print(wid)
+                return 0
+            if len(parts) < 3:
+                raise ValueError('expected verb CARD value')
+            op, tid, *values = parts
+            kb.check_home_session(conn, tid, 'unblock')
+            if not kb.get_task(conn, tid):
+                raise ValueError(f'unknown card {tid}')
+            if table == 'waits' and op == 'open' and len(values) == 1:
+                kind, target = kwaits.parse_spec(values[0])
+                actor = (args.on or '').strip() or None
+                if kind == 'verdict' and not actor:
+                    raise ValueError('verdict needs --on ACTOR')
+                wid = kwaits.open_wait(conn, tid, scope=kwaits._ONLY_SCOPE.get(kind, 'park'),
+                                       kind=kind, target=target, on_actor=actor,
+                                       release_by='operator' if kind in kwaits._OPERATOR else 'auto')
+                print(wid)
+            elif table == 'attr' and op in ('set', 'rm') and len(values) == 2:
+                name, value = values
+                flag = {'work_kind': 'kind', 'scope_path': 'scope'}.get(name, name)
+                if flag not in kb.CARD_FLAGS:
+                    raise ValueError(f'unknown flag attribute {name}')
+                kb.apply_card_flags(conn, tid, kb.card_flags({flag: value}), remove=op == 'rm')
+            else:
+                raise ValueError(f'invalid {table} command')
+    return 0
 
 
 def _cmd_unblock(args: argparse.Namespace) -> int:
@@ -6380,6 +6458,7 @@ _HANDLERS = {
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
     "complete": _cmd_complete, "edit": _cmd_edit, "update": _cmd_edit, "block": _cmd_block,
+    "waits": _cmd_records_input, "attr": _cmd_records_input,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
     "requeue": _cmd_requeue, "workspace": _cmd_workspace, "reopen": _cmd_reopen,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,

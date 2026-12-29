@@ -168,6 +168,8 @@ KANBAN_COMPLETE_SCHEMA = _schema(
     [],
 )
 
+_WAIT = {"type": "array", "items": {"type": "string"}, "description": "Park conditions: kind:target"}
+
 KANBAN_BLOCK_SCHEMA = _schema(
     "kanban_block",
     (
@@ -196,6 +198,7 @@ KANBAN_BLOCK_SCHEMA = _schema(
                 "e.g. ruling:<card>-<topic>, pr_merged:<owner>/<repo>#<n>, "
                 "card_done:<t_id> or after:+6h."
         )),
+        "wait": _WAIT,
         "kind": {
             "type": "string",
             "enum": ["dependency", "deferred", "needs_input", "capability", "transient"],
@@ -226,6 +229,7 @@ KANBAN_SCHEDULE_SCHEMA = _schema(
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
+        "wait": _WAIT,
         "reason": _prop("string", (
             "Reason recorded on the completed run and scheduled event, with "
             "the ``SCHEDULED_UNTIL=<ISO8601>`` wake marker."
@@ -460,6 +464,9 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "links. The assigned worker reads this as part of "
                 "its context."
         )),
+        "host": {"type": "string"},
+        **{key: {"type": "array", "items": {"type": "string"}}
+           for key in ("requires", "reach", "repo", "kind", "scope")},
         "continues": _prop("string", "Transfer an inactive source card's workspace and origin host; source workspace path is cleared."),
         "workspace_of": _prop("string", (
                 "Task id whose directory this card works IN: copies its workspace kind and "

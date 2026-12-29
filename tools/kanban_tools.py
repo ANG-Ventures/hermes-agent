@@ -1320,7 +1320,7 @@ def _handle_block(args: dict, **kw) -> str:
         _check(kind is None or kind in kb.VALID_BLOCK_KINDS,
                f"kind must be one of {sorted(kb.VALID_BLOCK_KINDS)} (or omit it)")
         from hermes_cli import kanban_human_ask
-        ask_refusal = kanban_human_ask.refusal(kind, reason)
+        ask_refusal = kanban_human_ask.refusal(kind, reason, args.get("wait"))
         _check(ask_refusal is None, ask_refusal or "")
         until = None
         if until_raw not in (None, ""):
@@ -1346,7 +1346,7 @@ def _handle_block(args: dict, **kw) -> str:
                f"the completion judge will evaluate it.")
         try:
             ok = store.block_task(tid, reason=reason, kind=kind,
-                                  expected_run_id=_worker_run_id(tid), until=until)
+                                  expected_run_id=_worker_run_id(tid), until=until, wait=args.get("wait"))
         except kb.BlockRefused as exc:
             raise _Reject(str(exc))
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
@@ -1388,7 +1388,7 @@ def _handle_schedule(args: dict, **kw) -> str:
             raise _Reject(f"unparseable until {until!r} (ISO-8601 or epoch seconds)" if until else
                           f"invalid SCHEDULED_UNTIL={stamp!r} (ISO-8601 or epoch seconds)")
         ok = store.schedule_task(
-            tid, reason=reason, expected_run_id=_worker_run_id(tid), wake_at=wake_at)
+            tid, reason=reason, expected_run_id=_worker_run_id(tid), wake_at=wake_at, wait=args.get("wait"))
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked/review)")
         return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
 
@@ -1916,6 +1916,7 @@ def _handle_create(args: dict, **kw) -> str:
                     and routable_home_target(session_id) is not None))
         try:
             new_tid = store.create_task(
+                typed_attrs=kb.card_flags(args),
                 title=_redact(str(title).strip()), body=_redact_opt(args.get("body")), assignee=str(assignee),
                 parents=tuple(parents), parents_kind=parents_kind, continues=args.get("continues"),
                 workspace_of=args.get("workspace_of") or None,

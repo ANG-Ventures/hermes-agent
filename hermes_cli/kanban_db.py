@@ -6556,6 +6556,66 @@ def _insert_task_row(conn, fields):
     _kbn.record_home(conn, fields['id'])
 
 
+CARD_FLAGS = {'requires': 'requires', 'host': 'host', 'reach': 'reach',
+              'repo': 'repo', 'kind': 'work_kind', 'scope': 'scope_path'}
+
+
+def card_flags(fields):
+    from hermes_cli import kanban_db_attrs as attrs, record_switch
+
+    result = []
+    for flag, name in CARD_FLAGS.items():
+        values = fields.get(flag)
+        if values is None:
+            continue
+        switch = 'placement' if flag in ('requires', 'host', 'reach') else 'attrs'
+        if record_switch.mode(switch) != 'on':
+            raise ValueError(f'--{flag} requires records.{switch}: on')
+        if isinstance(values, str):
+            values = [values]
+        if not isinstance(values, list) or not values or (flag == 'host' and len(values) != 1):
+            raise ValueError(f'invalid --{flag}')
+        for raw in values:
+            if not isinstance(raw, str) or len(raw.splitlines()) != 1:
+                raise ValueError(f'invalid --{flag}')
+            value, _, reason = raw.partition('=') if flag == 'requires' else (raw, '', '')
+            result.append((name, attrs._check(name, value), reason.strip() or None))
+    return result
+
+
+def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None):
+    """Validate the combined declarations under the caller's write lock, never rewrite prose."""
+    from hermes_cli import kanban_db_attrs as attrs, kanban_worker_pool as pool
+    from hermes_cli import kanban_requires_words, kanban_retired_repo, kanban_studio_browser_pin
+    from hermes_cli import kanban_studio_capability, kanban_host_capabilities
+
+    for name, value, reason in flags:
+        if remove:
+            if not attrs.remove_attr(conn, task_id, name, value):
+                raise ValueError(f'no such attribute: {name}={value}')
+            continue
+        if name == 'host':
+            attrs.remove_attr(conn, task_id, name)
+        attrs.set_attr(conn, task_id, name, value, reason=reason, source='flag')
+    title, body = conn.execute('SELECT title, body FROM tasks WHERE id=?', (task_id,)).fetchone()
+    rows = attrs.read_attrs(conn, task_id)
+    req = attrs.from_attrs(rows)
+    view = '\n'.join([attrs.placement_lines(req), body or '', *(
+        f'{"kind" if a.name == "work_kind" else "repo"}: {a.value}' for a in rows
+        if a.name in ('work_kind', 'repo'))])
+    for guard in (kanban_requires_words, kanban_retired_repo, kanban_studio_browser_pin):
+        if problem := guard.refusal(view):
+            raise ValueError(problem)
+    if req.host:
+        _, hosts, aliases = attrs.pin_registry()
+        pin, _ = pool.resolve_pin(f'host: {req.host}', hosts, aliases)
+        if pin in (pool.PIN_STUDIO, pool.STUDIO_HOST):
+            reasons = kanban_studio_capability.create_reasons(kanban_host_capabilities.load_map(kanban_home() / 'fleet'))
+            if not reasons or not pool.studio_pin_justified(view, reasons):
+                raise ValueError('host: studio requires a Studio-served reason')
+    check_factory_first(title, view, creator_task_id)
+
+
 @ask_once()
 def create_task(
     conn: sqlite3.Connection,
@@ -6616,6 +6676,7 @@ def create_task(
     owner_notices: Optional[str] = None, delegation_unit: bool = False,  # kanban_delegations_board.creation_kind
     _fixed_id: Optional[_FixedTaskId] = None,
     _native_intake_grant: Optional[object] = None,
+    typed_attrs=(),
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -6878,7 +6939,7 @@ def create_task(
             f"{'/'.join(sorted(OPERATOR_PROFILES))} session), or --unhomed to "
             "mint it unhomed on purpose (the orphan watch then infers a home)."
         )
-    body = stamp_origin_body(
+    body = body if typed_attrs else stamp_origin_body(
         body,
         inherited_origin or format_origin_line(session_id, created_by=created_by),
     )
@@ -6983,7 +7044,8 @@ def create_task(
         if moratorium_scoped is None:
             moratorium_forced = {"created_by": exc.created_by, "reason": force_reason}
     try:
-        check_factory_first(title, body, creator_task_id)
+        if not typed_attrs:
+            check_factory_first(title, body, creator_task_id)
     except FactoryFirstError:
         _ledger_mint_cap(conn, "factory_first_refused", created_by=(created_by or "").strip(),
                          title=(title or "")[:120], idempotency_key=idempotency_key)
@@ -7044,7 +7106,7 @@ def create_task(
                 if rebirth != birth:
                     birth = rebirth
                     session_id, inherited_origin, home_from = rebirth
-                    body = stamp_origin_body(
+                    body = unstamped_body if typed_attrs else stamp_origin_body(
                         unstamped_body,
                         inherited_origin
                         or format_origin_line(session_id, created_by=created_by),
@@ -7269,6 +7331,8 @@ def create_task(
                     'card_origin': card_origin,
                     'next_eligible_at': int(until) if until is not None else None,
                 })
+                if typed_attrs:
+                    apply_card_flags(conn, task_id, typed_attrs, creator_task_id=creator_task_id)
                 _krc.created(conn, task_id, condition, now)
                 bring_back_parents(conn, parents, parents_kind)
                 for pid in parents:
@@ -13899,7 +13963,7 @@ def edit_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, priority: Optional[int] = None,
     result: Optional[str] = None, summary: Optional[str] = None,
-    metadata: Optional[dict] = None, board: Optional[str] = None,
+    metadata: Optional[dict] = None, board: Optional[str] = None, typed_attrs=(),
 ) -> bool:
     """Edit task fields, optionally backfilling a completed task's result."""
     from hermes_cli.kanban_ruling_citation import validate_fields
@@ -13927,14 +13991,15 @@ def edit_task(
             assignments.append("result = ?")
             params.append(result)
             changed_fields.append("result")
-        if not assignments:
+        if not assignments and not typed_attrs:
             return False
-        conn.execute(
-            f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?",
-            (*params, task_id),
-        )
+        if assignments:
+            conn.execute(f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?", (*params, task_id))
         if body is not None:
             sync_body(conn, task_id, body)
+        if typed_attrs:
+            apply_card_flags(conn, task_id, typed_attrs)
+            changed_fields.append('attrs')
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})
         if result is None:
@@ -14945,7 +15010,7 @@ def block_task(
     expected_run_id: Optional[int] = None,
     until: Optional[int] = None,
     require_unclaimed_ready: bool = False,
-    loop_breaker: bool = True,
+    loop_breaker: bool = True, wait=None,
 ) -> bool:
     """Transition ``running``/``ready`` → ``blocked`` (or route elsewhere).
 
@@ -15011,6 +15076,10 @@ def block_task(
             f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None"
         )
 
+    from hermes_cli.kanban_db_schedule import wait_input
+    reason, declared = wait_input(wait, reason, block=True)
+    if declared and kind == "dependency":
+        raise BlockRefused("dependency goes to todo; cannot add park waits")
     if until is not None and kind != "deferred":
         raise BlockRefused("until only applies to kind 'deferred'")
     if kind == "deferred" and until is None:
@@ -15030,7 +15099,7 @@ def block_task(
             return False
         if expected_run_id is not None and cur_row["current_run_id"] != expected_run_id:
             return False
-        if (kind is None and cur_row["status"] in ('running', 'ready', 'review')
+        if (not declared and kind is None and cur_row["status"] in ('running', 'ready', 'review')
                 and not re.search(r"(?m)^unblock_when:\s*\S+:\S+", reason or "")):
             raise BlockRefused("block needs a kind or an explicit unblock_when predicate")
         if require_unclaimed_ready and (cur_row["status"] != "ready" or cur_row["claim_lock"] is not None):
@@ -15064,7 +15133,7 @@ def block_task(
                 synthesize=bool(reason),
             )
             _append_event(conn, task_id, "scheduled", {
-                "reason": reason, "kind": "deferred", "until": int(until),
+                "reason": reason, "kind": "deferred", "until": int(until), **declared,
                 "source_status": parked_from,
             }, run_id=run_id)
             return True
@@ -15096,7 +15165,7 @@ def block_task(
             if classified != 1:
                 return False
             _append_event(conn, task_id, "blocked", {
-                "kind": kind, "reason": reason, "classified_in_place": True,
+                "kind": kind, "reason": reason, "classified_in_place": True, **declared,
             })
             return True
         source_status = (
@@ -15282,6 +15351,7 @@ def block_task(
                     "reason": reason,
                     "kind": kind,
                     "recurrences": recurrences,
+                    **declared,
                     "source_status": source_status,
                 },
                 run_id=run_id,
@@ -17491,7 +17561,7 @@ def unblock_task(
     expect_last_comment: Optional[int] = None,
     expect_card_text: Optional[tuple] = None,
     expect_card_digest: Optional[str] = None,
-    start_beside: Optional[int] = None,
+    start_beside: Optional[int] = None, scheduled_due: Optional[int] = None,
 ) -> bool:
     """Transition ``blocked``/``scheduled`` to its safe resumable phase.
 
@@ -17523,6 +17593,15 @@ def unblock_task(
     """
     now = int(time.time())
     with _comments_inside(comment), _krec.journal_at_commit(conn), write_txn(conn):
+        if scheduled_due is not None:
+            if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND status='scheduled' AND next_eligible_at<=?",
+                                (task_id, scheduled_due)).fetchone():
+                return False
+            if _kwaits.mode() == 'on' and any(
+                w.kind != 'time' or w.due_at > scheduled_due
+                for w in _kwaits.open_waits(conn, task_id, scope='park')
+            ):
+                return False
         if expect_card_text is not None:
             row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None or tuple(row) != expect_card_text:
@@ -19358,7 +19437,7 @@ def set_schedule_wake(
     *,
     wake_at: int,
     actor: str,
-    reason: Optional[str] = None,
+    reason: Optional[str] = None, wait=None,
 ) -> tuple[bool, Optional[str]]:
     """Give a ``scheduled`` card a timed wake: the dispatcher returns it to
     ``ready`` (``todo`` while parents are open) on its first tick at or after
@@ -19393,9 +19472,15 @@ def set_schedule_wake(
         )
         if cur.rowcount != 1:
             return False, f"task {task_id} changed state concurrently; retry"
+        from hermes_cli.kanban_db_schedule import wait_input
+        _, declared = wait_input(wait)
+        if _kwaits.mode() == 'on':
+            for w in _kwaits.open_waits(conn, task_id, scope='park'):
+                if w.source == 'declared' and w.kind != 'time':
+                    declared.setdefault('waits', []).append((w.kind, w.target))
         _append_event(
             conn, task_id, "schedule_wake_set",
-            {"actor": actor, "reason": reason, "wake_at": int(wake_at)},
+            {"actor": actor, "reason": reason, "wake_at": int(wake_at), **declared},
         )
     return True, None
 
