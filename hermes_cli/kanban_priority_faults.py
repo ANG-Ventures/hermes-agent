@@ -264,20 +264,23 @@ def _credentials_back_text(back) -> str:
 
 
 def door_config_present() -> bool:
-    """Any door config on this box: the host table or a kanban pair token."""
-    return _table_path().exists() or bool(_kanban_tokens())
+    """Any door config on this box: the host table or a kanban pair token. A table we may not look at (a permission
+    error) counts as present: it is a fault to report, not a machine without a fleet."""
+    try:
+        _table_path().stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return bool(_kanban_tokens())
+    except OSError:
+        return True
+    return True
 
 
 _absence_said: set = set()
 
 
 def say_absent(path: Path) -> bool:
-    """Whether to log now that the fleet file ``path`` is missing. A box with door config is part of a fleet and
-    needs the file: every time. A machine with none never gets one: once per process, again only after the file
-    came and went."""
-    if path.exists():
-        _absence_said.discard(path)
-        return False
+    """Whether to log that the fleet file ``path``, which the caller found missing, is missing. A box with door
+    config is part of a fleet and needs the file: every time. A machine with none never gets one: once per process."""
     if door_config_present():
         return True
     first = path not in _absence_said
@@ -366,12 +369,11 @@ def check_registry() -> str:
     """Once per tick. Returns the registry state; logs (say_absent: every tick on a fleet box) and pages once while
     it is absent/unreadable."""
     state = registry_state()
-    say = say_absent(_registry_path()) or state == "unreadable"
     if state == "ok" and not (_root() / STATE_REL).exists():
         return state                      # steady state: no lock, no write
     with _state() as doc:
         if state != "ok":
-            if say:
+            if state == "unreadable" or say_absent(_registry_path()):
                 _log.warning("kanban door: priority registry %s (%s); running spawn-only", state, _registry_path())
             if not doc.get("registry_paged") and door_config_present():
                 _page(f"kanban door: priority registry {state} ({_registry_path()}); running spawn-only")

@@ -1,6 +1,7 @@
 """A machine with no fleet files says so once per process; a box with door config keeps the per-tick warnings."""
 
 import logging
+import os
 
 import pytest
 
@@ -42,12 +43,17 @@ def test_absent_fleet_files_are_logged_once_on_a_single_machine(ticks):
     assert ticks(5) == [0, 0, 0]
 
 
-def test_a_file_that_came_and_went_is_logged_again(ticks):
-    ticks(1)
-    ticks.fleet.registry("spawn-only")
-    assert ticks(1)[0] == 0
-    (ticks.fleet.root / "fleet" / "admission-priority.json").unlink()
-    assert ticks(3)[0] == 1
+@pytest.mark.platforms("posix")
+def test_an_unreadable_config_folder_is_reported_and_does_not_stop_the_tick(ticks):
+    config = ticks.fleet.root / "config"
+    config.mkdir(exist_ok=True)
+    config.chmod(0)
+    try:
+        if os.access(config, os.X_OK):
+            pytest.skip("this user ignores folder permissions")
+        assert ticks(3) == [3, 3, 3]
+    finally:
+        config.chmod(0o755)
 
 
 def test_a_box_with_door_config_still_warns_every_tick(ticks):

@@ -385,8 +385,8 @@ class GateTickBuilder:
                         pass
         if boards and not read:
             return None                            # no board readable: publish nothing, the last doc ages out
-        table = self._root() / "config" / kwp.FLEET_HOSTS_FILE
-        if not table.exists() and not door_config_present():
+        if not door_config_present():
+            table = self._root() / "config" / kwp.FLEET_HOSTS_FILE
             if say_absent(table):
                 logger.warning("kanban demand: no host table at %s; a single machine publishes no demand", table)
             return None
