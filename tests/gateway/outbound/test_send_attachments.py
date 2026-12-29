@@ -72,12 +72,15 @@ def test_an_unquoted_spaced_name_attaches_exactly_the_longest_existing_file(fold
     assert cleaned.split() == ["see", *caption.split()]
 
 
-def test_a_file_whose_name_ends_in_a_bracket_is_refused_not_dropped(folder):
-    (folder / "Build checklist [final]").write_bytes(b"x")
-    message = bind_relative_media_tags("Ready MEDIA: Build checklist [final]", str(folder))
+@pytest.mark.parametrize("namesake", [[], ["Build checklist [final"]])
+@pytest.mark.parametrize("end", ["", "."])
+def test_a_file_whose_name_ends_in_a_bracket_is_attached(folder, namesake, end):
+    for name in ["Build checklist [final]", *namesake]:
+        (folder / name).write_bytes(b"x")
+    message = bind_relative_media_tags(f"Ready MEDIA: Build checklist [final]{end}", str(folder))
     result, send = _tool_send("telegram:123", message, require_media=True)
-    assert "Build checklist [final" in result["error"]
-    send.assert_not_awaited()
+    assert result["success"] is True
+    assert [path for path, _ in send.await_args.kwargs["media_files"]] == [str((folder / "Build checklist [final]").resolve())]
 
 
 def _tool_send(target, message, *, send_result=None, **args):

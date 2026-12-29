@@ -1,0 +1,48 @@
+"""A file whose name ends in closing punctuation is attached under its own name, never a near-namesake."""
+
+import pytest
+
+from gateway.platforms.base import BasePlatformAdapter, validate_media_delivery_path
+
+
+@pytest.fixture
+def folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_MEDIA_DELIVERY_STRICT", "0")
+    return tmp_path
+
+
+def _write(folder, *names):
+    for name in names:
+        (folder / name).write_bytes(b"x")
+
+
+def _delivered(text):
+    media, cleaned = BasePlatformAdapter.extract_media(text)
+    return [path for path, _ in BasePlatformAdapter.filter_media_delivery_paths(media)], cleaned
+
+
+@pytest.mark.parametrize("namesake", [False, True], ids=["alone", "beside-a-namesake"])
+@pytest.mark.parametrize("name", ["Build checklist [final]", "plan[final]", "run(1)(2)", "report (v1.pdf)", "notes."])
+def test_the_exact_name_is_attached(folder, name, namesake):
+    _write(folder, name, *([name[:-1]] if namesake else []))
+    exact = str((folder / name).resolve())
+    assert validate_media_delivery_path(exact) == exact
+    for tag in (f"MEDIA:{exact}", f'MEDIA:"{exact}"', f"`MEDIA:{exact}`"):
+        paths, cleaned = _delivered(f"see {tag} please")
+        assert paths == [exact], tag
+        assert "MEDIA" not in cleaned and str(folder) not in cleaned
+        assert BasePlatformAdapter.strip_media_directives_for_display(f"see {tag} please").split() == cleaned.split()
+
+
+def test_punctuation_of_the_sentence_is_dropped_one_mark_at_a_time(folder):
+    _write(folder, "plan [final]", "plan [final", "chart.png", "Makefile")
+    for text, name in (("Ready: MEDIA:{}/plan [final].", "plan [final]"), ("(see MEDIA:{}/chart.png).", "chart.png"),
+                       ("(see MEDIA:{}/Makefile).", "Makefile")):
+        assert _delivered(text.format(folder))[0] == [str((folder / name).resolve())]
+    assert _delivered(f"(see MEDIA:{folder}/chart.png).")[1] == "(see )."
+
+
+def test_a_refused_file_is_not_replaced_by_its_namesake(folder, monkeypatch):
+    _write(folder, "plan [final]", "plan [final")
+    monkeypatch.setattr("gateway.platforms.base._path_under_denied_prefix", lambda path: path.name.endswith("]"))
+    assert validate_media_delivery_path(str(folder / "plan [final]")) is None

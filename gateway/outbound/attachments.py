@@ -7,9 +7,8 @@ the text, because a model's relative path has no known base. A command has one, 
 import os
 import re
 
-from gateway.platforms.base import (
-    _MEDIA_CJK_TERMINATORS, _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text, _normalize_media_tag_path,
-)
+from gateway.platforms.base import _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text
+from gateway.platforms.media_tag_names import MEDIA_CJK_TERMINATORS, media_path_readings, normalize_media_tag_path
 
 # Upper case only, as documented: "media: see a.png" is prose.
 _TAG_RE = re.compile(r"""(?<![\w/])MEDIA:(?P<gap>[^\S\n]*)(?P<quote>[`"']?)"""
@@ -19,7 +18,7 @@ _DOT_PATH_RE = re.compile(r"\.\.?[/\\]")
 _URL_RE = re.compile(r"\w+://")
 _KNOWN_FILE_RE = re.compile(rf"(?:(?!MEDIA:)[^`\"])+?\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
 _KNOWN_EXT_RE = re.compile(rf"\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
-_WORD_END_RE = re.compile(rf"\S(?=[\s{_MEDIA_CJK_TERMINATORS}]|$)")
+_WORD_END_RE = re.compile(rf"\S(?=[\s{MEDIA_CJK_TERMINATORS}]|$)")
 _MAX_PATH_CHARS = 4096
 _ANY_EXT_RE = re.compile(r"\w\.[A-Za-z]\w{0,9}$")
 
@@ -32,18 +31,18 @@ _UNDELIVERED_WARNINGS = (
 def _existing_name(match: re.Match, base_dir: str) -> str:
     """The longest text from the tag's path on that names a file on disk, "" when none does. Unquoted, the name may
     have spaces and a caption may follow it, so every place it can end is tried. A name is tried as written before
-    its closing punctuation is dropped: the delivery check drops it too, so ``plan [final]`` is refused, not lost."""
+    its closing punctuation is dropped, as the delivery check does."""
     line = (match["token"] + match["rest"])[:_MAX_PATH_CHARS]
     ends = [len(line.partition(match["quote"])[0])] if match["quote"] else sorted(
         {end.end() for pattern in (_KNOWN_EXT_RE, _WORD_END_RE) for end in pattern.finditer(line)}, reverse=True)
-    names = (name for end in ends for name in (line[:end], _normalize_media_tag_path(line[:end])))
-    return next((name for name in names if name and os.path.isfile(os.path.join(base_dir, name))), "")
+    names = (name for end in ends for name in media_path_readings(line[:end]))
+    return next((name for name in names if os.path.isfile(os.path.join(base_dir, name))), "")
 
 
 def _names_file(match: re.Match, base_dir: str) -> bool:
     """True when the tag names a file, False for text such as ``/mnt/MEDIA:92% full``."""
     token, line = match["token"], match["token"] + match["rest"]
-    name = _normalize_media_tag_path(line.partition(match["quote"])[0] if match["quote"] else token)
+    name = normalize_media_tag_path(line.partition(match["quote"])[0] if match["quote"] else token)
     absolute, has_ext = _ABSOLUTE_RE.match(token) is not None, _ANY_EXT_RE.search(name) is not None
     if _DOT_PATH_RE.match(token) or _KNOWN_FILE_RE.fullmatch(name):
         return True
@@ -94,7 +93,7 @@ def unsent_media_tags(cleaned: str) -> list[str]:
     """The tags ``extract_media`` left in ``cleaned`` that ask for a file: they would go out as text."""
     if "MEDIA:" not in cleaned:
         return []
-    return [_normalize_media_tag_path(match["token"]) for match in _requested(cleaned, os.getcwd())]
+    return [normalize_media_tag_path(match["token"]) for match in _requested(cleaned, os.getcwd())]
 
 
 def refusal(platform_name: str, media_files: list, dropped: list[dict], cleaned: str, *,

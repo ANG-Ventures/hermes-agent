@@ -25,6 +25,8 @@ from hermes_dir_acl import make_user_dir, unusable_dir_remedy
 from gateway.platforms.base_log_safety import _log_safe_path, describe_proxy_error, env_proxy_for_redaction, safe_proxy_url_for_log, safe_url_for_log
 from gateway.platforms.base_image_sniff import _looks_like_image
 from gateway.platforms.base_media_flags import pad_inline_flags
+from gateway.platforms.media_tag_names import (
+    MEDIA_CJK_TERMINATORS, media_path_readings, normalize_media_tag_path, tagged_name, written_media_path)
 from gateway.platforms.base_kanban_media import _kanban_attachment_roots, _kanban_board_db_paths
 from gateway.platforms.resolved_path_cache import ResolvedPathCache
 from gateway.run_plugin_rewire import snapshot_platform_factories, wire_platform_handlers
@@ -1412,6 +1414,21 @@ def _translate_docker_container_media_path(
     return None
 
 
+def _media_file(path: str, session_key: str = "", task_id: str | None = None, *, quiet: bool = False) -> Optional[Path]:
+    """The regular file exactly ``path`` names, resolved on the host, else None."""
+    try:
+        expanded = Path(os.path.expanduser(path))
+    except (OSError, RuntimeError, ValueError):
+        # expanduser raises ValueError("embedded null byte") for a ~\x00 path.
+        return None
+    if not expanded.is_absolute():
+        return None
+    # Docker agents emit MEDIA:/workspace/... — map container paths to host paths first.
+    resolved = _translate_docker_container_media_path(
+        expanded, session_key, quiet=quiet, terminal_task_id=task_id) or _resolve_path(expanded, strict=True)
+    return resolved if resolved is not None and resolved.is_file() else None
+
+
 def validate_media_delivery_path(
     path: str, session_key: str = "", *, terminal_task_id: str | None = None,
 ) -> Optional[str]:
@@ -1421,20 +1438,11 @@ def validate_media_delivery_path(
     host secrets): MUST be under a Hermes cache, an operator root (``HERMES_MEDIA_ALLOW_DIRS``),
     or freshly produced within the recency window. Symlinks are resolved before any check."""
     from tools.context import host_feature_enabled
-    if not host_feature_enabled("media_delivery") or not (candidate := _normalize_media_tag_path(path)):
+    if not host_feature_enabled("media_delivery"):
         return None
-    try:
-        expanded = Path(os.path.expanduser(candidate))
-    except (OSError, RuntimeError, ValueError):
-        # expanduser raises ValueError("embedded null byte") for a ~\x00 path.
-        return None
-    if not expanded.is_absolute():
-        return None
-    # Docker agents emit MEDIA:/workspace/... — map container paths to host paths first.
-    resolved = _translate_docker_container_media_path(
-        expanded, session_key=session_key, terminal_task_id=terminal_task_id,
-    ) or _resolve_path(expanded, strict=True)
-    if resolved is None or not resolved.is_file():
+    # The first reading that is a file is judged; one the policy refuses is not replaced by a similar name.
+    files = (_media_file(name, session_key, terminal_task_id) for name in media_path_readings(path))
+    if (resolved := next(filter(None, files), None)) is None:
         return None
     # Project-local secret env files (.env, .envrc, ...) are read-blocked anywhere on disk by
     # agent/file_safety.get_read_block_error; mirror that here (the denylist's stated invariant)
@@ -1553,7 +1561,6 @@ _MEDIA_EXT_ALTERNATION = "|".join(sorted((e.lstrip(".") for e in MEDIA_DELIVERY_
 # ``.`` is a boundary only before whitespace/EOL (``data.csv.`` -> ``data.csv``, ``archive.tar.gz``
 # extends past ``.tar``); CJK full-width punctuation terminates paths (``早报.pdf（782.6 KB）``).
 # An underscore closes Markdown emphasis only at a boundary, not in report.pdf_backup.
-_MEDIA_CJK_TERMINATORS = "（）〈〉《》：，。；！？、\u201c\u201d\u2018\u2019【】"
 
 # Image tags ``extract_images`` turns into attachments (the streamed display hides the same tags).
 MD_IMAGE_TAG_PATTERN = r'!\[([^\]]*)\]\((https?://[^\s\)]+)\)'
@@ -1566,10 +1573,10 @@ MEDIA_TAG_CLEANUP_RE = re.compile(
     r'''(?P<path>`[^`\n]+?`|"[^"\n]+?"|'[^'\n]+?'|'''
     # Prefer the full known path (report.pdf_backup copy.txt) before a suffix-only match.
     + _MEDIA_KNOWN_PATH + "|" + _MEDIA_KNOWN_PATH + r"_(?:(?!MEDIA:)\S)+?)"
-    r'''(?:(?=_{0,3}(?:[\s`"'*,;:)\]}\[''' + _MEDIA_CJK_TERMINATORS + r''']|MEDIA:|\.(?:\s|$)|$))[`"'*_]{0,3}\.?|'''
+    r'''(?:(?=_{0,3}(?:[\s`"'*,;:)\]}\[''' + MEDIA_CJK_TERMINATORS + r''']|MEDIA:|\.(?:\s|$)|$))[`"'*_]{0,3}\.?|'''
     # Escaped ``\n``/``\r``/``\t`` ends the path only before a real boundary (else ``\`` is a separator);
     # the run leaves with the tag, but quotes/emphasis after it open the next text, so they stay.
-    r'''(?:\\[nrt])+(?=[\s`"'*_,;:)\]}\[''' + _MEDIA_CJK_TERMINATORS + r''']|MEDIA:|$))''',
+    r'''(?:\\[nrt])+(?=[\s`"'*_,;:)\]}\[''' + MEDIA_CJK_TERMINATORS + r''']|MEDIA:|$))''',
     re.IGNORECASE)
 
 # Paths NOT covered by MEDIA_TAG_CLEANUP_RE's extension alternation — both extension-less files (Caddyfile,
@@ -1593,7 +1600,7 @@ MEDIA_EXTENSIONLESS_TAG_RE = re.compile(
     r'''[`"'*_]{0,3}MEDIA:\s*'''
     r'''(?P<path>`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|'''
     r'''(?:~/|/|[A-Za-z]:[/\\])[^\s\n`"']+?)'''
-    r'''(?=[`"'\s,;:)\]}''' + _MEDIA_CJK_TERMINATORS + r''']|MEDIA:|$)'''
+    r'''(?=[`"'\s,;:)\]}''' + MEDIA_CJK_TERMINATORS + r''']|MEDIA:|$)'''
     r'''[`"'*_]{0,3}\s*''',
     re.IGNORECASE)
 
@@ -1601,7 +1608,7 @@ MEDIA_EXTENSIONLESS_TAG_RE = re.compile(
 def ask_host(question: str, path: str) -> Any:
     """What the MEDIA tag scan asks about a path, answered from the filesystem now. A caller on the event
     loop passes an ``ask`` that only looks answers up (``SettledMediaPaths``)."""
-    return validate_media_delivery_path(path) if question == "deliverable" else _existing_regular_file(path)
+    return validate_media_delivery_path(path) if question == "deliverable" else _media_file(path, quiet=True) is not None
 
 
 def _match_extensionless_path(scan_text: str, match: re.Match, ask=ask_host) -> Optional[tuple[str, int]]:
@@ -1609,35 +1616,27 @@ def _match_extensionless_path(scan_text: str, match: re.Match, ask=ask_host) -> 
     captured path first, then extended across single spaces (max 8 tokens, never past a newline
     or the next ``MEDIA:``), so unknown-extension paths containing spaces deliver (#24032).
     ``end_offset`` is the index in ``scan_text`` just past the matched path."""
-    path = _normalize_media_tag_path(match.group("path"))
+    path, end = tagged_name(scan_text, match, ask)
     if not path:
         return None
-    safe = ask("deliverable", path)
-    if safe:
-        return safe, match.end("path")
+    if safe := ask("deliverable", path):
+        return safe, end
     start = match.start("path")
     segment = scan_text[start:].split("\n", 1)[0]
     nxt = segment.find("MEDIA:", 1)
     if nxt != -1:
         segment = segment[:nxt]
-    pos = match.end("path") - start
+    pos = end - start
     for _ in range(8):
         token = re.match(r"[ \t]*[^ \t]+", segment[pos:])
         if not token:
             break
         tok_end = pos + token.end()
-        safe = ask("deliverable", _normalize_media_tag_path(segment[:tok_end]))
+        safe = ask("deliverable", written_media_path(segment[:tok_end]))
         if safe:
             return safe, start + tok_end
         pos = tok_end
     return None
-
-
-def _normalize_media_tag_path(raw: str) -> str:
-    path = str(raw or "").strip()
-    if len(path) >= 2 and path[0] == path[-1] and path[0] in "`\"'":
-        path = path[1:-1].strip()
-    return path.lstrip("`\"'").rstrip("`\"',.;:)}]")
 
 
 def _path_lacks_deliverable_extension(path: str) -> bool:
@@ -1699,24 +1698,26 @@ _BACKUP_END = re.compile(r"\.(?:" + _MEDIA_EXT_ALTERNATION + r")_\S+(?=\s)", re.
 
 
 def _media_tag_matches(masked: str, ask=ask_host):
+    """Yield ``(match, path, end_offset)`` for every tag of ``MEDIA_TAG_CLEANUP_RE`` in ``masked``."""
     # A spaced match can run into prose ending in a known extension. Keep a real full
     # filename first; otherwise stop at a real backup, before the first-space fallback.
     for match in MEDIA_TAG_CLEANUP_RE.finditer(masked):
         raw = match.group("path")
-        if (end := _BACKUP_END.search(raw)) and not ask("exists", _normalize_media_tag_path(raw)):
+        if (end := _BACKUP_END.search(raw)) and not ask("exists", normalize_media_tag_path(raw)):
             shorter = MEDIA_TAG_CLEANUP_RE.match(masked, match.start(), match.start("path") + end.end())
-            if shorter and ask("exists", _normalize_media_tag_path(shorter.group("path"))):
+            if shorter and ask("exists", normalize_media_tag_path(shorter.group("path"))):
                 match = shorter
-        yield match
+        path, end = tagged_name(masked, match, ask)
+        yield match, path, max(end, match.end())
 
 
 def _extensionless_media_matches(masked: str, ask=ask_host):
     """Yield ``(match, safe_path, end_offset)`` for every extension-less / unknown-extension MEDIA tag in
     ``masked`` that validates, skipping one inside a REAL known-extension file's tag (spaced path, #78383)."""
-    known = [m.span() for m in _media_tag_matches(masked, ask) if "MEDIA:" not in m.group("path")
-             and ask("exists", _normalize_media_tag_path(m.group("path")))]
+    known = [(m.start(), end) for m, path, end in _media_tag_matches(masked, ask)
+             if "MEDIA:" not in m.group("path") and ask("exists", path)]
     for match in MEDIA_EXTENSIONLESS_TAG_RE.finditer(masked):
-        path = _normalize_media_tag_path(match.group("path"))
+        path = normalize_media_tag_path(match.group("path"))
         if path and _path_lacks_deliverable_extension(path) and not any(s <= match.start() < e for s, e in known):
             resolved = _match_extensionless_path(masked, match, ask)
             if resolved is not None:
@@ -1726,7 +1727,7 @@ def _extensionless_media_matches(masked: str, ask=ask_host):
 def _real_media_tag_spans(masked: str, ask=ask_host) -> list:
     """(start, end) spans of deliverable MEDIA tags on a masked copy: known-extension tags
     unconditionally, extension-less / unknown ones only if validate_media_delivery_path accepts."""
-    spans: list = [m.span() for m in _media_tag_matches(masked, ask)]
+    spans: list = [(m.start(), end) for m, _, end in _media_tag_matches(masked, ask)]
     spans.extend((match.start(), end) for match, _, end in _extensionless_media_matches(masked, ask))
     return spans
 
@@ -3872,7 +3873,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             # See #35695.
             inner = m.group(0)[1:-1].strip()
             if inner.upper().startswith("MEDIA:"):
-                candidate = _normalize_media_tag_path(inner[6:])
+                candidate = written_media_path(inner[6:])
                 if candidate and ask("deliverable", candidate):
                     continue  # Real deliverable tag in inline code — keep it scannable
             spans.append((start, m.end()))
@@ -3927,8 +3928,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             if path not in seen_paths:
                 seen_paths.add(path)
                 media.append((path, has_voice_tag and os.path.splitext(path)[1].lower() in _AUDIO_EXTS))
-        for match in _media_tag_matches(scan_content):
-            path = _normalize_media_tag_path(match.group("path"))
+        for _, path, _ in _media_tag_matches(scan_content):
             if path:  # never expanduser a NUL path: it raises, and _add must still see it to drop its tag
                 _add(path if "\x00" in path else os.path.expanduser(path))
         for _, safe_path, _ in _extensionless_media_matches(scan_content):
