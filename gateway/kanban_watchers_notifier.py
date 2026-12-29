@@ -315,7 +315,7 @@ async def _entered_as(served_profile: str, scope: Any):
 # A gateway whose board is away keeps routing and delivering; what reads or writes the board runs on its home.
 
 SUB_OPS = frozenset({"advance_notify_cursor", "rewind_notify_cursor", "remove_notify_sub", "record_notify_ping",
-                     "give_up_claim"})
+                     "give_up_claim", "notifier_wakes"})
 
 
 def _sub_key(sub: dict) -> dict:
@@ -422,6 +422,89 @@ def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> Any:
                 conn.close()
 
 
+def _wake_mode(sub):
+    from hermes_cli import record_switch
+
+    if sub.get("conversation_id") and sub.get("delivery_mode") in _kbn().NOTIFY_WAKE_MODES:
+        return record_switch.mode("owed_wakes")
+    return "off"
+
+
+def _wake_candidates(conn, sub, mode):
+    from hermes_cli import kanban_wakes
+
+    if mode != "on":
+        return []
+    return sorted({r.recipient for r in kanban_wakes.open_for(conn, task_id=sub["task_id"])
+                   if r.state != "deferred"})
+
+
+def _wake_plan(sub, mode, candidates):
+    # Only the gateway owns conversations. Resolve both the subscription and
+    # outstanding recipients before the board takes its writer lock.
+    from hermes_cli import conversations
+
+    if mode == "off":
+        return {}
+    cid = sub["conversation_id"]
+    chat = conversations.get(cid)
+    plan = dict(mode=mode, original=cid, delivery_mode=sub["delivery_mode"], kinds=_WAKE_KINDS)
+    if chat and chat.state == "live":
+        plan.update(recipient=chat.conversation_id, key=chat.session_key, sid=chat.current_session_id)
+        plan["aliases"] = [c for c in candidates if c != chat.conversation_id and
+                           (target := conversations.get(c)) and target.conversation_id == chat.conversation_id]
+    return plan
+
+
+def _claim_batch(conn, sub, how, wake):
+    result = _kbn().claim_unseen_events_for_sub(
+        conn, **_sub_key(sub), kinds=TERMINAL_KINDS, **how, **({"wake": wake} if wake else {}))
+    return (*result, wake)
+
+
+async def take_wakes(d):
+    """Claim only at delivery, never while a batch waits behind other sends."""
+    plan = d.get("wake")
+    if not plan:
+        return
+    sub = d["sub"]
+    ids = [ev.id for ev in d["events"] if ev.kind in _WAKE_KINDS]
+    if not ids:
+        return
+    held, waiting = {}, False
+    if plan.get("recipient"):
+        held, waiting = await asyncio.to_thread(sub_op, d["board"], "notifier_wakes", sub, action="claim",
+                                                recipient=plan["recipient"], event_ids=ids, boot_id=claimant_id())
+    d["held"] = {int(i): ref for i, ref in held.items()}
+    if plan["mode"] == "shadow":
+        if set(ids) != set(d["held"]):
+            logger.warning("record_mismatch name=owed_wakes key=%s events=%s claimed=%s", sub["task_id"], ids, list(held))
+        return
+    d["waiting"] = waiting or plan.get("waiting")
+    if not plan.get("recipient"):
+        logger.warning("kanban notifier: missing conversation %s for %s; passive only", plan["original"], sub["task_id"])
+        sub["delivery_mode"] = "notify"
+    else:
+        sub["_wake_key"] = plan.get("key")
+        d["skip_wakes"] = set(ids) - d["held"].keys()
+
+
+async def finish_wakes(d, action, ids=None, reason=None):
+    held = d.get("held") or {}
+    selected = [i for i in held if ids is None or i in ids]
+    if selected:
+        await asyncio.to_thread(sub_op, d["board"], "notifier_wakes", d["sub"], action=action,
+                                refs=[held[i] for i in selected], reason=reason)
+        for i in selected:
+            del held[i]
+
+
+async def finish_pending(row, action):
+    if row.get("wake_refs"):
+        return await asyncio.to_thread(sub_op, row["board"], "notifier_wakes", row["sub"], action=action,
+                                       refs=row["wake_refs"])
+
+
 def _has_news(conn: Any, sub: dict) -> bool:
     return bool(_kbn().unseen_events_for_sub(conn, **_sub_key(sub), kinds=TERMINAL_KINDS)[1])
 
@@ -476,8 +559,11 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> lis
                     _kbn().purge_stale_done_notify_subs(conn, max_age_days=gc_days)
                 for sub in _kbn().list_notify_subs(conn, notifier_profiles=set(profiles), include_unowned=include_unowned):
                     news = _has_news(conn, sub)
-                    if news or sub.get("open_claim"):
-                        out.append({"board": slug, "sub": sub, "news": news})
+                    mode = _wake_mode(sub)
+                    candidates = _wake_candidates(conn, sub, mode)
+                    if news or sub.get("open_claim") or candidates:
+                        out.append({"board": slug, "sub": sub, "news": news,
+                                    "wake_mode": mode, "candidates": candidates})
     return out
 
 
@@ -493,15 +579,22 @@ def home_claim(items: list) -> list[dict]:
             board = item["board"]
             if board in boards.failed:
                 continue
-            key = {k: item[k] for k in ("task_id", "platform", "chat_id", "thread_id")}
+            key = _sub_key(item)
             how = item.get("how", {})
             events, task = None, None
             with boards.only(board):        # a claim that was made still reaches the asker, with or without its card
-                old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
-                    boards.open(board), **key, kinds=TERMINAL_KINDS, **how)
-                task = kb.get_task(boards.open(board), item["task_id"]) if events else None
+                conn = boards.open(board)
+                sub = next((s for s in _kbn().list_notify_subs(conn, item["task_id"]) if _sub_key(s) == key), None)
+                if not sub:
+                    continue
+                wake = item.get("wake") or {}
+                if wake.get("mode", "off") != _wake_mode(sub):
+                    continue  # switch changed, or an old gateway cannot resolve this row
+                old_cursor, cursor, events, wake = _claim_batch(conn, sub, how, wake)
+                task = kb.get_task(conn, item["task_id"]) if events else None
             if events:
                 out.append({"i": i, "old_cursor": old_cursor, "cursor": cursor, "events": [asdict(ev) for ev in events],
+                            **({"wake": wake} if wake else {}),
                             "claim": _kbn().claim_text(old_cursor, cursor, how.get("stamp")),
                             "task": asdict(task) if task else None})
     return out
@@ -866,8 +959,18 @@ class _Collector:
                               gc_days=self.gc_retention_days if self.gc_due else 0)
             wanted = [{**item, "how": how} for item in pending if self._routable(item["sub"]) and (
                 how := self._claim_how(item["board"], item["sub"], lambda item=item: item["news"])) is not None]
-            claimed = at_home("notify-claim", pointer, items=[
-                {"board": item["board"], **_sub_key(item["sub"]), "how": item["how"]} for item in wanted]) if wanted else []
+            from hermes_cli.conversations import ConversationStoreUnavailable
+            requests, resolved = [], []
+            for item in wanted:
+                try:
+                    wake = _wake_plan(item["sub"], item.get("wake_mode", "off"), item.get("candidates", ()))
+                except ConversationStoreUnavailable as exc:
+                    logger.warning("kanban notifier: keeping %s for conversation retry: %s", item["sub"]["task_id"], exc)
+                    continue
+                requests.append({"board": item["board"], **_sub_key(item["sub"]), "how": item["how"], "wake": wake})
+                resolved.append(item)
+            wanted = resolved
+            claimed = at_home("notify-claim", pointer, items=requests) if requests else []
         except KanbanBoardAway as exc:
             link.missed(pointer, exc)
             return self.deliveries
@@ -875,7 +978,7 @@ class _Collector:
         if not claimed:
             return self.deliveries
         rows: list[dict[str, Any]] = [
-            {"sub": {**wanted[got["i"]]["sub"], "open_claim": got.get("claim")},
+            {"wake": got.get("wake"), "sub": {**wanted[got["i"]]["sub"], "open_claim": got.get("claim")},
              "old_cursor": got["old_cursor"], "cursor": got["cursor"], "board": wanted[got["i"]]["board"], "events": _readable_payloads([self.kb.Event(**ev) for ev in got["events"]]),
              "task": self.kb.Task(**got["task"]) if got["task"] else None} for got in claimed]
         # Boomerang-wake keeps its retry counters in a file on THIS computer and its child works the card: off
@@ -1099,10 +1202,9 @@ class _Collector:
         how = self._claim_how(slug, sub, lambda: _has_news(conn, sub)) if self._routable(sub) else None
         if how is None:
             return None
-        old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
-            conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
-            thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS, **how,
-        )
+        mode = _wake_mode(sub)
+        plan = _wake_plan(sub, mode, _wake_candidates(conn, sub, mode))
+        old_cursor, cursor, events, wake = _claim_batch(conn, sub, how, plan)
         if not events:
             return None
         # The cursor has moved: from here a failure puts it back or delivers with less.
@@ -1123,7 +1225,7 @@ class _Collector:
             facts = _no_facts()
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
-        return self._delivery({"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events,
+        return self._delivery({"wake": wake, "sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events,
                                "task": task, "board": slug}, extra, facts)
 
     def collect_board(self, slug: str) -> None:

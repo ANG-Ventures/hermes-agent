@@ -1158,6 +1158,7 @@ def claim_unseen_events_for_sub(
     kinds: Optional[Iterable[str]] = None,
     stamp: Optional[str] = None,
     take_over: Optional[str] = None,
+    wake: Optional[dict] = None,
 ) -> tuple[int, int, list[Event]]:
     """Atomically claim unseen events for one subscription.
 
@@ -1190,10 +1191,88 @@ def claim_unseen_events_for_sub(
         else:
             old_cursor, events = cursor, _events_between(conn, task_id, cursor, None, kinds)
             new_cursor = events[-1].id if events else cursor
+        if wake:
+            from hermes_cli import kanban_wakes as wakes
+
+            # Resolution ran outside the board lock. Never charge a replacement subscription.
+            current = conn.execute("SELECT conversation_id, delivery_mode FROM kanban_notify_subs "
+                                   + _SUB_KEY_WHERE, key).fetchone()
+            if tuple(current) != (wake["original"], wake["delivery_mode"]):
+                return cursor, cursor, []
+            recipient = wake.get("recipient")
+            if recipient:
+                for alias in wake.get("aliases", ()):
+                    # Keep the original receipt and attempt count unless the
+                    # survivor already has this cause. Preserve the id, generation
+                    # and lease so an in-flight holder can still settle its claim.
+                    for old in wakes.open_for(conn, recipient=alias, task_id=task_id):
+                        if old.state == "deferred":
+                            continue
+                        moved = conn.execute("UPDATE OR IGNORE owed_wakes SET recipient=? WHERE id=?",
+                                             (recipient, old.id))
+                        if not moved.rowcount and not (old.state == "claimed" and old.claim_expires > time.time()):
+                            wakes.settle(conn, old.id, expected_gen=old.gen, state="dropped", outcome="merged duplicate")
+                for ev in events:
+                    if ev.kind in wake["kinds"]:
+                        wakes.owe(conn, task_id=task_id, cause_event_id=ev.id, recipient=recipient, trigger=ev.kind)
+                # The cursor may already be past a crashed batch. Replay just its wakes,
+                # never its passive lines, and leave the old cursor unchanged on put-back.
+                if wake["mode"] == "on":
+                    pending = wakes.open_for(conn, task_id=task_id, recipient=recipient)
+                    now = int(time.time())
+                    wake["waiting"] = any(r.state == "claimed" and r.claim_expires > now for r in pending)
+                    due = {r.cause_event_id for r in pending if r.cause_event_id <= old_cursor
+                           and (r.state == "owed" or (r.state == "claimed" and r.claim_expires <= now))}
+                    if due:
+                        recovered = [e for e in _events_between(conn, task_id, min(due) - 1, max(due), wake["kinds"])
+                                     if e.id in due]
+                        wake["replay"] = [e.id for e in recovered]
+                        events = recovered + events
         claim = claim_text(old_cursor, new_cursor, stamp) if events else None
         if events or take_over is not None:
             _swap_claim(conn, key, held=take_over, claim=claim, cursor=new_cursor)
         return (old_cursor, new_cursor, events) if events else (cursor, cursor, [])
+
+
+def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=None,
+                   recipient=None, event_ids=(), boot_id=None, reason=None):
+    """Board-home operation. A reference is the id and generation this delivery owns."""
+    from hermes_cli import kanban_wakes as wakes
+
+    with _kb.write_txn(conn):
+        if action == "claim":
+            held = {}
+            waiting = False
+            for row in wakes.open_for(conn, recipient=recipient, task_id=task_id):
+                if row.cause_event_id not in event_ids or row.state == "deferred":
+                    continue
+                if wakes.claim(conn, row.id, holder="notifier", boot_id=boot_id,
+                               expected_gen=row.gen, lease_s=300):
+                    held[str(row.cause_event_id)] = [row.id, row.gen + 1, row.attempts + 1]
+                else:
+                    waiting = True
+            return held, waiting
+        if action == "reconcile":
+            # JSON was fsynced before the defer CAS. Complete that exact transition
+            # after a crash; a newer generation belongs to a different delivery.
+            owned = False
+            for wid, gen, _ in refs:
+                row = conn.execute("SELECT state, gen FROM owed_wakes WHERE task_id=? AND id=?",
+                                   (task_id, wid)).fetchone()
+                if row and tuple(row) == ("claimed", gen - 1):
+                    owned |= wakes.defer(conn, wid, expected_gen=gen - 1, not_before=0, reason="pending")
+                elif row and tuple(row) == ("deferred", gen):
+                    owned = True
+            return owned
+        for wid, gen, _ in refs:
+            if action == "deferred":
+                wakes.defer(conn, wid, expected_gen=gen, not_before=0, reason=reason)
+            elif action == "retry":
+                conn.execute("UPDATE owed_wakes SET state='owed', gen=gen+1, holder=NULL, holder_boot_id=NULL, "
+                             "claim_expires=NULL, updated_at=? WHERE id=? AND gen=? AND state='claimed'",
+                             (int(time.time()), wid, gen))
+            else:
+                wakes.settle(conn, wid, expected_gen=gen, state=action, outcome=reason or action)
 
 
 def claim_text(old_cursor: int, new_cursor: int, stamp: Optional[str]) -> Optional[str]:
