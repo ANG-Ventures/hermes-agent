@@ -6595,13 +6595,15 @@ def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None
                 raise ValueError(f'no such attribute: {name}={value}')
             continue
         if name == 'host':
-            attrs.remove_attr(conn, task_id, name)
+            for old in attrs.read_attrs(conn, task_id, name):
+                if old.source == 'flag':
+                    attrs.remove_attr(conn, task_id, name, old.value)
         attrs.set_attr(conn, task_id, name, value, reason=reason, source='flag')
     title, body = conn.execute('SELECT title, body FROM tasks WHERE id=?', (task_id,)).fetchone()
     rows = attrs.read_attrs(conn, task_id)
     req = attrs.from_attrs(rows)
     view = '\n'.join([attrs.placement_lines(req), body or '', *(
-        f'{"kind" if a.name == "work_kind" else "repo"}: {a.value}' for a in rows
+        f"kind: {a.value.replace('_', '-')}" if a.name == 'work_kind' else f'repo: {a.value}' for a in rows
         if a.name in ('work_kind', 'repo'))])
     for guard in (kanban_requires_words, kanban_retired_repo, kanban_studio_browser_pin):
         if problem := guard.refusal(view):
@@ -7330,6 +7332,26 @@ def create_task(
                     'card_origin': card_origin,
                     'next_eligible_at': int(until) if until is not None else None,
                 })
+                # inherited_line reads prose only. Carry hard row-only declarations through
+                # children and continuations without copying a parent's placement pin.
+                if parents:
+                    from hermes_cli import kanban_db_attrs as attrs, record_switch
+                    if record_switch.mode('placement') == 'on':
+                        from hermes_cli import kanban_host_capabilities as caps, kanban_studio_capability
+                        only = None if continues else kanban_studio_capability.studio_only(
+                            caps.load_map(kanban_home() / 'fleet'))
+                        inherited = set(caps.declared_words(_inherited_line or ''))
+                        for parent in parents:
+                            for attr in attrs.read_attrs(conn, parent, 'requires'):
+                                if (attr.source == 'body' or attr.strength != 'hard'
+                                        or attr.value == caps.NONE_WORD or attr.value in inherited):
+                                    continue
+                                if only and attr.value in only:
+                                    if (attr.value, parent) not in _not_inherited:
+                                        _not_inherited.append((attr.value, parent))
+                                    continue
+                                attrs.set_attr(conn, task_id, 'requires', attr.value, source='inherited')
+                                inherited.add(attr.value)
                 if typed_attrs:
                     if _inherited_line and inherit_rows:
                         from hermes_cli import kanban_db_attrs as attrs
@@ -15095,13 +15117,19 @@ def block_task(
     recurrences = 0
     with _krec.journal_at_commit(conn), write_txn(conn):
         cur_row = conn.execute(
-            "SELECT status, block_kind, block_recurrences, claim_lock, current_run_id FROM tasks WHERE id = ?",
+            "SELECT status, block_kind, block_recurrences, claim_lock, current_run_id, body FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         if cur_row is None:
             return False
         if expected_run_id is not None and cur_row["current_run_id"] != expected_run_id:
             return False
+        if declared and _kwaits.mode() == 'on':
+            for name, target, due in _kwaits._text_specs(int(time.time()), reason, cur_row['body']):
+                if due is not None or name == 'unknown':
+                    raise BlockRefused('cannot combine --wait with an invalid or timed unblock_when line')
+                if (name, target) not in declared['waits']:
+                    declared['waits'].append((name, target))
         if (not declared and kind is None and cur_row["status"] in ('running', 'ready', 'review')
                 and not re.search(r"(?m)^unblock_when:\s*\S+:\S+", reason or "")):
             raise BlockRefused("block needs a kind or an explicit unblock_when predicate")
@@ -17600,11 +17628,15 @@ def unblock_task(
             if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND status='scheduled' AND next_eligible_at<=?",
                                 (task_id, scheduled_due)).fetchone():
                 return False
-            if _kwaits.mode() == 'on' and any(
-                w.kind != 'time' or w.due_at > scheduled_due
-                for w in _kwaits.open_waits(conn, task_id, scope='park')
-            ):
-                return False
+            if _kwaits.mode() == 'on':
+                park = _kwaits.open_waits(conn, task_id, scope='park')
+                # A deferred block's projected predicates are early exits, not extra gates.
+                timers = {w.opened_event_id for w in park if w.kind == 'time' and w.opened_event_id is not None}
+                for w in park:
+                    if w.source in ('event', 'backfill') and w.opened_event_id in timers:
+                        continue
+                    if w.kind != 'time' or w.due_at > scheduled_due:
+                        return False
         if expect_card_text is not None:
             row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None or tuple(row) != expect_card_text:

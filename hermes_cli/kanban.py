@@ -4171,6 +4171,15 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 retired = None
             elif not retired_ok:
                 return _err(f"kanban edit: {retired}", 2)
+        def edit_fields():
+            return kb.SqliteRecordStore(conn).edit_task(
+                args.task_id, title=title, body=body, typed_attrs=typed_attrs,
+                result=result, summary=summary, metadata=metadata,
+            )
+
+        # Reject invalid declarations before any independent edit commits.
+        if typed_attrs and not edit_fields():
+            return _err(f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)")
         if asap_arg is not None:
             try:
                 if not kb.SqliteRecordStore(conn).set_asap(args.task_id, asap_arg):
@@ -4256,11 +4265,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 if (_canon := slot_store_note(new_model, _stored.model_override if _stored else None)):
                     print(f"Model {_canon}")
         if do_result or do_fields:
-            ok = kb.SqliteRecordStore(conn).edit_task(
-                args.task_id, title=title, body=body, typed_attrs=typed_attrs,
-                result=result, summary=summary, metadata=metadata,
-            )
-            if not ok:
+            if not typed_attrs and not edit_fields():
                 return _err(f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)")
             if unknown and unknown_ok:
                 _krw.record_override(conn, args.task_id, body, unknown_ok, verb="edit",

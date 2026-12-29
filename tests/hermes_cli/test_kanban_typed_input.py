@@ -205,3 +205,57 @@ def test_event_gate_is_additive(board, cli):
     tid = kb.create_task(c, title="event", body="unblock_when: event:deploy")
     cli("schedule", tid, "--wait", PR)
     assert {(w.kind, w.target) for w in waits.open_waits(c, tid)} == {("event", "deploy"), ("pr_merged", "o/r#1")}
+
+def test_deferred_deadline(board):
+    _, c = board
+    tid = kb.create_task(c, title="deferred")
+    at = int(time.time()) + 3600
+    assert kb.block_task(c, tid, kind="deferred", until=at, reason="unblock_when: " + PR)
+    assert kb.wake_due_scheduled(c, now=at) == [tid]
+
+
+def test_block_additive(board, cli):
+    _, c = board
+    tid = kb.create_task(c, title="both")
+    cli("block", tid, "unblock_when: ruling:approval", "--wait", PR)
+    assert {w.kind for w in waits.open_waits(c, tid)} == {"ruling", "pr_merged"}
+
+
+def test_priority_rollback(board, cli):
+    _, c = board
+    tid = kb.create_task(c, title="priority")
+    before = snapshot(c)
+    cli("edit", tid, "--priority", "90", "--host", "studio", error="Studio")
+    assert snapshot(c) == before
+
+
+@pytest.mark.parametrize("kind", ["fix-round", "multi-repo"])
+def test_factory_kind(board, cli, monkeypatch, kind):
+    monkeypatch.setattr(kb, "factory_intake", lambda: "open")
+    monkeypatch.setattr(kb, "_factory_first_cfg", lambda: (True, {"o/r"}))
+    cli("create", "follow up", "--repo", "o/r", "--kind", kind)
+
+
+def test_restore_pin(board, cli):
+    _, c = board
+    tid = kb.create_task(c, title="pin", body="host: ci-a")
+    assert attrs.requirements(c, tid).host == "ci-a"
+    cli("edit", tid, "--host", "ci-b")
+    assert attrs.requirements(c, tid).host == "ci-b"
+    cli("attr", "rm", tid, "host", "ci-b")
+    assert attrs.requirements(c, tid).host == "ci-a"
+
+
+def test_reason_redaction(board, monkeypatch):
+    _, c = board
+    monkeypatch.setattr(kanban_tools, "_redact", lambda x: x.replace("sensitive", "masked"))
+    data = json.loads(kanban_tools._handle_create(dict(title="redaction", assignee="coder", board="default",
+                                                       requires=["docker=sensitive"], unhomed=True)))
+    assert not data.get("error"), data
+    assert c.execute("SELECT reason FROM task_attrs WHERE name='requires'").fetchone()[0] == "masked"
+
+def test_parent_rows(board):
+    _, c = board
+    parent = kb.create_task(c, title="parent", typed_attrs=kb.card_flags({"requires": "docker"}))
+    child = kb.create_task(c, title="child", parents=[parent])
+    assert "docker" in [a.value for a in attrs.read_attrs(c, child, "requires")]
