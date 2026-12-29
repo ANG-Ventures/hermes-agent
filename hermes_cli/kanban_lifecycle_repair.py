@@ -60,10 +60,10 @@ def repair(conn: sqlite3.Connection, *, apply: bool = False) -> dict:
                     conn.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,?,?,?)",
                                  (tid, "needs_operator", json.dumps(change), now))
                 elif cls == "D" and "event" in change:
-                    conn.execute("UPDATE tasks SET body=COALESCE(body,'') || ? WHERE id=?",
-                                 ("\nunblock_when: event:" + change["event"], tid))
                     from hermes_cli.kanban_db_attrs import sync_body
-                    sync_body(conn, tid, conn.execute("SELECT body FROM tasks WHERE id=?", (tid,)).fetchone()[0])
+                    body, = conn.execute("UPDATE tasks SET body=COALESCE(body,'') || ? WHERE id=? RETURNING body",
+                                         ("\nunblock_when: event:" + change["event"], tid)).fetchone()
+                    sync_body(conn, tid, body)
                 else:
                     from hermes_cli import kanban_db as kb
                     # Classification must not change the phase an unblock resumes.
