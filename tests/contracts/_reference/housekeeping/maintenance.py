@@ -359,7 +359,7 @@ class InMemoryMaintenance:
                 if not (exclude_active_write_guards and lease_guarded(self._backend, scope, record.session_id))
                 and sessions._ledger_idle(staged.authority, str(record.session_id))
             )
-            sessions._retire_staged(staged.scope, staged.authority, doomed, media_root)
+            sessions._retire_staged(staged.scope, staged.authority, doomed, media_root, swept=True)
             messages = staged.scope.get("messages", {})
             for sid in doomed:
                 messages.get("transcripts", {}).pop(sid, None)
@@ -380,7 +380,7 @@ class InMemoryMaintenance:
                 and not (sid in transcripts and transcripts[sid].rows)
                 and sessions._ledger_idle(staged.authority, sid)
             ]
-            sessions._retire_staged(staged.scope, staged.authority, ghosts, media_root)
+            sessions._retire_staged(staged.scope, staged.authority, ghosts, media_root, swept=True)
         return tuple(SessionId(sid) for sid in ghosts)
 
     def prune_stale_open_empty_sessions(self, *, media_root: str) -> tuple[SessionId, ...]:
@@ -405,7 +405,7 @@ class InMemoryMaintenance:
                 if chosen.issuperset(whole := sessions._local_conversation_ids(self._scope, sid))
                 and all(sessions._ledger_idle(staged.authority, x) for x in whole)
             ]
-            sessions._retire_staged(staged.scope, staged.authority, doomed, media_root)
+            sessions._retire_staged(staged.scope, staged.authority, doomed, media_root, swept=True)
             for row in staged.scope.get("sessions", {}).values():
                 if row["parent_session_id"] in doomed:
                     row["parent_session_id"] = None

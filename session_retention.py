@@ -71,12 +71,13 @@ def _forget_in_context_engine(ids: list[str]) -> None:
 
 
 def _forget_in_response_store(store_home: str, ids: list[str]) -> None:
-    """A chat the user deleted also takes the API server's stored answers to its ``Idempotency-Key`` requests."""
+    """A chat the user deleted also takes its responses out of the API server's store. A store this misses refuses
+    them itself, and drops them at its next read or write."""
     try:
-        from gateway.platforms.api_server_response_store import forget_session_replays
-        forget_session_replays(Path(store_home), ids)
+        from gateway.platforms.api_server_response_store import forget_deleted_sessions
+        forget_deleted_sessions(Path(store_home))
     except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
-        logger.warning("response_store.db still holds replayable answers of %d deleted session(s): %s", len(ids), exc)
+        logger.warning("response_store.db still holds the text of %d deleted session(s): %s", len(ids), exc)
 
 
 def remove_session_files(sessions_dir: Optional[Path], session_ids: Sequence[str]) -> None:

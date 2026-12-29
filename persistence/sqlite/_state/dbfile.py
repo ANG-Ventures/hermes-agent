@@ -729,15 +729,21 @@ def _connect_tracked_db(path, tracking_path=None, **kwargs):
     refused (an ``open()``/``close()`` would cancel every POSIX lock, even a running VACUUM's
     EXCLUSIVE).  The ONLY tolerated fallback is the helper being absent (scaffold/embed installs
     without hermes_cli); a real connection failure must propagate — a silent untracked retry
-    would disable the guard for that connection."""
+    would disable the guard for that connection.
+
+    Every connection has ``secure_delete`` ON: SQLite otherwise leaves a deleted chat's text in the pages it
+    frees. FAST does not zero those pages; ON writes about a quarter more bytes per append."""
     try:
         from hermes_cli.sqlite_safe_read import connect_tracked
     except ImportError:
         logger.debug("hermes_cli.sqlite_safe_read unavailable; opening %s untracked "
                      "(byte-probe guard inactive in this install)", path)
-        return sqlite3.connect(str(path), **kwargs)
-    # Open through THIS module's sqlite3.connect so tests patching this module's sqlite3.connect keep control.
-    return connect_tracked(path, tracking_path=tracking_path, connect_fn=sqlite3.connect, **kwargs)
+        conn = sqlite3.connect(str(path), **kwargs)
+    else:
+        # Open through THIS module's sqlite3.connect so tests patching this module's sqlite3.connect keep control.
+        conn = connect_tracked(path, tracking_path=tracking_path, connect_fn=sqlite3.connect, **kwargs)
+    conn.execute("PRAGMA secure_delete=ON")  # sets a flag on the connection; reads no page, so a damaged file is fine
+    return conn
 
 
 def _preopen_header(path: Path, probe_bytes: int, force: bool) -> Optional[bytes]:

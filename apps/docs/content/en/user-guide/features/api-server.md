@@ -132,13 +132,16 @@ Seven days after the delete the gateway's maintenance removes them (it runs at s
 hourly, also with `sessions.auto_prune` off); until then the key behaves as below.
 
 - **Chat Completions:** an exact retry is refused with 409 `session_deleted` (a streaming
-  retry gets the same code in its error event): nothing runs again and the session is
+  retry gets it as `error.code` in its last chunk): nothing runs again and the session is
   not recreated. The key sent to any other session is refused as
   a conflict. Once the tombstones are removed, the key can name new work on a valid new target.
-- **Responses:** the delete also drops the session's replay records from the response
-  store, so an exact retry is refused with 409 `session_deleted` in the same way. Stored
-  responses stay: `GET /v1/responses/{id}` and `previous_response_id` chaining still work
-  until `DELETE /v1/responses/{id}` or eviction removes them. The response
+- **Responses:** the delete also removes the session's stored responses and replay records
+  from the response store. An exact retry is refused with 409 `session_deleted` in the same
+  way (a streaming retry gets it as `error.code` in `response.failed`),
+  `GET /v1/responses/{id}` answers 404, and a request whose `previous_response_id` names a
+  deleted response is refused with 409 `session_deleted`, on `/v1/runs` too. A `conversation`
+  name that led to the deleted session starts a new conversation. A session that retention
+  pruned keeps its stored responses, and chaining from them still works. The response
   store also has to keep the key's identity: settled identities are retained in a bounded
   number, and `DELETE /v1/responses/{id}` removes one at once. A key whose identity is
   gone answers 409 `admission_conflict`, even on a live session. Once its identity is

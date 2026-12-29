@@ -101,11 +101,40 @@ def retire_terminal_receipts(conn, session_ids, *, media_root):
         conn.execute('DELETE FROM session_admissions WHERE target_session_id=?', (sid,))
 
 
+def _drop_answers_admitted_elsewhere(conn, session_ids):
+    """A turn is admitted on the root of a compressed chat and answered on its continuation. When only the
+    continuation goes, the root's admission stays (its digest refuses an exact retry), without what was said:
+    the stored result keeps the session id, flags and usage, and the payload loses its input."""
+    from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX
+    ids = json.dumps(list(session_ids))
+    rows = conn.execute(
+        """WITH RECURSIVE above(id) AS (
+               SELECT parent_session_id FROM sessions WHERE id IN (SELECT value FROM json_each(?1))
+               UNION SELECT s.parent_session_id FROM sessions s JOIN above ON s.id=above.id)
+           SELECT a.admission_id, a.payload_json, m.key, m.value FROM above
+           JOIN session_admissions a ON a.target_session_id=above.id AND a.status='terminal'
+           JOIN state_meta m ON m.key=?2 || a.admission_id
+           WHERE above.id NOT IN (SELECT value FROM json_each(?1))
+             AND CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.result.session_id') END
+                 IN (SELECT value FROM json_each(?1))""",
+        (ids, RESULT_PREFIX)).fetchall()
+    for admission_id, raw_payload, key, raw in rows:
+        saved, payload = json.loads(raw), json.loads(raw_payload)
+        kept = {k: v for k, v in saved['result'].items()
+                if k == 'session_id' or v is None or isinstance(v, (bool, int, float))}
+        conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_json(
+            {'result': {**kept, 'final_response': '', 'messages': []}, 'usage': saved.get('usage') or {}}), key))
+        payload['text'] = ''
+        if isinstance(payload.get('api_turn_v1'), dict):
+            payload['api_turn_v1']['history'] = None
+        conn.execute('UPDATE session_admissions SET payload_json=? WHERE admission_id=?', (_json(payload), admission_id))
+
+
 _LIVE_LEDGER_SQL = """SELECT 1 FROM session_admissions WHERE target_session_id=? AND status IN ('queued','started','unknown')
     UNION ALL SELECT 1 FROM worker_executions WHERE session_id=? AND status IN ('registered','running','unknown') LIMIT 1"""
 
 
-def retire_sessions(conn, session_ids, *, expiring=(), media_root, files=False):
+def retire_sessions(conn, session_ids, *, expiring=(), swept=False, media_root, files=False):
     """The complete deletion fence for ids that are being deleted in this transaction.
 
     Terminal receipts alone are not enough: without the ``RETIRED_PREFIX`` marker an exact
@@ -113,15 +142,17 @@ def retire_sessions(conn, session_ids, *, expiring=(), media_root, files=False):
     accounting/constructor backfill recreates the deleted row, and the same request is then
     admitted a second time against it. Every delete path (canonical mutate, legacy
     ``delete_session*``, prunes and sweeps) must publish the whole fence, so it lives here once.
-    The marker of an id in *expiring* (a housekeeping sweep's) ages out at the retry horizon. *files*: the store
+    The marker of an id in *expiring* (a housekeeping sweep's) ages out at the retry horizon. Without *swept* the
+    marker of every other id says ``deleted``: the user's own delete (``deleted_sessions``). *files*: the store
     has session files (``FILE_STORES``), so each id gives up its own first."""
     from persistence.sqlite.conversation._store.media import retire_spillover
     if files:
         _give_up_files(conn, session_ids)
     retire_spillover(conn, session_ids)  # before the caller's DELETEs take the pointers away
     retire_terminal_receipts(conn, session_ids, media_root=media_root)
+    _drop_answers_admitted_elsewhere(conn, session_ids)
     retire_mutation_receipts(conn, session_ids)
-    retire_routes(conn, session_ids, expiring=expiring)
+    retire_routes(conn, session_ids, expiring=expiring, swept=swept)
     from persistence.sqlite.conversation._store.local import retire_local_receipts
     retire_local_receipts(conn, session_ids)
 
@@ -257,7 +288,8 @@ def retire_prunable(conn, session_ids, *, media_root, filter_quiet=None, files=F
                 break
             quiet = whole_ok
     derived |= _derived_api_sessions(conn, quiet)
-    retire_sessions(conn, quiet, expiring=[sid for sid in quiet if sid not in derived], media_root=media_root)  # none is in a file
+    retire_sessions(conn, quiet, expiring=[sid for sid in quiet if sid not in derived], swept=True,
+                    media_root=media_root)  # none is in a file
     return quiet
 
 
@@ -293,10 +325,11 @@ def _mark_retired(conn, key, *, expires, **fields):
                      "ELSE json_remove(excluded.value, '$.own') END", (key, json.dumps(value)))
 
 
-def retire_routes(conn, session_ids, *, expiring=()):
+def retire_routes(conn, session_ids, *, expiring=(), swept=False):
     expiring = set(expiring)
     for sid in session_ids:
-        _mark_retired(conn, RETIRED_PREFIX + sid, expires=sid in expiring, own=True)
+        _mark_retired(conn, RETIRED_PREFIX + sid, expires=sid in expiring, own=True,
+                      **({} if swept or sid in expiring else {'deleted': True}))
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.api.settings.v1.' + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', (QUEUE_HOLD_PREFIX + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', ('codex.persistent_turn.v1.' + sid,))

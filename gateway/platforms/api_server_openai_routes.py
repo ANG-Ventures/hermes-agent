@@ -127,16 +127,16 @@ def _matching_replay(store, key, binding):
     return True, store.get(key)
 
 
-def _store_nonstream_response(store, snapshot, replay_record, conversation, terminal_replay):
-    """Non-streaming /v1/responses persistence as one store unit: body, conversation pointer, replay record."""
+def _store_nonstream_response(store, snapshot, replay_record, conversation, terminal_replay, sessions):
+    """Non-streaming /v1/responses persistence as one store unit: body, conversation pointer, replay record.
+    *sessions*: the one the turn was admitted on and the one it answered on."""
     if snapshot is not None:
         response_id, data = snapshot
         advance = conversation and (not terminal_replay or store.get_conversation(conversation) in (None, response_id))
-        store.put(response_id, data)
-        if advance:
+        if store.put(response_id, data, sessions=sessions) and advance:
             store.set_conversation(conversation, response_id)
     if replay_record is not None:
-        store.put(*replay_record)
+        store.put(*replay_record, sessions=sessions)
 
 
 def _response_status(result):
@@ -147,6 +147,12 @@ def _response_status(result):
     if result.get('completed') is False:
         return 'incomplete'
     return 'completed'
+
+
+def _refusal_code(error) -> dict[str, str]:
+    """``{"code": reason}`` of a refused turn (``session_deleted``), as its JSON refusal carries; else ``{}``."""
+    from persistence import AuthorityRefusal
+    return {"code": error.reason} if isinstance(error, AuthorityRefusal) else {}
 
 
 def _hermes_extras(completed, is_partial, is_failed, err_msg, finish_reason: str, *,
@@ -410,14 +416,7 @@ class _ResponsesStream:
 
     async def persist_snapshot(self, response_env: dict[str, Any], *, history=None, session_id=None):
         if self.store:
-            await self.response_store.off_loop(self._persist_unanswered, response_env, history, session_id)
-
-    def _persist_unanswered(self, response_env, history, session_id):
-        """``_persist_snapshot`` of a stream that has no settled result. An exact retry in that state (its
-        session was deleted, its client left) keeps the finished response already stored under its id."""
-        stored = self.response_store.get(self.response_id) if self.terminal_replay else None
-        if stored is None or stored['response'].get('status') == 'in_progress':
-            self._persist_snapshot(response_env, history, session_id)
+            await self.response_store.off_loop(self._persist_snapshot, response_env, history, session_id)
 
     def _persist_snapshot(self, response_env, history, session_id):
         """One store unit (worker thread, store lock held): the settled check, the body and the
@@ -429,12 +428,12 @@ class _ResponsesStream:
             return
         advance_conversation = self.conversation and (not self.terminal_replay
             or self.response_store.get_conversation(self.conversation) in (None, self.response_id))
-        self.response_store.put(self.response_id, {
+        kept = self.response_store.put(self.response_id, {
             "response": response_env,
             "conversation_history": self._history_with_user() if history is None else history,
             "instructions": self.instructions,
-            "session_id": session_id or self.session_id})
-        if advance_conversation:
+            "session_id": session_id or self.session_id}, sessions=(self.session_id,))
+        if advance_conversation and kept:
             self.response_store.set_conversation(self.conversation, self.response_id)
         if response_env.get('status') != 'in_progress':
             # Set by the worker, under the store lock: a cancel of the awaiting handler cannot lose it.
@@ -662,6 +661,8 @@ class _ResponsesStream:
             logger.error("Error running agent for streaming responses: %s", e, exc_info=True)
             if isinstance(e, AuthorityRefusal):
                 self.error_code = e.reason
+                if e.reason == 'session_deleted':
+                    self.store = False  # the retry's own input must not come back under the deleted response's id
             self.agent_error = self._api._redact_api_error_text(e)
 
     async def close_message_item(self) -> None:
@@ -743,7 +744,7 @@ class _ResponsesStream:
         if not self.durable_key:
             return None
         if record is not None:
-            self.response_store.put(self.durable_key[0], record)
+            self.response_store.put(self.durable_key[0], record, sessions=(self.session_id, session_id))
         return self.response_store.get(self.durable_key[0])
 
     async def emit_crash(self, exc: BaseException) -> None:
@@ -1295,7 +1296,8 @@ class OpenAICompatRoutesMixin:
                 if err_msg and not presentation_muted:
                     finish_chunk["error"] = {
                         "message": err_msg,
-                        "type": type(agent_error).__name__ if agent_error else "agent_error"}
+                        "type": type(agent_error).__name__ if agent_error else "agent_error",
+                        **_refusal_code(agent_error)}
                 finish_chunk["hermes"] = _hermes_extras(
                     completed, is_partial, is_failed, "" if presentation_muted else err_msg, finish_reason,
                     budget_exhausted=budget_exhausted)
@@ -1567,7 +1569,8 @@ class OpenAICompatRoutesMixin:
         if snapshot is not None or replay_record is not None:
             # Awaited before answering, so the returned id (and its replay record) read back at once.
             await response_store.off_loop(_store_nonstream_response, response_store, snapshot, replay_record,
-                                          conversation, bool(context.get('terminal_replay')))
+                                          conversation, bool(context.get('terminal_replay')),
+                                          (session_id, _effective_session_id))
         return web.json_response(response_data, headers=response_headers)
 
     async def _handle_get_response(self, request: web.Request) -> web.Response:
