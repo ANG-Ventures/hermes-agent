@@ -71,6 +71,7 @@ import unicodedata
 from hermes_cli.kanban_review_schema import REQUIRED_REVIEW_LENSES as _REVIEW_LENSES
 from hermes_cli.kanban_review_schema import HEAD_SHA_PATTERN as _HEAD_SHA_PATTERN
 from hermes_cli.kanban_review_schema import validate_v2_fields as _validate_review_v2
+from hermes_cli import kanban_archive_read as _kar
 from hermes_cli import kanban_review_schema as _review_schema
 from hermes_cli import kanban_attachment_files as _files
 from hermes_cli import kanban_delegations_board as _kdb
@@ -7544,7 +7545,7 @@ def _inherit_notify_subs(
 
 def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
     row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    return Task.from_row(row) if row else None
+    return _kar.whole_text(conn, Task.from_row(row)) if row else None
 
 # ``VALID_SORT_ORDERS`` is re-exported from ``kanban_constants``.
 
@@ -24063,7 +24064,6 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str,
     _ctx_sendbacks(lines, conn, task_id, now, current, marks)
     _ctx_parent_results(lines, conn, task_id, now)
     _ctx_role_history(lines, conn, task, now)
-    from hermes_cli import kanban_archive_read as _kar
     _ctx_comments(lines, _kar.comments_with_archive(conn, task_id), now)
     text = "\n".join(lines).rstrip() + "\n"
     if spans is not None:  # char spans of the header+body and the current send-back
