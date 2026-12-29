@@ -582,7 +582,8 @@ def test_a_title_that_is_not_utf8_costs_its_row_and_is_named_and_read_again(host
     assert one["row_failures"] == {row.replace(": event ", "|"): 1}                 # counted
     with kbc.connect_closing() as conn:
         conn.execute("UPDATE tasks SET title = 'readable again' WHERE id = ?", (bad,))
-    two = ow.home_scan({name: one[name] for name in ow._SCAN_STATE}, time.time())
+    # repaired after the first scan's 10-minute look back (Prism 5f20c0f6c4dc): the row is owed, not looked for again
+    two = ow.home_scan({name: one[name] for name in ow._SCAN_STATE}, time.time() + 601)
     assert _held_cards(two) == {good, bad} and two["left_out"] == {} and two["row_failures"] == {}
 
 
@@ -712,3 +713,259 @@ def test_a_held_owner_wake_is_kept_through_a_long_silence_and_the_page_says_what
     if silence.startswith("the home"):
         assert [page[6] for page in pages] == [held]
         assert "Held here until then: 1 owner wake event(s)" in khl._message(*pages[0])
+
+
+# -- what the cursor's position depends on is saved with it, and read by the scan here and the scan on the home --------
+
+def _owner_tick(runner, now: float, state) -> list:
+    """One owner-wake tick of the gateway on this computer with ``state``: the turns it woke."""
+    import asyncio
+    from gateway import kanban_owner_wake as ow
+    from gateway.config import Platform
+    chat = _rig._Chat()
+    runner.adapters, runner._running = {Platform.DISCORD: chat}, True
+    asyncio.run(ow.tick(runner, now=now, state=state))
+    return chat.woken
+
+
+@_TICKS
+def test_a_wake_held_while_the_board_was_away_is_still_owed_when_the_board_is_back(hosts, monkeypatch, tmp_path):
+    """Prism 688da66b8fb2. The age limit was off only in a tick that found the board away: the first tick after
+    the board came back dropped every wake held longer than an hour, with its cursor already past it."""
+    from gateway import kanban_owner_wake as ow
+    _board_on_b_stale_copy_on_a(hosts)
+    hosts("a")
+    runner, owner = _gateway_with_an_owner_session(monkeypatch, tmp_path)
+    state = ow.WakeState(tmp_path / "wake.json")
+    hosts("b")
+    task = _blocked_for_input(owner)
+    hosts("a")
+    began = time.time()
+    assert len(_owner_tick(runner, began, state)) == 1
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        kb.unblock_task(conn, task)
+        kb.claim_task(conn, task)
+        assert kb.block_task(conn, task, reason="SECOND question", kind="needs_input")
+    hosts("a")
+    assert _owner_tick(runner, began + 60, state) == []         # held by the window
+    with monkeypatch.context() as line:
+        _home_goes_quiet(line, lambda reader, _kw: reader == "notify-owner-scan")
+        assert _owner_tick(runner, began + 120, state) == []    # the home is silent from here on
+    hosts("b")                                                  # the board is this gateway's computer's again,
+    state = ow.WakeState(tmp_path / "wake.json")                # and the gateway was restarted
+    woken = _owner_tick(runner, began + 65 * 60, state)
+    assert len(woken) == 1 and "SECOND question" in woken[0]
+
+
+@_TICKS
+@pytest.mark.parametrize("board", ["still on its home", "back on this computer"])
+def test_a_row_the_home_went_past_is_read_again_after_a_restart_wherever_the_board_is(hosts, monkeypatch, tmp_path, board):
+    """Prism 58bdbbdfb860, 383f451b32fd, 252f4eef730f. The cursor was saved past a row the home could not read, the
+    note that the row is owed was not, and only the scan on the home read such a row again: a restart, or the board
+    coming back, lost its owner's wake for good."""
+    from gateway import kanban_boomerang_wake as bw
+    from gateway import kanban_owner_wake as ow
+    monkeypatch.setattr(bw, "enabled", lambda: False)   # back here the wake would be a boomerang child's, not a turn
+    _board_on_b_stale_copy_on_a(hosts)
+    hosts("a")
+    runner, owner = _gateway_with_an_owner_session(monkeypatch, tmp_path)
+    hosts("b")
+    bad, good = _blocked_for_input(owner, title="bad"), _blocked_for_input(owner, title="good")
+    with kbc.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET title = CAST(X'FF41' AS TEXT) WHERE id = ?", (bad,))
+    hosts("a")
+    began = time.time()
+    woken = _owner_tick(runner, began, ow.WakeState(tmp_path / "wake.json"))
+    assert len(woken) == 1 and good in woken[0] and bad not in woken[0]
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET title = 'readable again' WHERE id = ?", (bad,))
+    if board.startswith("still"):
+        hosts("a")
+    woken = _owner_tick(runner, began + 60, ow.WakeState(tmp_path / "wake.json"))       # a restarted gateway
+    assert len(woken) == 1 and bad in woken[0]
+    assert "owed" not in json.loads((tmp_path / "wake.json").read_text())
+
+
+@_TICKS
+def test_a_board_whose_file_is_gone_when_first_seen_is_named_and_keeps_what_it_got_through_a_restart(
+        hosts, monkeypatch, tmp_path):
+    """Prism 814c27c9bf25 and d7e00000a699. A listed board with no database file was passed over without a word,
+    and the time a board was first seen and not read was kept in memory only: a repair of over 10 minutes, or a
+    restart during any repair, lost the wakes of that time."""
+    from gateway import kanban_owner_wake as ow
+    _board_on_b_stale_copy_on_a(hosts)
+    hosts("a")
+    runner, owner = _gateway_with_an_owner_session(monkeypatch, tmp_path)
+    hosts("b")
+    kb.create_board("fresh", name="fresh")
+    card = _blocked_for_input(owner, "fresh")
+    with kbc.connect_closing(board="fresh") as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    db = kb.kanban_db_path("fresh")
+    db.rename(db.with_name("moved-away"))
+    hosts("a")
+    began = time.time()
+    assert _owner_tick(runner, began, ow.WakeState(tmp_path / "wake.json")) == []
+    assert "fresh" in runner._kanban_home_link.scans                        # the gateway is told, and pages it
+    db.with_name("moved-away").rename(db)
+    woken = _owner_tick(runner, began + 12 * 60, ow.WakeState(tmp_path / "wake.json"))  # a restarted gateway
+    assert len(woken) == 1 and card in woken[0]
+
+
+def test_a_first_scan_that_set_one_of_its_two_marks_looks_back_from_when_it_saw_the_board(hosts, monkeypatch):
+    """Prism 18a91d6e6cc4. The first cursor was set, then the read for the comment floor failed: the board counted
+    as read, and the floor was set at the end of the board by the scan that could read it."""
+    from gateway import kanban_owner_wake as ow
+    _board_on_b_stale_copy_on_a(hosts)
+    hosts("b")
+    card = _blocked_for_input("s1")
+    began = time.time()
+    with monkeypatch.context() as broken:
+        broken.setattr(kb, "max_event_id", lambda conn: (_ for _ in ()).throw(OSError("cannot read")))
+        one = ow.home_scan(_scan_state(), began)
+    assert one["unread"] == {"default": began} and "default" in one["left_out"]
+    two = ow.home_scan({name: one[name] for name in ow._SCAN_STATE}, began + 12 * 60)
+    assert two["comment_floor"]["default"] == one["cursors"]["default"] and two["unread"] == {}
+    assert card in _held_cards(two)
+
+
+def test_what_the_classifier_reads_beside_a_row_costs_that_row_only(hosts, monkeypatch):
+    """Prism 102a112defda. Only the event row was checked when it was read; a value the classifier added that
+    cannot be sent took the whole board's scan back, at every tick."""
+    from gateway import kanban_owner_wake as ow
+    _board_on_b_stale_copy_on_a(hosts)
+    hosts("b")
+    bad, good = _blocked_for_input("s1", title="bad"), _blocked_for_input("s1", title="good")
+    real = ow._classify_row
+
+    def classify(kb_, conn, r, *rest):
+        item = real(kb_, conn, r, *rest)
+        if item is not None and r["task_id"] == bad:
+            item["children"] = [{"id": "t_x", "status": b"\xff"}]
+        return item
+    with monkeypatch.context() as broken:
+        broken.setattr(ow, "_classify_row", classify)
+        one = json.loads(json.dumps(ow.home_scan(_scan_state(), time.time())))
+    row, = one["left_out"]
+    assert _held_cards(one) == {good} and row.startswith("default: event ")
+    two = ow.home_scan({name: one[name] for name in ow._SCAN_STATE}, time.time())
+    assert _held_cards(two) == {good, bad} and two["left_out"] == {}
+
+
+def test_no_held_card_is_read_on_a_board_that_cannot_be_read_and_the_reads_stop_in_time(hosts, monkeypatch):
+    """Prism f3a57f088acd. After the scan each held card was read again, also on a board the scan had just found
+    locked: every such read waited for the board, the answer came after the asker stopped waiting, and the healthy
+    boards' part was lost with it."""
+    from gateway import kanban_owner_wake as ow
+    _board_on_b_stale_copy_on_a(hosts)
+    hosts("b")
+    kb.create_board("locked", name="locked")
+    for n in range(3):
+        _blocked_for_input("s1", "locked", title=f"c{n}")
+    for n in range(3):
+        _blocked_for_input("s1", title=f"d{n}")
+    state = ow.home_scan(_scan_state(), time.time())
+    assert len(state["cards"]) == 6
+    reads, real_read, real_open = [], ow.read_card, kb.connect_readonly
+
+    def read(kb_, board, task):
+        reads.append(board)
+        time.sleep(0.3)  # health: allow HX013 -- the slow read is the behaviour under test
+        return real_read(kb_, board, task)
+    monkeypatch.setattr(ow, "read_card", read)
+    monkeypatch.setattr(kb, "connect_readonly", lambda db_path=None, **kw: (_ for _ in ()).throw(
+        OSError("cannot open")) if "locked" in str(db_path) else real_open(db_path=db_path, **kw))
+    held = {name: state[name] for name in ow._SCAN_STATE}
+    two = ow.home_scan(held, time.time())
+    assert "locked" in two["left_out"] and reads == ["default"] * 3
+    assert all(card["board"] == "default" for card in map(two["pending"].get, two["cards"]))
+    del reads[:]
+    three = ow.home_scan(held, time.time(), within=0.2)
+    late = [key for key in three["left_out"] if key.startswith("default: card ")]
+    assert len(reads) < 3 and len(three["cards"]) == len(reads) and len(late) == 3 - len(reads)
+
+
+def test_a_subscription_with_text_that_is_not_utf8_is_listed_with_the_rest_of_its_board(hosts):
+    """Prism b3cd5b851aa2 said one such subscription leaves its board out of the notifier's answer. It does not: a
+    board connection reads text that is not UTF-8 with the bad bytes replaced (``kanban_db._lossy_text``)."""
+    from gateway import kanban_watchers_notifier as kwn
+    _board_on_b_stale_copy_on_a(hosts)
+    bad, healthy = _review_handoff_on_b(hosts, "bad row"), _review_handoff_on_b(hosts, "healthy")
+    with kbc.connect_closing() as conn:
+        conn.execute("UPDATE kanban_notify_subs SET user_id = CAST(X'FF' AS TEXT) WHERE task_id = ?", (bad,))
+    listed = json.loads(json.dumps(kwn.home_pending(["default"], True)))
+    assert [item["sub"]["task_id"] for item in listed["items"]] == [bad, healthy] and listed["left_out"] == {}
+
+
+@_TICKS
+def test_a_last_try_batch_its_home_cannot_claim_waits_for_the_other_last_try_batches(hosts, monkeypatch):
+    """Prism a800353b72d6 and 3c0d9747087f. The tick for one last-try batch always took the first: while that
+    one's card could not be read, no other last-try batch had its tick and no new batch was claimed, on any board.
+    Now the others have their tick, and then a tick for all."""
+    from gateway import kanban_watchers_notifier as kwn
+    _board_on_b_stale_copy_on_a(hosts)
+    stuck = _review_handoff_on_b(hosts, "its card cannot be read")
+    healthy = _handoff_on_board("other")
+    for board, task in (("default", stuck), ("other", healthy)):
+        with kbc.connect_closing(board=board) as conn:
+            last = conn.execute("SELECT MAX(id) FROM task_events WHERE task_id = ?", (task,)).fetchone()[0]
+            dead = f"0:{last}:{int(time.time())}:1:{kwn.MAX_CLAIMS - 1}:{kwn._claim_host()}|999999999:1"
+            with kb.write_txn(conn):
+                conn.execute("UPDATE kanban_notify_subs SET last_event_id = ?, open_claim = ? WHERE task_id = ?",
+                             (last, dead, task))
+    with kbc.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET block_recurrences = 'bad' WHERE id = ?", (stuck,))
+    hosts("a")
+    chat = _one_gateway_tick(monkeypatch)
+    for _ in range(2):
+        chat = _one_gateway_tick(monkeypatch, chat.runner, chat)
+    assert [text for _chat, text in chat.sent if healthy in text]
+    hosts("b")
+    fresh = _review_handoff_on_b(hosts, "a new batch")
+    hosts("a")
+    chat = _one_gateway_tick(monkeypatch, chat.runner, chat)
+    assert [text for _chat, text in chat.sent if fresh in text]
+
+
+# -- the state file, across an update and a rollback -------------------------------------------------------------------
+
+_BEFORE = {"cursors": {"default": 7}, "comment_floor": {"default": 7}, "last_wake": {}, "red_seen": {},
+           "comment_wake": {}, "moves_woken": {},
+           "pending": {"default|t_1": {"board": "default", "task_id": "t_1", "home_sid": "s", "title": "t", "items": [
+               {"event_id": 7, "kind": "blocked", "trigger": "needs_input", "queued_at": 1.0}]}}}
+
+
+def test_a_state_file_from_before_loads_and_stays_one_a_gateway_from_before_reads(tmp_path):
+    """An update, then a rollback, with no board ever away: the file keeps exactly the keys it had."""
+    from gateway import kanban_owner_wake as ow
+    path = tmp_path / "wake.json"
+    path.write_text(json.dumps(_BEFORE))
+    state = ow.WakeState(path)
+    assert (state.cursors, state.comment_floor, state.pending) == (
+        _BEFORE["cursors"], _BEFORE["comment_floor"], _BEFORE["pending"])
+    assert state.row_failures == {} and state.unread == {}
+    state.cursors["default"] = 8
+    state.row_failures["default|9"] = 2         # failed in front of the cursor: this process's count, as before
+    state.write_owner_wake_state(2.0)
+    after = json.loads(path.read_text())
+    assert set(after) == set(_BEFORE) and after["cursors"] == {"default": 8}
+
+
+def test_what_is_owed_behind_a_cursor_is_saved_with_it_and_a_gateway_from_before_reads_the_rest(tmp_path):
+    """A board that was away leaves two more keys; every key a gateway from before reads is as it writes it."""
+    from gateway import kanban_owner_wake as ow
+    path = tmp_path / "wake.json"
+    path.write_text(json.dumps(_BEFORE))
+    state = ow.WakeState(path)
+    state.row_failures.update({"default|5": 3, "default|9": 1})
+    state.unread["fresh"] = 4.0
+    state.pending["default|t_1"]["items"][0]["held_away"] = True
+    state.write_owner_wake_state(2.0)
+    doc = json.loads(path.read_text())
+    assert doc["owed"] == {"default|5": 3} and doc["unread"] == {"fresh": 4.0}
+    assert {key: doc[key] for key in _BEFORE if key != "pending"} == {k: v for k, v in _BEFORE.items() if k != "pending"}
+    again = ow.WakeState(path)
+    assert again.row_failures == {"default|5": 3} and again.unread == {"fresh": 4.0}
+    assert ow._Board.keeps(again.pending["default|t_1"]["items"][0], 1.0 + 10 * ow.PENDING_MAX_AGE_SECONDS)

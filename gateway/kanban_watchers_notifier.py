@@ -982,6 +982,12 @@ class _Collector:
         # This tick claims one batch only: one that already ended all but the last gateway it may have (_claim_how).
         self.alone, self.alone_taken = getattr(runner, "_kanban_last_claim_due", False), False
         runner._kanban_last_claim_due = False
+        # The batches that had such a tick since the last tick for all: one still here (its card cannot be read)
+        # asks for no further tick of its own before the others had theirs and the new batches their tick.
+        self.alone_had = getattr(runner, "_kanban_last_claims_had", None) or set()
+        if not self.alone:
+            self.alone_had.clear()
+        runner._kanban_last_claims_had = self.alone_had
         # kanban.notify_suppress (t_4c7da648), re-read per tick, per OWNING profile: a multiplexing gateway serves
         # several profiles from this one loop and each subscription's owner sets its own policy (Prism P1
         # dc5a880e1f16).
@@ -1290,10 +1296,13 @@ class _Collector:
                                "board, the next tick tries again: %s", sub["task_id"], slug, exc)
             return None
         if tries >= MAX_CLAIMS:
+            if raw in self.alone_had:
+                return None
             if not self.alone or self.deliveries or self.alone_taken:
                 self.runner._kanban_last_claim_due = True   # the next tick is for one of these
                 return None
             self.alone_taken = True
+            self.alone_had.add(raw)
         elif self.alone:
             return None
         logger.info("kanban notifier: events %d-%d of %s were claimed by %s and not settled; delivering them again "
