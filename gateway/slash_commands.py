@@ -856,7 +856,6 @@ class GatewaySlashCommandsMixin(
         session_key = session_entry.session_key
         # A turn the app started while the chat was elsewhere still runs on its own key (/resume).
         run_key = chat_running_key(self, session_key, session_entry)
-        # Its sender can have ended before this command answers: only the cancel itself knows there was one.
         reply_cut = await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None)) is True
 
         async def _stop(key: str, invalidation_reason: str) -> None:

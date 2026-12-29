@@ -15,7 +15,7 @@ import sys
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 from urllib.parse import quote, unquote
 
 from gateway.platforms.base_delivery_ledger import USER_STOP
@@ -43,7 +43,7 @@ def _file_url(path: str) -> str:
     return f"file://{quote(path)}"
 
 
-def _pin(file: BinaryIO) -> dict:
+def _pin(file: Any) -> dict:
     """What a row keeps to know its file again."""
     return {"size": os.fstat(file.fileno()).st_size, "sha256": hashlib.file_digest(file, "sha256").hexdigest()}
 

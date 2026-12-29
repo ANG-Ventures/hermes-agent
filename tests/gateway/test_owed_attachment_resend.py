@@ -10,10 +10,17 @@ from pathlib import Path
 import pytest
 
 from gateway.platforms.base import SendResult
-from tests.gateway.test_chat_reply_order import HeldAdapter, _chat, _sending, _stored, queue  # noqa: F401
+from tests.gateway.test_chat_reply_order import HeldAdapter, _chat, _sending, _stored
 from tests.waiting import async_wait_until
 
 DUPLICATE = 'may be a duplicate'
+
+
+@pytest.fixture(params=['durable', 'in-process'])
+def queue(request):
+    if request.param == 'durable':
+        request.getfixturevalue('durable_chat_queue')
+    return request.param
 
 
 class Files(HeldAdapter):
@@ -67,7 +74,7 @@ async def _boot(chat, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind, suffix', [('document', 'pdf'), ('image', 'png')])
-async def test_the_next_boot_sends_each_missing_file_once(monkeypatch, tmp_path, queue, kind, suffix):  # noqa: F811
+async def test_the_next_boot_sends_each_missing_file_once(monkeypatch, tmp_path, queue, kind, suffix):
     files = [tmp_path / f'{name}.{suffix}' for name in ('one', 'two', 'three')]
     chat = await _uploading(monkeypatch, tmp_path, files, files[1].name)
     await chat.adapter.cancel_background_tasks()
@@ -82,7 +89,7 @@ async def test_the_next_boot_sends_each_missing_file_once(monkeypatch, tmp_path,
 @pytest.mark.asyncio
 @pytest.mark.parametrize('now', ['gone', 'another file', 'another file of the same size'])
 @pytest.mark.parametrize('suffix', ['pdf', 'png'])
-async def test_a_file_that_is_not_the_replys_any_more_is_named_not_sent(monkeypatch, tmp_path, queue, suffix, now):  # noqa: F811
+async def test_a_file_that_is_not_the_replys_any_more_is_named_not_sent(monkeypatch, tmp_path, queue, suffix, now):
     file = tmp_path / f'report.{suffix}'
     chat = await _uploading(monkeypatch, tmp_path, [file], file.name)
     await chat.adapter.cancel_background_tasks()
@@ -98,7 +105,7 @@ async def test_a_file_that_is_not_the_replys_any_more_is_named_not_sent(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_a_row_names_its_file_but_never_its_path(monkeypatch, tmp_path, queue):  # noqa: F811
+async def test_a_row_names_its_file_but_never_its_path(monkeypatch, tmp_path, queue):
     """A build without attachment rows posts a row's content as text. Two files of one name are still two rows."""
     files = [tmp_path / 'a' / 'report.pdf', tmp_path / 'b' / 'report.pdf']
     chat = await _uploading(monkeypatch, tmp_path, files, 'report.pdf')
@@ -110,7 +117,7 @@ async def test_a_row_names_its_file_but_never_its_path(monkeypatch, tmp_path, qu
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('sent_by', ['the chat task', 'a follow-up'])
-async def test_stop_says_stopping_while_a_replys_file_is_uploading(monkeypatch, tmp_path, queue, sent_by):  # noqa: F811
+async def test_stop_says_stopping_while_a_replys_file_is_uploading(monkeypatch, tmp_path, queue, sent_by):
     """Also when the cancelled sender has ended before the command answers."""
     file = tmp_path / 'report.pdf'
     reply = f'here MEDIA:{file}'
@@ -141,7 +148,7 @@ async def test_stop_says_stopping_while_a_replys_file_is_uploading(monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_stop_after_the_reply_is_out_has_nothing_to_stop(monkeypatch, queue):  # noqa: F811
+async def test_stop_after_the_reply_is_out_has_nothing_to_stop(monkeypatch, queue):
     chat = await _chat(monkeypatch)
     await chat.say('one')
     await async_wait_until(lambda: chat.adapter.replies == ['one'] and not chat.adapter._background_tasks,
