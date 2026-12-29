@@ -48,7 +48,8 @@ def test_punctuation_of_the_sentence_is_dropped_one_mark_at_a_time(folder):
 
 @pytest.mark.parametrize("shorter, name", [
     ("report.pdf", "report.pdf [final]"), ("report.pdf", "report.pdf copy (2)"),
-    ("report.pdf [final]", "report.pdf [final]."),
+    ("report.pdf [final]", "report.pdf [final]."), ("report.pdf", "report.pdf (team's copy)"),
+    ("Makefile", "Makefile [Ace\u2019s copy]"),
     ("report.pdf_old", "report.pdf_old plan [v1.md]")])
 def test_a_shorter_file_does_not_replace_the_exact_spaced_name(folder, shorter, name):
     _write(folder, shorter)
@@ -64,15 +65,17 @@ def test_a_refused_file_is_not_replaced_by_its_namesake(folder, monkeypatch):
     assert validate_media_delivery_path(str(folder / "plan [final]")) is None
 
 
-def test_a_caption_that_ends_in_a_known_extension_adds_no_second_attachment(folder):
-    _write(folder, "report.pdf_old plan [final]")
-    media, cleaned = BasePlatformAdapter.extract_media(f"MEDIA:{folder}/report.pdf_old plan [final] see appendix.md")
-    assert [path for path, _ in media] == [str((folder / "report.pdf_old plan [final]").resolve())]
+@pytest.mark.parametrize("name", ["report.pdf_old plan [final]", "Build checklist [final]", "Makefile", "my notes"])
+def test_a_caption_that_ends_in_a_known_extension_adds_no_second_attachment(folder, name):
+    _write(folder, name)
+    media, cleaned = BasePlatformAdapter.extract_media(f"MEDIA:{folder}/{name} see appendix.md")
+    assert [path for path, _ in media] == [str((folder / name).resolve())]
     assert cleaned == "see appendix.md"
 
 
 @pytest.mark.parametrize("shorter, name", [
-    ("report.pdf", "report.pdf copy (2)"), ("Makefile", "Makefile copy (2)"), ("report.pdf", "report.pdf(2)")])
+    ("report.pdf", "report.pdf copy (2)"), ("Makefile", "Makefile copy (2)"), ("report.pdf", "report.pdf(2)"),
+    ("report.pdf", "report.pdf (team's copy)")])
 def test_a_live_draft_never_takes_back_text_it_showed(folder, shorter, name):
     _write(folder, shorter, name)
     consumer = GatewayStreamConsumer(MagicMock(), "chat", StreamConsumerConfig(edit_interval=0, buffer_threshold=1))
