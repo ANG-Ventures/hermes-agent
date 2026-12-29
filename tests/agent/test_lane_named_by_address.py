@@ -24,8 +24,8 @@ def configure(tmp_path, monkeypatch):
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(lf, "_homes", {})
-    for name in [n for n in auth.PROVIDER_REGISTRY if n.startswith("claude-")]:
-        monkeypatch.delitem(auth.PROVIDER_REGISTRY, name)
+    monkeypatch.setattr(auth, "PROVIDER_REGISTRY", {
+        name: row for name, row in auth.PROVIDER_REGISTRY.items() if not name.startswith("claude-")})
 
     def write(**providers):
         entries = {name.replace("_", "-"): {"api_mode": "anthropic", **(e if isinstance(e, dict) else {"base_url": e})}
@@ -81,6 +81,5 @@ def test_a_registered_lane_keeps_its_registered_address(configure, monkeypatch):
     from hermes_cli import auth
 
     configure(claude_alr="http://localhost:9999/anthropic")
-    monkeypatch.setitem(auth.PROVIDER_REGISTRY, "claude-alr", auth.ProviderConfig(
-        id="claude-alr", name="alr", auth_type="api_key", inference_base_url=PLAN))
+    monkeypatch.setitem(auth.PROVIDER_REGISTRY, "claude-alr", SimpleNamespace(inference_base_url=PLAN))
     assert rh._provider_base_url("claude-alr") == PLAN
