@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from agent.entry_key_note import credential_source, note_entry_key
+from agent.entry_key_note import note_entry_key
 
 logger = logging.getLogger(__name__)
 
@@ -45,9 +45,11 @@ def _pair(entry: dict[str, Any], key: Any, label: str) -> Optional[dict[str, Any
         return entry
     base_url = str(entry.get("base_url") or "").strip()
     provider = str(entry.get("provider") or "").strip().lower()
+    # As the router does: a provider with its own branch (OpenRouter) never reads ``providers:``; for the
+    # others an entry there, under the raw or canonical name, supplies its own URL.
     name = aux._normalize_aux_provider(provider)
-    source = credential_source(provider)
-    named = source.startswith("custom:")  # a ``providers:`` entry supplies its own URL
+    named = name not in aux._EXPLICIT_PROVIDER_BRANCHES and (
+        aux._named_custom_provider_present(provider) or aux._named_custom_provider_present(name))
     try:
         # A callable key is a main runtime's token provider, not a key with an endpoint of its own.
         own_url = base_url or (None if named or callable(key) else _provider_own_url(name, key))
@@ -56,7 +58,7 @@ def _pair(entry: dict[str, Any], key: Any, label: str) -> Optional[dict[str, Any
                        "key. Fix: add base_url to the entry.", label, provider, entry.get("model") or "default")
         return None
     if not entry.get(MAIN_RUNTIME_KEY):
-        note_entry_key(key, source)
+        note_entry_key(key, provider)
     return {**entry, "api_key": key, **({"base_url": own_url} if own_url else {})}
 
 

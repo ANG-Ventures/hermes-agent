@@ -10,7 +10,7 @@ import time
 from contextlib import suppress
 from typing import Any, Optional
 
-from agent.entry_key_note import credential_source, is_entry_key, is_stored_key, note_entry_key, stored_env_key
+from agent.entry_key_note import is_entry_key, is_stored_anthropic_key, note_entry_key, stored_env_credential
 from agent.lazy_forward import forward as _forward, forward_static as _forward_static, lazy_attr as _lazy_attr
 from agent.route_snapshot import route_lock, route_mutation
 from hermes_cli.auth_constants import _decode_jwt_claims
@@ -852,10 +852,17 @@ class ClientLifecycleMixin:
         except ImportError:
             return None
         pconfig = PROVIDER_REGISTRY.get(self.provider)
-        if pconfig and getattr(pconfig, "auth_type", "") == "api_key" and getattr(pconfig, "api_key_env_vars", ()):
-            api_key = stored_env_key(getattr(self, "provider", ""))
-            if not api_key:
-                return None
+        registry = bool(pconfig and getattr(pconfig, "auth_type", "") == "api_key" and getattr(pconfig, "api_key_env_vars", ()))
+        if not registry and self.provider != "custom":
+            return None
+        api_key, entry = stored_env_credential(*self._provider_names())
+        if not api_key:
+            return None
+        if entry:
+            # Named custom provider, also one under a built-in's name: it pins base_url in config, so only key
+            # edits are adopted here.
+            base_url = default_base = str(entry.get("base_url") or "").strip().rstrip("/")
+        else:
             url_var = pconfig.base_url_env_var
             env_url = get_env_prefer_dotenv(url_var).strip().rstrip("/") if url_var else ""
             default_base = (pconfig.inference_base_url or "").strip().rstrip("/")
@@ -869,20 +876,6 @@ class ClientLifecycleMixin:
                 base_url = resolve_provider_base_url(
                     self.provider, api_key, pconfig.inference_base_url, env_url, bundled_only=True,
                 ).rstrip("/")
-        elif self.provider == "custom":
-            # Named custom provider: identity in config, credential in key_env; no key_env → nothing to watch.
-            try:
-                from hermes_cli.runtime_provider import _get_named_custom_provider
-            except ImportError:
-                return None
-            custom_provider = _get_named_custom_provider(getattr(self, "requested_provider", "") or "")
-            api_key = stored_env_key("custom", getattr(self, "requested_provider", "") or "")
-            if not custom_provider or not api_key:
-                return None
-            # Custom providers pin base_url in config, so only key edits are adopted here.
-            base_url = default_base = str(custom_provider.get("base_url") or "").strip().rstrip("/")
-        else:
-            return None
         if not base_url:
             return None
         return api_key, base_url, default_base
@@ -1063,7 +1056,7 @@ class ClientLifecycleMixin:
             # settled once per key, by a read that cannot renew anything.
             origin = self.__dict__.get("_anthropic_key_origin")
             if not origin or origin[0] != current_key:
-                origin = self._anthropic_key_origin = (current_key, is_stored_key(current_key, "anthropic"))
+                origin = self._anthropic_key_origin = (current_key, is_stored_anthropic_key(current_key))
             if not origin[1]:
                 return after_401 and self._adopt_launch_key_refresh(current_key, refresh_anthropic_token_for_failed_key)
         # One 401, one resolution: the second step reuses the first step's answer, because the resolver itself
@@ -1102,7 +1095,7 @@ class ClientLifecycleMixin:
         if launch_key == getattr(self, "_launch_api_key", None):
             self._launch_api_key = new_token  # the session keeps owning the renewed token
         else:
-            note_entry_key(new_token, credential_source(*self._provider_names()))  # so does the entry
+            note_entry_key(new_token, *self._provider_names())  # so does the entry
         return True
 
     def _refresh_explicit_route_key(self, explicit_key: str) -> bool:
@@ -1113,6 +1106,7 @@ class ClientLifecycleMixin:
         if not new_token or new_token == explicit_key or not self._adopt_anthropic_token(new_token):
             return False
         self._explicit_route_api_key = new_token
+        note_entry_key(new_token, *self._provider_names())  # a review fork copies the key, not the marker
         return True
 
     def _adopt_anthropic_token(self, new_token: str) -> bool:

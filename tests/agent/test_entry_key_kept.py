@@ -221,6 +221,71 @@ def test_an_agent_on_a_stored_key_an_entry_once_owned_follows_a_base_url_saved_b
     assert [url for url, *_ in wire] == ["https://edited.example/v1/chat/completions"]
 
 
+RELAY = "https://relay.example/v1"
+
+
+@pytest.mark.parametrize("requested", ["custom:openrouter", "openrouter"])
+def test_a_named_entry_called_openrouter_follows_an_edit_before_the_first_turn(wire, monkeypatch, requested):
+    """The entry's key is the named provider's stored one, so naming it in a fallback must not freeze the agent."""
+    from hermes_cli.fallback_config import fallback_entry_runtime_kwargs
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    _configure(providers={"openrouter": {"base_url": RELAY, "key_env": "RELAY_KEY", "models": {"m": {}}}})
+    monkeypatch.setenv("RELAY_KEY", STORED)
+    runtime = resolve_runtime_provider(**fallback_entry_runtime_kwargs(
+        {"provider": requested, "model": "m", "base_url": RELAY, "key_env": "RELAY_KEY"}))
+    assert (runtime["provider"], runtime["requested_provider"]) == ("custom", requested)
+    agent = _from_kwargs({**runtime, "model": "m"})
+    monkeypatch.setenv("RELAY_KEY", EDITED)
+    assert _turns(agent, wire) == [{EDITED}] * 2
+
+
+SHADOW_URL = "https://api.deepseek.com/v1"  # the built-in's own address
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_a_named_provider_that_shadows_a_built_in_keeps_its_own_account(wire, monkeypatch, edit):
+    """The agent is called ``deepseek`` but runs on ``providers.deepseek``: that entry's variable is its store."""
+    monkeypatch.setitem(NAMED, "deepseek", {"base_url": SHADOW_URL, "key_env": "DEEPSEEK_BACKUP_KEY"})
+    monkeypatch.setenv("DEEPSEEK_BACKUP_KEY", BACKUP)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", STORED)
+    agent = _pre_agent({**ENTRIES["deepseek"][0], "key_env": "DEEPSEEK_BACKUP_KEY"})
+    assert agent.provider == "deepseek"
+    if edit:
+        monkeypatch.setenv("DEEPSEEK_BACKUP_KEY", EDITED)
+    assert _turns(agent, wire) == [{EDITED if edit else BACKUP}] * 2
+
+
+@pytest.mark.parametrize("requested, shadow", [
+    ("deepseek", {"base_url": SHADOW_URL}),  # names no credential, so it runs on the built-in's
+    ("deepseek", {"key_env": "DEEPSEEK_BACKUP_KEY"}),  # no endpoint: only tunes the built-in
+    ("moonshot", {"base_url": "https://api.moonshot.ai/v1", "key_env": "RELAY_KEY"}),  # the alias is the built-in
+])
+def test_an_agent_on_the_built_in_store_still_follows_it(wire, monkeypatch, requested, shadow):
+    """A ``providers:`` entry under the built-in's name does not take the ``.env`` watch from a route that is not on it."""
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    provider, var = {"deepseek": ("deepseek", "DEEPSEEK_API_KEY"), "moonshot": ("kimi-coding", "KIMI_API_KEY")}[requested]
+    monkeypatch.setenv(var, STORED)
+    monkeypatch.setenv("RELAY_KEY", BACKUP)
+    monkeypatch.setenv("DEEPSEEK_BACKUP_KEY", BACKUP)
+    _configure(providers={provider: shadow})
+    runtime = resolve_runtime_provider(requested=requested, target_model="m")
+    assert runtime["api_key"] == STORED
+    agent = _from_kwargs({**runtime, "model": "m", "provider": provider})
+    assert _turns(agent, wire, 1) == [{STORED}]
+    monkeypatch.setenv(var, EDITED)
+    assert _turns(agent, wire) == [{EDITED}] * 2
+
+
+def test_a_rotated_key_env_of_an_anthropic_entry_is_kept_by_a_review_fork(wire, monkeypatch, tmp_path):
+    from agent.background_review import build_cache_parity_fork
+    _login(tmp_path, LOGIN)
+    monkeypatch.setenv("BACKUP_KEY", BACKUP)
+    parent = _failed_over({**ENTRIES["anthropic"][0], "key_env": "BACKUP_KEY"})
+    monkeypatch.setenv("BACKUP_KEY", EDITED)
+    assert parent._try_refresh_anthropic_client_credentials()
+    assert _turns(build_cache_parity_fork(parent, max_iterations=2)[0], wire, 1) == [{EDITED}]
+
+
 def test_a_detached_delegation_worker_keeps_an_entrys_key(wire, monkeypatch):
     """The worker is a new process with an empty note. It resolves the recorded chain through ``pair_entry_key``
     itself, so a child that copies the failed-over parent's key keeps it on turn 2."""

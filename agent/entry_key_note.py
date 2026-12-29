@@ -23,45 +23,49 @@ def _key_id(key: str, source: str) -> tuple[str, str, str]:
     return hermes_home_key(), source, hashlib.sha256(key.encode()).hexdigest()
 
 
+def _route_entry(provider: str, requested_provider: str) -> dict[str, Any] | None:
+    """The ``providers:`` entry a route runs on, found by its spelling as ``resolve_runtime_provider`` finds it."""
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.runtime_provider import _get_named_custom_provider
+    try:
+        return _get_named_custom_provider(requested_provider or provider or "", resolve_credentials=False)
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- an unreadable config names no entry
+        logger.debug("providers: entry for %s could not be read", requested_provider or provider, exc_info=True)
+        return None
+
+
 def credential_source(provider: str, requested_provider: str = "") -> str:
     """Whose stored credential a route uses: ``custom:<name>`` for a ``providers:`` entry, else the canonical provider.
 
-    The same answer for a fallback entry's ``provider`` and for an agent on that entry, which holds either the entry's
-    spelling or ``custom`` plus ``requested_provider``. As the router does: a provider with its own branch (OpenRouter)
-    never reads ``providers:``; for the others an entry there, under the raw or canonical name, wins.
+    The same answer for a fallback entry's ``provider`` and for an agent on that entry, which holds the entry's
+    spelling in ``requested_provider``.
     """
-    from agent import auxiliary_client as aux
+    from agent.auxiliary_client import _normalize_aux_provider
     from hermes_cli.providers import custom_provider_slug
-    from hermes_cli.runtime_provider import _get_named_custom_provider
 
-    raw = str((requested_provider if provider == "custom" else "") or provider or "").strip().lower()
-    name = aux._normalize_aux_provider(raw)
-    if name in aux._EXPLICIT_PROVIDER_BRANCHES:
-        return name
-    try:
-        entry = _get_named_custom_provider(raw, resolve_credentials=False) or _get_named_custom_provider(
-            name, resolve_credentials=False)
-    except Exception:  # health: allow BLE001 -- an unreadable config names no entry, as for the router
-        logger.debug("providers: entry for %s could not be read", raw, exc_info=True)
-        return name
-    return custom_provider_slug(str(entry.get("name") or ""), str(entry.get("provider_key") or "")) if entry else name
+    if entry := _route_entry(provider, requested_provider):
+        return custom_provider_slug(str(entry.get("name") or ""), str(entry.get("provider_key") or ""))
+    return _normalize_aux_provider((requested_provider or provider) if provider == "custom" else provider)
 
 
-def stored_env_key(provider: str, requested_provider: str = "") -> str:
-    """The key the ``.env`` refresh reads for ``provider``: the first set variable of a registry API-key provider, or
-    the ``key_env`` of the named custom provider ``requested_provider``. Empty when there is none."""
+def stored_env_credential(provider: str, requested_provider: str = "") -> tuple[str, dict[str, Any] | None]:
+    """What the ``.env`` refresh reads for a route: ``(key, entry)``. The key is the ``key_env`` of the ``providers:``
+    entry the route runs on, or with ``entry`` None the first set variable of a registry API-key provider. An entry
+    that names no credential of its own runs on the built-in's. The key is empty when nothing is stored."""
+    from agent.auxiliary_client import _normalize_aux_provider
     from agent.credential_pool import get_env_prefer_dotenv
+    from agent.custom_entry_pool import entry_declares_credential
     from hermes_cli.auth import PROVIDER_REGISTRY
 
-    pconfig = PROVIDER_REGISTRY.get(provider)
+    entry = _route_entry(provider, requested_provider)
+    if entry and (provider == "custom" or entry_declares_credential(entry)):
+        key_env = str(entry.get("key_env") or "").strip()
+        return (get_env_prefer_dotenv(key_env).strip() if key_env else ""), entry
+    pconfig = PROVIDER_REGISTRY.get(provider) or PROVIDER_REGISTRY.get(_normalize_aux_provider(provider))
     if pconfig and getattr(pconfig, "auth_type", "") == "api_key":
         # First non-empty env var wins (lazy: later vars are not read).
-        return next((k for k in (get_env_prefer_dotenv(v).strip() for v in pconfig.api_key_env_vars or ()) if k), "")
-    if provider == "custom":
-        from hermes_cli.runtime_provider import _get_named_custom_provider
-        key_env = str((_get_named_custom_provider(requested_provider) or {}).get("key_env") or "").strip()
-        return get_env_prefer_dotenv(key_env).strip() if key_env else ""
-    return ""
+        return next((k for k in (get_env_prefer_dotenv(v).strip() for v in pconfig.api_key_env_vars or ()) if k), ""), None
+    return "", None
 
 
 def stored_anthropic_key() -> str:
@@ -80,22 +84,32 @@ def stored_anthropic_key() -> str:
     ) or ""
 
 
-def is_stored_key(key: str, source: str) -> bool:
-    """Whether ``key`` is what the refresh of ``source`` (:func:`credential_source`) reads now."""
+def is_stored_anthropic_key(key: str) -> bool:
     try:
-        if source.startswith("custom:"):
-            return key == stored_env_key("custom", source)
-        return key == (stored_anthropic_key() if source == "anthropic" else stored_env_key(source))
+        return key == stored_anthropic_key()
     except Exception:  # health: allow BLE001 -- an unreadable store must not cost the route its working key
-        logger.debug("stored key for %s could not be read", source, exc_info=True)
+        logger.debug("stored Anthropic key could not be read", exc_info=True)
         return False
 
 
-def note_entry_key(key: Any, source: str) -> None:
-    """Remember ``key`` as an entry's own on ``source``, unless it is also what that source's refresh reads now: one
-    value that is both keeps following Settings edits and login rotation. Notes of other sources are not touched."""
+def _is_stored_key(key: str, provider: str, requested_provider: str) -> bool:
+    """Whether ``key`` is what the refresh of this route reads now."""
+    if credential_source(provider, requested_provider) == "anthropic":
+        return is_stored_anthropic_key(key)
+    try:
+        return key == stored_env_credential(provider, requested_provider)[0]
+    except Exception:  # health: allow BLE001 -- as above
+        logger.debug("stored key for %s could not be read", provider, exc_info=True)
+        return False
+
+
+def note_entry_key(key: Any, provider: str, requested_provider: str = "") -> None:
+    """Remember ``key`` as an entry's own on this route's source, unless it is also what that source's refresh reads
+    now: one value that is both keeps following Settings edits and login rotation. Notes of other sources are not
+    touched."""
     if isinstance(key, str) and key:  # a callable is a main runtime's token provider
-        (_ENTRY_KEYS.discard if is_stored_key(key, source) else _ENTRY_KEYS.add)(_key_id(key, source))
+        stored = _is_stored_key(key, provider, requested_provider)
+        (_ENTRY_KEYS.discard if stored else _ENTRY_KEYS.add)(_key_id(key, credential_source(provider, requested_provider)))
 
 
 def is_entry_key(key: Any, provider: str, requested_provider: str = "") -> bool:
