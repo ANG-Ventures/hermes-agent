@@ -125,7 +125,9 @@ async def test_slow_marker_write_is_attributed_and_still_durable_before_return(t
     # The wait is the state.db write lock (SessionDB._lock + BEGIN IMMEDIATE), which upsert_s
     # spans; the store's own locks were free.
     assert _field(line, "upsert_s") >= 2.0, line
-    assert _field(line, "wait_s") >= 2.0, line
+    # On a shared SQLite connection the route snapshot blocks on the held
+    # lock before the writer runs. With separate readers the writer waits.
+    assert _field(line, "route_precheck_s") + _field(line, "wait_s") >= 2.0, line
     assert _field(line, "exec_s") >= 0.0 and _field(line, "commit_s") >= 0.0, line
     assert _field(line, "lock_s") < 0.5 and _field(line, "save_lock_s") < 0.5, line
     assert "held the write lock" in slow, slow
