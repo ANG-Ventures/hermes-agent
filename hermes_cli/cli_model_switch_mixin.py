@@ -298,7 +298,8 @@ def _configured_default_route() -> tuple[str, str]:
     """``(model, provider)`` config.yaml names NOW (``/model reset``'s target). A fresh read, not the
     startup snapshot: the dashboard or another surface may have changed the default since launch."""
     from hermes_cli.config import load_config_readonly
-    model_cfg = (load_config_readonly() or {}).get("model")
+    from hermes_cli.runtime_provider_custom import default_model_block
+    model_cfg = default_model_block(load_config_readonly() or {})
     if not isinstance(model_cfg, dict):
         return (model_cfg.strip() if isinstance(model_cfg, str) else ""), ""
     provider = str(model_cfg.get("provider") or "").strip()

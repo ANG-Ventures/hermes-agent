@@ -136,8 +136,9 @@ def messaging_route_info(runner, live):
 def _messaging_route(runner, live):
     from gateway.run import _load_gateway_config, _resolve_gateway_model
     from gateway.session_local import _resolved_provider_identity
+    from hermes_cli.runtime_provider_custom import default_model_block
     config = _load_gateway_config()
-    block = config.get('model')
+    block = default_model_block(config)
     block = block if isinstance(block, dict) else {}
     model, provider, base_url = _resolve_gateway_model(config), block.get('provider'), block.get('base_url')
     channel = runner._channel_override_for(live.source)

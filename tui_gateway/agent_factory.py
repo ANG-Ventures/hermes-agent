@@ -15,7 +15,8 @@ def _env_model_seed() -> str:
 def _resolve_model() -> str:
     if env := _env_model_seed():
         return env
-    m = _load_cfg().get("model", "")
+    from hermes_cli.runtime_provider_custom import default_model_block
+    m = default_model_block(_load_cfg())  # with what a default alias without an endpoint stands for
     if isinstance(m, dict):
         return str(m.get("default", "") or "").strip()
     if isinstance(m, str) and m:
@@ -50,7 +51,8 @@ def _config_model_target() -> tuple[str, str]:
     """(model, provider) selected by config.yaml — and ONLY config: the HERMES_MODEL launch seed fed into
     the per-turn sync would be replayed as a /model switch and persisted globally, or pin the session so
     dashboard/CLI model changes never reach an open chat. Empty model = "no preference" → no-op sync."""
-    cfg_model = _load_cfg().get("model")
+    from hermes_cli.runtime_provider_custom import default_model_block
+    cfg_model = default_model_block(_load_cfg())
     if isinstance(cfg_model, dict):
         provider = str(cfg_model.get("provider") or "").strip()
         return str(cfg_model.get("default", "") or "").strip(), "" if provider.lower() == "auto" else provider

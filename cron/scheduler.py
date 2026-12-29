@@ -2797,8 +2797,8 @@ def _load_cron_job_config(job: dict, job_id: str, job_name: str) -> _CronJobConf
                 _main = _model_cfg if isinstance(_model_cfg, str) else (
                     _model_cfg.get("default") or _model_cfg.get("model") or _model_cfg.get("name")
                     if isinstance(_model_cfg, dict) else "")
-                if not (_cron_default_model or job.get("provider") or _cron_default_provider):
-                    from hermes_cli.runtime_provider_custom import configured_model
+                from hermes_cli.runtime_provider_custom import configured_model, default_alias
+                if not (_cron_default_model or ((job.get("provider") or _cron_default_provider) and default_alias(_cfg))):
                     _main = configured_model(_cfg) or _main  # a default alias's route takes the alias's model id
                 model = _cron_default_model or str(_main or "").strip() or model
     except Exception as e:  # ConfigBackendUnavailable is not one: run_job fails this fire, never defaults

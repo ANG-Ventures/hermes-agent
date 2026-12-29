@@ -696,13 +696,19 @@ def _get_model_config() -> dict[str, Any]:
     return cfg
 
 
-def resolve_requested_provider(requested: Optional[str] = None) -> str:
-    """Provider request from explicit arg, then config, then ``HERMES_INFERENCE_PROVIDER``, else
-    "auto". Config beats the env so chat uses the endpoint the user last saved, not a stale
-    shell/.env override."""
+def configured_provider(target_model: Optional[str] = None) -> Any:
+    """The provider config.yaml names for a request that names none: that of the alias ``model.default`` names when
+    *target_model* is the default (or empty), else ``model.provider``."""
+    return default_alias_request(target_model)[0] or _get_model_config().get("provider")
+
+
+def resolve_requested_provider(requested: Optional[str] = None, target_model: Optional[str] = None) -> str:
+    """Provider request from explicit arg, then config (:func:`configured_provider`), then
+    ``HERMES_INFERENCE_PROVIDER``, else "auto". Config beats the env so chat uses the endpoint the user last
+    saved, not a stale shell/.env override."""
     if requested and requested.strip():
         return requested.strip().lower()
-    cfg_provider = _get_model_config().get("provider")
+    cfg_provider = configured_provider(target_model)
     if isinstance(cfg_provider, str) and cfg_provider.strip():
         return cfg_provider.strip().lower()
     from agent.session_client_env import bound_client_env
@@ -718,7 +724,7 @@ from hermes_cli.runtime_provider_custom import (
     _get_named_custom_provider, _lift_common_custom_fields, _lift_extra_headers,
     _lift_model_capabilities, _normalize_base_url_for_match, _normalize_custom_provider_name, _resolve_named_custom_runtime,
     _try_resolve_from_custom_pool, canonical_custom_identity, codex_model_provider_id, configured_alias_runtime,
-    expand_direct_api_alias, find_custom_provider_identity,
+    default_alias_request, expand_direct_api_alias, find_custom_provider_identity,
     find_custom_provider_identity_by_model, has_named_custom_provider, is_routable_provider,
     is_saved_alias_block, typed_key_host,
 )
@@ -1445,7 +1451,9 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
         # fallback chain reroutes it onto a provider the operator did not ask for.
         raise ValueError(f"Unknown provider '{requested.strip()}': {refusal}. No fallback was tried. "
                          "See 'hermes model' for the providers this process serves.")
-    requested_provider = resolve_requested_provider(requested)
+    requested_provider = resolve_requested_provider(requested, target_model)
+    if not (requested or "").strip():
+        target_model = default_alias_request(target_model)[1]
     from hermes_cli.left_core_migration import recover_for_provider
     recover_for_provider(requested_provider)  # a provider whose plugin left core: install it before resolving
     _raise_if_provider_disabled(requested_provider)
@@ -1626,7 +1634,7 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
             # Carry the primary's failed login forward: if the backup then fails, the turn's copy must
             # lead with the re-login, not only the backup's error.
             from agent.primary_auth_fallback import RUNTIME_KEY, primary_auth_failure_from_exc
-            if failure := primary_auth_failure_from_exc(primary_exc, resolve_requested_provider(requested),
+            if failure := primary_auth_failure_from_exc(primary_exc, resolve_requested_provider(requested, target_model),
                                                         runtime["provider"]):
                 runtime[RUNTIME_KEY] = failure
             return runtime, entry

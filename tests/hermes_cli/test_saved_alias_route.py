@@ -291,10 +291,10 @@ def test_a_typed_model_is_not_the_default_alias(monkeypatch, url):
     assert _session(monkeypatch, model="adhoc-model")[1:] == (VENDOR_URL, "sk-or-vendor")
 
 
-def test_a_default_that_names_an_alias_without_an_endpoint_stays_as_written():
+def test_a_default_that_names_an_alias_without_an_endpoint_is_its_model_id():
     from gateway.run import _resolve_gateway_model
     _write({"default": "short", "provider": "openrouter"}, {"short": {"model": "x/long", "provider": "openrouter"}, "second": _alias()})
-    assert _resolve_gateway_model(_loaded()) == "short"
+    assert _resolve_gateway_model(_loaded()) == "x/long"
 
 
 # 7 ── an alias that declares no key
