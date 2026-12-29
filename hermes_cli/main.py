@@ -887,6 +887,10 @@ def _has_any_provider_configured(*, strict_profile_scope: bool = False) -> bool:
 
     cfg = load_config()
     model_cfg = cfg.get("model")
+    # First: every check below reads the provider registry, which imports the home's provider plugins.
+    from hermes_cli.free_tier_bootstrap import model_section_names_provider
+    if model_section_names_provider(model_cfg):
+        return True
     _model_name = model_cfg if isinstance(model_cfg, str) else ""
     if isinstance(model_cfg, dict):
         _model_name = model_cfg.get("default") or ""
@@ -927,13 +931,6 @@ def _has_any_provider_configured(*, strict_profile_scope: bool = False) -> bool:
     from hermes_cli.anon_auth import own_trial_active
     if own_trial_active(strict_profile_scope) or _auth_store_logged_in(
             get_hermes_home() / "auth.json", PROVIDER_REGISTRY, strict_profile_scope):
-        return True
-
-    # model as a dict with provider/base_url/api_key means setup ran (fresh
-    # installs have a plain string); also covers custom endpoints kept in config.
-    if isinstance(model_cfg, dict) and any(
-        (model_cfg.get(k) or "").strip() for k in ("provider", "base_url", "api_key")
-    ):
         return True
 
     # Provider-specific auth fallbacks (e.g. a token borrowed from a vendor CLI).

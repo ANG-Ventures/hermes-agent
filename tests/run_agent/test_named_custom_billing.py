@@ -5,6 +5,7 @@ does: config.yaml -> ``resolve_runtime_provider`` -> ``AIAgent`` -> ``run_conver
 Blackbox hook and store. The billing name is never passed in (t_494e219f, Prism b9610d28b2ae).
 """
 import json
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -133,6 +134,90 @@ def test_a_namespaced_model_keeps_the_price_its_endpoint_lists(home, monkeypatch
     assert turn == (key, pytest.approx(WANT), key) and calls == [key]
 
 
+KIMI = "moonshotai/Kimi-K2.7-Code"
+KIMI_WANT = (1000 * 0.95 + 100 * 4.00) / 1e6
+CHUTES = {"chutes": {"base_url": "https://llm.chutes.ai/v1", "api_key": "k-chu-1234"}}
+
+
+@pytest.mark.parametrize("listed, cost", [({}, KIMI_WANT), ({KIMI: {"pricing": {"prompt": "0.00000025", "completion": "0.0000015"}}}, WANT)])
+@pytest.mark.parametrize("provider", ["custom", "chutes", "custom:chutes"])
+def test_a_vendor_named_model_takes_the_vendors_rate_when_its_endpoint_lists_none(home, monkeypatch, provider, listed, cost):
+    """``provider``: as a session starts on the entry, as ``/model`` switches to it, as a delegated child runs."""
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: listed)
+    _configure(home, CHUTES)
+    agent = _agent("chutes", model=KIMI)
+    agent.provider = provider
+    agent.run_conversation("hello")
+    assert agent.session_estimated_cost_usd == pytest.approx(cost)
+    (turn,), _calls = _rows(home)
+    assert turn[1] == pytest.approx(cost)
+
+
+@pytest.mark.parametrize("model, provider, url, priced", [
+    (KIMI, "chutes", CHUTES["chutes"]["base_url"], True),
+    ("acct/kimi-k2.7-code", "chutes", CHUTES["chutes"]["base_url"], False),
+    (KIMI, "custom", CHUTES["chutes"]["base_url"], False),
+    (KIMI, "my-box", "http://127.0.0.1:8010/v1", False),
+    (KIMI, "my-box", "http://127.0.0.2:8010/v1", False),
+    (KIMI, "my-box", "http://[::1]:8010/v1", False),
+    ("moonshotai/k3", "chutes", CHUTES["chutes"]["base_url"], True),
+    ("acct/k3", "chutes", CHUTES["chutes"]["base_url"], False),
+    ("xai/grok-4.7", "chutes", CHUTES["chutes"]["base_url"], True),
+    ("x-ai/grok-4.7", "chutes", CHUTES["chutes"]["base_url"], True),
+])
+def test_only_the_vendors_own_prefix_on_a_remote_named_entry_takes_its_rate(home, model, provider, url, priced):
+    from agent.usage_pricing import get_pricing_entry
+
+    assert (get_pricing_entry(model, provider, url) is not None) is priced
+
+
+@pytest.mark.parametrize("pricing", [
+    {"prompt": "0.00000025", "completion": "0.0000015", "request": "-1"}, {"prompt": "-1", "completion": "-1"}])
+def test_an_endpoint_that_declares_a_variable_price_does_not_take_the_vendors_rate(home, monkeypatch, pricing):
+    """``-1`` says the price varies: it is unknown, not missing."""
+    from agent.usage_pricing import get_pricing_entry
+
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {KIMI: {"pricing": pricing}})
+    assert get_pricing_entry(KIMI, "chutes", CHUTES["chutes"]["base_url"]) is None
+
+
+# Snapshot keys that are a host's own tariff, not the model vendor's; every other key is a vendor.
+RESELLERS = {"bedrock", "fireworks", "minimax-cn", "openrouter", "refuseless"}
+
+
+def test_every_vendor_in_the_bundled_snapshot_prices_its_own_ids_on_a_named_entry(home):
+    from agent.usage_pricing import _OFFICIAL_DOCS_PRICING, get_pricing_entry
+    from hermes_cli.model_normalize import detect_vendor
+
+    wrong = []
+    for (key, model), row in _OFFICIAL_DOCS_PRICING.items():
+        if key in RESELLERS:
+            continue
+        at = datetime(2026, 1, 1, tzinfo=UTC)  # before any announced rate change: the row itself
+        for prefix in {key, detect_vendor(model)}:
+            if get_pricing_entry(f"{prefix}/{model}", "team-box", "https://relay.example/v1", at=at) != row:
+                wrong.append(f"{prefix}/{model}")
+    assert wrong == []
+
+
+def test_a_deepseek_id_on_a_named_entry_takes_deepseeks_rate(home):
+    from agent.usage_pricing import get_pricing_entry
+
+    entry = get_pricing_entry("deepseek/deepseek-v4-pro", "team-box", "https://relay.example/v1")
+    assert entry and (float(entry.input_cost_per_million), float(entry.output_cost_per_million)) == (0.66, 1.98)
+
+
+def test_a_reprice_leaves_a_turn_its_localhost_entry_could_not_price(home):
+    """The stored row names the entry, not its address, so nothing proves the vendor served it."""
+    from plugins.blackbox.commands import _handle_reprice
+
+    _configure(home, {"my-box": {"base_url": "http://127.0.0.1:8010/v1", "api_key": "k-box-1234"}})
+    _agent("my-box", model=KIMI).run_conversation("hello")
+    assert _rows(home)[0] == [("my-box", None, "my-box")]
+    _handle_reprice(["--apply"])
+    assert _rows(home)[0] == [("my-box", None, "my-box")]
+
+
 def test_an_entry_whose_v1_the_runtime_drops_is_still_named(home, monkeypatch):
     """An OpenCode-family entry on an Anthropic-wire model dials its address without ``/v1``."""
     from agent.dispatch_route import recorded_provider
@@ -188,6 +273,25 @@ def test_a_vendor_price_name_counts_only_on_the_vendors_host(home, monkeypatch, 
     assert agent.session_estimated_cost_usd == pytest.approx(cost)
     (turn,), calls = _rows(home)
     assert turn == (name, pytest.approx(cost), name) and calls == [name]
+
+
+def test_a_bare_vendor_id_on_redpill_is_priced_at_the_bundled_vendor_rate_today(home, monkeypatch):
+    """A pin, not a goal (t_33fc3713): redpill had 0 turns when this was written. The bundled rate wins over the price
+    redpill lists for the same bare id; only the namespaced id takes redpill's own. To change that rule, change this."""
+    from agent.usage_pricing import _OFFICIAL_DOCS_PRICING
+
+    bare, namespaced = "kimi-k3.1-pro", "moonshotai/kimi-k3.1-pro"
+    listed = {"pricing": {"prompt": "0.00000025", "completion": "0.0000015"}}
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {bare: listed, namespaced: listed})
+    _configure(home, {"redpill": {"base_url": "https://tee.redpill.ai/v1", "api_key": "k-red-1234"}})
+    vendor = _OFFICIAL_DOCS_PRICING["moonshotai", bare]
+    bundled = float(1000 * vendor.input_cost_per_million + 100 * vendor.output_cost_per_million) / 1e6
+    assert bundled != pytest.approx(WANT)
+    for model in (bare, namespaced):
+        _agent("redpill", model=model).run_conversation("hello")
+    turns, calls = _rows(home)
+    assert turns == [("redpill", pytest.approx(bundled), "redpill"), ("redpill", pytest.approx(WANT), "redpill")]
+    assert calls == ["redpill"]
 
 
 # The pool names (claude-apr, claude-bpr, ...) are not here: require_loopback_lane refuses them off this machine.
@@ -276,6 +380,47 @@ def test_a_child_delegated_to_a_lane_named_entry_elsewhere_is_never_booked_at_th
     assert _rows(home) == ([want], ["custom"])
     assert "APPLIED" in handle_cost("reprice --apply")
     assert _rows(home)[0] == [want]
+
+
+@pytest.fixture
+def cpa_plugin(request):
+    """The fleet's ``cpa`` plugin, which is not bundled: the lane's name, registered, on this machine."""
+    import providers
+    from providers.base import ProviderProfile
+    from tests.provider_generation import drop_providers
+
+    providers.register_provider(ProviderProfile(
+        name="cpa", auth_type="api_key", env_vars=("CPA_KEY",), base_url="http://127.0.0.1:18812/v1"))
+    request.addfinalizer(lambda: drop_providers("cpa"))
+
+
+@pytest.mark.parametrize("key, model", [("cpa", "acct/claude-opus-4-8"), ("deepseek", "private-v7")])
+def test_a_child_delegated_to_an_entry_that_shadows_a_plugin_is_priced_by_its_endpoint(home, monkeypatch, cpa_plugin, key, model):
+    """Prism 561207f2e01f: the entry has a registered plugin's key and its own address; the child carries the bare key."""
+    from plugins.blackbox.commands import handle_cost
+
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {model: OWN_TARIFF})
+    _configure(home, {key: {"base_url": URL, "api_key": "k-box-1234"}})
+    agent = _delegated_agent(model)
+    assert agent.provider == key  # dispatch is unchanged
+    agent.run_conversation("hello")
+    want = ("custom", pytest.approx(WANT), "custom")
+    assert _rows(home) == ([want], ["custom"])
+    assert "APPLIED" in handle_cost("reprice --apply")
+    assert _rows(home)[0] == [want]
+
+
+@pytest.mark.parametrize("entry_url, dialled", [
+    ("http://127.0.0.1:18812/v1/", "http://127.0.0.1:18812/v1"),  # the entry is on the plugin's own address
+    (URL, "http://10.0.0.9:8010/v1"),                              # the route is not on the entry's address
+    (None, URL),                                                   # no entry: the plugin on another host
+])
+def test_a_plugin_route_no_entry_owns_keeps_the_plugins_name(home, cpa_plugin, entry_url, dialled):
+    from agent.dispatch_route import recorded_provider
+
+    _configure(home, {"cpa": {"base_url": entry_url, "api_key": "k-box-1234"}} if entry_url else {})
+    agent = SimpleNamespace(provider="cpa", requested_provider="cpa", base_url=dialled, api_mode="", model="m")
+    assert recorded_provider(agent) == "cpa"
 
 
 def test_a_provider_plugin_named_like_a_lane_keeps_its_name_on_any_host(home, monkeypatch):

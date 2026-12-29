@@ -21,8 +21,14 @@ def ensure_launch_provider(args) -> bool:
         or getattr(args, "api_key", None)
     ):
         return True
-    from hermes_cli.free_tier_bootstrap import run_bootstrap
+    from hermes_cli.config import load_config
+    from hermes_cli.free_tier_bootstrap import model_section_names_provider, run_bootstrap, settle_install
 
+    # The gateway runs the turn. With a provider in config.yaml this process needs no inventory, whose
+    # registry read imports every provider plugin of the home (5 to 14 s on a busy host).
+    if model_section_names_provider(load_config().get("model")):
+        settle_install()
+        return True
     run_bootstrap(announce=False)
     if _has_any_provider_configured():
         return True

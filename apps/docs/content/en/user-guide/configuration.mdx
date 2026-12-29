@@ -219,6 +219,8 @@ records:
   attrs: "off"           # record card body declarations; even in "on", placement and admission still read the body
   prs: "off"             # which pull requests belong to a card
   reviews: "off"         # review turns, and the verdicts on pull requests
+  decisions: "off"       # card rulings, round-cap overrides, model routes and waivers from comments
+  waits: "off"           # record what blocked and scheduled cards await; does not change when they resume
   holds: "off"           # PR holds, card holds and releases at a particular head
   changes: "off"         # the change identified at each PR head
   links: "off"           # which PR must land before another
@@ -226,6 +228,7 @@ records:
   workspaces: "off"      # which machine holds a card's working directory
   conversations: "off"   # one lasting id per chat, in gateway/conversations.db; the gateway writes it
   card_homes: "off"      # the chat a card belongs to, who created it, and the chat of each subscription
+  actors: "off"          # record who wrote each comment and how the kernel verified it; no change to permissions
   owed_wakes: "off"      # which card events still need to wake a chat
 ```
 
