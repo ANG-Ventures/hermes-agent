@@ -7,6 +7,7 @@ SQLite statement can finish. Rollbacks may leave a conservative pending state.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import itertools
 import json
@@ -1206,13 +1207,27 @@ def _certify_as_of(conn, tr, obj, refused, unsent, at):
     return {**new, "digest": digest(new, receipts=receipts)}
 
 
+@contextlib.contextmanager
+def _now(path):
+    """Under the witness lock, the witness as it is now. None: ``linear-unenrol`` and ``boards rm`` took the board away
+    since, with ``--delete`` the directory of the lock file too."""
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(_lock(path))
+        except FileNotFoundError:
+            last = None
+        else:
+            last = read(path)
+        yield last
+
+
 def _publish_as_of(conn, board, settings, enrollment, tr, at):
     """:func:`publish` for a board with :data:`AS_OF`. It takes one snapshot between two flushes, under the board sync
     lock, and reads the whole board from it without that lock, the write lock or the witness lock: that takes seconds on a
     big board, and the claims wait for the sync lock (t_40ee483b). A flush that began to send since has ended the witness
     (:func:`_end`), as it does one that is there already: this one is then not written, and returned with the state of
-    the one that is there. A clean one that another publish wrote since stands, also when this read fails. With no ``at``
-    (no poll dates what Linear holds) nothing is certified and a clean witness stands."""
+    the one that is there, ``retired`` when none is. A clean one that another publish wrote since stands, also when this
+    read fails. With no ``at`` (no poll dates what Linear holds) nothing is certified and a clean witness stands."""
     from hermes_cli import kanban_db as kb, kanban_linear_out as lo
     from hermes_cli.kanban_linear_rebuild import unconfirmed
 
@@ -1232,16 +1247,16 @@ def _publish_as_of(conn, board, settings, enrollment, tr, at):
         try:
             new = _certify_as_of(conn, tr, {**obj, "generation": now.revision}, refused, unsent, at)
         except CheckpointError:
-            with _lock(path):
-                last = read(path)
-                if last["serial"] == obj["serial"]:   # ended, unenrolled or published anew since: that stays
+            with _now(path) as last:   # ended, unenrolled, removed or published anew since: that stays
+                if last is not None and last["serial"] == obj["serial"]:
                     _end(path, last)
             raise
     finally:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
-    with _lock(path):
-        last = read(path)
+    with _now(path) as last:
+        if last is None:
+            return {**new, "state": "retired"}
         if last["serial"] != obj["serial"]:
             return last if last["state"] == "clean" else {**new, "state": last["state"]}
         return _changed(path, new, "clean")
