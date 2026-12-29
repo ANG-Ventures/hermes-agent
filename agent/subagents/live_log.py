@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent.subagents import results_folder
-from agent.subagents.redaction import mask_numeric_fields, redact_summary
+from agent.subagents.redaction import mask_numeric_fields, redact_summary, stored_error, with_stored_errors
 from utils import atomic_json_write, atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -189,7 +189,8 @@ class LiveTranscriptWriter:
 
     def _on_complete(self, tool_name, preview, args, kwargs):
         dur = kwargs.get("duration_seconds")
-        summary = kwargs.get("summary") or preview
+        # The error, when the child left no summary.
+        summary = stored_error(kwargs.get("summary") or preview)
         self.marker(_joined(
             f"status={kwargs.get('status', '?')}",
             f"duration={dur}s" if dur is not None else "",
@@ -224,7 +225,7 @@ class LiveTranscriptWriter:
             f"end status={entry.get('status', '?')}",
             f"exit_reason={exit_reason}" if exit_reason else "",
             "(iteration budget exhausted)" if exit_reason == "max_iterations" else "",
-            f"error: {_one_line(entry['error'], _RESULT_MAX)}" if entry.get("error") else ""))
+            f"error: {_one_line(stored_error(entry['error']), _RESULT_MAX)}" if entry.get("error") else ""))
 
 
 def wrap_progress_callback(inner_cb, writer: LiveTranscriptWriter):
@@ -360,7 +361,7 @@ def update_manifest_statuses(delegation_id: Optional[str],
         return
     with _best_effort("manifest update"), _locked_manifest(delegation_id, home) as mp:
         manifest = json.loads(mp.read_text(encoding="utf-8-sig"))
-        by_index = {r.get("task_index"): r for r in results if isinstance(r, dict)}
+        by_index = {r.get("task_index"): with_stored_errors(r) for r in results if isinstance(r, dict)}
         for task in manifest.get("tasks", []):
             r = by_index.get(task.get("index"))
             if r is not None:

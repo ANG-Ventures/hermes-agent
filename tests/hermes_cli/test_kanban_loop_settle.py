@@ -8,6 +8,7 @@ hour that lost many stubs the first tick opened one ssh connection per run.
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 import time
@@ -20,7 +21,7 @@ from hermes_cli import kanban_loop_stub as stub_mod
 
 from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, attach_argv, card  # noqa: F401
 from tests.hermes_cli.test_kanban_loop_reattach import (  # noqa: F401
-    FENCE, _answered, _answering, _ended_run, _ended_words, _unreached, clock)
+    FENCE, _answered, _answering, _ended_run, _ended_words, _fake_ssh, _unreached, clock)
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa: F401
 
 pytestmark = pytest.mark.platforms("linux", "macos")
@@ -342,3 +343,28 @@ def test_a_clock_set_back_an_hour_does_not_keep_a_dead_worker_running(card, monk
     assert not launching(started)
     assert launching(started + 5)                               # a new start of the card has its own wait
     assert not launching(time.time() - grace - 1) and not launching(None)
+
+
+def test_the_tick_that_finds_a_stub_dead_asks_its_host_and_starts_the_card_on_the_proof(card, tmp_path, monkeypatch, klh):  # health: allow F811 -- pytest fixtures
+    """The stub drill of 2026-12-28 (t_08afc3b5): a stub ended with signal 9, its host reachable. The host was asked
+    one tick after the one that booked the crash and its answer read one tick after that, on a board whose ticks were
+    five minutes apart: proof after twelve minutes for an answer the host gives in seconds. The tick that finds the
+    stub dead asks, and the card's start in that tick takes the answer."""
+    from hermes_cli import kanban_db_dispatch as kbd
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    _fake_ssh(tmp_path, monkeypatch, '{"here": true}\n{"dead": true, "proof": "reaper", "log_size": 3}')
+    stub = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    with kb.connect_closing() as conn:
+        run_id = kb.get_task(conn, card).current_run_id
+        with kb.write_txn(conn):
+            kb._append_event(conn, card, stub_mod.SENT, {"host": "pool-1", "commit": COMMIT, "fence": FENCE}, run_id=run_id)
+        assert kbd._set_worker_pid(conn, card, stub.pid, run_id=run_id)
+        stub.kill()
+        stub.wait()
+        assert kbd.detect_crashed_workers(conn) == [card]       # one tick: the crash is booked, and the host asked
+        _answered(klh)                                          # the host ends the loop and proves it, in seconds
+        assert json.loads((tmp_path / "asked").read_text(encoding="utf-8")) == {"fence": FENCE, "stop": True}
+        assert klh.stop_wait(conn, card, int(time.time())) is None      # the same tick, when it comes to the card
+        assert _ended_words(conn, run_id) == [{"how": "dead", "proof": "reaper", "by": "dispatcher"}]
+        kbd.detect_crashed_workers(conn)
+        assert len(_ended_words(conn, run_id)) == 1 and not klh._asking     # settled once, nobody is asked again

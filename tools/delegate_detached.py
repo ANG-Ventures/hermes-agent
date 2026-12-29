@@ -57,6 +57,12 @@ def _write_json(path: Path, data: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _publish_result(job_dir: Path, result: Dict[str, Any]) -> None:
+    from agent.subagents.redaction import with_stored_errors  # health: allow PLC0415 -- third-party deps boot first
+
+    _write_json(job_dir / "result.json", {**with_stored_errors(result), "schema_version": SCHEMA_VERSION})
+
+
 def _read_json(path: Path) -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -770,11 +776,10 @@ def wait_for_result(job_dir: Path, pid: int, create_time: Optional[float],
                     "error": "Detached delegation child wrote an unknown result protocol version "
                              "(gateway upgraded mid-run?); its output is in " + str(job_dir / "child.log")}
         return result
+    from agent.subagents.redaction import read_log_tail  # health: allow PLC0415 -- third-party deps boot first
+
     try:
-        with open(job_dir / "child.log", "rb") as log_f:
-            log_f.seek(0, os.SEEK_END)
-            log_f.seek(max(0, log_f.tell() - 2048))
-            tail = log_f.read().decode("utf-8", "replace")
+        tail = read_log_tail(job_dir / "child.log")
     except OSError:
         tail = ""
     code = popen.returncode if popen is not None else None
@@ -805,8 +810,7 @@ def _isolate_process_checkpoint(job_dir: Path) -> None:
 def _child_main(job_dir: Path, *, code_moved: Optional[str] = None) -> int:
     _write_json(job_dir / "child.json", {"pid": os.getpid(), "create_time": process_create_time(os.getpid())})
     if code_moved:  # delegation_code_pin: fail the unit once, before any child exists
-        _write_json(job_dir / "result.json", {
-            "schema_version": SCHEMA_VERSION, "status": "error", "summary": None, "error": code_moved})
+        _publish_result(job_dir, {"status": "error", "summary": None, "error": code_moved})
         return 0
     boot_responsible = macos_spawn.responsible_pid(os.getpid())  # unreadable once that process exits
     _isolate_process_checkpoint(job_dir)
@@ -814,9 +818,8 @@ def _child_main(job_dir: Path, *, code_moved: Optional[str] = None) -> int:
     heartbeat.start()
     spec = _read_json(job_dir / "spec.json") or {}
     if spec.get("schema_version") != SCHEMA_VERSION:
-        _write_json(job_dir / "result.json", {
-            "schema_version": SCHEMA_VERSION, "status": "error", "summary": None,
-            "error": f"unknown detached spec version {spec.get('schema_version')!r}"})
+        _publish_result(job_dir, {
+            "status": "error", "summary": None, "error": f"unknown detached spec version {spec.get('schema_version')!r}"})
         return 1
     record = spec.get("record") or {}
     result: Dict[str, Any]
@@ -882,7 +885,7 @@ def _child_main(job_dir: Path, *, code_moved: Optional[str] = None) -> int:
     if not isinstance(result, dict):
         result = {"status": "error", "summary": None, "error": "runner returned a non-object result"}
     _annotate_lan_privacy(result, boot_responsible)
-    _write_json(job_dir / "result.json", {**result, "schema_version": SCHEMA_VERSION})
+    _publish_result(job_dir, result)
     return 0
 
 
