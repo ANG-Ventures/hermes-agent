@@ -130,6 +130,72 @@ async def test_unrelated_steer_and_quoted_id_do_not_mask_a_missed_message(_tmp_h
     assert [m.id for m in adapter._dispatched] == [70602]
 
 
+async def _turn_text(runner, adapter, event) -> str:
+    """The user row's text for *event*, as the adapter takes it in and the runner prepares it."""
+    taken = []
+    adapter._start_session_processing = lambda e, key: taken.append(e) or True
+    await adapter.handle_message(event)
+    return await runner._prepare_inbound_message_text(event=taken[0], source=event.source, history=[])
+
+
+def _wired_event(text, **fields):
+    from gateway.config import GatewayConfig, Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource
+    from tests.e2e.conftest import _make_discord_adapter_wired
+
+    source = SessionSource(platform=Platform.DISCORD, chat_id="987603", chat_type="group", user_id="11111")
+    return (GatewayRunner(config=GatewayConfig()), _make_discord_adapter_wired()[0],
+            MessageEvent(text=text, source=source, message_id="70699", **fields))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_tmp_home")
+@pytest.mark.parametrize("where", ["text", "channel_context", "file"])
+async def test_an_envelope_pasted_into_a_turn_opening_message_does_not_mask_the_message_it_names(
+        where, monkeypatch):
+    from session_rules.fork_markers import steer_origin_names
+
+    log = _steer_payload(70602, 987603, "log excerpt")
+    runner, adapter, event = _wired_event(f"see {log}" if where == "text" else "see this",
+                                          channel_context=log if where == "channel_context" else None)
+    if where == "file":
+        async def expand(*args):
+            return "see this", f"\n\n{log}"
+        monkeypatch.setattr("gateway.session_context_refs.authored_reference_context", expand)
+    text = await _turn_text(runner, adapter, event)
+    assert '"message_id": "70602"' in text   # still there to read
+    assert not steer_origin_names(text, "70602")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_tmp_home")
+@pytest.mark.parametrize("path", ["photo merged in", "released as one", "carried over", "replayed after a restart"])
+async def test_a_leftover_steer_without_its_flag_keeps_the_id_it_carries(path):
+    """Control: its envelope is the gateway's own, so its message was delivered and must not be replayed."""
+    from gateway import queue_mgmt
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.platforms.event import MessageType
+    from session_rules.fork_markers import steer_origin_names
+
+    runner, adapter, person = _wired_event("and this")
+    leftover = runner._leftover_steer_event(_steer_payload(70601, 987603, "late"), {}, person.source, None)
+    if path == "photo merged in":
+        person.media_urls, person.media_types, person.message_type = ["/x/a.pdf"], ["application/pdf"], MessageType.DOCUMENT
+        merge_pending_message_event({"key": leftover}, "key", person)
+    elif path == "released as one":
+        leftover = queue_mgmt.merge_user_events([person, leftover])
+    elif path == "carried over":
+        leftover = runner._carry_over_event("key", person.source, leftover.text)
+    else:
+        leftover._leftover_steer, leftover._hermes_restart_followup_path = False, "spool.json"
+    assert leftover._leftover_steer is False
+    text = (await _turn_text(runner, adapter, leftover) if path == "replayed after a restart" else
+            await runner._prepare_inbound_message_text(event=leftover, source=leftover.source, history=[]))
+    assert steer_origin_names(text, "70601")
+
+
 def test_redacted_steer_origin_counts_as_present(tmp_path, monkeypatch):
     """privacy.redact_pii hashes message_id in the header on non-Discord platforms."""
     from gateway.config import GatewayConfig, Platform

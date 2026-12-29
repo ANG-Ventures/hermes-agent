@@ -2978,7 +2978,6 @@ class GatewayBusySessionMixin:
         # /steer lands BETWEEN tool-call iterations of the same run (appended to the last tool
         # result) — no interrupt, no new user turn, no role-alternation violation.
         from gateway.run import _AGENT_PENDING_SENTINEL
-
         # A steer carries text only; media cannot ride one. The plain-message busy gate already
         # demotes non-text input to queue for exactly this reason (#70253) — a /steer caption must
         # not be the one path that still drops the photo: queue the whole event instead (#132371).
@@ -3010,10 +3009,11 @@ class GatewayBusySessionMixin:
                 # A slash command dict carries the invocation's reply context (Slack); a platform
                 # object such as a Discord interaction is no chat message, so the turn gets none.
                 raw_message=event.raw_message if isinstance(event.raw_message, dict) else None,
-                message_id=event.message_id, channel_prompt=event.channel_prompt,
-                channel_context=event.channel_context, edit_revision=event.edit_revision,
-                inbound_merged=bool(getattr(event, "inbound_merged", False)),
-            ), adapter, reply):
+                message_id=event.message_id, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
+                edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply,
+                reply_to_message_id=event.reply_to_message_id, reply_to_text=event.reply_to_text,
+                reply_to_author_id=event.reply_to_author_id, reply_to_author_name=event.reply_to_author_name,
+                reply_to_is_own_message=event.reply_to_is_own_message), adapter, reply):
                 return None  # its commit sends the reply
             return reply
 

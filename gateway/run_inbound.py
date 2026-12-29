@@ -27,6 +27,7 @@ from gateway.inbound_reply_context import with_reply_pointer
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
+from session_rules.fork_markers import defuse_steer_origin
 from gateway.drain_notice import drain_notice
 from gateway.run_busy import chat_queue_in_process
 from gateway import inbound_record
@@ -2309,7 +2310,6 @@ class GatewayInboundMixin(
     def _prepend_inbound_reply_context(event: MessageEvent, source: SessionSource, message_text: str) -> str:
         """Prepend the reply-to pointer, then the Discord triggering-message note (outermost)."""
         message_text = with_reply_pointer(event, source, message_text)
-
         # Discord: the triggering message id goes on the per-turn user message, never the cached
         # system prompt — it changes every turn and would bust the agent-cache signature. It is
         # the OUTERMOST prefix so strip_discord_triggering_note can peel exactly it off the
@@ -2442,7 +2442,7 @@ class GatewayInboundMixin(
         message_text = self._prepend_inbound_media_file_notes(
             message_text, audio_file_paths, video_paths, self._inbound_original_names(event))
         message_text = self._prepend_inbound_document_notes(event, message_text)
-        return self._prepend_inbound_reply_context(event, source, f"{message_text}{attached}")
+        return self._prepend_inbound_reply_context(event, source, f"{message_text}{defuse_steer_origin(attached)}")
 
     async def _prepare_profile_scoped_inbound_message_text(
         self, *, event: MessageEvent, source: SessionSource, history: list[dict[str, Any]],

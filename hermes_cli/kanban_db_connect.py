@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from agent.deadline import poll_until
 from hermes_cli.kanban_board_ref import BoardRef, check_pin
 from hermes_cli.kanban_db_busy_cap import capped_ms, capped_seconds
+from hermes_cli.kanban_db_header import _validate_sqlite_header
 from hermes_cli.kanban_slow_write import TimedConnection, TxnClock
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing, is_busy_error
 from pathlib import Path
@@ -39,7 +40,6 @@ _INITIALIZED_PATHS: set[str] = set()
 # backup restored at the same path is a different file (or schema) and must be migrated again.
 _INITIALIZED_FILES: dict[str, tuple[int, int, int]] = {}
 _INIT_LOCK = threading.RLock()
-_SQLITE_HEADER = b"SQLite format 3\x00"
 _INIT_DEADLINE = ContextVar("kanban_init_deadline", default=None)
 DEFAULT_BUSY_TIMEOUT_MS = 120_000
 
@@ -478,55 +478,6 @@ def _maybe_checkpoint_wal(conn: sqlite3.Connection, db_path: Path) -> None:
         )
     except sqlite3.Error as exc:
         _kb._log.debug("kanban WAL checkpoint on %s skipped: %s", key, exc)
-
-
-def _looks_like_tls_record_at(data: bytes, offset: int) -> bool:
-    """Return True for a TLS record header at ``data[offset:]``."""
-    if len(data) < offset + 5:
-        return False
-    content_type, major, minor = data[offset], data[offset + 1], data[offset + 2]
-    length = int.from_bytes(data[offset + 3:offset + 5], "big")
-    return (
-        content_type in {0x14, 0x15, 0x16, 0x17}
-        and major == 0x03
-        and minor in {0x00, 0x01, 0x02, 0x03, 0x04}
-        and 0 < length <= 18432
-    )
-
-
-def _validate_sqlite_header(path: Path) -> None:
-    """Fail early with an actionable error for non-SQLite Kanban DB files.
-    ``sqlite3.connect()`` creates missing and zero-byte files, so those pass;
-    non-empty files must carry the SQLite header, so a corrupt page 0 isn't
-    collapsed into a generic PRAGMA error and the gateway's corrupt-board
-    handling can identify the board by fingerprint."""
-    try:
-        if path.stat().st_size == 0:
-            return
-    except OSError:
-        return
-    # Byte-level probe: must run BEFORE any connection to this path exists
-    # (read_header_bytes_preopen refuses once one is live, because the close()
-    # would cancel this process's POSIX locks). Its registry only sees tracked
-    # connections; a plain sqlite3.connect on the board (the board anchor, a
-    # helper) holds a descriptor it cannot see, so ask the descriptor table too
-    # (t_54b8e6cc).
-    from hermes_cli.sqlite_safe_read import process_holds_open_fd, read_header_bytes_preopen
-
-    if process_holds_open_fd(path):
-        return
-    head = read_header_bytes_preopen(path, length=64)
-    if head is None or head.startswith(_SQLITE_HEADER):
-        return
-    signature = ""
-    if head.startswith(b"SQLit") and _looks_like_tls_record_at(head, 5):
-        signature = " (TLS record header detected at byte offset 5)"
-    elif _looks_like_tls_record_at(head, 0):
-        signature = " (TLS record header detected at byte offset 0)"
-    raise sqlite3.DatabaseError(
-        "file is not a database: invalid SQLite header for "
-        f"{path}{signature}; first_32={head[:32].hex(' ')}"
-    )
 
 
 class KanbanDbCorruptError(RuntimeError):
@@ -1326,6 +1277,44 @@ def board_id_at(path: Path) -> str | None:
         return identity(conn)
 
 
+def _mark_initialized(path: Path, resolved: str, conn: sqlite3.Connection) -> None:
+    identity = _file_identity(path, conn)
+    if identity is not None:
+        _INITIALIZED_FILES[resolved] = identity
+    _INITIALIZED_PATHS.add(resolved)
+    _kb._install_status_audit_marker(conn)
+
+
+def _open_migrated(path: Path, resolved: str) -> Optional[sqlite3.Connection]:
+    """This process's first open of a board that needs no init work, without the init lock.
+
+    ``None`` sends the caller to the locked path: a new file, a stale integrity stamp (one process
+    runs the check, the others wait for its verdict), a receipt from other code, or any SQLite error
+    (diagnosed, repaired or retried there). Only reads happen here, so there is nothing to serialize."""
+    real = Path(resolved)
+    if (_FORCE_INITIALIZATION.get() or _missing_or_empty(real)
+            or not _integrity_stamp_is_fresh(real, _db_fingerprint(real))):
+        return None
+    from sqlite_support import preflight_db_writability
+    preflight_db_writability(path, db_label=f"kanban.db ({path.name})")
+    _validate_sqlite_header(path)
+
+    def _adopt(conn: sqlite3.Connection) -> bool:
+        if not _initialization_is_current(conn):
+            return False
+        _mark_initialized(path, resolved, conn)
+        return True
+
+    try:
+        conn, migrated = _open_configured(path, _adopt)
+    except sqlite3.Error:
+        return None
+    if migrated:
+        return conn
+    conn.close()
+    return None
+
+
 def _connect_readonly(path):
     from hermes_cli.sqlite_safe_read import connect_tracked
 
@@ -1439,6 +1428,10 @@ def connect(
             path,
         )
 
+    conn = _open_migrated(path, resolved)
+    if conn is not None:
+        return conn
+
     with _cross_process_init_lock(path):
         # Read-only file/sidecar preflight first, so a stray read-only kanban.db
         # fails actionably instead of "attempt to write a readonly database".
@@ -1483,11 +1476,7 @@ def connect(
                 _record_initialization(conn)
             # After the last DDL, also when another process already migrated the
             # board: the identity carries the schema cookie.
-            identity = _file_identity(path, conn)
-            if identity is not None:
-                _INITIALIZED_FILES[resolved] = identity
-            _INITIALIZED_PATHS.add(resolved)
-            _kb._install_status_audit_marker(conn)
+            _mark_initialized(path, resolved, conn)
 
         try:
             conn, _ = _open_initialized_with_retry(path, _init_if_needed)

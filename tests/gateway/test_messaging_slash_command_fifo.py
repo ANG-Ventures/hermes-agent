@@ -339,6 +339,36 @@ async def test_queued_ack_follows_the_commit(monkeypatch, command, agent, ack):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('turn', ['no_agent', 'starting', 'ended'])
+@pytest.mark.parametrize('quote', ['the relay drops', None])  # None: the message replied to is deleted
+async def test_a_steer_queued_at_a_turn_edge_keeps_its_reply_target(turn, quote):
+    """``/steer fix this`` sent as a reply while a turn starts or has just ended ran as bare "fix this"."""
+    from types import SimpleNamespace
+
+    from gateway.config import GatewayConfig, Platform
+    from gateway.platforms.event import MessageEvent, MessageType
+    from gateway.run import _AGENT_PENDING_SENTINEL, GatewayRunner
+    from gateway.session import SessionSource
+
+    runner, queued = GatewayRunner(config=GatewayConfig()), []
+    runner._delivery_adapter_for = lambda source: SimpleNamespace()
+
+    async def queue(key, event, turn_event, adapter, reply):
+        queued.append(turn_event)
+        return True
+    runner._queue_command_turn = queue
+    runner._session_state('key').turn.agent = {
+        'no_agent': None, 'starting': _AGENT_PENDING_SENTINEL, 'ended': SimpleNamespace(steer=lambda text: False)}[turn]
+    source = SessionSource(platform=Platform.DISCORD, chat_id='1571', chat_type='dm', user_id='7')
+    event = MessageEvent(text='/steer fix this', message_type=MessageType.COMMAND, source=source, message_id='1587',
+                         reply_to_message_id='1586', reply_to_text=quote, reply_to_author_id='9',
+                         reply_to_author_name='Apollo', reply_to_is_own_message=True, native_reply=True)
+    await runner._busy_steer_command(event, 'key', source)
+    assert [e.text for e in queued] == ['fix this']
+    assert queued[0].reply_context() == event.reply_context()
+
+
+@pytest.mark.asyncio
 async def test_queued_approval_word_is_a_turn_never_an_approval(monkeypatch):
     """Keep working: ``/queue yes`` queues a user turn; it never answers a blocking dangerous-command
     approval the way a typed "yes" does."""

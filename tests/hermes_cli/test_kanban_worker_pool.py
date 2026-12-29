@@ -119,7 +119,7 @@ def _write_pool(fleet: Path, *, roles=None, sidecar=None):
 
 
 @pytest.mark.parametrize("bad", [
-    {"roles": {}, "state": "active"},
+    {"roles": [], "state": "active"},
     {"roles": {"kanban-worker": {"slots": 0}}, "state": "active"},
     {"roles": {"kanban-worker": {}}, "state": "invalid"},
     None,
@@ -128,14 +128,14 @@ def test_reader_quarantines_invalid_role_host_not_whole_fleet(tmp_path, bad):
     roles = {"schema": 1, "hosts": {
         "ace-ai": {"roles": {"kanban-worker": {}}, "state": "active"},
         "ace-media": bad,
-        "studio-arm": {"roles": {}, "state": "active"},
+        "studio-arm": {"roles": None, "state": "active"},
     }}
     _write_pool(tmp_path, roles=roles)
     cfg = kwp.read_pool(tmp_path)
     assert cfg.refused is None
     assert [h.name for h in cfg.pool_hosts] == ["ace-ai"]
     assert any("ace-media" in w and "host dropped" in w for w in cfg.warnings)
-    assert any("studio-arm" in w and "non-empty" in w for w in cfg.warnings)
+    assert any("studio-arm" in w and "must be an object" in w for w in cfg.warnings)
     # Authoring validators remain strict; only the runtime read quarantines rows.
     with pytest.raises(kwp.PoolError):
         kwp.parse_roles(roles)
@@ -156,7 +156,7 @@ def test_reader_drops_a_host_row_that_is_not_an_object(tmp_path, bad):
 
 def test_reader_incident_shape_keeps_n_minus_one_hosts(tmp_path):
     """2026-11-07 11:54: review-worker cut from every row left studio-arm ``roles: {}``
-    and the whole file was refused (pool=0). Only studio-arm may drop now."""
+    and the whole file was refused (pool=0). An empty map serves no role (nas-fleet, 2026-12-25): no pool host, no warning."""
     roles = {"schema": 1, "hosts": {
         "ace-ai": {"roles": {"kanban-worker": {}, "ci-runner": {}}, "state": "active"},
         "ace-media": {"roles": {"kanban-worker": {}}, "state": "active"},
@@ -166,8 +166,7 @@ def test_reader_incident_shape_keeps_n_minus_one_hosts(tmp_path):
     cfg = kwp.read_pool(tmp_path)
     assert cfg.refused is None
     assert [h.name for h in cfg.pool_hosts] == ["ace-ai", "ace-media"]
-    assert [w for w in cfg.warnings if "studio-arm" in w] == [
-        "kanban pool: fleet-roles.json: host studio-arm: roles must be a non-empty object (host dropped)"]
+    assert [w for w in cfg.warnings if "studio-arm" in w] == []
 
 
 def test_reader_envelope_errors_still_refuse_the_file(tmp_path):
