@@ -13,8 +13,9 @@ imports the engine and introduces no import cycle.
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, List
 
+from agent.preserved_thinking import preserve_thinking_enabled, strip_thinking_at_boundary
 from agent.turn_context import drop_stale_api_content
 
 from .escalation import _strip_reasoning_blocks
@@ -179,3 +180,23 @@ def _should_drop_active_assistant_message(msg: Dict[str, Any]) -> bool:
     if msg.get("tool_calls"):
         return False
     return _clean_active_assistant_message(msg) is None
+
+
+def _sent_fields(row: Dict[str, Any]) -> tuple:
+    return row.get("role"), row.get("api_content") or row.get("content") or "", row.get("tool_calls") or []
+
+
+def strip_unbound_thinking(
+    before: List[Dict[str, Any]], after: List[Dict[str, Any]], provider: str, base_url: str,
+) -> List[Dict[str, Any]]:
+    """``after`` without the thinking blocks a rewrite of ``before`` made worthless, by the host compressor's own
+    strip and route check (``agent.preserved_thinking``). A block is signed against everything before it, so the
+    API drops it on every later request once an earlier row changed: a compaction changes the start, hence every
+    kept turn. Turns ahead of the first changed row keep theirs. Text, tool calls and their order stay; the rows
+    passed in are not mutated."""
+    changed = next((i for i, (old, new) in enumerate(zip(before, after)) if _sent_fields(old) != _sent_fields(new)),
+                   min(len(before), len(after)))
+    if changed >= len(after) or not preserve_thinking_enabled(provider, base_url=base_url):
+        return after
+    return after[:changed] + [
+        strip_thinking_at_boundary(dict(row)) if row.get("role") == "assistant" else row for row in after[changed:]]
