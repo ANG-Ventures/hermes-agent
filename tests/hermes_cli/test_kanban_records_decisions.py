@@ -199,3 +199,20 @@ def test_linear_rebuild(home, monkeypatch):
             lin.rebuild(b, enr, transport)
             assert rows(b) == rows(a)[:1] == [("round_cap", "card", "lifted", "machine", None)]
             assert rows(a)[1:] == [("waiver", "local", "waived", "machine", None)]
+
+
+def test_human_sendback_failure(home, conn, monkeypatch):
+    import shlex
+    from tests.hermes_cli.test_kanban_human_review_sendback import SESSION, _claim, _coverage_json, cli
+
+    rec.switch(home, decisions="on")
+    tid = kb.create_task(conn, title="human review", assignee="builder", session_id=SESSION)
+    assert kb.claim_task(conn, tid)
+    assert kb.request_review(conn, tid, summary="ready", reviewer="human", force=True)
+    run = _claim(monkeypatch, tid)
+    conn.execute("CREATE TRIGGER reject_waiver BEFORE INSERT ON decisions WHEN NEW.kind='waiver' "
+                 "BEGIN SELECT RAISE(ABORT, 'no waiver'); END")
+    out = cli.run_slash(f'request-changes {tid} "ungraded-run: job" --coverage {shlex.quote(_coverage_json())}')
+    assert "no waiver" in out, out
+    assert kb.get_task(conn, tid).current_run_id == run
+    assert not kb.list_comments(conn, tid)

@@ -16526,6 +16526,7 @@ def request_changes(
     claimer: Optional[str] = None,
     coverage: Optional[str] = None,
     session_ref: Optional[str] = None,
+    human_mirror: Optional[tuple[str, Optional[str]]] = None,
     operator: Optional[str] = None,
     operator_kind: Optional[str] = None, merge_main: bool = False, answer_ok: bool = False, nested: bool = False,
 ) -> tuple[bool, Optional[str]]:
@@ -16790,6 +16791,12 @@ def request_changes(
                 },
                 run_id=run_id,
             )
+        if human_mirror is not None:
+            # Bind the human verdict to the run just closed, including a parked
+            # review opened above. A rejected comment rolls back the handoff.
+            body, mirror_session = human_mirror
+            add_comment(conn, task_id, comment_author, body,
+                        run_id=int(current_run_id), session_ref=mirror_session)
         return True, implementer
 
     try:
