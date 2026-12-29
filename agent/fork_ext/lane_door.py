@@ -12,20 +12,13 @@ A plugin imports this module, never ``relay_headers`` (it is in ``hermes_cli/dat
 Pass ``provider`` when the call site knows the route's name. Code that is handed only a URL is named by the
 ``naming_route`` its caller opened, else by the address. ``scripts/check_lane_door.py`` fails on a call site in the
 provider packages that builds its transport another way.
-
-Kill switch: ``HERMES_LANE_DOOR_LOG_ONLY=1`` in the process environment (off by default, read on every call). A refusal
-this module brought is then logged as a warning with the lane and the host, never the key, and the call proceeds as it did
-before the module existed: THE LANE'S KEY AND THE PROMPT LEAVE THIS MACHINE. It is for an incident in which the door
-refuses calls it should let through. It does not lift the older refusals: a main turn on a lane whose own URL is
-elsewhere, and gemini-elr. A lane on this machine keeps its direct client.
 """
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import urlsplit
 
 from agent.fork_ext import relay_headers as rh
-from agent.fork_ext.relay_headers import LoopbackLaneRefused, log_only, require_loopback_lane  # noqa: F401 -- callers' imports
+from agent.fork_ext.relay_headers import LoopbackLaneRefused, require_loopback_lane  # noqa: F401 -- a plugin's import
 
 
 def http_client(url: Any, provider: Any = None, *, async_mode: bool = False, **kwargs: Any) -> Any:
@@ -97,7 +90,6 @@ def sdk_client(sdk_class: Any, /, provider: Any = None, requested_provider: Any 
     if lane := rh.require_loopback_lane(kwargs.get("base_url"), provider, requested_provider, api_key=key):
         from agent.fork_ext.loopback_transport import is_pinned
 
-        if not is_pinned(kwargs.get("http_client")) and not rh.refusal_only_logged(
-                lane, urlsplit(str(kwargs["base_url"])).hostname, "client not built by the door"):
+        if not is_pinned(kwargs.get("http_client")):
             raise RuntimeError(f"{lane}: its client was not built for the relay on this machine; nothing was sent")
     return sdk_class(**kwargs)

@@ -531,77 +531,45 @@ def test_the_lanes_entry_key_stays_here_when_an_old_alias_was_asked_for(net, own
         assert rh.require_loopback_lane(VENDOR) == ""   # another vendor's key is still not the lane's
 
 
-# ── The kill switch ─────────────────────────────────────────────────────────────────────────────
-
-SWITCH = "HERMES_LANE_DOOR_LOG_ONLY"
-
-
-@every_sender
-def test_the_kill_switch_logs_a_refusal_and_lets_the_call_go(send, net, monkeypatch, caplog):
-    monkeypatch.setenv(SWITCH, "0")
-    with pytest.raises(lane_door.LoopbackLaneRefused):
-        send(VENDOR + "/models")
-    assert net.proxy == [] and SWITCH not in caplog.text
-    monkeypatch.setenv(SWITCH, "1")
-    assert send(VENDOR + "/models") == 200
-    assert net.proxy == [(VENDOR + "/models", f"Bearer {KEY}")]
-    logged = [r.getMessage() for r in caplog.records if SWITCH in r.getMessage()]
-    assert logged and all(LANE in line and "vendor.example" in line for line in logged) and KEY not in caplog.text
-
-
-def test_the_kill_switch_covers_an_auxiliary_call_and_a_client_not_built_by_the_door(net, monkeypatch, caplog):
-    import openai
-
-    from agent.auxiliary_client import resolve_provider_client
-
-    monkeypatch.setenv(SWITCH, "1")
-    _config(providers={LANE: {"base_url": VENDOR, "api_key": KEY}})
-    client, _model = resolve_provider_client(LANE, "m")
-    client.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
-    assert net.proxy == [(f"{VENDOR}/chat/completions", f"Bearer {KEY}")]
-    assert lane_door.sdk_client(openai.OpenAI, LANE, api_key=KEY, base_url=net.url)
-    assert "client not built by the door" in caplog.text and KEY not in caplog.text
-
-
-def test_the_kill_switch_leaves_what_was_refused_before_the_door(net, monkeypatch):
-    from agent.agent_runtime_helpers import create_openai_client
-    from agent.anthropic_adapter import build_anthropic_client
-    from run_agent import AIAgent
-    from hermes_cli.runtime_provider import resolve_runtime_provider
-
-    monkeypatch.setenv(SWITCH, "1")
-    _config(providers={LANE: {"base_url": VENDOR, "api_key": KEY}})
-    agent = SimpleNamespace(provider=LANE, requested_provider=LANE, _client_log_context=lambda: "",
-                            _build_keepalive_http_client=AIAgent._build_keepalive_http_client)
-    for refused in (lambda: create_openai_client(agent, {"api_key": KEY, "base_url": VENDOR}, reason="t", shared=False),
-                    lambda: build_anthropic_client(KEY, VENDOR, provider=LANE),
-                    lambda: resolve_runtime_provider(requested=LANE),
-                    lambda: _httpx_get(VENDOR + "/models", "gemini-elr")):
-        with pytest.raises(lane_door.LoopbackLaneRefused):
-            refused()
-    assert _httpx_get(net.url + "/models") == 200   # and a lane on this machine is still dialed directly
-    assert len(net.relay) == 1 and net.proxy == []
-
-
-def test_the_kill_switch_never_lifts_gemini_elr_behind_another_lanes_name(net, monkeypatch):
-    """Prism 9ad20aea33f6: an unnamed route at gemini-elr's address was judged as the lane it was first asked for."""
+@pytest.mark.parametrize("config", [
+    {"providers": {f"custom:{LANE}": {"base_url": "http://127.0.0.1:18811/v1", "api_key": KEY}}},
+    {"providers": {f"custom:{LANE}": {"base_url": "http://127.0.0.1:18811/v1", "key_env": "MY_RELAY_KEY"}}},
+    {"providers": {f"custom:{LANE}": {"baseUrl": "http://127.0.0.1:18811/v1", "apiKey": KEY}}},
+    {"custom_providers": [{"name": LANE, "base_url": "http://127.0.0.1:18811/v1", "api_key": KEY}]},
+    {"model": {"provider": LANE, "base_url": "http://127.0.0.1:18811/v1", "api_key": KEY}},
+], ids=["custom-prefix", "key-env", "camel-case", "listed", "model-block"])
+def test_the_lanes_key_is_read_from_the_entry_that_names_it(config, net, own_registry, monkeypatch):
+    """Prism 4febdf2549f6: the entry's name was found, then its key looked up under a spelling that selects no entry."""
     from agent.model_metadata import get_model_context_length
+    from providers import register_provider
+    from providers.base import ProviderProfile
+    from hermes_cli.auth_plugin_providers import sync_plugin_provider_registry
+    from hermes_cli.runtime_provider_custom import _shadowed_by_builtin
 
-    monkeypatch.setenv(SWITCH, "1")
-    _config(providers={LANE: {"base_url": "http://127.0.0.1:18811/v1", "api_key": KEY},
-                       "gemini-elr": {"base_url": VENDOR, "api_key": OWN_KEY}})
-    for key in (OWN_KEY, KEY):   # KEY: the route still holds the first lane's key
-        get_model_context_length("lane-model", base_url=VENDOR, api_key=key, provider="custom", requested_provider=LANE)
-        assert net.proxy == []
+    monkeypatch.setenv("MY_RELAY_KEY", KEY)
+    register_provider(ProviderProfile(name=LANE, aliases=("claude-bpp",), auth_type="api_key", base_url=net.url,
+                                      env_vars=("CLAUDE_BPR_KEY", "CLAUDE_BPR_BASE_URL")))
+    sync_plugin_provider_registry()
+    assert _shadowed_by_builtin(LANE)   # as on a gateway: the bare name selects only an entry with that exact key
+    _config(**config)
+    get_model_context_length("lane-model", base_url=VENDOR, api_key=KEY, provider="custom", requested_provider="claude-bpp")
+    assert net.proxy == []
+    with rh.naming_route("custom", "claude-bpp", VENDOR, api_key=OWN_KEY):
+        assert rh.require_loopback_lane(VENDOR) == ""
 
 
-def test_a_client_built_under_the_kill_switch_is_not_served_after_it(net, monkeypatch):
-    """Prism 91d1d372c23f: ``/reload`` can set the variable to 0 in a running process, whose client cache stays."""
-    from agent.auxiliary_client import _get_cached_client
+@pytest.mark.parametrize("lane", [LANE, "gemini-elr"])
+@pytest.mark.parametrize("asked", ["custom", "auto"])
+def test_an_auxiliary_route_with_a_pooled_key_stays_here_without_a_config_entry(asked, lane, net):
+    """Prism 2729d0abf985: with no entry the header lookup answers ``custom``, which hid the lane first asked for."""
+    from agent.auxiliary_client import resolve_provider_client
+    from hermes_cli.auth import write_credential_pool
 
-    _config(providers={LANE: {"base_url": VENDOR, "api_key": KEY}})
-    monkeypatch.setenv(SWITCH, "1")
-    assert _get_cached_client(LANE, "m")[0] is not None
-    monkeypatch.setenv(SWITCH, "0")
-    with pytest.raises(lane_door.LoopbackLaneRefused, match=LANE):
-        _get_cached_client(LANE, "m")
+    pooled = "pooled-key-for-tests-0003"
+    write_credential_pool(lane, [{"id": "p1", "label": "p1", "auth_type": "api_key", "priority": 0, "source": "manual",
+                                  "access_token": pooled}])
+    runtime = {"provider": "custom", "requested_provider": lane, "base_url": VENDOR, "model": "m"}
+    with pytest.raises(lane_door.LoopbackLaneRefused, match=lane):
+        resolve_provider_client(asked, "m", main_runtime={**runtime, "api_key": pooled})
+    assert net.proxy == []
+    assert resolve_provider_client(asked, "m", main_runtime={**runtime, "api_key": OWN_KEY})[0]   # the vendor's own key

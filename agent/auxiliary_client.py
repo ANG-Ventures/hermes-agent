@@ -5534,8 +5534,8 @@ def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
                            get_custom_provider_extra_headers(custom_base, provider_name=(_hname := route_name or runtime_header_name(main_runtime, req.explicit_base_url or custom_base, custom_key) or custom_header_name(provider, req.original_provider, req.explicit_base_url or custom_base, custom_key))))
         if _custom_headers:
             extra["default_headers"] = _custom_headers
-        require_loopback_lane(_clean_base, None, _hname or (main_runtime or {}).get("requested_provider"), api_key=custom_key)
-        with naming_route(None, _hname, _clean_base, api_key=custom_key):  # the entry a bare ``custom`` runtime was selected as
+        require_loopback_lane(_clean_base, None, _asked := (_hname if _hname and _hname != "custom" else (main_runtime or {}).get("requested_provider")), api_key=custom_key)
+        with naming_route(None, _asked, _clean_base, api_key=custom_key):  # what the runtime was asked for: ``custom`` is only a header name
             client = _create_openai_client(api_key=custom_key, base_url=_clean_base, **extra)
         client = _wrap_transport(req, client, final_model, wrap_base or custom_base, custom_key, _hname)  # its headers too
         return _route_client(req, client, final_model)
@@ -6260,7 +6260,7 @@ def _client_cache_key(
     # otherwise share one client across multiplex profiles holding different credentials.
     return (hermes_home_key(), provider, async_mode, base_url or "", api_key_key, api_mode or "", runtime_key, is_vision, task_key, pool_hint, model_key,
             _borrowed_main_credential_key(provider, base_url, api_key, runtime),  # then the named entry: a sibling's headers differ
-            runtime.get("requested_provider", "") if _normalize_aux_provider(provider) in {"auto", "custom"} else "", lane_door.log_only())  # its kill switch
+            runtime.get("requested_provider", "") if _normalize_aux_provider(provider) in {"auto", "custom"} else "")
 
 
 def _borrowed_main_credential_key(provider: str, base_url: Optional[str], api_key: Any, runtime: dict[str, Any]) -> tuple:
