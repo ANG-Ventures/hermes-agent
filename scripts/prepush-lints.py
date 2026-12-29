@@ -3,13 +3,13 @@
 
 The pool's git pre-push hook (hermes-home ``scripts/worker-pre-push.sh``, on every worker host) runs the pushed
 checkout's own ``scripts/prepush-lints.py`` and refuses the push when it exits non-zero. This is that file for
-hermes-agent: ``scripts/check --blocking`` on the pushed commit, against its merge-base with main. CI does not hold a
+hermes-agent: the pushed commit's own ``scripts/check --blocking`` on that commit, against its merge-base with main. CI does not hold a
 merge here, so between 2026-12-26 and 12-29 ten pull requests merged with findings their own lint job had not
 reported yet. ``scripts/pre_push.py`` is another thing: the opt-in hook of a contributor's clone
 (``scripts/check --install-hook pre-push``).
 
 Exit 1 refuses, and only for a finding the push adds. A failed check runs again on the merge-base; when every line it
-prints was printed there too (line numbers aside), the finding is main's: it is named and the push goes on.
+prints was printed there too (line numbers and counts aside), the finding is main's: it is named and the push goes on.
 Anything else (no merge-base, no Python 3.11, a crash, the time limit) prints why nothing was judged and lets the push
 go on: CI still judges it.
 
@@ -31,6 +31,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 TAG = "pre-push lints:"
@@ -40,6 +41,9 @@ WORKER_ENV = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE")
 _CARD = re.compile(r"(?:^|/)(?:kb-)?(t_[0-9a-f]{8})(?=/|$|[-_.])")
 _BLOCK = re.compile(r"^=== (\S+) \((failed|ok)\) ===$")
 _SNAPSHOT = re.compile(r"\S*hermes-check-tree-[^/\\\s]+[/\\]tree[/\\]?")
+# ``:27:5`` after a path, and a number that stands alone (a count, "line 27", a source gutter). Digits inside a name, a
+# rule id or an address (``test_case2.py``, ``E402``, ``10.0.0.5:8080``) say which finding it is and stay.
+_POSITION = re.compile(r"(?<!\d):\d+(?::\d+)?(?!\w|\.\w)|(?<![\w.:/-])\d+(?![\w/-]|\.\w)")
 _NEW_ENOUGH = "import sys; raise SystemExit(sys.version_info < (3, 11))"
 
 
@@ -122,8 +126,8 @@ def failures(report):
 
 
 def _comparable(lines):
-    """Finding lines without what moves when nothing about them changed: the snapshot's path and every number."""
-    return collections.Counter(re.sub(r"\d+", "N", _SNAPSHOT.sub("", line)).strip() for line in lines if line.strip())
+    """Finding lines without what moves when nothing about them changed: the snapshot's path, positions and counts."""
+    return collections.Counter(_POSITION.sub("N", _SNAPSHOT.sub("", line)).strip() for line in lines if line.strip())
 
 
 def added(head, base):
@@ -132,10 +136,25 @@ def added(head, base):
             if name not in base or _comparable(lines) - _comparable(base[name]) or not _comparable(lines)]
 
 
-def check(py, top, deadline, *args):
-    """(exit code, report) of the checkout's scripts/check."""
-    done = subprocess.run([py, os.path.join(top, "scripts", "check"), "--blocking"] + list(args), cwd=top,
-                          env=clean_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+def checker(top, sha, tmp):
+    """(directory, environment) to run ``sha``'s own scripts/check in: the work tree may hold another one."""
+    tree = os.path.join(tmp, "checker")
+    os.mkdir(tree)
+    # uv installs there, and a worker's push from execute_code has a PATH without it: no ruff, so nothing was judged.
+    path = os.pathsep.join([os.environ.get("PATH", os.defpath), os.path.expanduser("~/.local/bin")])
+    env = dict(clean_env(), GIT_DIR=git(top, "rev-parse", "--absolute-git-dir"), PATH=path)
+    # scripts/check and what it imports; the tree it judges is a snapshot it makes itself.
+    subprocess.run(["git", "--work-tree=" + tree, "checkout", sha, "--", "scripts", "hermes_agent"], cwd=tree,
+                   env=dict(env, GIT_INDEX_FILE=os.path.join(tmp, "index")), stdin=subprocess.DEVNULL,
+                   capture_output=True, timeout=60, check=True)
+    return tree, env
+
+
+def check(py, where, deadline, *args):
+    """(exit code, report) of the scripts/check that ``checker`` laid out."""
+    tree, env = where
+    done = subprocess.run([py, os.path.join(tree, "scripts", "check"), "--blocking"] + list(args), cwd=tree,
+                          env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, encoding="utf-8", errors="replace", timeout=max(1.0, deadline - time.monotonic()),
                           check=False)
     return done.returncode, done.stdout
@@ -143,6 +162,11 @@ def check(py, top, deadline, *args):
 
 def judge(py, top, remote, ref):
     """True when the push of this ref is refused."""
+    with tempfile.TemporaryDirectory(prefix="hermes-prepush-") as tmp:
+        return _judge(py, top, remote, ref, tmp)
+
+
+def _judge(py, top, remote, ref, tmp):
     start = time.monotonic()
     local, sha, target = ref[0], ref[1], ref[2]
     if not sha.strip("0") or target == "refs/heads/main" or target.startswith("refs/tags/"):
@@ -157,14 +181,15 @@ def judge(py, top, remote, ref):
     if base == sha:
         return False
     deadline = start + TIME_LIMIT_S
-    code, report = check(py, top, deadline, "--commit", sha, "--base", base)
+    where = checker(top, sha, tmp)
+    code, report = check(py, where, deadline, "--commit", sha, "--base", base)
     head = failures(report)
     if code != 0 and not head:
         say("%s not judged: scripts/check exited %d; CI judges it\n%s" % (local, code, report[-2000:].strip()))
         return False
     mine = []
     if head:
-        _, at_base = check(py, top, deadline, "--full", "--only", ",".join(head), "--commit", base, "--base", base)
+        _, at_base = check(py, where, deadline, "--full", "--only", ",".join(head), "--commit", base, "--base", base)
         mine = added(head, failures(at_base))
         inherited = [name for name in head if name not in mine]
         if inherited:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -56,6 +57,39 @@ def test_a_finding_main_already_has_does_not_refuse_but_a_second_one_does(repo):
     assert "red before this push too" in done.stderr and "shebangs" in done.stderr
     done = _push(repo, _commit(repo, {"new.sh": _BAD_SHEBANG + "[[ a ]]\n"}))
     assert done.returncode == 1 and "new.sh" in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize("stale", ["raise SystemExit('unrecognized arguments: --blocking')\n", "raise SystemExit(0)\n"])
+def test_the_pushed_commits_own_checker_judges_it_whatever_the_work_tree_holds(repo, stale):
+    sha = _commit(repo, {"hermes_cli/kanban_new.py": _KEY})
+    _write(repo, {"scripts/check": stale, "scripts/code_health/gitio.py": "raise RuntimeError('work tree engine')\n"})
+    done = _push(repo, sha)
+    assert done.returncode == 1 and "hermes_cli/kanban_new.py:2" in done.stderr, done.stderr
+    assert _git(repo, "status", "--porcelain", "--", "hermes_cli") == ""
+
+
+def test_a_finding_in_another_numbered_file_is_not_the_inherited_one(repo):
+    _git(repo, "mv", "old.sh", "case1.sh")
+    _git(repo, "commit", "-q", "-m", "main has case1.sh")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    done = _push(repo, _commit(repo, {"case1.sh": "[[ a ]]\n", "case2.sh": _BAD_SHEBANG + "[[ a ]]\n"}))
+    assert done.returncode == 1 and "case2.sh" in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize(("head", "base", "new"), [
+    ("tests/test_case2.py:27:5: E402 late", "tests/test_case1.py:12:5: E402 late", True),
+    ("a.py:27: E402 late", "a.py:27: E401 late", True),
+    ("FAIL a.py:3 literal ('10.0.0.5:8080')", "FAIL a.py:3 literal ('10.0.0.6:8080')", True),
+    ("a.py:27:5: E402 late", "a.py:9:12: E402 late", False),
+    ("check: 1 violation(s)", "check: 12 violation(s)", False),
+    ("27 | import os", "9 | import os", False),
+    ("x (bound at line 27 to a value)", "x (bound at line 9 to a value)", False),
+])
+def test_only_positions_and_counts_are_ignored_against_the_merge_base(head, base, new):
+    spec = importlib.util.spec_from_file_location("_prepush_lints", REPO / "scripts/prepush-lints.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.added({"guard": [head]}, {"guard": [base]}) == (["guard"] if new else [])
 
 
 def test_a_push_nothing_can_judge_goes_on(repo):
