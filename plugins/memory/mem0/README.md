@@ -135,22 +135,33 @@ The surface is the platform's label. The sender is the display name the platform
 merged from several people's messages names them all. Examples:
 `Telegram, sender Dana`, `Slack, sender U0123`, `Slack, bot Relay`, `Local session at the machine, the owner`,
 `Telegram, sender not known`. A turn the gateway started itself (a finished process, a scheduled wake) reads
-`Telegram, automatic notice, not a person's words`.
+`Telegram, automatic notice, not a person's words`. In a merged turn a bot is `bot Relay` behind the people:
+`Telegram, sender Dana and bot Relay`. The line says who wrote in the turn, not who wrote which part of a merged text:
+the messages stand one after another without names.
 
 In a shared chat somebody else may write while a turn runs. What happens then depends on `display.busy_input_mode`:
 
 - `queue`: that message becomes its own turn, under its sender's name.
-- `steer`: a message the running turn did not read becomes the next turn, under its own sender's name. One the turn did
-  read is in no document (with the setting on or off).
-- `interrupt` (the default): the message corrects the running turn, and one document holds both. The first line names
-  everyone, and each message stands behind its sender's name: `user: Dana: I ordered gloves`, then
-  `Lee, during the turn: please order masks`. A correction by the turn's own sender adds no names.
-  Two accounts with one display name get their ids behind it (`Sam (U1)`). When the names push the turn over the
-  16,000-character limit, or cut a reply that fits without them, only the first line names the senders.
+- `steer`: a message the running turn did not read becomes the next turn, under its own sender's name. **One the turn
+  did read is in no document**, with the setting on or off.
+- `interrupt` (the default): it depends on what the turn is doing when the message comes.
+  - The model is answering: the message corrects the running turn, and one document holds both. The first line names
+    everyone, and each message stands behind its sender's name: `user: Dana: I ordered gloves`, then
+    `Lee, during the turn: please order masks`. A correction by the turn's own sender adds no names.
+    Two accounts with one display name get their ids behind it (`Sam (U1)`). When the names push the turn over the
+    16,000-character limit, or cut a reply that fits without them, only the first line names the senders.
+  - A tool is running: the message is handed over as in `steer`. **Once the turn has read it, it is in no document.**
+  - The turn runs in the Codex app-server: the message goes to Codex directly and is in no document.
+
+Where messages stand behind names, every further line of a message starts with `> `, so nobody can write a line that
+reads as somebody else's. A turn without such names whose text holds a line of that form (`..., during the turn:` or
+`user:`) has `> ` before every line.
+
+Text from a Desktop or API client carries no sender. In a shared chat it is `an unknown sender`'s (a turn of nothing
+else: `sender not known`), never the opener's; in a DM it counts as the one person's.
 
 Before hermes-agent had this (t_cca42d0c, 2026-12-29) only `queue` was safe in a shared chat: `steer` and `interrupt`
-stored the second person's words under the first one's name. A gateway still on an older build needs `queue`. Text
-steered in from a Desktop or API client of the same chat carries no sender, so it is still stored as the turn's.
+stored the second person's words under the first one's name. A gateway still on an older build needs `queue`.
 
 The setting is read when a provider is built (a new session). Turns stored before keep their text, and `memory_conclude`
 saves get no such line.

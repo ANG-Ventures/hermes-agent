@@ -58,8 +58,8 @@ _SENDERS = _Senders()
 
 @contextlib.contextmanager
 def steer_senders(senders: Optional[tuple]):
-    """Who wrote the text a ``steer()``/``redirect()`` on this thread inside the block hands over: ``(id, name)`` per
-    person, None when the surface does not say. For memory attribution only. A context, not a keyword, for the
+    """Who wrote the text a ``steer()``/``redirect()`` on this thread inside the block hands over (``turn_author.UNKNOWN``
+    has the shape), None when the surface does not say. For memory attribution only. A context, not a keyword, for the
     reason ``late_result_nudge`` is one."""
     prev, _SENDERS.now = _SENDERS.now, senders
     try:

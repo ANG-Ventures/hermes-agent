@@ -21,7 +21,7 @@ import re
 from typing import Any, NamedTuple
 
 from agent.interrupt_control import steer_senders
-from agent.turn_author import MACHINERY_SENDER, sender_names
+from agent.turn_author import NOTICE, UNKNOWN, joined_names, joint_senders, sender_names
 
 KEY = "inbound_record"
 # Telegram ``Message`` media attributes, checked in order; the first one present names the record's ``kind``.
@@ -112,8 +112,8 @@ def mark_merged(target: Any, *others: Any) -> None:
 
 
 def _senders(event: Any) -> tuple:
-    """``(id, name)`` of everyone whose words *event* holds: its own sender, or those of the batch it became. The
-    sender rides on the event, else its source (a shared observed-group source has no user)."""
+    """Everyone whose words *event* holds, ``(id, name)`` or a bot's ``(id, name, True)``: its own sender, or those of
+    the batch it became. The sender rides on the event, else its source (a shared observed-group source has no user)."""
     if batch := getattr(event, "_senders", None):
         return tuple(map(tuple, batch))   # lists when the event was replayed after a restart
     source = getattr(event, "source", None)
@@ -121,38 +121,41 @@ def _senders(event: Any) -> tuple:
     sender_id, name = getattr(who, "user_id", None) or None, getattr(who, "user_name", None) or None
     if name is None and sender_id is not None and sender_id == getattr(source, "user_id", None):
         name = getattr(source, "user_name", None) or None
-    return ((sender_id, name),)
+    return (_sender(source, sender_id, name),)
 
 
-_NOTICE = ((None, MACHINERY_SENDER),)
+def _sender(source: Any, sender_id: Any, name: Any) -> tuple:
+    """One sender of ``_senders``. ``is_bot`` is the flag of *source*'s own user."""
+    is_bot = bool(getattr(source, "is_bot", False)) and getattr(source, "user_id", None) in (None, sender_id)
+    return (sender_id, name, True) if is_bot else (sender_id, name)
 
 
 def steering(event: Any, internal: bool) -> Any:
     """``interrupt_control.steer_senders`` of the words *event* steers into a running turn: unknown without an event."""
-    return steer_senders(_NOTICE if internal else _senders(event) if event is not None else None)
+    return steer_senders(NOTICE if internal else _senders(event) if event is not None else None)
 
 
 def drained_senders(attrs: dict, text: str) -> Any:
-    """``(id, name)`` of everyone whose steer is in *text*, the agent's last steer drain: read off the drained parts,
-    never by matching words, which two people may share. A part nobody recorded a sender for is an unknown sender's
-    beside the others'; None when no person's part says, and for a drain that kept no parts (a stand-in agent)."""
+    """``joint_senders`` of the steers in *text*, the agent's last steer drain: read off the drained parts, never by
+    matching words, which two people may share. None for a drain that kept no parts (a stand-in agent)."""
     drained, parts = attrs.get("_steer_last_drain") or (None, None)
-    who = [part.senders for part in parts] if parts and drained == text else []
-    if not any(w and w != _NOTICE for w in who):
-        return None
-    return tuple(dict.fromkeys(s for w in who for s in w or ((None, None),)))
+    return joint_senders(part.senders for part in parts) if parts and drained == text else None
 
 
-def leftover_senders(meta: Any) -> Any:
-    """``MessageEvent._senders`` of the turn an unread steer becomes; None = nobody recorded them."""
-    return getattr(meta, "senders", None)
+def leftover_senders(meta: Any, source: Any) -> Any:
+    """``MessageEvent._senders`` of the turn an unread steer becomes; None = *source*'s own user, for notices alone and in
+    a DM, where there is one person. In a shared chat words nobody recorded a sender for are an unknown sender's."""
+    senders = getattr(meta, "senders", None) or UNKNOWN
+    if source.chat_type == "dm":
+        senders = tuple(s for s in senders if any(s))
+    return None if senders in ((), NOTICE) else senders
 
 
 def turn_author(api: Any, source: Any) -> tuple:
     """``(author, authored)`` of the turn this context runs, for memory attribution only. ``authored``: the text is
     somebody's although the turn is ``internal`` (that flag is dispatch trust: an API request and a bot's delivery
     carry it too), so it is no notice of the gateway's. A batch of several senders is nobody's alone: it has every
-    name (``names``), everyone's ``(id, name)`` (``senders``) and no ``id``."""
+    name (``names``), ``_senders`` (``senders``) and no ``id``, and is a bot's only when bots alone wrote it."""
     from gateway.session_context import _SESSION_TURN_EVENT
     from gateway.session_ingress import admission_author
     if api is not None:
@@ -160,14 +163,14 @@ def turn_author(api: Any, source: Any) -> tuple:
     event = _SESSION_TURN_EVENT.get()
     if stamped := admission_author.get():
         return stamped, bool((getattr(event, "metadata", None) or {}).get("turn_author"))
-    senders = _senders(event) if event is not None else ((source.user_id or None, source.user_name or None),)
-    # The flag is the source's own user's: a person's unread steer into a bot's turn runs on the bot's source.
-    is_bot = bool(getattr(source, "is_bot", False)) and any(source.user_id in (None, i) for i, _n in senders)
+    senders = (_senders(event) if event is not None
+               else (_sender(source, source.user_id or None, source.user_name or None),))
+    is_bot = all(any(bot) for _id, _name, *bot in senders)
     if len(senders) > 1:
         [names] = sender_names([senders])
-        return {"id": None, "name": " and ".join(names), "names": names, "senders": list(senders),
+        return {"id": None, "name": joined_names(names), "names": names, "senders": list(senders),
                 "is_bot": is_bot}, False
-    sender_id, name = senders[0]
+    sender_id, name, *_bot = senders[0]
     return {"id": sender_id, "name": name, "is_bot": is_bot}, False
 
 

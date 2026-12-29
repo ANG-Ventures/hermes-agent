@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
+
+from agent.turn_author import joined_names
 
 # The surfaces of the machine itself: a turn there without a named author is the owner's.
 _LOCAL_LANES = frozenset({"cli", "tui", "desktop", "oneshot", "local", "acp"})
@@ -35,9 +38,23 @@ def _one_line(text: Any) -> str:
     return " ".join(str(text or "").split())
 
 
+# What only ``spoken`` may write: the start of its first line, and the label of the others.
+_SPEAKER_LINE = re.compile(r"^\s*user\s*[:\uff1a]|,\s*during the turn\s*[:\uff1a]", re.IGNORECASE)
+
+
+def _fenced(text: str) -> str:
+    """*text* with "> " before every line but the first, which stands behind a label: no line of it can pass for a label."""
+    return "\n> ".join(text.splitlines())
+
+
+def _label(names: list[str]) -> str:
+    """No colon that ends a word: a name cannot close its own label and go on as somebody's words. Ids keep theirs."""
+    return re.sub(r"[:\uff1a](?=\s|$)", "", _one_line(joined_names(names)))
+
+
 def spoken(speakers: list[dict[str, Any]]) -> str:
     """The user side of a turn several people wrote in, each message behind its sender's name."""
-    first, *joined = ((_one_line(" and ".join(s["names"])), s["text"]) for s in speakers)
+    first, *joined = ((_label(s["names"]), _fenced(s["text"])) for s in speakers)
     return "\n\n".join([f"{first[0]}: {first[1]}", *(f"{name}, during the turn: {text}" for name, text in joined)])
 
 
@@ -45,12 +62,16 @@ def user_side(lane: Optional[str], text: str, speakers: Optional[list[dict[str, 
               cap: int) -> str:
     """*text*, or ``spoken`` of the turn's *speakers*. The names never cost a turn its place or its *reply*: when they
     push the turn over *cap*, or cut a reply that fits behind *text*, it keeps *text*, and its ``header`` still names
-    everybody. A reply too long either way is only cut a little sooner."""
-    if not (lane and speakers):
+    everybody. A reply too long either way is only cut a little sooner. A *text* kept as it is but holding a line that
+    reads as one of ``spoken``'s is fenced whole, whatever that costs: it is no speaker's line."""
+    if not lane:
         return text
-    named = spoken(speakers)
-    cut_anyway = len(text) + len(reply) > cap
-    return named if (len(named) < cap if cut_anyway else len(named) + len(reply) <= cap) else text
+    if speakers:
+        named = spoken(speakers)
+        cut_anyway = len(text) + len(reply) > cap
+        if len(named) < cap if cut_anyway else len(named) + len(reply) <= cap:
+            return named
+    return f"> {_fenced(text)}" if any(map(_SPEAKER_LINE.search, text.splitlines())) else text
 
 
 def header(lane: str, author: Optional[dict[str, Any]], *, machinery: bool = False,
@@ -58,11 +79,12 @@ def header(lane: str, author: Optional[dict[str, Any]], *, machinery: bool = Fal
     """``Telegram, sender Remi``. ``author`` is who wrote THIS turn, never who opened the session: a shared
     session has several senders. An unknown one is said to be unknown."""
     author = author or {}
-    name, sender_id = map(_one_line, (" and ".join(author.get("names") or ()) or author.get("name"), author.get("id")))
-    if speakers:
-        who = f"sender {' and '.join(dict.fromkeys(_one_line(name) for s in speakers for name in s['names']))}"
-    elif machinery:
+    several = [name for s in speakers for name in s["names"]] if speakers else author.get("names")
+    name, sender_id = map(_one_line, (author.get("name"), author.get("id")))
+    if machinery and not speakers:
         who = "automatic notice, not a person's words"
+    elif several:
+        who = f"sender {joined_names(map(_one_line, several))}"
     elif author.get("is_bot"):
         who = f"bot {name or sender_id}"
     elif name:

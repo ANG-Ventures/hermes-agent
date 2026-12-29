@@ -1106,7 +1106,8 @@ class AIAgent(
         try:
             from agent.redact_cards import card_knob, mask_card_numbers, mask_card_numbers_deep, mask_card_numbers_speakers
             # Who wrote what, once somebody else's correction joined the turn.
-            speakers = turn_speakers(turn_author, getattr(self, "_turn_words", None), machinery=machinery)
+            speakers = turn_speakers(turn_author, getattr(self, "_turn_words", None), machinery=machinery,
+                                     shared=(getattr(self, "_chat_type", None) or "dm") != "dm")
             if card_knob("mask_card_numbers_memory_capture"):
                 user_text, response_text = mask_card_numbers(user_text), mask_card_numbers(response_text)
                 # Providers get a masked copy of the transcript; the stored rows stay as they are. The texts and the

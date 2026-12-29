@@ -593,6 +593,19 @@ def test_turn_without_author_clears_previous_bot_author():
     assert kwargs["author_is_bot"] is False
 
 
+def test_a_turn_starts_without_the_previous_turns_corrections():
+    from agent.turn_author import note_corrections, turn_speakers
+    agent, _mm = _agent_with_memory_manager()
+    dana = {"id": "U1", "name": "Dana Example"}
+    _build(agent, user_message="first turn", turn_author=dana)
+    note_corrections(agent, "first turn", [((("U2", "Lee"),), "masks")])
+    assert turn_speakers(agent._turn_author, agent._turn_words)
+
+    _build(agent, user_message="second turn", turn_author=dana)
+
+    assert turn_speakers(agent._turn_author, agent._turn_words) is None
+
+
 def test_turn_author_reaches_the_agent_through_the_real_facade(monkeypatch):
     """``AIAgent.run_conversation(turn_author=...)`` crosses the facade and the loop entry point, not only
     ``build_turn_context``; a kwarg dropped at either hop raised TypeError on every real turn."""

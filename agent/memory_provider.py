@@ -218,7 +218,7 @@ class MemoryProvider(ABC):
     ) -> None:
         """Persist a completed turn (non-blocking). ``messages`` is the OpenAI-style list so far.
         ``turn_author`` (``{"id", "name", "is_bot"}``) is who wrote the user side (``names`` and
-        ``senders``, their ``(id, name)``, too when several people did); the manager sends it only to signatures that accept it."""
+        ``senders``, ``(id, name)`` each and ``True`` behind a bot's, too when several did); the manager sends it only to signatures that accept it."""
 
     @abstractmethod
     def get_tool_schemas(self) -> list[dict[str, Any]]:
