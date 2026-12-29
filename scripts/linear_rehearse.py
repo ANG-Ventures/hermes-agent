@@ -37,7 +37,8 @@ refused by code and how long they took, and the seconds of the syncs they ran be
 such a sync include theirs. The rehearsal fails on a claim over 10 s, on such a sync over 60 s, on a ``linear_pending``
 refusal of a card that an earlier sync had left with nothing to send (unless the writers changed the card again during
 its claim; the report counts those), and on a claim that writes the checkpoint, however fast: that reads the whole board
-under its lock, and in a busy gateway it took minutes (2026-12-28).
+under its lock, and in a busy gateway it took minutes (2026-12-28). It also fails when the syncs run out before 40 claims
+of cards an earlier sync had left with nothing to send: claim more often then.
 
 A copy that was enrolled before and rolled back is enrolled again: the fake first gets what the earlier enrolment left in
 Linear, made from the copy's id map (``linear_rehearse_earlier.py`` says what is made up). With ``reenrol_continues: true``
@@ -213,11 +214,12 @@ class Writers(threading.Thread):
                         kb.edit_task(conn, card, title=f"retitled during a sync, number {n}")
                     elif n % 10 == 7:
                         new = kb.create_task(conn, title=f"made during a sync, number {n}")
-                        kb.link_tasks(conn, new, card, kind="derived-from")
+                        with contextlib.suppress(ValueError):   # refused while a claim holds the card, as an agent's is
+                            kb.link_tasks(conn, new, card, kind="derived-from")
                     else:
                         with kb.write_txn(conn):
                             conn.execute("UPDATE tasks SET status = CASE status WHEN 'ready' THEN 'todo' ELSE 'ready' END "
-                                         "WHERE id = ?" if n % 10 == 8 else
+                                         "WHERE id = ? AND status != 'running'" if n % 10 == 8 else
                                          "UPDATE tasks SET assignee = 'lane-' || abs(random() % 9) WHERE id = ?", (card,))
                     self.writes += 1
         # health: allow BLE001 -- the report names its type and fails; its message could quote a card
@@ -270,18 +272,14 @@ class Claims:
             if lane.ident:
                 lane.join()
 
-    @property
-    def running(self) -> bool:
-        return self.lanes[0].ident is not None and not self.halt.is_set()
-
     def after_sync(self, conn, seconds: float) -> None:
         """A sync ended; the claims start after the first one, which enrols the board."""
         from hermes_cli import kanban_linear_rebuild as klr
         unsent_of = set().union(*klr.unconfirmed(conn).values())
         self.synced = self.synced | {tid for tid, in conn.execute("SELECT id FROM tasks WHERE status = 'ready'")} - unsent_of
-        if self.running:
+        if self.lanes[0].ident:
             self.beside.append(seconds)
-        elif not self.halt.is_set():
+        else:
             self.start()
 
     def enough(self) -> bool:
@@ -344,7 +342,9 @@ def claim_checks(claims: dict) -> dict:
             bool(claims["sync_seconds"]) and max(claims["sync_seconds"]) <= SYNC_SECONDS),
         "no ready card refused linear_pending after its sync": (
             claims["after_its_sync"] > 0 and not claims["pending_after_its_sync"]),
-        "no claim wrote the checkpoint": claims["tried"] > 0 and not claims["checkpoints"]}
+        "no claim wrote the checkpoint": claims["tried"] > 0 and not claims["checkpoints"],
+        # the syncs may run out first: a small board syncs fast
+        f"{CLAIMS_AFTER_SYNC} claims or more came after their card's sync": claims["after_its_sync"] >= CLAIMS_AFTER_SYNC}
 
 
 def make_synthetic(home: Path, comments: int, launched: list, cards: int = 120) -> None:
