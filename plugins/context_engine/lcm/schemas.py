@@ -1,5 +1,7 @@
 """Tool schemas for LCM — what the LLM sees."""
 
+from .expansion_answer import DEFAULT_MAX_TOKENS as EXPANSION_DEFAULT_MAX_TOKENS
+
 LCM_GREP = {
     "name": "lcm_grep",
     "description": (
@@ -1199,8 +1201,8 @@ LCM_EXPAND_QUERY = {
             },
             "max_tokens": {
                 "type": "integer",
-                "description": "Max answer tokens for bounded synthesis returned to the main agent (default 2000)",
-                "default": 2000,
+                "description": f"Output cap for the synthesis model; its thinking counts toward it, so a low value cuts the answer off (default {EXPANSION_DEFAULT_MAX_TOKENS})",
+                "default": EXPANSION_DEFAULT_MAX_TOKENS,
             },
             "context_max_tokens": {
                 "type": "integer",

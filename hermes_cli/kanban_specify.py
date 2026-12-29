@@ -6,8 +6,9 @@ tightened title + concrete body for a Triage task, then flips it
 
 Mirrors ``hermes_cli/goals/``: same aux-client pattern, same "empty config
 => skip, don't crash" tolerance. One shot, no retry loop. JSON mode is not
-requested (works on providers without it); the parse is lenient and falls
-back to "whole reply is the body" so a malformed reply never strands a task.
+requested (works on providers without it) and the parse tolerates fences and
+preamble, but a reply that did not finish, or holds no JSON object, is never
+promoted: the task stays in triage and the outcome says why.
 """
 
 from __future__ import annotations
@@ -145,9 +146,25 @@ def _task_prompt_fields(task: kb.Task) -> dict[str, str]:
     }
 
 
+# Finish reasons of a whole reply, plus the native spellings a gateway may pass through unmapped.
+_WHOLE_REPLY_FINISHES = frozenset({"stop", "end_turn", "stop_sequence", "eos"})
+
+
+def _unfinished_reason(finish_reason: object, max_tokens: int) -> str:
+    """Why a reply is not whole, or ``""``. A missing or non-string reason says nothing either way."""
+    if not isinstance(finish_reason, str) or not finish_reason or finish_reason.lower() in _WHOLE_REPLY_FINISHES:
+        return ""
+    if finish_reason == "length":
+        return f"LLM reply was cut off (finish_reason=length, output cap {max_tokens} tokens)"
+    if finish_reason == "content_filter":
+        return "LLM refused the request (finish_reason=content_filter)"
+    return f"LLM reply did not finish normally (finish_reason={finish_reason})"
+
+
 def _call_aux(verb: str, task_id: str, *, aux_task: str, system: str, user: str,
               max_tokens: int, timeout: int, log: logging.Logger = logger) -> tuple[Optional[str], str]:
-    """One auxiliary LLM call; ``(reply_text, "")`` or ``(None, reason)``.
+    """One auxiliary LLM call; ``(reply_text, "")`` or ``(None, reason)``. A reply that was cut off or
+    refused is the second: its text must not become a card.
 
     ``call_llm`` applies all ``auxiliary.<aux_task>.*`` config (provider/model/
     base_url, extra_body, reasoning_effort, retries). Imported lazily so a
@@ -184,7 +201,12 @@ def _call_aux(verb: str, task_id: str, *, aux_task: str, system: str, user: str,
         if affinity_token is not None:
             reset_affinity_scope(affinity_token)
     try:
-        return resp.choices[0].message.content or "", ""
+        choice = resp.choices[0]
+        unfinished = _unfinished_reason(getattr(choice, "finish_reason", None), max_tokens)
+        if unfinished:
+            log.info("%s: %s left in triage: %s", verb, task_id, unfinished)
+            return None, unfinished
+        return choice.message.content or "", ""
     except Exception:
         return "", ""
 
@@ -213,14 +235,11 @@ def specify_task(
 
     parsed = _extract_json_blob(raw)
     if parsed is None:
-        # Whole reply becomes the body; the user can edit afterward.
-        if not raw:
-            return SpecifyOutcome(task_id, False, "LLM returned an empty response")
-        new_title, new_body = None, raw
-    else:
-        new_title, new_body = _title_body(parsed)
-        if new_body is None and new_title is None:
-            return SpecifyOutcome(task_id, False, "LLM response missing title and body")
+        return SpecifyOutcome(
+            task_id, False, "LLM returned malformed JSON" if raw else "LLM returned an empty response")
+    new_title, new_body = _title_body(parsed)
+    if new_body is None and new_title is None:
+        return SpecifyOutcome(task_id, False, "LLM response missing title and body")
 
     with kbc.connect_closing() as conn:
         ok = kb.specify_triage_task(
