@@ -269,6 +269,11 @@ def out_of_tick_local_starts(boards, connect, since: float, own_claimer: str) ->
     return out
 
 
+# What failed lease renewals may cost before dispatch. Of 1,199 long holds of the ledger lock the Studio logged
+# to 2026-12-29, 19 lasted over 3 s (longest 14.6 s); the tick's end tries again.
+PRE_DISPATCH_GIVE_UP_S = 3.0
+
+
 class GateTickBuilder:
     """Builds the tick's ``GateTick``. Boards tick sequentially in ONE thread
     after this (PRD I-12): the shared plan's ledger is unlocked."""
@@ -290,6 +295,7 @@ class GateTickBuilder:
         self._signal: Optional[kwp.TargetSignal] = None
         self._boards = None                        # last build()'s boards (renewal)
         self._renewed_at: float = 0.0
+        self._reaped_at: float = 0.0
         self._seeded: Dict[tuple, float] = {}      # out-of-tick local runs already booked
         self._pool_bad: Optional[bool] = None      # pool_health's last delivered state
         self._pool_checked_at: float = float("-inf")  # monotonic, last pool_health read
@@ -337,10 +343,10 @@ class GateTickBuilder:
 
     def open_tick(self, boards) -> GateTick:
         """The lease renewal, then the gateway's :meth:`build`: before the pool's ssh probes and the boards' dispatch,
-        because the first tick after a restart can outlast the leases. Not in build(): one-shot CLI dispatches call
-        that too."""
+        because the first tick after a restart can outlast the leases. Bounded, so a stuck ledger lock cannot hold up
+        dispatch. Not in build(): one-shot CLI dispatches call that too."""
         self._boards = boards
-        self.renew_reservations()
+        self.renew_reservations(give_up_s=PRE_DISPATCH_GIVE_UP_S)
         return self.build(boards)
 
     def _tick_connect(self, board=None):
@@ -581,30 +587,45 @@ class GateTickBuilder:
             self._log(logger.warning, f"kanban pool: ledger_write_failed: {exc}")
         self.renew_reservations()
 
-    def renew_reservations(self, *, now: Optional[float] = None) -> Optional[Dict[str, int]]:
+    def renew_reservations(self, *, now: Optional[float] = None,
+                           give_up_s: Optional[float] = None) -> Optional[Dict[str, int]]:
         """Keep every live pool run's headroom reservation from lapsing
         (Prism 6c6c0c765a1a): at most every ``RENEW_EVERY_S``, over the boards
         the last ``open_tick()``/``build()`` was given. A lapsed row of a live run is
-        logged as a leak. None = not due / nothing to renew (no boards yet, no table)."""
+        logged as a leak. None = not due / nothing to renew (no boards yet, no table).
+        With ``give_up_s`` (before dispatch) a stuck ledger lock skips the pass, which stays due for the tick's end,
+        and nothing is reaped: ``placement.reap`` waits for that lock without a limit."""
         from hermes_cli import kanban_headroom as kh
         from hermes_cli.fleet_placement import placement
 
         now = time.time() if now is None else now
-        if self._boards is None or now - self._renewed_at < kh.RENEW_EVERY_S:
+        renew_due = now - self._renewed_at >= kh.RENEW_EVERY_S
+        reap_due = give_up_s is None and now - self._reaped_at >= kh.RENEW_EVERY_S
+        if self._boards is None or not (renew_due or reap_due):
             return None
         # The fleet root, never the board home (Prism 87f95a7e001f / baca55317404): the table gate, the renewal and
         # the reaper all read the ledger booking writes (``kh.ledger_root()``).
         fleet = kh.ledger_root()
         if not kh.table_path(fleet).is_file():
             return None
-        self._renewed_at = now
-        try:
-            got = kh.renew_running(self._boards, self._connect, fleet / placement.RESERVATIONS_REL, now=now)
-        except Exception as exc:
-            self._log(logger.warning, f"kanban pool: reservation renewal failed: {exc}")
-            return None
-        if got["lapsed"]:
-            logger.warning("kanban pool: %d live run reservation(s) had lapsed before renewal", got["lapsed"])
+        got = {"renewed": 0, "lapsed": 0}
+        if renew_due:
+            last, self._renewed_at = self._renewed_at, now
+            try:
+                got = kh.renew_running(self._boards, self._connect, fleet / placement.RESERVATIONS_REL, now=now,
+                                       give_up_s=give_up_s)
+            except kh.RenewalGaveUp as exc:
+                self._renewed_at = last
+                logger.warning("kanban pool: reservation renewal before dispatch skipped, still due: %s", exc)
+                return None
+            except Exception as exc:
+                self._log(logger.warning, f"kanban pool: reservation renewal failed: {exc}")
+                return None
+            if got["lapsed"]:
+                logger.warning("kanban pool: %d live run reservation(s) had lapsed before renewal", got["lapsed"])
+        if not reap_due:
+            return got
+        self._reaped_at = now
         # The reaper (allocation 2.3): rows whose holder died without a release
         # lapse at TTL, like claim_expires; each is ledgered as ``expired``.
         try:
