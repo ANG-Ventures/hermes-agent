@@ -71,9 +71,10 @@ def test_a_settled_receipt_keeps_its_answer_after_its_chat_is_deleted(tmp_path, 
         db.close()
 
 
-def test_a_failed_receipt_keeps_its_error_after_its_chat_expired(tmp_path, caplog):
+@pytest.mark.parametrize("days_ago", [0, 8])
+def test_a_failed_receipt_keeps_its_error_after_its_chat_is_deleted(tmp_path, days_ago, caplog):
     from gateway.session_bot import recover_bot_deliveries
-    db = _receipt_then_deleted(tmp_path, status="failed", days_ago=8,
+    db = _receipt_then_deleted(tmp_path, status="failed", days_ago=days_ago,
                                error="HTTP 401 invalid api key", reason="auth")
     try:
         asyncio.run(recover_bot_deliveries(SimpleNamespace(db=db, persistence=db, waiters={})))
@@ -163,3 +164,28 @@ async def test_a_responses_key_of_a_deleted_session_never_reruns_and_never_503s(
         retry = await client.post("/v1/responses", json=body, headers=headers)
         assert retry.status == expected and text in await retry.text(), await retry.text()
     assert calls == ["once-only"]
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_a_steered_retry_says_when_its_session_was_deleted(tmp_path, deleted):
+    """The reply is in the turn it was steered into, so the delete took that answer too."""
+    from gateway.session_api_turn import _settled_api_result
+    from persistence.core.errors import AuthorityRefusal
+    db = open_persistence(profile_scope(home=tmp_path))
+    try:
+        epoch = db.runtime.begin_epoch(instance_id="owner")
+        seed_session(db, "s", "api_server")
+        admission, _ = db.admissions.admit(epoch=epoch, principal_id="api", session_id="s", request_id="r",
+                                           payload={"text": "ping"})
+        raw_holder(db)._execute_write(lambda conn: conn.execute(
+            "UPDATE session_admissions SET status='terminal', outcome='steered' WHERE admission_id=?",
+            (admission.admission_id,)))
+        authority = SimpleNamespace(db=db, persistence=db)
+        if deleted:
+            _delete(db, epoch, "s", days_ago=0)
+            with pytest.raises(AuthorityRefusal, match="session_deleted"):
+                _settled_api_result(authority, admission.admission_id)
+        else:
+            assert _settled_api_result(authority, admission.admission_id)[0]["steered"] is True
+    finally:
+        db.close()

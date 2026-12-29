@@ -434,7 +434,7 @@ class SessionMaintenance(Protocol):
         ...
 
     def expire_retired_receipts(self) -> int:
-        """Reclaim what deleted sessions left, in one write and without deleting any session: retry receipts retired more than ``RETRY_HORIZON_S`` ago (``prune_sessions`` ends with the same pass), and at once any chat text (a stored result, a goal, loop or heartbeat) an earlier release's delete kept. Returns the rows of such text dropped."""
+        """Reclaim what deleted sessions left, in one write and without deleting any session: retry receipts retired more than ``RETRY_HORIZON_S`` ago (``prune_sessions`` ends with the same pass), and any chat text (a stored result, a goal, loop or heartbeat) an earlier release's delete kept: at once when the session has a retirement marker, else, for an id with no session row, once the text is that old too. Returns the rows of such text dropped."""
         ...
 
     def compact_settled_results(self) -> int:

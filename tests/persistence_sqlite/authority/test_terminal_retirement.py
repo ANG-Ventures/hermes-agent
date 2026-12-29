@@ -360,6 +360,20 @@ def test_the_text_an_earlier_releases_delete_left_goes_at_once(store):
     assert store.maintenance.expire_retired_receipts() == 0
 
 
+def test_text_of_a_chat_deleted_without_a_marker_goes_once_it_is_old(store):
+    """Deletes older than the marker, and sweeps whose marker was reclaimed, left the text with nothing that names the
+    delete. A chat whose goal was set before its first turn wrote the session row looks the same, but is young."""
+    import json
+    import time
+    old, now = time.time() - 8 * 86400, time.time()
+    create_session(store.holder(), 'live', 'cli')
+    for prefix in SESSION_TEXT_PREFIXES:
+        for sid, created, last in (('gone', old, old), ('live', old, old), ('new', now, 0.0), ('used', old, now)):
+            store.state_meta.set(prefix + sid, json.dumps({'goal': 'SECRET', 'created_at': created, 'last_turn_at': last}))
+    assert store.maintenance.expire_retired_receipts() == len(SESSION_TEXT_PREFIXES)
+    assert _secrets(store) == {prefix + sid for prefix in SESSION_TEXT_PREFIXES for sid in ('live', 'new', 'used')}
+
+
 @pytest.mark.parametrize('prune', [True, False], ids=['prune', 'auto-prune-off'])
 def test_tombstones_past_the_retry_horizon_are_reclaimed(store, monkeypatch, prune):
     """Deletion tombstones recognise an exact retry for the 7-day horizon, then the maintenance pass reclaims

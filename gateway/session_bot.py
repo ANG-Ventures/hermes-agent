@@ -509,9 +509,11 @@ def _result(authority, record):
         except AuthorityRefusal as exc:
             if exc.reason != 'not_found':
                 raise
-            # Its admission aged out after the chat was deleted: the receipt's own answer stands.
+            # It stored no result, or its chat was deleted (the result goes at once, the admission later):
+            # the receipt's own answer stands, unless a live retry replaced the turn it is about.
             from bots.failure_reasons import UNKNOWN
-            error, reason = record.get('error') or 'Bot Chat delivery failed', record.get('reason') or UNKNOWN
+            held = {} if retry_id else record
+            error, reason = held.get('error') or 'Bot Chat delivery failed', held.get('reason') or UNKNOWN
     return {k: v for k, v in dict(status=status, delivery_id=record['delivery_id'],
         profile_home=record['profile_home'], session_id=record['session_id'],
         admission_id=record['admission_id'], message=record['message'], reply=reply,
@@ -520,11 +522,14 @@ def _result(authority, record):
 
 def _failure(authority, admission_id):
     """``(error, reason)`` of a failed admission from its committed result: the raw provider error
-    and the turn loop's typed verdict, classified like every other Bot lane. A refusal that never
-    ran (no result) has no provider text: ``unknown``."""
+    and the turn loop's typed verdict, classified like every other Bot lane. ``not_found`` without
+    a result: a refusal that never ran, or a deleted chat."""
     from gateway.session_results import admission_result
     from bots.failure_reasons import classify_agent_error, turn_failure_text
-    saved = (admission_result(authority_persistence(authority), admission_id) or {}).get('result') or {}
+    stored = admission_result(authority_persistence(authority), admission_id)
+    if stored is None:
+        raise AuthorityRefusal('not_found')
+    saved = stored.get('result') or {}
     from gateway.session_bot_outcome import OWNER_STOPPED_ERROR, owner_stopped
     if owner_stopped(saved):
         return OWNER_STOPPED_ERROR, UNKNOWN  # never a retryable class: its steps may already have run
